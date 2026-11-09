@@ -587,10 +587,10 @@ impl EffectRegion {
     }
 }
 
-/// Area a coarse cover may add per merge: a fixed allowance that absorbs
-/// rounded-corner bands, plus a small share of the merged rect.
-const COARSE_COVER_WASTE_PIXELS: u64 = 256;
-const COARSE_COVER_WASTE_DIVISOR: u64 = 32;
+/// Share of a merged rect that a coarse cover may add as uncovered area.
+/// Rounded-corner bands stay far below it; rects that are merely near each
+/// other stay apart.
+const COARSE_COVER_WASTE_DIVISOR: u64 = 16;
 
 /// The bounding union of two rects when it covers little that neither did.
 fn cheap_covering_union(left: EffectRect, right: EffectRect) -> Option<EffectRect> {
@@ -598,8 +598,7 @@ fn cheap_covering_union(left: EffectRect, right: EffectRect) -> Option<EffectRec
     let pixels = |rect: EffectRect| u64::from(rect.width) * u64::from(rect.height);
     let covered = pixels(left) + pixels(right) - left.intersect(right).map_or(0, pixels);
     let waste = pixels(union).saturating_sub(covered);
-    (waste <= COARSE_COVER_WASTE_PIXELS.max(pixels(union) / COARSE_COVER_WASTE_DIVISOR))
-        .then_some(union)
+    (waste <= pixels(union) / COARSE_COVER_WASTE_DIVISOR).then_some(union)
 }
 
 /// At most four pieces remain after subtracting one rect from another.
@@ -931,6 +930,10 @@ mod tests {
         let mut l_shape = EffectRegion::from_rect(EffectRect::new(0, 0, 1000, 40).unwrap());
         l_shape.push(EffectRect::new(0, 40, 40, 700).unwrap());
         assert_eq!(l_shape.coarsened(), l_shape);
+        // Small rects that are only near each other keep the gap between them.
+        let mut near = EffectRegion::from_rect(EffectRect::new(10, 10, 10, 10).unwrap());
+        near.push(EffectRect::new(40, 10, 10, 10).unwrap());
+        assert_eq!(near.coarsened(), near);
     }
 
     #[test]

@@ -158,6 +158,7 @@ impl NativeOutputDamage {
         if region.bounding_rect().is_none() {
             return Self::full_output(output_width, output_height);
         }
+        let region = region.coarsened();
         self.union_surface_rects(region.rects().iter().copied().filter_map(|rect| {
             NativeDamageRect {
                 x: rect.x,
@@ -1149,6 +1150,9 @@ pub(crate) fn native_output_damage_for_scene_snapshots(
         if effect_transition.bounding_rect().is_none() {
             return NativeOutputDamage::full_output(width, height);
         }
+        // Old and new effect shapes are scanline regions when rounded; the
+        // repaint only needs a cover of them.
+        let effect_transition = effect_transition.coarsened();
         damage = damage.union_surface_rects(effect_transition.rects().iter().copied().filter_map(
             |rect| {
                 NativeDamageRect {

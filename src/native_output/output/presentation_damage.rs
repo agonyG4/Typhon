@@ -347,7 +347,7 @@ fn push_effect_region(
     output_width: u32,
     output_height: u32,
 ) {
-    for rect in region.rects() {
+    for rect in region.coarsened().rects() {
         push_clipped_rect(
             rects,
             Some(NativeDamageRect {
