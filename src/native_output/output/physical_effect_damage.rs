@@ -31,7 +31,7 @@ impl NativeEffectDamageFrameSnapshot {
         Self {
             registry_generation,
             instances: Vec::new(),
-            frame_local_dirty,
+            frame_local_dirty: frame_local_dirty.coarsened(),
             conservative_full: true,
         }
     }
@@ -45,7 +45,10 @@ pub(crate) fn freeze_native_effect_damage(
     let mut snapshot = NativeEffectDamageFrameSnapshot {
         registry_generation: registry_generation.generation,
         instances: Vec::new(),
-        frame_local_dirty: effects.frame_demand_snapshot().dirty_region,
+        // Damage planning only needs a cover of each effect shape. Exact
+        // scanline regions of rounded shapes would multiply every region
+        // operation below and overflow the repaint rect limits on a resize.
+        frame_local_dirty: effects.frame_demand_snapshot().dirty_region.coarsened(),
         conservative_full: false,
     };
 
@@ -75,7 +78,7 @@ pub(crate) fn freeze_native_effect_damage(
             snapshot.instances.push(NativeEffectDamageInstanceSnapshot {
                 instance_id: instance.id,
                 backdrop_anchor,
-                region: instance.region.clone(),
+                region: instance.region.coarsened(),
                 aggregate_footprint: EffectFootprint::ZERO,
             });
             continue;
@@ -83,7 +86,7 @@ pub(crate) fn freeze_native_effect_damage(
         snapshot.instances.push(NativeEffectDamageInstanceSnapshot {
             instance_id: instance.id,
             backdrop_anchor,
-            region: instance.region.clone(),
+            region: instance.region.coarsened(),
             aggregate_footprint,
         });
     }
@@ -342,6 +345,61 @@ mod tests {
         );
         assert!(snapshot.frame_local_dirty.contains_point(30, 10));
         assert!(snapshot.frame_local_dirty.contains_point(70, 10));
+    }
+
+    fn rounded_region(x: i32, y: i32, width: u32, height: u32, radius: u32) -> EffectRegion {
+        let mut region = EffectRegion::empty();
+        for row in 0..radius {
+            let reach = f64::from(radius * radius - (radius - row) * (radius - row)).sqrt();
+            let inset = radius - reach.floor() as u32;
+            for top in [y + row as i32, y + (height - 1 - row) as i32] {
+                region.push(EffectRect::new(x + inset as i32, top, width - 2 * inset, 1).unwrap());
+            }
+        }
+        region.push(EffectRect::new(x, y + radius as i32, width, height - 2 * radius).unwrap());
+        region
+    }
+
+    #[test]
+    fn resizing_rounded_blur_keeps_output_damage_to_a_few_rects() {
+        let generation = EffectRegistryGeneration::with_builtin_background_blur();
+        let program = oblivion_one::effects::builtin_background_blur_program_id();
+        let output_bounds = EffectRect::new(0, 0, 1920, 1080).expect("output bounds");
+        let frame = |width: u32, height: u32| {
+            let mut window = instance(
+                1,
+                program,
+                EffectAnchor::BeforeSurface(10),
+                EffectRect::new(200, 100, width, height).unwrap(),
+                EffectFrameDemand::OnDamage,
+            );
+            window.region = rounded_region(200, 100, width, height, 14);
+            assert!(window.region.rects().len() > 24);
+            let effects = ResolvedEffectScene::new(1, vec![window]);
+            freeze_native_effect_damage(&effects, &generation, output_bounds)
+        };
+        let previous = frame(640, 400);
+        let current = frame(652, 409);
+        assert_eq!(current.instances[0].region.rects().len(), 1);
+
+        // The frame rect change is what the scene transition reports.
+        let base = NativeOutputDamage::surface_damage(vec![NativeDamageRect {
+            x: 200,
+            y: 100,
+            width: 652,
+            height: 409,
+        }]);
+        let expanded = expand_physical_effect_damage(base, &previous, &current, output_bounds);
+
+        assert_eq!(expanded.kind, NativeDamageKind::SurfaceDamage);
+        assert!(
+            expanded.rects.len() <= 2,
+            "rounded scanlines leaked into output damage: {} rects",
+            expanded.rects.len()
+        );
+        assert!(expanded.rects.iter().any(|rect| {
+            rect.x <= 200 && rect.y <= 100 && rect.width >= 652 && rect.height >= 409
+        }));
     }
 
     #[test]

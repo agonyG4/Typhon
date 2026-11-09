@@ -231,6 +231,41 @@ impl EffectRegion {
         self.push(rect);
     }
 
+    /// A covering region with few rects, for damage planning only.
+    ///
+    /// Rounded effect shapes arrive as one rect per scanline band. Carrying
+    /// those through damage planning multiplies every later region operation
+    /// and pushes repaint damage past its rect limits, while the pixels saved
+    /// are only the corner slivers. Rects are merged whenever their bounding
+    /// union adds little area that neither covered. The result always covers
+    /// `self`; never use it where exact effect coverage matters (masks).
+    pub fn coarsened(&self) -> Self {
+        if self.conservative_full || self.rects.len() <= 1 {
+            return self.clone();
+        }
+        let mut merged = Vec::<EffectRect>::new();
+        for rect in &self.rects {
+            let mut pending = *rect;
+            // A grown rect can reach earlier ones, so rescan after a merge.
+            // `merged` stays tiny, which keeps this near linear.
+            'rescan: loop {
+                for index in 0..merged.len() {
+                    if let Some(union) = cheap_covering_union(merged[index], pending) {
+                        pending = union;
+                        merged.swap_remove(index);
+                        continue 'rescan;
+                    }
+                }
+                break;
+            }
+            merged.push(pending);
+        }
+        Self {
+            rects: merged,
+            conservative_full: false,
+        }
+    }
+
     pub fn contains_point(&self, x: i32, y: i32) -> bool {
         self.conservative_full || self.rects.iter().any(|rect| rect.contains_point(x, y))
     }
@@ -552,6 +587,21 @@ impl EffectRegion {
     }
 }
 
+/// Area a coarse cover may add per merge: a fixed allowance that absorbs
+/// rounded-corner bands, plus a small share of the merged rect.
+const COARSE_COVER_WASTE_PIXELS: u64 = 256;
+const COARSE_COVER_WASTE_DIVISOR: u64 = 32;
+
+/// The bounding union of two rects when it covers little that neither did.
+fn cheap_covering_union(left: EffectRect, right: EffectRect) -> Option<EffectRect> {
+    let union = left.union(right)?;
+    let pixels = |rect: EffectRect| u64::from(rect.width) * u64::from(rect.height);
+    let covered = pixels(left) + pixels(right) - left.intersect(right).map_or(0, pixels);
+    let waste = pixels(union).saturating_sub(covered);
+    (waste <= COARSE_COVER_WASTE_PIXELS.max(pixels(union) / COARSE_COVER_WASTE_DIVISOR))
+        .then_some(union)
+}
+
 /// At most four pieces remain after subtracting one rect from another.
 struct SubtractedRects {
     rects: [EffectRect; 4],
@@ -839,6 +889,60 @@ mod tests {
             usize::try_from(segments * 2 + 1).unwrap()
         );
         region
+    }
+
+    #[test]
+    fn coarsened_rounded_region_is_one_covering_rect() {
+        let rounded = rounded_test_region(100, 50, 640, 400, 12, 12);
+        assert_eq!(rounded.rects().len(), 25);
+
+        let coarse = rounded.coarsened();
+
+        assert_eq!(
+            coarse,
+            EffectRegion::from_rect(EffectRect::new(100, 50, 640, 400).unwrap())
+        );
+    }
+
+    #[test]
+    fn coarsened_resize_transition_stays_within_the_grown_window() {
+        // Old and new shapes of a rounded window growing by a few pixels.
+        let transition = rounded_test_region(100, 50, 640, 400, 12, 12)
+            .union(&rounded_test_region(100, 50, 648, 406, 12, 12));
+
+        let coarse = transition.coarsened();
+
+        assert_eq!(
+            coarse,
+            EffectRegion::from_rect(EffectRect::new(100, 50, 648, 406).unwrap())
+        );
+    }
+
+    #[test]
+    fn coarsened_keeps_distant_rects_apart_and_covers_the_input() {
+        let mut region = rounded_test_region(0, 0, 300, 200, 10, 10);
+        region.extend_rects(rounded_test_region(900, 600, 300, 200, 10, 10).rects().to_vec());
+
+        let coarse = region.coarsened();
+
+        assert_eq!(coarse.rects().len(), 2);
+        assert!(region.subtract(&coarse).is_empty());
+        // An L shape must not collapse into its bounding box.
+        let mut l_shape = EffectRegion::from_rect(EffectRect::new(0, 0, 1000, 40).unwrap());
+        l_shape.push(EffectRect::new(0, 40, 40, 700).unwrap());
+        assert_eq!(l_shape.coarsened(), l_shape);
+    }
+
+    #[test]
+    fn coarsened_preserves_conservative_full() {
+        let full = EffectRegion::from_rect(EffectRect::new(0, 0, 10, 10).unwrap())
+            .union(&EffectRegion {
+                rects: Vec::new(),
+                conservative_full: true,
+            });
+
+        assert!(full.coarsened().bounding_rect().is_none());
+        assert!(!full.coarsened().is_empty());
     }
 
     #[test]
