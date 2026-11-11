@@ -77,7 +77,22 @@ pub enum Request {
         #[serde(default = "yes")]
         settle: bool,
     },
+    /// Fire a shell shortcut (Spotlight, AltTab...) the way a compositor
+    /// key binding would.
+    Shortcut {
+        #[serde(default = "astrea_shell")]
+        namespace: String,
+        name: String,
+    },
+    /// Start a program on this instance, inside its private environment.
+    Run {
+        argv: Vec<String>,
+    },
     Info,
+}
+
+fn astrea_shell() -> String {
+    "astrea-shell".to_string()
 }
 
 fn yes() -> bool {

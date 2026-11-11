@@ -1,11 +1,9 @@
 //! `oblivion-one agent`: client for a running headless instance.
 
 use std::{
-    fs::OpenOptions,
     io::{self, BufRead, BufReader, Write},
-    os::unix::{net::UnixStream, process::CommandExt},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     time::Duration,
 };
 
@@ -23,8 +21,6 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
 pub enum AgentAction {
     /// One protocol request, sent to the control socket.
     Send(Value),
-    /// Spawn a program on the headless display.
-    Run(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +94,10 @@ pub fn parse_agent_args(args: &[String]) -> Result<AgentOptions, io::Error> {
             let path = absolute_path(&path)?;
             AgentAction::Send(json!({"cmd": "screenshot", "path": path, "settle": settle}))
         }
+        "shortcut" => {
+            let [name] = positional::<1>(rest, "shortcut NAME (e.g. spotlight_toggle)")?;
+            AgentAction::Send(json!({"cmd": "shortcut", "name": name}))
+        }
         "info" => {
             positional::<0>(rest, "info")?;
             AgentAction::Send(json!({"cmd": "info"}))
@@ -107,7 +107,7 @@ pub fn parse_agent_args(args: &[String]) -> Result<AgentOptions, io::Error> {
             if command.is_empty() {
                 return Err(invalid("run needs a command: run -- CMD ARGS..."));
             }
-            AgentAction::Run(command.to_vec())
+            AgentAction::Send(json!({"cmd": "run", "argv": command}))
         }
         other => return Err(invalid(format!("unknown agent command `{other}`\n{USAGE}"))),
     };
@@ -120,7 +120,7 @@ pub fn parse_agent_args(args: &[String]) -> Result<AgentOptions, io::Error> {
 
 const USAGE: &str = "usage: oblivion-one agent [--socket NAME | --control PATH] \
 <move X Y | click X Y [--button B] [--count N] | button B down|up | scroll DX DY \
-| key COMBO | type TEXT | screenshot PATH [--no-settle] | info | run -- CMD ARGS...>";
+| key COMBO | type TEXT | shortcut NAME | screenshot PATH [--no-settle] | info | run -- CMD ARGS...>";
 
 fn parse_click(rest: &[String]) -> Result<AgentAction, io::Error> {
     let mut positionals = Vec::new();
@@ -192,10 +192,8 @@ fn number(text: &str) -> Result<f64, io::Error> {
 }
 
 pub fn run_agent(options: AgentOptions) -> i32 {
-    let result = match options.action {
-        AgentAction::Send(request) => send_request(&options.socket, options.control, request),
-        AgentAction::Run(command) => run_program(&options.socket, &command),
-    };
+    let AgentAction::Send(request) = options.action;
+    let result = send_request(&options.socket, options.control, request);
     match result {
         Ok(true) => 0,
         Ok(false) => 1,
@@ -241,53 +239,6 @@ fn send_request(socket: &str, control: Option<PathBuf>, request: Value) -> Resul
     Ok(parsed.get("ok") == Some(&Value::Bool(true)))
 }
 
-/// Spawns `command` detached on the headless display. Returns `ok`.
-fn run_program(socket: &str, command: &[String]) -> Result<bool, String> {
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "XDG_RUNTIME_DIR is not set".to_string())?;
-    let log_path = PathBuf::from(runtime_dir).join(format!("{socket}.run.log"));
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .map_err(|error| format!("cannot open {}: {error}", log_path.display()))?;
-    let log_err = log.try_clone().map_err(|error| error.to_string())?;
-
-    let mut child = Command::new(&command[0]);
-    child
-        .args(&command[1..])
-        .env("WAYLAND_DISPLAY", socket)
-        .env("XDG_SESSION_TYPE", "wayland")
-        .env("GDK_BACKEND", "wayland")
-        .env("QT_QPA_PLATFORM", "wayland")
-        .env("MOZ_ENABLE_WAYLAND", "1")
-        .env("GSK_RENDERER", "cairo")
-        .env("LIBGL_ALWAYS_SOFTWARE", "1")
-        .env_remove("DISPLAY")
-        // Never inherit a handle onto the user's own session.
-        .env_remove("WAYLAND_SOCKET")
-        .env_remove("XDG_ACTIVATION_TOKEN")
-        .env_remove("DESKTOP_STARTUP_ID")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err))
-        .process_group(0);
-    let spawned = child
-        .spawn()
-        .map_err(|error| format!("cannot start `{}`: {error}", command[0]))?;
-    println!(
-        "{}",
-        json!({
-            "ok": true,
-            "pid": spawned.id(),
-            "log": log_path.display().to_string(),
-        })
-    );
-    io::stdout().flush().map_err(|error| error.to_string())?;
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,10 +248,8 @@ mod tests {
     }
 
     fn send(args: &[&str]) -> Value {
-        match parse_agent_args(&strings(args)).expect("parse").action {
-            AgentAction::Send(value) => value,
-            other => panic!("expected a request, got {other:?}"),
-        }
+        let AgentAction::Send(value) = parse_agent_args(&strings(args)).expect("parse").action;
+        value
     }
 
     #[test]
@@ -326,6 +275,10 @@ mod tests {
             json!({"cmd":"key","keys":"ctrl+t"})
         );
         assert_eq!(send(&["info"]), json!({"cmd":"info"}));
+        assert_eq!(
+            send(&["shortcut", "spotlight_toggle"]),
+            json!({"cmd":"shortcut","name":"spotlight_toggle"})
+        );
     }
 
     #[test]
@@ -344,7 +297,7 @@ mod tests {
             parse_agent_args(&strings(&["run", "--", "zenity", "--info"])).expect("parse");
         assert_eq!(
             options.action,
-            AgentAction::Run(strings(&["zenity", "--info"]))
+            AgentAction::Send(json!({"cmd": "run", "argv": ["zenity", "--info"]}))
         );
         assert!(parse_agent_args(&strings(&["run", "--"])).is_err());
     }

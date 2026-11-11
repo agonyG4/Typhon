@@ -4,6 +4,7 @@
 
 mod agent;
 mod control;
+mod environment;
 mod keys;
 mod protocol;
 mod screenshot;
@@ -14,20 +15,26 @@ use std::{
     io::{self, Write},
     os::fd::{AsRawFd, RawFd},
     path::{Path, PathBuf},
+    process::Child,
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
 };
 
 use oblivion_one::{
-    compositor::{KeyboardConfig, OwnCompositorServer, PresentationClock, RenderableSurface},
+    compositor::{
+        AstreaShortcutPhase, KeyboardConfig, OwnCompositorServer, PresentationClock,
+        RenderableSurface,
+    },
     control_snapshots::{KeyboardConfigurationPersistence, KeyboardConfigurationSource},
 };
 use serde_json::{Value, json};
+use wayland_server::Resource;
 
 pub use agent::{AgentOptions, parse_agent_args, run_agent};
 
 use control::ControlServer;
+use environment::AgentEnvironment;
 use keys::{KeyCombo, ascii_key, parse_key_combo};
 use protocol::{
     DEFAULT_SIZE, DEFAULT_SOCKET_NAME, Request, error_response, parse_request, parse_size,
@@ -45,6 +52,10 @@ const IDLE_FRAME_INTERVAL_NS: u64 = 250_000_000;
 const SETTLE_QUIET_NS: u64 = 150_000_000;
 /// ...but never longer than this (animations, video, blinking carets).
 const SETTLE_MAX_NS: u64 = 2_000_000_000;
+/// Shell launch requests served per loop turn; the rest wait one turn.
+const MAX_SHELL_LAUNCHES_PER_TURN: usize = 8;
+/// How long clients get to exit on SIGTERM before SIGKILL at shutdown.
+const CHILD_GRACE_NS: u64 = 1_500_000_000;
 const CLICK_GAP: Duration = Duration::from_millis(30);
 const MAX_CLICK_COUNT: u32 = 10;
 
@@ -55,6 +66,53 @@ pub struct HeadlessOptions {
     pub socket: String,
     pub size: (u32, u32),
     pub control: Option<PathBuf>,
+    pub shell: ShellChoice,
+}
+
+/// Which desktop shell the instance starts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ShellChoice {
+    /// Eclipse's `astrea-shell` when it can be found, else none.
+    #[default]
+    Auto,
+    None,
+    Command(String),
+}
+
+const ECLIPSE_SHELL_FALLBACK: &str = "GitHub/Eclipse/build/release/Shell/astrea-shell";
+
+impl ShellChoice {
+    /// The shell argv: an explicit command runs through `sh -c`; `Auto`
+    /// follows the session's `OBLIVION_ONE_SHELL_COMMAND`, then `astrea-shell`
+    /// on PATH, then the Eclipse release build in the home directory.
+    fn argv(&self) -> Option<Vec<String>> {
+        let shell_command = |command: &str| {
+            let command = command.trim();
+            (!command.is_empty())
+                .then(|| vec!["sh".to_string(), "-c".to_string(), command.to_string()])
+        };
+        match self {
+            Self::None => None,
+            Self::Command(command) => shell_command(command),
+            Self::Auto => std::env::var("OBLIVION_ONE_SHELL_COMMAND")
+                .ok()
+                .and_then(|command| shell_command(&command))
+                .or_else(|| {
+                    let path = std::env::var_os("PATH")?;
+                    std::env::split_paths(&path)
+                        .map(|dir| dir.join("astrea-shell"))
+                        .find(|candidate| candidate.is_file())
+                        .map(|candidate| vec![candidate.display().to_string()])
+                })
+                .or_else(|| {
+                    let candidate =
+                        PathBuf::from(std::env::var_os("HOME")?).join(ECLIPSE_SHELL_FALLBACK);
+                    candidate
+                        .is_file()
+                        .then(|| vec![candidate.display().to_string()])
+                }),
+        }
+    }
 }
 
 impl Default for HeadlessOptions {
@@ -63,6 +121,7 @@ impl Default for HeadlessOptions {
             socket: DEFAULT_SOCKET_NAME.to_string(),
             size: DEFAULT_SIZE,
             control: None,
+            shell: ShellChoice::Auto,
         }
     }
 }
@@ -81,6 +140,10 @@ pub fn parse_headless_args(args: &[String]) -> Result<HeadlessOptions, io::Error
             "--control" => {
                 options.control = Some(PathBuf::from(next_value(args, &mut index, inline, name)?));
             }
+            "--no-shell" => options.shell = ShellChoice::None,
+            "--shell" => {
+                options.shell = ShellChoice::Command(next_value(args, &mut index, inline, name)?);
+            }
             other => return Err(invalid(format!("unknown headless option `{other}`"))),
         }
         index += 1;
@@ -94,6 +157,15 @@ pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
         None => protocol::default_control_path(&options.socket)?,
     };
     let (width, height) = options.size;
+    let real_runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or("XDG_RUNTIME_DIR is not set")?;
+    // Before the compositor exists: it binds its socket and writes the shell
+    // capability under whatever XDG_RUNTIME_DIR says, and the user's live
+    // session owns the real one.
+    let mut environment = AgentEnvironment::prepare(&real_runtime, &options.socket)?;
+    environment.enter();
     install_shutdown_handlers();
 
     let mut server = OwnCompositorServer::bind_cpu_composition(options.socket.clone())?;
@@ -102,7 +174,13 @@ pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
     server.set_presentation_clock(PresentationClock::Monotonic);
     server
         .initialize_keyboard_state_with_config(
-            KeyboardConfig::default(),
+            // `type` maps characters onto US key positions, so the agent
+            // seat is US whatever the user's own layout is.
+            KeyboardConfig {
+                layout: "us".to_string(),
+                variant: None,
+                ..KeyboardConfig::default()
+            },
             KeyboardConfigurationSource::Default,
             KeyboardConfigurationPersistence::Missing,
             false,
@@ -117,19 +195,38 @@ pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
         pointer: (0.0, 0.0),
         screenshots: Screenshotter::default(),
         next_frame_ns: monotonic_ns(),
+        environment,
+        children: Vec::new(),
     };
+    let shell = options.shell.argv();
 
     println!(
-        "headless: WAYLAND_DISPLAY={} control={} size={width}x{height}",
+        "headless: WAYLAND_DISPLAY={} XDG_RUNTIME_DIR={} control={} size={width}x{height} log={}",
         options.socket,
-        control_path.display()
+        session.environment.runtime().display(),
+        control_path.display(),
+        session.environment.log().display()
     );
+    if let Some(argv) = shell {
+        match session.spawn(&argv) {
+            Ok(pid) => {
+                // The shell and its descendants (launch bridges, Spotlight)
+                // may use the Astrea shell-control protocols.
+                session.server.authorize_astrea_shell_pid(pid);
+                println!("headless: shell pid={pid}: {}", argv.join(" "));
+            }
+            Err(error) => eprintln!("headless: shell did not start: {error}"),
+        }
+    }
     io::stdout().flush()?;
 
     while !SHUTDOWN.load(Ordering::SeqCst) {
         let ready = session.pump(&control.poll_fds())?;
         control.service(&ready, &mut |line| session.handle_line(line));
+        session.serve_shell_launches();
+        session.reap_children();
     }
+    session.terminate_children();
     // Dropping `control` removes the control socket file.
     Ok(())
 }
@@ -182,9 +279,71 @@ struct HeadlessSession {
     pointer: (f64, f64),
     screenshots: Screenshotter,
     next_frame_ns: u64,
+    environment: AgentEnvironment,
+    children: Vec<Child>,
 }
 
 impl HeadlessSession {
+    /// Starts a client of this instance in its private environment.
+    fn spawn(&mut self, argv: &[String]) -> io::Result<u32> {
+        let child = self.environment.command(&self.socket, argv)?.spawn()?;
+        let pid = child.id();
+        self.children.push(child);
+        Ok(pid)
+    }
+
+    /// Starts the apps the shell asked for (Dock, Spotlight, launch bridge)
+    /// inside this instance, like the native runtime's launch broker does.
+    fn serve_shell_launches(&mut self) {
+        if !self.server.has_pending_process_launches() {
+            return;
+        }
+        let (launches, _backlog) = self
+            .server
+            .take_pending_process_launches(MAX_SHELL_LAUNCHES_PER_TURN);
+        for launch in launches {
+            if !launch.request.is_alive() {
+                continue;
+            }
+            match self.spawn(&launch.argv) {
+                Ok(pid) => launch.request.accepted(pid),
+                Err(error) => launch.request.failed(5, format!("spawn failed: {error}")),
+            }
+        }
+    }
+
+    fn reap_children(&mut self) {
+        self.children
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+
+    /// SIGTERM every client process group, then SIGKILL what is left after a
+    /// grace period. Clients run in their own groups, so this also reaches
+    /// helpers they started.
+    fn terminate_children(&mut self) {
+        let signal_all = |children: &[Child], signal| {
+            for child in children {
+                // SAFETY: plain kill(2) on a process group we created.
+                unsafe { libc::kill(-(child.id() as libc::pid_t), signal) };
+            }
+        };
+        signal_all(&self.children, libc::SIGTERM);
+        let deadline = monotonic_ns() + CHILD_GRACE_NS;
+        while monotonic_ns() < deadline {
+            self.reap_children();
+            if self.children.is_empty() {
+                return;
+            }
+            // Keep dispatching: clients often roundtrip while shutting down.
+            let _ = self.pump(&[]);
+        }
+        signal_all(&self.children, libc::SIGKILL);
+        for child in &mut self.children {
+            let _ = child.wait();
+        }
+        self.children.clear();
+    }
+
     /// One loop turn: waits for Wayland work, `extra_fds` or the next frame
     /// deadline, dispatches clients and runs the software frame clock.
     /// Returns the ready fds so the caller can serve its own.
@@ -308,6 +467,29 @@ impl HeadlessSession {
                     "settled": settled,
                 }))
             }
+            Request::Shortcut { namespace, name } => {
+                let mut dispatched = 0;
+                for phase in [AstreaShortcutPhase::Pressed, AstreaShortcutPhase::Released] {
+                    let timestamp = (monotonic_ns() / 1_000_000) as u32;
+                    dispatched += self
+                        .server
+                        .emit_astrea_shortcut(&namespace, &name, phase, timestamp);
+                }
+                if dispatched == 0 {
+                    return Err(format!("no client registered shortcut {namespace}/{name}"));
+                }
+                Ok(json!({"ok": true}))
+            }
+            Request::Run { argv } => {
+                let pid = self
+                    .spawn(&argv)
+                    .map_err(|error| format!("cannot start {argv:?}: {error}"))?;
+                Ok(json!({
+                    "ok": true,
+                    "pid": pid,
+                    "log": self.environment.log().display().to_string(),
+                }))
+            }
             Request::Info => Ok(json!({
                 "ok": true,
                 "socket": self.socket,
@@ -315,6 +497,8 @@ impl HeadlessSession {
                 "height": self.size.1,
                 "pointer": {"x": self.pointer.0, "y": self.pointer.1},
                 "surfaces": self.server.renderable_surfaces().len(),
+                "children": self.children.iter().map(Child::id).collect::<Vec<_>>(),
+                "runtime_dir": self.environment.runtime().display().to_string(),
             })),
         }
     }

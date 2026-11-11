@@ -504,8 +504,9 @@ Usage:
   oblivion-one compositor [--check] [--socket oblivion-one-0] [-- app args...]
   oblivion-one portal [--check|--install]
   oblivion-one headless [--socket oblivion-one-agent] [--size 1920x1080] [--control PATH]
+      [--shell CMD | --no-shell]
   oblivion-one agent [--socket NAME | --control PATH] <move X Y | click X Y [--button B] [--count N]
-      | button left|right|middle down|up | scroll DX DY | key COMBO | type TEXT
+      | button left|right|middle down|up | scroll DX DY | key COMBO | type TEXT | shortcut NAME
       | screenshot PATH [--no-settle] | info | run -- CMD ARGS...>
 
 Examples:
