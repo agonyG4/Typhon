@@ -190,9 +190,12 @@ impl AtomicRenderDomainBootstrap {
                 })?;
             let gl = unsafe {
                 glow::Context::from_loader_function(|name| {
-                    egl.get_proc_address(name)
-                        .map(|symbol| symbol as *const c_void)
-                        .unwrap_or(ptr::null())
+                    crate::egl_renderer::gl_call_count::wrap(
+                        name,
+                        egl.get_proc_address(name)
+                            .map(|symbol| symbol as *const c_void)
+                            .unwrap_or(ptr::null()),
+                    )
                 })
             };
             let scene = GlesSceneRenderer::new_current(

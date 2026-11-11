@@ -39,6 +39,7 @@ mod effects;
 mod egl_support;
 mod frame;
 mod geometry;
+pub(crate) mod gl_call_count;
 mod lifecycle;
 pub(crate) mod native_fence;
 mod program;
@@ -275,9 +276,12 @@ impl GlesSceneRenderer {
     ) -> RendererResult<Self> {
         let gl = unsafe {
             glow::Context::from_loader_function(|name| {
-                egl.get_proc_address(name)
-                    .map(|symbol| symbol as *const c_void)
-                    .unwrap_or(ptr::null())
+                gl_call_count::wrap(
+                    name,
+                    egl.get_proc_address(name)
+                        .map(|symbol| symbol as *const c_void)
+                        .unwrap_or(ptr::null()),
+                )
             })
         };
         let program = create_texture_program(&gl)?;
