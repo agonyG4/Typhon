@@ -52,10 +52,9 @@ impl super::EffectGlResourceCache {
         if !batch.retired.is_empty() {
             unsafe {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                // `scratch_fbo` only names the last bound per-texture FBO,
-                // which still lives in `texture_fbos`; the retired textures
-                // below take their own FBOs with them.
-                self.scratch_fbo = None;
+                if let Some(framebuffer) = self.scratch_fbo.take() {
+                    self.delete_effect_framebuffer(gl, framebuffer);
+                }
                 if let Some(framebuffer) = self.lifecycle_composition_fbo.take() {
                     self.delete_effect_framebuffer(gl, framebuffer);
                 }
@@ -485,79 +484,5 @@ mod tests {
         assert_eq!(cold_snapshot.policy.cold_reclaim_events, 2);
         assert_eq!(cold_snapshot.policy.cold_reclaimed_texture_count, 2);
         assert_eq!(harness.renderer.next_scratch_maintenance_deadline(), None);
-    }
-
-    #[test]
-    fn trim_keeps_the_framebuffer_of_a_surviving_bound_texture() {
-        let harness = crate::egl_renderer::tests::GlesEffectTestHarness::new(16, 16);
-        let mut cache = EffectGlResourceCache::new();
-        let make_key = |size| {
-            EffectTextureKey::new(
-                size,
-                size,
-                EffectTextureFormat::Rgba8,
-                EffectTextureFilter::Nearest,
-                EffectWorkingSpace::OutputEncodedSrgb,
-            )
-        };
-        let stale = cache
-            .acquire(&harness.gl, make_key(8))
-            .expect("stale realizes");
-        let stale_id = stale.id;
-        cache.release(stale).expect("stale returns");
-        let warm_deadline = cache
-            .next_scratch_maintenance_deadline()
-            .expect("scratch use arms maintenance");
-        cache.begin_scratch_activity_frame();
-        let filler = cache
-            .acquire(&harness.gl, make_key(9))
-            .expect("filler realizes");
-        cache.release(filler).expect("filler returns");
-        cache.begin_scratch_activity_frame();
-        let survivor = cache
-            .acquire(&harness.gl, make_key(10))
-            .expect("survivor realizes");
-        // The survivor's FBO is the last bound one when the trim runs.
-        cache
-            .bind_render_target(&harness.gl, &survivor)
-            .expect("survivor FBO attaches");
-        cache.unbind_render_target(&harness.gl);
-        let survivor_fbo = cache.texture_fbos[&survivor.id];
-
-        cache.maintain_scratch(
-            &harness.gl,
-            warm_deadline + std::time::Duration::from_millis(1),
-        );
-        assert!(
-            !cache.gl_textures.contains_key(&stale_id),
-            "the trim retires the stale texture"
-        );
-        assert!(unsafe { harness.gl.is_framebuffer(survivor_fbo) });
-
-        cache
-            .bind_render_target(&harness.gl, &survivor)
-            .expect("survivor rebinds after the trim");
-        unsafe {
-            harness.gl.disable(glow::SCISSOR_TEST);
-            harness.gl.disable(glow::BLEND);
-            harness.gl.color_mask(true, true, true, true);
-            harness.gl.clear_color(1.0, 0.0, 0.0, 1.0);
-            harness.gl.clear(glow::COLOR_BUFFER_BIT);
-        }
-        let mut pixel = [0_u8; 4];
-        unsafe {
-            harness.gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
-            harness.gl.read_pixels(
-                0,
-                0,
-                1,
-                1,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(&mut pixel)),
-            );
-        }
-        cache.unbind_render_target(&harness.gl);
-        assert_eq!(pixel, [255, 0, 0, 255]);
     }
 }

@@ -212,11 +212,15 @@ impl GlesEffectTestHarness {
             cursor_image,
         )
         .expect("test GLES renderer creates");
+        // Same loader wrapping as production, so the dedup cache stays in
+        // step with program changes made through the test's own handle.
         let gl = unsafe {
             glow::Context::from_loader_function(|name| {
-                egl.get_proc_address(name)
+                let real = egl
+                    .get_proc_address(name)
                     .map(|symbol| symbol as *const c_void)
-                    .unwrap_or(ptr::null())
+                    .unwrap_or(ptr::null());
+                crate::egl_renderer::gl_dedup::wrap(name, real)
             })
         };
         Self {
@@ -316,6 +320,7 @@ impl Drop for GlesEffectTestHarness {
     }
 }
 
+mod gl_call_cost;
 mod support;
 use support::*;
 
