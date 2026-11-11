@@ -486,18 +486,14 @@ impl CompositorState {
                 if !seen_underlay_roots.insert(root_surface_id) {
                     continue;
                 }
-                // A translucent fullscreen owner shows only the desktop
-                // backdrop through it, like Hyprland: other application
-                // windows and Top-layer shell surfaces stay hidden. Drawing
-                // them as underlays made background blur smear their text
-                // behind the owner.
+                // A translucent fullscreen owner shows what is behind it,
+                // other application windows included, through its blur. Top
+                // shell surfaces stack below a raised fullscreen owner, but a
+                // settled fullscreen still hides them.
                 if matches!(
                     self.fullscreen_root_classification(owner_root_surface_id, root_surface_id),
-                    FullscreenRootClassification::CulledByFullscreen(
-                        FullscreenCulledRootReason::LayerBackground
-                            | FullscreenCulledRootReason::LayerBottom
-                            | FullscreenCulledRootReason::GlobalContent
-                    )
+                    FullscreenRootClassification::CulledByFullscreen(reason)
+                        if reason != FullscreenCulledRootReason::LayerTop
                 ) {
                     plan.composition_underlay_roots.push(root_surface_id);
                 }
