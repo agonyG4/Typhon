@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Drives the headless agent workspace: `typhon-agent screenshot /tmp/s.png`,
+# `typhon-agent click 100 200`, `typhon-agent run -- firefox`, `typhon-agent stop`.
+# Any command starts the instance (with Eclipse) when it is not running yet.
+set -euo pipefail
+
+script_dir="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+bin="${TYPHON_AGENT_BIN:-}"
+if [[ -z "$bin" ]]; then
+    bin="$script_dir/../target/release/oblivion-one"
+    # A release build older than the agent workspace: use the dev build.
+    fallback="/mnt/Aether/Desktop/GitHub/Typhon-target/debug/oblivion-one"
+    if ! grep -qa "headless instance did not open" "$bin" 2>/dev/null && [[ -x "$fallback" ]]; then
+        bin="$fallback"
+    fi
+fi
+exec "$bin" agent "$@"

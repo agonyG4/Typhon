@@ -54,6 +54,8 @@ const SETTLE_QUIET_NS: u64 = 150_000_000;
 const SETTLE_MAX_NS: u64 = 2_000_000_000;
 /// Shell launch requests served per loop turn; the rest wait one turn.
 const MAX_SHELL_LAUNCHES_PER_TURN: usize = 8;
+/// Longest a screenshot waits for a freshly started shell's first surface.
+const SHELL_STARTUP_NS: u64 = 10_000_000_000;
 /// How long clients get to exit on SIGTERM before SIGKILL at shutdown.
 const CHILD_GRACE_NS: u64 = 1_500_000_000;
 const CLICK_GAP: Duration = Duration::from_millis(30);
@@ -197,6 +199,7 @@ pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
         next_frame_ns: monotonic_ns(),
         environment,
         children: Vec::new(),
+        shell_startup_deadline_ns: None,
     };
     let shell = options.shell.argv();
 
@@ -213,6 +216,7 @@ pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
                 // The shell and its descendants (launch bridges, Spotlight)
                 // may use the Astrea shell-control protocols.
                 session.server.authorize_astrea_shell_pid(pid);
+                session.shell_startup_deadline_ns = Some(monotonic_ns() + SHELL_STARTUP_NS);
                 println!("headless: shell pid={pid}: {}", argv.join(" "));
             }
             Err(error) => eprintln!("headless: shell did not start: {error}"),
@@ -281,6 +285,10 @@ struct HeadlessSession {
     next_frame_ns: u64,
     environment: AgentEnvironment,
     children: Vec<Child>,
+    /// Set while the shell has not mapped anything yet: a screenshot taken
+    /// right after an auto-start waits for the desktop instead of
+    /// capturing an empty frame.
+    shell_startup_deadline_ns: Option<u64>,
 }
 
 impl HeadlessSession {
@@ -380,11 +388,22 @@ impl HeadlessSession {
     /// (bounded by `SETTLE_MAX_NS`), so a screenshot taken right after input
     /// shows the clients' reaction instead of their previous frame.
     fn settle(&mut self) -> Result<bool, String> {
-        let start = monotonic_ns();
+        let mut start = monotonic_ns();
         let mut signature = scene_signature(self.server.renderable_surfaces());
         let mut quiet_since = start;
         loop {
             let now = monotonic_ns();
+            if let Some(deadline) = self.shell_startup_deadline_ns {
+                if !self.server.renderable_surfaces().is_empty() || now >= deadline {
+                    // The settle budget starts once the desktop exists.
+                    self.shell_startup_deadline_ns = None;
+                    start = now;
+                } else {
+                    self.pump(&[]).map_err(|error| error.to_string())?;
+                    quiet_since = monotonic_ns();
+                    continue;
+                }
+            }
             if now.saturating_sub(quiet_since) >= SETTLE_QUIET_NS {
                 return Ok(true);
             }
@@ -489,6 +508,10 @@ impl HeadlessSession {
                     "pid": pid,
                     "log": self.environment.log().display().to_string(),
                 }))
+            }
+            Request::Shutdown => {
+                SHUTDOWN.store(true, Ordering::SeqCst);
+                Ok(json!({"ok": true}))
             }
             Request::Info => Ok(json!({
                 "ok": true,

@@ -1,10 +1,13 @@
 //! `oblivion-one agent`: client for a running headless instance.
 
 use std::{
+    fs::OpenOptions,
     io::{self, BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
+    os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
-    time::Duration,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -16,11 +19,21 @@ use super::{
 };
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long `start` (and auto-start) waits for a new instance's control
+/// socket; the shell and its first frames come up within this.
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentAction {
-    /// One protocol request, sent to the control socket.
+    /// One protocol request, sent to the control socket. A missing instance
+    /// is started first with default options.
     Send(Value),
+    /// Start the instance (no-op when it already runs) with these extra
+    /// `headless` arguments.
+    Start(Vec<String>),
+    /// Stop the instance and everything running on it.
+    Stop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +115,11 @@ pub fn parse_agent_args(args: &[String]) -> Result<AgentOptions, io::Error> {
             positional::<0>(rest, "info")?;
             AgentAction::Send(json!({"cmd": "info"}))
         }
+        "start" => AgentAction::Start(parse_start(rest)?),
+        "stop" => {
+            positional::<0>(rest, "stop")?;
+            AgentAction::Stop
+        }
         "run" => {
             let command = rest.strip_prefix(&["--".to_string()][..]).unwrap_or(rest);
             if command.is_empty() {
@@ -119,8 +137,31 @@ pub fn parse_agent_args(args: &[String]) -> Result<AgentOptions, io::Error> {
 }
 
 const USAGE: &str = "usage: oblivion-one agent [--socket NAME | --control PATH] \
-<move X Y | click X Y [--button B] [--count N] | button B down|up | scroll DX DY \
+<start [--size WxH] [--shell CMD | --no-shell] | stop | move X Y | click X Y [--button B] [--count N] | button B down|up | scroll DX DY \
 | key COMBO | type TEXT | shortcut NAME | screenshot PATH [--no-settle] | info | run -- CMD ARGS...>";
+
+/// `start` accepts the `headless` options that shape a new instance.
+fn parse_start(rest: &[String]) -> Result<Vec<String>, io::Error> {
+    let mut forwarded = Vec::new();
+    let mut index = 0;
+    while index < rest.len() {
+        let (name, inline) = split_inline(&rest[index]);
+        match name {
+            "--size" | "--shell" => {
+                let value = next_value(rest, &mut index, inline, name)?;
+                if name == "--size" {
+                    super::protocol::parse_size(&value).map_err(invalid)?;
+                }
+                forwarded.push(name.to_string());
+                forwarded.push(value);
+            }
+            "--no-shell" => forwarded.push(name.to_string()),
+            other => return Err(invalid(format!("unknown start option `{other}`"))),
+        }
+        index += 1;
+    }
+    Ok(forwarded)
+}
 
 fn parse_click(rest: &[String]) -> Result<AgentAction, io::Error> {
     let mut positionals = Vec::new();
@@ -192,8 +233,29 @@ fn number(text: &str) -> Result<f64, io::Error> {
 }
 
 pub fn run_agent(options: AgentOptions) -> i32 {
-    let AgentAction::Send(request) = options.action;
-    let result = send_request(&options.socket, options.control, request);
+    let result = control_path(&options).and_then(|path| match options.action {
+        AgentAction::Send(request) => {
+            let stream = match connect(&path) {
+                Some(stream) => stream,
+                None => {
+                    let pid = start_instance(&options.socket, &path, &[])?;
+                    eprintln!("agent: started headless instance pid={pid}");
+                    connect(&path).ok_or("instance started but its control socket is gone")?
+                }
+            };
+            send_request(stream, request)
+        }
+        AgentAction::Start(arguments) => {
+            if connect(&path).is_some() {
+                println!("{}", json!({"ok": true, "started": false, "running": true}));
+                return Ok(true);
+            }
+            let pid = start_instance(&options.socket, &path, &arguments)?;
+            println!("{}", json!({"ok": true, "started": true, "pid": pid}));
+            Ok(true)
+        }
+        AgentAction::Stop => stop_instance(&path),
+    });
     match result {
         Ok(true) => 0,
         Ok(false) => 1,
@@ -204,18 +266,108 @@ pub fn run_agent(options: AgentOptions) -> i32 {
     }
 }
 
-/// Returns the server's `ok` flag.
-fn send_request(socket: &str, control: Option<PathBuf>, request: Value) -> Result<bool, String> {
-    let path = match control {
-        Some(path) => path,
-        None => default_control_path(socket).map_err(|error| error.to_string())?,
+fn control_path(options: &AgentOptions) -> Result<PathBuf, String> {
+    match &options.control {
+        Some(path) => Ok(path.clone()),
+        None => default_control_path(&options.socket).map_err(|error| error.to_string()),
+    }
+}
+
+/// A live instance's control connection, or `None` when nothing listens.
+fn connect(path: &Path) -> Option<UnixStream> {
+    UnixStream::connect(path).ok()
+}
+
+/// Starts `oblivion-one headless` detached in its own session and waits
+/// until it accepts control connections. Returns its pid.
+fn start_instance(socket: &str, control: &Path, arguments: &[String]) -> Result<u32, String> {
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let log_path = control.with_file_name(format!("{socket}.headless.log"));
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|error| format!("cannot open {}: {error}", log_path.display()))?;
+    let log_err = log.try_clone().map_err(|error| error.to_string())?;
+    let mut command = Command::new(executable);
+    command
+        .arg("headless")
+        .arg("--socket")
+        .arg(socket)
+        .arg("--control")
+        .arg(control)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
+    // SAFETY: setsid is async-signal-safe; it detaches the instance from
+    // the caller's terminal and process group so it outlives the caller.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot start headless instance: {error}"))?;
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        if connect(control).is_some() {
+            return Ok(child.id());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "headless instance exited ({status}); see {}",
+                log_path.display()
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "headless instance did not open {} within {}s; see {}",
+                control.display(),
+                START_TIMEOUT.as_secs(),
+                log_path.display()
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Asks the instance to shut down and waits until its control socket is
+/// gone (it removes the socket after its clients exit).
+fn stop_instance(path: &Path) -> Result<bool, String> {
+    let Some(stream) = connect(path) else {
+        println!("{}", json!({"ok": true, "running": false}));
+        return Ok(true);
     };
-    let mut stream = UnixStream::connect(&path).map_err(|error| {
-        format!(
-            "cannot connect to {}: {error} (is `oblivion-one headless` running?)",
-            path.display()
-        )
-    })?;
+    let mut stream = stream;
+    stream
+        .set_read_timeout(Some(RESPONSE_TIMEOUT))
+        .map_err(|error| error.to_string())?;
+    stream
+        .write_all(b"{\"cmd\":\"shutdown\"}\n")
+        .map_err(|error| error.to_string())?;
+    let mut response = String::new();
+    let _ = BufReader::new(stream).read_line(&mut response);
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while path.exists() {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "instance did not stop within {}s",
+                STOP_TIMEOUT.as_secs()
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    println!("{}", json!({"ok": true, "stopped": true}));
+    Ok(true)
+}
+
+/// Sends one request and prints the response. Returns the server's `ok`.
+fn send_request(mut stream: UnixStream, request: Value) -> Result<bool, String> {
     stream
         .set_read_timeout(Some(RESPONSE_TIMEOUT))
         .map_err(|error| error.to_string())?;
@@ -248,8 +400,10 @@ mod tests {
     }
 
     fn send(args: &[&str]) -> Value {
-        let AgentAction::Send(value) = parse_agent_args(&strings(args)).expect("parse").action;
-        value
+        match parse_agent_args(&strings(args)).expect("parse").action {
+            AgentAction::Send(value) => value,
+            other => panic!("expected a request, got {other:?}"),
+        }
     }
 
     #[test]
@@ -279,6 +433,20 @@ mod tests {
             send(&["shortcut", "spotlight_toggle"]),
             json!({"cmd":"shortcut","name":"spotlight_toggle"})
         );
+    }
+
+    #[test]
+    fn headless_agent_start_forwards_instance_options() {
+        let action = |args: &[&str]| parse_agent_args(&strings(args)).expect("parse").action;
+        assert_eq!(action(&["start"]), AgentAction::Start(Vec::new()));
+        assert_eq!(
+            action(&["start", "--size=1280x720", "--no-shell"]),
+            AgentAction::Start(strings(&["--size", "1280x720", "--no-shell"]))
+        );
+        assert_eq!(action(&["stop"]), AgentAction::Stop);
+        assert!(parse_agent_args(&strings(&["start", "--size", "huge"])).is_err());
+        assert!(parse_agent_args(&strings(&["start", "--bogus"])).is_err());
+        assert!(parse_agent_args(&strings(&["stop", "now"])).is_err());
     }
 
     #[test]

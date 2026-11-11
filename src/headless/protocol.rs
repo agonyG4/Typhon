@@ -89,6 +89,8 @@ pub enum Request {
         argv: Vec<String>,
     },
     Info,
+    /// Stop the instance and everything running on it.
+    Shutdown,
 }
 
 fn astrea_shell() -> String {
