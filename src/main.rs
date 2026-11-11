@@ -9,6 +9,7 @@ use std::{
 use std::sync::Mutex;
 
 mod egl_renderer;
+mod headless;
 mod native_output;
 mod pointer_debug;
 mod system_action;
@@ -70,6 +71,8 @@ fn run() -> AppResult<()> {
         CliCommand::Doctor => doctor(),
         CliCommand::Compositor(options) => own_compositor(options),
         CliCommand::Portal(options) => portal(options),
+        CliCommand::Headless(options) => headless::run_headless(options),
+        CliCommand::Agent(options) => std::process::exit(headless::run_agent(options)),
     }
 }
 
@@ -79,6 +82,8 @@ enum CliCommand {
     Doctor,
     Compositor(CompositorCliOptions),
     Portal(PortalCliOptions),
+    Headless(headless::HeadlessOptions),
+    Agent(headless::AgentOptions),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -230,6 +235,8 @@ fn parse_args(args: Vec<String>) -> Result<CliCommand, io::Error> {
         "doctor" => Ok(CliCommand::Doctor),
         "compositor" => parse_compositor_args(&args[1..]).map(CliCommand::Compositor),
         "portal" => parse_portal_args(&args[1..]).map(CliCommand::Portal),
+        "headless" => headless::parse_headless_args(&args[1..]).map(CliCommand::Headless),
+        "agent" => headless::parse_agent_args(&args[1..]).map(CliCommand::Agent),
         other => Err(invalid_input(format!("unknown command `{other}`"))),
     }
 }
@@ -496,12 +503,18 @@ Usage:
   oblivion-one doctor
   oblivion-one compositor [--check] [--socket oblivion-one-0] [-- app args...]
   oblivion-one portal [--check|--install]
+  oblivion-one headless [--socket oblivion-one-agent] [--size 1920x1080] [--control PATH]
+  oblivion-one agent [--socket NAME | --control PATH] <move X Y | click X Y [--button B] [--count N]
+      | button left|right|middle down|up | scroll DX DY | key COMBO | type TEXT
+      | screenshot PATH [--no-settle] | info | run -- CMD ARGS...>
 
 Examples:
   cargo run -- doctor
   cargo run -- compositor --check
   cargo run -- compositor -- kitty --single-instance=no --class TyphonKitty
   cargo run -- compositor -- brave
+  cargo run -- headless --size 1280x720 &
+  cargo run -- agent run -- zenity --info --text hello
 
 Typhon is a native TTY/SDDM Wayland compositor. It acquires the native seat,
 DRM/KMS output, renderer, input devices, and shell from the current session.

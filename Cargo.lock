@@ -916,6 +916,7 @@ dependencies = [
  "libc",
  "libseat",
  "pkg-config",
+ "png",
  "regex",
  "resvg",
  "serde",

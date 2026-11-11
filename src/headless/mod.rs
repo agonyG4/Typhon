@@ -1,0 +1,514 @@
+//! Headless Typhon instance for AI agents: its own Wayland socket, CPU
+//! composition, input injection and PNG screenshots over a Unix control
+//! socket. It never opens DRM/KMS, libseat, libinput, Xwayland or portals.
+
+mod agent;
+mod control;
+mod keys;
+mod protocol;
+mod screenshot;
+
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+    io::{self, Write},
+    os::fd::{AsRawFd, RawFd},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::Duration,
+};
+
+use oblivion_one::{
+    compositor::{KeyboardConfig, OwnCompositorServer, PresentationClock, RenderableSurface},
+    control_snapshots::{KeyboardConfigurationPersistence, KeyboardConfigurationSource},
+};
+use serde_json::{Value, json};
+
+pub use agent::{AgentOptions, parse_agent_args, run_agent};
+
+use control::ControlServer;
+use keys::{KeyCombo, ascii_key, parse_key_combo};
+use protocol::{
+    DEFAULT_SIZE, DEFAULT_SOCKET_NAME, Request, error_response, parse_request, parse_size,
+};
+use screenshot::Screenshotter;
+
+type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+const REFRESH_HZ: u32 = 60;
+const FRAME_INTERVAL_NS: u64 = 1_000_000_000 / REFRESH_HZ as u64;
+/// Frame clock while nothing is mapped: clients still get their first
+/// callbacks, but an empty instance stops waking 60 times a second.
+const IDLE_FRAME_INTERVAL_NS: u64 = 250_000_000;
+/// A screenshot waits for this long without any surface commit...
+const SETTLE_QUIET_NS: u64 = 150_000_000;
+/// ...but never longer than this (animations, video, blinking carets).
+const SETTLE_MAX_NS: u64 = 2_000_000_000;
+const CLICK_GAP: Duration = Duration::from_millis(30);
+const MAX_CLICK_COUNT: u32 = 10;
+
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadlessOptions {
+    pub socket: String,
+    pub size: (u32, u32),
+    pub control: Option<PathBuf>,
+}
+
+impl Default for HeadlessOptions {
+    fn default() -> Self {
+        Self {
+            socket: DEFAULT_SOCKET_NAME.to_string(),
+            size: DEFAULT_SIZE,
+            control: None,
+        }
+    }
+}
+
+pub fn parse_headless_args(args: &[String]) -> Result<HeadlessOptions, io::Error> {
+    let mut options = HeadlessOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        let (name, inline) = split_inline(&args[index]);
+        match name {
+            "--socket" => options.socket = next_value(args, &mut index, inline, name)?,
+            "--size" => {
+                let text = next_value(args, &mut index, inline, name)?;
+                options.size = parse_size(&text).map_err(invalid)?;
+            }
+            "--control" => {
+                options.control = Some(PathBuf::from(next_value(args, &mut index, inline, name)?));
+            }
+            other => return Err(invalid(format!("unknown headless option `{other}`"))),
+        }
+        index += 1;
+    }
+    Ok(options)
+}
+
+pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
+    let control_path = match options.control.clone() {
+        Some(path) => path,
+        None => protocol::default_control_path(&options.socket)?,
+    };
+    let (width, height) = options.size;
+    install_shutdown_handlers();
+
+    let mut server = OwnCompositorServer::bind_cpu_composition(options.socket.clone())?;
+    server.set_output_size(width, height);
+    server.set_output_refresh_hz(REFRESH_HZ);
+    server.set_presentation_clock(PresentationClock::Monotonic);
+    server
+        .initialize_keyboard_state_with_config(
+            KeyboardConfig::default(),
+            KeyboardConfigurationSource::Default,
+            KeyboardConfigurationPersistence::Missing,
+            false,
+        )
+        .map_err(|error| io::Error::other(format!("keyboard init: {error:?}")))?;
+
+    let mut control = ControlServer::bind(&control_path)?;
+    let mut session = HeadlessSession {
+        server,
+        socket: options.socket.clone(),
+        size: options.size,
+        pointer: (0.0, 0.0),
+        screenshots: Screenshotter::default(),
+        next_frame_ns: monotonic_ns(),
+    };
+
+    println!(
+        "headless: WAYLAND_DISPLAY={} control={} size={width}x{height}",
+        options.socket,
+        control_path.display()
+    );
+    io::stdout().flush()?;
+
+    while !SHUTDOWN.load(Ordering::SeqCst) {
+        let ready = session.pump(&control.poll_fds())?;
+        control.service(&ready, &mut |line| session.handle_line(line));
+    }
+    // Dropping `control` removes the control socket file.
+    Ok(())
+}
+
+/// Polls the Wayland fds and the control fds. Returns the fds with events.
+fn poll_ready(
+    server: &OwnCompositorServer,
+    extra_fds: &[RawFd],
+    timeout_ms: libc::c_int,
+) -> io::Result<Vec<RawFd>> {
+    let mut fds = vec![
+        server.listener_fd().as_raw_fd(),
+        server.client_dispatch_fd().as_raw_fd(),
+    ];
+    fds.extend_from_slice(extra_fds);
+    let mut pollfds: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    // SAFETY: `pollfds` is a valid, exclusively borrowed slice for the call.
+    let result = unsafe {
+        libc::poll(
+            pollfds.as_mut_ptr(),
+            pollfds.len() as libc::nfds_t,
+            timeout_ms,
+        )
+    };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+        return Ok(Vec::new());
+    }
+    Ok(pollfds
+        .iter()
+        .filter(|pollfd| pollfd.revents != 0)
+        .map(|pollfd| pollfd.fd)
+        .collect())
+}
+
+struct HeadlessSession {
+    server: OwnCompositorServer,
+    socket: String,
+    size: (u32, u32),
+    pointer: (f64, f64),
+    screenshots: Screenshotter,
+    next_frame_ns: u64,
+}
+
+impl HeadlessSession {
+    /// One loop turn: waits for Wayland work, `extra_fds` or the next frame
+    /// deadline, dispatches clients and runs the software frame clock.
+    /// Returns the ready fds so the caller can serve its own.
+    fn pump(&mut self, extra_fds: &[RawFd]) -> AppResult<Vec<RawFd>> {
+        let now = monotonic_ns();
+        let mut timeout_ns = self.next_frame_ns.saturating_sub(now);
+        if let Some(deadline) = self.server.next_surface_pacing_deadline_ns() {
+            timeout_ns = timeout_ns.min(deadline.saturating_sub(now));
+        }
+        let timeout_ms = timeout_ns.div_ceil(1_000_000).clamp(1, 1_000) as libc::c_int;
+        let ready = poll_ready(&self.server, extra_fds, timeout_ms)?;
+
+        self.server.tick()?;
+        self.server.progress_surface_pacing(monotonic_ns())?;
+
+        let now = monotonic_ns();
+        let mapped = !self.server.renderable_surfaces().is_empty();
+        if now >= self.next_frame_ns {
+            self.server.finish_frame();
+            let interval = if mapped {
+                FRAME_INTERVAL_NS
+            } else {
+                IDLE_FRAME_INTERVAL_NS
+            };
+            self.next_frame_ns = next_frame_after(self.next_frame_ns, now, interval);
+        } else if mapped {
+            // A window mapped during an idle wait: return to the full rate.
+            self.next_frame_ns = self.next_frame_ns.min(now + FRAME_INTERVAL_NS);
+        }
+        Ok(ready)
+    }
+
+    /// Runs the instance until no surface has committed for `SETTLE_QUIET_NS`
+    /// (bounded by `SETTLE_MAX_NS`), so a screenshot taken right after input
+    /// shows the clients' reaction instead of their previous frame.
+    fn settle(&mut self) -> Result<bool, String> {
+        let start = monotonic_ns();
+        let mut signature = scene_signature(self.server.renderable_surfaces());
+        let mut quiet_since = start;
+        loop {
+            let now = monotonic_ns();
+            if now.saturating_sub(quiet_since) >= SETTLE_QUIET_NS {
+                return Ok(true);
+            }
+            if now.saturating_sub(start) >= SETTLE_MAX_NS {
+                return Ok(false);
+            }
+            self.pump(&[]).map_err(|error| error.to_string())?;
+            let next = scene_signature(self.server.renderable_surfaces());
+            if next != signature {
+                signature = next;
+                quiet_since = monotonic_ns();
+            }
+        }
+    }
+
+    fn handle_line(&mut self, line: &str) -> Value {
+        match parse_request(line) {
+            Ok(request) => self.execute(request).unwrap_or_else(error_response),
+            Err(message) => error_response(message),
+        }
+    }
+
+    fn execute(&mut self, request: Request) -> Result<Value, String> {
+        match request {
+            Request::Move { x, y } => {
+                self.move_pointer(x, y);
+                Ok(self.pointer_response())
+            }
+            Request::Button { button, pressed } => {
+                self.server
+                    .send_pointer_button(button.evdev_code(), pressed);
+                Ok(json!({"ok": true}))
+            }
+            Request::Click {
+                x,
+                y,
+                button,
+                count,
+            } => {
+                if count == 0 || count > MAX_CLICK_COUNT {
+                    return Err(format!("count must be between 1 and {MAX_CLICK_COUNT}"));
+                }
+                self.move_pointer(x, y);
+                for index in 0..count {
+                    self.server.send_pointer_button(button.evdev_code(), true);
+                    self.server.send_pointer_button(button.evdev_code(), false);
+                    if index + 1 < count {
+                        thread::sleep(CLICK_GAP);
+                    }
+                }
+                Ok(self.pointer_response())
+            }
+            Request::Scroll { dx, dy } => {
+                self.server.send_pointer_axis(dx, dy);
+                Ok(json!({"ok": true}))
+            }
+            Request::Key { keys } => {
+                let combo = parse_key_combo(&keys)?;
+                self.press_combo(&combo);
+                Ok(json!({"ok": true}))
+            }
+            Request::Type { text } => {
+                self.type_text(&text)?;
+                Ok(json!({"ok": true}))
+            }
+            Request::Screenshot { path, settle } => {
+                let path = Path::new(&path);
+                if !path.is_absolute() {
+                    return Err("screenshot path must be absolute".to_string());
+                }
+                let settled = if settle { self.settle()? } else { true };
+                let (width, height) = self.size;
+                self.screenshots
+                    .capture(&self.server, width, height, path)?;
+                Ok(json!({
+                    "ok": true,
+                    "path": path.display().to_string(),
+                    "width": width,
+                    "height": height,
+                    "settled": settled,
+                }))
+            }
+            Request::Info => Ok(json!({
+                "ok": true,
+                "socket": self.socket,
+                "width": self.size.0,
+                "height": self.size.1,
+                "pointer": {"x": self.pointer.0, "y": self.pointer.1},
+                "surfaces": self.server.renderable_surfaces().len(),
+            })),
+        }
+    }
+
+    fn move_pointer(&mut self, x: f64, y: f64) {
+        let max_x = f64::from(self.size.0.saturating_sub(1));
+        let max_y = f64::from(self.size.1.saturating_sub(1));
+        self.pointer = (x.clamp(0.0, max_x), y.clamp(0.0, max_y));
+        self.server
+            .send_pointer_motion(self.pointer.0, self.pointer.1);
+    }
+
+    fn pointer_response(&self) -> Value {
+        json!({"ok": true, "x": self.pointer.0, "y": self.pointer.1})
+    }
+
+    fn press_combo(&mut self, combo: &KeyCombo) {
+        for &modifier in &combo.modifiers {
+            self.server.send_keyboard_key(modifier, true);
+        }
+        self.server.send_keyboard_key(combo.key, true);
+        self.server.send_keyboard_key(combo.key, false);
+        for &modifier in combo.modifiers.iter().rev() {
+            self.server.send_keyboard_key(modifier, false);
+        }
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<(), String> {
+        // Validate everything first so a bad character types nothing.
+        let mut steps = Vec::with_capacity(text.len());
+        for ch in text.chars() {
+            let step = ascii_key(ch).ok_or_else(|| {
+                format!("cannot type {ch:?}: only printable US-ASCII, tab and newline")
+            })?;
+            steps.push(step);
+        }
+        for (code, shift) in steps {
+            if shift {
+                self.server.send_keyboard_key(keys::KEY_LEFTSHIFT, true);
+            }
+            self.server.send_keyboard_key(code, true);
+            self.server.send_keyboard_key(code, false);
+            if shift {
+                self.server.send_keyboard_key(keys::KEY_LEFTSHIFT, false);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Identity of everything the CPU compositor would draw: a change in any
+/// surface's commit, placement or size changes the signature.
+fn scene_signature(surfaces: &[RenderableSurface]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    surfaces.len().hash(&mut hasher);
+    for surface in surfaces {
+        (
+            surface.surface_id,
+            surface.x,
+            surface.y,
+            surface.width,
+            surface.height,
+            surface.generation,
+            surface.commit_sequence,
+        )
+            .hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Keeps the frame grid when on time; restarts it from `now` after a stall.
+fn next_frame_after(previous: u64, now: u64, interval: u64) -> u64 {
+    if previous + interval > now {
+        previous + interval
+    } else {
+        now + interval
+    }
+}
+
+fn monotonic_ns() -> u64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a valid out-pointer for clock_gettime.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+    (time.tv_sec as u64) * 1_000_000_000 + time.tv_nsec as u64
+}
+
+extern "C" fn on_shutdown_signal(_signal: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+fn install_shutdown_handlers() {
+    let handler = on_shutdown_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: the handler only stores to an AtomicBool, which is async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+/// Splits `--name=value` into (`--name`, Some(`value`)); other args pass through.
+fn split_inline(arg: &str) -> (&str, Option<String>) {
+    match arg.split_once('=') {
+        Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
+        _ => (arg, None),
+    }
+}
+
+/// Takes the option value: inline `=value`, else the next argument.
+/// On return `index` points at the value's last consumed argument.
+fn next_value(
+    args: &[String],
+    index: &mut usize,
+    inline: Option<String>,
+    name: &str,
+) -> Result<String, io::Error> {
+    if let Some(value) = inline {
+        return Ok(value);
+    }
+    *index += 1;
+    args.get(*index)
+        .cloned()
+        .ok_or_else(|| invalid(format!("{name} needs a value")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn headless_args_default_to_agent_socket_and_1080p() {
+        let options = parse_headless_args(&[]).expect("defaults");
+        assert_eq!(options.socket, "oblivion-one-agent");
+        assert_eq!(options.size, (1920, 1080));
+        assert_eq!(options.control, None);
+    }
+
+    #[test]
+    fn headless_args_accept_separate_and_inline_values() {
+        let options = parse_headless_args(&strings(&[
+            "--socket",
+            "test-sock",
+            "--size=1280x720",
+            "--control",
+            "/run/user/1000/x.sock",
+        ]))
+        .expect("options");
+        assert_eq!(options.socket, "test-sock");
+        assert_eq!(options.size, (1280, 720));
+        assert_eq!(
+            options.control,
+            Some(PathBuf::from("/run/user/1000/x.sock"))
+        );
+    }
+
+    #[test]
+    fn headless_args_reject_unknown_and_missing_values() {
+        assert!(parse_headless_args(&strings(&["--bogus"])).is_err());
+        assert!(parse_headless_args(&strings(&["--socket"])).is_err());
+        assert!(parse_headless_args(&strings(&["--size", "wide"])).is_err());
+    }
+
+    #[test]
+    fn headless_split_inline_only_splits_long_flags() {
+        assert_eq!(split_inline("--size=1x2"), ("--size", Some("1x2".into())));
+        assert_eq!(split_inline("a=b"), ("a=b", None));
+    }
+
+    #[test]
+    fn headless_monotonic_clock_advances() {
+        let first = monotonic_ns();
+        let second = monotonic_ns();
+        assert!(second >= first);
+        assert!(first > 0);
+    }
+
+    #[test]
+    fn headless_frame_grid_keeps_phase_and_recovers_from_stalls() {
+        assert_eq!(next_frame_after(100, 105, 10), 110);
+        assert_eq!(next_frame_after(100, 150, 10), 160);
+    }
+
+    #[test]
+    fn headless_frame_interval_is_sixty_hertz() {
+        assert_eq!(FRAME_INTERVAL_NS, 16_666_666);
+    }
+}

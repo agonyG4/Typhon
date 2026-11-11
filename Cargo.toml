@@ -22,6 +22,7 @@ input = { version = "0.10.0", features = ["libinput_1_30"] }
 khronos-egl = { version = "6.0.0", features = ["dynamic"] }
 libseat = { version = "0.2.4", default-features = false }
 libc = "0.2.186"
+png = "0.18"
 resvg = "0.48.1"
 regex = "1.11.1"
 serde = { version = "1.0", features = ["derive"] }
