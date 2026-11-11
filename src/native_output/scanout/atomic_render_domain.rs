@@ -188,13 +188,19 @@ impl AtomicRenderDomainBootstrap {
                         "native output fence initialization failed: {error}"
                     ))
                 })?;
+            crate::egl_renderer::gl_dedup::set_get_current_context(
+                egl.get_proc_address("eglGetCurrentContext")
+                    .map(|symbol| symbol as *const c_void),
+            );
             let gl = unsafe {
                 glow::Context::from_loader_function(|name| {
-                    crate::egl_renderer::gl_call_count::wrap(
+                    let real = egl
+                        .get_proc_address(name)
+                        .map(|symbol| symbol as *const c_void)
+                        .unwrap_or(ptr::null());
+                    crate::egl_renderer::gl_dedup::wrap(
                         name,
-                        egl.get_proc_address(name)
-                            .map(|symbol| symbol as *const c_void)
-                            .unwrap_or(ptr::null()),
+                        crate::egl_renderer::gl_call_count::wrap(name, real),
                     )
                 })
             };

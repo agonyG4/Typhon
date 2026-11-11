@@ -40,6 +40,7 @@ mod egl_support;
 mod frame;
 mod geometry;
 pub(crate) mod gl_call_count;
+pub(crate) mod gl_dedup;
 mod lifecycle;
 pub(crate) mod native_fence;
 mod program;
@@ -274,14 +275,17 @@ impl GlesSceneRenderer {
         partial_repaint_capabilities: EglPartialRepaintCapabilities,
         cursor_image: std::sync::Arc<CompositorCursorImage>,
     ) -> RendererResult<Self> {
+        gl_dedup::set_get_current_context(
+            egl.get_proc_address("eglGetCurrentContext")
+                .map(|symbol| symbol as *const c_void),
+        );
         let gl = unsafe {
             glow::Context::from_loader_function(|name| {
-                gl_call_count::wrap(
-                    name,
-                    egl.get_proc_address(name)
-                        .map(|symbol| symbol as *const c_void)
-                        .unwrap_or(ptr::null()),
-                )
+                let real = egl
+                    .get_proc_address(name)
+                    .map(|symbol| symbol as *const c_void)
+                    .unwrap_or(ptr::null());
+                gl_dedup::wrap(name, gl_call_count::wrap(name, real))
             })
         };
         let program = create_texture_program(&gl)?;
@@ -1022,6 +1026,8 @@ impl GlesSceneRenderer {
         target: EglOutputRenderTarget,
         mut request: EglSceneDrawRequest<'_>,
     ) -> RendererResult<EglFrameOutcome> {
+        // A frame starts from what the driver says, not a remembered program.
+        gl_dedup::reset_thread();
         request.width = target.width;
         request.height = target.height;
         let previous_output_framebuffer = self.scene_state.active_output_framebuffer;
