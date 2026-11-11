@@ -53,6 +53,11 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
+    // The agent workspace has its own argument grammar (`--size`, `--count`,
+    // `run -- CMD`), so it is routed before the global option parser.
+    if args.first().map(String::as_str) == Some("agent") {
+        return run_agent(&args[1..]);
+    }
     let mut json = false;
     let mut instance = None;
     let mut socket = None;
@@ -120,7 +125,7 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|wallpaper ...>"
+                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|wallpaper ...|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
                 );
                 return Ok(0);
             }
@@ -993,6 +998,37 @@ fn parse_timeout(value: &str) -> Result<Duration, AstreactlError> {
         ));
     }
     Ok(duration)
+}
+
+/// `astreactl agent ...` drives the headless agent workspace through the
+/// `oblivion-one agent` client next to this binary (or `OBLIVION_ONE_BINARY`,
+/// or `oblivion-one` on PATH), replacing this process so exit codes, output
+/// and the long-running `view` window behave exactly like the client's.
+fn run_agent(args: &[String]) -> Result<u8, AstreactlError> {
+    use std::os::unix::process::CommandExt;
+
+    let binary = agent_client_binary();
+    let error = std::process::Command::new(&binary)
+        .arg("agent")
+        .args(args)
+        .exec();
+    Err(AstreactlError::Usage(format!(
+        "cannot run {} agent: {error}",
+        binary.display()
+    )))
+}
+
+fn agent_client_binary() -> PathBuf {
+    if let Some(explicit) =
+        std::env::var_os("OBLIVION_ONE_BINARY").filter(|value| !value.is_empty())
+    {
+        return PathBuf::from(explicit);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("oblivion-one")))
+        .filter(|candidate| candidate.is_file())
+        .unwrap_or_else(|| PathBuf::from("oblivion-one"))
 }
 
 fn exit_code(error: &AstreactlError) -> u8 {
