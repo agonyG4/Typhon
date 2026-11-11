@@ -245,12 +245,17 @@ pub(super) fn write_rgba_bytes_to_resource(
 
 pub(super) fn pack_argb_pixels_rgba(pixels: &[u32], output: &mut Vec<u8>) {
     output.resize(pixels.len().saturating_mul(4), 0);
-    for (index, &pixel) in pixels.iter().enumerate() {
-        let base = index * 4;
-        output[base] = ((pixel >> 16) & 0xff) as u8;
-        output[base + 1] = ((pixel >> 8) & 0xff) as u8;
-        output[base + 2] = (pixel & 0xff) as u8;
-        output[base + 3] = ((pixel >> 24) & 0xff) as u8;
+    swizzle_argb_to_rgba(pixels, output);
+}
+
+/// ARGB8888 words to RGBA bytes. Written as whole-word lane math over exact
+/// chunks so the loop has no bounds checks and vectorizes; the old per-byte
+/// indexing cost ~2 ns per pixel, which made SHM uploads a top CPU cost.
+#[inline]
+fn swizzle_argb_to_rgba(pixels: &[u32], output: &mut [u8]) {
+    for (out, &pixel) in output.chunks_exact_mut(4).zip(pixels) {
+        let rgba = (pixel & 0xff00_ff00) | ((pixel >> 16) & 0xff) | ((pixel & 0xff) << 16);
+        out.copy_from_slice(&rgba.to_le_bytes());
     }
 }
 
@@ -286,13 +291,9 @@ fn pack_surface_rect_rgba(
             output.clear();
             return false;
         };
-        for &pixel in row {
-            output[output_index] = ((pixel >> 16) & 0xff) as u8;
-            output[output_index + 1] = ((pixel >> 8) & 0xff) as u8;
-            output[output_index + 2] = (pixel & 0xff) as u8;
-            output[output_index + 3] = ((pixel >> 24) & 0xff) as u8;
-            output_index += 4;
-        }
+        let row_bytes = rect_width * 4;
+        swizzle_argb_to_rgba(row, &mut output[output_index..output_index + row_bytes]);
+        output_index += row_bytes;
     }
     true
 }

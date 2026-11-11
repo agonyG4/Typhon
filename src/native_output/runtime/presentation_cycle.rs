@@ -673,9 +673,14 @@ impl NativeRuntime {
             frame_scheduler.queue_protocol_work(monotonic_now_ns()?);
         }
         let vrr_policy = *vrr_policy;
-        let tearing_policy = oblivion_one::compositor::TearingPolicy::from_environment(
-            std::env::var("OBLIVION_ONE_TEARING").ok().as_deref(),
-        );
+        // Read once: this runs on every presented frame.
+        static TEARING_POLICY: std::sync::OnceLock<oblivion_one::compositor::TearingPolicy> =
+            std::sync::OnceLock::new();
+        let tearing_policy = *TEARING_POLICY.get_or_init(|| {
+            oblivion_one::compositor::TearingPolicy::from_environment(
+                std::env::var("OBLIVION_ONE_TEARING").ok().as_deref(),
+            )
+        });
         let fullscreen_metrics = server.fullscreen_render_plan_metrics();
         let solitary_fullscreen = fullscreen_metrics.solitary_tree_active;
         let surface_async_hint = server

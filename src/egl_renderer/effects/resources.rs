@@ -818,6 +818,11 @@ pub(crate) struct EffectGlResourceCache {
     gl_textures: HashMap<u64, glow::Texture>,
     gl_texture_bytes: HashMap<u64, u64>,
     scratch_fbo: Option<glow::Framebuffer>,
+    /// One framebuffer per effect texture, attached and validated once.
+    /// Re-attaching a different texture to a shared FBO on every pass made
+    /// the NVIDIA driver revalidate it each time (the largest CPU cost of
+    /// blur scenes); a bound-once FBO per target only needs a bind.
+    texture_fbos: HashMap<u64, glow::Framebuffer>,
     lifecycle_composition_fbo: Option<glow::Framebuffer>,
     checkpoint_captures: HashMap<CheckpointCaptureCacheKey, CachedCheckpointCapture>,
     checkpoint_compatibility: Option<CheckpointCacheCompatibility>,
@@ -846,6 +851,7 @@ impl EffectGlResourceCache {
             gl_textures: HashMap::new(),
             gl_texture_bytes: HashMap::new(),
             scratch_fbo: None,
+            texture_fbos: HashMap::new(),
             lifecycle_composition_fbo: None,
             checkpoint_captures: HashMap::new(),
             checkpoint_compatibility: None,
@@ -970,6 +976,9 @@ impl EffectGlResourceCache {
         let Some(gl_texture) = self.gl_textures.remove(&id) else {
             return;
         };
+        if let Some(framebuffer) = self.texture_fbos.remove(&id) {
+            self.delete_effect_framebuffer(gl, framebuffer);
+        }
         unsafe { gl.delete_texture(gl_texture) };
         if let Some(bytes) = self.gl_texture_bytes.remove(&id) {
             crate::gpu_residency::record_gpu_resource_retirement(
@@ -1677,18 +1686,33 @@ impl EffectGlResourceCache {
         texture: &PooledEffectTexture,
         framebuffer_target: u32,
     ) -> Result<glow::Framebuffer, Box<dyn std::error::Error>> {
-        let framebuffer = if let Some(framebuffer) = self.scratch_fbo {
-            framebuffer
-        } else {
-            let framebuffer = unsafe { gl.create_framebuffer().map_err(io::Error::other)? };
-            crate::gpu_residency::record_gpu_resource_allocation(
-                crate::gpu_residency::GpuResourceClass::FramebufferObject,
-                None,
-            );
+        if let Some(&framebuffer) = self.texture_fbos.get(&texture.id) {
+            // The texture keeps its GL object for the pool id's lifetime, so
+            // the attachment made when this FBO was created is still valid.
+            unsafe { gl.bind_framebuffer(framebuffer_target, Some(framebuffer)) };
             self.scratch_fbo = Some(framebuffer);
-            framebuffer
-        };
-        self.attach_render_target_to_framebuffer(gl, texture, framebuffer_target, framebuffer)
+            return Ok(framebuffer);
+        }
+        if self.texture(texture).is_none() {
+            return Err(io::Error::other("effect texture was not realized").into());
+        }
+        let framebuffer = unsafe { gl.create_framebuffer().map_err(io::Error::other)? };
+        crate::gpu_residency::record_gpu_resource_allocation(
+            crate::gpu_residency::GpuResourceClass::FramebufferObject,
+            None,
+        );
+        match self.attach_render_target_to_framebuffer(gl, texture, framebuffer_target, framebuffer)
+        {
+            Ok(framebuffer) => {
+                self.texture_fbos.insert(texture.id, framebuffer);
+                self.scratch_fbo = Some(framebuffer);
+                Ok(framebuffer)
+            }
+            Err(error) => {
+                self.delete_effect_framebuffer(gl, framebuffer);
+                Err(error)
+            }
+        }
     }
 
     fn attach_render_target_to_framebuffer(
@@ -1768,7 +1792,10 @@ impl EffectGlResourceCache {
         for id in texture_ids {
             self.delete_effect_texture(gl, id);
         }
-        if let Some(framebuffer) = self.scratch_fbo.take() {
+        // `scratch_fbo` now only names the last bound per-texture FBO; those
+        // were deleted with their textures above.
+        self.scratch_fbo = None;
+        for (_, framebuffer) in std::mem::take(&mut self.texture_fbos) {
             self.delete_effect_framebuffer(gl, framebuffer);
         }
         if let Some(framebuffer) = self.lifecycle_composition_fbo.take() {

@@ -306,7 +306,11 @@ pub(super) fn direct_candidate_key(
 }
 
 pub(super) fn direct_scanout_debug(message: impl std::fmt::Display) {
-    if std::env::var("TYPHON_DIRECT_SCANOUT_DEBUG").ok().as_deref() == Some("1") {
+    // Called on every direct-scanout evaluation; read the environment once.
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED
+        .get_or_init(|| std::env::var("TYPHON_DIRECT_SCANOUT_DEBUG").ok().as_deref() == Some("1"))
+    {
         eprintln!("direct scanout: {message}");
     }
 }
