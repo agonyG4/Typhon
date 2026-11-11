@@ -260,6 +260,9 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompositorState {
                     commit_context: CapturedSurfaceCommitContext::default(),
                 };
                 state.commit_surface_tree_request(surface_id, commit);
+                // This root commit applied the acked configure and consumed
+                // the child commits held for it.
+                state.release_subsurface_hold(surface_id, "root_commit");
             }
             wl_surface::Request::Destroy => {
                 if !state.validate_surface_destroy(data.surface_id()) {

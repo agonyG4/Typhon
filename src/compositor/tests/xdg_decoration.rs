@@ -1733,3 +1733,64 @@ fn v1_destroy_recreate_keeps_baseline_until_new_configure_commit() {
     drop(client);
     stop_server(commands, server_thread);
 }
+
+#[test]
+fn desynchronized_child_waits_for_root_commit_after_mode_transition_ack() {
+    let (socket_path, commands, server_thread) = start_server();
+    let mut client = MappedDecorationClient::connect(&socket_path, &commands, 2)
+        .expect("connect decoration client");
+    let child = client.compositor.create_surface(&client.queue.handle(), ());
+    let subsurface =
+        client
+            .subcompositor
+            .get_subsurface(&child, &client.surface, &client.queue.handle(), ());
+    subsurface.set_desync();
+    client.commit_surface(&commands).unwrap();
+    commit_test_buffered_surface(&child, &client.shm, &client.queue.handle(), 320, 180).unwrap();
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    let child_width = |commands: &Sender<ServerCommand>| {
+        capture_renderable_surface_snapshot(commands)
+            .iter()
+            .find(|surface| surface.parent_surface_id.is_some())
+            .map(|surface| surface.width)
+    };
+    assert_eq!(child_width(&commands), Some(320));
+
+    let configures_before = client.state.surface_configure_count;
+    client.toplevel.set_fullscreen(None);
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    assert_eq!(client.state.surface_configure_count, configures_before + 1);
+    let fullscreen_serial = *client.state.surface_configure_serials.last().unwrap();
+    client.xdg_surface.ack_configure(fullscreen_serial);
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+
+    // Firefox draws the new mode into its desynchronized child before the
+    // root commits the matching window geometry.
+    commit_test_buffered_surface(&child, &client.shm, &client.queue.handle(), 640, 360).unwrap();
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    assert_eq!(
+        child_width(&commands),
+        Some(320),
+        "the child frame must wait for the root commit that applies the acked mode"
+    );
+
+    client.commit_surface(&commands).unwrap();
+    assert_eq!(
+        child_width(&commands),
+        Some(640),
+        "the root commit applies the held child frame with it"
+    );
+
+    // The hold ended with the root commit: the child is desynchronized again.
+    commit_test_buffered_surface(&child, &client.shm, &client.queue.handle(), 641, 361).unwrap();
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    assert_eq!(child_width(&commands), Some(641));
+    drop(subsurface);
+    drop(client);
+    stop_server(commands, server_thread);
+}

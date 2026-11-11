@@ -53,6 +53,9 @@ pub(in crate::compositor) struct SurfaceTransactionState {
     pub(super) next_surface_tree_transaction_id: u64,
     acquire_commit_ids: AcquireCommitIdAllocator,
     pub(in crate::compositor) metrics: SubsurfaceTransactionMetrics,
+    /// Parents whose subsurfaces are treated as synchronized until the
+    /// parent's next commit, with the time the hold began.
+    held_parents: HashMap<u32, std::time::Instant>,
 }
 
 impl SurfaceTransactionState {
@@ -391,7 +394,9 @@ impl SurfaceTransactionState {
             let Some(role) = self.roles.get(&id) else {
                 return false;
             };
-            if role.requested_mode == SubsurfaceSyncMode::Synchronized {
+            if role.requested_mode == SubsurfaceSyncMode::Synchronized
+                || self.held_parents.contains_key(&role.parent_id)
+            {
                 return true;
             }
             current = self
@@ -400,6 +405,28 @@ impl SurfaceTransactionState {
                 .then_some(role.parent_id);
         }
         false
+    }
+
+    /// Makes every subsurface below `parent_id` behave as synchronized until
+    /// [`Self::release_parent_hold`]. Returns false when it was already held.
+    pub(in crate::compositor) fn hold_parent(&mut self, parent_id: u32) -> bool {
+        if self.held_parents.contains_key(&parent_id) {
+            return false;
+        }
+        self.held_parents
+            .insert(parent_id, std::time::Instant::now());
+        true
+    }
+
+    pub(in crate::compositor) fn release_parent_hold(&mut self, parent_id: u32) -> bool {
+        self.held_parents.remove(&parent_id).is_some()
+    }
+
+    pub(in crate::compositor) fn parent_hold_started_at(
+        &self,
+        parent_id: u32,
+    ) -> Option<std::time::Instant> {
+        self.held_parents.get(&parent_id).copied()
     }
 
     pub(in crate::compositor) fn cache_commit(

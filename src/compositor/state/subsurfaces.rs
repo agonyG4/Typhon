@@ -304,6 +304,93 @@ impl CompositorState {
         );
     }
 
+    /// Holds the subsurfaces of `root_surface_id` as synchronized after it
+    /// acks a mode-transition configure, until its next commit applies that
+    /// ack. Clients such as Firefox draw the new mode into a desynchronized
+    /// subsurface before the root commits its new window geometry; applied
+    /// alone, that frame lands at the old root offset with the old blur
+    /// region for a frame or two.
+    pub(in crate::compositor) fn hold_subsurfaces_until_root_commit(
+        &mut self,
+        root_surface_id: u32,
+    ) {
+        if self
+            .surface_transactions
+            .subsurface_tree_ids(root_surface_id)
+            .len()
+            <= 1
+        {
+            return;
+        }
+        if self.surface_transactions.hold_parent(root_surface_id)
+            && crate::compositor::fullscreen::fullscreen_trace_enabled()
+        {
+            eprintln!(
+                "oblivion-one fullscreen: event=subsurface_hold_begin root_surface_id={root_surface_id}"
+            );
+        }
+    }
+
+    /// Ends the hold from [`Self::hold_subsurfaces_until_root_commit`]. Child
+    /// commits the root's own commit did not consume are applied on their own.
+    pub(in crate::compositor) fn release_subsurface_hold(
+        &mut self,
+        root_surface_id: u32,
+        reason: &str,
+    ) {
+        let Some(started_at) = self
+            .surface_transactions
+            .parent_hold_started_at(root_surface_id)
+        else {
+            return;
+        };
+        let affected_surfaces = self
+            .surface_transactions
+            .subsurface_tree_ids(root_surface_id);
+        let was_effectively_synchronized = affected_surfaces
+            .iter()
+            .map(|surface_id| {
+                (
+                    *surface_id,
+                    self.is_effectively_synchronized_subsurface(*surface_id),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        self.surface_transactions
+            .release_parent_hold(root_surface_id);
+        if crate::compositor::fullscreen::fullscreen_trace_enabled() {
+            eprintln!(
+                "oblivion-one fullscreen: event=subsurface_hold_end root_surface_id={root_surface_id} reason={reason} held_us={}",
+                started_at.elapsed().as_micros()
+            );
+        }
+        self.reclassify_unreachable_synchronized_commits(
+            &affected_surfaces,
+            &was_effectively_synchronized,
+            None,
+        );
+    }
+
+    /// A client that acks without committing its root must not freeze its
+    /// subsurfaces: the hold expires on the next child commit after the limit.
+    fn expire_stale_subsurface_hold(&mut self, surface_id: u32) {
+        const SUBSURFACE_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
+        let mut root_surface_id = surface_id;
+        while let Some(parent_id) = self.surface_transactions.parent(root_surface_id) {
+            root_surface_id = parent_id;
+        }
+        if root_surface_id == surface_id {
+            return;
+        }
+        if self
+            .surface_transactions
+            .parent_hold_started_at(root_surface_id)
+            .is_some_and(|started_at| started_at.elapsed() >= SUBSURFACE_HOLD_LIMIT)
+        {
+            self.release_subsurface_hold(root_surface_id, "expired");
+        }
+    }
+
     fn reclassify_unreachable_synchronized_commits(
         &mut self,
         affected_surfaces: &[u32],
@@ -509,6 +596,7 @@ impl CompositorState {
                 _ => {}
             }
         }
+        self.expire_stale_subsurface_hold(surface_id);
         let synchronized = self.is_effectively_synchronized_subsurface(surface_id);
         let direct_mapping = if synchronized {
             None

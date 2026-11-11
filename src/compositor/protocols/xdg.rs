@@ -809,7 +809,17 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceData> for CompositorState {
                     return;
                 }
                 if let Some(acknowledgement) = acknowledgement {
+                    let mode_transition_acked = state
+                        .toplevel_visual_geometries
+                        .get(&surface_id)
+                        .and_then(|visual| visual.xdg_mode_transition_fence)
+                        .is_some_and(|fence| {
+                            acknowledgement.consumed_configure(fence.configure_serial)
+                        });
                     state.ack_xdg_surface_configure(surface_id, acknowledgement);
+                    if mode_transition_acked {
+                        state.hold_subsurfaces_until_root_commit(surface_id);
+                    }
                 }
             }
             xdg_surface::Request::Destroy => {

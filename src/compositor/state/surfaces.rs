@@ -1442,6 +1442,7 @@ impl CompositorState {
         let resource_known = self.surface_resources.contains_key(&surface_id)
             || self.renderable_surface_index(surface_id).is_some();
         let before = self.renderable_surfaces.len();
+        self.surface_transactions.release_parent_hold(surface_id);
         self.unregister_surface_resource_with_reason(surface_id, reason);
         let removed = before.saturating_sub(self.renderable_surfaces.len());
         if compositor_debug_surface_logging_enabled() {
