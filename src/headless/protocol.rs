@@ -91,6 +91,15 @@ pub enum Request {
     Info,
     /// Stop the instance and everything running on it.
     Shutdown,
+    /// A viewer frame scaled to fit `max_width` x `max_height`, as raw
+    /// XRGB8888 after the JSON line. `since` is the serial the viewer
+    /// already shows; an unchanged scene answers without pixels.
+    Frame {
+        max_width: u32,
+        max_height: u32,
+        #[serde(default)]
+        since: u64,
+    },
 }
 
 fn astrea_shell() -> String {

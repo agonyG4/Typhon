@@ -8,6 +8,7 @@ mod environment;
 mod keys;
 mod protocol;
 mod screenshot;
+mod viewer;
 
 use std::{
     collections::hash_map::DefaultHasher,
@@ -33,7 +34,7 @@ use wayland_server::Resource;
 
 pub use agent::{AgentOptions, parse_agent_args, run_agent};
 
-use control::ControlServer;
+use control::{ControlServer, Reply};
 use environment::AgentEnvironment;
 use keys::{KeyCombo, ascii_key, parse_key_combo};
 use protocol::{
@@ -200,6 +201,7 @@ pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
         environment,
         children: Vec::new(),
         shell_startup_deadline_ns: None,
+        frame_cache: None,
     };
     let shell = options.shell.argv();
 
@@ -289,6 +291,15 @@ struct HeadlessSession {
     /// right after an auto-start waits for the desktop instead of
     /// capturing an empty frame.
     shell_startup_deadline_ns: Option<u64>,
+    frame_cache: Option<FrameCache>,
+}
+
+/// Last viewer frame, reused while nothing visible changed.
+struct FrameCache {
+    signature: u64,
+    serial: u64,
+    size: (u32, u32),
+    bytes: Vec<u8>,
 }
 
 impl HeadlessSession {
@@ -419,11 +430,78 @@ impl HeadlessSession {
         }
     }
 
-    fn handle_line(&mut self, line: &str) -> Value {
+    fn handle_line(&mut self, line: &str) -> Reply {
         match parse_request(line) {
-            Ok(request) => self.execute(request).unwrap_or_else(error_response),
-            Err(message) => error_response(message),
+            Ok(Request::Frame {
+                max_width,
+                max_height,
+                since,
+            }) => self
+                .frame((max_width, max_height), since)
+                .unwrap_or_else(|message| error_response(message).into()),
+            Ok(request) => self.execute(request).unwrap_or_else(error_response).into(),
+            Err(message) => error_response(message).into(),
         }
+    }
+
+    /// A viewer frame. Composition only runs when the scene, the agent
+    /// pointer or the requested size changed since the cached frame.
+    fn frame(&mut self, max: (u32, u32), since: u64) -> Result<Reply, String> {
+        if max.0 == 0
+            || max.1 == 0
+            || max.0 > protocol::MAX_DIMENSION
+            || max.1 > protocol::MAX_DIMENSION
+        {
+            return Err("frame size out of range".to_string());
+        }
+        let size = screenshot::fit_size(self.size, max);
+        let signature = {
+            let mut hasher = DefaultHasher::new();
+            scene_signature(self.server.renderable_surfaces()).hash(&mut hasher);
+            (self.pointer.0.to_bits(), self.pointer.1.to_bits(), size).hash(&mut hasher);
+            hasher.finish()
+        };
+        let cached = self
+            .frame_cache
+            .as_ref()
+            .is_some_and(|cache| cache.signature == signature);
+        if !cached {
+            let source = self
+                .screenshots
+                .compose(&self.server, self.size.0, self.size.1);
+            let mut bytes = screenshot::scale_to_xrgb(source, self.size, size);
+            let scale = f64::from(size.0) / f64::from(self.size.0.max(1));
+            screenshot::draw_cursor(
+                &mut bytes,
+                size,
+                (self.pointer.0 * scale).round() as i64,
+                (self.pointer.1 * scale).round() as i64,
+            );
+            let serial = self
+                .frame_cache
+                .as_ref()
+                .map_or(1, |cache| cache.serial + 1);
+            self.frame_cache = Some(FrameCache {
+                signature,
+                serial,
+                size,
+                bytes,
+            });
+        }
+        let cache = self.frame_cache.as_ref().expect("frame cache filled above");
+        if cache.serial == since {
+            return Ok(json!({"ok": true, "serial": cache.serial, "unchanged": true}).into());
+        }
+        Ok(Reply {
+            value: json!({
+                "ok": true,
+                "serial": cache.serial,
+                "width": cache.size.0,
+                "height": cache.size.1,
+                "bytes": cache.bytes.len(),
+            }),
+            payload: Some(cache.bytes.clone()),
+        })
     }
 
     fn execute(&mut self, request: Request) -> Result<Value, String> {
@@ -513,6 +591,7 @@ impl HeadlessSession {
                 SHUTDOWN.store(true, Ordering::SeqCst);
                 Ok(json!({"ok": true}))
             }
+            Request::Frame { .. } => Err("frame is served by handle_line".to_string()),
             Request::Info => Ok(json!({
                 "ok": true,
                 "socket": self.socket,

@@ -34,6 +34,8 @@ pub enum AgentAction {
     Start(Vec<String>),
     /// Stop the instance and everything running on it.
     Stop,
+    /// Show the workspace live in a window of the caller's session.
+    View,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +122,10 @@ pub fn parse_agent_args(args: &[String]) -> Result<AgentOptions, io::Error> {
             positional::<0>(rest, "stop")?;
             AgentAction::Stop
         }
+        "view" => {
+            positional::<0>(rest, "view")?;
+            AgentAction::View
+        }
         "run" => {
             let command = rest.strip_prefix(&["--".to_string()][..]).unwrap_or(rest);
             if command.is_empty() {
@@ -137,7 +143,7 @@ pub fn parse_agent_args(args: &[String]) -> Result<AgentOptions, io::Error> {
 }
 
 const USAGE: &str = "usage: oblivion-one agent [--socket NAME | --control PATH] \
-<start [--size WxH] [--shell CMD | --no-shell] | stop | move X Y | click X Y [--button B] [--count N] | button B down|up | scroll DX DY \
+<start [--size WxH] [--shell CMD | --no-shell] | stop | view | move X Y | click X Y [--button B] [--count N] | button B down|up | scroll DX DY \
 | key COMBO | type TEXT | shortcut NAME | screenshot PATH [--no-settle] | info | run -- CMD ARGS...>";
 
 /// `start` accepts the `headless` options that shape a new instance.
@@ -255,6 +261,13 @@ pub fn run_agent(options: AgentOptions) -> i32 {
             Ok(true)
         }
         AgentAction::Stop => stop_instance(&path),
+        AgentAction::View => {
+            if connect(&path).is_none() {
+                let pid = start_instance(&options.socket, &path, &[])?;
+                eprintln!("agent: started headless instance pid={pid}");
+            }
+            super::viewer::run_viewer(&path).map(|()| true)
+        }
     });
     match result {
         Ok(true) => 0,
@@ -444,6 +457,7 @@ mod tests {
             AgentAction::Start(strings(&["--size", "1280x720", "--no-shell"]))
         );
         assert_eq!(action(&["stop"]), AgentAction::Stop);
+        assert_eq!(action(&["view"]), AgentAction::View);
         assert!(parse_agent_args(&strings(&["start", "--size", "huge"])).is_err());
         assert!(parse_agent_args(&strings(&["start", "--bogus"])).is_err());
         assert!(parse_agent_args(&strings(&["stop", "now"])).is_err());

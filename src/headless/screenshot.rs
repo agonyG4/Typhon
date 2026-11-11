@@ -21,6 +21,13 @@ impl Screenshotter {
         height: u32,
         path: &Path,
     ) -> Result<(), String> {
+        self.compose(server, width, height);
+        let rgba = argb_to_rgba(&self.frame);
+        write_png(path, width, height, &rgba)
+    }
+
+    /// Composes the current scene and returns its `0xAARRGGBB` pixels.
+    pub fn compose(&mut self, server: &OwnCompositorServer, width: u32, height: u32) -> &[u32] {
         let pixel_count = width as usize * height as usize;
         self.frame.resize(pixel_count, 0);
         let surfaces = server.renderable_surfaces();
@@ -33,8 +40,97 @@ impl Screenshotter {
             surfaces,
             DesktopVisualState::wallpaper_only(),
         );
-        let rgba = argb_to_rgba(&self.frame);
-        write_png(path, width, height, &rgba)
+        &self.frame
+    }
+}
+
+/// Largest size with the source aspect ratio inside `max` (never upscaled).
+pub fn fit_size(source: (u32, u32), max: (u32, u32)) -> (u32, u32) {
+    let (sw, sh) = (source.0.max(1) as u64, source.1.max(1) as u64);
+    let (mw, mh) = (max.0.max(1) as u64, max.1.max(1) as u64);
+    let (w, h) = if mw * sh <= mh * sw {
+        (mw, (mw * sh / sw).max(1))
+    } else {
+        ((mh * sw / sh).max(1), mh)
+    };
+    (w.min(sw) as u32, h.min(sh) as u32)
+}
+
+/// Area-averaged downscale of `0xAARRGGBB` pixels into XRGB8888 bytes
+/// (little-endian, the layout of `wl_shm` `xrgb8888`).
+pub fn scale_to_xrgb(source: &[u32], source_size: (u32, u32), size: (u32, u32)) -> Vec<u8> {
+    let (sw, sh) = (source_size.0 as usize, source_size.1 as usize);
+    let (dw, dh) = (size.0 as usize, size.1 as usize);
+    let mut bytes = Vec::with_capacity(dw * dh * 4);
+    for dy in 0..dh {
+        let y0 = dy * sh / dh;
+        let y1 = ((dy + 1) * sh / dh).max(y0 + 1).min(sh);
+        for dx in 0..dw {
+            let x0 = dx * sw / dw;
+            let x1 = ((dx + 1) * sw / dw).max(x0 + 1).min(sw);
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for y in y0..y1 {
+                for &pixel in &source[y * sw + x0..y * sw + x1] {
+                    r += (pixel >> 16) & 0xff;
+                    g += (pixel >> 8) & 0xff;
+                    b += pixel & 0xff;
+                }
+            }
+            let count = ((y1 - y0) * (x1 - x0)) as u32;
+            bytes.extend_from_slice(&[
+                (b / count) as u8,
+                (g / count) as u8,
+                (r / count) as u8,
+                0xff,
+            ]);
+        }
+    }
+    bytes
+}
+
+/// Agent pointer arrow: `#` outline, `o` fill. Tip at (0, 0).
+const CURSOR: [&str; 19] = [
+    "#",
+    "##",
+    "#o#",
+    "#oo#",
+    "#ooo#",
+    "#oooo#",
+    "#ooooo#",
+    "#oooooo#",
+    "#ooooooo#",
+    "#oooooooo#",
+    "#ooooo#####",
+    "#oo#oo#",
+    "#o# #oo#",
+    "##  #oo#",
+    "#    #oo#",
+    "     #oo#",
+    "      #oo#",
+    "      #oo#",
+    "       ##",
+];
+/// Fill colour of the agent's pointer, distinct from the user's own cursor.
+pub const AGENT_CURSOR_FILL: u32 = 0x00d9_7757;
+const AGENT_CURSOR_OUTLINE: u32 = 0x00ff_ffff;
+
+/// Draws the agent pointer with its tip at (`x`, `y`) into XRGB bytes.
+pub fn draw_cursor(bytes: &mut [u8], size: (u32, u32), x: i64, y: i64) {
+    let (width, height) = (size.0 as i64, size.1 as i64);
+    for (row, line) in CURSOR.iter().enumerate() {
+        for (column, cell) in line.bytes().enumerate() {
+            let colour = match cell {
+                b'#' => AGENT_CURSOR_OUTLINE,
+                b'o' => AGENT_CURSOR_FILL,
+                _ => continue,
+            };
+            let (px, py) = (x + column as i64, y + row as i64);
+            if px < 0 || py < 0 || px >= width || py >= height {
+                continue;
+            }
+            let offset = ((py * width + px) * 4) as usize;
+            bytes[offset..offset + 4].copy_from_slice(&(colour | 0xff00_0000).to_le_bytes());
+        }
     }
 }
 
@@ -72,6 +168,33 @@ pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()
 mod tests {
     use super::*;
     use std::io::BufReader;
+
+    #[test]
+    fn headless_fit_size_keeps_aspect_and_never_upscales() {
+        assert_eq!(fit_size((1920, 1080), (960, 960)), (960, 540));
+        assert_eq!(fit_size((1920, 1080), (800, 300)), (533, 300));
+        assert_eq!(fit_size((1280, 720), (4000, 4000)), (1280, 720));
+    }
+
+    #[test]
+    fn headless_scale_averages_source_blocks() {
+        let source = [0xff00_0000, 0xff00_00ff, 0xff00_0000, 0xff00_00ff];
+        assert_eq!(
+            scale_to_xrgb(&source, (2, 2), (1, 1)),
+            vec![0x7f, 0, 0, 0xff]
+        );
+    }
+
+    #[test]
+    fn headless_cursor_is_clipped_at_the_frame_edge() {
+        let mut bytes = vec![0u8; 4 * 4 * 4];
+        draw_cursor(&mut bytes, (4, 4), 2, 2);
+        assert_eq!(
+            &bytes[(2 * 4 + 2) * 4..(2 * 4 + 2) * 4 + 4],
+            &[0xff, 0xff, 0xff, 0xff]
+        );
+        draw_cursor(&mut bytes, (4, 4), -50, -50);
+    }
 
     #[test]
     fn headless_argb_pixels_convert_to_rgba_bytes() {

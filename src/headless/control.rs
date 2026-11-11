@@ -18,6 +18,22 @@ use super::protocol::{MAX_REQUEST_LINE_BYTES, error_response};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// One response: a JSON line, optionally followed by raw bytes whose length
+/// the JSON announces (`"bytes"`), e.g. a viewer frame.
+pub struct Reply {
+    pub value: serde_json::Value,
+    pub payload: Option<Vec<u8>>,
+}
+
+impl From<serde_json::Value> for Reply {
+    fn from(value: serde_json::Value) -> Self {
+        Self {
+            value,
+            payload: None,
+        }
+    }
+}
+
 struct Client {
     stream: UnixStream,
     buffer: Vec<u8>,
@@ -62,7 +78,7 @@ impl ControlServer {
 
     /// Accepts new clients and serves complete request lines from the ready
     /// clients. `handle` maps one request line to one response value.
-    pub fn service(&mut self, ready: &[RawFd], handle: &mut dyn FnMut(&str) -> serde_json::Value) {
+    pub fn service(&mut self, ready: &[RawFd], handle: &mut dyn FnMut(&str) -> Reply) {
         if ready.contains(&self.listener.as_raw_fd()) {
             self.accept_pending();
         }
@@ -108,11 +124,7 @@ impl ControlServer {
     }
 
     /// Returns `false` when the client must be dropped.
-    fn serve_client(
-        &mut self,
-        index: usize,
-        handle: &mut dyn FnMut(&str) -> serde_json::Value,
-    ) -> bool {
+    fn serve_client(&mut self, index: usize, handle: &mut dyn FnMut(&str) -> Reply) -> bool {
         let client = &mut self.clients[index];
         let mut chunk = [0u8; 4096];
         let read = match client.stream.read(&mut chunk) {
@@ -131,13 +143,18 @@ impl ControlServer {
                 continue;
             }
             let response = if line.len() > MAX_REQUEST_LINE_BYTES {
-                error_response("request line too long")
+                error_response("request line too long").into()
             } else {
                 handle(line)
             };
-            let mut encoded = response.to_string();
+            let mut encoded = response.value.to_string();
             encoded.push('\n');
             if client.stream.write_all(encoded.as_bytes()).is_err() {
+                return false;
+            }
+            if let Some(payload) = response.payload
+                && client.stream.write_all(&payload).is_err()
+            {
                 return false;
             }
         }
