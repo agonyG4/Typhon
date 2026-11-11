@@ -633,6 +633,7 @@ fn pipeline_with_cursor() -> AtomicPipelineProperties {
         crtc_props,
         plane_props,
         cursor_plane: Some(cursor_properties()),
+        primary_scaling: None,
     }
 }
 
@@ -669,6 +670,7 @@ fn explicit_fence_pipeline() -> AtomicPipelineProperties {
         crtc_props: AtomicCrtcProperties::discover(&crtc_properties).unwrap(),
         plane_props: AtomicPlaneProperties::discover(&plane_properties).unwrap(),
         cursor_plane: None,
+        primary_scaling: None,
     }
 }
 
@@ -703,6 +705,7 @@ fn presentation_state_pipeline() -> AtomicPipelineProperties {
         crtc_props,
         plane_props,
         cursor_plane: None,
+        primary_scaling: None,
     }
 }
 
@@ -1128,6 +1131,7 @@ fn discovery() -> AtomicDiscovery {
             crtc_props,
             plane_props,
             cursor_plane: None,
+            primary_scaling: None,
         },
         snapshot: AtomicPipelineSnapshot {
             connector_crtc_id: 0,
@@ -1754,6 +1758,7 @@ fn restore_and_safe_disable_requests_restore_cursor_plane() {
         crtc_props,
         plane_props,
         cursor_plane: Some(cursor_properties()),
+        primary_scaling: None,
     };
     let snapshot = AtomicPipelineSnapshot {
         connector_crtc_id: 12,
@@ -2096,4 +2101,108 @@ fn initial_modeset_with_cursor_includes_cursor_plane_state() {
 
     assert!(request.touches_object_kind(DrmObjectKind::PrimaryPlane));
     assert!(request.touches_object_kind(DrmObjectKind::CursorPlane));
+}
+
+fn mode_1080p() -> drm_sys::drm_mode_modeinfo {
+    drm_sys::drm_mode_modeinfo {
+        clock: 148_352,
+        hdisplay: 1920,
+        hsync_start: 2008,
+        hsync_end: 2052,
+        htotal: 2200,
+        vdisplay: 1080,
+        vsync_start: 1084,
+        vsync_end: 1089,
+        vtotal: 1125,
+        vrefresh: 60,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn primary_scaling_is_absent_for_mode_sized_frames() {
+    assert_eq!(primary_scaling_for_mode(1920, 1080, &mode_1080p()), None);
+    assert_eq!(AtomicPrimaryScaling::new((0, 1440), (1920, 1080)), None);
+    assert_eq!(
+        AtomicPlaneGeometry::for_mode(1920, 1080, &mode_1080p()).unwrap(),
+        AtomicPlaneGeometry::fullscreen(1920, 1080).unwrap()
+    );
+}
+
+#[test]
+fn virtual_resolution_geometry_scales_the_composed_frame_onto_the_mode() {
+    let geometry = AtomicPlaneGeometry::for_mode(2560, 1440, &mode_1080p()).unwrap();
+
+    assert_eq!(geometry.src_w, 2560u64 << 16);
+    assert_eq!(geometry.src_h, 1440u64 << 16);
+    assert_eq!((geometry.crtc_w, geometry.crtc_h), (1920, 1080));
+    let scaling = primary_scaling_for_mode(2560, 1440, &mode_1080p()).unwrap();
+    assert_eq!(scaling.source_size(), (2560, 1440));
+    assert_eq!(scaling.output_size(), (1920, 1080));
+}
+
+#[test]
+fn primary_scaling_maps_positions_to_crtc_space_rounding_to_nearest() {
+    let scaling = AtomicPrimaryScaling::new((2560, 1440), (1920, 1080)).unwrap();
+
+    assert_eq!(scaling.map_position(0, 0), (0, 0));
+    assert_eq!(scaling.map_position(2560, 1440), (1920, 1080));
+    assert_eq!(scaling.map_position(1280, 720), (960, 540));
+    // 3 * 0.75 = 2.25 -> 2; 5 * 0.75 = 3.75 -> 4.
+    assert_eq!(scaling.map_position(3, 5), (2, 4));
+    assert_eq!(scaling.map_position(-4, -8), (-3, -6));
+}
+
+#[test]
+fn scaled_pipeline_places_the_cursor_plane_in_crtc_space_with_unscaled_hotspot() {
+    let pipeline = AtomicPipelineProperties {
+        primary_scaling: AtomicPrimaryScaling::new((2560, 1440), (1920, 1080)),
+        ..pipeline_with_cursor()
+    };
+    let mut cursor = visible_cursor();
+    cursor.x = 1280;
+    cursor.y = 720;
+
+    let assignment = cursor_plane_assignment(&pipeline, Some(&cursor)).unwrap();
+    let AtomicCursorPlaneAssignment::Enabled {
+        crtc_x,
+        crtc_y,
+        crtc_w,
+        crtc_h,
+        pointer_x,
+        pointer_y,
+        ..
+    } = assignment
+    else {
+        panic!("visible cursor must be enabled");
+    };
+    // Pointer 1280,720 -> 960,540 on the CRTC, minus the 5,7 hotspot.
+    assert_eq!((crtc_x, crtc_y), (955, 533));
+    // The image keeps its size; only its placement follows the scaling.
+    assert_eq!((crtc_w, crtc_h), (64, 64));
+    assert_eq!((pointer_x, pointer_y), (1280, 720));
+}
+
+#[test]
+fn runtime_modeset_refuses_a_scaled_pipeline() {
+    let pipeline = AtomicPipelineProperties {
+        primary_scaling: AtomicPrimaryScaling::new((2560, 1440), (1920, 1080)),
+        ..explicit_fence_pipeline()
+    };
+    let io = FakeRuntimeModeBlobIo {
+        next: Cell::new(900),
+        destroyed: Rc::new(std::cell::RefCell::new(Vec::new())),
+    };
+    let error = PreparedAtomicRuntimeModeset::prepare(
+        io,
+        &pipeline,
+        mode_1080p(),
+        1920,
+        1080,
+        FramebufferId::new(7).unwrap(),
+        None,
+    )
+    .err()
+    .expect("a scaled session must not take a runtime modeset");
+    assert_eq!(error.kind, AtomicKmsErrorKind::InvalidGeometry);
 }

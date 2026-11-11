@@ -253,6 +253,21 @@ impl AtomicPlaneGeometry {
         Self::full_source_to_output(width, height, width, height)
     }
 
+    /// Full-frame primary geometry for a composed frame shown on `mode`: the
+    /// identity when the frame is the mode size, display scaling otherwise.
+    pub fn for_mode(
+        width: u32,
+        height: u32,
+        mode: &drm_sys::drm_mode_modeinfo,
+    ) -> Result<Self, AtomicKmsError> {
+        Self::full_source_to_output(
+            width,
+            height,
+            u32::from(mode.hdisplay),
+            u32::from(mode.vdisplay),
+        )
+    }
+
     pub fn full_source_to_output(
         source_width: u32,
         source_height: u32,
@@ -748,6 +763,61 @@ pub struct AtomicPipelineProperties {
     pub crtc_props: AtomicCrtcProperties,
     pub plane_props: AtomicPlaneProperties,
     pub cursor_plane: Option<AtomicCursorPlaneProperties>,
+    /// Display scaling of the primary plane when the composed frame is not
+    /// the mode size (virtual resolution). The cursor plane is placed in CRTC
+    /// coordinates, so its position follows this scaling; its image does not.
+    pub primary_scaling: Option<AtomicPrimaryScaling>,
+}
+
+/// Primary-plane scaling from a composed frame size to the CRTC mode size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtomicPrimaryScaling {
+    source_width: u32,
+    source_height: u32,
+    output_width: u32,
+    output_height: u32,
+}
+
+impl AtomicPrimaryScaling {
+    /// Scaling for a frame of `source` size shown on a mode of `output` size;
+    /// `None` when the sizes match or any dimension is zero.
+    pub fn new(source: (u32, u32), output: (u32, u32)) -> Option<Self> {
+        let scaling = Self {
+            source_width: source.0,
+            source_height: source.1,
+            output_width: output.0,
+            output_height: output.1,
+        };
+        (source != output && source.0 > 0 && source.1 > 0 && output.0 > 0 && output.1 > 0)
+            .then_some(scaling)
+    }
+
+    pub const fn source_size(self) -> (u32, u32) {
+        (self.source_width, self.source_height)
+    }
+
+    pub const fn output_size(self) -> (u32, u32) {
+        (self.output_width, self.output_height)
+    }
+
+    /// Maps a frame-space position into CRTC space, rounding to nearest.
+    pub fn map_position(self, x: i32, y: i32) -> (i32, i32) {
+        (
+            map_axis(x, self.source_width, self.output_width),
+            map_axis(y, self.source_height, self.output_height),
+        )
+    }
+}
+
+fn map_axis(value: i32, source: u32, output: u32) -> i32 {
+    let source = i64::from(source);
+    let scaled = i64::from(value) * i64::from(output);
+    let rounded = if scaled >= 0 {
+        (scaled + source / 2) / source
+    } else {
+        (scaled - source / 2) / source
+    };
+    rounded.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -939,8 +1009,15 @@ pub fn cursor_plane_assignment(
         )
     })?;
     let props = &cursor_plane.property_ids;
-    let plane_origin_x = cursor.x.saturating_sub(cursor.hotspot_x);
-    let plane_origin_y = cursor.y.saturating_sub(cursor.hotspot_y);
+    // The pointer is in composed-frame space; the cursor plane is placed in
+    // CRTC space and shown unscaled, so only its position is mapped.
+    let (crtc_pointer_x, crtc_pointer_y) = pipeline
+        .primary_scaling
+        .map_or((cursor.x, cursor.y), |scaling| {
+            scaling.map_position(cursor.x, cursor.y)
+        });
+    let plane_origin_x = crtc_pointer_x.saturating_sub(cursor.hotspot_x);
+    let plane_origin_y = crtc_pointer_y.saturating_sub(cursor.hotspot_y);
     Ok(AtomicCursorPlaneAssignment::Enabled {
         plane_id: cursor_plane.plane_id().get(),
         framebuffer_id,

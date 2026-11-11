@@ -993,6 +993,11 @@ impl NativeRuntime {
         };
         println!("native output startup mode source: {mode_startup_source:?}");
         let mut target = selection.target;
+        super::virtual_resolution::apply_virtual_resolution_from_env(
+            kms.file(),
+            kms_policy,
+            &mut target,
+        );
         let requested_color_depth = persisted_configuration
             .as_ref()
             .map(|configuration| configuration.color_depth())

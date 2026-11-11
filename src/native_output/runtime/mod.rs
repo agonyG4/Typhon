@@ -189,6 +189,7 @@ mod system_action_io;
 mod termination;
 pub(crate) use termination::format_error_chain;
 mod secondary_hold;
+mod virtual_resolution;
 mod vrr_cadence;
 mod wake_plan;
 mod window_exit_frame;

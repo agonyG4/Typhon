@@ -322,6 +322,16 @@ fn validate_output_configuration_change(
             "runtime mode selection is unavailable for this output backend",
         );
     }
+    // A virtual resolution composes at a size other than the mode; runtime
+    // modesets only drive mode-sized frames, so it is fixed for the session.
+    if current.width != u32::from(current.mode.hdisplay)
+        || current.height != u32::from(current.mode.vdisplay)
+    {
+        return reject(
+            ControlErrorCode::UnsupportedOutputMode,
+            "runtime mode selection is unavailable while a virtual resolution is active",
+        );
+    }
 
     Ok(Some(NativeAppliedOutputConfiguration {
         connector_id: current.connector_id,
@@ -5167,6 +5177,27 @@ mod output_configuration_validation_tests {
     #[test]
     fn exact_current_configuration_is_a_noop() {
         assert!(validate(&args(1), false, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn virtual_resolution_rejects_runtime_mode_and_depth_changes() {
+        let mut virtual_current = current_configuration();
+        virtual_current.width = 2560;
+        virtual_current.height = 1440;
+        let mut depth = args(1);
+        depth.color_depth_bits = Some(10);
+
+        for request in [args(2), depth] {
+            let error =
+                validate_with_depths(&request, virtual_current, false, true, &BOTH_COLOR_DEPTHS)
+                    .unwrap_err();
+            assert_eq!(error.code, ControlErrorCode::UnsupportedOutputMode);
+        }
+        assert!(
+            validate_with_depths(&args(1), virtual_current, false, true, &BOTH_COLOR_DEPTHS)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

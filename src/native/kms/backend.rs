@@ -10,14 +10,14 @@ use super::{
     AtomicCursorPlaneProperties, AtomicCursorPlaneSnapshot, AtomicCursorVisualState,
     AtomicFailureAction, AtomicFailurePhase, AtomicKmsError, AtomicKmsErrorKind,
     AtomicPipelineProperties, AtomicPipelineSnapshot, AtomicPlaneGeometry, AtomicPlaneProperties,
-    AtomicRequest, AtomicSubmission, BlobId, ConnectorId, CrtcId, DrmFormatModifierPair,
-    DrmModeBlobIo, DrmObjectKind, DrmProperty, FramebufferId, KmsBackendKind, KmsPolicy,
-    LegacyKmsBackend, ModeBlob, ModeBlobIo, PageFlipToken, PlaneCandidate, PlaneId, PlaneType,
-    PropertySet, RestorationOutcome, cursor_dimension_from_capability,
-    disable_atomic_client_capability, enable_atomic_client_capability,
-    enable_universal_planes_client_capability, object_properties, parse_in_formats_blob,
-    plane_type_from_value, property_blob, select_cursor_format_modifier, select_cursor_plane,
-    select_primary_plane, submit_atomic,
+    AtomicPrimaryScaling, AtomicRequest, AtomicSubmission, BlobId, ConnectorId, CrtcId,
+    DrmFormatModifierPair, DrmModeBlobIo, DrmObjectKind, DrmProperty, FramebufferId,
+    KmsBackendKind, KmsPolicy, LegacyKmsBackend, ModeBlob, ModeBlobIo, PageFlipToken,
+    PlaneCandidate, PlaneId, PlaneType, PropertySet, RestorationOutcome,
+    cursor_dimension_from_capability, disable_atomic_client_capability,
+    enable_atomic_client_capability, enable_universal_planes_client_capability, object_properties,
+    parse_in_formats_blob, plane_type_from_value, property_blob, select_cursor_format_modifier,
+    select_cursor_plane, select_primary_plane, submit_atomic,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +372,7 @@ impl AtomicDiscovery {
                 crtc_props,
                 plane_props,
                 cursor_plane: cursor_plane.clone(),
+                primary_scaling: None,
             },
             snapshot,
             optional,
@@ -591,8 +592,11 @@ impl<I: ModeBlobIo> PreparedAtomicRuntimeModeset<I> {
         framebuffer: FramebufferId,
         cursor: Option<AtomicCursorVisualState>,
     ) -> Result<Self, AtomicKmsError> {
+        // Runtime modesets keep the session's primary scaling: they only
+        // change the mode under an unchanged composed-frame scaling (none).
         if width == 0
             || height == 0
+            || pipeline.primary_scaling.is_some()
             || u32::from(mode.hdisplay) != width
             || u32::from(mode.vdisplay) != height
         {
@@ -864,10 +868,12 @@ impl DrmAtomicBackend {
         framebuffer: FramebufferId,
         cursor: Option<&AtomicCursorVisualState>,
     ) -> Result<(), AtomicKmsError> {
+        let mut pipeline = discovery.pipeline.clone();
+        pipeline.primary_scaling = primary_scaling_for_mode(width, height, &mode);
         let mode_blob = ModeBlob::create(DrmModeBlobIo::new(fd.as_raw_fd()), &mode)?;
-        let geometry = AtomicPlaneGeometry::fullscreen(width, height)?;
-        let mut request = initial_modeset_request_from_discovery_with_cursor(
-            discovery,
+        let geometry = AtomicPlaneGeometry::for_mode(width, height, &mode)?;
+        let mut request = AtomicRequest::initial_modeset_for_pipeline(
+            &pipeline,
             mode_blob.id(),
             framebuffer,
             geometry,
@@ -959,8 +965,10 @@ impl DrmAtomicBackend {
         initial_in_fence: Option<OwnedFd>,
         cursor: Option<&AtomicCursorVisualState>,
     ) -> Result<Self, AtomicKmsError> {
+        let mut discovery = discovery;
+        discovery.pipeline.primary_scaling = primary_scaling_for_mode(width, height, &mode);
         let mode_blob = ModeBlob::create(DrmModeBlobIo::new(fd.as_raw_fd()), &mode)?;
-        let geometry = AtomicPlaneGeometry::fullscreen(width, height)?;
+        let geometry = AtomicPlaneGeometry::for_mode(width, height, &mode)?;
         let mut request = initial_modeset_request_from_discovery_with_cursor(
             &discovery,
             mode_blob.id(),
@@ -1185,6 +1193,18 @@ impl DrmAtomicBackend {
     pub const fn initial_commit_us(&self) -> u64 {
         self.initial_commit_us
     }
+}
+
+/// Primary-plane scaling for a composed frame of `width`x`height` on `mode`.
+pub fn primary_scaling_for_mode(
+    width: u32,
+    height: u32,
+    mode: &drm_sys::drm_mode_modeinfo,
+) -> Option<AtomicPrimaryScaling> {
+    AtomicPrimaryScaling::new(
+        (width, height),
+        (u32::from(mode.hdisplay), u32::from(mode.vdisplay)),
+    )
 }
 
 pub fn initial_modeset_request_from_discovery(
