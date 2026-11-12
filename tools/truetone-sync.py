@@ -286,6 +286,13 @@ def main() -> int:
     parser.add_argument("--ramp", type=float, default=1.5, help="seconds per transition")
     parser.add_argument("--rate", type=float, default=20.0, help="ramp update rate (Hz)")
     parser.add_argument("--threshold", type=float, default=75.0, help="minimum target change (K)")
+    parser.add_argument(
+        "--lux-floor",
+        type=float,
+        default=10.0,
+        help="below this the monitor dominates what the phone sees: stay neutral",
+    )
+    parser.add_argument("--lux-full", type=float, default=50.0, help="full --strength from this lux up")
     parser.add_argument("--dry-run", action="store_true", help="print instead of applying")
     parser.add_argument("--calibrate", action="store_true", help="measure this monitor's response")
     parser.add_argument("--profile", default="default", help="calibration profile name")
@@ -319,6 +326,11 @@ def main() -> int:
         print(f"calibration: no profile '{args.profile}' (have: {known}); run --calibrate", flush=True)
 
     window: collections.deque[float] = collections.deque(maxlen=4)  # ~1 s of samples
+    lux_window: collections.deque[float] = collections.deque(maxlen=4)
+    # Samples taken while our own transition shows on screen describe the
+    # monitor, not the room (measured: toggling the display 6500 <-> 4500 K
+    # moved the "ambient" reading by 750-1200 K at ~2 lux).
+    ignore_until = 0.0
     current = NEUTRAL_K
     target = NEUTRAL_K
     ramp: tuple[float, float, float] | None = None  # (start K, target K, start time)
@@ -332,16 +344,28 @@ def main() -> int:
             except queue.Empty:
                 event = None
             now = time.monotonic()
-            if event is not None:
-                _lux, cct = event
+            if event is not None and ramp is None and now >= ignore_until:
+                lux, cct = event
                 window.append(cct)
+                lux_window.append(lux)
                 ambient = statistics.median(window)
-                wanted = NEUTRAL_K + args.strength * (ambient - NEUTRAL_K)
-                wanted = min(args.max_k, max(args.min_k, wanted))
+                room_lux = statistics.median(lux_window)
+                # In a dark room the phone mostly sees this monitor, so
+                # adapting to it is a feedback loop: fade strength by lux.
+                span = max(1e-6, args.lux_full - args.lux_floor)
+                light = min(1.0, max(0.0, (room_lux - args.lux_floor) / span))
+                strength = args.strength * light
+                wanted = NEUTRAL_K + strength * (ambient - NEUTRAL_K)
+                wanted = min(args.max_k, max(args.min_k, wanted)) if strength > 0 else NEUTRAL_K
                 if abs(wanted - target) >= args.threshold:
                     target = wanted
                     ramp = (current, target, now)
-                    print(f"ambient {ambient:.0f} K → display {target:.0f} K", flush=True)
+                    window.clear()
+                    print(
+                        f"ambient {ambient:.0f} K @ {room_lux:.0f} lux (strength {strength:.2f})"
+                        f" → display {target:.0f} K",
+                        flush=True,
+                    )
             if ramp is not None:
                 start, goal, began = ramp
                 progress = 1.0 if args.ramp <= 0 else min(1.0, (now - began) / args.ramp)
@@ -350,6 +374,7 @@ def main() -> int:
                 if progress >= 1.0:
                     ramp = None
                     resend_at = now + 0.3
+                    ignore_until = now + 0.5
             elif resend_at is not None and now >= resend_at:
                 # The last set may have landed during an in-flight flip on a
                 # screen that then went static; resend so it reaches KMS.
