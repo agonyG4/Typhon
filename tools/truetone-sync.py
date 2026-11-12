@@ -52,7 +52,11 @@ CALIBRATION_PATH = os.path.join(
     "typhon",
     "truetone-calibration.json",
 )
-CALIBRATION_STEPS = (6500, 6000, 5500, 5000, 4500, 4000, 3500, 3000, 6500)
+# Alternate far-apart targets: the iPhone's CoreBrightness only switches its
+# ambient filter to fast mode on large changes, so a small step (6500 -> 6000)
+# reads as a stale plateau and ends a settle-based step early (measured:
+# 6000 K and 5500 K both read ~6500 K in a monotonic sweep).
+CALIBRATION_STEPS = (6500, 3000, 6000, 3500, 5500, 4000, 5000, 4500, 6500)
 
 
 def read_profiles() -> dict:
