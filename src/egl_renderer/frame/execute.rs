@@ -152,6 +152,9 @@ impl FramePipeline<'_> {
                                         .into());
                                     }
                                 };
+                                // The retained plan skipped passes of the
+                                // optimized graph only.
+                                self.effects.retained_output_plan = None;
                                 let exact_demand = planned
                                     .exact_effect_execution_demand
                                     .as_ref()
@@ -211,6 +214,7 @@ impl FramePipeline<'_> {
                                     .into());
                                 }
                             };
+                            self.effects.retained_output_plan = None;
                             let exact_demand = planned
                                 .exact_effect_execution_demand
                                 .as_ref()
@@ -229,6 +233,13 @@ impl FramePipeline<'_> {
                         }
                     })
                 };
+                if selected_precomputed_consumers > 0 {
+                    super::super::effects::record_shared_backdrop(
+                        precomputed_telemetry.built,
+                        precomputed_telemetry.cache_hit,
+                        precomputed_telemetry.fallback,
+                    );
+                }
                 self.emit_precomputed_window_blur_telemetry(planned, &precomputed_telemetry);
                 match execution_result {
                     Ok(execution_stats) => {
@@ -944,7 +955,11 @@ impl FramePipeline<'_> {
     ) -> RendererResult<()> {
         self.scene
             .establish_scene_state_for_framebuffer(self.gl, self.scene.active_output_framebuffer);
-        let clear_alpha = if self.scene.clear_transparent { 0.0 } else { 1.0 };
+        let clear_alpha = if self.scene.clear_transparent {
+            0.0
+        } else {
+            1.0
+        };
         unsafe { self.gl.clear_color(0.0, 0.0, 0.0, clear_alpha) };
 
         let execution = plan

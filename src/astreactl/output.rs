@@ -191,13 +191,22 @@ pub fn human(result: &AstreactlResult) -> String {
             "Material blur passes: {} (default {})",
             snapshot.passes, snapshot.default_passes,
         ),
-        AstreactlResult::EffectsRetained(snapshot) => format!(
-            "Retained outputs: {}\nGraphs: {}\nHits: {}/{}",
-            if snapshot.enabled { "on" } else { "off" },
-            snapshot.graphs,
-            snapshot.hits,
-            snapshot.candidates,
-        ),
+        AstreactlResult::EffectsRetained(snapshot) => {
+            let mut text = format!(
+                "Retained outputs: {}\nGraphs: {}\nHits: {}/{}",
+                if snapshot.enabled { "on" } else { "off" },
+                snapshot.graphs,
+                snapshot.hits,
+                snapshot.candidates,
+            );
+            if let Some(counters) = &snapshot.pass_counters {
+                text.push_str(&format!(
+                    "\nPass counters: {}",
+                    sanitize_terminal_text(&counters.to_string())
+                ));
+            }
+            text
+        }
         AstreactlResult::Blur(snapshot) => format!(
             "Enabled: {}\nRenderer: {}\nGeneration: {}\nWayland: {}\nXWayland: {}\nAuto fullscreen: {}\nLayer default: {}\nRules: {}/{}\nActive assignments: {}\nSources: client={} wayland_auto={} window_rule={} layer_rule={}\nConfig: {}\nLast error: {}",
             snapshot.enabled,

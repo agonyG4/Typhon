@@ -113,9 +113,16 @@ pub(crate) use replay::replay_capture_region_layout;
 use replay::*;
 mod checkpoint;
 use checkpoint::*;
+mod pass_counters;
 mod retained;
 #[cfg(test)]
 pub(crate) use checkpoint::{checkpoint_causal_stability_plan, checkpoint_update_rects_for_test};
+pub(crate) use pass_counters::{
+    effect_pass_counters_json, record_demotion, record_effect_scene, record_shared_backdrop,
+    sample_demotion, sample_effect_scene,
+};
+#[cfg(test)]
+pub(crate) use retained::retained_output_candidates;
 pub(crate) use retained::{
     RetainedOutputPlan, plan_retained_effect_outputs, retained_effect_output_counters,
     set_retained_effect_outputs_enabled,

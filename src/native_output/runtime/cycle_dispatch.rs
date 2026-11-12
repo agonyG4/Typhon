@@ -1396,6 +1396,7 @@ impl NativeRuntime {
                     "graphs": graphs,
                     "hits": hits,
                     "candidates": candidates,
+                    "passCounters": crate::egl_renderer::effect_pass_counters_json(),
                 }),
             ));
         }

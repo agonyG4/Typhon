@@ -37,6 +37,10 @@ pub(crate) struct RetainedOutputCandidate {
 pub(crate) struct RetainedOutputPlan {
     frame_serial: u64,
     passes: Vec<GraphPassId>,
+    /// Texture ids and sources: the exact fallback graph of a frame that
+    /// also has a shared-backdrop graph differs here even where pass ids
+    /// coincide.
+    textures: Vec<(GraphTextureId, GraphTextureSource)>,
     pub(crate) candidates: Vec<RetainedOutputCandidate>,
 }
 
@@ -196,14 +200,27 @@ pub(crate) fn plan_retained_effect_outputs(
                 })
         });
 
+    use super::pass_counters::record_retained_outcome as outcome;
     for candidate in &mut candidates {
         if !selection.executed_passes.contains(&candidate.composite) {
+            outcome(3);
             continue;
         }
         let Some((_, valid)) = runtime
             .effect_resources
             .retained_effect_output(candidate.instance)
         else {
+            if unchanged(candidate.instance) {
+                outcome(2);
+            } else {
+                outcome(1);
+                super::pass_counters::record_stability_miss(
+                    stability
+                        .instances
+                        .get(&candidate.instance)
+                        .map_or(0, |stability| stability.miss_reasons),
+                );
+            }
             continue;
         };
         candidate.reuse_texture = true;
@@ -216,6 +233,7 @@ pub(crate) fn plan_retained_effect_outputs(
         };
         candidate.hit = composite_required_input(graph, demand, composite)
             .is_some_and(|required| required.subtract(valid).is_empty());
+        outcome(if candidate.hit { 0 } else { 4 });
     }
 
     let hit_instances = candidates
@@ -255,6 +273,7 @@ pub(crate) fn plan_retained_effect_outputs(
     runtime.retained_output_plan = Some(RetainedOutputPlan {
         frame_serial: runtime.effect_resources.checkpoint_frame_serial(),
         passes: graph.passes.iter().map(|pass| pass.id).collect(),
+        textures: graph_texture_sources(graph),
         candidates,
     });
 }
@@ -269,13 +288,39 @@ pub(super) fn retained_output_plan_for_graph(
     let plan = runtime.retained_output_plan.as_ref()?;
     (!runtime.capture_in_progress
         && plan.frame_serial == runtime.effect_resources.checkpoint_frame_serial()
-        && plan.passes.len() == graph.passes.len()
-        && plan
-            .passes
-            .iter()
-            .zip(&graph.passes)
-            .all(|(id, pass)| *id == pass.id))
+        && plan.planned_for(graph))
     .then(|| plan.clone())
+}
+
+impl RetainedOutputPlan {
+    /// Whether this plan was made for `graph`.
+    pub(crate) fn planned_for(&self, graph: &CompiledFrameGraph) -> bool {
+        self.passes.len() == graph.passes.len()
+            && self
+                .passes
+                .iter()
+                .zip(&graph.passes)
+                .all(|(id, pass)| *id == pass.id)
+            && self.textures == graph_texture_sources(graph)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty_for_graph(graph: &CompiledFrameGraph) -> Self {
+        Self {
+            frame_serial: 0,
+            passes: graph.passes.iter().map(|pass| pass.id).collect(),
+            textures: graph_texture_sources(graph),
+            candidates: Vec::new(),
+        }
+    }
+}
+
+fn graph_texture_sources(graph: &CompiledFrameGraph) -> Vec<(GraphTextureId, GraphTextureSource)> {
+    graph
+        .textures
+        .iter()
+        .map(|texture| (texture.id, texture.source))
+        .collect()
 }
 
 static RETAINED_DISABLED: AtomicBool = AtomicBool::new(false);

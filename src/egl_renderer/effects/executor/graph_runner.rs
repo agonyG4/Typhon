@@ -558,6 +558,8 @@ pub(super) fn execute_graph_passes_inner(
         } else {
             Vec::new()
         };
+        super::pass_counters::record_graph_execution();
+        let shared_backdrop_instances = super::pass_counters::shared_backdrop_instances(graph);
         for pass in &graph.passes {
             if !selection.executed_passes.contains(&pass.id) {
                 continue;
@@ -1186,6 +1188,11 @@ pub(super) fn execute_graph_passes_inner(
                     capture_metadata,
                 )
             });
+            super::pass_counters::record_pass(
+                pass.kind,
+                pass.instance,
+                shared_backdrop_instances.contains(&pass.instance),
+            );
             let execute_host_start = pass_timing
                 .filter(|span| span.host_timing_enabled())
                 .map(|_| Instant::now());

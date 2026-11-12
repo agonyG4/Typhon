@@ -553,6 +553,8 @@ pub(crate) struct EffectInstanceCausalStability {
     pub(crate) dependency_outputs_unchanged: bool,
     pub(crate) source_unchanged: bool,
     pub(crate) output_unchanged: bool,
+    /// Why the output is not proven unchanged, as `STABILITY_MISS_*` bits.
+    pub(crate) miss_reasons: u8,
 }
 
 #[derive(Clone, Debug, Default)]

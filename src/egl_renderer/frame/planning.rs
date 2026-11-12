@@ -141,12 +141,62 @@ fn shell_backdrop_validated_scene<'a>(
     let mut validated = scene.clone();
     for instance in &mut validated.instances {
         if is_shell_candidate(instance) && !keeps_shared_backdrop(instance) {
+            demotion_diagnostic(instance, point_start, commands, layers, visual_groups);
             instance.backdrop_reuse = compositor::EffectBackdropReuse::Exact;
             instance.signature =
                 instance.signature.wrapping_mul(0x0000_0100_0000_01b3) ^ 0x5348_454c_4c45_5843;
         }
     }
     std::borrow::Cow::Owned(validated)
+}
+
+/// Records, on a sample of demotions, which commands between the shared
+/// backdrop point and a shell layer touched the layer and cost it the shared
+/// backdrop (`astreactl effects retained`, `lastScene.demotions`).
+fn demotion_diagnostic(
+    instance: &compositor::ResolvedEffectInstance,
+    point_start: Option<usize>,
+    commands: &[super::super::geometry::EglDrawCommand],
+    layers: &[super::super::effects::CaptureLayer],
+    visual_groups: &[Option<compositor::VisualGroupId>],
+) {
+    if !super::super::effects::sample_demotion() {
+        return;
+    }
+    let (anchor_start, _) = super::super::effects::composition_range_with_metadata(
+        commands,
+        layers,
+        visual_groups,
+        instance.anchor,
+        instance.visual_group,
+        instance.anchor_scope,
+    );
+    let bounds = instance.target_bounds;
+    let bounds =
+        super::super::damage::OutputRect::new(bounds.x, bounds.y, bounds.width, bounds.height);
+    let hits = point_start
+        .filter(|start| *start <= anchor_start && anchor_start <= commands.len())
+        .map(|start| {
+            commands[start..anchor_start]
+                .iter()
+                .enumerate()
+                .filter(|(_, command)| command.bounds.intersects_output_rect(bounds))
+                .map(|(index, command)| {
+                    format!(
+                        "#{} {:?} {:?} {:?}",
+                        start + index,
+                        command.layer,
+                        command.visual_group,
+                        command.bounds
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+    super::super::effects::record_demotion(format!(
+        "{:#x} point_start={point_start:?} anchor_start={anchor_start} commands={} hits={hits:?}",
+        instance.id.get(),
+        commands.len()
+    ));
 }
 
 fn surface_draw_diagnostic_identity(surface: &RenderableSurface) -> SurfaceDrawDiagnosticIdentity {
@@ -680,6 +730,26 @@ impl FramePipeline<'_> {
                 &self.scene.capture_layers,
                 &self.scene.capture_visual_groups,
             );
+            if super::super::effects::sample_effect_scene() {
+                super::super::effects::record_effect_scene(
+                    request.effects.shared_backdrop_point.is_some(),
+                    request
+                        .effects
+                        .instances
+                        .iter()
+                        .zip(&effect_scene.instances)
+                        .map(|(requested, validated)| {
+                            format!(
+                                "{:#x} {:?}->{:?} {:?}",
+                                validated.id.get(),
+                                requested.backdrop_reuse,
+                                validated.backdrop_reuse,
+                                validated.target_bounds
+                            )
+                        })
+                        .collect(),
+                );
+            }
             let shell_consumers = shell_backdrop_consumers(&effect_scene);
             let shell_backdrop_static = !shell_consumers.is_empty()
                 && shell_consumers == self.effects.shell_backdrop_consumers
@@ -1062,20 +1132,15 @@ impl FramePipeline<'_> {
         let effect_selection = match (&planned.execution_plan, &planned.effect_execution_demand) {
             (FrameExecutionPlan::EffectGraph(graph), Some(demand)) => {
                 let mut selection = super::super::effects::select_effect_execution(graph, demand);
-                if planned.precomputed_backdrop.is_none() {
-                    super::super::effects::plan_retained_effect_outputs(
-                        self.scene,
-                        self.effects,
-                        graph,
-                        demand,
-                        &mut selection,
-                    );
-                } else {
-                    self.effects.retained_output_plan = None;
-                    self.effects
-                        .effect_resources
-                        .clear_retained_effect_outputs();
-                }
+                // Consumers of a shared backdrop sample it, so they are never
+                // retained candidates; every other blur of the graph still is.
+                super::super::effects::plan_retained_effect_outputs(
+                    self.scene,
+                    self.effects,
+                    graph,
+                    demand,
+                    &mut selection,
+                );
                 debug_assert_eq!(
                     self.scene.capture_metadata_generation,
                     self.scene.scene_command_topology_generation,

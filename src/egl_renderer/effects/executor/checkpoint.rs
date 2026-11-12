@@ -131,7 +131,45 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
                 && previous.frame_demand != EffectFrameDemand::Continuous
         });
         let output_unchanged = source_unchanged && semantic_state_unchanged;
+        let mut miss_reasons = 0;
+        if !output_unchanged {
+            use super::pass_counters::*;
+            let prefix_unchanged = current_composition_boundary
+                .is_some_and(|(draw_end, ..)| common_prefix_end.is_some_and(|end| draw_end <= end));
+            if !ordinary_prefix_unchanged && !prefix_unchanged {
+                let only_content = current_composition_boundary.is_some_and(|(draw_end, ..)| {
+                    cache_baseline
+                        .zip(current_scene)
+                        .is_some_and(|(baseline, current)| {
+                            baseline
+                                .scene
+                                .only_surface_content_changed_before(current, draw_end)
+                        })
+                });
+                miss_reasons |= match (only_content, scene_damage) {
+                    (false, _) => STABILITY_MISS_GEOMETRY,
+                    (true, None) => STABILITY_MISS_NO_DAMAGE,
+                    (true, Some(_)) => STABILITY_MISS_DAMAGE_IN_SAMPLED,
+                };
+            }
+            if !supported_topology {
+                miss_reasons |= STABILITY_MISS_TOPOLOGY;
+            }
+            if !composition_boundary_unchanged {
+                miss_reasons |= STABILITY_MISS_BOUNDARY;
+            }
+            if !capture_owner_unchanged {
+                miss_reasons |= STABILITY_MISS_OWNER;
+            }
+            if !dependency_outputs_unchanged {
+                miss_reasons |= STABILITY_MISS_DEPENDENCY;
+            }
+            if !semantic_state_unchanged {
+                miss_reasons |= STABILITY_MISS_SEMANTIC;
+            }
+        }
         let instance_stability = EffectInstanceCausalStability {
+            miss_reasons,
             ordinary_prefix_unchanged,
             dependency_outputs_unchanged,
             source_unchanged,

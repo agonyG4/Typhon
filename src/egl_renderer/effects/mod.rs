@@ -60,6 +60,8 @@ pub(crate) use executor::prepare_effect_graph_execution;
 #[cfg(test)]
 pub(crate) use executor::replay_capture_region_layout;
 #[cfg(test)]
+pub(crate) use executor::retained_output_candidates;
+#[cfg(test)]
 pub(crate) use executor::{
     DiagnosticTextureCapture, TerminalBoundaryReplay, TerminalBoundaryReplayExecution,
     TerminalDiagnosticStage,
@@ -79,6 +81,10 @@ pub(crate) use executor::{
 };
 #[cfg(test)]
 pub(crate) use executor::{capture_scene_work_preservation, restore_scene_work_preservation};
+pub(crate) use executor::{
+    effect_pass_counters_json, record_demotion, record_effect_scene, record_shared_backdrop,
+    sample_demotion, sample_effect_scene,
+};
 #[cfg(test)]
 pub(crate) use executor::{execute_effect_graph, execute_effect_graph_with_debug_config};
 pub(crate) use executor::{execute_effect_graph_for_lifecycle, select_effect_execution};

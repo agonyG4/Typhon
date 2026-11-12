@@ -417,3 +417,101 @@ fn diagnostic_difference(left: &[u8], right: &[u8]) -> String {
         .count();
     format!("differing_pixels={differing}")
 }
+
+/// With a shell bar on the shared below-windows backdrop, an ordinary window
+/// blur in the same graph is still retained, the shell consumer (which
+/// samples the shared texture) never is, and the plan made for the shared
+/// graph is never applied to the frame's exact fallback graph.
+#[test]
+fn window_blur_stays_retained_beside_a_shared_shell_backdrop() {
+    let output_bounds = EffectRect::new(0, 0, 320, 240).expect("output bounds");
+    let window_group = oblivion_one::compositor::VisualGroupId::new(1).expect("window group");
+    let shell_group = oblivion_one::compositor::VisualGroupId::new(2).expect("shell group");
+    let program = oblivion_one::effects::builtin_background_material_program_with_passes(
+        oblivion_one::material::MaterialConfiguration::default()
+            .effective()
+            .expect("default material validates"),
+        2,
+    );
+    let program_id = program.program.id;
+    let mut registry = oblivion_one::effects::EffectRegistry::empty();
+    registry.insert(program).expect("built-in blur registry");
+    let instance = |id: u64, surface: u32, bounds: EffectRect, group, scope, reuse| {
+        let anchor = oblivion_one::compositor::EffectAnchor::BeforeSurface(surface);
+        oblivion_one::compositor::ResolvedEffectInstance {
+            composite_opacity: None,
+            id: oblivion_one::effects::EffectInstanceId::new(id).expect("non-zero id"),
+            program: program_id,
+            anchor,
+            target_bounds: bounds,
+            region: EffectRegion::from_rect(bounds),
+            parameter_block: oblivion_one::effects::EffectParameterBlock::default(),
+            coverage: None,
+            signature: id,
+            frame_demand: EffectFrameDemand::OnDamage,
+            visual_group: Some(group),
+            anchor_scope: scope,
+            backdrop_reuse: reuse,
+            scene_order: oblivion_one::compositor::EffectSceneOrder::for_anchor(anchor),
+        }
+    };
+    let window_anchor = oblivion_one::compositor::EffectAnchor::BeforeSurface(42);
+    let scene = ResolvedEffectScene::new(
+        1,
+        vec![
+            instance(
+                1,
+                42,
+                EffectRect::new(12, 12, 32, 24).expect("window bounds"),
+                window_group,
+                oblivion_one::compositor::EffectAnchorScope::VisualGroup,
+                oblivion_one::compositor::EffectBackdropReuse::Exact,
+            ),
+            instance(
+                2,
+                43,
+                EffectRect::new(232, 112, 32, 24).expect("shell bounds"),
+                shell_group,
+                oblivion_one::compositor::EffectAnchorScope::Surface,
+                oblivion_one::compositor::EffectBackdropReuse::PrecomputedShellCandidate,
+            ),
+        ],
+    )
+    .with_shared_backdrop_point(Some(oblivion_one::compositor::SharedBackdropPoint {
+        anchor: window_anchor,
+        visual_group: window_group,
+        scene_order: oblivion_one::compositor::EffectSceneOrder::for_anchor(window_anchor),
+    }));
+    let variants = oblivion_one::effects::compile_frame_execution_variants_with_options(
+        &scene,
+        &EffectRegion::from_rect(output_bounds),
+        output_bounds,
+        &registry,
+        oblivion_one::effects::FrameExecutionCompileOptions::default(),
+    )
+    .expect("variants compile");
+    assert!(variants.precomputed_backdrop.is_some());
+    let shared = variants
+        .precomputed_graph
+        .expect("the shell bar compiles a shared-backdrop graph");
+    let oblivion_one::effects::FrameExecutionPlan::EffectGraph(exact) = &variants.exact else {
+        panic!("the exact fallback is an effect graph");
+    };
+
+    let candidates = effects::retained_output_candidates(&shared)
+        .into_iter()
+        .map(|candidate| candidate.instance.get())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        candidates,
+        vec![1],
+        "only the window blur is a retained candidate"
+    );
+
+    let plan = effects::RetainedOutputPlan::empty_for_graph(&shared);
+    assert!(plan.planned_for(&shared));
+    assert!(
+        !plan.planned_for(exact),
+        "a plan for the shared graph must not skip passes of the exact graph"
+    );
+}

@@ -1116,6 +1116,9 @@ pub struct EffectsRetainedSnapshot {
     pub graphs: u64,
     pub hits: u64,
     pub candidates: u64,
+    /// Cumulative executed effect passes; absent from older compositors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_counters: Option<serde_json::Value>,
 }
 
 /// Kawase depth of the builtin material.
