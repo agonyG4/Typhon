@@ -409,7 +409,7 @@ pub(crate) fn prepare_effect_graph_execution<'a>(
         selection,
         debug_config,
         scene_replay_work_mode_override,
-        HashMap::new(),
+        HashMap::default(),
     )
 }
 
@@ -423,7 +423,7 @@ pub(crate) fn prepare_effect_graph_execution_with_external_bindings<'a>(
     selection: &'a EffectExecutionSelection,
     debug_config: EffectDebugConfig,
     scene_replay_work_mode_override: Option<SceneReplayWorkMode>,
-    external_bindings: HashMap<GraphTextureId, GraphTextureBinding>,
+    external_bindings: impl IntoIterator<Item = (GraphTextureId, GraphTextureBinding)>,
 ) -> RendererResult<PreparedEffectGraphExecution<'a>> {
     let graph_pool_residency_before = graph_pool_residency_before(context, graph);
     let compatibility = CheckpointCacheCompatibility {
@@ -512,9 +512,9 @@ pub(crate) fn prepare_lifecycle_effect_graph_execution<'a>(
         scene_baseline_authority: SceneBaselineAuthority::PrecomposedFramebuffer,
         scene_replay_work_mode_override: None,
         targets,
-        textures: HashMap::new(),
+        textures: HashMap::default(),
         checkpoint_cache_admission: CheckpointCacheAdmissionStats::default(),
-        checkpoint_preparations: HashMap::new(),
+        checkpoint_preparations: HashMap::default(),
         graph_scope: None,
         promote_checkpoint_cache: false,
         lifecycle_trace_summary: Some(trace_summary),

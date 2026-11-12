@@ -6,7 +6,8 @@
 //! Scene replay uses a temporary concrete context over authoritative owners;
 //! neither sessions nor contexts own renderer resources or retained visuals.
 
-use std::{collections::HashMap, io, time::Instant};
+use rustc_hash::FxHashMap as HashMap;
+use std::{io, time::Instant};
 
 use glow::HasContext;
 use oblivion_one::effects::{

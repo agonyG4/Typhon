@@ -449,7 +449,7 @@ pub(super) fn ensure_pass_textures(
     renderer: &mut EffectExecutionContext<'_>,
     graph: &CompiledFrameGraph,
     pass: &CompiledRenderPass,
-    textures: &mut std::collections::HashMap<GraphTextureId, GraphTextureBinding>,
+    textures: &mut rustc_hash::FxHashMap<GraphTextureId, GraphTextureBinding>,
     stats: &mut EffectExecutionStats,
 ) -> RendererResult<()> {
     for texture_id in pass.inputs.iter().copied().chain(pass.output) {

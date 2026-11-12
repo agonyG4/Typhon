@@ -4,7 +4,7 @@ use super::*;
 pub(super) fn execute_capture(
     renderer: &mut EffectExecutionContext<'_>,
     graph: &CompiledFrameGraph,
-    textures: &std::collections::HashMap<GraphTextureId, GraphTextureBinding>,
+    textures: &rustc_hash::FxHashMap<GraphTextureId, GraphTextureBinding>,
     pass: &CompiledRenderPass,
     targets: EffectExecutionTargets,
     framebuffer_origin: OutputFramebufferOrigin,

@@ -1,6 +1,7 @@
 #![allow(dead_code)] // The active executor consumes the cache at the effect backend boundary.
 
-use std::{collections::HashMap, io};
+use rustc_hash::FxHashMap as HashMap;
+use std::io;
 
 use glow::HasContext;
 use oblivion_one::effects::{
@@ -225,7 +226,7 @@ impl ShaderProgramCache {
             return Err(ShaderCacheError::InvalidCapacity);
         }
         Ok(Self {
-            entries: HashMap::new(),
+            entries: HashMap::default(),
             capacity,
             peak_entries: 0,
             clock: 0,
@@ -262,7 +263,7 @@ impl ShaderProgramCache {
                 last_used: self.clock,
                 program: None,
                 compile_log: None,
-                uniform_locations: HashMap::new(),
+                uniform_locations: HashMap::default(),
             },
         );
         self.peak_entries = self.peak_entries.max(self.entries.len());
@@ -340,7 +341,7 @@ impl ShaderProgramCache {
                 last_used: self.clock,
                 program: Some(program),
                 compile_log: None,
-                uniform_locations: HashMap::new(),
+                uniform_locations: HashMap::default(),
             },
         );
         self.peak_entries = self.peak_entries.max(self.entries.len());

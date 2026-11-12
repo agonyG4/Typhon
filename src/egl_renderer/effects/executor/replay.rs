@@ -559,9 +559,8 @@ pub(crate) struct EffectInstanceCausalStability {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CheckpointCausalStabilityPlan {
-    pub(crate) captures: std::collections::HashMap<GraphPassId, CheckpointCaptureCausalStability>,
-    pub(crate) instances:
-        std::collections::HashMap<EffectInstanceId, EffectInstanceCausalStability>,
+    pub(crate) captures: rustc_hash::FxHashMap<GraphPassId, CheckpointCaptureCausalStability>,
+    pub(crate) instances: rustc_hash::FxHashMap<EffectInstanceId, EffectInstanceCausalStability>,
 }
 
 #[derive(Debug)]

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use oblivion_one::compositor::VisualGroupId;
 
@@ -47,7 +47,8 @@ pub(in crate::egl_renderer) struct EglCheckpointCommandCausalSnapshot {
 pub(in crate::egl_renderer) struct EglCheckpointSceneCausalSnapshot {
     pub(in crate::egl_renderer) output_size: (u32, u32),
     pub(in crate::egl_renderer) commands: Vec<EglCheckpointCommandCausalSnapshot>,
-    pub(in crate::egl_renderer) presentation_visual_group_owners: HashMap<VisualGroupId, u32>,
+    pub(in crate::egl_renderer) presentation_visual_group_owners:
+        std::collections::HashMap<VisualGroupId, u32>,
 }
 
 impl EglCheckpointSceneCausalSnapshot {
@@ -57,7 +58,7 @@ impl EglCheckpointSceneCausalSnapshot {
         vertices: &[EglTexturedVertex],
         surface_signatures: &[EglSceneSurfaceSignature],
         presentation_opacities: &[f32],
-        presentation_visual_group_owners: &HashMap<VisualGroupId, u32>,
+        presentation_visual_group_owners: &std::collections::HashMap<VisualGroupId, u32>,
     ) -> Self {
         let surface_signatures = surface_signatures
             .iter()

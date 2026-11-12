@@ -43,7 +43,7 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
         .passes
         .iter()
         .map(|pass| (pass.id, pass))
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<rustc_hash::FxHashMap<_, _>>();
 
     for instance in &graph.instances {
         let scene_captures = graph

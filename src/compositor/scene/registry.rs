@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::core::{SceneNodeId, SceneNodeIdAllocator};
 
@@ -95,7 +95,7 @@ impl CanonicalSceneRegistry {
                 return Err(SceneRegistryError::SelfParent);
             }
             let mut cursor = Some(parent);
-            let mut visited = HashSet::new();
+            let mut visited = HashSet::default();
             while let Some(node) = cursor {
                 if node == child {
                     return Err(SceneRegistryError::Cycle);
@@ -141,7 +141,7 @@ impl CanonicalSceneRegistry {
     pub(crate) fn resolve_domain(&self, id: SceneNodeId) -> Option<SceneDomain> {
         let mut current = id;
         let mut fallback = None;
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
 
         loop {
             let metadata = self.nodes.get(&current)?;

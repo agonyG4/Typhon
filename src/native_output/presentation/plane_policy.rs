@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use crate::native_output::OutputTransactionId;
 use oblivion_one::core::OutputId;

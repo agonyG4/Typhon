@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use glow::HasContext;
 use oblivion_one::effects::{
@@ -464,7 +464,7 @@ impl FramePipeline<'_> {
                 selection,
                 *super::super::effects::effect_debug_config(),
                 None,
-                HashMap::new(),
+                HashMap::default(),
             )?
         };
         let composition_target = prepared.composition_target();
@@ -525,7 +525,7 @@ impl FramePipeline<'_> {
             selection,
             debug_config,
             scene_replay_work_mode_override,
-            HashMap::new(),
+            HashMap::default(),
             #[cfg(test)]
             None,
         )
@@ -552,7 +552,7 @@ impl FramePipeline<'_> {
             selection,
             debug_config,
             scene_replay_work_mode_override,
-            HashMap::new(),
+            HashMap::default(),
             #[cfg(test)]
             Some(terminal_replay),
         )
@@ -1279,7 +1279,7 @@ fn build_checkpoint_causal_state(
     capture_layers: &[super::super::effects::CaptureLayer],
     capture_visual_groups: &[Option<oblivion_one::compositor::VisualGroupId>],
 ) -> CheckpointCausalState {
-    let mut effects = HashMap::new();
+    let mut effects = HashMap::default();
     if let Some(graph) = graph {
         let passes_by_id = graph
             .passes

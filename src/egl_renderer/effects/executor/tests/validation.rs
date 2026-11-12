@@ -37,7 +37,7 @@ fn current_frame_validity_guard_rejects_unproduced_input_texels() {
         &graph,
         &pass,
         &execution,
-        &std::collections::HashMap::new(),
+        &rustc_hash::FxHashMap::default(),
     )
     .expect_err("an unproduced input must be rejected before sampling");
     assert!(matches!(

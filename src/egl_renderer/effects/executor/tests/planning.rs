@@ -40,7 +40,7 @@ fn eligible_churning_checkpoint_immediately_followed_by_first_kawase_plans_fusio
     let capture_texture = capture.output.unwrap();
     let mut selection = EffectExecutionSelection::default();
     selection.executed_passes = vec![capture.id, consumer.id];
-    let mut preparations = std::collections::HashMap::new();
+    let mut preparations = rustc_hash::FxHashMap::default();
     preparations.insert(
         capture_texture,
         super::super::super::resources::CheckpointCapturePreparation {

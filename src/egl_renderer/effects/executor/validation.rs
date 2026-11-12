@@ -42,7 +42,7 @@ pub(super) fn validate_effect_pass_resources(
     renderer: &EffectExecutionContext<'_>,
     graph: &CompiledFrameGraph,
     pass: &CompiledRenderPass,
-    textures: &std::collections::HashMap<GraphTextureId, GraphTextureBinding>,
+    textures: &rustc_hash::FxHashMap<GraphTextureId, GraphTextureBinding>,
     execution_damage: &EffectRegion,
     framebuffer_origin: OutputFramebufferOrigin,
 ) -> Result<(), EffectExecutionInvariantError> {
@@ -157,7 +157,7 @@ pub(super) fn validate_current_frame_input_regions(
     graph: &CompiledFrameGraph,
     pass: &CompiledRenderPass,
     execution_damage: &EffectRegion,
-    valid_regions: &std::collections::HashMap<GraphTextureId, EffectRegion>,
+    valid_regions: &rustc_hash::FxHashMap<GraphTextureId, EffectRegion>,
 ) -> Result<(), EffectExecutionInvariantError> {
     let output = pass
         .output

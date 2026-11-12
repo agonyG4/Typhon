@@ -165,7 +165,7 @@ fn fusion_test_plan(
         executed_passes: selected_passes,
         ..EffectExecutionSelection::default()
     };
-    let preparations = HashMap::from([(capture_texture, preparation)]);
+    let preparations = HashMap::from_iter([(capture_texture, preparation)]);
     plan_capture_downsample_fusions(
         graph,
         &selection,

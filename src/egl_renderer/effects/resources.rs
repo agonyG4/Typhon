@@ -1,5 +1,6 @@
+use rustc_hash::FxHashMap as HashMap;
 use std::{
-    collections::{HashMap, VecDeque, hash_map::Entry},
+    collections::{VecDeque, hash_map::Entry},
     io,
     ops::Deref,
 };
@@ -623,7 +624,7 @@ impl EffectResourcePool {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .max(1);
         Ok(Self {
-            textures: HashMap::new(),
+            textures: HashMap::default(),
             current_bytes: 0,
             peak_bytes: 0,
             budget_bytes,
@@ -843,16 +844,16 @@ impl EffectGlResourceCache {
         Ok(Self {
             pool: EffectResourcePool::with_budget(config.hard_budget_bytes)?,
             checkpoint_cache_budget_bytes: config.checkpoint_cache_budget_bytes,
-            gl_textures: HashMap::new(),
-            gl_texture_bytes: HashMap::new(),
+            gl_textures: HashMap::default(),
+            gl_texture_bytes: HashMap::default(),
             scratch_fbo: None,
             lifecycle_composition_fbo: None,
-            checkpoint_captures: HashMap::new(),
+            checkpoint_captures: HashMap::default(),
             checkpoint_compatibility: None,
             checkpoint_frame_serial: 0,
             checkpoint_causal_baseline: None,
             precomputed_backdrop: None,
-            retained_outputs: HashMap::new(),
+            retained_outputs: HashMap::default(),
             scratch_residency_publisher: None,
         })
     }
@@ -1000,7 +1001,7 @@ impl EffectGlResourceCache {
         gl: &glow::Context,
         graph: &CompiledFrameGraph,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut live = HashMap::new();
+        let mut live = HashMap::default();
         for pass in &graph.passes {
             for texture_id in pass.inputs.iter().copied().chain(pass.output) {
                 if graph_texture_is_output(graph, texture_id) || live.contains_key(&texture_id) {
@@ -1110,7 +1111,7 @@ impl EffectGlResourceCache {
             .checkpoint_captures
             .keys()
             .map(CheckpointCaptureCacheKey::family)
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<rustc_hash::FxHashSet<_>>();
         let identity_churn_keys = candidates
             .iter()
             .take(candidates_considered)
@@ -1119,7 +1120,7 @@ impl EffectGlResourceCache {
                     && resident_families.contains(&key.family()))
                 .then_some(key.clone())
             })
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<rustc_hash::FxHashSet<_>>();
         self.retain_checkpoint_captures(
             candidates
                 .iter()
@@ -1182,8 +1183,8 @@ impl EffectGlResourceCache {
 
         let Some(graph_peak_bytes) = graph_peak_bytes else {
             return PreparedCheckpointCaptures {
-                bindings: HashMap::new(),
-                preparations: HashMap::new(),
+                bindings: HashMap::default(),
+                preparations: HashMap::default(),
                 admission,
             };
         };
@@ -1191,15 +1192,15 @@ impl EffectGlResourceCache {
         if base_checked_out_bytes.saturating_add(graph_peak_bytes) > self.pool.budget_bytes() {
             admission.skipped_graph_pressure = candidates_considered;
             return PreparedCheckpointCaptures {
-                bindings: HashMap::new(),
-                preparations: HashMap::new(),
+                bindings: HashMap::default(),
+                preparations: HashMap::default(),
                 admission,
             };
         }
 
         let mut checkpoint_cache_bytes = checkpoint_cache_bytes;
-        let mut bindings = HashMap::new();
-        let mut preparations = HashMap::new();
+        let mut bindings = HashMap::default();
+        let mut preparations = HashMap::default();
         for (key, plan) in candidates.iter().take(candidates_considered) {
             let was_resident = self.checkpoint_captures.contains_key(key);
             let mut newly_admitted = false;
@@ -1312,9 +1313,7 @@ impl EffectGlResourceCache {
         &mut self,
         live_keys: impl IntoIterator<Item = &'a CheckpointCaptureCacheKey>,
     ) {
-        let live_keys = live_keys
-            .into_iter()
-            .collect::<std::collections::HashSet<_>>();
+        let live_keys = live_keys.into_iter().collect::<rustc_hash::FxHashSet<_>>();
         let stale_keys = self
             .checkpoint_captures
             .keys()
@@ -1541,7 +1540,7 @@ impl EffectGlResourceCache {
         gl: &glow::Context,
         graph: &CompiledFrameGraph,
     ) -> Result<HashMap<GraphTextureId, GraphTextureBinding>, Box<dyn std::error::Error>> {
-        let mut checked_out = HashMap::new();
+        let mut checked_out = HashMap::default();
         for texture in &graph.textures {
             if matches!(
                 texture.source,
@@ -3288,7 +3287,7 @@ mod tests {
         let persistent = cache.checkpoint_captures[&cache_key].texture.clone();
         let texture_id = persistent.id;
         let graph_texture = GraphTextureId::new(7).unwrap();
-        let borrowed = HashMap::from([(
+        let borrowed = HashMap::from_iter([(
             graph_texture,
             GraphTextureBinding::checkpoint_cache(persistent),
         )]);
@@ -3378,7 +3377,10 @@ mod tests {
         assert!(alias.clone().into_transient().is_none());
 
         cache
-            .release_graph(HashMap::from([(GraphTextureId::new(9).unwrap(), alias)]))
+            .release_graph(HashMap::from_iter([(
+                GraphTextureId::new(9).unwrap(),
+                alias,
+            )]))
             .unwrap();
         assert!(cache.pool.is_checked_out(owner_id));
         assert_eq!(cache.pool.checked_out_bytes(), 16_u64 * 12 * 4);

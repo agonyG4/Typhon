@@ -286,7 +286,7 @@ impl CompositorState {
         if let Some(owners) = presentation_owner_root_surface_ids {
             debug_assert_eq!(surfaces.len(), owners.len());
         }
-        let mut seen_window_groups = std::collections::HashSet::new();
+        let mut seen_window_groups = rustc_hash::FxHashSet::default();
         let windows = surfaces
             .iter()
             .enumerate()

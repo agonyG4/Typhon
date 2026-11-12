@@ -1,4 +1,5 @@
-use std::{collections::HashMap, ffi::OsStr, sync::OnceLock};
+use rustc_hash::FxHashMap as HashMap;
+use std::{ffi::OsStr, sync::OnceLock};
 
 #[cfg(test)]
 use std::cell::RefCell;
@@ -1590,7 +1591,7 @@ mod tests {
             final_damage: EffectRegion::empty(),
             stats: RenderGraphCompileStats::default(),
         };
-        let resources = HashMap::new();
+        let resources = HashMap::default();
 
         let output_line = graph_texture_trace(&graph, output_id, &resources).unwrap();
         let capture_line = graph_texture_trace(&graph, capture_id, &resources).unwrap();

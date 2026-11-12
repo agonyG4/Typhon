@@ -36,14 +36,14 @@ pub(crate) struct TerminalBoundaryReplayExecution {
     #[cfg(test)]
     pub(crate) mode: TerminalBoundaryReplay,
     #[cfg(test)]
-    pub(crate) capture_passes: std::collections::HashSet<GraphPassId>,
+    pub(crate) capture_passes: rustc_hash::FxHashSet<GraphPassId>,
     #[cfg(test)]
-    pub(crate) probe_passes: std::collections::HashSet<GraphPassId>,
+    pub(crate) probe_passes: rustc_hash::FxHashSet<GraphPassId>,
     #[cfg(test)]
-    pub(crate) captures: std::collections::HashMap<GraphPassId, DiagnosticTextureCapture>,
+    pub(crate) captures: rustc_hash::FxHashMap<GraphPassId, DiagnosticTextureCapture>,
     #[cfg(test)]
     pub(crate) stage_probes:
-        std::collections::HashMap<(GraphPassId, TerminalDiagnosticStage), DiagnosticTextureCapture>,
+        rustc_hash::FxHashMap<(GraphPassId, TerminalDiagnosticStage), DiagnosticTextureCapture>,
 }
 
 #[cfg(test)]
@@ -57,8 +57,8 @@ impl TerminalBoundaryReplayExecution {
             mode,
             capture_passes: capture_passes.into_iter().collect(),
             probe_passes: probe_passes.into_iter().collect(),
-            captures: std::collections::HashMap::new(),
-            stage_probes: std::collections::HashMap::new(),
+            captures: rustc_hash::FxHashMap::default(),
+            stage_probes: rustc_hash::FxHashMap::default(),
         }
     }
 }
@@ -190,7 +190,7 @@ fn crop_full_output_capture(
 fn capture_terminal_stage_probe(
     renderer: &mut EffectExecutionContext<'_>,
     graph: &CompiledFrameGraph,
-    textures: &mut std::collections::HashMap<GraphTextureId, GraphTextureBinding>,
+    textures: &mut rustc_hash::FxHashMap<GraphTextureId, GraphTextureBinding>,
     pass: &CompiledRenderPass,
     targets: EffectExecutionTargets,
     framebuffer_origin: OutputFramebufferOrigin,
@@ -286,8 +286,8 @@ fn capture_terminal_stage_probe(
 fn retain_composite_input(
     renderer: &mut EffectExecutionContext<'_>,
     candidate: &super::retained::RetainedOutputCandidate,
-    textures: &mut std::collections::HashMap<GraphTextureId, GraphTextureBinding>,
-    produced: &mut std::collections::HashMap<GraphTextureId, EffectRegion>,
+    textures: &mut rustc_hash::FxHashMap<GraphTextureId, GraphTextureBinding>,
+    produced: &mut rustc_hash::FxHashMap<GraphTextureId, EffectRegion>,
 ) -> RendererResult<()> {
     let Some(binding) = textures.remove(&candidate.texture) else {
         return Ok(());
@@ -418,7 +418,7 @@ pub(super) fn final_output_spill_work(
 pub(super) fn execute_graph_passes_inner(
     renderer: &mut EffectExecutionContext<'_>,
     graph: &CompiledFrameGraph,
-    textures: &mut std::collections::HashMap<GraphTextureId, GraphTextureBinding>,
+    textures: &mut rustc_hash::FxHashMap<GraphTextureId, GraphTextureBinding>,
     targets: EffectExecutionTargets,
     framebuffer_origin: OutputFramebufferOrigin,
     repaint_plan: Option<&crate::egl_renderer::damage::RepaintPlan>,
@@ -442,9 +442,9 @@ pub(super) fn execute_graph_passes_inner(
     #[cfg(any(debug_assertions, test))]
     // Validity belongs to this graph execution and logical texture ID. A
     // pooled physical allocation never carries validity into this map.
-    let mut valid_regions = std::collections::HashMap::<GraphTextureId, EffectRegion>::new();
+    let mut valid_regions = rustc_hash::FxHashMap::<GraphTextureId, EffectRegion>::default();
     let retained_plan = retained_output_plan_for_graph(renderer.runtime, graph);
-    let mut retained_produced = std::collections::HashMap::<GraphTextureId, EffectRegion>::new();
+    let mut retained_produced = rustc_hash::FxHashMap::<GraphTextureId, EffectRegion>::default();
     if let Some(plan) = retained_plan.as_ref() {
         retained_trace(plan, renderer.runtime);
         for candidate in plan
@@ -507,7 +507,7 @@ pub(super) fn execute_graph_passes_inner(
     );
     let mut scene_valid_region = initial_scene_valid_region(scene_baseline_authority, &scene_work);
     let mut effect_valid_regions =
-        std::collections::HashMap::<oblivion_one::effects::EffectInstanceId, EffectRegion>::new();
+        rustc_hash::FxHashMap::<oblivion_one::effects::EffectInstanceId, EffectRegion>::default();
     // Final output outside the repaint is restored too: the scene above the
     // anchor is replayed only inside the repaint, so a composite there would
     // leave the backdrop without the surfaces above it on screen.

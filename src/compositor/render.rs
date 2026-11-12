@@ -554,12 +554,15 @@ pub fn visual_stack_groups(
     popup_surface_ids: &[u32],
 ) -> Vec<VisualStackGroup> {
     let root_indices = surface_root_indices(surfaces);
-    let popup_surface_ids = popup_surface_ids.iter().copied().collect::<HashSet<_>>();
+    let popup_surface_ids = popup_surface_ids
+        .iter()
+        .copied()
+        .collect::<rustc_hash::FxHashSet<_>>();
     let index_by_id = surfaces
         .iter()
         .enumerate()
         .map(|(index, surface)| (surface.surface_id, index))
-        .collect::<HashMap<_, _>>();
+        .collect::<rustc_hash::FxHashMap<_, _>>();
     let visual_roots = surfaces
         .iter()
         .enumerate()
@@ -573,28 +576,21 @@ pub fn visual_stack_groups(
             )
         })
         .collect::<Vec<_>>();
+    // Roots are surface indices, so groups are gathered by index.
     let mut group_roots = Vec::new();
-    let mut seen_group_roots = HashSet::new();
-    for root_index in visual_roots.iter().copied() {
-        if seen_group_roots.insert(root_index) {
+    let mut surface_indices_by_root = vec![Vec::new(); surfaces.len()];
+    for (index, root_index) in visual_roots.iter().copied().enumerate() {
+        if surface_indices_by_root[root_index].is_empty() {
             group_roots.push(root_index);
         }
-    }
-    let mut surface_indices_by_root = HashMap::<usize, Vec<usize>>::new();
-    for (index, root_index) in visual_roots.iter().copied().enumerate() {
-        surface_indices_by_root
-            .entry(root_index)
-            .or_default()
-            .push(index);
+        surface_indices_by_root[root_index].push(index);
     }
     group_roots
         .into_iter()
         .map(|root_index| VisualStackGroup {
             root_surface_id: surfaces[root_index].surface_id,
             root_surface_index: root_index,
-            surface_indices: surface_indices_by_root
-                .remove(&root_index)
-                .unwrap_or_default(),
+            surface_indices: std::mem::take(&mut surface_indices_by_root[root_index]),
             popup: popup_surface_ids.contains(&surfaces[root_index].surface_id),
         })
         .collect()
@@ -625,7 +621,7 @@ fn window_visual_stack_order_with_popups(
         .iter()
         .enumerate()
         .map(|(index, decoration)| (decoration.root_surface_id, index))
-        .collect::<HashMap<_, _>>();
+        .collect::<rustc_hash::FxHashMap<_, _>>();
     visual_stack_groups(surfaces, popup_surface_ids)
         .into_iter()
         .map(|visual| WindowVisualGroup {
@@ -640,18 +636,15 @@ fn window_visual_stack_order_with_popups(
 fn visual_group_root_index(
     index: usize,
     surfaces: &[RenderableSurface],
-    index_by_id: &HashMap<u32, usize>,
+    index_by_id: &rustc_hash::FxHashMap<u32, usize>,
     root_indices: &[usize],
-    popup_surface_ids: &HashSet<u32>,
+    popup_surface_ids: &rustc_hash::FxHashSet<u32>,
 ) -> usize {
     let mut current = index;
-    let mut visited = HashSet::new();
-    loop {
+    // A parent chain longer than the surface count has a cycle.
+    for _ in 0..=surfaces.len() {
         if popup_surface_ids.contains(&surfaces[current].surface_id) {
             return current;
-        }
-        if !visited.insert(current) {
-            break;
         }
         let placement = surfaces[current]
             .render_placement
@@ -3191,7 +3184,7 @@ pub fn surface_origins(surfaces: &[RenderableSurface]) -> Vec<(i32, i32)> {
             .collect();
     }
 
-    let index_by_id: HashMap<u32, usize> = surfaces
+    let index_by_id: rustc_hash::FxHashMap<u32, usize> = surfaces
         .iter()
         .enumerate()
         .map(|(index, surface)| (surface.surface_id, index))
@@ -3227,7 +3220,7 @@ fn surface_root_indices(surfaces: &[RenderableSurface]) -> Vec<usize> {
         return (0..surfaces.len()).collect();
     }
 
-    let index_by_id: HashMap<u32, usize> = surfaces
+    let index_by_id: rustc_hash::FxHashMap<u32, usize> = surfaces
         .iter()
         .enumerate()
         .map(|(index, surface)| (surface.surface_id, index))
@@ -3251,7 +3244,7 @@ fn surface_root_indices(surfaces: &[RenderableSurface]) -> Vec<usize> {
 fn resolve_surface_root_index(
     index: usize,
     surfaces: &[RenderableSurface],
-    index_by_id: &HashMap<u32, usize>,
+    index_by_id: &rustc_hash::FxHashMap<u32, usize>,
     roots: &mut [Option<usize>],
     resolving: &mut [bool],
 ) -> usize {
@@ -3281,9 +3274,9 @@ fn resolve_surface_root_index(
 
 fn root_surface_ordinals(
     surfaces: &[RenderableSurface],
-    index_by_id: &HashMap<u32, usize>,
-) -> HashMap<u32, usize> {
-    let mut root_ordinals = HashMap::new();
+    index_by_id: &rustc_hash::FxHashMap<u32, usize>,
+) -> rustc_hash::FxHashMap<u32, usize> {
+    let mut root_ordinals = rustc_hash::FxHashMap::default();
     let mut root_count = 0;
 
     for surface in surfaces {
@@ -3305,8 +3298,8 @@ fn root_surface_ordinals(
 fn resolve_surface_origin(
     index: usize,
     surfaces: &[RenderableSurface],
-    index_by_id: &HashMap<u32, usize>,
-    root_ordinals: &HashMap<u32, usize>,
+    index_by_id: &rustc_hash::FxHashMap<u32, usize>,
+    root_ordinals: &rustc_hash::FxHashMap<u32, usize>,
     origins: &mut [Option<(i32, i32)>],
     resolving: &mut [bool],
 ) -> (i32, i32) {
@@ -3347,7 +3340,7 @@ fn resolve_surface_origin(
 fn root_surface_origin(
     fallback_index: usize,
     surface: &RenderableSurface,
-    root_ordinals: &HashMap<u32, usize>,
+    root_ordinals: &rustc_hash::FxHashMap<u32, usize>,
 ) -> (i32, i32) {
     let root_index = root_ordinals
         .get(&surface.surface_id)
@@ -5926,14 +5919,8 @@ mod tests {
             projected.plan.layout.outer.height,
             instance.plan.layout.outer.height + 20
         );
-        assert_eq!(
-            projected.plan.layout.outer.x,
-            instance.plan.layout.outer.x
-        );
-        assert_eq!(
-            projected.plan.layout.outer.y,
-            instance.plan.layout.outer.y
-        );
+        assert_eq!(projected.plan.layout.outer.x, instance.plan.layout.outer.x);
+        assert_eq!(projected.plan.layout.outer.y, instance.plan.layout.outer.y);
     }
 
     #[test]
@@ -5989,7 +5976,8 @@ mod tests {
             presented_outer.height() - 30.0,
             canonical_outer.height() - 20.0
         );
-        let titlebar_rect = |instance: &DecorationRenderInstance| match instance.plan.primitives[0] {
+        let titlebar_rect = |instance: &DecorationRenderInstance| match instance.plan.primitives[0]
+        {
             DecorationRenderPrimitive::SolidRect { rect, .. } => rect,
             _ => panic!("the first test primitive is the titlebar"),
         };

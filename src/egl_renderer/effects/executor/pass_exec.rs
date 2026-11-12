@@ -407,7 +407,7 @@ pub(super) fn capture_blend_mode() -> EffectPassBlendMode {
 pub(super) fn execute_pass(
     renderer: &mut EffectExecutionContext<'_>,
     graph: &CompiledFrameGraph,
-    textures: &std::collections::HashMap<GraphTextureId, GraphTextureBinding>,
+    textures: &rustc_hash::FxHashMap<GraphTextureId, GraphTextureBinding>,
     pass: &CompiledRenderPass,
     targets: EffectExecutionTargets,
     framebuffer_origin: OutputFramebufferOrigin,
@@ -589,7 +589,7 @@ pub(super) fn execute_pass(
 pub(super) fn execute_fullscreen_stage(
     renderer: &mut EffectExecutionContext<'_>,
     graph: &CompiledFrameGraph,
-    textures: &std::collections::HashMap<GraphTextureId, GraphTextureBinding>,
+    textures: &rustc_hash::FxHashMap<GraphTextureId, GraphTextureBinding>,
     pass: &CompiledRenderPass,
     targets: EffectExecutionTargets,
     stage: &EffectNodeKind,
@@ -1246,7 +1246,7 @@ pub(super) fn set_identity_color_matrix(
 pub(super) fn execute_fullscreen_pass(
     renderer: &mut EffectExecutionContext<'_>,
     graph: &CompiledFrameGraph,
-    textures: &std::collections::HashMap<GraphTextureId, GraphTextureBinding>,
+    textures: &rustc_hash::FxHashMap<GraphTextureId, GraphTextureBinding>,
     pass: &CompiledRenderPass,
     targets: EffectExecutionTargets,
     fragment_shader: &str,
@@ -1277,7 +1277,7 @@ pub(super) fn execute_fullscreen_pass(
 pub(super) fn execute_fullscreen_pass_diagnostic(
     renderer: &mut EffectExecutionContext<'_>,
     graph: &CompiledFrameGraph,
-    textures: &std::collections::HashMap<GraphTextureId, GraphTextureBinding>,
+    textures: &rustc_hash::FxHashMap<GraphTextureId, GraphTextureBinding>,
     pass: &CompiledRenderPass,
     targets: EffectExecutionTargets,
     diagnostic_shader: DiagnosticFullscreenShader,
@@ -1308,7 +1308,7 @@ pub(super) fn execute_fullscreen_pass_diagnostic(
 fn execute_fullscreen_pass_impl(
     renderer: &mut EffectExecutionContext<'_>,
     graph: &CompiledFrameGraph,
-    textures: &std::collections::HashMap<GraphTextureId, GraphTextureBinding>,
+    textures: &rustc_hash::FxHashMap<GraphTextureId, GraphTextureBinding>,
     pass: &CompiledRenderPass,
     targets: EffectExecutionTargets,
     fragment_shader: &str,
