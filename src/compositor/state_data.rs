@@ -2024,39 +2024,7 @@ impl PendingSurfaceBuffer {
         let size = BufferSize::new(width, height).ok_or_else(invalid_shm_buffer)?;
         let (data, shm_release) = match &self.data {
             PendingBufferData::Shm(shm) => {
-                let (mut committed, update_damage) = match previous {
-                    Some(previous)
-                        if previous.source()
-                            == crate::render_backend::buffer::SurfaceBufferSource::Shm
-                            && previous.buffer_id() == shm.identity.id()
-                            && previous.size() == size =>
-                    {
-                        (previous.clone(), Some(damage))
-                    }
-                    _ => (
-                        CommittedSurfaceBuffer::shm_snapshot_with_format(
-                            shm.identity.clone(),
-                            size,
-                            shm.read_pixels()?,
-                            match shm.format {
-                                WEnum::Value(
-                                    wayland_server::protocol::wl_shm::Format::Argb8888,
-                                ) => DrmFormat::Argb8888,
-                                WEnum::Value(
-                                    wayland_server::protocol::wl_shm::Format::Xrgb8888,
-                                ) => DrmFormat::Xrgb8888,
-                                WEnum::Value(_) => DrmFormat::Other(0),
-                                WEnum::Unknown(value) => DrmFormat::Other(value),
-                            },
-                        ),
-                        None,
-                    ),
-                };
-                if let Some(damage) = update_damage
-                    && let Some(pixels) = committed.shm_pixels_mut()
-                {
-                    shm.read_pixels_into_with_damage(pixels, damage)?;
-                }
+                let committed = materialize_shm_snapshot(shm, size, previous, damage)?;
                 (committed, Some(SafeShmRelease(self.resource.clone())))
             }
             PendingBufferData::Dmabuf(data) => (
@@ -2429,4 +2397,107 @@ mod surface_region_tests {
             )])
         );
     }
+}
+
+fn shm_drm_format(format: WEnum<wayland_server::protocol::wl_shm::Format>) -> DrmFormat {
+    match format {
+        WEnum::Value(wayland_server::protocol::wl_shm::Format::Argb8888) => DrmFormat::Argb8888,
+        WEnum::Value(wayland_server::protocol::wl_shm::Format::Xrgb8888) => DrmFormat::Xrgb8888,
+        WEnum::Value(_) => DrmFormat::Other(0),
+        WEnum::Unknown(value) => DrmFormat::Other(value),
+    }
+}
+
+/// Damage a commit writes into its snapshot, `None` when it is the whole buffer.
+fn shm_pool_damage(
+    damage: &RenderableSurfaceDamage,
+    size: BufferSize,
+) -> crate::render_backend::buffer::ShmPoolDamage {
+    match damage {
+        RenderableSurfaceDamage::Full | RenderableSurfaceDamage::HistoryLost => None,
+        _ if damage.covers_surface(size.width, size.height) => None,
+        _ => Some(damage.clipped_rects(size.width, size.height)),
+    }
+}
+
+/// Snapshot a wl_shm commit. Snapshots of one surface share a pixel pool:
+/// the vector of a retired snapshot comes back and is refreshed with only
+/// the damage committed since it was written (the client buffer always holds
+/// the full current content), instead of cloning the previous snapshot.
+fn materialize_shm_snapshot(
+    shm: &ShmBufferData,
+    size: BufferSize,
+    previous: Option<&CommittedSurfaceBuffer>,
+    damage: &RenderableSurfaceDamage,
+) -> io::Result<CommittedSurfaceBuffer> {
+    use crate::render_backend::buffer::{ShmBufferSnapshot, ShmPixelPool, SurfaceBufferSource};
+
+    let pixel_count = size.pixel_count().ok_or_else(invalid_shm_buffer)?;
+    let previous_snapshot = previous
+        .filter(|previous| previous.source() == SurfaceBufferSource::Shm)
+        .and_then(CommittedSurfaceBuffer::shm_snapshot_ref);
+    let same_buffer = previous.is_some_and(|previous| {
+        previous.source() == SurfaceBufferSource::Shm
+            && previous.buffer_id() == shm.identity.id()
+            && previous.size() == size
+    });
+    let pool = previous_snapshot
+        .and_then(ShmBufferSnapshot::pool)
+        .unwrap_or_else(ShmPixelPool::shared);
+    let current = if same_buffer {
+        shm_pool_damage(damage, size)
+    } else {
+        None
+    };
+    let (reuse, sequence) = {
+        let mut pool = pool
+            .lock()
+            .map_err(|_| io::Error::other("wl_shm pixel pool poisoned"))?;
+        (pool.take_spare(pixel_count), pool.record(current.clone()))
+    };
+
+    let mut pixels;
+    match (reuse, same_buffer) {
+        (Some(reuse), true) => {
+            pixels = reuse.pixels;
+            match (reuse.stale, current) {
+                (Some(mut rects), Some(current)) => {
+                    rects.extend(current);
+                    shm.read_pixels_into_with_damage(
+                        &mut pixels,
+                        &RenderableSurfaceDamage::from_rects(rects),
+                    )?;
+                }
+                _ => shm.read_pixels_into(&mut pixels)?,
+            }
+        }
+        (None, true) => {
+            let previous_pixels = previous_snapshot.map(ShmBufferSnapshot::pixels);
+            match (previous_pixels, current) {
+                (Some(previous_pixels), Some(current)) => {
+                    pixels = previous_pixels.to_vec();
+                    shm.read_pixels_into_with_damage(
+                        &mut pixels,
+                        &RenderableSurfaceDamage::from_rects(current),
+                    )?;
+                }
+                _ => {
+                    pixels = Vec::new();
+                    shm.read_pixels_into(&mut pixels)?;
+                }
+            }
+        }
+        (reuse, false) => {
+            pixels = reuse.map(|reuse| reuse.pixels).unwrap_or_default();
+            shm.read_pixels_into(&mut pixels)?;
+        }
+    }
+
+    let snapshot = ShmBufferSnapshot::pooled(size, pixels, &pool, sequence)
+        .map_err(|_| invalid_shm_buffer())?;
+    Ok(CommittedSurfaceBuffer::pooled_shm_snapshot(
+        shm.identity.clone(),
+        snapshot,
+        shm_drm_format(shm.format),
+    ))
 }

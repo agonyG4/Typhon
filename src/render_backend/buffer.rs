@@ -314,7 +314,116 @@ fn validate_dmabuf_planes(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShmBufferSnapshot {
     size: BufferSize,
-    pixels: Arc<Vec<u32>>,
+    pixels: Arc<ShmPixelStore>,
+}
+
+/// Pixel storage of one wl_shm snapshot. A pooled store hands its vector
+/// back to the surface's [`ShmPixelPool`] when the last snapshot holding it
+/// is dropped, so the next commit can refresh it with damage-sized reads
+/// instead of cloning the whole buffer.
+#[derive(Debug)]
+struct ShmPixelStore {
+    pixels: Vec<u32>,
+    home: Option<(Arc<std::sync::Mutex<ShmPixelPool>>, u64)>,
+}
+
+impl Clone for ShmPixelStore {
+    fn clone(&self) -> Self {
+        Self {
+            pixels: self.pixels.clone(),
+            home: None,
+        }
+    }
+}
+
+impl PartialEq for ShmPixelStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.pixels == other.pixels
+    }
+}
+
+impl Eq for ShmPixelStore {}
+
+impl Drop for ShmPixelStore {
+    fn drop(&mut self) {
+        if let Some((pool, sequence)) = self.home.take()
+            && let Ok(mut pool) = pool.lock()
+        {
+            pool.give_back(sequence, std::mem::take(&mut self.pixels));
+        }
+    }
+}
+
+/// Damage written by one pooled snapshot relative to the snapshot before it;
+/// `None` means the whole buffer.
+pub type ShmPoolDamage = Option<Vec<crate::compositor::SurfaceDamageRect>>;
+
+const SHM_POOL_JOURNAL_LIMIT: usize = 8;
+
+/// Per-surface recycler for wl_shm snapshot vectors (buffer-age style).
+#[derive(Debug, Default)]
+pub struct ShmPixelPool {
+    next_sequence: u64,
+    spare: Option<(u64, Vec<u32>)>,
+    journal: std::collections::VecDeque<(u64, ShmPoolDamage)>,
+}
+
+/// A recycled vector and the damage it is missing relative to the newest
+/// snapshot; `stale: None` means it must be refreshed in full.
+pub struct ShmPoolReuse {
+    pub pixels: Vec<u32>,
+    pub stale: ShmPoolDamage,
+}
+
+impl ShmPixelPool {
+    pub fn shared() -> Arc<std::sync::Mutex<Self>> {
+        Arc::new(std::sync::Mutex::new(Self::default()))
+    }
+
+    /// Takes the spare vector when it has `len` pixels, together with the
+    /// union of the damage committed since it was written.
+    pub fn take_spare(&mut self, len: usize) -> Option<ShmPoolReuse> {
+        let (sequence, pixels) = self.spare.take()?;
+        if pixels.len() != len {
+            return None;
+        }
+        let covered = self
+            .journal
+            .front()
+            .is_some_and(|(oldest, _)| *oldest <= sequence.saturating_add(1));
+        let mut stale = covered.then(Vec::new);
+        for (entry_sequence, damage) in &self.journal {
+            if *entry_sequence <= sequence {
+                continue;
+            }
+            match (stale.as_mut(), damage) {
+                (Some(rects), Some(damage)) => rects.extend_from_slice(damage),
+                _ => stale = None,
+            }
+        }
+        Some(ShmPoolReuse { pixels, stale })
+    }
+
+    /// Records the damage of a new snapshot and returns its sequence.
+    pub fn record(&mut self, damage: ShmPoolDamage) -> u64 {
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        let sequence = self.next_sequence;
+        if self.journal.len() == SHM_POOL_JOURNAL_LIMIT {
+            self.journal.pop_front();
+        }
+        self.journal.push_back((sequence, damage));
+        sequence
+    }
+
+    fn give_back(&mut self, sequence: u64, pixels: Vec<u32>) {
+        if self
+            .spare
+            .as_ref()
+            .is_none_or(|(spare_sequence, _)| *spare_sequence < sequence)
+        {
+            self.spare = Some((sequence, pixels));
+        }
+    }
 }
 
 impl ShmBufferSnapshot {
@@ -324,8 +433,31 @@ impl ShmBufferSnapshot {
         }
         Ok(Self {
             size,
-            pixels: Arc::new(pixels),
+            pixels: Arc::new(ShmPixelStore { pixels, home: None }),
         })
+    }
+
+    /// Snapshot whose vector returns to `pool` once no snapshot holds it.
+    pub fn pooled(
+        size: BufferSize,
+        pixels: Vec<u32>,
+        pool: &Arc<std::sync::Mutex<ShmPixelPool>>,
+        sequence: u64,
+    ) -> Result<Self, BufferValidationError> {
+        if size.pixel_count() != Some(pixels.len()) {
+            return Err(BufferValidationError::PixelCountMismatch);
+        }
+        Ok(Self {
+            size,
+            pixels: Arc::new(ShmPixelStore {
+                pixels,
+                home: Some((Arc::clone(pool), sequence)),
+            }),
+        })
+    }
+
+    pub fn pool(&self) -> Option<Arc<std::sync::Mutex<ShmPixelPool>>> {
+        self.pixels.home.as_ref().map(|(pool, _)| Arc::clone(pool))
     }
 
     pub const fn size(&self) -> BufferSize {
@@ -333,11 +465,15 @@ impl ShmBufferSnapshot {
     }
 
     pub fn pixels(&self) -> &[u32] {
-        &self.pixels
+        &self.pixels.pixels
     }
 
+    /// Mutable pixels; the store leaves its pool, since in-place edits would
+    /// no longer match the damage journal entry of its sequence.
     pub fn pixels_mut(&mut self) -> &mut Vec<u32> {
-        Arc::make_mut(&mut self.pixels)
+        let store = Arc::make_mut(&mut self.pixels);
+        store.home = None;
+        &mut store.pixels
     }
 }
 
@@ -370,6 +506,32 @@ impl CommittedSurfaceBuffer {
             snapshot: ShmBufferSnapshot::new(size, pixels)
                 .expect("wl_shm snapshots must match their committed buffer size"),
             format,
+        }
+    }
+
+    pub fn pooled_shm_snapshot(
+        identity: BufferIdentity,
+        snapshot: ShmBufferSnapshot,
+        format: DrmFormat,
+    ) -> Self {
+        Self::ShmSnapshot {
+            identity,
+            snapshot,
+            format,
+        }
+    }
+
+    pub fn shm_snapshot_ref(&self) -> Option<&ShmBufferSnapshot> {
+        match self {
+            Self::ShmSnapshot { snapshot, .. } => Some(snapshot),
+            Self::DmabufHandle { .. } => None,
+        }
+    }
+
+    pub const fn shm_format(&self) -> Option<DrmFormat> {
+        match self {
+            Self::ShmSnapshot { format, .. } => Some(*format),
+            Self::DmabufHandle { .. } => None,
         }
     }
 
@@ -595,5 +757,90 @@ mod identity_tests {
             dmabuf_logical_payload_bytes(DrmFormat::Xrgb8888, u32::MAX, u32::MAX),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod shm_pool_tests {
+    use super::*;
+    use crate::compositor::SurfaceDamageRect;
+
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> SurfaceDamageRect {
+        SurfaceDamageRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn retired_snapshot_vector_returns_with_the_damage_committed_since() {
+        let size = BufferSize::new(4, 4).unwrap();
+        let pool = ShmPixelPool::shared();
+        let first_sequence = pool.lock().unwrap().record(None);
+        let first = ShmBufferSnapshot::pooled(size, vec![1; 16], &pool, first_sequence).unwrap();
+        let second_sequence = pool.lock().unwrap().record(Some(vec![rect(0, 0, 1, 1)]));
+        let second = ShmBufferSnapshot::pooled(size, vec![2; 16], &pool, second_sequence).unwrap();
+
+        assert!(pool.lock().unwrap().take_spare(16).is_none());
+        let held = first.clone();
+        drop(first);
+        assert!(
+            pool.lock().unwrap().take_spare(16).is_none(),
+            "a clone still holds the vector"
+        );
+        drop(held);
+
+        pool.lock().unwrap().record(Some(vec![rect(2, 2, 1, 1)]));
+        let reuse = pool.lock().unwrap().take_spare(16).expect("spare vector");
+        assert_eq!(reuse.pixels, vec![1; 16]);
+        assert_eq!(reuse.stale, Some(vec![rect(0, 0, 1, 1), rect(2, 2, 1, 1)]));
+        drop(second);
+    }
+
+    #[test]
+    fn spare_older_than_the_journal_or_after_full_damage_needs_a_full_refresh() {
+        let size = BufferSize::new(2, 2).unwrap();
+        let pool = ShmPixelPool::shared();
+        let sequence = pool.lock().unwrap().record(None);
+        drop(ShmBufferSnapshot::pooled(size, vec![0; 4], &pool, sequence).unwrap());
+        pool.lock().unwrap().record(None);
+        assert_eq!(pool.lock().unwrap().take_spare(4).unwrap().stale, None);
+
+        let sequence = pool.lock().unwrap().record(Some(Vec::new()));
+        drop(ShmBufferSnapshot::pooled(size, vec![0; 4], &pool, sequence).unwrap());
+        for _ in 0..=SHM_POOL_JOURNAL_LIMIT {
+            pool.lock().unwrap().record(Some(vec![rect(0, 0, 1, 1)]));
+        }
+        assert_eq!(pool.lock().unwrap().take_spare(4).unwrap().stale, None);
+    }
+
+    #[test]
+    fn snapshots_keep_their_pool_alive() {
+        let size = BufferSize::new(1, 1).unwrap();
+        let pool = ShmPixelPool::shared();
+        let sequence = pool.lock().unwrap().record(None);
+        let first = ShmBufferSnapshot::pooled(size, vec![3], &pool, sequence).unwrap();
+        drop(pool);
+        let pool = first.pool().expect("snapshot keeps its pool");
+        let sequence = pool.lock().unwrap().record(Some(Vec::new()));
+        let second = ShmBufferSnapshot::pooled(size, vec![4], &pool, sequence).unwrap();
+        drop(pool);
+        drop(first);
+        let pool = second.pool().expect("snapshot keeps its pool");
+        assert_eq!(pool.lock().unwrap().take_spare(1).unwrap().pixels, vec![3]);
+    }
+
+    #[test]
+    fn mutated_snapshot_leaves_the_pool() {
+        let size = BufferSize::new(1, 1).unwrap();
+        let pool = ShmPixelPool::shared();
+        let sequence = pool.lock().unwrap().record(None);
+        let mut snapshot = ShmBufferSnapshot::pooled(size, vec![0], &pool, sequence).unwrap();
+        snapshot.pixels_mut()[0] = 7;
+        assert!(snapshot.pool().is_none());
+        drop(snapshot);
+        assert!(pool.lock().unwrap().take_spare(1).is_none());
     }
 }

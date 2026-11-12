@@ -350,6 +350,7 @@ impl DmabufImporter {
             generation: 0,
             egl_image: Some(image_guard.disarm()),
             telemetry: EglImageResourceTelemetry::Imported { logical_bytes },
+            bgra_storage: false,
         })
     }
 }

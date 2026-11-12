@@ -324,5 +324,6 @@ fn test_image_resource(texture: glow::Texture) -> EglImageResource {
         generation: 1,
         egl_image: None,
         telemetry: super::image::EglImageResourceTelemetry::Untracked,
+        bgra_storage: false,
     }
 }

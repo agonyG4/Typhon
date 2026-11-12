@@ -79,6 +79,7 @@ pub(super) fn test_shm_resource(synced_commit: Option<SurfaceCommitCounter>) -> 
             generation: 1,
             egl_image: None,
             telemetry: EglImageResourceTelemetry::Untracked,
+            bgra_storage: false,
         },
         shm_synced_commit: synced_commit,
     }

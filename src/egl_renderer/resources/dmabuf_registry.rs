@@ -486,6 +486,7 @@ impl DmabufResourceState {
                 generation: 0,
                 egl_image: None,
                 telemetry: super::image::EglImageResourceTelemetry::Untracked,
+                bgra_storage: false,
             },
             None,
         );

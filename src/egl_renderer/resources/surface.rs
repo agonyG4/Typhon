@@ -10,7 +10,7 @@ use super::dmabuf_import::{
     log_dmabuf_import_context,
 };
 use super::image::{
-    EglImageResource, create_uploaded_resource, destroy_image_resource,
+    EglImageResource, create_uploaded_argb_resource, destroy_image_resource,
     write_surface_pixels_to_resource,
 };
 use super::upload::UploadScratch;
@@ -558,7 +558,7 @@ fn create_surface_resource(
     }
 
     let buffer_size = surface.buffer_size();
-    let mut image = create_uploaded_resource(
+    let mut image = create_uploaded_argb_resource(
         gl,
         buffer_size.width,
         buffer_size.height,

@@ -26,6 +26,9 @@ pub(super) struct EglImageResource {
     pub(super) generation: u64,
     pub(super) egl_image: Option<egl::Image>,
     pub(super) telemetry: EglImageResourceTelemetry,
+    /// Storage is `GL_BGRA_EXT`: ARGB8888 words upload as-is (little-endian
+    /// ARGB8888 is B,G,R,A in memory), with no swizzle or packing copy.
+    pub(super) bgra_storage: bool,
 }
 
 pub(super) struct GlTextureGuard<'a> {
@@ -123,6 +126,44 @@ pub(super) fn create_uploaded_resource(
     height: u32,
     backing_class: crate::gpu_residency::GpuResourceClass,
 ) -> RendererResult<EglImageResource> {
+    create_uploaded_resource_with_storage(gl, width, height, backing_class, false)
+}
+
+/// Texture for ARGB8888 client pixels: BGRA storage when the driver has
+/// `GL_EXT_texture_format_BGRA8888`, so uploads skip the RGBA swizzle.
+pub(super) fn create_uploaded_argb_resource(
+    gl: &glow::Context,
+    width: u32,
+    height: u32,
+    backing_class: crate::gpu_residency::GpuResourceClass,
+) -> RendererResult<EglImageResource> {
+    create_uploaded_resource_with_storage(
+        gl,
+        width,
+        height,
+        backing_class,
+        bgra_upload_supported(gl),
+    )
+}
+
+fn bgra_upload_supported(gl: &glow::Context) -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        std::env::var_os("TYPHON_SHM_BGRA_UPLOAD").is_none_or(|value| value != "0")
+            && gl
+                .supported_extensions()
+                .contains("GL_EXT_texture_format_BGRA8888")
+    })
+}
+
+fn create_uploaded_resource_with_storage(
+    gl: &glow::Context,
+    width: u32,
+    height: u32,
+    backing_class: crate::gpu_residency::GpuResourceClass,
+    bgra_storage: bool,
+) -> RendererResult<EglImageResource> {
+    let storage_format = if bgra_storage { glow::BGRA } else { glow::RGBA };
     let texture = unsafe { gl.create_texture().map_err(io::Error::other)? };
     let backing_bytes = u64::from(width)
         .saturating_mul(u64::from(height))
@@ -138,11 +179,11 @@ pub(super) fn create_uploaded_resource(
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             0,
-            glow::RGBA as i32,
+            storage_format as i32,
             width as i32,
             height as i32,
             0,
-            glow::RGBA,
+            storage_format,
             glow::UNSIGNED_BYTE,
             glow::PixelUnpackData::Slice(None),
         );
@@ -156,6 +197,7 @@ pub(super) fn create_uploaded_resource(
             backing_class,
             backing_bytes,
         },
+        bgra_storage,
     })
 }
 
@@ -194,6 +236,11 @@ pub(super) fn write_surface_pixels_to_resource(
         if rect.width == 0 || rect.height == 0 {
             continue;
         }
+        if resource.bgra_storage {
+            uploaded_bytes =
+                uploaded_bytes.saturating_add(write_surface_rect_bgra(gl, resource, surface, rect));
+            continue;
+        }
         if !pack_surface_rect_rgba(surface, rect, &mut upload.rgba) {
             continue;
         }
@@ -214,8 +261,82 @@ pub(super) fn write_argb_pixels_to_resource(
     pixels: &[u32],
     upload: &mut UploadScratch,
 ) -> usize {
+    if resource.bgra_storage {
+        return write_bgra_bytes_to_resource(gl, resource, rect, bytemuck::cast_slice(pixels), 0);
+    }
     pack_argb_pixels_rgba(pixels, &mut upload.rgba);
     write_rgba_bytes_to_resource(gl, resource, rect, &upload.rgba)
+}
+
+/// Uploads one damage rect straight out of the surface's ARGB8888 buffer:
+/// `UNPACK_ROW_LENGTH` strides over the full surface rows, so nothing is
+/// packed or swizzled on the CPU.
+fn write_surface_rect_bgra(
+    gl: &glow::Context,
+    resource: &EglImageResource,
+    surface: &RenderableSurface,
+    rect: SurfaceDamageRect,
+) -> usize {
+    let Some(surface_pixels) = surface.cpu_pixels() else {
+        return 0;
+    };
+    let surface_width = surface.buffer_size().width as usize;
+    let rect_width = rect.width as usize;
+    let rect_height = rect.height as usize;
+    let Some(start) = (rect.y as usize)
+        .checked_mul(surface_width)
+        .and_then(|offset| offset.checked_add(rect.x as usize))
+    else {
+        return 0;
+    };
+    let Some(end) = (rect_height - 1)
+        .checked_mul(surface_width)
+        .and_then(|offset| offset.checked_add(start))
+        .and_then(|offset| offset.checked_add(rect_width))
+    else {
+        return 0;
+    };
+    let Some(pixels) = surface_pixels.get(start..end) else {
+        return 0;
+    };
+    let row_length = if surface_width == rect_width {
+        0
+    } else {
+        surface_width as i32
+    };
+    write_bgra_bytes_to_resource(gl, resource, rect, bytemuck::cast_slice(pixels), row_length)
+}
+
+fn write_bgra_bytes_to_resource(
+    gl: &glow::Context,
+    resource: &EglImageResource,
+    rect: SurfaceDamageRect,
+    bgra: &[u8],
+    row_length: i32,
+) -> usize {
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(resource.texture));
+        if row_length != 0 {
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, row_length);
+        }
+        gl.tex_sub_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            rect.x as i32,
+            rect.y as i32,
+            rect.width as i32,
+            rect.height as i32,
+            glow::BGRA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(bgra)),
+        );
+        if row_length != 0 {
+            gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+        }
+    }
+    (rect.width as usize)
+        .saturating_mul(rect.height as usize)
+        .saturating_mul(4)
 }
 
 pub(super) fn write_rgba_bytes_to_resource(

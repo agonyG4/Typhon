@@ -275,6 +275,7 @@ impl RendererResourceState {
                     generation: 1,
                     egl_image: None,
                     telemetry: image::EglImageResourceTelemetry::Untracked,
+                    bgra_storage: false,
                 },
                 shm_synced_commit: None,
             },
