@@ -780,6 +780,30 @@ impl DrmAtomicBackend {
         })
     }
 
+    /// Commit only the managed CRTC CTM (blocking, no page-flip event). Used
+    /// when no presentation is queued or in flight: an idle desktop produces
+    /// no frames, so the transform would otherwise wait for the next repaint.
+    /// Returns false when there is no managed CTM or no CTM property.
+    pub fn commit_managed_crtc_ctm(&self) -> Result<bool, AtomicKmsError> {
+        let mut request = AtomicRequest::new();
+        if !request.set_managed_crtc_ctm(&self.discovery.pipeline)? {
+            return Ok(false);
+        }
+        let submission = AtomicSubmission {
+            request,
+            flags: AtomicCommitFlags::blocking_update(),
+            user_data: 0,
+        };
+        let fd = unsafe { BorrowedFd::borrow_raw(self.fd) };
+        submit_atomic(
+            fd,
+            &submission,
+            AtomicKmsErrorKind::FlipRejected,
+            "atomic CRTC color transform update",
+        )?;
+        Ok(true)
+    }
+
     /// Drop the compositor's handle; committed state keeps its own reference.
     pub fn destroy_property_blob(&self, blob: BlobId) {
         let fd = unsafe { BorrowedFd::borrow_raw(self.fd) };

@@ -1186,6 +1186,11 @@ impl AtomicCommitFlags {
         )
     }
 
+    /// Blocking property-only update: no page-flip event, no modeset.
+    pub const fn blocking_update() -> Self {
+        Self(0)
+    }
+
     pub const fn test_only_no_modeset() -> Self {
         Self(drm_sys::DRM_MODE_ATOMIC_TEST_ONLY)
     }

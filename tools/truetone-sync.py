@@ -14,13 +14,22 @@ clamped to [--min, --max], and each change ramps over --ramp seconds through
 Keep the phone's front sensor away from this monitor, or it measures the
 display it is tinting.
 
+The monitor's response to a CTM white point is not a clean power law (NVIDIA
+regamma + panel), so `--calibrate` uses the iPhone as a colorimeter: with a
+full-screen white window and the phone's sensor against the screen, it sweeps
+requested white points, records what the sensor measures, and saves the
+table. Normal runs invert it so the display shows the CCT actually wanted.
+
 Usage: truetone-sync.py [--strength 0.5] [--min 4500] [--max 7500] [--dry-run]
+       truetone-sync.py --calibrate
 """
 
 from __future__ import annotations
 
 import argparse
 import collections
+import json
+import os
 import queue
 import re
 import shutil
@@ -33,6 +42,86 @@ import time
 
 SAMPLE = re.compile(r"sample update \(mode \d+\): lux=([\d.]+) CCT=([\d.]+)")
 NEUTRAL_K = 6500.0
+CALIBRATION_PATH = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "typhon",
+    "truetone-calibration.json",
+)
+CALIBRATION_STEPS = (6500, 6000, 5500, 5000, 4500, 4000, 3500, 3000, 6500)
+
+
+def load_calibration() -> list[tuple[float, float]] | None:
+    """(measured K, requested K) pairs sorted by measured, made monotone."""
+    try:
+        with open(CALIBRATION_PATH) as file:
+            points = [(float(p["measured"]), float(p["requested"])) for p in json.load(file)["points"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    best: dict[float, list[float]] = {}
+    for measured, requested in points:
+        best.setdefault(requested, []).append(measured)
+    pairs = sorted((statistics.mean(values), requested) for requested, values in best.items())
+    monotone: list[tuple[float, float]] = []
+    for measured, requested in pairs:
+        if not monotone or (measured > monotone[-1][0] and requested > monotone[-1][1]):
+            monotone.append((measured, requested))
+    return monotone if len(monotone) >= 2 else None
+
+
+def request_for(wanted: float, table: list[tuple[float, float]] | None) -> float:
+    """Requested white point that makes the display measure `wanted` K."""
+    if not table:
+        return wanted
+    if wanted <= table[0][0]:
+        (m0, r0), (m1, r1) = table[0], table[1]
+    elif wanted >= table[-1][0]:
+        (m0, r0), (m1, r1) = table[-2], table[-1]
+    else:
+        index = next(i for i in range(1, len(table)) if table[i][0] >= wanted)
+        (m0, r0), (m1, r1) = table[index - 1], table[index]
+    return r0 + (wanted - m0) * (r1 - r0) / (m1 - m0)
+
+
+def calibrate(sink: "Sink", events: queue.Queue, settle: float = 3.5, measure: float = 5.0) -> int:
+    print("calibrate: full-screen white window, iPhone sensor against the screen.", flush=True)
+    points = []
+    try:
+        for requested in CALIBRATION_STEPS:
+            sink.set(requested) if requested != NEUTRAL_K else sink.reset()
+            deadline = time.monotonic() + settle
+            resend_at = time.monotonic() + 0.3
+            while time.monotonic() < deadline:
+                if resend_at and time.monotonic() >= resend_at:
+                    # A set that lands while a flip is in flight rides on the next
+                    # frame; on a static screen there may be none, so resend once.
+                    sink.set(requested, force=True) if requested != NEUTRAL_K else sink.reset()
+                    resend_at = 0.0
+                try:
+                    events.get(timeout=0.1)
+                except queue.Empty:
+                    pass
+            readings = []
+            deadline = time.monotonic() + measure
+            while time.monotonic() < deadline:
+                try:
+                    event = events.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if event is not None:
+                    readings.append(event[1])
+            if not readings:
+                print(f"  {requested} K: no samples (is the iPhone screen on?)", flush=True)
+                return 1
+            measured = statistics.median(readings)
+            points.append({"requested": requested, "measured": round(measured, 1)})
+            print(f"  requested {requested} K → measured {measured:.0f} K", flush=True)
+    finally:
+        sink.reset()
+    os.makedirs(os.path.dirname(CALIBRATION_PATH), exist_ok=True)
+    with open(CALIBRATION_PATH, "w") as file:
+        json.dump({"points": points}, file, indent=2)
+    print(f"calibration saved to {CALIBRATION_PATH}", flush=True)
+    return 0
 
 
 def syslog_reader(events: queue.Queue) -> None:
@@ -60,9 +149,9 @@ class Sink:
         self.dry_run = dry_run
         self.last: int | None = None
 
-    def set(self, kelvin: float) -> None:
+    def set(self, kelvin: float, force: bool = False) -> None:
         value = int(round(kelvin))
-        if value == self.last:
+        if value == self.last and not force:
             return
         self.last = value
         if self.dry_run:
@@ -91,23 +180,29 @@ def main() -> int:
     parser.add_argument("--rate", type=float, default=20.0, help="ramp update rate (Hz)")
     parser.add_argument("--threshold", type=float, default=75.0, help="minimum target change (K)")
     parser.add_argument("--dry-run", action="store_true", help="print instead of applying")
+    parser.add_argument("--calibrate", action="store_true", help="measure this monitor's response")
     args = parser.parse_args()
 
     sink = Sink(args.astreactl, args.dry_run)
     events: queue.Queue = queue.Queue()
     threading.Thread(target=syslog_reader, args=(events,), daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    if args.calibrate:
+        return calibrate(sink, events)
+    table = load_calibration()
+    print(f"calibration: {'loaded ' + CALIBRATION_PATH if table else 'none (run --calibrate)'}", flush=True)
 
     window: collections.deque[float] = collections.deque(maxlen=8)  # ~2 s of samples
     current = NEUTRAL_K
     target = NEUTRAL_K
     ramp: tuple[float, float, float] | None = None  # (start K, target K, start time)
+    resend_at: float | None = None
     period = 1.0 / args.rate
     print("truetone-sync: waiting for iPhone ambient samples (screen must be on)…", flush=True)
     try:
         while True:
             try:
-                event = events.get(timeout=period if ramp else None)
+                event = events.get(timeout=period if ramp or resend_at else None)
             except queue.Empty:
                 event = None
             now = time.monotonic()
@@ -125,9 +220,15 @@ def main() -> int:
                 start, goal, began = ramp
                 progress = 1.0 if args.ramp <= 0 else min(1.0, (now - began) / args.ramp)
                 current = start + (goal - start) * progress
-                sink.set(current)
+                sink.set(request_for(current, table))
                 if progress >= 1.0:
                     ramp = None
+                    resend_at = now + 0.3
+            elif resend_at is not None and now >= resend_at:
+                # The last set may have landed during an in-flight flip on a
+                # screen that then went static; resend so it reaches KMS.
+                sink.set(request_for(current, table), force=True)
+                resend_at = None
     except KeyboardInterrupt:
         pass
     finally:

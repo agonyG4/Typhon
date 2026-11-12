@@ -162,6 +162,20 @@ impl NativeRuntime {
         state.xy = xy;
         state.gains = gains;
         drop(state);
+        // An idle desktop presents no frames, so a CTM that only rides on
+        // presentation requests would wait for the next repaint. With nothing
+        // queued or in flight, commit it on its own; otherwise the pending
+        // presentation (or the one after it) carries it.
+        let worker_idle = self.head.kms_commit_worker.as_ref().is_none_or(|worker| {
+            worker.queue_depth() == 0 && !worker.submission_active() && !worker.inflight()
+        });
+        let kms_idle =
+            worker_idle && self.head.atomic_commit_arbiter.pending_atomic_token().is_none();
+        if kms_idle {
+            if let Err(error) = atomic.commit_managed_crtc_ctm() {
+                eprintln!("typhon whitepoint: idle CTM commit failed: {error}");
+            }
+        }
         self.server.note_output_color_change();
         self.queued_redraw_requested = true;
         Ok(())
