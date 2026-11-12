@@ -105,40 +105,60 @@ def request_for(wanted: float, table: list[tuple[float, float]] | None) -> float
 
 
 def calibrate(
-    sink: "Sink", events: queue.Queue, profile: str, settle: float = 3.5, measure: float = 5.0
+    sink: "Sink",
+    events: queue.Queue,
+    profile: str,
+    min_settle: float = 0.75,
+    timeout: float = 5.0,
+    stable_samples: int = 4,
 ) -> int:
+    """Sweep CALIBRATION_STEPS; each step ends once the sensor settles.
+
+    The CTM lands within a frame and the sensor reports every ~255 ms, so a
+    step waits `min_settle` for the old light to leave the sensor, then stops
+    as soon as `stable_samples` consecutive readings agree (~2 s per step).
+    """
     print(f"calibrate [{profile}]: full-screen white window, iPhone sensor against the screen.", flush=True)
+    started = time.monotonic()
     points = []
     try:
         for requested in CALIBRATION_STEPS:
-            sink.set(requested) if requested != NEUTRAL_K else sink.reset()
-            deadline = time.monotonic() + settle
-            resend_at = time.monotonic() + 0.3
-            while time.monotonic() < deadline:
-                if resend_at and time.monotonic() >= resend_at:
+            apply = (lambda: sink.set(requested, force=True)) if requested != NEUTRAL_K else sink.reset
+            apply()
+            step_start = time.monotonic()
+            resent = False
+            readings: list[float] = []
+            measured = None
+            while time.monotonic() - step_start < timeout:
+                elapsed = time.monotonic() - step_start
+                if not resent and elapsed >= 0.3:
                     # A set that lands while a flip is in flight rides on the next
                     # frame; on a static screen there may be none, so resend once.
-                    sink.set(requested, force=True) if requested != NEUTRAL_K else sink.reset()
-                    resend_at = 0.0
+                    apply()
+                    resent = True
                 try:
-                    events.get(timeout=0.1)
-                except queue.Empty:
-                    pass
-            readings = []
-            deadline = time.monotonic() + measure
-            while time.monotonic() < deadline:
-                try:
-                    event = events.get(timeout=0.1)
+                    event = events.get(timeout=0.05)
                 except queue.Empty:
                     continue
-                if event is not None:
-                    readings.append(event[1])
-            if not readings:
-                print(f"  {requested} K: no samples (is the iPhone screen on?)", flush=True)
-                return 1
-            measured = statistics.median(readings)
+                if event is None or time.monotonic() - step_start < min_settle:
+                    continue
+                readings.append(event[1])
+                window = readings[-stable_samples:]
+                if len(window) == stable_samples and max(window) - min(window) <= max(40.0, 0.01 * requested):
+                    measured = statistics.median(window)
+                    break
+            if measured is None:
+                if not readings:
+                    print(f"  {requested} K: no samples (is the iPhone screen on?)", flush=True)
+                    return 1
+                measured = statistics.median(readings[-stable_samples:])
+                print(f"  {requested} K: sensor did not settle; using the last readings", flush=True)
             points.append({"requested": requested, "measured": round(measured, 1)})
-            print(f"  requested {requested} K → measured {measured:.0f} K", flush=True)
+            print(
+                f"  requested {requested} K → measured {measured:.0f} K "
+                f"({time.monotonic() - step_start:.1f} s)",
+                flush=True,
+            )
     finally:
         sink.reset()
     profiles = read_profiles()
@@ -146,7 +166,10 @@ def calibrate(
     os.makedirs(os.path.dirname(CALIBRATION_PATH), exist_ok=True)
     with open(CALIBRATION_PATH, "w") as file:
         json.dump({"profiles": profiles}, file, indent=2)
-    print(f"calibration [{profile}] saved to {CALIBRATION_PATH}", flush=True)
+    print(
+        f"calibration [{profile}] saved to {CALIBRATION_PATH} in {time.monotonic() - started:.0f} s",
+        flush=True,
+    )
     return 0
 
 
@@ -202,7 +225,7 @@ def main() -> int:
     parser.add_argument("--strength", type=float, default=0.5, help="0 = off, 1 = match ambient")
     parser.add_argument("--min", dest="min_k", type=float, default=4500.0)
     parser.add_argument("--max", dest="max_k", type=float, default=7500.0)
-    parser.add_argument("--ramp", type=float, default=5.0, help="seconds per transition")
+    parser.add_argument("--ramp", type=float, default=1.5, help="seconds per transition")
     parser.add_argument("--rate", type=float, default=20.0, help="ramp update rate (Hz)")
     parser.add_argument("--threshold", type=float, default=75.0, help="minimum target change (K)")
     parser.add_argument("--dry-run", action="store_true", help="print instead of applying")
@@ -225,7 +248,7 @@ def main() -> int:
         known = ", ".join(sorted(read_profiles())) or "none"
         print(f"calibration: no profile '{args.profile}' (have: {known}); run --calibrate", flush=True)
 
-    window: collections.deque[float] = collections.deque(maxlen=8)  # ~2 s of samples
+    window: collections.deque[float] = collections.deque(maxlen=4)  # ~1 s of samples
     current = NEUTRAL_K
     target = NEUTRAL_K
     ramp: tuple[float, float, float] | None = None  # (start K, target K, start time)
