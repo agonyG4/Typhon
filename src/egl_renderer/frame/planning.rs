@@ -519,6 +519,33 @@ impl FramePipeline<'_> {
         if let Some(echo) = request.wallpaper_echo {
             scene_presentation_signature = echo.fold_signature(scene_presentation_signature);
         }
+        // Mode transitions still holding their snapshot draw no live client
+        // content; the set changes the command list, so it keys the cache.
+        self.scene.hidden_live_content_roots.clear();
+        self.scene.hidden_live_content_roots.extend(
+            request
+                .lifecycle
+                .samples
+                .iter()
+                .filter(|sample| {
+                    sample.direction
+                        == oblivion_one::window_lifecycle_animation::LifecycleDirection::Transition
+                        && sample.suppresses_live_content()
+                })
+                .map(|sample| sample.root_surface_id),
+        );
+        let mut hidden_roots = self
+            .scene
+            .hidden_live_content_roots
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        hidden_roots.sort_unstable();
+        for root in hidden_roots {
+            scene_presentation_signature = (scene_presentation_signature
+                ^ (u64::from(root) | 0x6d6f_6465_0000_0000))
+                .wrapping_mul(0x1000_0000_01b3);
+        }
         let candidate_scene_key = EglSceneCacheKey::new_with_decorations_and_external_overlay_ids(
             frame.width,
             frame.height,

@@ -396,6 +396,7 @@ mod tests {
             direction,
             effect: crate::window_lifecycle_animation::LifecycleEffectKind::Lamp,
             canonical_opacity: 1.0,
+            duration_nanos: None,
         }
     }
 

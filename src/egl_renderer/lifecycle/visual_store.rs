@@ -820,10 +820,12 @@ impl LifecycleVisualStore {
         let effect = match effect {
             LifecycleEffectKind::Lamp => "lamp",
             LifecycleEffectKind::Squash => "squash",
+            LifecycleEffectKind::Crossfade => "crossfade",
         };
         let direction = match direction {
             LifecycleDirection::Minimize => "minimize",
             LifecycleDirection::Restore => "restore",
+            LifecycleDirection::Transition => "transition",
         };
         eprintln!(
             "typhon.lifecycle_render event={} window_id={window_id:?} root_surface_id={root_surface_id} presentation_identity={presentation_identity:?} payload_id={payload_id:?} effect={effect} direction={direction} backend=egl-gles reason={reason} visual_source_kind={visual_source_kind} lifecycle_surface_count={} surface_command_count={surface_command_count} decoration_command_count={decoration_command_count} buffer_sources={buffer_sources} missing_layer={missing_layer} missing_surface_id={missing_surface_id} missing_decoration_asset_id={missing_decoration_asset_id}",

@@ -1913,6 +1913,113 @@ fn physically_presented_xdg_mode_changes_keep_enter_and_exit_animations() {
 }
 
 #[test]
+fn presented_fullscreen_enter_veils_live_content_with_the_pre_transition_snapshot() {
+    use crate::window_lifecycle_animation::{
+        LifecycleDirection, LifecycleEffectKind, MODE_TRANSITION_HOLD_END,
+    };
+
+    let surface_id = 98;
+    let mut state = xdg_state(
+        test_surface_with_size(surface_id, 500, 500),
+        DecorationPreference::ClientSide,
+        ToplevelMode::Normal,
+    );
+    state.set_surface_placement(surface_id, SurfacePlacement::absolute_root_at(360, 250));
+    state
+        .set_test_effective_xdg_window_geometry(surface_id, XdgWindowGeometry::new(0, 0, 500, 500));
+    state.xdg_surface_lifecycles.entry(surface_id).or_default();
+    let (_display, _client) = install_test_toplevel_role(&mut state, surface_id);
+    state.presentation_animator.set_enabled(true);
+    state.set_lifecycle_animation_renderer_capabilities(true, true);
+    state
+        .surface_presentation_generations
+        .entry(surface_id)
+        .or_insert(1);
+    let window_id = state
+        .window_id_for_surface(surface_id)
+        .expect("test window");
+    let scene_node_id = state
+        .scene_node_id_for_window_group(window_id)
+        .expect("window group node");
+    let normal_rect = state
+        .current_presentation_rect_for_root(surface_id)
+        .expect("normal presentation rect");
+    state.publish_presented_window_geometry(
+        1,
+        PresentedWindowGeometry::with_scene_node(scene_node_id, surface_id, normal_rect),
+    );
+
+    assert!(state.set_root_window_mode(surface_id, ToplevelMode::Fullscreen));
+    assert!(state.presentation_animator.has_geometry_track(scene_node_id));
+    let started_at = state
+        .presentation_animator
+        .track_started_at_for_scene_node(scene_node_id)
+        .expect("fullscreen track start");
+
+    let first = state.lifecycle_scene_sample_at(started_at);
+    let veil = first
+        .samples
+        .iter()
+        .find(|sample| sample.root_surface_id == surface_id)
+        .expect("fullscreen enter installs the pre-transition snapshot");
+    assert_eq!(veil.direction, LifecycleDirection::Transition);
+    assert_eq!(veil.effect, LifecycleEffectKind::Crossfade);
+    assert_eq!(veil.effect_opacity, 1.0);
+    assert!(first.render_suppresses_root(surface_id));
+    assert!(
+        !first.restore_suppresses_root(surface_id),
+        "the veil hides content, not input"
+    );
+    assert_eq!(
+        veil.visual_group.presented_source_client_rect, normal_rect,
+        "the snapshot is captured where the window was"
+    );
+    assert_eq!(
+        Some(veil.visual_group.anchor_rect),
+        state
+            .presentation_animator
+            .sample_for_scene_node(scene_node_id, started_at)
+            .map(|sample| sample.rect),
+        "the snapshot follows the geometry track"
+    );
+    assert_eq!(state.lifecycle_renderable_surfaces(&first).len(), 1);
+
+    let duration = match state
+        .animation_control
+        .curve_for(PresentationAnimationKind::FullscreenEnter)
+        .expect("fullscreen curve")
+    {
+        crate::presentation_animation::AnimationCurve::Easing { duration, .. } => duration,
+        crate::presentation_animation::AnimationCurve::Spring(_) => {
+            std::time::Duration::from_millis(
+                crate::window_lifecycle_animation::MODE_TRANSITION_DEFAULT_DURATION_MS,
+            )
+        }
+    };
+    let fading = AnimationTime::from_nanos(
+        started_at.as_nanos()
+            + (duration.as_nanos() as f64 * (MODE_TRANSITION_HOLD_END + 0.3)) as u64,
+    );
+    let fade = state.lifecycle_scene_sample_at(fading);
+    assert!(!fade.render_suppresses_root(surface_id), "live content is back");
+    let fade_sample = fade
+        .samples
+        .iter()
+        .find(|sample| sample.root_surface_id == surface_id)
+        .expect("snapshot still fading");
+    assert!(fade_sample.effect_opacity > 0.0 && fade_sample.effect_opacity < 1.0);
+
+    // Minimize takes the lifecycle slot over.
+    state.cancel_mode_transition_veil(window_id);
+    assert!(
+        state
+            .lifecycle_scene_sample_at(started_at)
+            .samples
+            .is_empty()
+    );
+}
+
+#[test]
 fn xdg_maximize_exit_first_frame_maps_the_committed_root_to_the_physical_source() {
     let surface_id = 97;
     let mut state = xdg_state(

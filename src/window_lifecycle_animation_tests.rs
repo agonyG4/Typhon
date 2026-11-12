@@ -181,6 +181,7 @@ fn request_with_group(
         direction,
         effect: LifecycleEffectKind::Lamp,
         canonical_opacity: 1.0,
+        duration_nanos: None,
     }
 }
 
@@ -195,6 +196,7 @@ fn effect_request(
         effect,
         direction,
         canonical_opacity,
+        duration_nanos: None,
     }
 }
 
@@ -493,6 +495,7 @@ fn reversal_keeps_scene_owner_and_visual_sample_but_replaces_presentation_identi
         direction,
         effect: LifecycleEffectKind::Lamp,
         canonical_opacity: 1.0,
+        duration_nanos: None,
     };
     let mut animator = WindowLifecycleAnimator::new(true);
     assert_eq!(
@@ -2269,4 +2272,73 @@ fn speed_scales_the_linear_timeline_and_disable_snaps_to_target() {
         .expect("disabled animation retains endpoint");
     assert_eq!(endpoint.progress, 1.0);
     assert!(endpoint.mathematically_settled);
+}
+
+#[test]
+fn crossfade_holds_the_snapshot_then_fades_it_out() {
+    assert_eq!(crossfade_opacity(0.0), 1.0);
+    assert_eq!(crossfade_opacity(MODE_TRANSITION_HOLD_END * 0.5), 1.0);
+    assert_eq!(crossfade_opacity(MODE_TRANSITION_HOLD_END), 1.0);
+    let mid = crossfade_opacity((MODE_TRANSITION_HOLD_END + 1.0) * 0.5);
+    assert!((mid - 0.5).abs() < 1e-9, "{mid}");
+    assert_eq!(crossfade_opacity(1.0), 0.0);
+    assert_eq!(crossfade_opacity(f64::NAN), 0.0);
+
+    assert!(crossfade_hides_live_content(0.0));
+    assert!(crossfade_hides_live_content(MODE_TRANSITION_HOLD_END - 1e-6));
+    assert!(!crossfade_hides_live_content(MODE_TRANSITION_HOLD_END));
+}
+
+#[test]
+fn crossfade_runs_for_the_requested_duration_and_settles_at_one() {
+    let window = WindowId::from_raw(41).expect("valid window id");
+    let mut animator = WindowLifecycleAnimator::new(true);
+    let transition = animator
+        .start_or_reverse(
+            LifecycleMotionRequest {
+                presentation_identity: test_identity(window),
+                direction: LifecycleDirection::Transition,
+                effect: LifecycleEffectKind::Crossfade,
+                canonical_opacity: 1.0,
+                duration_nanos: Some(250_000_000),
+            },
+            None,
+            AnimationTime::from_nanos(0),
+            1.0,
+        )
+        .expect("transition starts");
+
+    let hold = animator
+        .sample(transition, AnimationTime::from_nanos(50_000_000))
+        .expect("active sample");
+    assert_eq!(hold.progress, 0.2);
+    assert_eq!(hold.effect_opacity, 1.0);
+    assert!(!hold.mathematically_settled);
+
+    let end = animator
+        .sample(transition, AnimationTime::from_nanos(250_000_000))
+        .expect("settled sample");
+    assert_eq!(end.progress, 1.0);
+    assert_eq!(end.effect_opacity, 0.0);
+    assert!(end.mathematically_settled);
+}
+
+#[test]
+fn transition_snapshot_follows_the_animated_client_box() {
+    let client = rect(100.0, 80.0, 500.0, 500.0);
+    // A CSD shadow extends the visual group 20 px past the client box.
+    let visual = rect(80.0, 60.0, 540.0, 540.0);
+    let target = rect(0.0, 0.0, 1920.0, 1080.0);
+    let group =
+        LifecycleVisualGroup::for_transition(client, visual, client, target).expect("group");
+
+    assert_eq!(group.transition_visual_rect(client), Some(visual));
+    let stretched = group.transition_visual_rect(target).expect("stretched");
+    assert!((stretched.x() - -76.8).abs() < 1e-9, "{stretched:?}");
+    assert!((stretched.width() - 2073.6).abs() < 1e-9, "{stretched:?}");
+
+    let bounds = lifecycle_visual_transition_bounds(LifecycleEffectKind::Crossfade, group, 0.0)
+        .expect("bounds");
+    assert!(bounds.x() <= visual.x() && bounds.x() <= stretched.x());
+    assert!(bounds.x() + bounds.width() >= stretched.x() + stretched.width());
 }

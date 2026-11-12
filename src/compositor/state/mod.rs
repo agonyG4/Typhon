@@ -43,6 +43,7 @@ mod lifecycle_physical;
 mod lifecycle_precapture;
 pub(crate) mod lifecycle_retained;
 mod lifecycle_surface_snapshot;
+mod mode_transition_veil;
 #[cfg(test)]
 mod lifecycle_surface_snapshot_tests;
 mod output_membership;

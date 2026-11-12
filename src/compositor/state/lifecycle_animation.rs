@@ -177,10 +177,12 @@ impl CompositorState {
         let effect = match effect {
             LifecycleEffectKind::Lamp => "lamp",
             LifecycleEffectKind::Squash => "squash",
+            LifecycleEffectKind::Crossfade => "crossfade",
         };
         let direction = match direction {
             LifecycleDirection::Minimize => "minimize",
             LifecycleDirection::Restore => "restore",
+            LifecycleDirection::Transition => "transition",
         };
         eprintln!(
             "typhon.lifecycle_render event={stage} window_id={window_id:?} root_surface_id={root_surface_id} presentation_identity={presentation_identity:?} payload_id={payload_id:?} effect={effect} direction={direction} backend=egl-gles"
@@ -318,6 +320,7 @@ impl CompositorState {
         let slot = match direction {
             LifecycleDirection::Minimize => AnimationSlot::WindowMinimize,
             LifecycleDirection::Restore => AnimationSlot::WindowRestore,
+            LifecycleDirection::Transition => AnimationSlot::WindowFullscreen,
         };
         self.animation_control
             .effective_effect(slot, self.animation_runtime_capabilities())
@@ -376,6 +379,7 @@ impl CompositorState {
         let slot = match direction {
             LifecycleDirection::Minimize => AnimationSlot::WindowMinimize,
             LifecycleDirection::Restore => AnimationSlot::WindowRestore,
+            LifecycleDirection::Transition => AnimationSlot::WindowFullscreen,
         };
         let capabilities = self.animation_runtime_capabilities();
         match self
@@ -410,6 +414,7 @@ impl CompositorState {
         let slot = match direction {
             LifecycleDirection::Minimize => AnimationSlot::WindowMinimize,
             LifecycleDirection::Restore => AnimationSlot::WindowRestore,
+            LifecycleDirection::Transition => AnimationSlot::WindowFullscreen,
         };
         let configured_effect = self
             .animation_control
@@ -432,10 +437,12 @@ impl CompositorState {
         let operation = match direction {
             LifecycleDirection::Minimize => "minimize",
             LifecycleDirection::Restore => "restore",
+            LifecycleDirection::Transition => "transition",
         };
         let selected_effect = selected_effect.map_or("none", |effect| match effect {
             LifecycleEffectKind::Lamp => "lamp",
             LifecycleEffectKind::Squash => "squash",
+            LifecycleEffectKind::Crossfade => "crossfade",
         });
         let target_provenance = target_provenance.map_or("unavailable", |provenance| {
             match provenance {
@@ -736,6 +743,7 @@ impl CompositorState {
             speed,
             precapture_preparation,
             None,
+            None,
         );
         let (_identity, payload, reused_payload) = match admission {
             Ok(admission) => admission,
@@ -804,11 +812,12 @@ impl CompositorState {
             speed,
             None,
             None,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn install_lifecycle_motion_with_preparation(
+    pub(super) fn install_lifecycle_motion_with_preparation(
         &mut self,
         scene_node_id: crate::core::SceneNodeId,
         window_id: WindowId,
@@ -829,6 +838,7 @@ impl CompositorState {
             >,
         >,
         resolved_source_payload_id: Option<crate::compositor::PresentationRetainedVisualPayloadId>,
+        duration_nanos: Option<u64>,
     ) -> Result<
         (
             crate::presentation_animation::PresentationRetainedVisualIdentity,
@@ -881,7 +891,9 @@ impl CompositorState {
                             None,
                         )
                     })?,
-                LifecycleDirection::Restore => canonical_client_rect,
+                LifecycleDirection::Restore | LifecycleDirection::Transition => {
+                    canonical_client_rect
+                }
             };
             let target = self
                 .resolve_lifecycle_target(window_id, presented_source_client_rect)
@@ -1070,6 +1082,7 @@ impl CompositorState {
                     .window(window_id)
                     .map(|window| window.canonical_opacity().get())
                     .unwrap_or(1.0),
+                duration_nanos,
             },
             previous_identity,
             now,
@@ -1284,6 +1297,7 @@ impl CompositorState {
             speed,
             None,
             resolved_source_payload_id,
+            None,
         );
         let (_identity, payload, reused_payload) = match admission {
             Ok(admission) => admission,
@@ -1347,6 +1361,14 @@ impl CompositorState {
             let stable_order = payload.window_id.get() as usize;
             let (scene_band, layer_rank, stack_position, stable_order) =
                 self.renderable_root_stack_key(payload.root_surface_id, stable_order);
+            // A mode transition snapshot follows the window's animated box.
+            let mut visual_group = payload.visual_group;
+            if motion.direction == LifecycleDirection::Transition
+                && let Some(client_rect) =
+                    self.mode_transition_veil_client_rect(payload.root_surface_id, at)
+            {
+                visual_group.anchor_rect = client_rect;
+            }
             samples.push(LifecycleWindowSample {
                 window_id: payload.window_id,
                 root_surface_id: payload.root_surface_id,
@@ -1358,7 +1380,7 @@ impl CompositorState {
                     stack_position,
                     stable_order: stable_order as u64,
                 },
-                visual_group: payload.visual_group,
+                visual_group,
                 visual_source,
                 effect: motion.effect,
                 progress: motion.progress,
@@ -1402,9 +1424,12 @@ impl CompositorState {
         sample: &LifecycleSceneSample,
         surfaces: &[RenderableSurface],
     ) -> Vec<DecorationRenderInstance> {
+        // A mode transition snapshot holds client content only: the window's
+        // live decorations keep drawing at the animated box.
         let roots = sample
             .samples
             .iter()
+            .filter(|lamp| lamp.direction != LifecycleDirection::Transition)
             .map(|lamp| lamp.root_surface_id)
             .collect::<HashSet<_>>();
         let mut frozen = Vec::new();
@@ -1789,7 +1814,9 @@ impl CompositorState {
                     .sample(identity, AnimationTime::from_nanos(0))?;
                 let unavailable = match sample.effect {
                     LifecycleEffectKind::Lamp => !lamp_available,
-                    LifecycleEffectKind::Squash => !squash_available,
+                    LifecycleEffectKind::Squash | LifecycleEffectKind::Crossfade => {
+                        !squash_available
+                    }
                 };
                 unavailable.then_some((identity, sample.direction == LifecycleDirection::Restore))
             })

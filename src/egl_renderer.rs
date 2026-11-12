@@ -394,6 +394,7 @@ impl GlesSceneRenderer {
                 scene_vertex_buffer,
                 scene_vertex_buffer_capacity: MIN_VERTEX_BUFFER_BYTES,
                 scene_geometry_dirty: true,
+                hidden_live_content_roots: std::collections::HashSet::new(),
                 overlay_vertex_array,
                 overlay_vertex_buffer,
                 overlay_vertex_buffer_capacity: MIN_VERTEX_BUFFER_BYTES,

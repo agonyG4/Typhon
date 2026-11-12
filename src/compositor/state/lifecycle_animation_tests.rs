@@ -714,6 +714,7 @@ fn lifecycle_request_with_group(
         direction,
         effect: crate::window_lifecycle_animation::LifecycleEffectKind::Lamp,
         canonical_opacity: 1.0,
+        duration_nanos: None,
     }
 }
 
@@ -1311,6 +1312,7 @@ fn unactivated_lifecycle_reservation_and_orphan_executor_do_not_drive_compositor
                 direction: LifecycleDirection::Minimize,
                 effect: crate::window_lifecycle_animation::LifecycleEffectKind::Lamp,
                 canonical_opacity: 1.0,
+                duration_nanos: None,
             },
             None,
             started_at,
@@ -1435,6 +1437,7 @@ fn animation_policy_reconciliation_does_not_snap_an_orphan_executor() {
                 direction: LifecycleDirection::Minimize,
                 effect: crate::window_lifecycle_animation::LifecycleEffectKind::Lamp,
                 canonical_opacity: 1.0,
+                duration_nanos: None,
             },
             None,
             now,
@@ -3176,6 +3179,7 @@ fn cancel_teardown_and_renderer_unavailable_retire_exact_members() {
                 direction: LifecycleDirection::Minimize,
                 effect: crate::window_lifecycle_animation::LifecycleEffectKind::Lamp,
                 canonical_opacity: 1.0,
+                duration_nanos: None,
             },
             None,
             second_started_at,

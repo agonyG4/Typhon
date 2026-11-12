@@ -32,6 +32,10 @@ pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) scene_vertex_buffer: GlBuffer,
     pub(in crate::egl_renderer) scene_vertex_buffer_capacity: usize,
     pub(in crate::egl_renderer) scene_geometry_dirty: bool,
+    /// Owner roots whose client surfaces this frame leaves out: mode
+    /// transitions still showing their pre-transition snapshot. Their
+    /// decorations keep drawing.
+    pub(in crate::egl_renderer) hidden_live_content_roots: std::collections::HashSet<u32>,
     pub(in crate::egl_renderer) overlay_vertex_array: GlVertexArray,
     pub(in crate::egl_renderer) overlay_vertex_buffer: GlBuffer,
     pub(in crate::egl_renderer) overlay_vertex_buffer_capacity: usize,
@@ -485,6 +489,16 @@ impl SceneRenderState {
                 else {
                     continue;
                 };
+                if !self.hidden_live_content_roots.is_empty()
+                    && self.hidden_live_content_roots.contains(
+                        &presentation_owner_roots_by_surface
+                            .get(&surface.surface_id)
+                            .copied()
+                            .unwrap_or(surface.surface_id),
+                    )
+                {
+                    continue;
+                }
                 let echo_offset = wallpaper_echo
                     .filter(|echo| {
                         let owner_root = presentation_owner_roots_by_surface

@@ -178,7 +178,12 @@ impl SquashRenderState {
         for sample in lifecycle
             .samples
             .iter()
-            .filter(|sample| sample.effect == LifecycleEffectKind::Squash)
+            .filter(|sample| {
+                matches!(
+                    sample.effect,
+                    LifecycleEffectKind::Squash | LifecycleEffectKind::Crossfade
+                )
+            })
         {
             let initial_command_count = self.commands.len();
             if sample.visual_source.root_surface_id != sample.root_surface_id
@@ -215,14 +220,21 @@ impl SquashRenderState {
                 direction: sample.direction,
             };
 
-            let Some(target_rect) =
+            // A mode transition snapshot follows the window's animated client
+            // box, which the compositor re-samples into the anchor each frame.
+            let target_rect = if sample.effect == LifecycleEffectKind::Crossfade {
+                sample
+                    .visual_group
+                    .transition_visual_rect(sample.visual_group.anchor_rect)
+            } else {
                 oblivion_one::window_lifecycle_animation::squash_visual_rect_at_progress(
                     sample.visual_group.presented_source_client_rect,
                     sample.visual_group.anchor_rect,
                     sample.visual_group.presented_source_visual_rect,
                     sample.progress,
                 )
-            else {
+            };
+            let Some(target_rect) = target_rect else {
                 frame.record_fallback(
                     frame_sample,
                     LifecycleRenderFallbackReason::NoConsumedRepresentation,
@@ -332,8 +344,10 @@ impl SquashRenderState {
             .samples
             .iter()
             .filter(|sample| {
-                sample.effect == LifecycleEffectKind::Squash
-                    && presentation_identity
+                matches!(
+                    sample.effect,
+                    LifecycleEffectKind::Squash | LifecycleEffectKind::Crossfade
+                ) && presentation_identity
                         .is_none_or(|identity| sample.presentation_identity == identity)
             })
             .copied()
