@@ -74,8 +74,22 @@ def read_profiles() -> dict:
     return profiles
 
 
+def mired(kelvin: float) -> float:
+    return 1e6 / kelvin
+
+
+# Sensor readings this close to the neutral reading are not trusted: a
+# visible 6000 K step read 6488-6518 K in four sweeps, so near neutral the
+# iPhone CCT under-reports small shifts and a raw table would overcorrect.
+DEAD_ZONE_K = 100.0
+
+
 def load_calibration(profile: str) -> list[tuple[float, float]] | None:
-    """(measured K, requested K) pairs sorted by measured, made monotone."""
+    """(measured, requested) pairs in mireds relative to neutral, sorted, monotone.
+
+    Mireds space color shifts evenly, so interpolating there between neutral
+    and the first trusted point gives a smooth curve across the dead zone.
+    """
     try:
         points = [
             (float(p["measured"]), float(p["requested"]))
@@ -83,10 +97,20 @@ def load_calibration(profile: str) -> list[tuple[float, float]] | None:
         ]
     except (KeyError, ValueError, TypeError):
         return None
+    neutral = [measured for measured, requested in points if requested == NEUTRAL_K]
+    if not neutral:
+        return None
+    neutral_measured = statistics.mean(neutral)
     best: dict[float, list[float]] = {}
     for measured, requested in points:
+        if requested != NEUTRAL_K and abs(measured - neutral_measured) < DEAD_ZONE_K:
+            continue
         best.setdefault(requested, []).append(measured)
-    pairs = sorted((statistics.mean(values), requested) for requested, values in best.items())
+    # Offsets from neutral in mireds: (measured shift, requested shift).
+    pairs = sorted(
+        (mired(statistics.mean(values)) - mired(neutral_measured), mired(requested) - mired(NEUTRAL_K))
+        for requested, values in best.items()
+    )
     monotone: list[tuple[float, float]] = []
     for measured, requested in pairs:
         if not monotone or (measured > monotone[-1][0] and requested > monotone[-1][1]):
@@ -98,14 +122,16 @@ def request_for(wanted: float, table: list[tuple[float, float]] | None) -> float
     """Requested white point that makes the display measure `wanted` K."""
     if not table:
         return wanted
-    if wanted <= table[0][0]:
+    shift = mired(wanted) - mired(NEUTRAL_K)
+    if shift <= table[0][0]:
         (m0, r0), (m1, r1) = table[0], table[1]
-    elif wanted >= table[-1][0]:
+    elif shift >= table[-1][0]:
         (m0, r0), (m1, r1) = table[-2], table[-1]
     else:
-        index = next(i for i in range(1, len(table)) if table[i][0] >= wanted)
+        index = next(i for i in range(1, len(table)) if table[i][0] >= shift)
         (m0, r0), (m1, r1) = table[index - 1], table[index]
-    return r0 + (wanted - m0) * (r1 - r0) / (m1 - m0)
+    requested_shift = r0 + (shift - m0) * (r1 - r0) / (m1 - m0)
+    return 1e6 / (mired(NEUTRAL_K) + requested_shift)
 
 
 def calibrate(
