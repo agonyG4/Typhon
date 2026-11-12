@@ -440,9 +440,7 @@ impl LifecycleReplayDispatcher<'_> {
                 scissor,
                 sample,
             ),
-            LifecycleEffectKind::Squash | LifecycleEffectKind::Crossfade => self
-                .squash
-                .draw_overlay_for_sample(
+            LifecycleEffectKind::Squash => self.squash.draw_overlay_for_sample(
                 self.frame,
                 self.visual_store,
                 context,

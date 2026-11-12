@@ -1275,6 +1275,7 @@ impl PresentationEngine {
             .map(|track| track.transition.started_at())
     }
 
+    #[cfg(test)]
     pub(crate) fn sample_for_scene_node(
         &self,
         scene_node_id: SceneNodeId,

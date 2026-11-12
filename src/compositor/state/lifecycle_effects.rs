@@ -48,7 +48,7 @@ impl CompositorState {
             EffectAnchor::OutputPostProcess => None,
         };
         root_surface_id.is_none_or(|root| {
-            !lifecycle.render_suppresses_root(root)
+            !lifecycle.restore_suppresses_root(root)
                 && fullscreen_plan.allows_composition_root(root)
         })
     }

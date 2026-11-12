@@ -370,14 +370,6 @@ impl CompositorState {
         geometry: WindowGeometry,
         transition: VisualGeometryTransition,
     ) {
-        // Snapshot the content before the visual geometry moves the
-        // surfaces' render placement to the target box.
-        let mode_veil = match transition {
-            VisualGeometryTransition::Animated { kind, .. } => {
-                self.prepare_mode_transition_veil(root_surface_id, kind)
-            }
-            VisualGeometryTransition::Immediate => None,
-        };
         let target_cleared = self
             .renderable_surfaces
             .iter_mut()
@@ -415,9 +407,6 @@ impl CompositorState {
                 }
                 VisualGeometryTransition::Animated { source, kind } => {
                     self.animate_toplevel_visual_geometry(root_surface_id, source, geometry, kind);
-                    if let Some(mode_veil) = mode_veil {
-                        self.begin_mode_transition_veil(mode_veil, kind);
-                    }
                 }
             }
         }

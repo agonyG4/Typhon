@@ -1777,8 +1777,6 @@ impl CompositorState {
         {
             return false;
         }
-        // Minimize owns the lifecycle slot; a mode transition snapshot ends.
-        self.cancel_mode_transition_veil(window_id);
         let lifecycle_scene_node_id = self.scene_node_id_for_window_group(window_id);
         let has_active_lifecycle = lifecycle_scene_node_id
             .and_then(|scene_node_id| {

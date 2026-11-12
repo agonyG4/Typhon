@@ -37,32 +37,16 @@ pub const ASTREA_LAMP_FINAL_OPACITY_START: f64 = 0.98;
 const MAX_LIFECYCLE_RENDER_EVIDENCE_ENTRIES: usize = 65_536;
 const MAX_LIFECYCLE_RENDER_FALLBACK_ENTRIES: usize = 65_536;
 
-/// Fraction of a mode transition spent showing only the pre-transition
-/// snapshot. Clients answer a mode configure with frames still laid out for
-/// the old size (kitty's first fullscreen buffer keeps the old grid until its
-/// resize debounce and the TUI's redraw); the live window stays hidden until
-/// they had time to settle.
-pub const MODE_TRANSITION_HOLD_END: f64 = 0.4;
-/// Mode transitions whose geometry curve has no fixed duration (springs)
-/// cross-fade over this long.
-pub const MODE_TRANSITION_DEFAULT_DURATION_MS: u64 = 300;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleDirection {
     Minimize,
     Restore,
-    /// Maximize/fullscreen enter or exit: the window stays mapped and only its
-    /// content is veiled by the pre-transition snapshot.
-    Transition,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LifecycleEffectKind {
     Lamp,
     Squash,
-    /// Pre-transition snapshot stretched over the animated window box, then
-    /// faded out over the live content.
-    Crossfade,
 }
 
 impl LifecycleEffectKind {
@@ -78,7 +62,6 @@ impl LifecycleEffectKind {
         match self {
             Self::Lamp => ASTREA_LAMP_BASE_DURATION_MS,
             Self::Squash => crate::window_lifecycle_squash::MINIMIZE_SQUASH_BASE_DURATION_MS,
-            Self::Crossfade => MODE_TRANSITION_DEFAULT_DURATION_MS,
         }
     }
 }
@@ -86,26 +69,10 @@ impl LifecycleEffectKind {
 impl LifecycleDirection {
     const fn target_progress(self) -> f64 {
         match self {
-            Self::Minimize | Self::Transition => 1.0,
+            Self::Minimize => 1.0,
             Self::Restore => 0.0,
         }
     }
-}
-
-/// Opacity of the pre-transition snapshot: opaque through the hold, then a
-/// smoothstep fade to zero by the end of the transition.
-pub fn crossfade_opacity(progress: f64) -> f64 {
-    if !progress.is_finite() {
-        return 0.0;
-    }
-    let fade = ((progress - MODE_TRANSITION_HOLD_END) / (1.0 - MODE_TRANSITION_HOLD_END))
-        .clamp(0.0, 1.0);
-    1.0 - fade * fade * (3.0 - 2.0 * fade)
-}
-
-/// Whether a mode transition at `progress` still hides the live window.
-pub fn crossfade_hides_live_content(progress: f64) -> bool {
-    progress < MODE_TRANSITION_HOLD_END
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,56 +257,7 @@ impl LifecycleVisualGroup {
                 output_width,
                 output_height,
             ),
-            LifecycleEffectKind::Crossfade => Self::for_transition(
-                canonical_client_rect,
-                canonical_visual_rect,
-                presented_source_client_rect,
-                target.rect,
-            ),
         }
-    }
-
-    /// Visual group of a mode transition snapshot. The snapshot is captured
-    /// where the window was last presented; `anchor_rect` is the client box
-    /// it is drawn into (re-sampled from the geometry track every frame) and
-    /// `portal_rect` the box it ends in, kept for damage bounds.
-    pub fn for_transition(
-        canonical_client_rect: PresentationRect,
-        canonical_visual_rect: PresentationRect,
-        presented_source_client_rect: PresentationRect,
-        target_client_rect: PresentationRect,
-    ) -> Option<Self> {
-        if !valid_rect(target_client_rect) {
-            return None;
-        }
-        let presented_source_visual_rect = presented_visual_rect(
-            canonical_client_rect,
-            canonical_visual_rect,
-            presented_source_client_rect,
-        )?;
-        Some(Self {
-            canonical_client_rect,
-            canonical_visual_rect,
-            presented_source_client_rect,
-            presented_source_visual_rect,
-            anchor_rect: target_client_rect,
-            anchor_provenance: LifecycleTargetProvenance::RememberedDestination,
-            portal_rect: target_client_rect,
-            sink_rect: target_client_rect,
-            lamp_direction: LampDirection::Bottom,
-            shape_factor: 0.0,
-            bump_distance: 0.0,
-        })
-    }
-
-    /// Where a mode transition snapshot is drawn for the client box
-    /// `client_rect`.
-    pub fn transition_visual_rect(self, client_rect: PresentationRect) -> Option<PresentationRect> {
-        crate::window_lifecycle_squash::squash_transform_rect(
-            self.presented_source_client_rect,
-            client_rect,
-            self.presented_source_visual_rect,
-        )
     }
 
     pub fn from_resolved_effect_bounds_with_source_visual_rect(
@@ -542,8 +460,6 @@ pub(crate) struct LifecycleMotionRequest {
     pub(crate) direction: LifecycleDirection,
     pub(crate) effect: LifecycleEffectKind,
     pub(crate) canonical_opacity: f64,
-    /// Fixed duration, used by mode transitions to span their geometry curve.
-    pub(crate) duration_nanos: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -584,17 +500,6 @@ pub struct LifecycleWindowSample {
     pub mathematically_settled: bool,
 }
 
-impl LifecycleWindowSample {
-    /// Whether the live window must stay out of this frame.
-    pub fn suppresses_live_content(&self) -> bool {
-        match self.direction {
-            LifecycleDirection::Restore => true,
-            LifecycleDirection::Transition => crossfade_hides_live_content(self.progress),
-            LifecycleDirection::Minimize => false,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct LifecycleSceneSample {
     pub sampled_at: AnimationTime,
@@ -619,15 +524,6 @@ impl LifecycleSceneSample {
         self.samples.iter().any(|sample| {
             sample.root_surface_id == root_surface_id
                 && sample.direction == LifecycleDirection::Restore
-        })
-    }
-
-    /// Roots whose live content this frame must not draw: restoring windows
-    /// and mode transitions still holding their pre-transition snapshot.
-    /// Input routing keeps using `restore_suppresses_root`.
-    pub fn render_suppresses_root(&self, root_surface_id: u32) -> bool {
-        self.samples.iter().any(|sample| {
-            sample.root_surface_id == root_surface_id && sample.suppresses_live_content()
         })
     }
 
@@ -896,19 +792,6 @@ pub fn lifecycle_visual_transition_bounds(
                 visual_group.presented_source_visual_rect,
             )
         }
-        LifecycleEffectKind::Crossfade => {
-            let current = visual_group.transition_visual_rect(visual_group.anchor_rect)?;
-            let target = visual_group.transition_visual_rect(visual_group.portal_rect)?;
-            [visual_group.presented_source_visual_rect, current, target]
-                .into_iter()
-                .reduce(|bounds, rect| {
-                    let left = bounds.x().min(rect.x());
-                    let top = bounds.y().min(rect.y());
-                    let right = (bounds.x() + bounds.width()).max(rect.x() + rect.width());
-                    let bottom = (bounds.y() + bounds.height()).max(rect.y() + rect.height());
-                    PresentationRect::new(left, top, right - left, bottom - top).unwrap_or(bounds)
-                })
-        }
     }
 }
 
@@ -969,10 +852,7 @@ pub(crate) fn lifecycle_sample_requires_physical_ack(
         output_width,
         output_height,
     ) && (effect_opacity > f64::EPSILON
-        || (matches!(
-            effect,
-            LifecycleEffectKind::Squash | LifecycleEffectKind::Crossfade
-        ) && mathematically_settled))
+        || (effect == LifecycleEffectKind::Squash && mathematically_settled))
 }
 
 pub fn squash_client_rect_at_progress(
@@ -1091,7 +971,6 @@ fn lifecycle_snapshot_signature(samples: &[LifecycleFrameSample]) -> u64 {
             match sample.direction {
                 LifecycleDirection::Minimize => 1,
                 LifecycleDirection::Restore => 2,
-                LifecycleDirection::Transition => 9,
             },
             match sample.visual_group.lamp_direction {
                 LampDirection::Top => 3,
@@ -1102,7 +981,6 @@ fn lifecycle_snapshot_signature(samples: &[LifecycleFrameSample]) -> u64 {
             match sample.effect {
                 LifecycleEffectKind::Lamp => 7,
                 LifecycleEffectKind::Squash => 8,
-                LifecycleEffectKind::Crossfade => 10,
             },
         ] {
             signature ^= value;
@@ -1188,7 +1066,6 @@ impl WindowLifecycleAnimator {
             direction,
             effect: requested_effect,
             canonical_opacity: requested_canonical_opacity,
-            duration_nanos: requested_duration_nanos,
         } = request;
         if presentation_identity.kind()
             != crate::presentation_animation::PresentationRetainedVisualKind::WindowLifecycle
@@ -1216,7 +1093,7 @@ impl WindowLifecycleAnimator {
             .as_ref()
             .map(|transition| transition_progress(transition, now))
             .unwrap_or_else(|| match direction {
-                LifecycleDirection::Minimize | LifecycleDirection::Transition => 0.0,
+                LifecycleDirection::Minimize => 0.0,
                 LifecycleDirection::Restore => 1.0,
             });
         let remaining = (direction.target_progress() - start_progress).abs();
@@ -1234,9 +1111,6 @@ impl WindowLifecycleAnimator {
                 LifecycleEffectKind::Squash => {
                     crate::window_lifecycle_squash::squash_duration_nanos(speed, remaining)
                 }
-                LifecycleEffectKind::Crossfade => requested_duration_nanos.unwrap_or(
-                    effect.base_duration_ms().saturating_mul(1_000_000),
-                ),
             }
         };
         let transition = LifecycleMotionState {
@@ -1376,7 +1250,6 @@ fn sample_transition(
                 progress,
                 transition.canonical_opacity,
             ),
-            LifecycleEffectKind::Crossfade => crossfade_opacity(progress),
         },
         effect: transition.effect,
         direction: transition.direction,
