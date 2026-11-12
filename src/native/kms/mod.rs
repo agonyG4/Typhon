@@ -1,5 +1,6 @@
 mod atomic;
 mod backend;
+pub mod color;
 mod ioctl;
 mod legacy;
 mod properties;

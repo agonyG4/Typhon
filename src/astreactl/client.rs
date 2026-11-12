@@ -161,6 +161,10 @@ fn decode_command_result(
             serde_json::from_value::<crate::control_snapshots::PresentationTraceSnapshot>(value)
                 .map(AstreactlResult::PresentationTrace)
         }
+        "display.whitepoint.get" | "display.whitepoint.set" => {
+            serde_json::from_value::<crate::control_snapshots::DisplayWhitepointSnapshot>(value)
+                .map(AstreactlResult::DisplayWhitepoint)
+        }
         "animation.config.get" | "animation.config.set" => {
             serde_json::from_value::<crate::animation_control::AnimationControlSnapshot>(value)
                 .map(AstreactlResult::Animation)

@@ -334,6 +334,17 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             ));
         }
         parse_presentation_command(&positionals[1..])?
+    } else if command == "whitepoint" {
+        if keyboard_configure.has_any()
+            || cursor_theme.is_some()
+            || cursor_size.is_some()
+            || wallpaper_fit.is_some()
+        {
+            return Err(AstreactlError::Usage(
+                "whitepoint commands do not accept unrelated options".to_string(),
+            ));
+        }
+        parse_whitepoint_command(&positionals[1..])?
     } else if command == "animation" {
         if keyboard_configure.has_any()
             || cursor_theme.is_some()
@@ -409,6 +420,45 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
         return Ok(7);
     }
     Ok(0)
+}
+
+fn parse_whitepoint_command(
+    positionals: &[String],
+) -> Result<(&'static str, &'static str, serde_json::Value), AstreactlError> {
+    const USAGE: &str = "whitepoint takes get, reset, or set kelvin=K | set x=X y=Y";
+    match positionals.first().map(String::as_str) {
+        Some("get") if positionals.len() == 1 => Ok((
+            "whitepoint",
+            "display.whitepoint.get",
+            serde_json::json!({}),
+        )),
+        Some("reset") if positionals.len() == 1 => Ok((
+            "whitepoint",
+            "display.whitepoint.set",
+            serde_json::json!({"reset": true}),
+        )),
+        Some("set") if positionals.len() > 1 => {
+            let mut args = serde_json::Map::new();
+            for assignment in &positionals[1..] {
+                let (key, value) = assignment
+                    .split_once('=')
+                    .ok_or_else(|| AstreactlError::Usage(USAGE.to_string()))?;
+                if !matches!(key, "kelvin" | "x" | "y") {
+                    return Err(AstreactlError::Usage(USAGE.to_string()));
+                }
+                let value: f64 = value
+                    .parse()
+                    .map_err(|_| AstreactlError::Usage(USAGE.to_string()))?;
+                args.insert(key.to_string(), serde_json::Value::from(value));
+            }
+            Ok((
+                "whitepoint",
+                "display.whitepoint.set",
+                serde_json::Value::Object(args),
+            ))
+        }
+        _ => Err(AstreactlError::Usage(USAGE.to_string())),
+    }
 }
 
 fn parse_presentation_command(

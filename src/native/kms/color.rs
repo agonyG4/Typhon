@@ -1,0 +1,149 @@
+//! Display white point via the CRTC color transformation matrix (CTM).
+//!
+//! The compositor never touches `CTM` until a white point is requested, so
+//! outputs keep whatever the driver programmed until then. Once managed, every
+//! presentation request carries the current blob ID (0 = no transform).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::BlobId;
+
+/// `u64::MAX` = unmanaged; otherwise the CTM blob ID to program (0 = none).
+static MANAGED_CRTC_CTM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The CTM value presentation requests must carry, or `None` while the
+/// compositor has never managed the white point.
+pub fn managed_crtc_ctm() -> Option<u64> {
+    match MANAGED_CRTC_CTM.load(Ordering::Acquire) {
+        u64::MAX => None,
+        blob => Some(blob),
+    }
+}
+
+/// Publish the CTM blob for every following presentation (`None` = identity).
+pub fn set_managed_crtc_ctm(blob: Option<BlobId>) {
+    MANAGED_CRTC_CTM.store(blob.map_or(0, |blob| u64::from(blob.get())), Ordering::Release);
+}
+
+/// CIE 1931 xy of D65, the white point an sRGB panel shows with no transform.
+pub const D65_XY: (f64, f64) = (0.3127, 0.3290);
+
+/// Planckian-locus chromaticity for a correlated color temperature
+/// (Kim et al. cubic spline, valid 1667 K..25000 K).
+pub fn kelvin_to_xy(kelvin: f64) -> (f64, f64) {
+    let t = kelvin.clamp(1667.0, 25000.0);
+    let (t1, t2, t3) = (1e3 / t, 1e6 / (t * t), 1e9 / (t * t * t));
+    let x = if t <= 4000.0 {
+        -0.2661239 * t3 - 0.2343589 * t2 + 0.8776956 * t1 + 0.179910
+    } else {
+        -3.0258469 * t3 + 2.1070379 * t2 + 0.2226347 * t1 + 0.240390
+    };
+    let (x2, x3) = (x * x, x * x * x);
+    let y = if t <= 2222.0 {
+        -1.1063814 * x3 - 1.34811020 * x2 + 2.18555832 * x - 0.20219683
+    } else if t <= 4000.0 {
+        -0.9549476 * x3 - 1.37418593 * x2 + 2.09137015 * x - 0.16748867
+    } else {
+        3.0817580 * x3 - 5.87338670 * x2 + 3.75112997 * x - 0.37001483
+    };
+    (x, y)
+}
+
+/// McCamy's approximation of the correlated color temperature of `xy`.
+pub fn xy_to_kelvin(x: f64, y: f64) -> f64 {
+    let n = (x - 0.3320) / (0.1858 - y);
+    449.0 * n.powi(3) + 3525.0 * n.powi(2) + 6823.3 * n + 5520.33
+}
+
+fn white_rgb(x: f64, y: f64) -> [f64; 3] {
+    let (cx, cy, cz) = (x / y, 1.0, (1.0 - x - y) / y);
+    [
+        3.2404542 * cx - 1.5371385 * cy - 0.4985314 * cz,
+        -0.9692660 * cx + 1.8760108 * cy + 0.0415560 * cz,
+        0.0556434 * cx - 0.2040259 * cy + 1.0572252 * cz,
+    ]
+}
+
+/// Per-channel gains that move an sRGB panel's D65 white to `xy`, normalized
+/// so the brightest channel stays at 1 (never clips, only dims channels).
+pub fn whitepoint_gains(x: f64, y: f64) -> Option<[f64; 3]> {
+    if !(0.0..1.0).contains(&x) || !(0.01..1.0).contains(&y) || x + y >= 1.0 {
+        return None;
+    }
+    let target = white_rgb(x, y);
+    let reference = white_rgb(D65_XY.0, D65_XY.1);
+    let mut gains = [0.0; 3];
+    for channel in 0..3 {
+        gains[channel] = (target[channel] / reference[channel]).max(0.0);
+    }
+    let peak = gains.iter().copied().fold(0.0_f64, f64::max);
+    (peak > 0.0).then(|| gains.map(|gain| gain / peak))
+}
+
+/// `drm_color_ctm`: 3x3 row-major, S31.32 sign-magnitude fixed point.
+pub fn ctm_from_gains(gains: [f64; 3]) -> [u64; 9] {
+    let mut matrix = [0u64; 9];
+    for (channel, gain) in gains.into_iter().enumerate() {
+        matrix[channel * 4] = s31_32(gain);
+    }
+    matrix
+}
+
+fn s31_32(value: f64) -> u64 {
+    let magnitude = (value.abs() * 4_294_967_296.0).round() as u64 & !(1 << 63);
+    if value < 0.0 { magnitude | (1 << 63) } else { magnitude }
+}
+
+/// True when the gains are close enough to 1 that no transform is needed.
+pub fn gains_are_identity(gains: [f64; 3]) -> bool {
+    gains.iter().all(|gain| (gain - 1.0).abs() < 1e-4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d65_white_point_is_identity() {
+        let gains = whitepoint_gains(D65_XY.0, D65_XY.1).unwrap();
+        assert!(gains_are_identity(gains), "{gains:?}");
+    }
+
+    #[test]
+    fn warm_white_point_dims_blue_and_keeps_red() {
+        let (x, y) = kelvin_to_xy(3400.0);
+        let [r, g, b] = whitepoint_gains(x, y).unwrap();
+        assert!((r - 1.0).abs() < 1e-9);
+        assert!(g < 1.0 && b < g, "{r} {g} {b}");
+    }
+
+    #[test]
+    fn cool_white_point_dims_red() {
+        let (x, y) = kelvin_to_xy(9000.0);
+        let [r, _, b] = whitepoint_gains(x, y).unwrap();
+        assert!(r < 1.0 && (b - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn kelvin_round_trips_through_mccamy() {
+        for kelvin in [2700.0, 4000.0, 5000.0, 6500.0, 8000.0] {
+            let (x, y) = kelvin_to_xy(kelvin);
+            assert!((xy_to_kelvin(x, y) - kelvin).abs() < 60.0, "{kelvin}");
+        }
+    }
+
+    #[test]
+    fn ctm_is_diagonal_s31_32() {
+        let matrix = ctm_from_gains([1.0, 0.5, 0.25]);
+        assert_eq!(matrix[0], 1 << 32);
+        assert_eq!(matrix[4], 1 << 31);
+        assert_eq!(matrix[8], 1 << 30);
+        assert!(matrix.iter().enumerate().all(|(i, v)| i % 4 == 0 || *v == 0));
+    }
+
+    #[test]
+    fn invalid_chromaticity_is_rejected() {
+        assert!(whitepoint_gains(0.7, 0.5).is_none());
+        assert!(whitepoint_gains(0.3, 0.0).is_none());
+    }
+}

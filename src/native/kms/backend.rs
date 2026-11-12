@@ -757,6 +757,35 @@ impl DrmAtomicBackend {
         AtomicCommitSubmitter::new(self.fd, self.discovery.pipeline.clone())
     }
 
+    /// Whether this CRTC exposes the color transformation matrix.
+    pub fn supports_crtc_ctm(&self) -> bool {
+        self.discovery.pipeline.crtc_props.ctm.is_some()
+    }
+
+    /// Create a `drm_color_ctm` property blob (row-major S31.32 values).
+    pub fn create_ctm_blob(&self, matrix: &[u64; 9]) -> Result<BlobId, AtomicKmsError> {
+        let mut bytes = [0u8; 72];
+        for (chunk, value) in bytes.chunks_exact_mut(8).zip(matrix) {
+            chunk.copy_from_slice(&value.to_ne_bytes());
+        }
+        let fd = unsafe { BorrowedFd::borrow_raw(self.fd) };
+        let blob = drm_ffi::mode::create_property_blob(fd, &mut bytes).map_err(|error| {
+            AtomicKmsError::new(
+                AtomicKmsErrorKind::BlobCreation,
+                format!("create CTM blob: {error}"),
+            )
+        })?;
+        BlobId::new(blob.blob_id).ok_or_else(|| {
+            AtomicKmsError::new(AtomicKmsErrorKind::BlobCreation, "DRM returned CTM blob ID zero")
+        })
+    }
+
+    /// Drop the compositor's handle; committed state keeps its own reference.
+    pub fn destroy_property_blob(&self, blob: BlobId) {
+        let fd = unsafe { BorrowedFd::borrow_raw(self.fd) };
+        let _ = drm_ffi::mode::destroy_property_blob(fd, blob.get());
+    }
+
     pub fn prepare_runtime_modeset_candidate(
         &self,
         mode: drm_sys::drm_mode_modeinfo,

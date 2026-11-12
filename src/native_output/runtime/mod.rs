@@ -131,6 +131,7 @@ mod cursor_responsiveness;
 mod cycle;
 mod cycle_dispatch;
 mod direct_plan;
+mod display_whitepoint;
 mod dmabuf_release;
 mod frame;
 mod frame_scene_identity;

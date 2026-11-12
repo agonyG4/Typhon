@@ -1139,6 +1139,24 @@ pub struct PresentationTraceSnapshot {
     pub path: Option<String>,
 }
 
+/// Compositor-managed display white point (CRTC CTM).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+pub struct DisplayWhitepointSnapshot {
+    /// The output exposes a CTM the compositor can program.
+    pub supported: bool,
+    /// The compositor owns the CTM (false until the first set).
+    pub managed: bool,
+    /// Target white chromaticity; D65 when no transform is active.
+    pub x: f64,
+    pub y: f64,
+    /// Approximate correlated color temperature of `x`/`y`.
+    pub kelvin: f64,
+    /// Per-channel gains programmed into the CTM diagonal.
+    pub gains: [f64; 3],
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum AstreactlResult {
@@ -1163,6 +1181,7 @@ pub enum AstreactlResult {
     Animation(crate::animation_control::AnimationControlSnapshot),
     PresentationPolicy(PresentationPolicySnapshot),
     PresentationTrace(PresentationTraceSnapshot),
+    DisplayWhitepoint(DisplayWhitepointSnapshot),
     Wallpaper(WallpaperSnapshot),
     WallpaperList(WallpaperListSnapshot),
 }

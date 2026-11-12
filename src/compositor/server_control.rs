@@ -104,6 +104,13 @@ impl crate::compositor::CompositorState {
         self.material_program_rendering_available = available;
     }
 
+    pub(crate) fn note_output_color_change(&mut self) {
+        self.advance_render_generation_with_scene_effect(
+            super::RenderGenerationCause::OutputChange,
+            false,
+        );
+    }
+
     pub(crate) fn note_trusted_effect_registry_reload(&mut self) {
         self.advance_render_generation_with_scene_effect(
             super::RenderGenerationCause::EffectBinding,
@@ -303,6 +310,11 @@ impl OwnCompositorServer {
     }
 
     #[doc(hidden)]
+    /// Present a new frame so a changed output color transform reaches KMS.
+    pub fn note_output_color_change(&mut self) {
+        self.state.note_output_color_change();
+    }
+
     pub fn note_trusted_effect_registry_reload(&mut self) {
         self.state.note_trusted_effect_registry_reload();
     }

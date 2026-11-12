@@ -227,6 +227,20 @@ pub fn human(result: &AstreactlResult) -> String {
             sanitize_optional_text(snapshot.last_reload_error.as_deref()),
         ),
         AstreactlResult::Animation(snapshot) => format_animation(snapshot),
+        AstreactlResult::DisplayWhitepoint(snapshot) => format!(
+            "White point: {}\nChromaticity: x={:.4} y={:.4} (~{:.0} K)\nGains: R={:.4} G={:.4} B={:.4}",
+            match (snapshot.supported, snapshot.managed) {
+                (false, _) => "unsupported (no CRTC CTM)",
+                (true, false) => "driver default",
+                (true, true) => "managed",
+            },
+            snapshot.x,
+            snapshot.y,
+            snapshot.kelvin,
+            snapshot.gains[0],
+            snapshot.gains[1],
+            snapshot.gains[2],
+        ),
         AstreactlResult::PresentationTrace(snapshot) => format!(
             "Presentation trace: {}{}",
             if snapshot.active { "on" } else { "off" },

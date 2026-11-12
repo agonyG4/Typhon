@@ -422,7 +422,22 @@ impl AtomicRequest {
         } else {
             self.set_crtc_vrr_enabled(pipeline, false)?;
         }
+        self.set_managed_crtc_ctm(pipeline)?;
         Ok(())
+    }
+
+    /// Carry the compositor-managed white point CTM, once one was requested.
+    pub fn set_managed_crtc_ctm(
+        &mut self,
+        pipeline: &AtomicPipelineProperties,
+    ) -> Result<bool, AtomicKmsError> {
+        let (Some(property), Some(blob)) =
+            (pipeline.crtc_props.ctm, super::color::managed_crtc_ctm())
+        else {
+            return Ok(false);
+        };
+        self.set_crtc(pipeline.crtc, property, blob)?;
+        Ok(true)
     }
 
     pub fn set_crtc(
