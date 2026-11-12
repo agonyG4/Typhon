@@ -1,44 +1,45 @@
 #!/usr/bin/env python3
-"""Mirror an iPhone's True Tone onto the Typhon display white point.
+"""True Tone for the Typhon display, driven by an iPhone's ambient light sensor.
 
-iOS CoreBrightness ("Harmony") logs each True Tone ramp as
-`[WP update: Harmony]: (x0;y0) -> (x1;y1) t: seconds`. This replays those
-ramps locally at RATE_HZ through `astreactl whitepoint set x= y=`, which the
-compositor turns into a CRTC color transformation matrix.
+The iPhone's CoreBrightness logs ~4 ambient samples per second
+(`sample update (mode 2): lux=… CCT=…`). Its CCT field is calibrated: with the
+phone facing this monitor at D65 it read 6494-6531 K. (The logged xy and the
+"Harmony" white point ramps live in an uncalibrated space — they read ~8600 K
+for the same white — so they are not used.)
 
-Usage: truetone-sync.py [--astreactl PATH] [--rate HZ] [--dry-run]
-Needs `pymobiledevice3` able to read the device syslog (USB or tunnel).
-On exit the white point is reset to neutral.
+The display white point moves from D65 toward the ambient CCT by --strength,
+clamped to [--min, --max], and each change ramps over --ramp seconds through
+`astreactl whitepoint set kelvin=K`. On exit the white point is reset.
+
+Keep the phone's front sensor away from this monitor, or it measures the
+display it is tinting.
+
+Usage: truetone-sync.py [--strength 0.5] [--min 4500] [--max 7500] [--dry-run]
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import queue
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import threading
 import time
 
-NUM = r"(-?[\d.]+)"
-RAMP = re.compile(rf"\[WP update: Harmony\]: \({NUM};{NUM}\) -> \({NUM};{NUM}\) t: {NUM}")
-TT_STATE = re.compile(r"\[Color Mitigation\] .*?ttActive=(\d)")
-D65 = (0.3127, 0.3290)
-
-
-def mccamy(x: float, y: float) -> float:
-    n = (x - 0.3320) / (0.1858 - y)
-    return 449 * n**3 + 3525 * n**2 + 6823.3 * n + 5520.33
+SAMPLE = re.compile(r"sample update \(mode \d+\): lux=([\d.]+) CCT=([\d.]+)")
+NEUTRAL_K = 6500.0
 
 
 def syslog_reader(events: queue.Queue) -> None:
-    """Feed parsed True Tone events; restart the syslog stream if it drops."""
+    """Feed (lux, cct) samples; restart the syslog stream if it drops."""
     while True:
         proc = subprocess.Popen(
-            ["pymobiledevice3", "syslog", "live", "-m", "CoreBrightness"],
+            ["pymobiledevice3", "syslog", "live", "-pn", "backboardd", "-m", "sample update"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -46,13 +47,10 @@ def syslog_reader(events: queue.Queue) -> None:
         )
         assert proc.stdout is not None
         for line in proc.stdout:
-            if m := RAMP.search(line):
-                x0, y0, x1, y1, seconds = map(float, m.groups())
-                events.put(("ramp", (x0, y0), (x1, y1), seconds))
-            elif m := TT_STATE.search(line):
-                events.put(("active", m.group(1) == "1"))
+            if m := SAMPLE.search(line):
+                events.put((float(m.group(1)), float(m.group(2))))
         proc.wait()
-        events.put(("disconnected",))
+        events.put(None)
         time.sleep(2.0)
 
 
@@ -60,18 +58,18 @@ class Sink:
     def __init__(self, astreactl: str, dry_run: bool) -> None:
         self.astreactl = astreactl
         self.dry_run = dry_run
-        self.last: tuple[float, float] | None = None
+        self.last: int | None = None
 
-    def set(self, xy: tuple[float, float]) -> None:
-        rounded = (round(xy[0], 5), round(xy[1], 5))
-        if rounded == self.last:
+    def set(self, kelvin: float) -> None:
+        value = int(round(kelvin))
+        if value == self.last:
             return
-        self.last = rounded
+        self.last = value
         if self.dry_run:
-            print(f"set x={rounded[0]} y={rounded[1]} (~{mccamy(*rounded):.0f} K)", flush=True)
+            print(f"set kelvin={value}", flush=True)
             return
         subprocess.run(
-            [self.astreactl, "whitepoint", "set", f"x={rounded[0]}", f"y={rounded[1]}"],
+            [self.astreactl, "whitepoint", "set", f"kelvin={value}"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -86,7 +84,12 @@ class Sink:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--astreactl", default=shutil.which("astreactl") or "astreactl")
+    parser.add_argument("--strength", type=float, default=0.5, help="0 = off, 1 = match ambient")
+    parser.add_argument("--min", dest="min_k", type=float, default=4500.0)
+    parser.add_argument("--max", dest="max_k", type=float, default=7500.0)
+    parser.add_argument("--ramp", type=float, default=5.0, help="seconds per transition")
     parser.add_argument("--rate", type=float, default=20.0, help="ramp update rate (Hz)")
+    parser.add_argument("--threshold", type=float, default=75.0, help="minimum target change (K)")
     parser.add_argument("--dry-run", action="store_true", help="print instead of applying")
     args = parser.parse_args()
 
@@ -95,11 +98,12 @@ def main() -> int:
     threading.Thread(target=syslog_reader, args=(events,), daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
-    current = D65
-    ramp: tuple[tuple[float, float], tuple[float, float], float, float] | None = None
-    active = True
+    window: collections.deque[float] = collections.deque(maxlen=8)  # ~2 s of samples
+    current = NEUTRAL_K
+    target = NEUTRAL_K
+    ramp: tuple[float, float, float] | None = None  # (start K, target K, start time)
     period = 1.0 / args.rate
-    print("truetone-sync: waiting for iPhone True Tone updates…", flush=True)
+    print("truetone-sync: waiting for iPhone ambient samples (screen must be on)…", flush=True)
     try:
         while True:
             try:
@@ -108,26 +112,19 @@ def main() -> int:
                 event = None
             now = time.monotonic()
             if event is not None:
-                kind = event[0]
-                if kind == "ramp":
-                    _, start, target, seconds = event
-                    # Start from what we show now so interrupted ramps stay smooth.
-                    ramp = (current, target, now, max(seconds, 0.0))
-                    print(f"ramp → {mccamy(*target):.0f} K in {seconds:.1f}s", flush=True)
-                elif kind == "active" and event[1] != active:
-                    active = event[1]
-                    print(f"True Tone {'on' if active else 'off'}", flush=True)
-                    if not active:
-                        ramp = (current, D65, now, 1.0)
-                elif kind == "disconnected":
-                    print("syslog stream ended; retrying…", flush=True)
+                _lux, cct = event
+                window.append(cct)
+                ambient = statistics.median(window)
+                wanted = NEUTRAL_K + args.strength * (ambient - NEUTRAL_K)
+                wanted = min(args.max_k, max(args.min_k, wanted))
+                if abs(wanted - target) >= args.threshold:
+                    target = wanted
+                    ramp = (current, target, now)
+                    print(f"ambient {ambient:.0f} K → display {target:.0f} K", flush=True)
             if ramp is not None:
-                start, target, began, seconds = ramp
-                progress = 1.0 if seconds <= 0 else min(1.0, (now - began) / seconds)
-                current = (
-                    start[0] + (target[0] - start[0]) * progress,
-                    start[1] + (target[1] - start[1]) * progress,
-                )
+                start, goal, began = ramp
+                progress = 1.0 if args.ramp <= 0 else min(1.0, (now - began) / args.ramp)
+                current = start + (goal - start) * progress
                 sink.set(current)
                 if progress >= 1.0:
                     ramp = None

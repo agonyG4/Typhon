@@ -80,10 +80,19 @@ pub fn whitepoint_gains(x: f64, y: f64) -> Option<[f64; 3]> {
     (peak > 0.0).then(|| gains.map(|gain| gain / peak))
 }
 
-/// `drm_color_ctm`: 3x3 row-major, S31.32 sign-magnitude fixed point.
+/// Display gamma the CTM works under: with no DEGAMMA_LUT programmed, KMS
+/// applies the matrix to encoded pixel values, so a linear-light gain `g`
+/// must be programmed as `g^(1/gamma)`. Measured on the user's monitor with
+/// the iPhone ambient sensor: raw linear gains asked for 4000 K and read
+/// ~3070 K.
+pub const DISPLAY_GAMMA: f64 = 2.2;
+
+/// `drm_color_ctm` for linear-light channel gains: 3x3 row-major, S31.32
+/// sign-magnitude fixed point, gains pre-encoded for `DISPLAY_GAMMA`.
 pub fn ctm_from_gains(gains: [f64; 3]) -> [u64; 9] {
     let mut matrix = [0u64; 9];
     for (channel, gain) in gains.into_iter().enumerate() {
+        let gain = gain.max(0.0).powf(1.0 / DISPLAY_GAMMA);
         matrix[channel * 4] = s31_32(gain);
     }
     matrix
@@ -133,11 +142,13 @@ mod tests {
     }
 
     #[test]
-    fn ctm_is_diagonal_s31_32() {
-        let matrix = ctm_from_gains([1.0, 0.5, 0.25]);
+    fn ctm_is_diagonal_s31_32_gamma_encoded() {
+        let half = 0.5_f64.powf(DISPLAY_GAMMA);
+        let quarter = 0.25_f64.powf(DISPLAY_GAMMA);
+        let matrix = ctm_from_gains([1.0, half, quarter]);
         assert_eq!(matrix[0], 1 << 32);
-        assert_eq!(matrix[4], 1 << 31);
-        assert_eq!(matrix[8], 1 << 30);
+        assert!(matrix[4].abs_diff(1 << 31) <= 1, "{}", matrix[4]);
+        assert!(matrix[8].abs_diff(1 << 30) <= 1, "{}", matrix[8]);
         assert!(matrix.iter().enumerate().all(|(i, v)| i % 4 == 0 || *v == 0));
     }
 
