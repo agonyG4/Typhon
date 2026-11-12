@@ -134,6 +134,31 @@ def request_for(wanted: float, table: list[tuple[float, float]] | None) -> float
     return 1e6 / (mired(NEUTRAL_K) + requested_shift)
 
 
+def apply_warmth(kelvin: float, warmth: float) -> float:
+    """Scale a white point's distance from neutral (in mireds) by `warmth`.
+
+    The iPhone CCT only sees the blue-orange axis; with NVIDIA vibrance a
+    warm white also gains purity, so a calibrated profile can look warmer
+    than it measures. `warmth` < 1 pulls it back by eye.
+    """
+    return 1e6 / (mired(NEUTRAL_K) + (mired(kelvin) - mired(NEUTRAL_K)) * warmth)
+
+
+def profile_warmth(profile: str) -> float:
+    try:
+        return float(read_profiles()[profile].get("warmth", 1.0))
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return 1.0
+
+
+def save_profile_warmth(profile: str, warmth: float) -> None:
+    profiles = read_profiles()
+    profiles.setdefault(profile, {})["warmth"] = warmth
+    os.makedirs(os.path.dirname(CALIBRATION_PATH), exist_ok=True)
+    with open(CALIBRATION_PATH, "w") as file:
+        json.dump({"profiles": profiles}, file, indent=2)
+
+
 def calibrate(
     sink: "Sink",
     events: queue.Queue,
@@ -192,7 +217,10 @@ def calibrate(
     finally:
         sink.reset()
     profiles = read_profiles()
+    previous = profiles.get(profile) or {}
     profiles[profile] = {"points": points}
+    if "warmth" in previous:
+        profiles[profile]["warmth"] = previous["warmth"]
     os.makedirs(os.path.dirname(CALIBRATION_PATH), exist_ok=True)
     with open(CALIBRATION_PATH, "w") as file:
         json.dump({"profiles": profiles}, file, indent=2)
@@ -261,6 +289,12 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="print instead of applying")
     parser.add_argument("--calibrate", action="store_true", help="measure this monitor's response")
     parser.add_argument("--profile", default="default", help="calibration profile name")
+    parser.add_argument(
+        "--warmth",
+        type=float,
+        help="scale the shift from neutral (1 = calibrated, 0.7 = 30%% less warm); default: profile's",
+    )
+    parser.add_argument("--save-warmth", action="store_true", help="store --warmth in the profile")
     args = parser.parse_args()
 
     sink = Sink(args.astreactl, args.dry_run)
@@ -271,9 +305,15 @@ def main() -> int:
         signal.signal(signum, lambda *_: sys.exit(0))
     if args.calibrate:
         return calibrate(sink, events, args.profile)
+    if args.save_warmth:
+        if args.warmth is None:
+            parser.error("--save-warmth needs --warmth")
+        save_profile_warmth(args.profile, args.warmth)
+        print(f"warmth {args.warmth} saved to profile '{args.profile}'", flush=True)
+    warmth = args.warmth if args.warmth is not None else profile_warmth(args.profile)
     table = load_calibration(args.profile)
     if table:
-        print(f"calibration: profile '{args.profile}' from {CALIBRATION_PATH}", flush=True)
+        print(f"calibration: profile '{args.profile}' (warmth {warmth}) from {CALIBRATION_PATH}", flush=True)
     else:
         known = ", ".join(sorted(read_profiles())) or "none"
         print(f"calibration: no profile '{args.profile}' (have: {known}); run --calibrate", flush=True)
@@ -306,14 +346,14 @@ def main() -> int:
                 start, goal, began = ramp
                 progress = 1.0 if args.ramp <= 0 else min(1.0, (now - began) / args.ramp)
                 current = start + (goal - start) * progress
-                sink.set(request_for(current, table))
+                sink.set(request_for(apply_warmth(current, warmth), table))
                 if progress >= 1.0:
                     ramp = None
                     resend_at = now + 0.3
             elif resend_at is not None and now >= resend_at:
                 # The last set may have landed during an in-flight flip on a
                 # screen that then went static; resend so it reaches KMS.
-                sink.set(request_for(current, table), force=True)
+                sink.set(request_for(apply_warmth(current, warmth), table), force=True)
                 resend_at = None
     except KeyboardInterrupt:
         pass
