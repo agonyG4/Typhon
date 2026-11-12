@@ -186,7 +186,9 @@ def main() -> int:
     sink = Sink(args.astreactl, args.dry_run)
     events: queue.Queue = queue.Queue()
     threading.Thread(target=syslog_reader, args=(events,), daemon=True).start()
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # Closing the terminal sends SIGHUP; exit through the reset like Ctrl+C.
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda *_: sys.exit(0))
     if args.calibrate:
         return calibrate(sink, events)
     table = load_calibration()
