@@ -2503,6 +2503,117 @@ pub fn compile_frame_execution_variants_with_options(
     registry: &EffectRegistry,
     options: FrameExecutionCompileOptions,
 ) -> Result<CompiledFrameExecutionVariants, RenderGraphCompileError> {
+    if let Some(variants) = FRAME_COMPILE_MEMO.with(|memo| {
+        memo.borrow()
+            .lookup(scene, source_damage, output_bounds, registry, options)
+    }) {
+        return Ok(variants);
+    }
+    let variants = compile_frame_execution_variants_with_options_uncached(
+        scene,
+        source_damage,
+        output_bounds,
+        registry,
+        options,
+    )?;
+    FRAME_COMPILE_MEMO.with(|memo| {
+        memo.borrow_mut().store(
+            scene,
+            source_damage,
+            output_bounds,
+            registry,
+            options,
+            variants.clone(),
+        )
+    });
+    Ok(variants)
+}
+
+/// Graph compilation is a pure function of its inputs; frames whose effect
+/// scene, source damage and options repeat (a client redrawing the same
+/// rect, an animation-free desktop) reuse the previous compilation. Inputs
+/// are compared exactly. Two entries cover the shell-static retry that
+/// compiles the same frame twice.
+#[derive(Default)]
+struct FrameCompileMemo {
+    entries: std::collections::VecDeque<FrameCompileMemoEntry>,
+}
+
+struct FrameCompileMemoEntry {
+    scene: ResolvedEffectScene,
+    source_damage: EffectRegion,
+    output_bounds: EffectRect,
+    registry: EffectRegistry,
+    options: FrameExecutionCompileOptions,
+    variants: CompiledFrameExecutionVariants,
+}
+
+const FRAME_COMPILE_MEMO_ENTRIES: usize = 2;
+
+/// The compiler never reads the scene's generation or its generation-salted
+/// signature, which change every frame; compare only what it consumes.
+fn same_compile_scene(left: &ResolvedEffectScene, right: &ResolvedEffectScene) -> bool {
+    left.summary == right.summary
+        && left.shared_backdrop_point == right.shared_backdrop_point
+        && left.instances == right.instances
+}
+
+thread_local! {
+    static FRAME_COMPILE_MEMO: std::cell::RefCell<FrameCompileMemo> =
+        std::cell::RefCell::new(FrameCompileMemo::default());
+}
+
+impl FrameCompileMemo {
+    fn lookup(
+        &self,
+        scene: &ResolvedEffectScene,
+        source_damage: &EffectRegion,
+        output_bounds: EffectRect,
+        registry: &EffectRegistry,
+        options: FrameExecutionCompileOptions,
+    ) -> Option<CompiledFrameExecutionVariants> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.options == options
+                    && entry.output_bounds == output_bounds
+                    && entry.source_damage == *source_damage
+                    && same_compile_scene(&entry.scene, scene)
+                    && entry.registry == *registry
+            })
+            .map(|entry| entry.variants.clone())
+    }
+
+    fn store(
+        &mut self,
+        scene: &ResolvedEffectScene,
+        source_damage: &EffectRegion,
+        output_bounds: EffectRect,
+        registry: &EffectRegistry,
+        options: FrameExecutionCompileOptions,
+        variants: CompiledFrameExecutionVariants,
+    ) {
+        if self.entries.len() == FRAME_COMPILE_MEMO_ENTRIES {
+            self.entries.pop_back();
+        }
+        self.entries.push_front(FrameCompileMemoEntry {
+            scene: scene.clone(),
+            source_damage: source_damage.clone(),
+            output_bounds,
+            registry: registry.clone(),
+            options,
+            variants,
+        });
+    }
+}
+
+fn compile_frame_execution_variants_with_options_uncached(
+    scene: &ResolvedEffectScene,
+    source_damage: &EffectRegion,
+    output_bounds: EffectRect,
+    registry: &EffectRegistry,
+    options: FrameExecutionCompileOptions,
+) -> Result<CompiledFrameExecutionVariants, RenderGraphCompileError> {
     let mut variants = compile_frame_execution_variants_unpruned(
         scene,
         source_damage,
