@@ -20,8 +20,13 @@ full-screen white window and the phone's sensor against the screen, it sweeps
 requested white points, records what the sensor measures, and saves the
 table. Normal runs invert it so the display shows the CCT actually wanted.
 
-Usage: truetone-sync.py [--strength 0.5] [--min 4500] [--max 7500] [--dry-run]
-       truetone-sync.py --calibrate
+Calibrations are stored per --profile, so one monitor can keep a table per
+setting that changes its response (e.g. NVIDIA digital vibrance via
+nvibrant, which software cannot read back): calibrate and run with the same
+profile name.
+
+Usage: truetone-sync.py [--profile NAME] [--strength 0.5] [--min 4500] [--max 7500]
+       truetone-sync.py --calibrate [--profile NAME]
 """
 
 from __future__ import annotations
@@ -50,12 +55,29 @@ CALIBRATION_PATH = os.path.join(
 CALIBRATION_STEPS = (6500, 6000, 5500, 5000, 4500, 4000, 3500, 3000, 6500)
 
 
-def load_calibration() -> list[tuple[float, float]] | None:
-    """(measured K, requested K) pairs sorted by measured, made monotone."""
+def read_profiles() -> dict:
+    """All stored calibrations; a legacy top-level table becomes `default`."""
     try:
         with open(CALIBRATION_PATH) as file:
-            points = [(float(p["measured"]), float(p["requested"])) for p in json.load(file)["points"]]
-    except (OSError, ValueError, KeyError, TypeError):
+            data = json.load(file)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    profiles = dict(data.get("profiles") or {})
+    if "points" in data and "default" not in profiles:
+        profiles["default"] = {"points": data["points"]}
+    return profiles
+
+
+def load_calibration(profile: str) -> list[tuple[float, float]] | None:
+    """(measured K, requested K) pairs sorted by measured, made monotone."""
+    try:
+        points = [
+            (float(p["measured"]), float(p["requested"]))
+            for p in read_profiles()[profile]["points"]
+        ]
+    except (KeyError, ValueError, TypeError):
         return None
     best: dict[float, list[float]] = {}
     for measured, requested in points:
@@ -82,8 +104,10 @@ def request_for(wanted: float, table: list[tuple[float, float]] | None) -> float
     return r0 + (wanted - m0) * (r1 - r0) / (m1 - m0)
 
 
-def calibrate(sink: "Sink", events: queue.Queue, settle: float = 3.5, measure: float = 5.0) -> int:
-    print("calibrate: full-screen white window, iPhone sensor against the screen.", flush=True)
+def calibrate(
+    sink: "Sink", events: queue.Queue, profile: str, settle: float = 3.5, measure: float = 5.0
+) -> int:
+    print(f"calibrate [{profile}]: full-screen white window, iPhone sensor against the screen.", flush=True)
     points = []
     try:
         for requested in CALIBRATION_STEPS:
@@ -117,10 +141,12 @@ def calibrate(sink: "Sink", events: queue.Queue, settle: float = 3.5, measure: f
             print(f"  requested {requested} K → measured {measured:.0f} K", flush=True)
     finally:
         sink.reset()
+    profiles = read_profiles()
+    profiles[profile] = {"points": points}
     os.makedirs(os.path.dirname(CALIBRATION_PATH), exist_ok=True)
     with open(CALIBRATION_PATH, "w") as file:
-        json.dump({"points": points}, file, indent=2)
-    print(f"calibration saved to {CALIBRATION_PATH}", flush=True)
+        json.dump({"profiles": profiles}, file, indent=2)
+    print(f"calibration [{profile}] saved to {CALIBRATION_PATH}", flush=True)
     return 0
 
 
@@ -181,6 +207,7 @@ def main() -> int:
     parser.add_argument("--threshold", type=float, default=75.0, help="minimum target change (K)")
     parser.add_argument("--dry-run", action="store_true", help="print instead of applying")
     parser.add_argument("--calibrate", action="store_true", help="measure this monitor's response")
+    parser.add_argument("--profile", default="default", help="calibration profile name")
     args = parser.parse_args()
 
     sink = Sink(args.astreactl, args.dry_run)
@@ -190,9 +217,13 @@ def main() -> int:
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, lambda *_: sys.exit(0))
     if args.calibrate:
-        return calibrate(sink, events)
-    table = load_calibration()
-    print(f"calibration: {'loaded ' + CALIBRATION_PATH if table else 'none (run --calibrate)'}", flush=True)
+        return calibrate(sink, events, args.profile)
+    table = load_calibration(args.profile)
+    if table:
+        print(f"calibration: profile '{args.profile}' from {CALIBRATION_PATH}", flush=True)
+    else:
+        known = ", ".join(sorted(read_profiles())) or "none"
+        print(f"calibration: no profile '{args.profile}' (have: {known}); run --calibrate", flush=True)
 
     window: collections.deque[float] = collections.deque(maxlen=8)  # ~2 s of samples
     current = NEUTRAL_K
