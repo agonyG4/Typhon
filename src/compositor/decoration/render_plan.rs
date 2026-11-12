@@ -203,6 +203,66 @@ fn hash_u8(hash: &mut u64, value: u8) {
     *hash = hash.wrapping_mul(0x1000_0000_01b3);
 }
 
+/// Per-window memo of the last built plan. Building a plan formats asset and
+/// title cache keys and walks string-keyed maps; with every server-decorated
+/// window rebuilt twice per frame (presentation coverage + render) that was
+/// ~7% of compositor CPU on a 16-window desktop. The full input is compared,
+/// so a hit is exactly the plan `build_render_plan` would return. The cache
+/// lives in the theme snapshot, so a new theme starts empty.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DecorationPlanCache {
+    entries:
+        std::sync::Arc<std::sync::Mutex<rustc_hash::FxHashMap<crate::core::WindowId, CachedPlan>>>,
+}
+
+#[derive(Debug)]
+struct CachedPlan {
+    layout: DecorationLayout,
+    title: String,
+    state: DecorationRenderState,
+    output_scale_bits: u64,
+    plan: DecorationRenderPlan,
+}
+
+const DECORATION_PLAN_CACHE_LIMIT: usize = 256;
+
+pub(crate) fn build_render_plan_cached(
+    window_id: crate::core::WindowId,
+    layout: &DecorationLayout,
+    theme: &DecorationThemeSnapshot,
+    title: &str,
+    state: DecorationRenderState,
+    output_scale: f64,
+) -> DecorationRenderPlan {
+    let output_scale_bits = output_scale.to_bits();
+    let Ok(mut entries) = theme.plan_cache().entries.lock() else {
+        return build_render_plan(layout, theme, title, state, output_scale);
+    };
+    if let Some(cached) = entries.get(&window_id)
+        && cached.state == state
+        && cached.output_scale_bits == output_scale_bits
+        && cached.title == title
+        && cached.layout == *layout
+    {
+        return cached.plan.clone();
+    }
+    let plan = build_render_plan(layout, theme, title, state, output_scale);
+    if entries.len() >= DECORATION_PLAN_CACHE_LIMIT && !entries.contains_key(&window_id) {
+        entries.clear();
+    }
+    entries.insert(
+        window_id,
+        CachedPlan {
+            layout: layout.clone(),
+            title: title.to_owned(),
+            state,
+            output_scale_bits,
+            plan: plan.clone(),
+        },
+    );
+    plan
+}
+
 pub(crate) fn build_render_plan(
     layout: &DecorationLayout,
     theme: &DecorationThemeSnapshot,
@@ -333,6 +393,54 @@ mod tests {
             },
             1.0,
         )
+    }
+
+    #[test]
+    fn cached_plan_matches_a_fresh_build_and_follows_state_changes() {
+        let theme = load_theme_package(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("resources/decorations/MacTahoe-Dark"),
+            1,
+        )
+        .expect("bundled MacTahoe theme");
+        let layout = DecorationLayout::for_window(
+            640,
+            480,
+            DecorationMode::ServerSide,
+            false,
+            false,
+            DecorationMetrics::mac_tahoe(),
+        )
+        .unwrap();
+        let window_id = crate::core::WindowId::from_raw(7).expect("nonzero window id");
+        let mut state = DecorationRenderState {
+            active: true,
+            maximized: false,
+            hovered: None,
+            pressed: None,
+        };
+        let fresh = build_render_plan(&layout, &theme, "Title", state, 1.0);
+        let first =
+            super::build_render_plan_cached(window_id, &layout, &theme, "Title", state, 1.0);
+        let hit = super::build_render_plan_cached(window_id, &layout, &theme, "Title", state, 1.0);
+        assert_eq!(first.primitives, fresh.primitives);
+        assert_eq!(hit.primitives, fresh.primitives);
+
+        state.active = false;
+        let inactive =
+            super::build_render_plan_cached(window_id, &layout, &theme, "Title", state, 1.0);
+        assert_eq!(
+            inactive.primitives,
+            build_render_plan(&layout, &theme, "Title", state, 1.0).primitives
+        );
+        assert_ne!(inactive.primitives, fresh.primitives);
+
+        let renamed =
+            super::build_render_plan_cached(window_id, &layout, &theme, "Other", state, 1.0);
+        assert_eq!(
+            renamed.primitives,
+            build_render_plan(&layout, &theme, "Other", state, 1.0).primitives
+        );
     }
 
     #[test]

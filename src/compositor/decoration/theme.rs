@@ -198,6 +198,7 @@ pub(crate) struct DecorationThemeSnapshot {
     raster_assets: BTreeMap<String, DecorationRasterAsset>,
     font_bytes: Option<Arc<[u8]>>,
     text_cache: Arc<Mutex<BTreeMap<String, super::text::RasterizedTitle>>>,
+    plan_cache: super::render_plan::DecorationPlanCache,
 }
 
 impl Default for DecorationThemeSnapshot {
@@ -254,6 +255,7 @@ impl DecorationThemeSnapshot {
             raster_assets: BTreeMap::new(),
             font_bytes: None,
             text_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            plan_cache: Default::default(),
         }
     }
 
@@ -267,6 +269,10 @@ impl DecorationThemeSnapshot {
 
     pub(crate) fn source(&self) -> &str {
         &self.source
+    }
+
+    pub(crate) fn plan_cache(&self) -> &super::render_plan::DecorationPlanCache {
+        &self.plan_cache
     }
 
     pub(crate) const fn generation(&self) -> u64 {
@@ -428,6 +434,7 @@ pub(crate) fn snapshot_from_definition(
         raster_assets: BTreeMap::new(),
         font_bytes: Some(font_bytes),
         text_cache: Arc::new(Mutex::new(BTreeMap::new())),
+        plan_cache: Default::default(),
     })
 }
 

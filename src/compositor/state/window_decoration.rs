@@ -1,9 +1,9 @@
-use std::time::Instant;
 use crate::presentation_animation::PresentationRect;
+use std::time::Instant;
 
 use super::super::decoration::{
     layout::DecorationLayout,
-    render_plan::{DecorationRenderState, build_render_plan},
+    render_plan::{DecorationRenderState, build_render_plan_cached},
     types::{
         CapturedXdgDecorationCommit, CapturedXdgDecorationCommitState,
         ConfiguredXdgDecorationState, DecorationButtonKind, DecorationHit, DecorationMode,
@@ -1189,7 +1189,8 @@ impl super::super::CompositorState {
                         )
                     })
                     .map(|capture| capture.kind);
-                let plan = build_render_plan(
+                let plan = build_render_plan_cached(
+                    window_id,
                     &layout,
                     &self.decoration_theme,
                     window.metadata.title.as_deref().unwrap_or_default(),
