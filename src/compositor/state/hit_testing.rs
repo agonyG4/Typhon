@@ -1405,6 +1405,9 @@ impl CompositorState {
             pointer_debug_log("post-unlock focus target=blocked");
             return;
         }
+        if self.pointer_held_by_mode_transition(&scene_hit) {
+            return;
+        }
         let target = match scene_hit {
             PointerSceneHit::Client { target } => Some(target),
             PointerSceneHit::Decoration { .. } => {
@@ -1439,6 +1442,35 @@ impl CompositorState {
         self.send_pointer_enter_if_needed(&target);
     }
 
+    /// A stationary pointer stays on a window animating into or out of
+    /// maximize/fullscreen. Mid-animation its input region still has the
+    /// old size while the box projects onto the new one, so a scene-driven
+    /// refresh would send it a spurious leave and enter. The end of the
+    /// animation refreshes once.
+    pub(in crate::compositor) fn pointer_held_by_mode_transition(
+        &self,
+        scene_hit: &PointerSceneHit,
+    ) -> bool {
+        let Some(current) = self.pointer_surface.as_ref().filter(|surface| surface.is_alive())
+        else {
+            return false;
+        };
+        let current_root = self.root_surface_id_for_surface(compositor_surface_id(current));
+        if !self.mode_transition_raise_active(current_root) {
+            return false;
+        }
+        let hit_root = match scene_hit {
+            PointerSceneHit::Client { target } => {
+                Some(self.root_surface_id_for_surface(compositor_surface_id(&target.surface)))
+            }
+            PointerSceneHit::Decoration {
+                root_surface_id, ..
+            } => Some(*root_surface_id),
+            PointerSceneHit::None => None,
+        };
+        hit_root != Some(current_root)
+    }
+
     pub(in crate::compositor) fn commit_pointer_crossing_at_last_position(&mut self) {
         if let Some(active) = self.active_locked_pointer_binding() {
             self.pin_locked_pointer_focus(&active);
@@ -1456,6 +1488,9 @@ impl CompositorState {
         let scene_hit = self.pointer_scene_hit_at(self.last_pointer_x, self.last_pointer_y);
         if !self.pointer_scene_hit_allowed_by_popup_grab(&scene_hit) {
             self.clear_pointer_focus();
+            return;
+        }
+        if self.pointer_held_by_mode_transition(&scene_hit) {
             return;
         }
         if matches!(scene_hit, PointerSceneHit::Decoration { .. }) {
@@ -1535,6 +1570,9 @@ impl CompositorState {
         let scene_hit = self.pointer_scene_hit_at(self.last_pointer_x, self.last_pointer_y);
         if !self.pointer_scene_hit_allowed_by_popup_grab(&scene_hit) {
             self.clear_pointer_focus();
+            return;
+        }
+        if self.pointer_held_by_mode_transition(&scene_hit) {
             return;
         }
         if matches!(scene_hit, PointerSceneHit::Decoration { .. }) {

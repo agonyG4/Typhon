@@ -1098,11 +1098,16 @@ impl CompositorState {
                     .acknowledge_presented_clip(expected_output_id, ack);
             }
         }
-        if self.sync_mode_transition_raise_roots() {
+        let mode_transition_settled = self.sync_mode_transition_raise_roots();
+        if mode_transition_settled {
             self.restack_for_window_raise_change();
         }
         if input_projection_changed {
             self.advance_pointer_hit_generation();
+        }
+        if mode_transition_settled {
+            // The pointer was held on the animating window; settle it now.
+            self.refresh_pointer_focus_at_last_position();
         }
     }
 
