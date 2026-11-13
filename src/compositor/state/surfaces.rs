@@ -1806,6 +1806,7 @@ mod ordered_publication_tests {
             render_placement: None,
             visual_clip: None,
             render_target_size: None,
+            content_uv_extent: None,
             generation: 1,
             commit_sequence,
             buffer: CommittedSurfaceBuffer::shm_snapshot(

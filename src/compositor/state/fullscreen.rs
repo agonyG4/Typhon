@@ -1033,7 +1033,22 @@ impl CompositorState {
         let mut transformed = surfaces.to_vec();
         let canonical_origins = render::surface_origins(surfaces.as_ref());
         let mut presented_origins = HashMap::new();
+        let mut natural_scale_surfaces = HashSet::new();
         for (root_surface_id, window_rect, presented_window_rect) in window_transforms {
+            // Like Hyprland, a maximize/fullscreen box animates around client
+            // content kept at its natural scale: cropped while the box is
+            // smaller, edge-extended while it is larger. Stretching instead
+            // makes the frames a client draws for its old size inside the new
+            // buffer read as an extra intermediate window size. Window open
+            // keeps its scale animation.
+            let natural_scale = (self.mode_transition_raise_active(root_surface_id)
+                || self
+                    .toplevel_visual_geometries
+                    .get(&root_surface_id)
+                    .is_some_and(|visual| {
+                        visual.mode_transition && visual.active_resize.is_none()
+                    }))
+                && !self.window_open_presentation_active(root_surface_id);
             let transform = crate::presentation_animation::PresentationGeometryTransform::new(
                 window_rect,
                 presented_window_rect,
@@ -1085,6 +1100,9 @@ impl CompositorState {
                     continue;
                 };
                 presented_origins.insert(surface.surface_id, presented_rect);
+                if natural_scale {
+                    natural_scale_surfaces.insert(surface.surface_id);
+                }
             }
         }
 
@@ -1123,6 +1141,15 @@ impl CompositorState {
                 ),
             });
             surface.render_target_size = BufferSize::new(presented_width, presented_height);
+            if natural_scale_surfaces.contains(&surface.surface_id)
+                && surface.width > 0
+                && surface.height > 0
+            {
+                surface.content_uv_extent = Some([
+                    presented_width as f32 / surface.width as f32,
+                    presented_height as f32 / surface.height as f32,
+                ]);
+            }
         }
         Cow::Owned(transformed)
     }

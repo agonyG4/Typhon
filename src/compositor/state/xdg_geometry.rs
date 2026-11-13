@@ -610,6 +610,7 @@ mod tests {
             render_placement: None,
             visual_clip: None,
             render_target_size: None,
+            content_uv_extent: None,
             generation: 1,
             commit_sequence: SurfaceCommitSequence::initial(),
             buffer: crate::render_backend::buffer::CommittedSurfaceBuffer::shm_snapshot(

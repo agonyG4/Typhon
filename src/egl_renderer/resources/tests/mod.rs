@@ -55,6 +55,7 @@ pub(super) fn test_shm_surface(damage: RenderableSurfaceDamage) -> RenderableSur
         render_placement: None,
         visual_clip: None,
         render_target_size: None,
+        content_uv_extent: None,
         generation: 2,
         commit_sequence: SurfaceCommitSequence::initial(),
         buffer: CommittedSurfaceBuffer::shm_snapshot(

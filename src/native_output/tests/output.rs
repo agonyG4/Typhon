@@ -2603,6 +2603,7 @@ pub(super) fn test_renderable_surface(
         render_placement: None,
         visual_clip: None,
         render_target_size: None,
+        content_uv_extent: None,
         commit_sequence: SurfaceCommitSequence::initial(),
         generation: 0,
         buffer: CommittedSurfaceBuffer::shm_snapshot(

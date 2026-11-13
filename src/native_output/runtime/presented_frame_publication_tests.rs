@@ -49,6 +49,7 @@ fn test_surface(surface_id: u32) -> RenderableSurface {
         render_placement: None,
         visual_clip: None,
         render_target_size: None,
+        content_uv_extent: None,
         generation: 1,
         commit_sequence: SurfaceCommitSequence::initial(),
         buffer: CommittedSurfaceBuffer::shm_snapshot(

@@ -2085,6 +2085,7 @@ impl MaterializedSurfaceBuffer {
             render_placement: None,
             visual_clip: None,
             render_target_size: None,
+            content_uv_extent: None,
             generation,
             commit_sequence: self.commit_sequence,
             buffer: self.data.clone(),

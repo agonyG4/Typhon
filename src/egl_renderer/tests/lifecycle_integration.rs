@@ -1729,6 +1729,7 @@ fn draw_scene_reconciles_canonical_and_empty_lifecycle_decoration_resources_toge
         render_placement: None,
         visual_clip: None,
         render_target_size: None,
+        content_uv_extent: None,
         generation: 1,
         commit_sequence: SurfaceCommitSequence::initial(),
         buffer: CommittedSurfaceBuffer::shm_snapshot(
@@ -3557,6 +3558,7 @@ fn egl_decoration_commands_emit_titlebar_and_button_primitives() {
         render_placement: None,
         visual_clip: None,
         render_target_size: None,
+        content_uv_extent: None,
         generation: 1,
         commit_sequence: SurfaceCommitSequence::initial(),
         buffer: CommittedSurfaceBuffer::shm_snapshot(

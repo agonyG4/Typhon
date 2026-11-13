@@ -374,7 +374,7 @@ impl CompositorState {
 
     /// A raise marker only counts while its root still has the geometry track
     /// it was recorded for; the settled track is the source of truth.
-    fn mode_transition_raise_active(&self, root_id: u32) -> bool {
+    pub(in crate::compositor) fn mode_transition_raise_active(&self, root_id: u32) -> bool {
         self.mode_transition_raise_roots.contains(&root_id)
             && self
                 .presentation_scene_node_id_for_root(root_id)

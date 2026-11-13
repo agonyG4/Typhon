@@ -41,6 +41,7 @@ fn test_surface(surface_id: u32) -> RenderableSurface {
         render_placement: None,
         visual_clip: None,
         render_target_size: None,
+        content_uv_extent: None,
         generation: 1,
         commit_sequence: SurfaceCommitSequence::initial(),
         buffer: CommittedSurfaceBuffer::shm_snapshot(
@@ -71,6 +72,7 @@ fn test_surface_with_size(surface_id: u32, width: u32, height: u32) -> Renderabl
         render_placement: None,
         visual_clip: None,
         render_target_size: None,
+        content_uv_extent: None,
         generation: 1,
         commit_sequence: SurfaceCommitSequence::initial(),
         buffer: CommittedSurfaceBuffer::shm_snapshot(
@@ -2110,6 +2112,11 @@ fn xdg_maximize_exit_first_frame_maps_the_committed_root_to_the_physical_source(
         current_visual_geometry,
     );
     assert_eq!(render_placement, Some(maximized_geometry.placement));
+    assert_eq!(
+        projected_root.content_uv_extent,
+        Some([1.0, 1.0]),
+        "a mode transition draws client content at its natural scale"
+    );
 
     state.publish_presented_window_geometry(
         first_restore_frame_id,
@@ -2179,6 +2186,18 @@ fn xdg_maximize_exit_first_frame_maps_the_committed_root_to_the_physical_source(
             fast_response_transform.presented_rect.height().round() as u32,
         ),
         "after the matching client commit, the physical surface follows the same frame-local window transform"
+    );
+    let fast_response_target = fast_response_root
+        .render_target_size
+        .expect("post-ACK render target");
+    assert!(fast_response_target.width > 500);
+    assert_eq!(
+        fast_response_root.content_uv_extent,
+        Some([
+            fast_response_target.width as f32 / 500.0,
+            fast_response_target.height as f32 / 500.0,
+        ]),
+        "the restored 500x500 buffer is edge-extended over the larger animated box, not stretched"
     );
     assert_eq!(
         fast_response_sample

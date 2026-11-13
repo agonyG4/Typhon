@@ -1150,6 +1150,7 @@ fn test_dmabuf_surface(
         render_placement: None,
         visual_clip: None,
         render_target_size: None,
+        content_uv_extent: None,
         generation,
         commit_sequence: SurfaceCommitSequence::initial(),
         buffer: CommittedSurfaceBuffer::dmabuf_handle(identity, handle),

@@ -251,6 +251,11 @@ pub struct RenderableSurface {
     // window before Xwayland commits a matching wl_surface buffer; keeping this
     // separate lets the renderer scale the last committed content meanwhile.
     pub render_target_size: Option<BufferSize>,
+    // Fraction of the content extent drawn into the render target, from its
+    // top-left corner. `None` stretches all of it over the target; below 1
+    // crops, above 1 extends the edge texels. Mode transitions use it to keep
+    // client content at its natural scale while the window box animates.
+    pub content_uv_extent: Option<[f32; 2]>,
     pub generation: u64,
     pub commit_sequence: SurfaceCommitSequence,
     pub buffer: CommittedSurfaceBuffer,

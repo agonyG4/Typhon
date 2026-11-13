@@ -22,6 +22,7 @@ pub(super) fn test_renderable_surface(
         render_placement: None,
         visual_clip: None,
         render_target_size: None,
+        content_uv_extent: None,
         generation: 1,
         commit_sequence: SurfaceCommitSequence::initial(),
         buffer: crate::render_backend::buffer::CommittedSurfaceBuffer::shm_snapshot(
@@ -1036,6 +1037,7 @@ fn active_tiled_resize_migration_commits_inside_one_outer_layout_batch() {
         render_placement: None,
         visual_clip: None,
         render_target_size: None,
+        content_uv_extent: None,
         generation: 1,
         commit_sequence: SurfaceCommitSequence::initial(),
         buffer: crate::render_backend::buffer::CommittedSurfaceBuffer::shm_snapshot(
