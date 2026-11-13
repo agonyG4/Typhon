@@ -1794,3 +1794,37 @@ fn desynchronized_child_waits_for_root_commit_after_mode_transition_ack() {
     drop(client);
     stop_server(commands, server_thread);
 }
+
+#[test]
+fn fullscreen_keeps_a_client_side_window_on_client_side_mode_on_the_wire() {
+    // Chromium rebuilds its frame when the mode flips, in the same configure
+    // as the fullscreen resize, and commits an old-size page over gray.
+    let (socket_path, commands, server_thread) = start_server();
+    let mut client = DecorationClient::connect(
+        &socket_path,
+        &commands,
+        client_zxdg_toplevel_decoration_v1::Mode::ClientSide,
+    )
+    .expect("connect decoration client");
+    assert_eq!(client.state.decoration_configure_modes.last(), Some(&1));
+
+    client.toplevel.set_fullscreen(None);
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    assert!(client
+        .state
+        .toplevel_has_state(client_xdg_toplevel::State::Fullscreen));
+    assert!(
+        !client.state.decoration_configure_modes.contains(&2),
+        "fullscreen must not switch a client-side window to server_side: {:?}",
+        client.state.decoration_configure_modes
+    );
+
+    client.toplevel.unset_fullscreen();
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    assert!(!client.state.decoration_configure_modes.contains(&2));
+
+    drop(client);
+    stop_server(commands, server_thread);
+}

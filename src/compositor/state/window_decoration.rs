@@ -658,7 +658,23 @@ impl super::super::CompositorState {
         let Some(decoration) = self.xdg_decoration_resources.get(&surface_id) else {
             return;
         };
-        let wire_mode = match decoration_state.mode {
+        // Fullscreen draws no decoration either way, so the wire keeps the
+        // mode the window has outside fullscreen. Flipping a CSD client to
+        // server_side for fullscreen makes Chromium rebuild its frame (drop
+        // shadows/insets) in the same configure as the resize, and it then
+        // commits a frame of its old-size page over gray. Hyprland never
+        // changes the mode across fullscreen.
+        let wire_decoration_mode = match decoration_state.mode {
+            DecorationMode::None => self
+                .window_id_for_surface(surface_id)
+                .and_then(|window_id| self.window(window_id))
+                .zip(self.xdg_decoration_states.get(&surface_id))
+                .map_or(DecorationMode::ServerSide, |(window, state)| {
+                    xdg_configured_decoration_mode(window, state, ToplevelMode::Normal)
+                }),
+            mode => mode,
+        };
+        let wire_mode = match wire_decoration_mode {
             DecorationMode::ServerSide | DecorationMode::None => {
                 zxdg_toplevel_decoration_v1::Mode::ServerSide
             }
