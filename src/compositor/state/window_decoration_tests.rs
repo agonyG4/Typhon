@@ -2199,6 +2199,28 @@ fn xdg_maximize_exit_first_frame_maps_the_committed_root_to_the_physical_source(
         ]),
         "the restored 500x500 buffer is edge-extended over the larger animated box, not stretched"
     );
+    let mut viewport_surfaces = fast_response_scene.surfaces.to_vec();
+    for surface in &mut viewport_surfaces {
+        if surface.surface_id == surface_id {
+            surface.viewport_destination = BufferSize::new(500, 500);
+        }
+    }
+    let viewport_projected = state.apply_presentation_to_native_frame_surfaces(
+        Cow::Owned(viewport_surfaces),
+        fast_response_scene
+            .presentation_owner_root_surface_ids
+            .as_ref(),
+        &fast_response_sample,
+    );
+    assert_eq!(
+        viewport_projected
+            .iter()
+            .find(|surface| surface.surface_id == surface_id)
+            .expect("viewport root surface")
+            .content_uv_extent,
+        None,
+        "a wp_viewport root (Chromium) keeps stretching through mode transitions"
+    );
     assert_eq!(
         fast_response_sample
             .transform_for_root(surface_id)
