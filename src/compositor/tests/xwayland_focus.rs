@@ -400,3 +400,56 @@ fn activating_a_window_of_a_hidden_special_workspace_shows_that_special() {
     );
     assert_eq!(fixture.server.state.focused_window_id, Some(first_id));
 }
+
+#[test]
+fn pointer_hit_does_not_move_focus_off_a_window_in_a_mode_transition() {
+    // A pointer resting over a window that animates into fullscreen can hit
+    // the window behind for a frame, because the client's input region still
+    // has the old size. Moving focus there sends the animating client a
+    // deactivating configure mid-transition; Brave answers it with a frame
+    // of its old-size page over gray.
+    let mut fixture = stationary_pointer_xwayland_fixture();
+    let (first_id, second_id) = admit_focus_pair(&mut fixture);
+    let first_handle = fake_snapshot().handle;
+    let first_surface_id = fixture.parent_surface_id;
+    let second_surface_id = fixture.popup_surface_id;
+    let state = &mut fixture.server.state;
+    let behind_hit = crate::compositor::PointerSceneHit::Decoration {
+        window_id: second_id,
+        root_surface_id: second_surface_id,
+        hit: crate::compositor::decoration::types::DecorationHit::Titlebar,
+    };
+
+    // Control: outside a transition the same hit moves focus.
+    assert_eq!(
+        state.focus_desktop_window(first_id, WindowFocusReason::PointerEnter),
+        WindowFocusOutcome::Changed
+    );
+    assert_eq!(
+        state.focus_desktop_window_at_pointer_scene_hit(&behind_hit),
+        WindowFocusOutcome::Changed
+    );
+    assert_eq!(
+        state.focus_desktop_window(first_id, WindowFocusReason::PointerEnter),
+        WindowFocusOutcome::Changed
+    );
+
+    state.presentation_animator.set_enabled(true);
+    let presented_rect = state
+        .current_presentation_rect_for_root(first_surface_id)
+        .expect("normal presentation rect");
+    state.publish_presented_window_geometry(
+        1,
+        crate::compositor::PresentedWindowGeometry::new(first_surface_id, presented_rect),
+    );
+    let mut fullscreen = crate::xwayland::xwm::X11PublishedState::default();
+    fullscreen.fullscreen = true;
+    assert!(state.apply_x11_published_state(first_handle, fullscreen));
+    assert!(state.mode_transition_raise_active(first_surface_id));
+
+    assert_eq!(
+        state.focus_desktop_window_at_pointer_scene_hit(&behind_hit),
+        WindowFocusOutcome::Unavailable
+    );
+    assert_eq!(state.focused_window_id, Some(first_id));
+}

@@ -547,7 +547,28 @@ impl CompositorState {
             }
             return WindowFocusOutcome::NoChange;
         }
+        if self.focused_window_in_mode_transition() {
+            return WindowFocusOutcome::Unavailable;
+        }
         self.focus_desktop_window(window_id, WindowFocusReason::PointerEnter)
+    }
+
+    /// While the focused window animates into or out of maximize/fullscreen,
+    /// its input region still belongs to the old size, so a pointer resting
+    /// over it can briefly hit the window behind. Moving focus there would
+    /// send the animating client a deactivating configure mid-transition;
+    /// Chromium answers that by committing its pending size at once, before
+    /// its renderer has relaid out, which shows an old-size page over gray.
+    fn focused_window_in_mode_transition(&self) -> bool {
+        let Some(focused_window_id) = self.focused_window_id else {
+            return false;
+        };
+        // Bound to the geometry track, so a client that never answers the
+        // configure cannot pin focus past the animation.
+        self.mode_transition_raise_roots.iter().any(|&root_surface_id| {
+            self.window_id_for_surface(root_surface_id) == Some(focused_window_id)
+                && self.mode_transition_raise_active(root_surface_id)
+        })
     }
 
     pub(in crate::compositor) fn x11_focus_request_allowed(&self, handle: X11WindowHandle) -> bool {
