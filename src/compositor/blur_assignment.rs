@@ -496,6 +496,8 @@ impl super::CompositorState {
             });
         };
         let backend = match window.backend {
+            // X11 windows proxied by xwayland-satellite follow the XWayland policy.
+            WindowBackend::Xdg(_) if window.x11_proxy_client => BlurBackend::Xwayland,
             WindowBackend::Xdg(_) => BlurBackend::Wayland,
             WindowBackend::X11(_) => BlurBackend::Xwayland,
         };

@@ -150,6 +150,9 @@ pub struct DesktopWindow {
     /// independent of XWayland surface identity and placement representation.
     pub(super) x11_materialized_client_rect: Option<PresentationRect>,
     pub metadata: WindowMetadata,
+    /// An XDG toplevel whose Wayland client proxies X11 windows (such as
+    /// xwayland-satellite), so policy meant for XWayland applies to it.
+    pub(crate) x11_proxy_client: bool,
     pub constraints: WindowConstraints,
     pub relationships: WindowRelationships,
     pub(crate) management: Option<WindowManagementState>,
@@ -222,6 +225,7 @@ impl DesktopWindow {
             x11_geometry: None,
             x11_materialized_client_rect: None,
             metadata: WindowMetadata::default(),
+            x11_proxy_client: false,
             constraints: WindowConstraints::default(),
             relationships: WindowRelationships::default(),
             management: None,
@@ -270,6 +274,7 @@ impl DesktopWindow {
                 f64::from(geometry.height.max(1)),
             ),
             metadata: snapshot.metadata,
+            x11_proxy_client: false,
             constraints: snapshot.constraints,
             relationships: WindowRelationships::default(),
             management: None,
@@ -380,4 +385,16 @@ impl From<DesktopWindowError> for io::Error {
     fn from(error: DesktopWindowError) -> Self {
         io::Error::other(error)
     }
+}
+
+/// Whether the process `pid` is an X11-to-Wayland proxy whose toplevels are
+/// X11 windows (xwayland-satellite).
+pub(crate) fn pid_is_x11_proxy(pid: u32) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|exe| {
+            exe.file_name()
+                .map(|name| name.to_string_lossy().starts_with("xwayland-satellite"))
+        })
+        .unwrap_or(false)
 }

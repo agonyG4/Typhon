@@ -607,6 +607,8 @@ impl CompositorState {
         };
         let mut desktop_window = DesktopWindow::new_xdg(window_id, surface_id);
         desktop_window.metadata.pid = pid;
+        desktop_window.x11_proxy_client =
+            pid.is_some_and(crate::compositor::desktop_window::pid_is_x11_proxy);
         if self.insert_desktop_window(desktop_window).is_err() {
             return;
         }
