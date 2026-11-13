@@ -2979,18 +2979,41 @@ pub fn surface_render_plan_with_clip(
     } else {
         f32::INFINITY
     };
+    let mut content_target = visual_target;
     let content_uv = match surface.content_uv_extent {
-        Some([width, height]) if width.is_finite() && height.is_finite() => content_uv.sub_quad(
-            0.0,
-            0.0,
-            width.clamp(0.0, max_extent),
-            height.clamp(0.0, max_extent),
-        ),
+        Some(extent) if extent.width.is_finite() && extent.height.is_finite() => {
+            let width = extent.width.max(0.0);
+            let height = extent.height.max(0.0);
+            if !extent.edge_extend && (width > 1.0 || height > 1.0) {
+                // Without edge extension the content keeps its natural size
+                // and the rest of the target stays uncovered.
+                let covered = |extent: u32, fraction: f32| {
+                    if fraction > 1.0 {
+                        (extent as f32 / fraction).round() as u32
+                    } else {
+                        extent
+                    }
+                };
+                content_target = SurfaceTargetRect::new(
+                    visual_target.x(),
+                    visual_target.y(),
+                    covered(visual_target.width(), width),
+                    covered(visual_target.height(), height),
+                );
+            }
+            let max_extent = if extent.edge_extend { max_extent } else { 1.0 };
+            content_uv.sub_quad(
+                0.0,
+                0.0,
+                width.min(max_extent),
+                height.min(max_extent),
+            )
+        }
         _ => content_uv,
     };
     let mut plan = SurfaceRenderPlan {
         visual_target,
-        content_target: visual_target,
+        content_target,
         content_uv,
         mapping,
         clip: visual_clip,
@@ -4783,7 +4806,11 @@ mod tests {
             render_placement: None,
             visual_clip: None,
             render_target_size: None,
-            content_uv_extent: Some([0.5, 1.5]),
+            content_uv_extent: Some(crate::compositor::surface::ContentUvExtent {
+                width: 0.5,
+                height: 1.5,
+                edge_extend: true,
+            }),
             generation: 1,
             commit_sequence: SurfaceCommitSequence::initial(),
             buffer: shm_buffer(100, 50, vec![0xffff_0000; 100 * 50]),
@@ -4820,7 +4847,11 @@ mod tests {
             render_placement: None,
             visual_clip: None,
             render_target_size: None,
-            content_uv_extent: Some([0.5, 1.5]),
+            content_uv_extent: Some(crate::compositor::surface::ContentUvExtent {
+                width: 0.5,
+                height: 1.5,
+                edge_extend: true,
+            }),
             generation: 1,
             commit_sequence: SurfaceCommitSequence::initial(),
             buffer: shm_buffer(200, 100, vec![0xffff_0000; 200 * 100]),

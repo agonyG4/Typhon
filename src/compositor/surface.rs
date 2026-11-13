@@ -232,6 +232,13 @@ impl SurfaceOpaqueRegion {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContentUvExtent {
+    pub width: f32,
+    pub height: f32,
+    pub edge_extend: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderableSurface {
     pub surface_id: u32,
@@ -253,9 +260,10 @@ pub struct RenderableSurface {
     pub render_target_size: Option<BufferSize>,
     // Fraction of the content extent drawn into the render target, from its
     // top-left corner. `None` stretches all of it over the target; below 1
-    // crops, above 1 extends the edge texels. Mode transitions use it to keep
-    // client content at its natural scale while the window box animates.
-    pub content_uv_extent: Option<[f32; 2]>,
+    // crops, above 1 extends the edge texels or, without edge extension,
+    // leaves the rest of the target uncovered. Mode transitions use it to
+    // keep client content at its natural scale while the window box animates.
+    pub content_uv_extent: Option<ContentUvExtent>,
     pub generation: u64,
     pub commit_sequence: SurfaceCommitSequence,
     pub buffer: CommittedSurfaceBuffer,

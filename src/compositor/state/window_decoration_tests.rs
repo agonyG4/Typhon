@@ -2113,7 +2113,9 @@ fn xdg_maximize_exit_first_frame_maps_the_committed_root_to_the_physical_source(
     );
     assert_eq!(render_placement, Some(maximized_geometry.placement));
     assert_eq!(
-        projected_root.content_uv_extent,
+        projected_root
+            .content_uv_extent
+            .map(|extent| [extent.width, extent.height]),
         Some([1.0, 1.0]),
         "a mode transition draws client content at its natural scale"
     );
@@ -2192,12 +2194,14 @@ fn xdg_maximize_exit_first_frame_maps_the_committed_root_to_the_physical_source(
         .expect("post-ACK render target");
     assert!(fast_response_target.width > 500);
     assert_eq!(
-        fast_response_root.content_uv_extent,
+        fast_response_root
+            .content_uv_extent
+            .map(|extent| [extent.width, extent.height]),
         Some([
             fast_response_target.width as f32 / 500.0,
             fast_response_target.height as f32 / 500.0,
         ]),
-        "the restored 500x500 buffer is edge-extended over the larger animated box, not stretched"
+        "the restored 500x500 buffer keeps its natural scale in the larger animated box, not stretched"
     );
     assert_eq!(
         fast_response_sample
@@ -6190,4 +6194,95 @@ fn fullscreen_transitions_ignore_the_titlebar_without_waiting_for_the_client() {
         1,
         "the exit draws its titlebar before the client acknowledges SSD"
     );
+}
+
+fn fullscreen_entry_mid_frame_root(
+    preference: DecorationPreference,
+) -> (render::SurfaceTargetRect, render::SurfaceRenderPlan) {
+    let surface_id = 96;
+    let mut state = xdg_state(
+        test_surface_with_size(surface_id, 500, 500),
+        preference,
+        ToplevelMode::Normal,
+    );
+    let normal_geometry =
+        WindowGeometry::new(SurfacePlacement::absolute_root_at(360, 250), 500, 500);
+    state.set_surface_placement(surface_id, normal_geometry.placement);
+    state
+        .set_test_effective_xdg_window_geometry(surface_id, XdgWindowGeometry::new(0, 0, 500, 500));
+    state.xdg_surface_lifecycles.entry(surface_id).or_default();
+    let (_display, _client) = install_test_toplevel_role(&mut state, surface_id);
+    state.presentation_animator.set_enabled(true);
+    let window_id = state.window_id_for_surface(surface_id).expect("test window");
+    let scene_node_id = state
+        .scene_node_id_for_window_group(window_id)
+        .expect("window group node");
+    let normal_rect = state
+        .presentation_rect_for_geometry(surface_id, normal_geometry)
+        .expect("normal presentation rect");
+    state.publish_presented_window_geometry(
+        1,
+        PresentedWindowGeometry::with_scene_node(scene_node_id, surface_id, normal_rect),
+    );
+
+    // The client has not answered the fullscreen configure yet: its committed
+    // buffer keeps the normal size while the box grows.
+    assert!(state.set_root_window_mode(surface_id, ToplevelMode::Fullscreen));
+    let started_at = state
+        .presentation_animator
+        .track_started_at_for_scene_node(scene_node_id)
+        .expect("fullscreen entry track");
+    let canonical_scene = state.canonical_presentation_scene();
+    let targets = state.native_frame_presentation_targets_for_scene(&canonical_scene);
+    let sample = state.presentation_scene_sample_for_targets_at_with_source(
+        crate::presentation_animation::AnimationTime::from_nanos(
+            started_at.as_nanos() + 120_000_000,
+        ),
+        crate::presentation_animation::PresentationSampleTimeSource::MonotonicFallback,
+        &targets,
+    );
+    let transform = sample
+        .transform_for_root(surface_id)
+        .expect("mid-frame fullscreen entry transform");
+    assert!(transform.presented_rect.width() > 500.0);
+    let projected = state.apply_presentation_to_native_frame_surfaces(
+        Cow::Borrowed(canonical_scene.surfaces.as_ref()),
+        canonical_scene.presentation_owner_root_surface_ids.as_ref(),
+        &sample,
+    );
+    let root = projected
+        .iter()
+        .find(|surface| surface.surface_id == surface_id)
+        .expect("projected root");
+    let index = projected
+        .iter()
+        .position(|surface| surface.surface_id == surface_id)
+        .expect("projected root index");
+    let origin = render::surface_origins(projected.as_ref())[index];
+    let size = root.render_target_size.expect("projected target size");
+    let target = render::SurfaceTargetRect::new(origin.0, origin.1, size.width, size.height);
+    (target, render::surface_render_plan(root, target))
+}
+
+#[test]
+fn fullscreen_entry_keeps_undersized_client_side_content_at_natural_size() {
+    // A client-side decorated buffer ends in the client's own frame; edge
+    // extending it while the box outgrows the old buffer painted a dark slab
+    // around Brave's old-size page. Like Hyprland, the old content keeps its
+    // natural size and the rest of the box stays uncovered.
+    let (target, plan) = fullscreen_entry_mid_frame_root(DecorationPreference::ClientSide);
+    assert!(target.width() > 500 && target.height() > 500, "{target:?}");
+    assert_eq!(
+        plan.content_target,
+        render::SurfaceTargetRect::new(target.x(), target.y(), 500, 500)
+    );
+    assert_eq!(plan.content_uv.bottom_right, [1.0, 1.0]);
+}
+
+#[test]
+fn fullscreen_entry_edge_extends_undersized_server_side_content() {
+    let (target, plan) = fullscreen_entry_mid_frame_root(DecorationPreference::ServerSide);
+    assert_eq!(plan.content_target, plan.visual_target);
+    assert!(plan.visual_target.width() > 500, "{target:?}");
+    assert!(plan.content_uv.bottom_right[0] > 1.0);
 }

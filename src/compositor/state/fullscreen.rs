@@ -1033,7 +1033,7 @@ impl CompositorState {
         let mut transformed = surfaces.to_vec();
         let canonical_origins = render::surface_origins(surfaces.as_ref());
         let mut presented_origins = HashMap::new();
-        let mut natural_scale_surfaces = HashSet::new();
+        let mut natural_scale_surfaces = HashMap::new();
         for (root_surface_id, window_rect, presented_window_rect) in window_transforms {
             // Like Hyprland, a maximize/fullscreen box animates around client
             // content kept at its natural scale: cropped while the box is
@@ -1049,6 +1049,17 @@ impl CompositorState {
                         visual.mode_transition && visual.active_resize.is_none()
                     }))
                 && !self.window_open_presentation_active(root_surface_id);
+            // Only a server-side decorated window's buffer edge is content.
+            // A client-side decorated buffer ends in its own frame or shadow,
+            // and extending that edge paints a dark slab around the old
+            // content while the client has not caught up with the larger box.
+            // Like Hyprland, such content stays at its natural size and the
+            // rest of the box is left uncovered.
+            let edge_extend = natural_scale
+                && self.effective_window_decoration_mode_for_surface(
+                    root_surface_id,
+                    ToplevelMode::Normal,
+                ) == crate::compositor::decoration::types::DecorationMode::ServerSide;
             let transform = crate::presentation_animation::PresentationGeometryTransform::new(
                 window_rect,
                 presented_window_rect,
@@ -1101,7 +1112,7 @@ impl CompositorState {
                 };
                 presented_origins.insert(surface.surface_id, presented_rect);
                 if natural_scale {
-                    natural_scale_surfaces.insert(surface.surface_id);
+                    natural_scale_surfaces.insert(surface.surface_id, edge_extend);
                 }
             }
         }
@@ -1141,14 +1152,15 @@ impl CompositorState {
                 ),
             });
             surface.render_target_size = BufferSize::new(presented_width, presented_height);
-            if natural_scale_surfaces.contains(&surface.surface_id)
+            if let Some(&edge_extend) = natural_scale_surfaces.get(&surface.surface_id)
                 && surface.width > 0
                 && surface.height > 0
             {
-                surface.content_uv_extent = Some([
-                    presented_width as f32 / surface.width as f32,
-                    presented_height as f32 / surface.height as f32,
-                ]);
+                surface.content_uv_extent = Some(crate::compositor::surface::ContentUvExtent {
+                    width: presented_width as f32 / surface.width as f32,
+                    height: presented_height as f32 / surface.height as f32,
+                    edge_extend,
+                });
             }
         }
         Cow::Owned(transformed)
