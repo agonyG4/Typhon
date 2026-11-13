@@ -1040,17 +1040,8 @@ impl CompositorState {
             // smaller, edge-extended while it is larger. Stretching instead
             // makes the frames a client draws for its old size inside the new
             // buffer read as an extra intermediate window size. Window open
-            // keeps its scale animation. Chromium (a wp_viewport root) paints
-            // its old page into a gray gutter for a few frames on every
-            // resize; at natural scale that gutter reads as the old window,
-            // stretched it stays hidden, so viewport roots keep stretching.
-            let root_uses_viewport = surfaces.iter().any(|surface| {
-                surface.surface_id == root_surface_id
-                    && (surface.viewport_source.is_some()
-                        || surface.viewport_destination.is_some())
-            });
-            let natural_scale = !root_uses_viewport
-                && (self.mode_transition_raise_active(root_surface_id)
+            // keeps its scale animation.
+            let natural_scale = (self.mode_transition_raise_active(root_surface_id)
                 || self
                     .toplevel_visual_geometries
                     .get(&root_surface_id)
