@@ -206,6 +206,7 @@ mod checkpoint_causal_snapshot_tests {
                 bounds: EglRect::new(index as f32, 0.0, 1.0, 1.0),
                 opaque_regions: Vec::new(),
                 presentation_clip: None,
+                corner_mask: None,
                 vertex_start,
                 vertex_count: 4,
                 sampling: SurfaceSampling::ExactNearest,
@@ -1661,4 +1662,53 @@ fn window_preview_renders_selected_pixels_without_the_occluding_window() {
             assert_eq!(&pixels[start..start + 4], &[255, 0, 0, 255]);
         }
     }
+}
+
+#[test]
+fn real_gles_corner_mask_clears_corners_and_keeps_the_interior() {
+    use crate::egl_renderer::geometry::corner_mask_for_rect;
+    let mut harness = GlesEffectTestHarness::new(16, 16);
+    let key = rgba_to_pixel([255, 0, 0, 255]);
+    let pixels = [255, 0, 0, 255].repeat(16 * 16);
+    let texture = create_effect_test_texture(&harness.gl, 16, 16, &pixels);
+    harness
+        .renderer
+        .resources
+        .test_install_decoration_texture(EglDrawLayer::SolidRgba(key), texture);
+
+    for (radius, corner_alpha) in [(6.0_f32, 0u8), (0.0, 255)] {
+        let scene = &mut harness.renderer.scene_state;
+        scene.vertices.clear();
+        scene.commands.clear();
+        let frame = EglRect::new(0.0, 0.0, 16.0, 16.0);
+        push_draw_command(
+            &mut scene.vertices,
+            &mut scene.commands,
+            EglDrawLayer::SolidRgba(key),
+            frame,
+            16,
+            16,
+            OutputFramebufferOrigin::BottomLeft,
+        );
+        scene.commands[0].corner_mask =
+            corner_mask_for_rect(frame, radius, 16, 16, OutputFramebufferOrigin::BottomLeft);
+        scene.presentation_opacities = vec![1.0];
+        scene.scene_geometry_dirty = true;
+        unsafe {
+            harness.gl.disable(glow::SCISSOR_TEST);
+            harness.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            harness.gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        harness
+            .renderer
+            .draw_command_batch(true, None)
+            .expect("masked scene draws");
+        let pixels = read_effect_test_pixels(&harness.gl, 16, 16);
+        for (x, y) in [(0, 0), (15, 0), (0, 15), (15, 15)] {
+            assert_eq!(pixels[((y * 16 + x) * 4 + 3) as usize], corner_alpha);
+        }
+        assert_effect_test_pixel(&pixels, 16, 8, 8, [255, 0, 0, 255]);
+        assert_effect_test_pixel(&pixels, 16, 8, 0, [255, 0, 0, 255]);
+    }
+    unsafe { harness.gl.delete_texture(texture) };
 }

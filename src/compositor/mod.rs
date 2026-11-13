@@ -986,6 +986,8 @@ pub struct CompositorState {
     trusted_effect_registry: crate::effects::TrustedEffectRegistry,
     background_effect_enabled: bool,
     blur_assignment: crate::compositor::blur_assignment::BlurAssignmentResolver,
+    // Logical-pixel radius of ordinary window corners; zero disables rounding.
+    window_corner_radius: f32,
     background_effect_resources: HashMap<u32, ObjectId>,
     background_effect_coverage_resources: HashMap<u32, ObjectId>,
     background_effect_surface_ids: HashSet<u32>,

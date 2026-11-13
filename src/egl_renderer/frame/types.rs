@@ -250,6 +250,7 @@ pub struct EglSceneDrawRequest<'a> {
     pub visual_state: compositor::DesktopVisualState,
     pub output_scale: f64,
     pub decoration_instances: &'a [DecorationRenderInstance],
+    pub window_corners: &'a [oblivion_one::window_corners::WindowCornerMask],
     pub effects: &'a compositor::ResolvedEffectScene,
     /// Compatibility-shaped cache input carrying the complete visual signature.
     pub presentation_visual_signature: u64,

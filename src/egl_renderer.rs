@@ -384,12 +384,18 @@ impl GlesSceneRenderer {
         }
         let presentation_opacity_location =
             unsafe { gl.get_uniform_location(program, "u_opacity") };
+        let corner_rect_location = unsafe { gl.get_uniform_location(program, "u_corner_rect") };
+        let corner_radius_location =
+            unsafe { gl.get_uniform_location(program, "u_corner_radius") };
         Ok(Self {
             gl,
             effect_runtime,
             scene_state: SceneRenderState {
                 program,
                 presentation_opacity_location,
+                corner_rect_location,
+                corner_radius_location,
+                window_corner_masks: Vec::new(),
                 scene_vertex_array,
                 scene_vertex_buffer,
                 scene_vertex_buffer_capacity: MIN_VERTEX_BUFFER_BYTES,

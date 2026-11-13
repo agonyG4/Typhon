@@ -1119,6 +1119,7 @@ fn snapshot_ref_preserves_constructor_popup_ids_and_order() {
             surface_scene_node_ids: Cow::Borrowed(&[]),
             presentation_owner_root_surface_ids: Cow::Borrowed(&[]),
             decorations: Vec::new(),
+            window_corners: Vec::new(),
             popup_surface_ids: Cow::Borrowed(popup_surface_ids),
             external_overlay_surface_ids: Vec::new(),
             special_workspace_dim: oblivion_one::compositor::SpecialWorkspaceDim::default(),

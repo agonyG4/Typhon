@@ -437,7 +437,7 @@ impl super::CompositorState {
                         })
                         .filter(EffectCoverage::is_enabled)
                 } else {
-                    None
+                    self.window_corner_coverage(surface, *origin)
                 };
                 instances.push(ResolvedEffectInstance {
                     composite_opacity: None,
@@ -568,7 +568,7 @@ impl super::CompositorState {
                         })
                         .filter(EffectCoverage::is_enabled)
                 } else {
-                    None
+                    self.window_corner_coverage(surface, *origin)
                 };
                 instances.push(ResolvedEffectInstance {
                     composite_opacity: None,

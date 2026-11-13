@@ -939,9 +939,90 @@ pub(super) struct EglDrawCommand {
     pub(super) bounds: EglRect,
     pub(super) opaque_regions: Vec<EglRect>,
     pub(super) presentation_clip: Option<EglRect>,
+    pub(super) corner_mask: Option<EglCornerMask>,
     pub(super) vertex_start: u32,
     pub(super) vertex_count: u32,
     pub(super) sampling: SurfaceSampling,
+}
+
+/// Rounded-rectangle alpha mask in normalized device coordinates. The
+/// fragment shader converts to pixels through screen-space derivatives, so the
+/// same mask works for any render target that draws the scene vertices.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct EglCornerMask {
+    pub(super) center: [f32; 2],
+    pub(super) half: [f32; 2],
+    /// Corner radius in framebuffer pixels.
+    pub(super) radius: f32,
+}
+
+impl EglCornerMask {
+    pub(super) fn bits(self) -> [u32; 5] {
+        [
+            self.center[0].to_bits(),
+            self.center[1].to_bits(),
+            self.half[0].to_bits(),
+            self.half[1].to_bits(),
+            self.radius.to_bits(),
+        ]
+    }
+}
+
+/// Mask for the window frame `rect` (output pixels), or `None` when the
+/// radius or frame is degenerate.
+pub(super) fn corner_mask_for_rect(
+    rect: EglRect,
+    radius: f32,
+    output_width: u32,
+    output_height: u32,
+    framebuffer_origin: OutputFramebufferOrigin,
+) -> Option<EglCornerMask> {
+    if !(radius > 0.0)
+        || !(rect.width > 0.0 && rect.height > 0.0)
+        || output_width == 0
+        || output_height == 0
+    {
+        return None;
+    }
+    let w = output_width as f32;
+    let h = output_height as f32;
+    let radius = radius.min(rect.width / 2.0).min(rect.height / 2.0);
+    let cx = (rect.x + rect.width / 2.0) / w * 2.0 - 1.0;
+    let cy_top_down = (rect.y + rect.height / 2.0) / h * 2.0 - 1.0;
+    let cy = match framebuffer_origin {
+        OutputFramebufferOrigin::BottomLeft => -cy_top_down,
+        OutputFramebufferOrigin::TopLeftScanout => cy_top_down,
+    };
+    Some(EglCornerMask {
+        center: [cx, cy],
+        half: [rect.width / w, rect.height / h],
+        radius,
+    })
+}
+
+/// Remove the four `radius`-sized corner squares of `frame` from every opaque
+/// region, so occlusion culling never hides what shows through a rounded
+/// corner.
+pub(super) fn subtract_corner_squares(regions: &mut Vec<EglRect>, frame: EglRect, radius: f32) {
+    let r = radius.min(frame.width / 2.0).min(frame.height / 2.0);
+    if !(r > 0.0) {
+        return;
+    }
+    let squares = [
+        EglRect::new(frame.x, frame.y, r, r),
+        EglRect::new(frame.x + frame.width - r, frame.y, r, r),
+        EglRect::new(frame.x, frame.y + frame.height - r, r, r),
+        EglRect::new(frame.x + frame.width - r, frame.y + frame.height - r, r, r),
+    ];
+    for square in squares {
+        let mut next = Vec::with_capacity(regions.len() + 3);
+        for region in regions.drain(..) {
+            let mut pieces = [None; 4];
+            let count = subtract_rect(region, square, &mut pieces);
+            next.extend(pieces[..count].iter().flatten().copied());
+        }
+        *regions = next;
+    }
 }
 
 impl EglDrawCommand {
@@ -1093,6 +1174,7 @@ pub(super) fn push_draw_command_with_quad(
             bounds: rect,
             opaque_regions: Vec::new(),
             presentation_clip: None,
+            corner_mask: None,
             vertex_start,
             vertex_count,
             sampling,
@@ -1207,6 +1289,23 @@ fn push_textured_quad(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn corner_squares_are_removed_from_opaque_regions() {
+        let frame = EglRect::new(0.0, 0.0, 100.0, 60.0);
+        let mut regions = vec![frame];
+        subtract_corner_squares(&mut regions, frame, 10.0);
+        let covered = |x: f32, y: f32| {
+            regions
+                .iter()
+                .any(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height)
+        };
+        assert!(!covered(2.0, 2.0) && !covered(97.0, 2.0));
+        assert!(!covered(2.0, 57.0) && !covered(97.0, 57.0));
+        assert!(covered(50.0, 30.0) && covered(50.0, 2.0) && covered(2.0, 30.0));
+        let area: f32 = regions.iter().map(|r| r.width * r.height).sum();
+        assert!((area - (6000.0 - 400.0)).abs() < 0.01);
+    }
+
     use super::*;
     use crate::egl_renderer::{OutputFramebufferOrigin, OutputRect};
 
@@ -1402,6 +1501,7 @@ mod tests {
             bounds,
             opaque_regions,
             presentation_clip: None,
+            corner_mask: None,
             vertex_start: 0,
             vertex_count: 6,
             sampling: SurfaceSampling::ScaledLinear,
@@ -2062,6 +2162,7 @@ mod tests {
                 bounds: EglRect::new(0.0, 0.0, 100.0, 100.0),
                 opaque_regions: Vec::new(),
                 presentation_clip: None,
+                corner_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,
@@ -2072,6 +2173,7 @@ mod tests {
                 bounds: EglRect::new(0.0, 0.0, 100.0, 100.0),
                 opaque_regions: vec![EglRect::new(0.0, 0.0, 100.0, 100.0)],
                 presentation_clip: None,
+                corner_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,
@@ -2082,6 +2184,7 @@ mod tests {
                 bounds: EglRect::new(200.0, 0.0, 10.0, 10.0),
                 opaque_regions: Vec::new(),
                 presentation_clip: None,
+                corner_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,
@@ -2102,6 +2205,7 @@ mod tests {
                 bounds: EglRect::new(0.0, 0.0, 100.0, 100.0),
                 opaque_regions: Vec::new(),
                 presentation_clip: None,
+                corner_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,
@@ -2112,6 +2216,7 @@ mod tests {
                 bounds: EglRect::new(0.0, 0.0, 50.0, 100.0),
                 opaque_regions: vec![EglRect::new(0.0, 0.0, 50.0, 100.0)],
                 presentation_clip: None,
+                corner_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,
@@ -2143,6 +2248,7 @@ mod tests {
                 bounds: EglRect::new(0.0, 0.0, 100.0, 100.0),
                 opaque_regions: Vec::new(),
                 presentation_clip: None,
+                corner_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,
@@ -2153,6 +2259,7 @@ mod tests {
                 bounds: EglRect::new(0.0, 0.0, 100.0, 100.0),
                 opaque_regions,
                 presentation_clip: None,
+                corner_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,

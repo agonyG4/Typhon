@@ -125,7 +125,7 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|wallpaper ...|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
+                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|wallpaper ...|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
                 );
                 return Ok(0);
             }
@@ -311,6 +311,19 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             ));
         }
         parse_effects_command(&positionals[1..])?
+    } else if command == "corners" {
+        if positionals.len() == 1 && positionals[0] == "get" {
+            ("corners", "corners.get", serde_json::json!({}))
+        } else if positionals.len() == 2 && positionals[0] == "set" {
+            let radius = positionals[1].parse::<f32>().map_err(|_| {
+                AstreactlError::Usage("corners set requires a numeric radius".to_string())
+            })?;
+            ("corners", "corners.set", serde_json::json!({ "radius": radius }))
+        } else {
+            return Err(AstreactlError::Usage(
+                "corners command requires get or set RADIUS".to_string(),
+            ));
+        }
     } else if command == "blur" {
         if keyboard_configure.has_any() {
             return Err(AstreactlError::Usage(

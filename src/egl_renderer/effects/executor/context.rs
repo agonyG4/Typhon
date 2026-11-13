@@ -269,6 +269,49 @@ impl<'a> EffectExecutionContext<'a> {
         self.runtime.capture_uniform_location(self.gl, name)
     }
 
+    /// Uniform locations for the window corner mask in whichever program the
+    /// scene draw is currently using.
+    fn corner_uniform_locations(
+        &mut self,
+    ) -> (Option<glow::UniformLocation>, Option<glow::UniformLocation>) {
+        if self.runtime.capture_in_progress
+            || self.scene.capture_unattenuated_visual_group.is_some()
+        {
+            (
+                self.capture_uniform_location("u_corner_rect"),
+                self.capture_uniform_location("u_corner_radius"),
+            )
+        } else {
+            (
+                self.scene.corner_rect_location.clone(),
+                self.scene.corner_radius_location.clone(),
+            )
+        }
+    }
+
+    fn set_corner_mask_uniforms(
+        &self,
+        locations: &(Option<glow::UniformLocation>, Option<glow::UniformLocation>),
+        mask: Option<crate::egl_renderer::geometry::EglCornerMask>,
+    ) {
+        let (rect, radius) = locations;
+        unsafe {
+            if let (Some(mask), Some(rect)) = (mask, rect.as_ref()) {
+                self.gl.uniform_4_f32(
+                    Some(rect),
+                    mask.center[0],
+                    mask.center[1],
+                    mask.half[0],
+                    mask.half[1],
+                );
+            }
+            if let Some(radius) = radius.as_ref() {
+                self.gl
+                    .uniform_1_f32(Some(radius), mask.map_or(0.0, |mask| mask.radius));
+            }
+        }
+    }
+
     pub(super) fn ensure_effect_quad(
         &mut self,
     ) -> RendererResult<(glow::VertexArray, glow::Buffer)> {
@@ -587,6 +630,7 @@ impl EffectExecutionContext<'_> {
         } else {
             self.scene.presentation_opacity_location
         };
+        let corner_locations = self.corner_uniform_locations();
         let (outer_commands_visited, command_repair_tests, planned_commands, clip_pieces) =
             if effect_plan {
                 let stats = &self.scene.effect_region_plan.stats;
@@ -883,6 +927,7 @@ impl EffectExecutionContext<'_> {
                         };
                     self.gl.uniform_1_f32(Some(location), presentation_opacity);
                 }
+                self.set_corner_mask_uniforms(&corner_locations, command.corner_mask);
             }
 
             for clip_offset in 0..planned.clips_len {
@@ -922,6 +967,7 @@ impl EffectExecutionContext<'_> {
                 self.end_checkpoint_command_timing(command_span, command_draw_calls);
             }
         }
+        self.set_corner_mask_uniforms(&corner_locations, None);
         self.set_scissor_for_target_space(None, target_space);
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, None);
@@ -1390,6 +1436,7 @@ impl EffectExecutionContext<'_> {
         } else {
             self.scene.presentation_opacity_location
         };
+        let corner_locations = self.corner_uniform_locations();
         let (vertices_len, commands_len) = if scene {
             (self.scene.vertices.len(), self.scene.commands.len())
         } else {
@@ -1594,6 +1641,7 @@ impl EffectExecutionContext<'_> {
                         };
                     self.gl.uniform_1_f32(Some(location), presentation_opacity);
                 }
+                self.set_corner_mask_uniforms(&corner_locations, command.corner_mask);
                 self.gl.draw_arrays(
                     glow::TRIANGLES,
                     command.vertex_start as i32,
@@ -1603,6 +1651,7 @@ impl EffectExecutionContext<'_> {
             commands_executed += 1;
             draw_calls += 1;
         }
+        self.set_corner_mask_uniforms(&corner_locations, None);
         if current_scissor != initial_scissor {
             self.set_scissor_for_target_space(initial_scissor, target_space);
         }

@@ -91,6 +91,7 @@ pub(crate) struct ResolvedNativeFrameScene<'a> {
     pub(crate) surface_scene_node_ids: Cow<'a, [SceneNodeId]>,
     pub(crate) presentation_owner_root_surface_ids: Cow<'a, [u32]>,
     pub(crate) decorations: Vec<DecorationRenderInstance>,
+    pub(crate) window_corners: Vec<oblivion_one::window_corners::WindowCornerMask>,
     pub(crate) popup_surface_ids: Cow<'a, [u32]>,
     pub(crate) external_overlay_surface_ids: Vec<u32>,
     pub(crate) special_workspace_dim: SpecialWorkspaceDim,
@@ -626,6 +627,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         scene.surface_scene_node_ids = Cow::Owned(Vec::new());
         scene.presentation_owner_root_surface_ids = Cow::Owned(Vec::new());
         scene.decorations.clear();
+        scene.window_corners.clear();
         scene.popup_surface_ids = Cow::Owned(Vec::new());
         scene.external_overlay_surface_ids.clear();
         scene.special_workspace_dim = SpecialWorkspaceDim::default();
@@ -1234,11 +1236,13 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                 scene_node_id: exit.content.scene_node_id,
             })
             .collect();
+        let window_corners = server.window_corner_masks(surfaces.as_ref());
         Self {
             surfaces,
             surface_scene_node_ids: all_canonical_ordered_nodes,
             presentation_owner_root_surface_ids: all_canonical_ordered_owners,
             decorations,
+            window_corners,
             popup_surface_ids,
             external_overlay_surface_ids,
             special_workspace_dim,
@@ -1273,6 +1277,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                 self.presentation_owner_root_surface_ids.into_owned(),
             ),
             decorations: self.decorations,
+            window_corners: self.window_corners,
             popup_surface_ids: Cow::Owned(self.popup_surface_ids.into_owned()),
             external_overlay_surface_ids: self.external_overlay_surface_ids,
             special_workspace_dim: self.special_workspace_dim,
@@ -3066,6 +3071,7 @@ fn project_egl_scene_draw_request<'a>(
         visual_state,
         output_scale: 1.0,
         decoration_instances: &scene.decorations,
+        window_corners: &scene.window_corners,
         effects: &scene.effects,
         presentation_visual_signature,
         presentation_opacities: &scene.presentation.opacities,

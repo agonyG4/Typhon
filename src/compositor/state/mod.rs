@@ -91,6 +91,7 @@ mod window_exit_physical;
 pub(crate) mod window_exit_retained;
 mod window_interaction;
 mod window_open_animation;
+mod window_corners;
 mod window_resize;
 mod windows;
 pub(in crate::compositor) mod workspace_presentation;

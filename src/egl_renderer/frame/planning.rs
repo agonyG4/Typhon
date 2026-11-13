@@ -519,6 +519,14 @@ impl FramePipeline<'_> {
         if let Some(echo) = request.wallpaper_echo {
             scene_presentation_signature = echo.fold_signature(scene_presentation_signature);
         }
+        // Corner radius or window-mode changes alter the drawn shape without
+        // touching any surface, so they must invalidate cached commands.
+        for mask in request.window_corners {
+            for word in [u64::from(mask.root_surface_id), u64::from(mask.radius.to_bits())] {
+                scene_presentation_signature =
+                    (scene_presentation_signature ^ word).wrapping_mul(0x1000_0000_01b3);
+            }
+        }
         let candidate_scene_key = EglSceneCacheKey::new_with_decorations_and_external_overlay_ids(
             frame.width,
             frame.height,
@@ -600,6 +608,10 @@ impl FramePipeline<'_> {
 
         if commands_changed {
             self.scene.frame_stats.scene_rebuilt = true;
+            self.scene.window_corner_masks.clear();
+            self.scene
+                .window_corner_masks
+                .extend_from_slice(request.window_corners);
             self.scene.rebuild_scene_commands(
                 frame.width,
                 frame.height,

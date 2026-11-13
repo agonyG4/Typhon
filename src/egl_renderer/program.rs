@@ -93,22 +93,38 @@ const EGL_VERTEX_SHADER: &str = r#"#version 300 es
 layout(location = 0) in vec2 a_position;
 layout(location = 1) in vec2 a_uv;
 out vec2 v_uv;
+out vec2 v_ndc;
 
 void main() {
     gl_Position = vec4(a_position, 0.0, 1.0);
     v_uv = a_uv;
+    v_ndc = a_position;
 }
 "#;
 
 const EGL_FRAGMENT_SHADER: &str = r#"#version 300 es
-precision mediump float;
+precision highp float;
 uniform sampler2D u_texture;
 uniform float u_opacity;
+// Window corner mask: centre and half-size in NDC, radius in pixels. A radius
+// of zero (the default) leaves the quad untouched.
+uniform vec4 u_corner_rect;
+uniform float u_corner_radius;
 in vec2 v_uv;
+in vec2 v_ndc;
 out vec4 out_color;
 
 void main() {
-    out_color = texture(u_texture, v_uv) * clamp(u_opacity, 0.0, 1.0);
+    vec4 color = texture(u_texture, v_uv) * clamp(u_opacity, 0.0, 1.0);
+    if (u_corner_radius > 0.0) {
+        vec2 pixels_per_ndc = 1.0 / max(abs(dFdx(v_ndc)) + abs(dFdy(v_ndc)), vec2(1e-9));
+        vec2 p = (v_ndc - u_corner_rect.xy) * pixels_per_ndc;
+        vec2 half_size = u_corner_rect.zw * pixels_per_ndc;
+        vec2 q = abs(p) - (half_size - vec2(u_corner_radius));
+        float sd = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - u_corner_radius;
+        color *= clamp(0.5 - sd, 0.0, 1.0);
+    }
+    out_color = color;
 }
 "#;
 
@@ -435,8 +451,10 @@ uniform vec2 u_capture_output_size;
 uniform vec4 u_capture_domain;
 uniform int u_capture_origin_bottom_left;
 out vec2 v_uv;
+out vec2 v_ndc;
 
 void main() {
+    v_ndc = a_position;
     vec2 output_pixel = vec2(
         (a_position.x + 1.0) * 0.5 * u_capture_output_size.x,
         u_capture_origin_bottom_left != 0

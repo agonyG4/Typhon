@@ -1,0 +1,101 @@
+//! Rounded-corner masks for ordinary toplevel windows.
+
+use super::window_resize::WindowVisualExtents;
+use crate::{
+    compositor::{CompositorState, RenderableSurface, window_state::ToplevelMode},
+    window_corners::WindowCornerMask,
+};
+
+impl CompositorState {
+    /// One mask per normal-mode managed window that has a mapped root surface.
+    /// Maximized and fullscreen windows are square and therefore omitted.
+    pub(in crate::compositor) fn window_corner_masks(
+        &self,
+        surfaces: &[RenderableSurface],
+    ) -> Vec<WindowCornerMask> {
+        let radius = self.window_corner_radius;
+        if radius <= 0.0 {
+            return Vec::new();
+        }
+        let mut masks = Vec::new();
+        for window in self.desktop_windows.values() {
+            let Some(root) = surfaces
+                .iter()
+                .find(|surface| surface.surface_id == window.root_surface_id)
+            else {
+                continue;
+            };
+            if let Some(mask) = self.window_corner_mask_for_root(root) {
+                masks.push(mask);
+            }
+        }
+        masks.sort_by_key(|mask| mask.root_surface_id);
+        masks
+    }
+
+    /// The mask for the window whose root surface is `root`, if it is an
+    /// ordinary (normal-mode, managed) window and rounding is enabled.
+    pub(in crate::compositor) fn window_corner_mask_for_root(
+        &self,
+        root: &RenderableSurface,
+    ) -> Option<WindowCornerMask> {
+        let radius = self.window_corner_radius;
+        if radius <= 0.0 {
+            return None;
+        }
+        let window = self.desktop_windows.get(&self.window_id_for_surface(root.surface_id)?)?;
+        if window.root_surface_id != root.surface_id
+            || !window.is_workspace_managed()
+            || window.state.mode() != ToplevelMode::Normal
+        {
+            return None;
+        }
+        let insets = self
+            .effective_xdg_window_geometry(root.surface_id)
+            .and_then(|effective| {
+                let buffer = crate::compositor::BufferSize::new(root.width, root.height)?;
+                Some(WindowVisualExtents::from_root_buffer_and_window_geometry(
+                    buffer,
+                    effective.geometry,
+                ))
+            })
+            .map_or([0.0; 4], |extents| {
+                [
+                    extents.left as f32,
+                    extents.top as f32,
+                    extents.right as f32,
+                    extents.bottom as f32,
+                ]
+            });
+        Some(WindowCornerMask {
+            root_surface_id: root.surface_id,
+            radius,
+            insets,
+        })
+    }
+
+    /// Analytic blur coverage that rounds a window's backdrop like its frame.
+    pub(in crate::compositor) fn window_corner_coverage(
+        &self,
+        root: &RenderableSurface,
+        origin: (i32, i32),
+    ) -> Option<crate::effects::EffectCoverage> {
+        let mask = self.window_corner_mask_for_root(root)?;
+        let [left, top, right, bottom] = mask.insets.map(f64::from);
+        let width = f64::from(root.width) - left - right;
+        let height = f64::from(root.height) - top - bottom;
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        Some(crate::effects::EffectCoverage {
+            rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
+                x: f64::from(origin.0) + left,
+                y: f64::from(origin.1) + top,
+                width,
+                height,
+                radius: f64::from(mask.radius).min(width / 2.0).min(height / 2.0),
+            }),
+            triangle: None,
+        })
+    }
+}

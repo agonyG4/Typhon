@@ -592,6 +592,7 @@ impl OwnCompositorServer {
                 "oblivion-one compositor: blur policy load failed; using built-in defaults: {error}"
             );
         }
+        state.window_corner_radius = crate::window_corners::WindowCornerConfig::load().radius;
         state.load_persisted_decoration_theme();
         state.set_gpu_protocol_capabilities(gpu_capabilities.clone());
         let verifier: AstreaShellCapabilityVerifier = astrea_shell_capability.verifier();
@@ -1757,6 +1758,25 @@ impl OwnCompositorServer {
 
     pub fn cancel_presentation_for_root(&mut self, root_surface_id: u32) {
         self.state.cancel_presentation_for_root(root_surface_id);
+    }
+
+    /// Rounded-corner masks for the current scene's toplevel windows.
+    pub fn window_corner_masks(
+        &self,
+        surfaces: &[RenderableSurface],
+    ) -> Vec<crate::window_corners::WindowCornerMask> {
+        self.state.window_corner_masks(surfaces)
+    }
+
+    pub fn window_corner_radius(&self) -> f32 {
+        self.state.window_corner_radius
+    }
+
+    /// Apply a new radius; returns the sanitized value actually in effect.
+    pub fn set_window_corner_radius(&mut self, radius: f32) -> f32 {
+        let radius = crate::window_corners::WindowCornerConfig::sanitize_radius(radius);
+        self.state.window_corner_radius = radius;
+        radius
     }
 
     pub fn native_decoration_render_instances(

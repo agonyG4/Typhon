@@ -1515,6 +1515,57 @@ impl NativeRuntime {
         }
         if matches!(
             command,
+            ControlCommand::CornersGet | ControlCommand::CornersSet
+        ) {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct CornersSetArgs {
+                radius: f32,
+            }
+            if command == ControlCommand::CornersSet {
+                let args = match serde_json::from_value::<CornersSetArgs>(request.args) {
+                    Ok(args) if args.radius.is_finite() && args.radius >= 0.0 => args,
+                    _ => {
+                        return Some(ControlResponse::failure(
+                            request.id,
+                            ControlError::new(
+                                ControlErrorCode::InvalidArgument,
+                                "corners set requires a non-negative finite radius",
+                            ),
+                        ));
+                    }
+                };
+                let radius = self.server.set_window_corner_radius(args.radius);
+                let mut config = oblivion_one::window_corners::WindowCornerConfig::default();
+                config.radius = radius;
+                if let Err(error) = config.save() {
+                    eprintln!("oblivion-one compositor: {error}");
+                }
+                self.queued_redraw_requested = true;
+            } else if serde_json::from_value::<EmptyCursorArgs>(request.args).is_err() {
+                return Some(ControlResponse::failure(
+                    request.id,
+                    ControlError::new(
+                        ControlErrorCode::InvalidArgument,
+                        "corners get takes no arguments",
+                    ),
+                ));
+            }
+            return Some(
+                match serde_json::to_value(oblivion_one::control_snapshots::WindowCornersSnapshot {
+                    radius: self.server.window_corner_radius(),
+                    max_radius: oblivion_one::window_corners::MAX_WINDOW_CORNER_RADIUS,
+                }) {
+                    Ok(result) => ControlResponse::success(request.id, result),
+                    Err(_) => ControlResponse::failure(
+                        request.id,
+                        ControlError::new(ControlErrorCode::Internal, "corner snapshot failed"),
+                    ),
+                },
+            );
+        }
+        if matches!(
+            command,
             ControlCommand::BlurStatus | ControlCommand::BlurReload
         ) {
             if serde_json::from_value::<EmptyCursorArgs>(request.args).is_err() {

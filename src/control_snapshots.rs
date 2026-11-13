@@ -1157,6 +1157,15 @@ pub struct DisplayWhitepointSnapshot {
     pub gains: [f64; 3],
 }
 
+/// Rounded window corner configuration as reported by `astreactl corners`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowCornersSnapshot {
+    /// Corner radius of ordinary windows, in logical pixels.
+    pub radius: f32,
+    /// Largest accepted radius.
+    pub max_radius: f32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum AstreactlResult {
@@ -1178,6 +1187,7 @@ pub enum AstreactlResult {
     EffectsRetained(EffectsRetainedSnapshot),
     EffectsPasses(EffectsPassesSnapshot),
     Blur(crate::blur_policy::BlurPolicySnapshot),
+    Corners(WindowCornersSnapshot),
     Animation(crate::animation_control::AnimationControlSnapshot),
     PresentationPolicy(PresentationPolicySnapshot),
     PresentationTrace(PresentationTraceSnapshot),

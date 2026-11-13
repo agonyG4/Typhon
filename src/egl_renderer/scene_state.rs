@@ -1,4 +1,5 @@
 use super::*;
+use crate::egl_renderer::geometry::{corner_mask_for_rect, subtract_corner_squares};
 use crate::egl_renderer::scene::push_special_workspace_dim_command;
 use glow::HasContext;
 
@@ -28,6 +29,8 @@ pub(in crate::egl_renderer) fn establish_scene_gl_state(
 pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) program: GlProgram,
     pub(in crate::egl_renderer) presentation_opacity_location: Option<glow::UniformLocation>,
+    pub(in crate::egl_renderer) corner_rect_location: Option<glow::UniformLocation>,
+    pub(in crate::egl_renderer) corner_radius_location: Option<glow::UniformLocation>,
     pub(in crate::egl_renderer) scene_vertex_array: GlVertexArray,
     pub(in crate::egl_renderer) scene_vertex_buffer: GlBuffer,
     pub(in crate::egl_renderer) scene_vertex_buffer_capacity: usize,
@@ -54,6 +57,8 @@ pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) capture_cursor: Option<CursorQuad>,
     pub(in crate::egl_renderer) presentation_visual_group_opacities: HashMap<VisualGroupId, f32>,
     pub(in crate::egl_renderer) presentation_visual_group_clips: HashMap<VisualGroupId, EglRect>,
+    /// Rounded-corner masks for the scene commands being rebuilt.
+    pub(in crate::egl_renderer) window_corner_masks: Vec<oblivion_one::window_corners::WindowCornerMask>,
     pub(in crate::egl_renderer) presentation_visual_group_owners: HashMap<VisualGroupId, u32>,
     pub(in crate::egl_renderer) scene_visibility_plan: Vec<EglVisibilityDecision>,
     pub(in crate::egl_renderer) checkpoint_command_surface_identities:
@@ -541,6 +546,74 @@ impl SceneRenderState {
                     visual_group,
                 );
             }
+            // Rounded window corners: mask every command of the group to the
+            // window frame (decoration frame for SSD, window geometry for CSD).
+            if !group.is_popup_group()
+                && let Some(mask) = self
+                    .window_corner_masks
+                    .iter()
+                    .find(|mask| mask.root_surface_id == group.root_surface_id())
+                    .copied()
+            {
+                let scale = output_scale.max(0.01) as f32;
+                let frame = if let Some(instance) = group
+                    .decoration_index()
+                    .and_then(|index| decoration_instances.get(index))
+                {
+                    let (x, y, w, h) = instance.scene_snapshot().bounds();
+                    Some(EglRect::new(
+                        x as f32 * scale,
+                        y as f32 * scale,
+                        w as f32 * scale,
+                        h as f32 * scale,
+                    ))
+                } else {
+                    group
+                        .surface_indices()
+                        .iter()
+                        .copied()
+                        .find(|&index| {
+                            surfaces
+                                .get(index)
+                                .is_some_and(|surface| surface.surface_id == mask.root_surface_id)
+                        })
+                        .and_then(|index| Some((surfaces.get(index)?, render_assignments.get(index)?)))
+                        .and_then(|(surface, assignment)| {
+                            let target = assignment.target;
+                            let sx = target.width() as f32 / (surface.width.max(1)) as f32;
+                            let sy = target.height() as f32 / (surface.height.max(1)) as f32;
+                            let [left, top, right, bottom] = mask.insets;
+                            let w = target.width() as f32 - (left + right) * sx;
+                            let h = target.height() as f32 - (top + bottom) * sy;
+                            (w > 0.0 && h > 0.0).then(|| {
+                                EglRect::new(
+                                    (target.x() as f32 + left * sx) * scale,
+                                    (target.y() as f32 + top * sy) * scale,
+                                    w * scale,
+                                    h * scale,
+                                )
+                            })
+                        })
+                };
+                if let Some(frame) = frame
+                    && let Some(corner) = corner_mask_for_rect(
+                        frame,
+                        mask.radius * scale,
+                        width,
+                        height,
+                        framebuffer_origin,
+                    )
+                {
+                    for command in &mut self.commands[command_start..] {
+                        command.corner_mask = Some(corner);
+                        subtract_corner_squares(
+                            &mut command.opaque_regions,
+                            frame,
+                            corner.radius,
+                        );
+                    }
+                }
+            }
             let group_root = group.root_surface_id();
             let owner_root = presentation_owner_roots_by_surface
                 .get(&group_root)
@@ -679,6 +752,7 @@ impl SceneRenderState {
                         ),
                         opaque_regions: Vec::new(),
                         presentation_clip: None,
+                        corner_mask: None,
                         vertex_start: 0,
                         vertex_count: 0,
                         sampling: SurfaceSampling::ExactNearest,

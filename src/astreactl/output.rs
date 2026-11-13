@@ -207,6 +207,10 @@ pub fn human(result: &AstreactlResult) -> String {
             }
             text
         }
+        AstreactlResult::Corners(snapshot) => format!(
+            "Window corner radius: {} px (max {})",
+            snapshot.radius, snapshot.max_radius
+        ),
         AstreactlResult::Blur(snapshot) => format!(
             "Enabled: {}\nRenderer: {}\nGeneration: {}\nWayland: {}\nXWayland: {}\nAuto fullscreen: {}\nLayer default: {}\nRules: {}/{}\nActive assignments: {}\nSources: client={} wayland_auto={} window_rule={} layer_rule={}\nConfig: {}\nLast error: {}",
             snapshot.enabled,

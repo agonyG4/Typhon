@@ -4005,3 +4005,47 @@ fn releasing_a_special_launch_allows_an_immediate_retry() {
     state.release_special_workspace_launch(special);
     assert!(state.claim_special_workspace_launch(special, now));
 }
+
+#[test]
+fn rounded_window_corners_apply_only_in_normal_mode() {
+    let mut state = CompositorState::new(None);
+    state.window_corner_radius = 12.0;
+    let generation = XwaylandGeneration::new(NonZeroU64::new(1).unwrap());
+    let snapshot = x11_snapshot(generation, 214, 75);
+    let id = state.allocate_window_id().expect("window id");
+    state
+        .insert_desktop_window(DesktopWindow::new_x11(id, snapshot.clone()))
+        .expect("insert X11 window");
+    let placement = state.surface_placement(snapshot.surface_id);
+    state.append_renderable_surface(x11_shm_surface(
+        snapshot.surface_id,
+        snapshot.geometry.width,
+        snapshot.geometry.height,
+        placement,
+    ));
+    let surfaces = state.renderable_surfaces.clone();
+
+    let masks = state.window_corner_masks(&surfaces);
+    assert_eq!(masks.len(), 1);
+    assert_eq!(masks[0].radius, 12.0);
+    assert_eq!(masks[0].root_surface_id, snapshot.surface_id);
+    assert_eq!(masks[0].insets, [0.0; 4]);
+    assert!(state
+        .window_corner_coverage(&surfaces[0], (10, 20))
+        .is_some());
+
+    for mode in [ToplevelMode::Maximized, ToplevelMode::Fullscreen] {
+        state.window_mut(id).expect("window").state.set_mode(mode);
+        assert!(state.window_corner_masks(&surfaces).is_empty(), "{mode:?}");
+        assert!(state.window_corner_coverage(&surfaces[0], (0, 0)).is_none());
+    }
+    state
+        .window_mut(id)
+        .expect("window")
+        .state
+        .set_mode(ToplevelMode::Normal);
+    assert_eq!(state.window_corner_masks(&surfaces).len(), 1);
+
+    state.window_corner_radius = 0.0;
+    assert!(state.window_corner_masks(&surfaces).is_empty());
+}

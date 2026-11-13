@@ -515,6 +515,10 @@ impl WindowVisualGroup {
     pub fn decoration_index(&self) -> Option<usize> {
         self.decoration_index
     }
+
+    pub fn is_popup_group(&self) -> bool {
+        self.visual.is_popup()
+    }
     pub fn orphan_decoration_count(
         surfaces: &[RenderableSurface],
         decorations: &[DecorationRenderInstance],
