@@ -637,26 +637,18 @@ impl super::super::CompositorState {
         force
             || self
                 .xdg_surface_lifecycle(surface_id)
-                .and_then(|lifecycle| lifecycle.last_configured_decoration)
-                != Some(decoration)
+                .and_then(|lifecycle| lifecycle.last_sent_decoration_wire)
+                != Some((
+                    decoration.generation,
+                    self.xdg_decoration_wire_mode(surface_id, decoration),
+                ))
     }
 
-    pub(in crate::compositor) fn send_xdg_decoration_configure(
+    fn xdg_decoration_wire_mode(
         &self,
         surface_id: u32,
         decoration_state: ConfiguredXdgDecorationState,
-    ) {
-        if self
-            .xdg_decoration_states
-            .get(&surface_id)
-            .and_then(|state| state.current_generation())
-            != Some(decoration_state.generation)
-        {
-            return;
-        }
-        let Some(decoration) = self.xdg_decoration_resources.get(&surface_id) else {
-            return;
-        };
+    ) -> zxdg_toplevel_decoration_v1::Mode {
         // Fullscreen draws no decoration either way, so the wire keeps the
         // mode the window has outside fullscreen. Flipping a CSD client to
         // server_side for fullscreen makes Chromium rebuild its frame (drop
@@ -673,15 +665,37 @@ impl super::super::CompositorState {
                 }),
             mode => mode,
         };
-        let wire_mode = match wire_decoration_mode {
+        match wire_decoration_mode {
             DecorationMode::ServerSide | DecorationMode::None => {
                 zxdg_toplevel_decoration_v1::Mode::ServerSide
             }
             DecorationMode::ClientSide => zxdg_toplevel_decoration_v1::Mode::ClientSide,
+        }
+    }
+
+    pub(in crate::compositor) fn send_xdg_decoration_configure(
+        &mut self,
+        surface_id: u32,
+        decoration_state: ConfiguredXdgDecorationState,
+    ) {
+        if self
+            .xdg_decoration_states
+            .get(&surface_id)
+            .and_then(|state| state.current_generation())
+            != Some(decoration_state.generation)
+        {
+            return;
+        }
+        let Some(decoration) = self.xdg_decoration_resources.get(&surface_id) else {
+            return;
         };
+        let wire_mode = self.xdg_decoration_wire_mode(surface_id, decoration_state);
         let _ = decoration.send_event(zxdg_toplevel_decoration_v1::Event::Configure {
             mode: WEnum::Value(wire_mode),
         });
+        if let Some(lifecycle) = self.xdg_surface_lifecycle_mut(surface_id) {
+            lifecycle.last_sent_decoration_wire = Some((decoration_state.generation, wire_mode));
+        }
         if compositor_debug_surface_logging_enabled() {
             eprintln!(
                 "oblivion-one compositor: event=xdg_decoration_configure surface={surface_id} generation={} mode={:?}",

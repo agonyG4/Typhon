@@ -48,6 +48,13 @@ pub(in crate::compositor) struct XdgSurfaceLifecycle {
     pub(in crate::compositor) last_acked_serial: Option<u32>,
     pub(in crate::compositor) last_configured_decoration: Option<ConfiguredXdgDecorationState>,
     pub(in crate::compositor) last_acked_decoration: Option<ConfiguredXdgDecorationState>,
+    // The decoration mode last put on the wire for this decoration object.
+    // Several internal modes map to one wire mode (fullscreen keeps the
+    // window's normal mode), so resending is decided on what the client saw.
+    pub(in crate::compositor) last_sent_decoration_wire: Option<(
+        crate::compositor::decoration::types::DecorationObjectGeneration,
+        wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
+    )>,
 }
 
 impl Default for XdgSurfaceLifecycle {
@@ -63,6 +70,7 @@ impl Default for XdgSurfaceLifecycle {
             last_acked_serial: None,
             last_configured_decoration: None,
             last_acked_decoration: None,
+            last_sent_decoration_wire: None,
         }
     }
 }
@@ -198,6 +206,7 @@ impl XdgSurfaceLifecycle {
         self.last_acked_serial = None;
         self.last_configured_decoration = None;
         self.last_acked_decoration = None;
+        self.last_sent_decoration_wire = None;
         self.map_state = XdgMapState::AwaitingInitialEmptyCommit;
     }
 

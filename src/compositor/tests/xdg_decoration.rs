@@ -1807,6 +1807,7 @@ fn fullscreen_keeps_a_client_side_window_on_client_side_mode_on_the_wire() {
     )
     .expect("connect decoration client");
     assert_eq!(client.state.decoration_configure_modes.last(), Some(&1));
+    let initial_events = client.state.decoration_configure_modes.len();
 
     client.toplevel.set_fullscreen(None);
     client.connection.flush().unwrap();
@@ -1824,6 +1825,11 @@ fn fullscreen_keeps_a_client_side_window_on_client_side_mode_on_the_wire() {
     client.connection.flush().unwrap();
     client.pump(&commands).unwrap();
     assert!(!client.state.decoration_configure_modes.contains(&2));
+    assert_eq!(
+        client.state.decoration_configure_modes.len(),
+        initial_events,
+        "an unchanged wire mode is not resent across fullscreen"
+    );
 
     drop(client);
     stop_server(commands, server_thread);
