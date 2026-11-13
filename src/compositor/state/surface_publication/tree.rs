@@ -325,6 +325,17 @@ impl CompositorState {
                 self.surface_is_visible_in_active_scene(surface_id),
             );
             self.refresh_effect_scene_summary();
+        } else if opaque_region_changed && self.blur_assignment.config().enabled {
+            // Automatic blur skips windows whose opaque region covers them,
+            // so an opaque region change can add or drop a blur instance.
+            let summary = self.resolved_effect_scene().summary;
+            if summary != self.effect_scene_summary() {
+                self.advance_render_generation_with_scene_effect(
+                    RenderGenerationCause::EffectBinding,
+                    self.surface_is_visible_in_active_scene(surface_id),
+                );
+                self.set_effect_scene_summary(summary);
+            }
         }
         if parent_commit_applied {
             let decoration_changed = self.apply_captured_xdg_decoration(

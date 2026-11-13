@@ -12,6 +12,12 @@ use wayland_server::Resource;
 
 const MAX_CONTROL_DETAIL_BYTES: usize = 1024;
 
+/// Largest rounded-corner square an otherwise opaque window may leave out of
+/// its opaque region and still count as opaque for automatic blur. GTK,
+/// Chromium and Firefox subtract a radius×radius square per corner from the
+/// opaque region of a rounded CSD window.
+const OPAQUE_WINDOW_CORNER_TOLERANCE: u32 = 32;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlurAssignmentSource {
     Client,
@@ -401,6 +407,41 @@ fn synthetic_wayland_window_candidate(
         .unwrap_or_else(|| raw_surface_candidate.clone())
 }
 
+/// Whether `opaque` covers the visible window `candidate` except, at most,
+/// its rounded corners. A CSD window's surface also carries its shadow, so
+/// its opaque region never covers the whole surface even when every visible
+/// window pixel is opaque.
+fn opaque_region_covers_window(candidate: &EffectRegion, opaque: &EffectRegion) -> bool {
+    if opaque.is_empty() {
+        return false;
+    }
+    let Some(bounds) = candidate.bounding_rect() else {
+        return false;
+    };
+    let uncovered = candidate.subtract(opaque);
+    if uncovered.is_empty() {
+        return true;
+    }
+    let radius = OPAQUE_WINDOW_CORNER_TOLERANCE
+        .min(bounds.width / 2)
+        .min(bounds.height / 2);
+    let far_x = bounds.right() - radius as i32;
+    let far_y = bounds.bottom() - radius as i32;
+    let corners = [
+        (bounds.x, bounds.y),
+        (far_x, bounds.y),
+        (bounds.x, far_y),
+        (far_x, far_y),
+    ]
+    .map(|(x, y)| EffectRect::new(x, y, radius, radius));
+    uncovered.rects().iter().all(|rect| {
+        corners
+            .iter()
+            .flatten()
+            .any(|corner| corner.contains_rect(*rect))
+    })
+}
+
 impl super::CompositorState {
     pub(in crate::compositor) fn blur_assignment_for_surface(
         &self,
@@ -467,12 +508,15 @@ impl super::CompositorState {
             ),
             BlurBackend::Xwayland => raw_surface_candidate,
         };
+        let window_opaque = full_opaque
+            || (backend == BlurBackend::Wayland
+                && opaque_region_covers_window(&window_candidate, &opaque_region));
         self.blur_assignment.resolve_window_assignment(
             surface.surface_id,
             client_region,
             window_candidate,
             &opaque_region,
-            full_opaque,
+            window_opaque,
             window.metadata.app_id.as_deref(),
             window.metadata.title.as_deref(),
             backend,
@@ -855,6 +899,42 @@ mod tests {
             .unwrap();
         assert_eq!(layer.source, BlurAssignmentSource::LayerRule);
         assert_eq!(layer.anchor_scope, EffectAnchorScope::Surface);
+    }
+
+    #[test]
+    fn opaque_region_covering_window_minus_rounded_corners_counts_as_opaque() {
+        // A CSD window at (100, 100) 200x150 inside a larger shadowed surface.
+        let window = EffectRegion::from_rect(EffectRect::new(100, 100, 200, 150).unwrap());
+        let mut rounded = EffectRegion::empty();
+        rounded.push(EffectRect::new(112, 100, 176, 12).unwrap());
+        rounded.push(EffectRect::new(100, 112, 200, 126).unwrap());
+        rounded.push(EffectRect::new(112, 238, 176, 12).unwrap());
+        assert!(opaque_region_covers_window(&window, &rounded));
+
+        let mut whole_surface = EffectRegion::empty();
+        whole_surface.push(EffectRect::new(80, 80, 240, 190).unwrap());
+        assert!(opaque_region_covers_window(&window, &whole_surface));
+    }
+
+    #[test]
+    fn translucent_window_areas_keep_automatic_blur() {
+        let window = EffectRegion::from_rect(EffectRect::new(0, 0, 200, 150).unwrap());
+        assert!(!opaque_region_covers_window(&window, &EffectRegion::empty()));
+
+        // Opaque content with a translucent sidebar.
+        let content = EffectRegion::from_rect(EffectRect::new(60, 0, 140, 150).unwrap());
+        assert!(!opaque_region_covers_window(&window, &content));
+
+        // Opaque except a translucent title strip spanning the full width.
+        let below_title = EffectRegion::from_rect(EffectRect::new(0, 12, 200, 138).unwrap());
+        assert!(!opaque_region_covers_window(&window, &below_title));
+
+        // Corner holes larger than any rounded-corner radius.
+        let mut big_corners = EffectRegion::empty();
+        big_corners.push(EffectRect::new(40, 0, 120, 40).unwrap());
+        big_corners.push(EffectRect::new(0, 40, 200, 70).unwrap());
+        big_corners.push(EffectRect::new(40, 110, 120, 40).unwrap());
+        assert!(!opaque_region_covers_window(&window, &big_corners));
     }
 
     #[test]
