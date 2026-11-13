@@ -2970,10 +2970,22 @@ pub fn surface_render_plan_with_clip(
     let content_uv = mapping
         .and_then(SurfaceBufferMapping::source_uv_quad)
         .unwrap_or(SurfaceUvQuad::FULL);
+    // Edge extension relies on CLAMP_TO_EDGE at the texture border. A
+    // viewport source ends inside the buffer, and Chromium leaves stale
+    // pixels of older frames past it, so such content is stretched instead
+    // of extended.
+    let max_extent = if surface.viewport_source.is_some() {
+        1.0
+    } else {
+        f32::INFINITY
+    };
     let content_uv = match surface.content_uv_extent {
-        Some([width, height]) if width.is_finite() && height.is_finite() => {
-            content_uv.sub_quad(0.0, 0.0, width.max(0.0), height.max(0.0))
-        }
+        Some([width, height]) if width.is_finite() && height.is_finite() => content_uv.sub_quad(
+            0.0,
+            0.0,
+            width.clamp(0.0, max_extent),
+            height.clamp(0.0, max_extent),
+        ),
         _ => content_uv,
     };
     let mut plan = SurfaceRenderPlan {
@@ -4791,6 +4803,45 @@ mod tests {
                 bottom_left: [0.0, 1.5],
                 bottom_right: [0.5, 1.5],
                 top_right: [0.5, 0.0],
+            }
+        );
+    }
+
+    #[test]
+    fn content_uv_extent_never_samples_past_a_viewport_source() {
+        let surface = RenderableSurface {
+            surface_id: 7,
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 50,
+            placement: SurfacePlacement::root(),
+            render_backend: SurfaceRenderBackend::NativeWayland,
+            render_placement: None,
+            visual_clip: None,
+            render_target_size: None,
+            content_uv_extent: Some([0.5, 1.5]),
+            generation: 1,
+            commit_sequence: SurfaceCommitSequence::initial(),
+            buffer: shm_buffer(200, 100, vec![0xffff_0000; 200 * 100]),
+            viewport_source: ViewportSourceRect::new(0.0, 0.0, 100.0, 50.0),
+            viewport_destination: None,
+            buffer_scale: 1,
+            buffer_transform: wl_output::Transform::Normal,
+            damage: crate::compositor::RenderableSurfaceDamage::full(),
+        };
+
+        let plan = surface_render_plan(&surface, SurfaceTargetRect::new(0, 0, 50, 75));
+
+        // Cropped to half the source width, stretched over the taller target
+        // instead of reading the stale buffer rows below the source.
+        assert_eq!(
+            plan.content_uv,
+            SurfaceUvQuad {
+                top_left: [0.0, 0.0],
+                bottom_left: [0.0, 0.5],
+                bottom_right: [0.25, 0.5],
+                top_right: [0.25, 0.0],
             }
         );
     }
