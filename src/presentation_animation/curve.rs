@@ -223,6 +223,13 @@ impl AnimationCurve {
         Self::Spring(spec)
     }
 
+    /// Whether a retarget carries the in-flight velocity into the new track.
+    /// Springs do; easings restart from the current value at rest with their
+    /// own curve and full duration, like Hyprland's bezier variables.
+    pub(crate) const fn carries_velocity(self) -> bool {
+        matches!(self, Self::Spring(_))
+    }
+
     pub(crate) fn sample_scalar(
         self,
         start: f64,

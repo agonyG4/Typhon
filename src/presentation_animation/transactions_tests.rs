@@ -429,7 +429,7 @@ fn invalid_clip_member_does_not_partially_commit_geometry() {
 }
 
 #[test]
-fn clip_retarget_preserves_position_velocity_and_same_settled_target_revision() {
+fn clip_retarget_preserves_position_and_same_settled_target_revision() {
     let mut engine = PresentationEngine::enabled();
     let scene_node_id = node(123);
     let spring = AnimationCurve::spring(SpringSpec::new(100.0, 16.0));
@@ -464,7 +464,10 @@ fn clip_retarget_preserves_position_velocity_and_same_settled_target_revision() 
     let after = engine
         .sample_clip_for_scene_node(scene_node_id, at)
         .expect("sample after retarget");
-    assert_eq!(after, before);
+    // Position carries over; an easing retarget does not inherit velocity.
+    assert_eq!(after.0, before.0);
+    assert_eq!(after.2, before.2);
+    assert_ne!(after.1, before.1);
     assert_eq!(
         engine.clip_track_transaction(scene_node_id),
         Some(retarget.id())
@@ -1071,7 +1074,7 @@ fn missing_owner_and_invalid_geometry_are_rejected_without_mutation() {
 }
 
 #[test]
-fn retarget_preserves_position_and_velocity_and_uses_new_curve() {
+fn retarget_preserves_position_and_uses_new_curve_at_rest() {
     let mut engine = PresentationEngine::enabled();
     let spring = AnimationCurve::spring(SpringSpec::new(100.0, 16.0));
     engine
@@ -1105,7 +1108,9 @@ fn retarget_preserves_position_and_velocity_and_uses_new_curve() {
         .sample_compat(31, at)
         .expect("active sample after retarget");
     assert_eq!(after.rect, before.rect);
-    assert_eq!(after.velocity, before.velocity);
+    // An easing retarget starts at rest: EaseIn has zero initial velocity.
+    assert_eq!(after.velocity, PresentationVelocity::default());
+    assert_ne!(before.velocity, PresentationVelocity::default());
     assert_eq!(engine.track_curve(node(31)), Some(new_curve));
     assert_ne!(retargeted.members()[0].revision_id(), before.revision_id);
 }
@@ -1944,8 +1949,10 @@ fn moving_active_track_retargets_when_canonical_start_equals_target() {
         .sample_for_scene_node(scene_node_id, retarget_at)
         .expect("retargeted sample");
     assert_eq!(retargeted_sample.rect, sampled.rect);
-    assert_eq!(retargeted_sample.velocity, sampled.velocity);
-    assert_eq!(retargeted_sample.rect, sampled.rect);
+    // The EaseOut retarget restarts at rest: twice the average speed toward
+    // the target, not the spring's inherited velocity.
+    let expected_x = 2.0 * (target_rect.x() - sampled.rect.x()) / 0.1;
+    assert!((retargeted_sample.velocity.x() - expected_x).abs() < 1.0e-6);
     assert_eq!(
         engine.track_curve(scene_node_id),
         Some(AnimationCurve::easing(

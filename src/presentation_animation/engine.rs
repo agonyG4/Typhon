@@ -435,7 +435,11 @@ impl PresentationEngine {
                 if sample.mathematically_settled && sample.rect.is_identity_with(mutation.target) {
                     continue;
                 }
-                (sample.rect, sample.velocity, true)
+                if mutation.curve.carries_velocity() {
+                    (sample.rect, sample.velocity, true)
+                } else {
+                    (sample.rect, PresentationVelocity::default(), false)
+                }
             } else {
                 if mutation.start.is_identity_with(mutation.target) {
                     continue;
@@ -467,7 +471,11 @@ impl PresentationEngine {
                 if mathematically_settled && sample == mutation.target {
                     continue;
                 }
-                (sample, velocity, true)
+                if mutation.curve.carries_velocity() {
+                    (sample, velocity, true)
+                } else {
+                    (sample, 0.0, false)
+                }
             } else {
                 if mutation.start == mutation.target {
                     continue;
@@ -504,7 +512,16 @@ impl PresentationEngine {
                     if sample.mathematically_settled && sample.clip == mutation.target {
                         continue;
                     }
-                    (sample.clip, sample.rect, sample.velocity, true)
+                    if mutation.curve.carries_velocity() {
+                        (sample.clip, sample.rect, sample.velocity, true)
+                    } else {
+                        (
+                            sample.clip,
+                            sample.rect,
+                            PresentationVelocity::default(),
+                            false,
+                        )
+                    }
                 } else {
                     let start_rect =
                         resolve_clip_rect(mutation.start, mutation.frozen_identity_envelope)?;

@@ -465,7 +465,28 @@ fn repeated_pending_mutations_retarget_active_track_at_batch_start() {
         .sample_at_transition_start_for_scene_node(scene_node_id)
         .expect("retargeted start");
     assert_eq!(retargeted_start.rect, expected.rect);
-    assert_eq!(retargeted_start.velocity, expected.velocity);
+    // The easing retarget restarts at rest: EaseOutCubic leaves at three
+    // times the average speed toward the new target, not the old velocity.
+    let settled_x = state
+        .presentation_animator
+        .sample_for_scene_node(
+            scene_node_id,
+            crate::presentation_animation::AnimationTime::from_nanos(u64::MAX),
+        )
+        .expect("settled sample")
+        .rect
+        .x();
+    let duration = match state
+        .animation_control
+        .curve_for(PresentationAnimationKind::LayoutReflow)
+    {
+        Some(crate::presentation_animation::AnimationCurve::Easing { duration, .. }) => {
+            duration.as_secs_f64()
+        }
+        curve => panic!("layout reflow uses an easing curve, got {curve:?}"),
+    };
+    let expected_velocity = 3.0 * (settled_x - expected.rect.x()) / duration;
+    assert!((retargeted_start.velocity.x() - expected_velocity).abs() < 1.0e-6);
     let started_at = state
         .presentation_animator
         .track_started_at_for_scene_node(scene_node_id)

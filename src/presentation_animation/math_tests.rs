@@ -70,7 +70,9 @@ fn absolute_sampling_is_repeatable_after_a_long_gap() {
 }
 
 #[test]
-fn easing_retarget_preserves_start_velocity() {
+fn easing_retarget_restarts_its_curve_from_the_current_value() {
+    // Hyprland's bezier variables: a new goal begins at the current value,
+    // with the configured curve and full duration, and no inherited velocity.
     let mut engine = PresentationEngine::enabled();
     let curve = AnimationCurve::easing(Duration::from_secs(1), EasingCurve::EaseOut);
     engine.start(
@@ -82,8 +84,38 @@ fn easing_retarget_preserves_start_velocity() {
     );
     let at = AnimationTime::from_nanos(300_000_000);
     let before = engine.sample_compat(8, at).expect("active sample");
-    engine.retarget(8, rect(0.0, 80.0, 120.0, 90.0), at, curve);
+    let target = rect(0.0, 80.0, 120.0, 90.0);
+    engine.retarget(8, target, at, curve);
     let after = engine.sample_compat(8, at).expect("retargeted sample");
+    assert_eq!(after.rect, before.rect);
+    // EaseOut starts at twice the average speed toward the new target.
+    close(after.velocity.x(), 2.0 * (target.x() - before.rect.x()));
+    close(after.velocity.y(), 2.0 * (target.y() - before.rect.y()));
+    let half = engine
+        .sample_compat(8, AnimationTime::from_nanos(800_000_000))
+        .expect("mid sample");
+    close(
+        half.rect.x(),
+        before.rect.x() + (target.x() - before.rect.x()) * 0.75,
+    );
+}
+
+#[test]
+fn spring_retarget_preserves_start_velocity() {
+    let mut engine = PresentationEngine::enabled();
+    let curve = AnimationCurve::spring(SpringSpec::new(100.0, 16.0));
+    engine.start(
+        9,
+        rect(0.0, 0.0, 100.0, 100.0),
+        rect(100.0, 0.0, 100.0, 100.0),
+        AnimationTime::from_nanos(0),
+        curve,
+    );
+    let at = AnimationTime::from_nanos(100_000_000);
+    let before = engine.sample_compat(9, at).expect("active sample");
+    engine.retarget(9, rect(0.0, 80.0, 120.0, 90.0), at, curve);
+    let after = engine.sample_compat(9, at).expect("retargeted sample");
+    assert_eq!(after.rect, before.rect);
     close(after.velocity.x(), before.velocity.x());
     close(after.velocity.y(), before.velocity.y());
 }
