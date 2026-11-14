@@ -387,6 +387,11 @@ impl GlesSceneRenderer {
         let corner_rect_location = unsafe { gl.get_uniform_location(program, "u_corner_rect") };
         let corner_radius_location =
             unsafe { gl.get_uniform_location(program, "u_corner_radius") };
+        let shadow_box_location = unsafe { gl.get_uniform_location(program, "u_shadow_box") };
+        let shadow_window_location =
+            unsafe { gl.get_uniform_location(program, "u_shadow_window") };
+        let shadow_params_location =
+            unsafe { gl.get_uniform_location(program, "u_shadow_params") };
         Ok(Self {
             gl,
             effect_runtime,
@@ -395,6 +400,9 @@ impl GlesSceneRenderer {
                 presentation_opacity_location,
                 corner_rect_location,
                 corner_radius_location,
+                shadow_box_location,
+                shadow_window_location,
+                shadow_params_location,
                 window_corner_masks: Vec::new(),
                 scene_vertex_array,
                 scene_vertex_buffer,

@@ -1707,6 +1707,7 @@ fn moving_lifecycle_marker_stops_checkpoint_prefix_reuse_above_it() {
         opaque_regions: Vec::new(),
         presentation_clip: None,
         corner_mask: None,
+        shadow_mask: None,
         vertex_start: vertices.len() as u32,
         vertex_count: 0,
         sampling: SurfaceSampling::ExactNearest,

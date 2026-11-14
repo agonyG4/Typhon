@@ -35,6 +35,7 @@ pub(in crate::egl_renderer) struct EglCheckpointCommandCausalSnapshot {
     pub(in crate::egl_renderer) opaque_regions: Vec<EglCheckpointRectBits>,
     pub(in crate::egl_renderer) presentation_clip: Option<EglCheckpointRectBits>,
     pub(in crate::egl_renderer) corner_mask: Option<[u32; 5]>,
+    pub(in crate::egl_renderer) shadow_mask: Option<[u32; 11]>,
     pub(in crate::egl_renderer) vertex_start: u32,
     pub(in crate::egl_renderer) vertex_count: u32,
     pub(in crate::egl_renderer) sampling: SurfaceSampling,
@@ -123,6 +124,7 @@ impl EglCheckpointSceneCausalSnapshot {
                         .presentation_clip
                         .map(EglCheckpointRectBits::from_rect),
                     corner_mask: command.corner_mask.map(|mask| mask.bits()),
+                    shadow_mask: command.shadow_mask.map(|mask| mask.bits()),
                     vertex_start: command.vertex_start,
                     vertex_count: command.vertex_count,
                     sampling: command.sampling,
@@ -212,6 +214,7 @@ impl EglCheckpointSceneCausalSnapshot {
                     && previous.opaque_regions == current.opaque_regions
                     && previous.presentation_clip == current.presentation_clip
                     && previous.corner_mask == current.corner_mask
+                    && previous.shadow_mask == current.shadow_mask
                     && previous.vertex_start == current.vertex_start
                     && previous.vertex_count == current.vertex_count
                     && previous.sampling == current.sampling
@@ -253,6 +256,7 @@ impl EglCheckpointSceneCausalSnapshot {
             "opacity"
         } else if previous.presentation_clip != current.presentation_clip
             || previous.corner_mask != current.corner_mask
+            || previous.shadow_mask != current.shadow_mask
         {
             "clip"
         } else if previous.opaque_regions != current.opaque_regions {

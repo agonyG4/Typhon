@@ -940,6 +940,7 @@ pub(super) struct EglDrawCommand {
     pub(super) opaque_regions: Vec<EglRect>,
     pub(super) presentation_clip: Option<EglRect>,
     pub(super) corner_mask: Option<EglCornerMask>,
+    pub(super) shadow_mask: Option<EglShadowMask>,
     pub(super) vertex_start: u32,
     pub(super) vertex_count: u32,
     pub(super) sampling: SurfaceSampling,
@@ -998,6 +999,105 @@ pub(super) fn corner_mask_for_rect(
         half: [rect.width / w, rect.height / h],
         radius,
     })
+}
+
+/// Drop shadow behind an ordinary window, in NDC like `EglCornerMask`. The
+/// shadow rectangle is the window frame moved down by the shadow offset. The
+/// window rectangle itself is cut out, so translucent windows never show
+/// their own shadow through the body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct EglShadowMask {
+    pub(super) shadow_center: [f32; 2],
+    pub(super) shadow_half: [f32; 2],
+    pub(super) window_center: [f32; 2],
+    pub(super) window_half: [f32; 2],
+    /// Corner radius in framebuffer pixels, shared by both rectangles.
+    pub(super) radius: f32,
+    /// Falloff distance in framebuffer pixels.
+    pub(super) range: f32,
+    /// Falloff exponent.
+    pub(super) power: f32,
+}
+
+impl EglShadowMask {
+    pub(super) fn bits(self) -> [u32; 11] {
+        [
+            self.shadow_center[0].to_bits(),
+            self.shadow_center[1].to_bits(),
+            self.shadow_half[0].to_bits(),
+            self.shadow_half[1].to_bits(),
+            self.window_center[0].to_bits(),
+            self.window_center[1].to_bits(),
+            self.window_half[0].to_bits(),
+            self.window_half[1].to_bits(),
+            self.radius.to_bits(),
+            self.range.to_bits(),
+            self.power.to_bits(),
+        ]
+    }
+}
+
+/// The drop-shadow quad and its mask for the window `frame` (output pixels).
+/// The quad is the shadow rectangle expanded by `range`, the distance over
+/// which the falloff reaches zero. `None` when the radius, range or frame is
+/// degenerate.
+pub(super) fn shadow_for_frame(
+    frame: EglRect,
+    radius: f32,
+    offset_y: f32,
+    range: f32,
+    power: f32,
+    output_width: u32,
+    output_height: u32,
+    framebuffer_origin: OutputFramebufferOrigin,
+) -> Option<(EglRect, EglShadowMask)> {
+    if !(radius > 0.0)
+        || !(range > 0.0)
+        || !(frame.width > 0.0 && frame.height > 0.0)
+        || output_width == 0
+        || output_height == 0
+    {
+        return None;
+    }
+    let w = output_width as f32;
+    let h = output_height as f32;
+    let radius = radius.min(frame.width / 2.0).min(frame.height / 2.0);
+    let shadow_rect = EglRect::new(frame.x, frame.y + offset_y, frame.width, frame.height);
+    let quad = EglRect::new(
+        shadow_rect.x - range,
+        shadow_rect.y - range,
+        shadow_rect.width + 2.0 * range,
+        shadow_rect.height + 2.0 * range,
+    );
+    let (shadow_center, shadow_half) = ndc_center_and_half(shadow_rect, w, h, framebuffer_origin);
+    let (window_center, window_half) = ndc_center_and_half(frame, w, h, framebuffer_origin);
+    Some((
+        quad,
+        EglShadowMask {
+            shadow_center,
+            shadow_half,
+            window_center,
+            window_half,
+            radius,
+            range,
+            power,
+        },
+    ))
+}
+
+fn ndc_center_and_half(
+    rect: EglRect,
+    width: f32,
+    height: f32,
+    framebuffer_origin: OutputFramebufferOrigin,
+) -> ([f32; 2], [f32; 2]) {
+    let cx = (rect.x + rect.width / 2.0) / width * 2.0 - 1.0;
+    let cy_top_down = (rect.y + rect.height / 2.0) / height * 2.0 - 1.0;
+    let cy = match framebuffer_origin {
+        OutputFramebufferOrigin::BottomLeft => -cy_top_down,
+        OutputFramebufferOrigin::TopLeftScanout => cy_top_down,
+    };
+    ([cx, cy], [rect.width / width, rect.height / height])
 }
 
 /// Remove the four `radius`-sized corner squares of `frame` from every opaque
@@ -1175,6 +1275,7 @@ pub(super) fn push_draw_command_with_quad(
             opaque_regions: Vec::new(),
             presentation_clip: None,
             corner_mask: None,
+            shadow_mask: None,
             vertex_start,
             vertex_count,
             sampling,
@@ -1304,6 +1405,49 @@ mod tests {
         assert!(covered(50.0, 30.0) && covered(50.0, 2.0) && covered(2.0, 30.0));
         let area: f32 = regions.iter().map(|r| r.width * r.height).sum();
         assert!((area - (6000.0 - 400.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn shadow_quad_is_offset_expanded_and_cuts_out_the_window() {
+        let frame = EglRect::new(100.0, 50.0, 200.0, 100.0);
+        let (quad, shadow) = shadow_for_frame(
+            frame,
+            12.0,
+            8.0,
+            28.0,
+            3.0,
+            1000,
+            500,
+            OutputFramebufferOrigin::TopLeftScanout,
+        )
+        .expect("shadow for a healthy frame");
+        // Shadow rectangle is (100, 58, 200, 100); the quad adds the range on every side.
+        assert_eq!(
+            (quad.x, quad.y, quad.width, quad.height),
+            (72.0, 30.0, 256.0, 156.0)
+        );
+        assert_eq!(shadow.radius, 12.0);
+        assert_eq!((shadow.range, shadow.power), (28.0, 3.0));
+        assert!((shadow.window_center[0] - -0.6).abs() < 1e-6);
+        assert!((shadow.window_center[1] - (-0.6)).abs() < 1e-6);
+        assert!((shadow.window_half[0] - 0.2).abs() < 1e-6);
+        assert!((shadow.window_half[1] - 0.2).abs() < 1e-6);
+        // The shadow centre sits 8 px lower than the window centre.
+        assert!((shadow.shadow_center[1] - (-0.568)).abs() < 1e-6);
+        assert_eq!(shadow.shadow_center[0], shadow.window_center[0]);
+    }
+
+    #[test]
+    fn shadow_is_dropped_for_square_or_empty_frames() {
+        let frame = EglRect::new(0.0, 0.0, 64.0, 64.0);
+        let origin = OutputFramebufferOrigin::BottomLeft;
+        assert!(shadow_for_frame(frame, 0.0, 8.0, 28.0, 3.0, 128, 128, origin).is_none());
+        assert!(shadow_for_frame(frame, 12.0, 8.0, 0.0, 3.0, 128, 128, origin).is_none());
+        assert!(
+            shadow_for_frame(EglRect::new(0.0, 0.0, 0.0, 64.0), 12.0, 8.0, 28.0, 3.0, 128, 128, origin)
+                .is_none()
+        );
+        assert!(shadow_for_frame(frame, 12.0, 8.0, 28.0, 3.0, 0, 128, origin).is_none());
     }
 
     use super::*;
@@ -1502,6 +1646,7 @@ mod tests {
             opaque_regions,
             presentation_clip: None,
             corner_mask: None,
+            shadow_mask: None,
             vertex_start: 0,
             vertex_count: 6,
             sampling: SurfaceSampling::ScaledLinear,
@@ -2163,6 +2308,7 @@ mod tests {
                 opaque_regions: Vec::new(),
                 presentation_clip: None,
                 corner_mask: None,
+                shadow_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,
@@ -2174,6 +2320,7 @@ mod tests {
                 opaque_regions: vec![EglRect::new(0.0, 0.0, 100.0, 100.0)],
                 presentation_clip: None,
                 corner_mask: None,
+                shadow_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,
@@ -2185,6 +2332,7 @@ mod tests {
                 opaque_regions: Vec::new(),
                 presentation_clip: None,
                 corner_mask: None,
+                shadow_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,
@@ -2206,6 +2354,7 @@ mod tests {
                 opaque_regions: Vec::new(),
                 presentation_clip: None,
                 corner_mask: None,
+                shadow_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,
@@ -2217,6 +2366,7 @@ mod tests {
                 opaque_regions: vec![EglRect::new(0.0, 0.0, 50.0, 100.0)],
                 presentation_clip: None,
                 corner_mask: None,
+                shadow_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,
@@ -2249,6 +2399,7 @@ mod tests {
                 opaque_regions: Vec::new(),
                 presentation_clip: None,
                 corner_mask: None,
+                shadow_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,
@@ -2260,6 +2411,7 @@ mod tests {
                 opaque_regions,
                 presentation_clip: None,
                 corner_mask: None,
+                shadow_mask: None,
                 vertex_start: 0,
                 vertex_count: 6,
                 sampling: SurfaceSampling::ScaledLinear,
