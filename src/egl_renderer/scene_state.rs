@@ -596,20 +596,16 @@ impl SceneRenderState {
                         })
                         .and_then(|index| Some((surfaces.get(index)?, render_assignments.get(index)?)))
                         .and_then(|(surface, assignment)| {
-                            let target = assignment.target;
-                            let sx = target.width() as f32 / (surface.width.max(1)) as f32;
-                            let sy = target.height() as f32 / (surface.height.max(1)) as f32;
-                            let [left, top, right, bottom] = mask.insets;
-                            let w = target.width() as f32 - (left + right) * sx;
-                            let h = target.height() as f32 - (top + bottom) * sy;
-                            (w > 0.0 && h > 0.0).then(|| {
-                                EglRect::new(
-                                    (target.x() as f32 + left * sx) * scale,
-                                    (target.y() as f32 + top * sy) * scale,
-                                    w * scale,
-                                    h * scale,
-                                )
-                            })
+                            csd_window_frame(
+                                assignment.target,
+                                (surface.width, surface.height),
+                                mask.insets,
+                                assignment
+                                    .visual_clip
+                                    .as_ref()
+                                    .map(|aperture| aperture.logical_target()),
+                                scale,
+                            )
                         })
                 };
                 if let Some(frame) = frame
@@ -1063,5 +1059,57 @@ impl SceneRenderState {
             crate::gpu_residency::GpuResourceClass::ShaderProgram,
             None,
         );
+    }
+}
+
+/// Window frame of a client-side decorated root: its render target minus the
+/// client's shadow insets (in buffer units, scaled to the target). An
+/// interactive resize draws the committed buffer cropped by the preview box
+/// (`visual_clip`); the corners and the shadow follow the cropped window, or
+/// a shrinking window keeps a shadow aura at its old size.
+fn csd_window_frame(
+    target: compositor::SurfaceTargetRect,
+    surface_size: (u32, u32),
+    insets: [f32; 4],
+    visual_clip: Option<compositor::SurfaceTargetRect>,
+    scale: f32,
+) -> Option<EglRect> {
+    let sx = target.width() as f32 / surface_size.0.max(1) as f32;
+    let sy = target.height() as f32 / surface_size.1.max(1) as f32;
+    let [left, top, right, bottom] = insets;
+    let mut x0 = target.x() as f32 + left * sx;
+    let mut y0 = target.y() as f32 + top * sy;
+    let mut x1 = target.x() as f32 + target.width() as f32 - right * sx;
+    let mut y1 = target.y() as f32 + target.height() as f32 - bottom * sy;
+    if let Some(clip) = visual_clip {
+        x0 = x0.max(clip.x() as f32);
+        y0 = y0.max(clip.y() as f32);
+        x1 = x1.min(clip.x() as f32 + clip.width() as f32);
+        y1 = y1.min(clip.y() as f32 + clip.height() as f32);
+    }
+    let (width, height) = (x1 - x0, y1 - y0);
+    (width > 0.0 && height > 0.0)
+        .then(|| EglRect::new(x0 * scale, y0 * scale, width * scale, height * scale))
+}
+
+#[cfg(test)]
+mod csd_window_frame_tests {
+    use super::*;
+
+    #[test]
+    fn resize_preview_crops_the_frame_used_by_corners_and_shadow() {
+        let target = compositor::SurfaceTargetRect::new(100, 50, 840, 640);
+        // 20 px client shadow on every side around an 800x600 window.
+        let insets = [20.0, 20.0, 20.0, 20.0];
+        let frame = csd_window_frame(target, (840, 640), insets, None, 1.0).unwrap();
+        assert_eq!(frame, EglRect::new(120.0, 70.0, 800.0, 600.0));
+        // Shrinking to a 500x400 preview box crops the frame to the box.
+        let clip = compositor::SurfaceTargetRect::new(120, 70, 500, 400);
+        let frame = csd_window_frame(target, (840, 640), insets, Some(clip), 1.0).unwrap();
+        assert_eq!(frame, EglRect::new(120.0, 70.0, 500.0, 400.0));
+        // Growing past the committed window keeps the drawn window.
+        let clip = compositor::SurfaceTargetRect::new(120, 70, 1000, 800);
+        let frame = csd_window_frame(target, (840, 640), insets, Some(clip), 1.0).unwrap();
+        assert_eq!(frame, EglRect::new(120.0, 70.0, 800.0, 600.0));
     }
 }
