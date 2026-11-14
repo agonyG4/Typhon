@@ -9,7 +9,12 @@ pub(in crate::egl_renderer) const EGL_CONTEXT_PRIORITY_LEVEL_IMG: egl::Int = 0x3
 pub(in crate::egl_renderer) const EGL_CONTEXT_PRIORITY_HIGH_IMG: egl::Int = 0x3101;
 pub(in crate::egl_renderer) const EGL_CONTEXT_PRIORITY_MEDIUM_IMG: egl::Int = 0x3102;
 pub(in crate::egl_renderer) const EGL_CONTEXT_PRIORITY_LOW_IMG: egl::Int = 0x3103;
+// Value token from EGL_NV_context_priority_realtime, used with the IMG
+// attribute. NVIDIA advertises the extension only to processes holding
+// CAP_SYS_NICE (KWin ships `cap_sys_nice=ep` for this and SCHED_RR).
+pub(in crate::egl_renderer) const EGL_CONTEXT_PRIORITY_REALTIME_NV: egl::Int = 0x3357;
 const EGL_CONTEXT_PRIORITY_EXTENSION: &str = "EGL_IMG_context_priority";
+const EGL_CONTEXT_PRIORITY_REALTIME_EXTENSION: &str = "EGL_NV_context_priority_realtime";
 const EGL_CONTEXT_PRIORITY_ENV: &str = "TYPHON_EGL_CONTEXT_PRIORITY";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +86,8 @@ impl ParsedEglContextPriorityPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::egl_renderer) enum EglPriorityExtensionSupport {
+    /// `EGL_IMG_context_priority` plus `EGL_NV_context_priority_realtime`.
+    AvailableWithRealtime,
     Available,
     Unsupported,
     QueryFailed,
@@ -88,6 +95,7 @@ pub(in crate::egl_renderer) enum EglPriorityExtensionSupport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::egl_renderer) enum EglContextCreationCandidate {
+    Realtime,
     High,
     Default,
 }
@@ -102,7 +110,16 @@ impl EglContextCreationCandidate {
             egl::NONE,
         ];
 
+        const REALTIME_ATTRIBUTES: &[egl::Int] = &[
+            egl::CONTEXT_CLIENT_VERSION,
+            3,
+            EGL_CONTEXT_PRIORITY_LEVEL_IMG,
+            EGL_CONTEXT_PRIORITY_REALTIME_NV,
+            egl::NONE,
+        ];
+
         match self {
+            Self::Realtime => REALTIME_ATTRIBUTES,
             Self::High => HIGH_ATTRIBUTES,
             Self::Default => gles_context_attributes(),
         }
@@ -110,31 +127,59 @@ impl EglContextCreationCandidate {
 }
 
 pub(in crate::egl_renderer) fn has_egl_img_context_priority(extensions: &str) -> bool {
+    has_extension(extensions, EGL_CONTEXT_PRIORITY_EXTENSION)
+}
+
+pub(in crate::egl_renderer) fn egl_priority_extension_support(
+    extensions: &str,
+) -> EglPriorityExtensionSupport {
+    if !has_egl_img_context_priority(extensions) {
+        EglPriorityExtensionSupport::Unsupported
+    } else if has_extension(extensions, EGL_CONTEXT_PRIORITY_REALTIME_EXTENSION) {
+        EglPriorityExtensionSupport::AvailableWithRealtime
+    } else {
+        EglPriorityExtensionSupport::Available
+    }
+}
+
+fn has_extension(extensions: &str, name: &str) -> bool {
     extensions
         .split_ascii_whitespace()
-        .any(|extension| extension == EGL_CONTEXT_PRIORITY_EXTENSION)
+        .any(|extension| extension == name)
+}
+
+impl EglPriorityExtensionSupport {
+    fn is_available(self) -> bool {
+        matches!(self, Self::Available | Self::AvailableWithRealtime)
+    }
 }
 
 pub(in crate::egl_renderer) fn plan_gles_context_candidates(
     policy: EglContextPriorityPolicy,
     extension_support: EglPriorityExtensionSupport,
 ) -> Vec<EglContextCreationCandidate> {
+    // Like KWin: realtime first when the driver grants it, so compositor
+    // frames preempt a GPU-saturating game; `high` opts out of realtime.
     let request_high = matches!(
         policy,
         EglContextPriorityPolicy::Auto | EglContextPriorityPolicy::High
-    ) && extension_support == EglPriorityExtensionSupport::Available;
-    if request_high {
-        vec![
-            EglContextCreationCandidate::High,
-            EglContextCreationCandidate::Default,
-        ]
-    } else {
-        vec![EglContextCreationCandidate::Default]
+    ) && extension_support.is_available();
+    let request_realtime = policy == EglContextPriorityPolicy::Auto
+        && extension_support == EglPriorityExtensionSupport::AvailableWithRealtime;
+    let mut candidates = Vec::with_capacity(3);
+    if request_realtime {
+        candidates.push(EglContextCreationCandidate::Realtime);
     }
+    if request_high {
+        candidates.push(EglContextCreationCandidate::High);
+    }
+    candidates.push(EglContextCreationCandidate::Default);
+    candidates
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EglContextPriorityLevel {
+    Realtime,
     High,
     Medium,
     Low,
@@ -144,6 +189,7 @@ pub(crate) enum EglContextPriorityLevel {
 impl EglContextPriorityLevel {
     pub(in crate::egl_renderer) fn from_img_value(value: egl::Int) -> Self {
         match value {
+            EGL_CONTEXT_PRIORITY_REALTIME_NV => Self::Realtime,
             EGL_CONTEXT_PRIORITY_HIGH_IMG => Self::High,
             EGL_CONTEXT_PRIORITY_MEDIUM_IMG => Self::Medium,
             EGL_CONTEXT_PRIORITY_LOW_IMG => Self::Low,
@@ -153,6 +199,7 @@ impl EglContextPriorityLevel {
 
     fn as_str(self) -> &'static str {
         match self {
+            Self::Realtime => "realtime",
             Self::High => "high",
             Self::Medium => "medium",
             Self::Low => "low",
@@ -163,6 +210,8 @@ impl EglContextPriorityLevel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::egl_renderer) struct ContextCreationAttempts {
+    pub(in crate::egl_renderer) realtime_attempted: bool,
+    pub(in crate::egl_renderer) realtime_creation_failed: bool,
     pub(in crate::egl_renderer) high_attempted: bool,
     pub(in crate::egl_renderer) high_creation_failed: bool,
     pub(in crate::egl_renderer) fallback_used: bool,
@@ -173,7 +222,9 @@ pub(in crate::egl_renderer) fn create_context_from_candidates<T, E>(
     candidates: &[EglContextCreationCandidate],
     mut create: impl FnMut(EglContextCreationCandidate) -> Result<T, E>,
 ) -> Result<(T, ContextCreationAttempts), Vec<E>> {
+    let realtime_attempted = candidates.contains(&EglContextCreationCandidate::Realtime);
     let high_attempted = candidates.contains(&EglContextCreationCandidate::High);
+    let mut realtime_creation_failed = false;
     let mut high_creation_failed = false;
     let mut failures = Vec::new();
 
@@ -183,11 +234,14 @@ pub(in crate::egl_renderer) fn create_context_from_candidates<T, E>(
                 return Ok((
                     context,
                     ContextCreationAttempts {
+                        realtime_attempted,
+                        realtime_creation_failed,
                         high_attempted,
                         high_creation_failed,
-                        fallback_used: *candidate == EglContextCreationCandidate::Default
-                            && high_creation_failed,
-                        requested_priority: if high_attempted {
+                        fallback_used: candidates.first() != Some(candidate),
+                        requested_priority: if realtime_attempted {
+                            EglContextPriorityLevel::Realtime
+                        } else if high_attempted {
                             EglContextPriorityLevel::High
                         } else {
                             EglContextPriorityLevel::Medium
@@ -196,8 +250,10 @@ pub(in crate::egl_renderer) fn create_context_from_candidates<T, E>(
                 ));
             }
             Err(error) => {
-                if *candidate == EglContextCreationCandidate::High {
-                    high_creation_failed = true;
+                match candidate {
+                    EglContextCreationCandidate::Realtime => realtime_creation_failed = true,
+                    EglContextCreationCandidate::High => high_creation_failed = true,
+                    EglContextCreationCandidate::Default => {}
                 }
                 failures.push(error);
             }
@@ -241,6 +297,9 @@ pub(crate) struct EglContextPriorityReport {
     pub(crate) policy: EglContextPriorityPolicy,
     pub(crate) extension_available: bool,
     pub(crate) extension_query_failed: bool,
+    pub(crate) realtime_available: bool,
+    pub(crate) realtime_attempted: bool,
+    pub(crate) realtime_creation_failed: bool,
     pub(crate) high_attempted: bool,
     pub(crate) high_creation_failed: bool,
     pub(crate) fallback_used: bool,
@@ -253,10 +312,13 @@ pub(crate) struct EglContextPriorityReport {
 impl EglContextPriorityReport {
     pub(crate) fn log_startup(self, backend: &str) {
         println!(
-            "typhon egl: event=context_priority backend={backend} policy={} extension_available={} extension_query_failed={} requested={} high_attempted={} high_creation_failed={} fallback_used={} assigned={} assigned_known={} priority_query_failed={}",
+            "typhon egl: event=context_priority backend={backend} policy={} extension_available={} extension_query_failed={} realtime_available={} realtime_attempted={} realtime_creation_failed={} requested={} high_attempted={} high_creation_failed={} fallback_used={} assigned={} assigned_known={} priority_query_failed={}",
             self.policy.as_str(),
             self.extension_available,
             self.extension_query_failed,
+            self.realtime_available,
+            self.realtime_attempted,
+            self.realtime_creation_failed,
             self.requested_priority.as_str(),
             self.high_attempted,
             self.high_creation_failed,
@@ -321,10 +383,7 @@ pub(crate) fn create_compositor_gles_context(
     policy: EglContextPriorityPolicy,
 ) -> RendererResult<CreatedGlesContext> {
     let extension_support = match egl.query_string(Some(display), egl::EXTENSIONS) {
-        Ok(extensions) if has_egl_img_context_priority(&extensions.to_string_lossy()) => {
-            EglPriorityExtensionSupport::Available
-        }
-        Ok(_) => EglPriorityExtensionSupport::Unsupported,
+        Ok(extensions) => egl_priority_extension_support(&extensions.to_string_lossy()),
         Err(_) => EglPriorityExtensionSupport::QueryFailed,
     };
     let candidates = plan_gles_context_candidates(policy, extension_support);
@@ -333,7 +392,7 @@ pub(crate) fn create_compositor_gles_context(
     })
     .map_err(|errors| io::Error::other(format_gles3_context_attempt_errors(&errors)))?;
 
-    let (context, assignment) = if extension_support == EglPriorityExtensionSupport::Available {
+    let (context, assignment) = if extension_support.is_available() {
         retain_context_when_priority_query_fails(context, || {
             egl.query_context(display, context, EGL_CONTEXT_PRIORITY_LEVEL_IMG)
         })
@@ -357,8 +416,12 @@ pub(crate) fn create_compositor_gles_context(
         context,
         priority: EglContextPriorityReport {
             policy,
-            extension_available: extension_support == EglPriorityExtensionSupport::Available,
+            extension_available: extension_support.is_available(),
             extension_query_failed: extension_support == EglPriorityExtensionSupport::QueryFailed,
+            realtime_available: extension_support
+                == EglPriorityExtensionSupport::AvailableWithRealtime,
+            realtime_attempted: attempts.realtime_attempted,
+            realtime_creation_failed: attempts.realtime_creation_failed,
             high_attempted: attempts.high_attempted,
             high_creation_failed: attempts.high_creation_failed,
             fallback_used: attempts.fallback_used,
@@ -375,6 +438,9 @@ fn format_gles3_context_attempt_errors(errors: &[egl::Error]) -> String {
         [error] => format_gles3_context_error(error),
         [high_error, default_error] => format!(
             "failed to create required GLES3 context; HIGH priority attempt failed: {high_error}; default priority attempt failed: {default_error}"
+        ),
+        [realtime_error, high_error, default_error] => format!(
+            "failed to create required GLES3 context; REALTIME priority attempt failed: {realtime_error}; HIGH priority attempt failed: {high_error}; default priority attempt failed: {default_error}"
         ),
         _ => format!(
             "failed to create required GLES3 context after {} attempts",

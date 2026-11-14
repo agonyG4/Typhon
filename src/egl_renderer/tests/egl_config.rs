@@ -97,8 +97,10 @@ fn egl_context_priority_extension_matching_requires_an_exact_whitespace_token() 
 
 #[test]
 fn egl_context_priority_candidate_plans_follow_policy_and_extension_state() {
-    use EglContextCreationCandidate::{Default, High};
-    use EglPriorityExtensionSupport::{Available, QueryFailed, Unsupported};
+    use EglContextCreationCandidate::{Default, High, Realtime};
+    use EglPriorityExtensionSupport::{
+        Available, AvailableWithRealtime, QueryFailed, Unsupported,
+    };
 
     for (policy, extension, expected) in [
         (
@@ -112,6 +114,21 @@ fn egl_context_priority_candidate_plans_follow_policy_and_extension_state() {
             vec![High, Default],
         ),
         (EglContextPriorityPolicy::Medium, Available, vec![Default]),
+        (
+            EglContextPriorityPolicy::Auto,
+            AvailableWithRealtime,
+            vec![Realtime, High, Default],
+        ),
+        (
+            EglContextPriorityPolicy::High,
+            AvailableWithRealtime,
+            vec![High, Default],
+        ),
+        (
+            EglContextPriorityPolicy::Medium,
+            AvailableWithRealtime,
+            vec![Default],
+        ),
         (EglContextPriorityPolicy::Auto, Unsupported, vec![Default]),
         (EglContextPriorityPolicy::High, Unsupported, vec![Default]),
         (EglContextPriorityPolicy::Auto, QueryFailed, vec![Default]),
@@ -127,9 +144,9 @@ fn egl_context_priority_candidate_plans_follow_policy_and_extension_state() {
 
 #[test]
 fn egl_context_priority_candidates_always_require_gles3() {
-    use EglContextCreationCandidate::{Default, High};
+    use EglContextCreationCandidate::{Default, High, Realtime};
 
-    for candidate in [High, Default] {
+    for candidate in [Realtime, High, Default] {
         let attributes = candidate.attributes();
         assert_eq!(
             config_attribute_value(attributes, egl::CONTEXT_CLIENT_VERSION),
@@ -167,7 +184,7 @@ fn egl_context_priority_high_candidate_has_one_pair_and_default_has_none() {
 
 #[test]
 fn egl_context_priority_fallback_uses_default_context_after_high_failure() {
-    use EglContextCreationCandidate::{Default, High};
+    use EglContextCreationCandidate::{Default, High, Realtime};
 
     let candidates = plan_gles_context_candidates(
         EglContextPriorityPolicy::High,
@@ -177,7 +194,7 @@ fn egl_context_priority_fallback_uses_default_context_after_high_failure() {
     let (context, report) = create_context_from_candidates(&candidates, |candidate| {
         attempted.push(candidate);
         match candidate {
-            High => Err("high rejected"),
+            Realtime | High => Err("rejected"),
             Default => Ok("default-context"),
         }
     })
@@ -214,7 +231,72 @@ fn egl_context_priority_does_not_try_default_after_high_succeeds() {
 }
 
 #[test]
+fn egl_context_priority_realtime_needs_both_extensions() {
+    use EglPriorityExtensionSupport::{Available, AvailableWithRealtime, Unsupported};
+
+    for (extensions, expected) in [
+        (
+            "EGL_IMG_context_priority EGL_NV_context_priority_realtime",
+            AvailableWithRealtime,
+        ),
+        ("EGL_IMG_context_priority", Available),
+        ("EGL_NV_context_priority_realtime", Unsupported),
+        (
+            "EGL_IMG_context_priority EGL_NV_context_priority_realtime_x",
+            Available,
+        ),
+        ("", Unsupported),
+    ] {
+        assert_eq!(
+            egl_priority_extension_support(extensions),
+            expected,
+            "extensions={extensions:?}"
+        );
+    }
+}
+
+#[test]
+fn egl_context_priority_realtime_candidate_uses_the_nv_token() {
+    let attributes = EglContextCreationCandidate::Realtime.attributes();
+    assert_eq!(
+        config_attribute_value(attributes, EGL_CONTEXT_PRIORITY_LEVEL_IMG),
+        Some(EGL_CONTEXT_PRIORITY_REALTIME_NV)
+    );
+}
+
+#[test]
+fn egl_context_priority_realtime_rejection_falls_back_to_high() {
+    use EglContextCreationCandidate::{High, Realtime};
+
+    let candidates = plan_gles_context_candidates(
+        EglContextPriorityPolicy::Auto,
+        EglPriorityExtensionSupport::AvailableWithRealtime,
+    );
+    let mut attempted = Vec::new();
+    let (context, report) = create_context_from_candidates(&candidates, |candidate| {
+        attempted.push(candidate);
+        match candidate {
+            Realtime => Err("realtime rejected"),
+            _ => Ok("high-context"),
+        }
+    })
+    .expect("the HIGH candidate succeeds");
+
+    assert_eq!(context, "high-context");
+    assert_eq!(attempted, [Realtime, High]);
+    assert!(report.realtime_attempted);
+    assert!(report.realtime_creation_failed);
+    assert!(!report.high_creation_failed);
+    assert!(report.fallback_used);
+    assert_eq!(report.requested_priority, EglContextPriorityLevel::Realtime);
+}
+
+#[test]
 fn egl_context_priority_maps_driver_values_exactly() {
+    assert_eq!(
+        EglContextPriorityLevel::from_img_value(EGL_CONTEXT_PRIORITY_REALTIME_NV),
+        EglContextPriorityLevel::Realtime
+    );
     assert_eq!(
         EglContextPriorityLevel::from_img_value(EGL_CONTEXT_PRIORITY_HIGH_IMG),
         EglContextPriorityLevel::High

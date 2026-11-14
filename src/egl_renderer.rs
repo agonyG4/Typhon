@@ -67,8 +67,8 @@ pub(crate) use egl_support::{
 #[cfg(test)]
 pub(in crate::egl_renderer) use egl_support::{
     EGL_CONTEXT_PRIORITY_HIGH_IMG, EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_LOW_IMG,
-    EGL_CONTEXT_PRIORITY_MEDIUM_IMG, EglContextCreationCandidate, EglContextPriorityLevel,
-    EglPriorityExtensionSupport, NativeEglConfigCandidate, create_context_from_candidates,
+    EGL_CONTEXT_PRIORITY_MEDIUM_IMG, EGL_CONTEXT_PRIORITY_REALTIME_NV, EglContextCreationCandidate, EglContextPriorityLevel,
+    EglPriorityExtensionSupport, NativeEglConfigCandidate, create_context_from_candidates, egl_priority_extension_support,
     create_gles_context, format_gles3_context_error, gles_context_attributes,
     has_egl_img_context_priority, native_egl_config_candidate_matches,
     native_egl_config_candidate_matches_common, plan_gles_context_candidates,
