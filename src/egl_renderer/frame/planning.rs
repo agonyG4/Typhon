@@ -522,7 +522,11 @@ impl FramePipeline<'_> {
         // Corner radius or window-mode changes alter the drawn shape without
         // touching any surface, so they must invalidate cached commands.
         for mask in request.window_corners {
-            for word in [u64::from(mask.root_surface_id), u64::from(mask.radius.to_bits())] {
+            for word in [
+                u64::from(mask.root_surface_id),
+                u64::from(mask.radius.to_bits()),
+                u64::from(mask.focused),
+            ] {
                 scene_presentation_signature =
                     (scene_presentation_signature ^ word).wrapping_mul(0x1000_0000_01b3);
             }

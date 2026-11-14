@@ -1126,6 +1126,8 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                 },
             );
         }
+        let window_corners = server.window_corner_masks(surfaces.as_ref());
+        snapshot.shadows = snapshot.shadow_footprints(&window_corners);
         let (snapshot, mut scene_identity_signature) = finalize_snapshot(
             snapshot,
             &external_overlay_surface_ids,
@@ -1236,7 +1238,6 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                 scene_node_id: exit.content.scene_node_id,
             })
             .collect();
-        let window_corners = server.window_corner_masks(surfaces.as_ref());
         Self {
             surfaces,
             surface_scene_node_ids: all_canonical_ordered_nodes,

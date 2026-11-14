@@ -1,7 +1,21 @@
 use super::*;
-use crate::egl_renderer::geometry::{corner_mask_for_rect, subtract_corner_squares};
-use crate::egl_renderer::scene::push_special_workspace_dim_command;
+use crate::egl_renderer::geometry::{
+    corner_mask_for_rect, push_draw_command, shadow_for_frame, subtract_corner_squares,
+};
+use crate::egl_renderer::scene::{push_special_workspace_dim_command, rgba_to_pixel};
 use glow::HasContext;
+
+/// Where and how one window's drop shadow is inserted into the scene commands.
+struct WindowShadowPlacement {
+    command_start: usize,
+    frame: EglRect,
+    radius: f32,
+    focused: bool,
+    style: oblivion_one::window_shadows::WindowShadowStyle,
+    scale: f32,
+    visual_group: Option<VisualGroupId>,
+    output: (u32, u32, OutputFramebufferOrigin),
+}
 
 pub(in crate::egl_renderer) fn establish_scene_gl_state(
     gl: &glow::Context,
@@ -31,6 +45,9 @@ pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) presentation_opacity_location: Option<glow::UniformLocation>,
     pub(in crate::egl_renderer) corner_rect_location: Option<glow::UniformLocation>,
     pub(in crate::egl_renderer) corner_radius_location: Option<glow::UniformLocation>,
+    pub(in crate::egl_renderer) shadow_box_location: Option<glow::UniformLocation>,
+    pub(in crate::egl_renderer) shadow_window_location: Option<glow::UniformLocation>,
+    pub(in crate::egl_renderer) shadow_params_location: Option<glow::UniformLocation>,
     pub(in crate::egl_renderer) scene_vertex_array: GlVertexArray,
     pub(in crate::egl_renderer) scene_vertex_buffer: GlBuffer,
     pub(in crate::egl_renderer) scene_vertex_buffer_capacity: usize,
@@ -612,6 +629,18 @@ impl SceneRenderState {
                             corner.radius,
                         );
                     }
+                    if let Some(style) = oblivion_one::window_shadows::window_shadow_style() {
+                        self.insert_window_shadow_command(WindowShadowPlacement {
+                            command_start,
+                            frame,
+                            radius: corner.radius,
+                            focused: mask.focused,
+                            style,
+                            scale,
+                            visual_group,
+                            output: (width, height, framebuffer_origin),
+                        });
+                    }
                 }
             }
             let group_root = group.root_surface_id();
@@ -688,6 +717,47 @@ impl SceneRenderState {
         self.refresh_capture_command_metadata();
     }
 
+    /// Inserts the drop shadow of one window at `command_start`, so it is drawn
+    /// directly below that window group's own commands.
+    fn insert_window_shadow_command(&mut self, placement: WindowShadowPlacement) {
+        let WindowShadowPlacement {
+            command_start,
+            frame,
+            radius,
+            focused,
+            style,
+            scale,
+            visual_group,
+            output: (width, height, framebuffer_origin),
+        } = placement;
+        let Some((quad, shadow)) = shadow_for_frame(
+            frame,
+            radius,
+            style.offset_y * scale,
+            style.range * scale,
+            style.power,
+            width,
+            height,
+            framebuffer_origin,
+        ) else {
+            return;
+        };
+        let layer = EglDrawLayer::SolidRgba(rgba_to_pixel(style.premultiplied_rgba(focused)));
+        push_draw_command(
+            &mut self.vertices,
+            &mut self.commands,
+            layer,
+            quad,
+            width,
+            height,
+            framebuffer_origin,
+        );
+        let last = self.commands.len() - 1;
+        self.commands[last].shadow_mask = Some(shadow);
+        self.commands[last].visual_group = visual_group;
+        self.commands[command_start..].rotate_right(1);
+    }
+
     pub(in crate::egl_renderer) fn rebuild_lifecycle_marker_commands(
         &mut self,
         lifecycle: &LifecycleSceneSample,
@@ -753,6 +823,7 @@ impl SceneRenderState {
                         opaque_regions: Vec::new(),
                         presentation_clip: None,
                         corner_mask: None,
+                        shadow_mask: None,
                         vertex_start: 0,
                         vertex_count: 0,
                         sampling: SurfaceSampling::ExactNearest,

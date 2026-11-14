@@ -368,6 +368,88 @@ pub(crate) struct NativeSceneSnapshot {
     pub(crate) effect_identity_signature: u64,
     pub(crate) visibility_signature: u64,
     pub(crate) surface_order_signature: u64,
+    /// Footprints of the compositor-drawn window shadows, which reach outside
+    /// every surface and decoration bound.
+    pub(crate) shadows: Vec<NativeShadowSnapshot>,
+}
+
+/// Output area one window's drop shadow can touch, plus its focus state
+/// (the shadow is darker for the focused window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NativeShadowSnapshot {
+    pub(crate) root_surface_id: u32,
+    pub(crate) rect: NativeDamageRect,
+    pub(crate) focused: bool,
+}
+
+impl NativeSceneSnapshot {
+    /// Shadow footprints for the windows in `masks`: the decoration frame (SSD)
+    /// or the root surface bounds (CSD), grown by the shadow reach on every
+    /// side. Empty when shadows are disabled.
+    pub(crate) fn shadow_footprints(
+        &self,
+        masks: &[oblivion_one::window_corners::WindowCornerMask],
+    ) -> Vec<NativeShadowSnapshot> {
+        let Some(style) = oblivion_one::window_shadows::window_shadow_style() else {
+            return Vec::new();
+        };
+        let reach = (style.range + style.offset_y.abs()).ceil() as i32 + 2;
+        masks
+            .iter()
+            .filter_map(|mask| {
+                let base = self
+                    .decorations
+                    .iter()
+                    .find(|decoration| decoration.identity().1 == mask.root_surface_id)
+                    .and_then(|decoration| {
+                        let (x, y, width, height) = decoration.bounds();
+                        (width > 0 && height > 0).then_some(NativeDamageRect {
+                            x,
+                            y,
+                            width,
+                            height,
+                        })
+                    })
+                    .or_else(|| {
+                        self.surfaces
+                            .iter()
+                            .find(|surface| surface.surface_id == mask.root_surface_id)
+                            .and_then(|surface| surface.bounds)
+                    })?;
+                Some(NativeShadowSnapshot {
+                    root_surface_id: mask.root_surface_id,
+                    rect: NativeDamageRect {
+                        x: base.x.saturating_sub(reach),
+                        y: base.y.saturating_sub(reach),
+                        width: base.width.saturating_add(2 * reach as u32),
+                        height: base.height.saturating_add(2 * reach as u32),
+                    },
+                    focused: mask.focused,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Old and new footprint of every shadow that moved, resized, changed focus,
+/// appeared or disappeared.
+fn push_shadow_transition_damage(
+    accumulator: &mut NativeDamageAccumulator,
+    output_width: u32,
+    output_height: u32,
+    previous: &[NativeShadowSnapshot],
+    current: &[NativeShadowSnapshot],
+) {
+    for shadow in previous {
+        if !current.contains(shadow) {
+            push_clipped_scene_rect(accumulator, output_width, output_height, Some(shadow.rect));
+        }
+    }
+    for shadow in current {
+        if !previous.contains(shadow) {
+            push_clipped_scene_rect(accumulator, output_width, output_height, Some(shadow.rect));
+        }
+    }
 }
 
 impl NativeSceneSnapshot {
@@ -475,6 +557,7 @@ impl NativeSceneSnapshot {
             effect_identity_signature: 0,
             visibility_signature: 0,
             surface_order_signature,
+            shadows: Vec::new(),
         }
     }
 
@@ -1135,6 +1218,13 @@ pub(crate) fn native_output_damage_for_scene_snapshots(
         &previous.decorations,
         &current.decorations,
     ));
+    push_shadow_transition_damage(
+        &mut scene,
+        width,
+        height,
+        &previous.shadows,
+        &current.shadows,
+    );
     let mut damage = scene.into_output_damage();
     let effect_transition = oblivion_one::effects::effect_transition_damage(
         &oblivion_one::effects::EffectDamageSnapshot::new(

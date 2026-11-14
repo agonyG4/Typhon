@@ -148,6 +148,15 @@ impl UiResourceStore {
                 special_workspace_dim.premultiplied_rgba(),
             )));
         }
+        // Window drop shadows are SolidRgba layers too; keep both focus
+        // colours resident so screenshots never miss them.
+        if let Some(style) = oblivion_one::window_shadows::window_shadow_style() {
+            for focused in [true, false] {
+                required.insert(DecorationResourceKey::Solid(argb_color_key(
+                    style.premultiplied_rgba(focused),
+                )));
+            }
+        }
 
         let stale = self
             .decorations

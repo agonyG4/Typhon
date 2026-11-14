@@ -85,6 +85,8 @@ pub struct WindowCornerMask {
     pub root_surface_id: u32,
     pub radius: f32,
     pub insets: [f32; 4],
+    /// Whether this window holds keyboard focus; picks its shadow strength.
+    pub focused: bool,
 }
 
 #[cfg(test)]

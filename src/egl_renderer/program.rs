@@ -110,9 +110,21 @@ uniform float u_opacity;
 // of zero (the default) leaves the quad untouched.
 uniform vec4 u_corner_rect;
 uniform float u_corner_radius;
+// Window drop shadow (solid-colour quad): shadow rectangle and window
+// rectangle as centre and half-size in NDC, then radius px, falloff range px,
+// falloff power and an enable flag. The flag is zero for every other command.
+uniform vec4 u_shadow_box;
+uniform vec4 u_shadow_window;
+uniform vec4 u_shadow_params;
 in vec2 v_uv;
 in vec2 v_ndc;
 out vec4 out_color;
+
+float rounded_box_sd(vec2 p, vec2 half_size, float r) {
+    r = min(r, min(half_size.x, half_size.y));
+    vec2 q = abs(p) - (half_size - vec2(r));
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
 
 void main() {
     vec4 color = texture(u_texture, v_uv) * clamp(u_opacity, 0.0, 1.0);
@@ -123,6 +135,16 @@ void main() {
         vec2 q = abs(p) - (half_size - vec2(u_corner_radius));
         float sd = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - u_corner_radius;
         color *= clamp(0.5 - sd, 0.0, 1.0);
+    }
+    if (u_shadow_params.w > 0.0) {
+        vec2 pixels_per_ndc = 1.0 / max(abs(dFdx(v_ndc)) + abs(dFdy(v_ndc)), vec2(1e-9));
+        float radius = u_shadow_params.x;
+        float range = max(u_shadow_params.y, 1e-3);
+        float sd_shadow = rounded_box_sd((v_ndc - u_shadow_box.xy) * pixels_per_ndc, u_shadow_box.zw * pixels_per_ndc, radius);
+        float falloff = pow(clamp(1.0 - max(sd_shadow, 0.0) / range, 0.0, 1.0), u_shadow_params.z);
+        float sd_window = rounded_box_sd((v_ndc - u_shadow_window.xy) * pixels_per_ndc, u_shadow_window.zw * pixels_per_ndc, radius);
+        float outside_window = clamp(sd_window + 0.5, 0.0, 1.0);
+        color *= falloff * outside_window;
     }
     out_color = color;
 }

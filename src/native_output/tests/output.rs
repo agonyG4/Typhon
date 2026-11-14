@@ -140,6 +140,63 @@ fn native_damage_includes_old_and_new_effect_regions() {
 }
 
 #[test]
+fn native_damage_covers_old_and_new_window_shadow_footprints() {
+    use crate::native_output::output::NativeShadowSnapshot;
+    let shadow = |x: i32, focused: bool| NativeShadowSnapshot {
+        root_surface_id: 7,
+        rect: NativeDamageRect {
+            x,
+            y: 20,
+            width: 40,
+            height: 30,
+        },
+        focused,
+    };
+    let covers = |damage: &NativeOutputDamage, x: i32| {
+        damage.rects.iter().any(|rect| {
+            rect.x <= x
+                && rect.y <= 20
+                && rect.x.saturating_add(rect.width as i32) >= x + 40
+                && rect.y.saturating_add(rect.height as i32) >= 50
+        })
+    };
+    let snapshot = |shadows| NativeSceneSnapshot {
+        shadows,
+        ..Default::default()
+    };
+
+    // A moved shadow repaints where it was and where it is now.
+    let damage = native_output_damage_for_scene_snapshots(
+        200,
+        120,
+        &snapshot(vec![shadow(10, true)]),
+        &snapshot(vec![shadow(100, true)]),
+        NativeCursorDamageBounds::default(),
+    );
+    assert!(covers(&damage, 10) && covers(&damage, 100));
+
+    // A focus change repaints the shadow in place.
+    let damage = native_output_damage_for_scene_snapshots(
+        200,
+        120,
+        &snapshot(vec![shadow(10, true)]),
+        &snapshot(vec![shadow(10, false)]),
+        NativeCursorDamageBounds::default(),
+    );
+    assert!(covers(&damage, 10));
+
+    // An unchanged shadow adds no damage.
+    let damage = native_output_damage_for_scene_snapshots(
+        200,
+        120,
+        &snapshot(vec![shadow(10, true)]),
+        &snapshot(vec![shadow(10, true)]),
+        NativeCursorDamageBounds::default(),
+    );
+    assert!(damage.rects.is_empty());
+}
+
+#[test]
 fn direct_plane_validation_key_changes_for_modifier_and_generation() {
     let first = DirectPlaneValidationKey {
         output_id: oblivion_one::core::OutputId::from_raw(1).expect("nonzero output id"),
