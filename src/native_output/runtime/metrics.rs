@@ -453,25 +453,28 @@ fn xwayland_scene_metric_fields(
     ]
 }
 
-/// A Render/RenderAhead decision cannot be admitted while the render worker
-/// owns the only render slot: the cycle just coalesces the demand. The
-/// worker's completion fd wakes the reactor, so an immediate continuation
-/// here only spins it. With a game saturating the GPU the worker job lasts a
-/// whole refresh and the reactor burned a core in 300-cycle busy loops.
-fn defer_render_to_busy_worker(
+/// A Render/RenderAhead decision the cycle cannot admit must not become an
+/// immediate continuation, or the reactor spins until the blocker clears.
+/// Two blockers have their own wake source: the render worker owning the
+/// render slot (its completion fd) and an in-flight direct-scanout commit,
+/// which the cycle turns into WaitForPageFlip (KMS worker fd, then the
+/// pageflip event). A game on direct scanout saturating the GPU kept either
+/// one busy for a whole refresh, and the reactor burned a core in 300-cycle
+/// busy loops for the entire benchmark.
+fn defer_render_to_external_owner(
     requirement: NativeSchedulerWakeRequirement,
-    render_worker_busy: bool,
+    render_owned_elsewhere: bool,
 ) -> NativeSchedulerWakeRequirement {
     match requirement {
         NativeSchedulerWakeRequirement::ImmediatePresentation {
             action: SchedulerDecision::Render | SchedulerDecision::RenderAhead,
-        } if render_worker_busy => NativeSchedulerWakeRequirement::None,
+        } if render_owned_elsewhere => NativeSchedulerWakeRequirement::None,
         requirement => requirement,
     }
 }
 
 #[cfg(test)]
-mod defer_render_to_busy_worker_tests {
+mod defer_render_to_external_owner_tests {
     use super::*;
 
     #[test]
@@ -479,10 +482,10 @@ mod defer_render_to_busy_worker_tests {
         for action in [SchedulerDecision::Render, SchedulerDecision::RenderAhead] {
             let immediate = NativeSchedulerWakeRequirement::ImmediatePresentation { action };
             assert_eq!(
-                defer_render_to_busy_worker(immediate, true),
+                defer_render_to_external_owner(immediate, true),
                 NativeSchedulerWakeRequirement::None
             );
-            assert_eq!(defer_render_to_busy_worker(immediate, false), immediate);
+            assert_eq!(defer_render_to_external_owner(immediate, false), immediate);
         }
     }
 
@@ -491,7 +494,7 @@ mod defer_render_to_busy_worker_tests {
         let submit = NativeSchedulerWakeRequirement::ImmediatePresentation {
             action: SchedulerDecision::SubmitReady,
         };
-        assert_eq!(defer_render_to_busy_worker(submit, true), submit);
+        assert_eq!(defer_render_to_external_owner(submit, true), submit);
     }
 }
 
@@ -562,13 +565,17 @@ impl NativeRuntime {
             let scheduler_deadline = (action == decision.action)
                 .then_some(decision.wake_deadline)
                 .flatten();
-            return Ok(defer_render_to_busy_worker(
+            return Ok(defer_render_to_external_owner(
                 scheduler_wake_requirement_for_action(
                     action,
                     scheduler_deadline,
                     pageflip_timeout_owner,
                 ),
-                self.head.scanout.render_worker_busy(),
+                self.head.scanout.render_worker_busy()
+                    || super::presentation_direct::direct_primary_in_flight_phase(
+                        &self.head.atomic_commit_arbiter,
+                    )
+                    .is_some(),
             ));
         }
 
