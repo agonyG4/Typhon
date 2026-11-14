@@ -41,6 +41,24 @@ pub struct PrivateConfigFile {
 
 impl PrivateConfigFile {
     pub fn from_environment(file_name: &str) -> Result<Self, PrivateConfigError> {
+        // Unit tests build CompositorState through Default, which lands here.
+        // They must never read or overwrite the user's real configuration, and
+        // must not see each other's writes, so each store gets its own home.
+        #[cfg(test)]
+        {
+            static NEXT_TEST_HOME: AtomicU64 = AtomicU64::new(1);
+            let config_home = std::env::temp_dir()
+                .join(format!("typhon-unit-config-{}", std::process::id()))
+                .join(NEXT_TEST_HOME.fetch_add(1, Ordering::Relaxed).to_string());
+            fs::create_dir_all(&config_home).map_err(|_| PrivateConfigError::Insecure)?;
+            fs::set_permissions(
+                &config_home,
+                fs::Permissions::from_mode(PRIVATE_DIRECTORY_MODE),
+            )
+            .map_err(|_| PrivateConfigError::Insecure)?;
+            return Self::new_with_policy(config_home, file_name, false);
+        }
+        #[allow(unreachable_code)]
         let (config_home, create_missing_config_home) = match std::env::var_os("XDG_CONFIG_HOME") {
             Some(value) if !value.is_empty() => (PathBuf::from(value), false),
             _ => {
