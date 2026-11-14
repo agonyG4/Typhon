@@ -111,6 +111,13 @@ impl CompositorState {
             .filter(|group| !group.is_popup())
             .map(|group| group.root_surface_id())
             .collect();
+        // Content that is not a window (layer-shell bars, docks, capture
+        // overlays) keeps its input even over a window's border band.
+        if let Some(top_root) = top_root
+            && !roots.contains(&top_root)
+        {
+            return None;
+        }
         for root_surface_id in roots {
             if self.fullscreen_plan_allows_interaction_root(&fullscreen_plan, root_surface_id)
                 && !self.lifecycle_root_restore_suppressed(root_surface_id)
