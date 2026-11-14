@@ -1,6 +1,6 @@
 use super::*;
 use crate::egl_renderer::geometry::{
-    corner_mask_for_rect, push_draw_command, shadow_for_frame, subtract_corner_squares,
+    corner_mask_for_rect, shadow_for_frame, subtract_corner_squares,
 };
 use crate::egl_renderer::scene::{push_special_workspace_dim_command, rgba_to_pixel};
 use glow::HasContext;
