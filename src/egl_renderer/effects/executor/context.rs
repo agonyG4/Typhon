@@ -312,65 +312,6 @@ impl<'a> EffectExecutionContext<'a> {
         }
     }
 
-    /// Uniform locations for the window drop shadow in whichever program the
-    /// scene draw is currently using: shadow box, shadow window, parameters.
-    fn shadow_uniform_locations(
-        &mut self,
-    ) -> [Option<glow::UniformLocation>; 3] {
-        if self.runtime.capture_in_progress
-            || self.scene.capture_unattenuated_visual_group.is_some()
-        {
-            [
-                self.capture_uniform_location("u_shadow_box"),
-                self.capture_uniform_location("u_shadow_window"),
-                self.capture_uniform_location("u_shadow_params"),
-            ]
-        } else {
-            [
-                self.scene.shadow_box_location.clone(),
-                self.scene.shadow_window_location.clone(),
-                self.scene.shadow_params_location.clone(),
-            ]
-        }
-    }
-
-    /// Sets the shadow uniforms for one command. Every command resets the
-    /// enable flag, so a shadow never leaks into the next draw.
-    fn set_shadow_uniforms(
-        &self,
-        locations: &[Option<glow::UniformLocation>; 3],
-        shadow: Option<crate::egl_renderer::geometry::EglShadowMask>,
-    ) {
-        let [box_location, window_location, params_location] = locations;
-        unsafe {
-            if let (Some(shadow), Some(location)) = (shadow, box_location.as_ref()) {
-                self.gl.uniform_4_f32(
-                    Some(location),
-                    shadow.shadow_center[0],
-                    shadow.shadow_center[1],
-                    shadow.shadow_half[0],
-                    shadow.shadow_half[1],
-                );
-            }
-            if let (Some(shadow), Some(location)) = (shadow, window_location.as_ref()) {
-                self.gl.uniform_4_f32(
-                    Some(location),
-                    shadow.window_center[0],
-                    shadow.window_center[1],
-                    shadow.window_half[0],
-                    shadow.window_half[1],
-                );
-            }
-            if let Some(location) = params_location.as_ref() {
-                let (radius, range, power, enabled) = shadow.map_or((0.0, 0.0, 0.0, 0.0), |s| {
-                    (s.radius, s.range, s.power, 1.0)
-                });
-                self.gl
-                    .uniform_4_f32(Some(location), radius, range, power, enabled);
-            }
-        }
-    }
-
     pub(super) fn ensure_effect_quad(
         &mut self,
     ) -> RendererResult<(glow::VertexArray, glow::Buffer)> {
@@ -690,7 +631,6 @@ impl EffectExecutionContext<'_> {
             self.scene.presentation_opacity_location
         };
         let corner_locations = self.corner_uniform_locations();
-        let shadow_locations = self.shadow_uniform_locations();
         let (outer_commands_visited, command_repair_tests, planned_commands, clip_pieces) =
             if effect_plan {
                 let stats = &self.scene.effect_region_plan.stats;
@@ -988,7 +928,6 @@ impl EffectExecutionContext<'_> {
                     self.gl.uniform_1_f32(Some(location), presentation_opacity);
                 }
                 self.set_corner_mask_uniforms(&corner_locations, command.corner_mask);
-                self.set_shadow_uniforms(&shadow_locations, command.shadow_mask);
             }
 
             for clip_offset in 0..planned.clips_len {
@@ -1029,7 +968,6 @@ impl EffectExecutionContext<'_> {
             }
         }
         self.set_corner_mask_uniforms(&corner_locations, None);
-        self.set_shadow_uniforms(&shadow_locations, None);
         self.set_scissor_for_target_space(None, target_space);
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, None);
@@ -1499,7 +1437,6 @@ impl EffectExecutionContext<'_> {
             self.scene.presentation_opacity_location
         };
         let corner_locations = self.corner_uniform_locations();
-        let shadow_locations = self.shadow_uniform_locations();
         let (vertices_len, commands_len) = if scene {
             (self.scene.vertices.len(), self.scene.commands.len())
         } else {
@@ -1705,7 +1642,6 @@ impl EffectExecutionContext<'_> {
                     self.gl.uniform_1_f32(Some(location), presentation_opacity);
                 }
                 self.set_corner_mask_uniforms(&corner_locations, command.corner_mask);
-                self.set_shadow_uniforms(&shadow_locations, command.shadow_mask);
                 self.gl.draw_arrays(
                     glow::TRIANGLES,
                     command.vertex_start as i32,
@@ -1716,7 +1652,6 @@ impl EffectExecutionContext<'_> {
             draw_calls += 1;
         }
         self.set_corner_mask_uniforms(&corner_locations, None);
-        self.set_shadow_uniforms(&shadow_locations, None);
         if current_scissor != initial_scissor {
             self.set_scissor_for_target_space(initial_scissor, target_space);
         }

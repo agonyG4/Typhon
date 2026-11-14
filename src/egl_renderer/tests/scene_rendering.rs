@@ -207,7 +207,6 @@ mod checkpoint_causal_snapshot_tests {
                 opaque_regions: Vec::new(),
                 presentation_clip: None,
                 corner_mask: None,
-                shadow_mask: None,
                 vertex_start,
                 vertex_count: 4,
                 sampling: SurfaceSampling::ExactNearest,
@@ -1711,68 +1710,5 @@ fn real_gles_corner_mask_clears_corners_and_keeps_the_interior() {
         assert_effect_test_pixel(&pixels, 16, 8, 8, [255, 0, 0, 255]);
         assert_effect_test_pixel(&pixels, 16, 8, 0, [255, 0, 0, 255]);
     }
-    unsafe { harness.gl.delete_texture(texture) };
-}
-
-#[test]
-fn real_gles_window_shadow_falls_off_outside_and_is_cut_inside_the_window() {
-    use crate::egl_renderer::geometry::shadow_for_frame;
-    let mut harness = GlesEffectTestHarness::new(32, 32);
-    let key = rgba_to_pixel([0, 0, 0, 255]);
-    let pixels = [0, 0, 0, 255].repeat(32 * 32);
-    let texture = create_effect_test_texture(&harness.gl, 32, 32, &pixels);
-    harness
-        .renderer
-        .resources
-        .test_install_decoration_texture(EglDrawLayer::SolidRgba(key), texture);
-
-    // Window rows 8..24 are symmetric about the output centre, so the check
-    // does not depend on the framebuffer row order.
-    let window = EglRect::new(10.0, 8.0, 12.0, 16.0);
-    let (quad, shadow) = shadow_for_frame(
-        window,
-        2.0,
-        0.0,
-        6.0,
-        1.0,
-        32,
-        32,
-        OutputFramebufferOrigin::BottomLeft,
-    )
-    .expect("shadow for the test window");
-    let scene = &mut harness.renderer.scene_state;
-    scene.vertices.clear();
-    scene.commands.clear();
-    push_draw_command(
-        &mut scene.vertices,
-        &mut scene.commands,
-        EglDrawLayer::SolidRgba(key),
-        quad,
-        32,
-        32,
-        OutputFramebufferOrigin::BottomLeft,
-    );
-    scene.commands[0].shadow_mask = Some(shadow);
-    scene.presentation_opacities = vec![1.0];
-    scene.scene_geometry_dirty = true;
-    unsafe {
-        harness.gl.disable(glow::SCISSOR_TEST);
-        harness.gl.clear_color(0.0, 0.0, 0.0, 0.0);
-        harness.gl.clear(glow::COLOR_BUFFER_BIT);
-    }
-    harness
-        .renderer
-        .draw_command_batch(true, None)
-        .expect("shadowed scene draws");
-    let pixels = read_effect_test_pixels(&harness.gl, 32, 32);
-    let alpha = |x: u32, y: u32| pixels[((y * 32 + x) * 4 + 3) as usize];
-    // Just outside the left and right edges the falloff is still strong.
-    assert!((200..=250).contains(&alpha(9, 16)), "left {}", alpha(9, 16));
-    assert!((200..=250).contains(&alpha(22, 16)), "right {}", alpha(22, 16));
-    // The window body is cut out of the shadow, and the far field is empty.
-    assert_eq!(alpha(15, 16), 0);
-    assert_eq!(alpha(11, 16), 0);
-    assert_eq!(alpha(1, 16), 0);
-    assert_eq!(alpha(0, 0), 0);
     unsafe { harness.gl.delete_texture(texture) };
 }

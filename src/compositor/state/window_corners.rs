@@ -71,7 +71,6 @@ impl CompositorState {
             root_surface_id: root.surface_id,
             radius,
             insets,
-            focused: self.focused_root_surface_id() == Some(root.surface_id),
         })
     }
 

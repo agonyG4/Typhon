@@ -38,7 +38,6 @@ pub mod shell;
 pub mod syncobj;
 pub mod wayland_drm;
 pub mod window_corners;
-pub mod window_shadows;
 pub mod window_lifecycle_animation;
 mod window_lifecycle_squash;
 pub mod wm;
