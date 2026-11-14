@@ -93,22 +93,7 @@ impl CompositorState {
                     return instance;
                 };
 
-                instance.region = crate::compositor::effects::map_effect_region(
-                    transform,
-                    &instance.region,
-                    instance.target_bounds,
-                );
-
-                instance.coverage =
-
-                    crate::compositor::effects::map_effect_coverage(transform, instance.coverage.as_ref());
-                if let Some(target_bounds) =
-                    crate::compositor::effects::map_effect_rect(transform, instance.target_bounds)
-                {
-                    instance.target_bounds = target_bounds;
-                }
-                instance.signature =
-                    instance.signature.wrapping_mul(0x0000_0100_0000_01b3) ^ transform.signature();
+                self.map_effect_instance_to_presentation(&mut instance, transform);
                 instance
             })
             .collect();
@@ -158,20 +143,7 @@ impl CompositorState {
             };
 
             if let Some(transform) = presentation.transform_for_root(owner_root) {
-                instance.region = crate::compositor::effects::map_effect_region(
-                    transform,
-                    &instance.region,
-                    instance.target_bounds,
-                );
-                instance.coverage =
-                    crate::compositor::effects::map_effect_coverage(transform, instance.coverage.as_ref());
-                if let Some(target_bounds) =
-                    crate::compositor::effects::map_effect_rect(transform, instance.target_bounds)
-                {
-                    instance.target_bounds = target_bounds;
-                }
-                instance.signature =
-                    instance.signature.wrapping_mul(0x0000_0100_0000_01b3) ^ transform.signature();
+                self.map_effect_instance_to_presentation(&mut instance, transform);
             }
 
             if let Some(workspace_sample) = frame_source.workspace_sample
@@ -353,6 +325,110 @@ fn translate_effect_rect(rect: EffectRect, dx: i32, dy: i32) -> Option<EffectRec
     )
 }
 
+impl CompositorState {
+    /// Maps one effect instance through its window's presentation transform.
+    ///
+    /// A client-side decorated window in a maximize/fullscreen transition is
+    /// drawn at natural scale: its content keeps its committed size from the
+    /// animated box's top-left, cropped by the box and otherwise uncovered.
+    /// Its blur must follow the same placement, or a scaled blur fills the
+    /// uncovered part of the box (a blur ghost growing with the box). Every
+    /// other presentation stretches content, so the blur is stretched too.
+    fn map_effect_instance_to_presentation(
+        &self,
+        instance: &mut ResolvedEffectInstance,
+        transform: crate::presentation_animation::PresentationGroupTransform,
+    ) {
+        let root = transform.root_surface_id;
+        let natural = self.presentation_keeps_natural_scale(root)
+            && !self.natural_scale_presentation_edge_extends(root);
+        let natural_placement = natural
+            .then(|| natural_scale_effect_placement(transform))
+            .flatten();
+        if let Some((dx, dy, clip)) = natural_placement {
+            instance.region =
+                translate_and_clip_effect_region(&instance.region, dx, dy, clip);
+            instance.target_bounds = translate_effect_rect(instance.target_bounds, dx, dy)
+                .and_then(|bounds| bounds.intersect(clip))
+                .unwrap_or(clip);
+            instance.coverage = instance
+                .coverage
+                .as_ref()
+                .and_then(|coverage| coverage.translated(f64::from(dx), f64::from(dy)))
+                .and_then(|coverage| clip_effect_coverage(coverage, clip));
+        } else {
+            instance.region = crate::compositor::effects::map_effect_region(
+                transform,
+                &instance.region,
+                instance.target_bounds,
+            );
+            instance.coverage = crate::compositor::effects::map_effect_coverage(
+                transform,
+                instance.coverage.as_ref(),
+            );
+            if let Some(target_bounds) =
+                crate::compositor::effects::map_effect_rect(transform, instance.target_bounds)
+            {
+                instance.target_bounds = target_bounds;
+            }
+        }
+        instance.signature =
+            instance.signature.wrapping_mul(0x0000_0100_0000_01b3) ^ transform.signature();
+    }
+}
+
+/// Translation from the canonical window rect to the animated box, and the
+/// box itself, for natural-scale presentation.
+fn natural_scale_effect_placement(
+    transform: crate::presentation_animation::PresentationGroupTransform,
+) -> Option<(i32, i32, EffectRect)> {
+    let canonical = transform.canonical_rect;
+    let presented = transform.map_rect(canonical)?;
+    let dx = (presented.x() - canonical.x()).round();
+    let dy = (presented.y() - canonical.y()).round();
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    let left = presented.x().floor();
+    let top = presented.y().floor();
+    let width = ((presented.x() + presented.width()).ceil() - left).max(1.0);
+    let height = ((presented.y() + presented.height()).ceil() - top).max(1.0);
+    let clip = EffectRect::new(
+        left.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+        top.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+        width.min(f64::from(u32::MAX)) as u32,
+        height.min(f64::from(u32::MAX)) as u32,
+    )?;
+    Some((
+        dx.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+        dy.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+        clip,
+    ))
+}
+
+/// Clips a rounded coverage rectangle to `clip`; the radius shrinks only when
+/// the clipped rectangle is smaller than twice the radius.
+fn clip_effect_coverage(
+    mut coverage: crate::effects::EffectCoverage,
+    clip: EffectRect,
+) -> Option<crate::effects::EffectCoverage> {
+    if let Some(rect) = &mut coverage.rounded_rect {
+        let left = rect.x.max(f64::from(clip.x));
+        let top = rect.y.max(f64::from(clip.y));
+        let right = (rect.x + rect.width).min(f64::from(clip.x) + f64::from(clip.width));
+        let bottom = (rect.y + rect.height).min(f64::from(clip.y) + f64::from(clip.height));
+        if right <= left || bottom <= top {
+            return None;
+        }
+        rect.x = left;
+        rect.y = top;
+        rect.width = right - left;
+        rect.height = bottom - top;
+        rect.radius = rect.radius.min(rect.width / 2.0).min(rect.height / 2.0);
+    }
+    Some(coverage)
+}
+
 fn translate_and_clip_effect_region(
     region: &EffectRegion,
     dx: i32,
@@ -371,4 +447,59 @@ fn translate_and_clip_effect_region(
         }
     }
     translated
+}
+
+#[cfg(test)]
+mod natural_scale_effect_tests {
+    use super::*;
+    use crate::presentation_animation::{PresentationGroupTransform, PresentationRect, TransitionId};
+
+    fn transform(canonical: PresentationRect, presented: PresentationRect) -> PresentationGroupTransform {
+        PresentationGroupTransform::new(
+            7,
+            TransitionId::new(std::num::NonZeroU64::new(5).expect("non-zero")),
+            canonical,
+            presented,
+            false,
+        )
+    }
+
+    #[test]
+    fn natural_scale_blur_translates_to_the_box_without_scaling() {
+        // Entering fullscreen: the canonical rect is already the output, the
+        // box is still near the old window, and the old 800x600 content is
+        // drawn from the box's top-left.
+        let transform = transform(
+            PresentationRect::new(0.0, 0.0, 1920.0, 1080.0).unwrap(),
+            PresentationRect::new(100.0, 50.0, 1200.0, 900.0).unwrap(),
+        );
+        let (dx, dy, clip) = natural_scale_effect_placement(transform).unwrap();
+        assert_eq!((dx, dy), (100, 50));
+        assert_eq!(clip, EffectRect::new(100, 50, 1200, 900).unwrap());
+        let region = EffectRegion::from_rect(EffectRect::new(0, 0, 800, 600).unwrap());
+        let mapped = translate_and_clip_effect_region(&region, dx, dy, clip);
+        // The blur stays the content's size instead of filling the box.
+        assert_eq!(mapped.rects(), &[EffectRect::new(100, 50, 800, 600).unwrap()]);
+    }
+
+    #[test]
+    fn rounded_coverage_is_clipped_to_the_box_and_keeps_its_radius() {
+        let coverage = crate::effects::EffectCoverage {
+            rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
+                x: 100.0,
+                y: 50.0,
+                width: 1920.0,
+                height: 1080.0,
+                radius: 12.0,
+            }),
+            triangle: None,
+        };
+        let clipped = clip_effect_coverage(coverage, EffectRect::new(100, 50, 1200, 900).unwrap())
+            .and_then(|coverage| coverage.rounded_rect)
+            .unwrap();
+        assert_eq!(
+            (clipped.x, clipped.y, clipped.width, clipped.height, clipped.radius),
+            (100.0, 50.0, 1200.0, 900.0, 12.0)
+        );
+    }
 }

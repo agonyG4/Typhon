@@ -1041,25 +1041,15 @@ impl CompositorState {
             // makes the frames a client draws for its old size inside the new
             // buffer read as an extra intermediate window size. Window open
             // keeps its scale animation.
-            let natural_scale = (self.mode_transition_raise_active(root_surface_id)
-                || self
-                    .toplevel_visual_geometries
-                    .get(&root_surface_id)
-                    .is_some_and(|visual| {
-                        visual.mode_transition && visual.active_resize.is_none()
-                    }))
-                && !self.window_open_presentation_active(root_surface_id);
+            let natural_scale = self.presentation_keeps_natural_scale(root_surface_id);
             // Only a server-side decorated window's buffer edge is content.
             // A client-side decorated buffer ends in its own frame or shadow,
             // and extending that edge paints a dark slab around the old
             // content while the client has not caught up with the larger box.
             // Like Hyprland, such content stays at its natural size and the
             // rest of the box is left uncovered.
-            let edge_extend = natural_scale
-                && self.effective_window_decoration_mode_for_surface(
-                    root_surface_id,
-                    ToplevelMode::Normal,
-                ) == crate::compositor::decoration::types::DecorationMode::ServerSide;
+            let edge_extend =
+                natural_scale && self.natural_scale_presentation_edge_extends(root_surface_id);
             let transform = crate::presentation_animation::PresentationGeometryTransform::new(
                 window_rect,
                 presented_window_rect,
@@ -1237,5 +1227,32 @@ mod root_content_type_tests {
             select(SurfaceContentType::Game, SurfaceContentType::None),
             SurfaceContentType::Game
         );
+    }
+}
+
+impl CompositorState {
+    /// Whether a window's presentation transform keeps its client content at
+    /// natural scale (maximize/fullscreen mode transitions) instead of
+    /// stretching it over the animated box (window open keeps scaling).
+    pub(in crate::compositor) fn presentation_keeps_natural_scale(
+        &self,
+        root_surface_id: u32,
+    ) -> bool {
+        (self.mode_transition_raise_active(root_surface_id)
+            || self
+                .toplevel_visual_geometries
+                .get(&root_surface_id)
+                .is_some_and(|visual| visual.mode_transition && visual.active_resize.is_none()))
+            && !self.window_open_presentation_active(root_surface_id)
+    }
+
+    /// Whether natural-scale content is edge-extended over a larger box: only
+    /// a server-side decorated buffer edge is real content.
+    pub(in crate::compositor) fn natural_scale_presentation_edge_extends(
+        &self,
+        root_surface_id: u32,
+    ) -> bool {
+        self.effective_window_decoration_mode_for_surface(root_surface_id, ToplevelMode::Normal)
+            == crate::compositor::decoration::types::DecorationMode::ServerSide
     }
 }
