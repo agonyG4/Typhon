@@ -683,6 +683,7 @@ impl NativeRuntime {
             )
         });
         let fullscreen_metrics = server.fullscreen_render_plan_metrics();
+        log_fullscreen_plan_change(server);
         let solitary_fullscreen = fullscreen_metrics.solitary_tree_active;
         let surface_async_hint = server
             .fullscreen_tree_presentation_metadata()
@@ -2959,5 +2960,35 @@ mod phase1_presentation_pacing_tests {
             assert_eq!(desired_credit, if expected_reactive { 1 } else { 3 });
             assert_eq!(desired_credit > 1, !expected_reactive);
         }
+    }
+}
+
+/// Logs `native.fullscreen_plan` whenever the plan inputs change, so a trace
+/// names the condition behind each VRR/tearing eligibility flip.
+fn log_fullscreen_plan_change(server: &OwnCompositorServer) {
+    let perf = NativePerfLogger::from_env();
+    if !perf.enabled() {
+        return;
+    }
+    thread_local! {
+        static LAST: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    let detail = server.fullscreen_plan_diagnostic();
+    let changed = LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if *last == detail {
+            false
+        } else {
+            last.clone_from(&detail);
+            true
+        }
+    });
+    if changed {
+        perf.log("native.fullscreen_plan", || {
+            vec![
+                NativePerfField::u64("at_ns", monotonic_now_ns().unwrap_or_default()),
+                NativePerfField::str("detail", detail),
+            ]
+        });
     }
 }

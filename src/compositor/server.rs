@@ -2243,6 +2243,10 @@ impl OwnCompositorServer {
         self.state.fullscreen_cadence_owner_content()
     }
 
+    pub fn fullscreen_plan_diagnostic(&self) -> String {
+        self.state.fullscreen_plan_diagnostic()
+    }
+
     pub fn direct_scanout_solitary_fullscreen(&self, root_surface_id: u32) -> bool {
         let metrics = self.state.fullscreen_render_plan_metrics();
         metrics.fullscreen_composition_active

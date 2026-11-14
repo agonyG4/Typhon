@@ -875,6 +875,78 @@ impl CompositorState {
         self.fullscreen_render_plan_metrics_for_plan(&plan, eligibility)
     }
 
+    /// One-line account of every input to the fullscreen composition plan,
+    /// for the `native.fullscreen_plan` trace: which condition keeps the
+    /// owner from being solitary or the cadence owner.
+    pub(in crate::compositor) fn fullscreen_plan_diagnostic(&self) -> String {
+        let eligibility = self.fullscreen_presentation_eligibility();
+        let Some(owner) = eligibility.owner else {
+            return "owner=none".to_owned();
+        };
+        let owner_id = owner.owner_root_surface_id;
+        let owner_present = self
+            .active_scene_surfaces()
+            .iter()
+            .any(|surface| surface.surface_id == owner_id);
+        let owner_visible = self.surface_is_visible_in_active_scene(owner_id);
+        let animation_pending = self.presentation_animation_pending_for_root(owner_id);
+        let workspace_transition = self.workspace_presentation.transition().is_some();
+        let geometry = self.current_visual_root_window_geometry(owner_id);
+        let popups = self.active_scene_popup_surface_ids().len();
+        let plan = self.fullscreen_composition_plan_for_eligibility(eligibility);
+        let label = |root: &u32| -> String {
+            if let Some(role) = self.layer_surfaces.get(root) {
+                format!("{root}:layer:{:?}:{}", role.committed.layer, role.namespace)
+            } else {
+                let app_id = self
+                    .window_id_for_surface(*root)
+                    .and_then(|window_id| self.window(window_id))
+                    .and_then(|window| window.metadata.app_id.clone())
+                    .unwrap_or_else(|| "?".to_owned());
+                format!("{root}:app:{app_id}")
+            }
+        };
+        let list = |roots: &[u32]| -> String {
+            let mut labels = roots.iter().take(6).map(label).collect::<Vec<_>>();
+            if roots.len() > 6 {
+                labels.push(format!("+{}", roots.len() - 6));
+            }
+            format!("[{}]", labels.join(","))
+        };
+        format!(
+            "owner={} rejection={} covers={} geometry={} present={} visible={} animation_pending={} workspace_transition={} dominant={} occludes_underlays={} solitary={} cadence_owner={} popups={} owner_family={} allowed_apps={} allowed_layers={} underlays={} above_reason={}",
+            label(&owner_id),
+            eligibility.rejection.map_or("none", |rejection| rejection.as_str()),
+            eligibility.exactly_covers_output,
+            geometry.map_or_else(
+                || "none".to_owned(),
+                |geometry| format!(
+                    "{}x{}@{},{}:{:?}",
+                    geometry.width,
+                    geometry.height,
+                    geometry.placement.local_x,
+                    geometry.placement.local_y,
+                    geometry.placement.root_mode
+                )
+            ),
+            owner_present,
+            owner_visible,
+            animation_pending,
+            workspace_transition,
+            plan.mode.is_dominant(),
+            plan.owner_occludes_underlays,
+            plan.solitary_owner_only,
+            plan.cadence_owner_only,
+            popups,
+            list(&plan.owner_family_roots),
+            list(&plan.allowed_application_roots),
+            list(&plan.allowed_layer_roots),
+            list(&plan.composition_underlay_roots),
+            plan.above_fullscreen_reason
+                .map_or("none", |reason| reason.as_str()),
+        )
+    }
+
     pub(in crate::compositor) fn native_frame_renderable_surfaces(
         &self,
     ) -> Cow<'_, [RenderableSurface]> {
