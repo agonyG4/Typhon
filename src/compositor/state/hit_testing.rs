@@ -1308,7 +1308,7 @@ impl CompositorState {
         })
     }
 
-    fn fullscreen_plan_allows_interaction_root(
+    pub(in crate::compositor) fn fullscreen_plan_allows_interaction_root(
         &self,
         fullscreen_plan: &FullscreenCompositionPlan,
         root_surface_id: u32,

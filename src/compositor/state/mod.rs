@@ -86,6 +86,7 @@ mod tiled_layout;
 mod tiled_resize;
 mod window_actions;
 mod window_close_animation;
+mod csd_border_resize;
 mod window_decoration;
 mod window_exit_physical;
 pub(crate) mod window_exit_retained;

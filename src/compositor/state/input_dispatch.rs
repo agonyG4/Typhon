@@ -913,6 +913,13 @@ impl CompositorState {
         {
             return;
         }
+        if pressed
+            && ordinary_scene_input
+            && let Some(scene_hit) = scene_hit.as_ref()
+            && self.begin_csd_border_resize_for_press(button, scene_hit)
+        {
+            return;
+        }
         if let Some(locked_surface) = self.locked_pointer_input_surface() {
             crate::xwayland::trace::emit("focus_pointer_button", || {
                 crate::xwayland::trace::TraceFields::new()
