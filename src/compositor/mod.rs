@@ -858,6 +858,8 @@ pub struct CompositorState {
     pub(in crate::compositor) window_stacking: Vec<WindowId>,
     pub(in crate::compositor) applied_override_redirect_stack: Option<(XwaylandGeneration, u64)>,
     xwayland_scene_batch: XwaylandSceneBatchState,
+    /// Windows slid to the edges by a click on the bare desktop.
+    pub(in crate::compositor) desktop_reveal: Option<state::desktop_reveal::DesktopReveal>,
     pub(in crate::compositor) backend_commands: Vec<window_backend::WindowBackendCommand>,
     cursor_surface_ids: HashSet<u32>,
     focused_client_cursor: Option<ClientCursorChoice>,

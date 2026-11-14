@@ -481,6 +481,7 @@ impl CompositorState {
         &mut self,
         workspace: WorkspaceId,
     ) -> WorkspaceSwitchOutcome {
+        self.restore_desktop_reveal("workspace-switch");
         let outcome = self.workspace_manager.activate(workspace);
         let previous_workspace = match outcome {
             WorkspaceSwitchOutcome::Changed { previous, .. } => previous,

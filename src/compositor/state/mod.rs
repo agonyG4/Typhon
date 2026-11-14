@@ -88,6 +88,7 @@ mod tiled_resize;
 mod window_actions;
 mod window_close_animation;
 mod csd_border_resize;
+pub(in crate::compositor) mod desktop_reveal;
 mod window_decoration;
 mod window_exit_physical;
 pub(crate) mod window_exit_retained;

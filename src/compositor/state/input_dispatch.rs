@@ -1041,6 +1041,15 @@ impl CompositorState {
                 return;
             }
 
+            if pressed {
+                let pressed_root = target.as_ref().map(|target| {
+                    self.presentation_owner_root_for_surface(compositor_surface_id(
+                        &target.surface,
+                    ))
+                });
+                self.desktop_reveal_on_pointer_press(button, pressed_root);
+            }
+
             if let Some(target) = target.as_ref() {
                 self.ensure_pointer_focus(&target.surface);
                 self.send_pointer_enter_if_needed(target);

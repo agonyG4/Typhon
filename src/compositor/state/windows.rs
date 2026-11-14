@@ -386,6 +386,7 @@ impl CompositorState {
         window_id: WindowId,
         reason: WindowFocusReason,
     ) -> WindowActivationOutcome {
+        self.restore_desktop_reveal("activate");
         self.bring_minimized_window_to_active_workspace(window_id);
         let Some(target_location) = self
             .window(window_id)

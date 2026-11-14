@@ -1107,6 +1107,20 @@ impl CompositorState {
             .collect()
     }
 
+    /// Full logical rectangle of the output that shows `location`.
+    pub(in crate::compositor) fn output_geometry_for_location(
+        &self,
+        location: WorkspaceLocation,
+    ) -> OutputRect {
+        let full = self.output_layout_rect(self.output_for_location(location));
+        OutputRect {
+            x: f64::from(full.x),
+            y: f64::from(full.y),
+            width: f64::from(full.width),
+            height: f64::from(full.height),
+        }
+    }
+
     pub(in crate::compositor) fn usable_output_geometry_for_location(
         &self,
         location: WorkspaceLocation,
