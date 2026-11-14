@@ -1543,6 +1543,19 @@ impl CompositorState {
         if activated {
             sent_states.push(xdg_toplevel::State::Activated);
         }
+        // Hyprland sends all four tiled states to every toplevel (xdg-shell v2+),
+        // floating or not. Clients such as GTK and Firefox then drop their own
+        // rounded corners, border and shadow and leave the frame to the compositor.
+        // Tiled states are not recorded in `latest_states`: re-sends pass through
+        // this function again and append them again.
+        if toplevel.toplevel.version() >= 2 {
+            sent_states.extend_from_slice(&[
+                xdg_toplevel::State::TiledLeft,
+                xdg_toplevel::State::TiledRight,
+                xdg_toplevel::State::TiledTop,
+                xdg_toplevel::State::TiledBottom,
+            ]);
+        }
         if let Err(error) = toplevel
             .toplevel
             .send_event(xdg_toplevel::Event::Configure {

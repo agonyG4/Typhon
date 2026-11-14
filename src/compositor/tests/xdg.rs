@@ -42,6 +42,54 @@ fn assert_pre_map_xdg_mode_configure(mode: crate::compositor::ToplevelMode) {
     assert_eq!(server.state.compliance_metrics.protocol_errors_total, 0);
 }
 
+fn assert_initial_configure_states_for_wm_base_version(wm_base_version: u32) -> RegistryTestState {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let connection = Connection::from_socket(UnixStream::connect(&socket_path).unwrap()).unwrap();
+    let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection).unwrap();
+    let qh = queue.handle();
+    let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+    let wm_base: client_xdg_wm_base::XdgWmBase = globals
+        .bind(&qh, wm_base_version..=wm_base_version, ())
+        .unwrap();
+    let surface = compositor.create_surface(&qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let _toplevel = xdg_surface.get_toplevel(&qh, ());
+    surface.commit();
+    connection.flush().unwrap();
+
+    let mut client_state = RegistryTestState::default();
+    queue.roundtrip(&mut client_state).unwrap();
+    wait_for_server_commands(&commands);
+    queue.roundtrip(&mut client_state).unwrap();
+    assert!(client_state.toplevel_configured);
+
+    let server = stop_controllable_test_server(commands, server_thread);
+    assert_eq!(server.state.compliance_metrics.protocol_errors_total, 0);
+    client_state
+}
+
+#[test]
+fn toplevel_configure_advertises_all_tiled_states_from_xdg_shell_v2() {
+    let state = assert_initial_configure_states_for_wm_base_version(2);
+    assert!(state.toplevel_has_state(client_xdg_toplevel::State::TiledLeft));
+    assert!(state.toplevel_has_state(client_xdg_toplevel::State::TiledRight));
+    assert!(state.toplevel_has_state(client_xdg_toplevel::State::TiledTop));
+    assert!(state.toplevel_has_state(client_xdg_toplevel::State::TiledBottom));
+}
+
+#[test]
+fn toplevel_configure_omits_tiled_states_for_xdg_shell_v1() {
+    let state = assert_initial_configure_states_for_wm_base_version(1);
+    assert!(!state.toplevel_has_state(client_xdg_toplevel::State::TiledLeft));
+    assert!(!state.toplevel_has_state(client_xdg_toplevel::State::TiledRight));
+    assert!(!state.toplevel_has_state(client_xdg_toplevel::State::TiledTop));
+    assert!(!state.toplevel_has_state(client_xdg_toplevel::State::TiledBottom));
+}
+
 #[test]
 fn pre_map_set_fullscreen_advertises_state_without_mode_animation() {
     assert_pre_map_xdg_mode_configure(crate::compositor::ToplevelMode::Fullscreen);
