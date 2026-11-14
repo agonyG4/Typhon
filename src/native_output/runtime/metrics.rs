@@ -634,12 +634,14 @@ impl NativeRuntime {
                     )
                     .is_some(),
             );
-            return Ok(back_off_after_direct_timing_deferral(
+            let requirement = back_off_after_direct_timing_deferral(
                 requirement,
                 self.head.direct_timing_deferred,
                 now_ns,
                 self.head.presentation_timing.mode().refresh_interval_ns(),
-            ));
+            );
+            super::busy_loop::note_wake_requirement(requirement);
+            return Ok(requirement);
         }
 
         let decision = self

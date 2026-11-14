@@ -188,3 +188,34 @@ mod tests {
         assert_eq!(reports, MAX_BUSY_LOOP_REPORTS as usize);
     }
 }
+
+// Last presentation-cycle exit, decision and scheduler wake requirement on
+// the reactor thread, so a busy-loop report names where the cycle stopped.
+thread_local! {
+    static LAST_CYCLE_EXIT_LINE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static LAST_CYCLE_DECISION: std::cell::Cell<Option<oblivion_one::native::scheduler::SchedulerDecision>> =
+        const { std::cell::Cell::new(None) };
+    static LAST_WAKE_REQUIREMENT: std::cell::Cell<Option<super::wake_plan::NativeSchedulerWakeRequirement>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn note_cycle_exit(line: u32) {
+    LAST_CYCLE_EXIT_LINE.with(|cell| cell.set(line));
+}
+
+pub(super) fn note_cycle_decision(decision: oblivion_one::native::scheduler::SchedulerDecision) {
+    LAST_CYCLE_DECISION.with(|cell| cell.set(Some(decision)));
+}
+
+pub(super) fn note_wake_requirement(requirement: super::wake_plan::NativeSchedulerWakeRequirement) {
+    LAST_WAKE_REQUIREMENT.with(|cell| cell.set(Some(requirement)));
+}
+
+pub(super) fn last_cycle_trace() -> String {
+    format!(
+        "cycle_exit_line={} cycle_decision={:?} wake_requirement={:?}",
+        LAST_CYCLE_EXIT_LINE.with(std::cell::Cell::get),
+        LAST_CYCLE_DECISION.with(std::cell::Cell::get),
+        LAST_WAKE_REQUIREMENT.with(std::cell::Cell::get),
+    )
+}

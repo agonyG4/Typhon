@@ -1205,7 +1205,7 @@ impl NativeRuntime {
             )?
             else {
                 *queued_redraw_requested = true;
-                return Ok(());
+                { super::busy_loop::note_cycle_exit(line!()); return Ok(()); }
             };
             vrr_cadence.note_cursor_plane_delta_submitted(cursor_pending_since_ns);
             scheduler_decision = decision;
@@ -1221,6 +1221,7 @@ impl NativeRuntime {
             atomic_commit_arbiter.atomic_commit_pending(),
             can_queue_worker_next,
         );
+        super::busy_loop::note_cycle_decision(scheduler_decision);
         if pending_interactive_visual_work {
             server.record_interactive_scheduler_decision();
         }
@@ -1267,7 +1268,7 @@ impl NativeRuntime {
                 .is_err()
                 {
                     *queued_redraw_requested = true;
-                    return Ok(());
+                    { super::busy_loop::note_cycle_exit(line!()); return Ok(()); }
                 }
             }
         }
@@ -1355,16 +1356,16 @@ impl NativeRuntime {
                     presentation_deadline.clear_scheduled_target();
                     *scheduled_presentation_target = None;
                     *queued_redraw_requested = true;
-                    return Ok(());
+                    { super::busy_loop::note_cycle_exit(line!()); return Ok(()); }
                 }
                 super::presentation_ready::ReadySubmissionResult::AdmissionDeferred => {
-                    return Ok(());
+                    { super::busy_loop::note_cycle_exit(line!()); return Ok(()); }
                 }
                 super::presentation_ready::ReadySubmissionResult::VariableRetryRequired => {
                     presentation_deadline.clear_scheduled_target();
                     *scheduled_presentation_target = None;
                     *queued_redraw_requested = true;
-                    return Ok(());
+                    { super::busy_loop::note_cycle_exit(line!()); return Ok(()); }
                 }
             }
         } else if matches!(
@@ -1385,7 +1386,7 @@ impl NativeRuntime {
                     *render_demand_coalesced_count =
                         render_demand_coalesced_count.saturating_add(1);
                 }
-                return Ok(());
+                { super::busy_loop::note_cycle_exit(line!()); return Ok(()); }
             }
             let render_ahead = scheduler_decision == SchedulerDecision::RenderAhead;
             let mut direct_submitted = false;
@@ -1432,7 +1433,7 @@ impl NativeRuntime {
                         presentation_deadline.clear_scheduled_target();
                         frame_pacing.cancel_unsubmitted_render();
                         *queued_redraw_requested = true;
-                        return Ok(());
+                        { super::busy_loop::note_cycle_exit(line!()); return Ok(()); }
                     }
                 };
                 let frozen_cursor = freeze_cursor_assignment_for_render(
@@ -1539,7 +1540,7 @@ impl NativeRuntime {
                             direct_suppressed = note_same_buffer_suppressed(perf);
                             #[rustfmt::skip] reset_after_same_buffer(server, presentation_deadline, scheduled_presentation_target);
                         }
-                        #[rustfmt::skip] DirectScanoutAttempt::TimingDeferred => { super::commit_timing::defer_after_timing(presentation_deadline, scheduled_presentation_target, queued_redraw_requested); *direct_timing_deferred = true; return Ok(()); }
+                        #[rustfmt::skip] DirectScanoutAttempt::TimingDeferred => { super::commit_timing::defer_after_timing(presentation_deadline, scheduled_presentation_target, queued_redraw_requested); *direct_timing_deferred = true; { super::busy_loop::note_cycle_exit(line!()); return Ok(()); } }
                         DirectScanoutAttempt::WorkerQueued {
                             transaction_id,
                             token,
@@ -1904,7 +1905,7 @@ impl NativeRuntime {
                                             presentation_deadline.clear_scheduled_target();
                                             frame_pacing.cancel_unsubmitted_render();
                                             *queued_redraw_requested = true;
-                                            return Ok(());
+                                            { super::busy_loop::note_cycle_exit(line!()); return Ok(()); }
                                         }
                                     };
                                     PreparedCompositedReservation::Fixed {
@@ -2122,7 +2123,7 @@ impl NativeRuntime {
                                 *pending_render_worker_context = Some(context);
                                 *pending_render_worker_outer = Some(outer);
                                 *queued_redraw_requested = false;
-                                return Ok(());
+                                { super::busy_loop::note_cycle_exit(line!()); return Ok(()); }
                             }
                             nonrendered @ (AtomicFrameRenderOutcome::Skipped { .. }
                             | AtomicFrameRenderOutcome::RetryPresentationState {
@@ -2306,7 +2307,7 @@ impl NativeRuntime {
                                         frame_pacing.note_ready_frame(ready_at_ns, false);
                                         frame_scheduler.note_ready_frame(settled_ready_target);
                                         *queued_redraw_requested = true;
-                                        return Ok(());
+                                        { super::busy_loop::note_cycle_exit(line!()); return Ok(()); }
                                     }
                                     #[rustfmt::skip] let validation_base = require_validation_base!(validation_base_context, queued_redraw_requested);
                                     let explicit_outcome = submit_explicit_ready_for_presentation(
@@ -2354,7 +2355,7 @@ impl NativeRuntime {
                                                 server.note_frame_callbacks_deferred_ready(protocol_batch_id);
                                                 frame_pacing.note_ready_frame(monotonic_now_ns()?, false);
                                                 frame_scheduler.note_ready_frame(settled_ready_target);
-                                                return Ok(());
+                                                { super::busy_loop::note_cycle_exit(line!()); return Ok(()); }
                                             }
                                             super::presentation_worker::ExplicitReadySubmissionOutcome::VariableRetryRequired {
                                                 owner: _,
@@ -2366,7 +2367,7 @@ impl NativeRuntime {
                                                     output_render_fence_token,
                                                 )?;
                                                 *queued_redraw_requested = true;
-                                                return Ok(());
+                                                { super::busy_loop::note_cycle_exit(line!()); return Ok(()); }
                                             }
                                     };
                                     // This token is the presentation identity
@@ -2914,6 +2915,7 @@ impl NativeRuntime {
         }
         cycle.record_presentation_result(frame_completed, frame_rendered, frame_submitted);
         self.update_cycle_metrics(cycle, scheduler_decision)?;
+        super::busy_loop::note_cycle_exit(line!());
         Ok(())
     }
 }
