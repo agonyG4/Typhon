@@ -375,6 +375,8 @@ struct AnimationConfigurationSetArgs {
     animate_maximized_window_open: bool,
     #[serde(default)]
     slide_wallpaper: bool,
+    #[serde(default = "default_true")]
+    click_wallpaper_reveals_desktop: bool,
     preset: String,
     speed: f64,
     #[serde(default)]
@@ -1053,6 +1055,7 @@ impl NativeRuntime {
                 enabled: args.enabled,
                 animate_maximized_window_open: args.animate_maximized_window_open,
                 slide_wallpaper: args.slide_wallpaper,
+                click_wallpaper_reveals_desktop: args.click_wallpaper_reveals_desktop,
                 preset: args.preset,
                 speed: args.speed,
                 overrides: args.overrides,
@@ -3193,6 +3196,7 @@ mod tests {
             enabled: args.enabled,
             animate_maximized_window_open: args.animate_maximized_window_open,
             slide_wallpaper: args.slide_wallpaper,
+            click_wallpaper_reveals_desktop: args.click_wallpaper_reveals_desktop,
             preset: args.preset,
             speed: args.speed,
             overrides: args.overrides,

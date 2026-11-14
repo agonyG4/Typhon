@@ -24,6 +24,7 @@ pub(crate) const KEY_S: u16 = 31;
 pub(crate) const KEY_LEFTCTRL: u16 = 29;
 pub(crate) const KEY_F: u16 = 33;
 pub(crate) const KEY_V: u16 = 47;
+pub(crate) const KEY_D: u16 = 32;
 pub(crate) const KEY_LEFTSHIFT: u16 = 42;
 #[cfg(test)]
 pub(crate) const KEY_CAPSLOCK: u16 = 58;
@@ -262,6 +263,7 @@ pub(crate) enum NativeWindowAction {
     CloseActiveWindow,
     ToggleFullscreen,
     ToggleFocusedWindowLayout,
+    ToggleDesktopReveal,
     SwitchWorkspace(WorkspaceId),
     MoveFocusedWindowToWorkspace(WorkspaceId),
     ToggleSpecialWorkspace(SpecialWorkspaceId),

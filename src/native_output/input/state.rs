@@ -1360,6 +1360,12 @@ impl NativeInputState {
                     .push(NativeWindowAction::ToggleFocusedWindowLayout);
                 effect.request_visual_redraw();
             }
+            BindingActionDefinition::ToggleDesktopReveal => {
+                effect
+                    .window_actions
+                    .push(NativeWindowAction::ToggleDesktopReveal);
+                effect.request_visual_redraw();
+            }
             BindingActionDefinition::SwitchWorkspace(workspace) => {
                 effect
                     .window_actions

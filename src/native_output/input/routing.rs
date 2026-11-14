@@ -1862,6 +1862,7 @@ pub(crate) fn apply_native_input_effect(
             | BindingActionDefinition::CloseActiveWindow
             | BindingActionDefinition::ToggleFullscreen
             | BindingActionDefinition::ToggleFocusedWindowLayout
+            | BindingActionDefinition::ToggleDesktopReveal
             | BindingActionDefinition::SwitchWorkspace(_)
             | BindingActionDefinition::MoveFocusedWindowToWorkspace(_)
             | BindingActionDefinition::ToggleSpecialWorkspace(_)
@@ -2441,6 +2442,7 @@ pub(crate) fn apply_native_window_action(
         NativeWindowAction::CloseActiveWindow => server.close_focused_window(),
         NativeWindowAction::ToggleFullscreen => server.toggle_fullscreen_focused_window(),
         NativeWindowAction::ToggleFocusedWindowLayout => server.toggle_focused_window_layout(),
+        NativeWindowAction::ToggleDesktopReveal => server.toggle_desktop_reveal(),
         NativeWindowAction::SwitchWorkspace(workspace) => {
             server.switch_workspace_leaving_special(workspace)
         }

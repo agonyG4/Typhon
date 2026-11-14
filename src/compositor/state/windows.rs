@@ -337,6 +337,11 @@ impl CompositorState {
         window_id: WindowId,
         reason: WindowFocusReason,
     ) -> WindowFocusOutcome {
+        // Hovering a revealed window's sliver must not bring the windows back;
+        // a new window, a restore or a shell activation does, like macOS.
+        if !matches!(reason, WindowFocusReason::PointerEnter) {
+            self.restore_desktop_reveal(reason.label());
+        }
         if matches!(reason, WindowFocusReason::InitialMap) && !self.map_focus_allowed() {
             return WindowFocusOutcome::Unavailable;
         }

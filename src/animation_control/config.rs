@@ -26,6 +26,7 @@ pub struct AnimationConfiguration {
     /// The wallpaper moves with each workspace during a slide, like KWin's
     /// "Slide desktop background".
     pub slide_wallpaper: bool,
+    pub click_wallpaper_reveals_desktop: bool,
     pub preset: AnimationPreset,
     pub speed: f64,
     pub overrides: BTreeMap<AnimationSlot, AnimationEffect>,
@@ -38,6 +39,7 @@ impl Default for AnimationConfiguration {
             enabled: true,
             animate_maximized_window_open: true,
             slide_wallpaper: false,
+            click_wallpaper_reveals_desktop: true,
             preset: AnimationPreset::Astrea,
             speed: 1.0,
             overrides: BTreeMap::new(),
@@ -113,6 +115,7 @@ impl AnimationConfiguration {
             enabled: self.enabled,
             animate_maximized_window_open: self.animate_maximized_window_open,
             slide_wallpaper: self.slide_wallpaper,
+            click_wallpaper_reveals_desktop: self.click_wallpaper_reveals_desktop,
             preset: self.preset.id().to_string(),
             speed: self.speed,
             overrides: self
@@ -161,6 +164,7 @@ impl AnimationConfiguration {
             enabled: document.enabled,
             animate_maximized_window_open: document.animate_maximized_window_open,
             slide_wallpaper: document.slide_wallpaper,
+            click_wallpaper_reveals_desktop: document.click_wallpaper_reveals_desktop,
             preset,
             speed: document.speed,
             overrides,
@@ -180,6 +184,8 @@ pub struct AnimationConfigurationDocument {
     pub animate_maximized_window_open: bool,
     #[serde(default)]
     pub slide_wallpaper: bool,
+    #[serde(default = "default_true")]
+    pub click_wallpaper_reveals_desktop: bool,
     pub preset: String,
     pub speed: f64,
     #[serde(default)]

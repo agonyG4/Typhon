@@ -1950,6 +1950,17 @@ impl OwnCompositorServer {
             .move_focused_window_to_or_from_special_workspace(id)
     }
 
+    /// Show Desktop: slides the active workspace's windows to the screen
+    /// edges, or back when they are already there.
+    pub fn toggle_desktop_reveal(&mut self) -> bool {
+        let changed = self.state.toggle_desktop_reveal();
+        if changed {
+            self.publish_astrea_toplevel_updates();
+            let _ = self.flush_wayland_clients();
+        }
+        changed
+    }
+
     pub fn toggle_focused_window_layout(&mut self) -> bool {
         let changed = self.state.toggle_focused_window_layout();
         if changed {
