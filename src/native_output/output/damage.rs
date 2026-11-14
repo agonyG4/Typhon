@@ -371,6 +371,11 @@ pub(crate) struct NativeSceneSnapshot {
     /// Footprints of the compositor-drawn window shadows, which reach outside
     /// every surface and decoration bound.
     pub(crate) shadows: Vec<NativeShadowSnapshot>,
+    /// A maximize/fullscreen transition draws client content at its natural
+    /// scale inside the animated box (`content_uv_extent`). Its blur, shadow
+    /// and crop footprints change in ways the per-surface comparison misses,
+    /// so these frames, and the first frame after them, repaint the output.
+    pub(crate) natural_scale_presentation: bool,
 }
 
 /// Output area one window's drop shadow can touch, plus its focus state
@@ -469,6 +474,9 @@ impl NativeSceneSnapshot {
         #[cfg(test)]
         note_native_snapshot_build();
         let elements = render_scene_elements_for_surfaces(surfaces, 1.0);
+        let natural_scale_presentation = surfaces
+            .iter()
+            .any(|surface| surface.content_uv_extent.is_some());
         let visual_root_by_surface_id = {
             #[cfg(test)]
             note_native_snapshot_visual_group_build();
@@ -558,6 +566,7 @@ impl NativeSceneSnapshot {
             visibility_signature: 0,
             surface_order_signature,
             shadows: Vec::new(),
+            natural_scale_presentation,
         }
     }
 
@@ -1192,6 +1201,8 @@ pub(crate) fn native_output_damage_for_scene_snapshots(
     // explicit conservative global invalidations.
     if previous.external_overlay_surface_ids != current.external_overlay_surface_ids
         || previous.visibility_signature != current.visibility_signature
+        || previous.natural_scale_presentation
+        || current.natural_scale_presentation
     {
         return NativeOutputDamage::full_output(width, height);
     }

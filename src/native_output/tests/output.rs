@@ -197,6 +197,30 @@ fn native_damage_covers_old_and_new_window_shadow_footprints() {
 }
 
 #[test]
+fn native_damage_repaints_output_around_natural_scale_presentation() {
+    let snapshot = |natural_scale_presentation| NativeSceneSnapshot {
+        natural_scale_presentation,
+        ..Default::default()
+    };
+    let damage = |previous, current| {
+        native_output_damage_for_scene_snapshots(
+            200,
+            120,
+            &snapshot(previous),
+            &snapshot(current),
+            NativeCursorDamageBounds::default(),
+        )
+    };
+    let full = NativeOutputDamage::full_output(200, 120);
+    // During the transition, and on the first frame after it, the buffer
+    // still holds natural-scale content placed by an older frame.
+    assert_eq!(damage(false, true), full);
+    assert_eq!(damage(true, true), full);
+    assert_eq!(damage(true, false), full);
+    assert!(damage(false, false).rects.is_empty());
+}
+
+#[test]
 fn direct_plane_validation_key_changes_for_modifier_and_generation() {
     let first = DirectPlaneValidationKey {
         output_id: oblivion_one::core::OutputId::from_raw(1).expect("nonzero output id"),

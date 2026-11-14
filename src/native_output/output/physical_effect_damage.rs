@@ -160,6 +160,8 @@ pub(crate) fn expand_ordered_backdrop_content_damage(
         || previous.popup_surface_ids != current.popup_surface_ids
         || previous.external_overlay_surface_ids != current.external_overlay_surface_ids
         || previous.visibility_signature != current.visibility_signature
+        || previous.natural_scale_presentation
+        || current.natural_scale_presentation
         || previous.surfaces.len() != current.surfaces.len()
         || previous
             .surfaces
