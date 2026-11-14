@@ -374,7 +374,7 @@ impl NativeRuntime {
             last_software_cursor_damage: None,
             last_client_cursor_path: None,
             render_demand_coalesced_count: 0,
-            direct_timing_deferred: false,
+            direct_render_deferred: false,
             frame_index: 0,
             mismatched_pageflip_events: 0,
             stale_pageflip_events: 0,

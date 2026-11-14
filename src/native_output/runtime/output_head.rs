@@ -98,7 +98,7 @@ pub(crate) struct OutputHead {
     pub(super) render_demand_coalesced_count: u64,
     /// The last cycle's direct-scanout attempt deferred on timing or a
     /// pending fence; the wake plan backs off instead of spinning.
-    pub(super) direct_timing_deferred: bool,
+    pub(super) direct_render_deferred: bool,
     pub(super) frame_index: u64,
     pub(super) mismatched_pageflip_events: u64,
     pub(super) stale_pageflip_events: u64,

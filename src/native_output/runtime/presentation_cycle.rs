@@ -334,7 +334,7 @@ impl NativeRuntime {
                     last_software_cursor_damage,
                     last_client_cursor_path,
                     render_demand_coalesced_count,
-                    direct_timing_deferred,
+                    direct_render_deferred,
                     frame_index,
                     mismatched_pageflip_events: _,
                     stale_pageflip_events: _,
@@ -850,7 +850,7 @@ impl NativeRuntime {
             frame_pacing.note_o1_credit2_drain();
             frame_pacing.note_o1_credit2_refill_suppressed_while_draining();
         }
-        *direct_timing_deferred = false;
+        *direct_render_deferred = false;
         let mut scheduler_decision = if explicit_output {
             let decision = frame_scheduler.decision_with_pipeline_diagnostics(
                 ExplicitAtomicSchedulerContext {
@@ -1119,7 +1119,16 @@ impl NativeRuntime {
             frame_scheduler.note_immediate_completion();
             scheduler_decision = SchedulerDecision::Idle;
         }
+        let decision_before_direct_suppression = scheduler_decision;
         suppress_direct_render_ahead(presentation_path, &mut scheduler_decision, scanout, perf);
+        // IdleDirect turns Render into WaitForPageFlip with no flip pending:
+        // it waits for the client's next buffer. Tell the wake plan, which
+        // otherwise keeps requesting Render immediately and spins.
+        if presentation_path == NativePresentationPath::IdleDirect
+            && scheduler_decision != decision_before_direct_suppression
+        {
+            *direct_render_deferred = true;
+        }
         if let Some((direct_phase, suppressed_decision)) =
             suppress_composited_render_while_direct_pending(
                 atomic_commit_arbiter,
@@ -1540,7 +1549,7 @@ impl NativeRuntime {
                             direct_suppressed = note_same_buffer_suppressed(perf);
                             #[rustfmt::skip] reset_after_same_buffer(server, presentation_deadline, scheduled_presentation_target);
                         }
-                        #[rustfmt::skip] DirectScanoutAttempt::TimingDeferred => { super::commit_timing::defer_after_timing(presentation_deadline, scheduled_presentation_target, queued_redraw_requested); *direct_timing_deferred = true; { super::busy_loop::note_cycle_exit(line!()); return Ok(()); } }
+                        #[rustfmt::skip] DirectScanoutAttempt::TimingDeferred => { super::commit_timing::defer_after_timing(presentation_deadline, scheduled_presentation_target, queued_redraw_requested); *direct_render_deferred = true; { super::busy_loop::note_cycle_exit(line!()); return Ok(()); } }
                         DirectScanoutAttempt::WorkerQueued {
                             transaction_id,
                             token,

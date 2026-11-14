@@ -473,23 +473,24 @@ fn defer_render_to_external_owner(
     }
 }
 
-/// A direct-scanout attempt that deferred on timing or on the client's
-/// acquire fence leaves the frame scheduler asking for Render, yet the next
-/// cycle defers again until that fence or target clears. Polling it every
-/// cycle spun the reactor for a whole game frame (Cyberpunk on direct
-/// scanout: 300 cycles per ~16 ms, nothing else blocked). Back off to a
-/// fraction of a refresh instead; fd readiness (acquire fence, KMS, clients)
-/// still wakes the reactor at once.
-fn back_off_after_direct_timing_deferral(
+/// The cycle declined a Render the frame scheduler still asks for, because
+/// the direct-scanout path is waiting on the client: an attempt deferred on
+/// timing or its acquire fence, or IdleDirect (the scanned-out buffer is
+/// current and the cycle waits for the client's next one). Requesting Render
+/// immediately again spun the reactor until the client committed: Cyberpunk
+/// on direct scanout made 300-cycle busy loops every game frame. Back off to
+/// a deadline instead; client commits, acquire fences and KMS events still
+/// wake the reactor at once.
+fn back_off_after_direct_render_deferral(
     requirement: NativeSchedulerWakeRequirement,
-    direct_timing_deferred: bool,
+    direct_render_deferred: bool,
     now_ns: u64,
     refresh_interval_ns: u64,
 ) -> NativeSchedulerWakeRequirement {
     match requirement {
         NativeSchedulerWakeRequirement::ImmediatePresentation {
             action: SchedulerDecision::Render | SchedulerDecision::RenderAhead,
-        } if direct_timing_deferred => {
+        } if direct_render_deferred => {
             NativeSchedulerWakeRequirement::Deadline(NativeDeadline {
                 owner: NativeDeadlineOwner::FrameScheduler,
                 at_ns: now_ns.saturating_add(direct_deferral_backoff_ns(refresh_interval_ns)),
@@ -499,9 +500,10 @@ fn back_off_after_direct_timing_deferral(
     }
 }
 
+/// One refresh: an idle direct buffer can wait for its client indefinitely
+/// (a paused game), so the fallback poll stays at refresh rate, not faster.
 const fn direct_deferral_backoff_ns(refresh_interval_ns: u64) -> u64 {
-    let quarter = refresh_interval_ns / 4;
-    if quarter < 500_000 { 500_000 } else { quarter }
+    if refresh_interval_ns < 1_000_000 { 1_000_000 } else { refresh_interval_ns }
 }
 
 #[cfg(test)]
@@ -521,29 +523,29 @@ mod defer_render_to_external_owner_tests {
     }
 
     #[test]
-    fn direct_timing_deferral_backs_off_instead_of_spinning() {
+    fn direct_render_deferral_backs_off_instead_of_spinning() {
         let render = NativeSchedulerWakeRequirement::ImmediatePresentation {
             action: SchedulerDecision::Render,
         };
         assert_eq!(
-            back_off_after_direct_timing_deferral(render, true, 1_000, 6_060_606),
+            back_off_after_direct_render_deferral(render, true, 1_000, 6_060_606),
             NativeSchedulerWakeRequirement::Deadline(NativeDeadline {
                 owner: NativeDeadlineOwner::FrameScheduler,
-                at_ns: 1_000 + 1_515_151,
+                at_ns: 1_000 + 6_060_606,
             })
         );
         assert_eq!(
-            back_off_after_direct_timing_deferral(render, false, 1_000, 6_060_606),
+            back_off_after_direct_render_deferral(render, false, 1_000, 6_060_606),
             render
         );
         let submit = NativeSchedulerWakeRequirement::ImmediatePresentation {
             action: SchedulerDecision::SubmitReady,
         };
         assert_eq!(
-            back_off_after_direct_timing_deferral(submit, true, 1_000, 6_060_606),
+            back_off_after_direct_render_deferral(submit, true, 1_000, 6_060_606),
             submit
         );
-        assert_eq!(direct_deferral_backoff_ns(1_000_000), 500_000);
+        assert_eq!(direct_deferral_backoff_ns(400_000), 1_000_000);
     }
 
     #[test]
@@ -634,9 +636,9 @@ impl NativeRuntime {
                     )
                     .is_some(),
             );
-            let requirement = back_off_after_direct_timing_deferral(
+            let requirement = back_off_after_direct_render_deferral(
                 requirement,
-                self.head.direct_timing_deferred,
+                self.head.direct_render_deferred,
                 now_ns,
                 self.head.presentation_timing.mode().refresh_interval_ns(),
             );
