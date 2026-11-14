@@ -125,6 +125,47 @@ impl CompositorState {
         None
     }
 
+    /// Shape of the compositor-drawn resize cursor: an active interaction wins
+    /// over a border hover, and a hover wins over the client's own cursor.
+    pub(in crate::compositor) fn compositor_cursor_override_shape(
+        &self,
+    ) -> Option<InteractionCursorShape> {
+        self.interaction_cursor_override
+            .map(|override_state| override_state.shape)
+            .or(self.border_resize_hover_cursor)
+    }
+
+    /// Tracks the resize cursor for a pointer resting on a client-decorated
+    /// border band. Hover is only shown while no interaction, pointer grab,
+    /// pointer constraint or button is active, so a drag or lock keeps its own cursor.
+    pub(in crate::compositor) fn update_border_resize_hover_for_scene_hit(
+        &mut self,
+        hit: &PointerSceneHit,
+    ) {
+        let idle = self.window_interaction.is_none()
+            && self.interaction_cursor_override.is_none()
+            && self.held_pointer_buttons.is_empty()
+            && self.active_locked_pointer_binding().is_none()
+            && self.active_confined_pointer_binding().is_none()
+            && !self.has_pending_locked_pointer_reveal();
+        let next = if idle {
+            let (x, y) = (self.last_pointer_x, self.last_pointer_y);
+            self.csd_border_resize_hit_at(x, y, hit).map(|border| {
+                InteractionCursorShape::for_window_interaction(WindowInteractionKind::Resize(
+                    border.edges,
+                ))
+            })
+        } else {
+            None
+        };
+        if next == self.border_resize_hover_cursor {
+            return;
+        }
+        self.border_resize_hover_cursor = next;
+        self.advance_render_generation(RenderGenerationCause::CursorState);
+        self.sync_cursor_visibility_request();
+    }
+
     fn csd_border_resize_hit_for_root(
         &mut self,
         root_surface_id: u32,
@@ -192,7 +233,45 @@ impl CompositorState {
 #[cfg(test)]
 mod tests {
     use super::csd_border_resize_edges;
-    use crate::compositor::ResizeEdges;
+    use crate::compositor::interaction::{InteractionCursorOverride, InteractionCursorShape};
+    use super::super::hit_testing::PointerSceneHit;
+    use crate::compositor::{CompositorState, ResizeEdges};
+
+    #[test]
+    fn border_hover_cursor_yields_to_interaction_and_shows_when_idle() {
+        let mut state = CompositorState {
+            border_resize_hover_cursor: Some(InteractionCursorShape::ResizeHorizontal),
+            ..Default::default()
+        };
+        assert_eq!(
+            state.compositor_cursor_override_shape(),
+            Some(InteractionCursorShape::ResizeHorizontal)
+        );
+        assert!(state.interaction_cursor_override_active());
+        assert_eq!(
+            state.compositor_cursor_shape(),
+            crate::cursor_theme::CompositorCursorShape::ResizeHorizontal
+        );
+
+        state.interaction_cursor_override = Some(InteractionCursorOverride {
+            shape: InteractionCursorShape::Move,
+        });
+        assert_eq!(
+            state.compositor_cursor_override_shape(),
+            Some(InteractionCursorShape::Move)
+        );
+    }
+
+    #[test]
+    fn border_hover_is_cleared_without_a_border_under_the_pointer() {
+        let mut state = CompositorState {
+            border_resize_hover_cursor: Some(InteractionCursorShape::ResizeVertical),
+            ..Default::default()
+        };
+        state.update_border_resize_hover_for_scene_hit(&PointerSceneHit::None);
+        assert_eq!(state.border_resize_hover_cursor, None);
+        assert!(!state.interaction_cursor_override_active());
+    }
 
     const RECT: (f64, f64, f64, f64) = (0.0, 0.0, 300.0, 200.0);
 

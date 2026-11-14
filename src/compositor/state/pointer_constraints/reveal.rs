@@ -16,7 +16,6 @@ impl CompositorState {
             .clear_cursor_reveal_authority_if(completed);
     }
 
-    #[cfg(test)]
     pub(in crate::compositor) fn has_pending_locked_pointer_reveal(&self) -> bool {
         self.pointer_constraint_runtime.has_pending_locked_reveal()
     }

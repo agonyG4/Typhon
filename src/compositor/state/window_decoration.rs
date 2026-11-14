@@ -806,6 +806,7 @@ impl super::super::CompositorState {
     pub(in crate::compositor) fn update_decoration_hover(&mut self) {
         let hit = self.pointer_scene_hit_at(self.last_pointer_x, self.last_pointer_y);
         self.update_decoration_hover_for_scene_hit(&hit);
+        self.update_border_resize_hover_for_scene_hit(&hit);
     }
 
     pub(in crate::compositor) fn update_decoration_hover_for_scene_hit(

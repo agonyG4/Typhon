@@ -25,7 +25,7 @@ impl CompositorState {
 
     pub(in crate::compositor) fn sync_cursor_visibility_request(&mut self) {
         self.refresh_presentation_feedback_eligibility();
-        let desired_visible = self.interaction_cursor_override.is_some()
+        let desired_visible = self.compositor_cursor_override_shape().is_some()
             || self.wayland_pointer_dnd_session_active()
             || self.cursor_visibility.theme_fallback_visible();
         if self.cursor_visibility.visible == desired_visible {

@@ -1420,16 +1420,13 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn interaction_cursor_override_active(&self) -> bool {
-        self.interaction_cursor_override.is_some()
+        self.compositor_cursor_override_shape().is_some()
     }
 
     pub(in crate::compositor) fn compositor_cursor_shape(
         &self,
     ) -> crate::cursor_theme::CompositorCursorShape {
-        match self
-            .interaction_cursor_override
-            .map(|override_state| override_state.shape)
-        {
+        match self.compositor_cursor_override_shape() {
             None => crate::cursor_theme::CompositorCursorShape::Pointer,
             Some(InteractionCursorShape::Move) => crate::cursor_theme::CompositorCursorShape::Move,
             Some(InteractionCursorShape::ResizeHorizontal) => {

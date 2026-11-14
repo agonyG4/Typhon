@@ -570,7 +570,7 @@ impl CompositorState {
     pub(in crate::compositor) fn client_cursor_render_state(
         &self,
     ) -> Option<ClientCursorRenderState<'_>> {
-        if self.interaction_cursor_override.is_some() {
+        if self.compositor_cursor_override_shape().is_some() {
             return None;
         }
         if self.cursor_visibility.client_hidden_pointer.is_some() {
@@ -1044,7 +1044,7 @@ impl CompositorState {
     fn update_pointer_position_state(&mut self, x: f64, y: f64) {
         let changed = self.last_pointer_x != x || self.last_pointer_y != y;
         let moves_visible_cursor = changed
-            && (self.interaction_cursor_override.is_some()
+            && (self.compositor_cursor_override_shape().is_some()
                 || self.wayland_pointer_dnd_session_active()
                 || self.client_cursor_render_state().is_some());
         self.last_pointer_x = x;
@@ -1090,7 +1090,7 @@ impl CompositorState {
     ) -> bool {
         let changed = self.last_pointer_x != x || self.last_pointer_y != y;
         let moves_visible_cursor = changed
-            && (self.interaction_cursor_override.is_some()
+            && (self.compositor_cursor_override_shape().is_some()
                 || self.wayland_pointer_dnd_session_active()
                 || self.client_cursor_render_state().is_some());
         self.update_pointer_position(x, y);
@@ -1113,7 +1113,7 @@ impl CompositorState {
             .saturating_add(1);
         let changed = self.last_pointer_x != x || self.last_pointer_y != y;
         let moves_visible_cursor = changed
-            && (self.interaction_cursor_override.is_some()
+            && (self.compositor_cursor_override_shape().is_some()
                 || self.wayland_pointer_dnd_session_active()
                 || self.client_cursor_render_state().is_some());
         self.update_pointer_position_state(x, y);

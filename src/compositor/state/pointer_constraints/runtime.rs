@@ -154,7 +154,6 @@ impl PointerConstraintRuntimeState {
             .then(|| compositor_surface_id(&constraint.surface))
     }
 
-    #[cfg(test)]
     pub(super) fn has_pending_locked_reveal(&self) -> bool {
         self.pending_locked_pointer_reveal.is_some()
     }
