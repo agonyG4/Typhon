@@ -473,6 +473,37 @@ fn defer_render_to_external_owner(
     }
 }
 
+/// A direct-scanout attempt that deferred on timing or on the client's
+/// acquire fence leaves the frame scheduler asking for Render, yet the next
+/// cycle defers again until that fence or target clears. Polling it every
+/// cycle spun the reactor for a whole game frame (Cyberpunk on direct
+/// scanout: 300 cycles per ~16 ms, nothing else blocked). Back off to a
+/// fraction of a refresh instead; fd readiness (acquire fence, KMS, clients)
+/// still wakes the reactor at once.
+fn back_off_after_direct_timing_deferral(
+    requirement: NativeSchedulerWakeRequirement,
+    direct_timing_deferred: bool,
+    now_ns: u64,
+    refresh_interval_ns: u64,
+) -> NativeSchedulerWakeRequirement {
+    match requirement {
+        NativeSchedulerWakeRequirement::ImmediatePresentation {
+            action: SchedulerDecision::Render | SchedulerDecision::RenderAhead,
+        } if direct_timing_deferred => {
+            NativeSchedulerWakeRequirement::Deadline(NativeDeadline {
+                owner: NativeDeadlineOwner::FrameScheduler,
+                at_ns: now_ns.saturating_add(direct_deferral_backoff_ns(refresh_interval_ns)),
+            })
+        }
+        requirement => requirement,
+    }
+}
+
+const fn direct_deferral_backoff_ns(refresh_interval_ns: u64) -> u64 {
+    let quarter = refresh_interval_ns / 4;
+    if quarter < 500_000 { 500_000 } else { quarter }
+}
+
 #[cfg(test)]
 mod defer_render_to_external_owner_tests {
     use super::*;
@@ -487,6 +518,32 @@ mod defer_render_to_external_owner_tests {
             );
             assert_eq!(defer_render_to_external_owner(immediate, false), immediate);
         }
+    }
+
+    #[test]
+    fn direct_timing_deferral_backs_off_instead_of_spinning() {
+        let render = NativeSchedulerWakeRequirement::ImmediatePresentation {
+            action: SchedulerDecision::Render,
+        };
+        assert_eq!(
+            back_off_after_direct_timing_deferral(render, true, 1_000, 6_060_606),
+            NativeSchedulerWakeRequirement::Deadline(NativeDeadline {
+                owner: NativeDeadlineOwner::FrameScheduler,
+                at_ns: 1_000 + 1_515_151,
+            })
+        );
+        assert_eq!(
+            back_off_after_direct_timing_deferral(render, false, 1_000, 6_060_606),
+            render
+        );
+        let submit = NativeSchedulerWakeRequirement::ImmediatePresentation {
+            action: SchedulerDecision::SubmitReady,
+        };
+        assert_eq!(
+            back_off_after_direct_timing_deferral(submit, true, 1_000, 6_060_606),
+            submit
+        );
+        assert_eq!(direct_deferral_backoff_ns(1_000_000), 500_000);
     }
 
     #[test]
@@ -565,7 +622,7 @@ impl NativeRuntime {
             let scheduler_deadline = (action == decision.action)
                 .then_some(decision.wake_deadline)
                 .flatten();
-            return Ok(defer_render_to_external_owner(
+            let requirement = defer_render_to_external_owner(
                 scheduler_wake_requirement_for_action(
                     action,
                     scheduler_deadline,
@@ -576,6 +633,12 @@ impl NativeRuntime {
                         &self.head.atomic_commit_arbiter,
                     )
                     .is_some(),
+            );
+            return Ok(back_off_after_direct_timing_deferral(
+                requirement,
+                self.head.direct_timing_deferred,
+                now_ns,
+                self.head.presentation_timing.mode().refresh_interval_ns(),
             ));
         }
 

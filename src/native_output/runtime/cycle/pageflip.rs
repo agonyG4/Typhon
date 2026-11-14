@@ -2204,7 +2204,7 @@ impl NativeRuntime {
             wakeup.continuation.bits(),
         ) {
             eprintln!(
-                "typhon wake: event=busy_loop cycles={} duration_ms={} wake=[{}] continuation=[{}] scheduler={:?} render_worker_busy={} render_completion_pending={} render_admission_stopped={} atomic_commit_pending={} direct_in_flight={:?} render_target_available={}",
+                "typhon wake: event=busy_loop cycles={} duration_ms={} wake=[{}] continuation=[{}] scheduler={:?} render_worker_busy={} render_completion_pending={} render_admission_stopped={} atomic_commit_pending={} direct_in_flight={:?} render_target_available={} direct_timing_deferred={}",
                 report.cycles,
                 report.duration_ns / 1_000_000,
                 super::busy_loop::wake_reason_names(report.wake_reasons),
@@ -2218,6 +2218,7 @@ impl NativeRuntime {
                     &self.head.atomic_commit_arbiter
                 ),
                 self.head.scanout.render_target_available(),
+                self.head.direct_timing_deferred,
             );
         }
         let slow_cycle_start_ns = if self.slow_cycle_trace.enabled() {

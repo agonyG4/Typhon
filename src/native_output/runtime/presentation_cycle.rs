@@ -334,6 +334,7 @@ impl NativeRuntime {
                     last_software_cursor_damage,
                     last_client_cursor_path,
                     render_demand_coalesced_count,
+                    direct_timing_deferred,
                     frame_index,
                     mismatched_pageflip_events: _,
                     stale_pageflip_events: _,
@@ -849,6 +850,7 @@ impl NativeRuntime {
             frame_pacing.note_o1_credit2_drain();
             frame_pacing.note_o1_credit2_refill_suppressed_while_draining();
         }
+        *direct_timing_deferred = false;
         let mut scheduler_decision = if explicit_output {
             let decision = frame_scheduler.decision_with_pipeline_diagnostics(
                 ExplicitAtomicSchedulerContext {
@@ -1537,7 +1539,7 @@ impl NativeRuntime {
                             direct_suppressed = note_same_buffer_suppressed(perf);
                             #[rustfmt::skip] reset_after_same_buffer(server, presentation_deadline, scheduled_presentation_target);
                         }
-                        #[rustfmt::skip] DirectScanoutAttempt::TimingDeferred => { super::commit_timing::defer_after_timing(presentation_deadline, scheduled_presentation_target, queued_redraw_requested); return Ok(()); }
+                        #[rustfmt::skip] DirectScanoutAttempt::TimingDeferred => { super::commit_timing::defer_after_timing(presentation_deadline, scheduled_presentation_target, queued_redraw_requested); *direct_timing_deferred = true; return Ok(()); }
                         DirectScanoutAttempt::WorkerQueued {
                             transaction_id,
                             token,
