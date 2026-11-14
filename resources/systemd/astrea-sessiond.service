@@ -1,0 +1,10 @@
+[Unit]
+Description=Astrea session executor for Typhon system actions (media keys, volume, brightness)
+
+[Service]
+ExecStart=%h/GitHub/Typhon/target/release/astrea-sessiond
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=default.target
