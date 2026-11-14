@@ -1031,6 +1031,7 @@ impl NativeRuntime {
             )?;
         }
         self.stage_gpu_screencopy_requests(&mut cycle)?;
+        self.release_superseded_dmabufs_at_last_use();
         let presentation_operation_plan = NativeWorkDomains::classify(
             &cycle.wakeup,
             &self.native_runtime_state(&cycle, monotonic_now_ns()?),
@@ -2328,5 +2329,32 @@ impl NativeRuntime {
             });
         }
         Ok(outcome)
+    }
+}
+
+impl NativeRuntime {
+    /// Superseded client DMA-BUFs go back at their last use. Buffers a KMS
+    /// plane still holds through direct scanout (submitted or presented) keep
+    /// waiting for the flip that replaces them; while a direct commit is still
+    /// queued without a known buffer, or with more than one head, nothing is
+    /// released early.
+    fn release_superseded_dmabufs_at_last_use(&mut self) {
+        // Another head could hold a client buffer on its own plane.
+        if !self.parked_heads.is_empty() {
+            return;
+        }
+        let submitted = self.head.scanout.direct_scanout_submitted_info();
+        let presented = self.head.scanout.direct_scanout_presented_info();
+        if submitted.is_none()
+            && super::presentation_direct::direct_primary_in_flight_phase(
+                &self.head.atomic_commit_arbiter,
+            )
+            .is_some()
+        {
+            return;
+        }
+        let held = [submitted, presented].map(|info| info.map(|(_, buffer_id, _, _)| buffer_id));
+        self.server
+            .release_superseded_dmabufs_at_last_use(|buffer_id| held.contains(&Some(buffer_id)));
     }
 }

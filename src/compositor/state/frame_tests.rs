@@ -1032,6 +1032,82 @@ mod frame_consumption_tests {
     }
 
     #[test]
+    fn superseded_dmabuf_without_in_flight_render_is_released_at_once() {
+        let mut state = CompositorState::default();
+        state.pending_dmabuf_buffer_releases.push(test_dmabuf_release(500));
+
+        assert_eq!(state.release_superseded_dmabufs_at_last_use(|_| false), 1);
+
+        assert!(state.pending_dmabuf_buffer_releases.is_empty());
+        assert_eq!(state.buffer_release_metrics.buffer_releases_completed, 1);
+        assert_eq!(state.buffer_release_metrics.dmabuf_releases_at_last_use, 1);
+    }
+
+    #[test]
+    fn superseded_dmabuf_joins_the_newest_live_batch_not_the_next_one() {
+        let mut state = CompositorState::default();
+        let older = state.take_frame_batch_for_render(510);
+        let newest = state.take_frame_batch_for_render(511);
+        state.pending_dmabuf_buffer_releases.push(test_dmabuf_release(512));
+
+        assert_eq!(state.release_superseded_dmabufs_at_last_use(|_| false), 1);
+
+        assert!(state.pending_dmabuf_buffer_releases.is_empty());
+        assert!(state.frame_batches[&older].dmabuf_releases_to_complete_on_present.is_empty());
+        assert_eq!(
+            test_dmabuf_points(&state.frame_batches[&newest].dmabuf_releases_to_complete_on_present),
+            vec![512]
+        );
+        assert_eq!(state.buffer_release_metrics.buffer_releases_completed, 0);
+    }
+
+    #[test]
+    fn superseded_dmabuf_on_a_scanout_plane_waits_for_the_next_flip() {
+        let mut state = CompositorState::default();
+        let held = test_dmabuf_release_for_buffer(77, 520);
+        let free = test_dmabuf_release_for_buffer(78, 521);
+        state.pending_dmabuf_buffer_releases.push(held);
+        state.pending_dmabuf_buffer_releases.push(free);
+
+        let moved = state.release_superseded_dmabufs_at_last_use(|id| id.get() == 77);
+
+        assert_eq!(moved, 1);
+        assert_eq!(test_dmabuf_points(&state.pending_dmabuf_buffer_releases), vec![520]);
+        assert_eq!(state.buffer_release_metrics.buffer_releases_completed, 1);
+    }
+
+    #[test]
+    fn current_dmabuf_token_is_never_released_early() {
+        let mut state = CompositorState::default();
+        let obligation = test_dmabuf_release(530);
+        state.active_dmabuf_buffers.insert(1, obligation.clone());
+        state.pending_dmabuf_buffer_releases.push(obligation);
+
+        assert_eq!(state.release_superseded_dmabufs_at_last_use(|_| false), 0);
+
+        assert_eq!(test_dmabuf_points(&state.pending_dmabuf_buffer_releases), vec![530]);
+        assert_eq!(state.buffer_release_metrics.buffer_releases_completed, 0);
+    }
+
+    #[test]
+    fn untracked_gpu_work_keeps_the_present_gated_path() {
+        let mut state = CompositorState::default();
+        let lease_id = DmabufGpuReleaseLeaseId::new(NonZeroU64::new(1).unwrap());
+        state.dmabuf_gpu_release_leases.insert(
+            lease_id,
+            DmabufGpuReleaseLease {
+                source_batch_id: None,
+                obligations: Vec::new(),
+            },
+        );
+        state.pending_dmabuf_buffer_releases.push(test_dmabuf_release(540));
+
+        assert_eq!(state.release_superseded_dmabufs_at_last_use(|_| false), 0);
+
+        assert_eq!(test_dmabuf_points(&state.pending_dmabuf_buffer_releases), vec![540]);
+    }
+
+    #[test]
     fn shutdown_deduplicates_active_and_deferred_exact_dmabuf_token() {
         let mut state = CompositorState::default();
         let obligation = test_dmabuf_release(400);

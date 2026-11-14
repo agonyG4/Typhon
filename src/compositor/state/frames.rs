@@ -535,6 +535,73 @@ impl CompositorState {
         })
     }
 
+    /// Moves superseded DMA-BUF releases from "complete when the next frame
+    /// presents" to "complete at the buffer's last use", the model KWin,
+    /// wlroots, Hyprland and gamescope share (a release point held by every
+    /// user of the buffer, fired when the last one lets go).
+    ///
+    /// Waiting for the next frame stalled GPU-bound clients: that frame
+    /// renders behind the client's own GPU work, so a game with a three-image
+    /// swapchain ran out of free images and its presents came in ~44 ms + ~1 ms
+    /// pairs (one of the two frames never reached the screen).
+    ///
+    /// For each pending obligation whose buffer is no longer current:
+    /// - a buffer a scanout plane still holds keeps the old path (the next
+    ///   frame's flip is what takes it off the plane);
+    /// - otherwise, if a frame batch is still live, the newest one is the last
+    ///   render that can sample the buffer, so the release joins that batch;
+    /// - otherwise, with no in-flight GPU lease or retired batch either, no
+    ///   compositor work can still read it and it is released now.
+    pub(in crate::compositor) fn release_superseded_dmabufs_at_last_use(
+        &mut self,
+        scanout_holds: impl Fn(BufferId) -> bool,
+    ) -> usize {
+        if !self.presenting_output_owns_dmabuf_releases()
+            || self.pending_dmabuf_buffer_releases.is_empty()
+        {
+            return 0;
+        }
+        let newest_live_batch = self.frame_batches.keys().max_by_key(|id| id.get()).copied();
+        let gpu_work_untracked =
+            !self.dmabuf_gpu_release_leases.is_empty() || !self.retired_frame_batches.is_empty();
+        if newest_live_batch.is_none() && gpu_work_untracked {
+            return 0;
+        }
+        let pending = std::mem::take(&mut self.pending_dmabuf_buffer_releases);
+        let mut moved = 0;
+        for obligation in pending {
+            if self.dmabuf_release_token_is_active(&obligation)
+                || scanout_holds(obligation.buffer_id)
+            {
+                self.pending_dmabuf_buffer_releases.push(obligation);
+                continue;
+            }
+            moved += 1;
+            match newest_live_batch {
+                Some(batch_id) => self
+                    .frame_batches
+                    .get_mut(&batch_id)
+                    .expect("newest live frame batch exists")
+                    .dmabuf_releases_to_complete_on_present
+                    .push(obligation),
+                None => {
+                    let _ = self.complete_dmabuf_release(
+                        CompositorFrameBatchId::for_shutdown(),
+                        0,
+                        obligation,
+                    );
+                }
+            }
+        }
+        if moved > 0 {
+            self.buffer_release_metrics.dmabuf_releases_at_last_use = self
+                .buffer_release_metrics
+                .dmabuf_releases_at_last_use
+                .saturating_add(moved as u64);
+        }
+        moved
+    }
+
     pub(in crate::compositor) fn pending_dmabuf_release_count(&self) -> usize {
         self.pending_dmabuf_buffer_releases.len() + self.deferred_dmabuf_buffer_releases.len()
     }

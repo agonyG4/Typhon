@@ -76,6 +76,9 @@ pub struct BufferReleaseMetrics {
     pub buffer_release_duplicate_attempts: u64,
     pub dmabuf_release_terminal_revalidated: u64,
     pub dmabuf_release_terminal_requeued_current: u64,
+    /// Superseded DMA-BUFs released at their last use instead of after the
+    /// next frame presents.
+    pub dmabuf_releases_at_last_use: u64,
     pub explicit_release_signal_failures: u64,
     pub explicit_release_signal_retries: u64,
     pub explicit_release_signal_retry_successes: u64,

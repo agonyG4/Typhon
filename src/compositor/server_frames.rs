@@ -598,6 +598,18 @@ impl OwnCompositorServer {
             .transfer_deferred_dmabuf_releases_to_gpu_lease(lease_id)
     }
 
+    /// Releases superseded DMA-BUFs at their last use; `scanout_holds` names
+    /// buffer ids a KMS plane still holds. See
+    /// `CompositorState::release_superseded_dmabufs_at_last_use`.
+    #[doc(hidden)]
+    pub fn release_superseded_dmabufs_at_last_use(
+        &mut self,
+        scanout_holds: impl Fn(u64) -> bool,
+    ) -> usize {
+        self.state
+            .release_superseded_dmabufs_at_last_use(|buffer_id| scanout_holds(buffer_id.get()))
+    }
+
     #[doc(hidden)]
     pub fn transfer_frame_batch_dmabuf_releases_to_gpu_lease(
         &mut self,
