@@ -292,6 +292,8 @@ impl CompositorState {
                     &instance.region,
                     instance.target_bounds,
                 );
+                instance.coverage =
+                    crate::compositor::effects::map_effect_coverage(transform, instance.coverage.as_ref());
                 if let Some(target_bounds) =
                     super::super::effects::map_effect_rect(transform, instance.target_bounds)
                 {

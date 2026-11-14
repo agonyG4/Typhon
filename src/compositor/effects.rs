@@ -1257,6 +1257,38 @@ pub(in crate::compositor) fn map_effect_rect(
     EffectRect::new(left, top, width, height)
 }
 
+/// Maps analytic blur coverage through a presentation transform, like
+/// `map_effect_region` does for the region. The corner radius keeps its
+/// size, as the window corner mask does while a window animates; without
+/// this the rounded coverage stays at the canonical rectangle and clips
+/// the moved blur into a ghost of its final position.
+pub(in crate::compositor) fn map_effect_coverage(
+    transform: crate::presentation_animation::PresentationGroupTransform,
+    coverage: Option<&EffectCoverage>,
+) -> Option<EffectCoverage> {
+    let coverage = coverage?;
+    let mut mapped = coverage.clone();
+    if let Some(rect) = &mut mapped.rounded_rect {
+        let canonical = PresentationRect::new(rect.x, rect.y, rect.width, rect.height)?;
+        let presented = transform.map_rect(canonical)?;
+        rect.x = presented.x();
+        rect.y = presented.y();
+        rect.width = presented.width();
+        rect.height = presented.height();
+        rect.radius = rect.radius.min(rect.width / 2.0).min(rect.height / 2.0);
+    }
+    if let Some(triangle) = &mut mapped.triangle {
+        for point in [&mut triangle.a, &mut triangle.b, &mut triangle.c] {
+            let (x, y) = transform.map_point((point[0], point[1]));
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            *point = [x, y];
+        }
+    }
+    Some(mapped)
+}
+
 pub(in crate::compositor) fn map_effect_region(
     transform: crate::presentation_animation::PresentationGroupTransform,
     region: &EffectRegion,
@@ -1600,6 +1632,37 @@ mod tests {
         let region = EffectRegion::from_rect(EffectRect::new(20, 30, 10, 8).unwrap());
         let mapped = map_effect_region(transform, &region, region.bounding_rect().unwrap());
         assert_eq!(mapped.rects(), &[EffectRect::new(35, 50, 20, 16).unwrap()]);
+    }
+
+    #[test]
+    fn presentation_effect_coverage_follows_group_scale_and_keeps_radius() {
+        let transform = PresentationGroupTransform::new(
+            7,
+            crate::presentation_animation::TransitionId::new(
+                std::num::NonZeroU64::new(5).expect("non-zero transition id"),
+            ),
+            PresentationRect::new(10.0, 20.0, 100.0, 80.0).expect("canonical group"),
+            PresentationRect::new(15.0, 30.0, 200.0, 160.0).expect("presented group"),
+            false,
+        );
+        let coverage = EffectCoverage {
+            rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 80.0,
+                radius: 12.0,
+            }),
+            triangle: None,
+        };
+        let mapped = map_effect_coverage(transform, Some(&coverage))
+            .and_then(|coverage| coverage.rounded_rect)
+            .expect("mapped rounded coverage");
+        assert_eq!(
+            (mapped.x, mapped.y, mapped.width, mapped.height, mapped.radius),
+            (15.0, 30.0, 200.0, 160.0, 12.0)
+        );
+        assert!(map_effect_coverage(transform, None).is_none());
     }
 
     #[test]
