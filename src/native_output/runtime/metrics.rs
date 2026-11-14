@@ -453,6 +453,48 @@ fn xwayland_scene_metric_fields(
     ]
 }
 
+/// A Render/RenderAhead decision cannot be admitted while the render worker
+/// owns the only render slot: the cycle just coalesces the demand. The
+/// worker's completion fd wakes the reactor, so an immediate continuation
+/// here only spins it. With a game saturating the GPU the worker job lasts a
+/// whole refresh and the reactor burned a core in 300-cycle busy loops.
+fn defer_render_to_busy_worker(
+    requirement: NativeSchedulerWakeRequirement,
+    render_worker_busy: bool,
+) -> NativeSchedulerWakeRequirement {
+    match requirement {
+        NativeSchedulerWakeRequirement::ImmediatePresentation {
+            action: SchedulerDecision::Render | SchedulerDecision::RenderAhead,
+        } if render_worker_busy => NativeSchedulerWakeRequirement::None,
+        requirement => requirement,
+    }
+}
+
+#[cfg(test)]
+mod defer_render_to_busy_worker_tests {
+    use super::*;
+
+    #[test]
+    fn busy_worker_owns_the_render_wake() {
+        for action in [SchedulerDecision::Render, SchedulerDecision::RenderAhead] {
+            let immediate = NativeSchedulerWakeRequirement::ImmediatePresentation { action };
+            assert_eq!(
+                defer_render_to_busy_worker(immediate, true),
+                NativeSchedulerWakeRequirement::None
+            );
+            assert_eq!(defer_render_to_busy_worker(immediate, false), immediate);
+        }
+    }
+
+    #[test]
+    fn ready_frame_service_stays_immediate_while_worker_busy() {
+        let submit = NativeSchedulerWakeRequirement::ImmediatePresentation {
+            action: SchedulerDecision::SubmitReady,
+        };
+        assert_eq!(defer_render_to_busy_worker(submit, true), submit);
+    }
+}
+
 impl NativeRuntime {
     pub(super) fn current_scheduler_wake_requirement(
         &mut self,
@@ -520,10 +562,13 @@ impl NativeRuntime {
             let scheduler_deadline = (action == decision.action)
                 .then_some(decision.wake_deadline)
                 .flatten();
-            return Ok(scheduler_wake_requirement_for_action(
-                action,
-                scheduler_deadline,
-                pageflip_timeout_owner,
+            return Ok(defer_render_to_busy_worker(
+                scheduler_wake_requirement_for_action(
+                    action,
+                    scheduler_deadline,
+                    pageflip_timeout_owner,
+                ),
+                self.head.scanout.render_worker_busy(),
             ));
         }
 
