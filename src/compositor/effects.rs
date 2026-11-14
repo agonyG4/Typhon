@@ -398,10 +398,12 @@ impl super::CompositorState {
             // One grouping pass serves every surface below; rebuilding it per
             // surface made this loop quadratic in the scene size.
             let mut groups = None;
-            for (surface, origin) in self
+            let mut elements = None;
+            for (index, (surface, origin)) in self
                 .active_scene_surfaces()
                 .iter()
                 .zip(self.active_scene_surface_origins())
+                .enumerate()
             {
                 let Some(surface_resource) = self.surface_resource_by_id(surface.surface_id) else {
                     continue;
@@ -439,7 +441,7 @@ impl super::CompositorState {
                 } else {
                     self.window_corner_coverage(surface, *origin)
                 };
-                instances.push(ResolvedEffectInstance {
+                let mut instance = ResolvedEffectInstance {
                     composite_opacity: None,
                     id: background_effect_instance_id(surface.surface_id),
                     program: selected_program,
@@ -472,7 +474,21 @@ impl super::CompositorState {
                     scene_order: EffectSceneOrder::for_anchor(EffectAnchor::BeforeSurface(
                         surface.surface_id,
                     )),
-                });
+                };
+                if let Some((dx, dy, clip)) = visual_aperture_effect_placement(
+                    self.active_scene_surfaces(),
+                    &mut elements,
+                    index,
+                    *origin,
+                ) {
+                    super::state::translate_and_clip_effect_instance(
+                        &mut instance,
+                        dx,
+                        dy,
+                        clip,
+                    );
+                }
+                instances.push(instance);
             }
         }
         self.demote_precomputed_backdrops_under_lower_windows(
@@ -533,7 +549,8 @@ impl super::CompositorState {
             selected_background_effect
         {
             let origins = super::surface_origins(surfaces);
-            for (surface, origin) in surfaces.iter().zip(origins.iter()) {
+            let mut elements = None;
+            for (index, (surface, origin)) in surfaces.iter().zip(origins.iter()).enumerate() {
                 let Some(surface_resource) = self.surface_resource_by_id(surface.surface_id) else {
                     continue;
                 };
@@ -570,7 +587,7 @@ impl super::CompositorState {
                 } else {
                     self.window_corner_coverage(surface, *origin)
                 };
-                instances.push(ResolvedEffectInstance {
+                let mut instance = ResolvedEffectInstance {
                     composite_opacity: None,
                     id: background_effect_instance_id(surface.surface_id),
                     program: selected_program,
@@ -598,7 +615,21 @@ impl super::CompositorState {
                     scene_order: EffectSceneOrder::for_anchor(EffectAnchor::BeforeSurface(
                         surface.surface_id,
                     )),
-                });
+                };
+                if let Some((dx, dy, clip)) = visual_aperture_effect_placement(
+                    surfaces,
+                    &mut elements,
+                    index,
+                    *origin,
+                ) {
+                    super::state::translate_and_clip_effect_instance(
+                        &mut instance,
+                        dx,
+                        dy,
+                        clip,
+                    );
+                }
+                instances.push(instance);
             }
             self.demote_precomputed_backdrops_under_lower_windows(
                 surfaces,
@@ -1307,6 +1338,32 @@ pub(in crate::compositor) fn map_effect_region(
             .filter_map(|rect| map_effect_rect(transform, *rect)),
     );
     mapped
+}
+
+/// During an interactive resize a root is drawn at its committed size,
+/// cropped by the preview box (`visual_clip`) and at its render placement.
+/// Its blur is placed and cropped the same way; the committed region alone
+/// leaves a blur aura at the old size around a shrinking window until the
+/// client commits the new one. Returns the offset from the committed origin
+/// to the drawn target and the visible part of the surface.
+fn visual_aperture_effect_placement(
+    surfaces: &[super::RenderableSurface],
+    elements: &mut Option<Vec<super::render::RenderSceneElement>>,
+    index: usize,
+    origin: (i32, i32),
+) -> Option<(i32, i32, EffectRect)> {
+    surfaces.get(index)?.visual_clip.as_ref()?;
+    let element = elements
+        .get_or_insert_with(|| super::render::render_scene_elements_for_surfaces(surfaces, 1.0))
+        .get(index)?;
+    let target = element.target();
+    let visible = element.visible_target();
+    let clip = EffectRect::new(visible.x(), visible.y(), visible.width(), visible.height())?;
+    Some((
+        target.x().saturating_sub(origin.0),
+        target.y().saturating_sub(origin.1),
+        clip,
+    ))
 }
 
 fn background_effect_instance_id(surface_id: u32) -> EffectInstanceId {
@@ -2061,6 +2118,39 @@ mod tests {
             1
         );
         assert_ne!(dimmed.signature, undimmed.signature);
+    }
+
+    #[test]
+    fn resize_preview_crops_window_blur_to_the_visible_surface() {
+        use crate::compositor::render::{SurfaceTargetRect, SurfaceVisualAperture};
+        let origin = (10, 20);
+        let mut surface = test_effect_surface(7);
+        let mut elements = None;
+        // Without a preview box the blur keeps its committed placement.
+        assert_eq!(
+            visual_aperture_effect_placement(std::slice::from_ref(&surface), &mut elements, 0, origin),
+            None
+        );
+        // Shrinking: the 80x40 committed buffer is cropped to a 50x30 box.
+        // An absolute root's aperture is in output space.
+        surface.visual_clip = Some(SurfaceVisualAperture::logical_only(SurfaceTargetRect::new(
+            10, 20, 50, 30,
+        )));
+        let mut elements = None;
+        let (dx, dy, clip) =
+            visual_aperture_effect_placement(std::slice::from_ref(&surface), &mut elements, 0, origin)
+                .expect("preview placement");
+        assert_eq!((dx, dy), (0, 0));
+        assert_eq!(clip, EffectRect::new(10, 20, 50, 30).unwrap());
+        let region = EffectRegion::from_rect(EffectRect::new(10, 20, 80, 40).unwrap());
+        let mut instance = test_effect_instance(
+            EffectInstanceId::new(1).unwrap(),
+            crate::effects::EffectFrameDemand::OnDamage,
+            region,
+        );
+        crate::compositor::state::translate_and_clip_effect_instance(&mut instance, dx, dy, clip);
+        assert_eq!(instance.region.rects(), &[clip]);
+        assert_eq!(instance.target_bounds, clip);
     }
 
     fn test_effect_surface(surface_id: u32) -> crate::compositor::RenderableSurface {

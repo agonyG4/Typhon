@@ -346,16 +346,7 @@ impl CompositorState {
             .then(|| natural_scale_effect_placement(transform))
             .flatten();
         if let Some((dx, dy, clip)) = natural_placement {
-            instance.region =
-                translate_and_clip_effect_region(&instance.region, dx, dy, clip);
-            instance.target_bounds = translate_effect_rect(instance.target_bounds, dx, dy)
-                .and_then(|bounds| bounds.intersect(clip))
-                .unwrap_or(clip);
-            instance.coverage = instance
-                .coverage
-                .as_ref()
-                .and_then(|coverage| coverage.translated(f64::from(dx), f64::from(dy)))
-                .and_then(|coverage| clip_effect_coverage(coverage, clip));
+            translate_and_clip_effect_instance(instance, dx, dy, clip);
         } else {
             instance.region = crate::compositor::effects::map_effect_region(
                 transform,
@@ -375,6 +366,26 @@ impl CompositorState {
         instance.signature =
             instance.signature.wrapping_mul(0x0000_0100_0000_01b3) ^ transform.signature();
     }
+}
+
+/// Moves an effect instance by `(dx, dy)` without scaling it and crops it
+/// to `clip`: the blur of content drawn at its committed size inside a box
+/// (natural-scale presentation, interactive resize preview).
+pub(in crate::compositor) fn translate_and_clip_effect_instance(
+    instance: &mut ResolvedEffectInstance,
+    dx: i32,
+    dy: i32,
+    clip: EffectRect,
+) {
+    instance.region = translate_and_clip_effect_region(&instance.region, dx, dy, clip);
+    instance.target_bounds = translate_effect_rect(instance.target_bounds, dx, dy)
+        .and_then(|bounds| bounds.intersect(clip))
+        .unwrap_or(clip);
+    instance.coverage = instance
+        .coverage
+        .as_ref()
+        .and_then(|coverage| coverage.translated(f64::from(dx), f64::from(dy)))
+        .and_then(|coverage| clip_effect_coverage(coverage, clip));
 }
 
 /// Translation from the canonical window rect to the animated box, and the

@@ -78,6 +78,7 @@ mod surface_topology;
 mod surface_transaction_ownership_tests;
 pub(super) mod surface_transactions;
 pub(in crate::compositor) use surface_topology::SurfaceTopologyState;
+pub(in crate::compositor) use lifecycle_effects::translate_and_clip_effect_instance;
 pub(in crate::compositor) mod special_workspace_presentation;
 mod surface_tree_readiness;
 mod surfaces;
