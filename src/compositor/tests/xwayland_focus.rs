@@ -467,3 +467,34 @@ fn pointer_hit_does_not_move_focus_off_a_window_in_a_mode_transition() {
     };
     assert!(!state.pointer_held_by_mode_transition(&own_hit));
 }
+
+#[test]
+fn visible_special_workspace_blocks_pointer_hits_on_the_regular_workspace_behind() {
+    let mut fixture = stationary_pointer_xwayland_fixture();
+    let (_, second_id) = admit_focus_pair(&mut fixture);
+    let regular_root = fixture.parent_surface_id;
+    let special_root = fixture.popup_surface_id;
+    let special = crate::wm::SpecialWorkspaceId::DEFAULT;
+    fixture.server.state.focused_window_id = Some(second_id);
+    assert!(
+        fixture
+            .server
+            .state
+            .move_focused_window_to_or_from_special_workspace(special)
+    );
+    let allowed = |state: &crate::compositor::CompositorState, root: u32| {
+        let plan = state.fullscreen_composition_plan();
+        state.fullscreen_plan_allows_interaction_root(&plan, root)
+    };
+    assert!(allowed(&fixture.server.state, regular_root));
+
+    fixture.server.state.toggle_special_workspace(special);
+    assert!(
+        !allowed(&fixture.server.state, regular_root),
+        "the regular window behind a shown special workspace takes input"
+    );
+    assert!(allowed(&fixture.server.state, special_root));
+
+    fixture.server.state.toggle_special_workspace(special);
+    assert!(allowed(&fixture.server.state, regular_root));
+}

@@ -906,11 +906,15 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         let targets = exit_parts.targets;
         let mut presentation = exit_parts.presentation;
         merge_workspace_presentation_clips(&mut presentation, &workspace_clips_by_owner_root);
-        merge_special_workspace_opacities(
-            server,
-            &mut presentation,
-            &special_presence_by_owner_root,
-        );
+        // The Hyprland slide travels a full output width and, like Hyprland's
+        // `slide`, keeps the windows opaque; the short drop fades them.
+        if !server.special_workspace_slide_is_opaque() {
+            merge_special_workspace_opacities(
+                server,
+                &mut presentation,
+                &special_presence_by_owner_root,
+            );
+        }
         let mut canonical_surface_ids = exit_parts
             .canonical_surface_ids
             .into_iter()

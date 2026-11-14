@@ -1850,6 +1850,10 @@ impl OwnCompositorServer {
         self.state.special_workspace_slide_translation(presence)
     }
 
+    pub fn special_workspace_slide_is_opaque(&self) -> bool {
+        self.state.special_workspace_slide_is_opaque()
+    }
+
     pub fn retire_special_workspace_presentation_if_rendered(
         &mut self,
         sample: &crate::compositor::SpecialWorkspacePresentationSample,

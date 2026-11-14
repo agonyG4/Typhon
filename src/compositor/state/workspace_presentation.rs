@@ -245,10 +245,11 @@ pub(in crate::compositor) fn sample_slide_motion(
     at: AnimationTime,
 ) -> (f64, f64, bool) {
     let elapsed = at.elapsed_seconds(started_at);
-    // An easing curve keeps its own shape unless a retarget carries
-    // velocity; the Hermite blend only exists to preserve that velocity.
-    let preserve_start_velocity =
-        start_velocity != 0.0 || !matches!(curve, AnimationCurve::Easing { .. });
+    // An easing curve always keeps its own shape: a retarget restarts it from
+    // the current position, as Hyprland does. Carrying the old velocity
+    // through a Hermite blend overshot past the rest position and back, which
+    // read as a jump on rapid toggles. Springs carry velocity naturally.
+    let preserve_start_velocity = !matches!(curve, AnimationCurve::Easing { .. });
     let (position, velocity, settled) = curve.sample_scalar(
         start_position,
         target_position,
@@ -516,7 +517,10 @@ impl crate::compositor::CompositorState {
         roots
     }
 
-    fn regular_workspace_for_presentation_owner(&self, owner_root: u32) -> Option<WorkspaceId> {
+    pub(in crate::compositor) fn regular_workspace_for_presentation_owner(
+        &self,
+        owner_root: u32,
+    ) -> Option<WorkspaceId> {
         let window_id = self.window_id_for_surface(owner_root)?;
         let owner_id = self
             .workspace_owner_window_id(window_id)

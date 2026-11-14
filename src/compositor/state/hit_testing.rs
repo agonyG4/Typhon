@@ -560,8 +560,10 @@ impl CompositorState {
                     cache.pointer_hit_generation == self.pointer_hit_generation
                         && certificate.pointer_hit_generation == self.pointer_hit_generation
                         && certificate.safe_rect.strictly_contains(x, y)
-                        && fullscreen_plan
-                            .allows_interaction_root(certificate.presentation_owner_root_id)
+                        && self.fullscreen_plan_allows_interaction_root(
+                            &fullscreen_plan,
+                            certificate.presentation_owner_root_id,
+                        )
                 })
                 .and_then(|cache| match &cache.hit {
                     PointerSceneHit::Client { target }
@@ -832,7 +834,8 @@ impl CompositorState {
         let winner_group = &groups[winner_group_index];
         let root_surface_id = winner_group.root_surface_id();
         let presentation_owner_root_id = self.presentation_owner_root_for_surface(root_surface_id);
-        if !fullscreen_plan.allows_interaction_root(presentation_owner_root_id) {
+        if !self.fullscreen_plan_allows_interaction_root(fullscreen_plan, presentation_owner_root_id)
+        {
             return Err(PointerCertificateRejection::Unprovable);
         }
         let projection = self
@@ -868,9 +871,7 @@ impl CompositorState {
                 continue;
             };
             if root_surface.surface_id != group_root_id
-                || !fullscreen_plan.allows_interaction_root(
-                    self.presentation_owner_root_for_surface(group_root_id),
-                )
+                || !self.fullscreen_plan_allows_interaction_root(fullscreen_plan, group_root_id)
                 || self.lifecycle_root_restore_suppressed(group_root_id)
             {
                 continue;
@@ -1313,8 +1314,18 @@ impl CompositorState {
         fullscreen_plan: &FullscreenCompositionPlan,
         root_surface_id: u32,
     ) -> bool {
-        fullscreen_plan
-            .allows_interaction_root(self.presentation_owner_root_for_surface(root_surface_id))
+        let owner_root = self.presentation_owner_root_for_surface(root_surface_id);
+        fullscreen_plan.allows_interaction_root(owner_root)
+            && !self.special_workspace_blocks_interaction_owner(owner_root)
+    }
+
+    /// While a special workspace is shown, the regular workspace behind its
+    /// dim takes no pointer input; shell layers stay interactive.
+    fn special_workspace_blocks_interaction_owner(&self, owner_root: u32) -> bool {
+        self.workspace_manager.visible_special_workspace().is_some()
+            && self
+                .regular_workspace_for_presentation_owner(owner_root)
+                .is_some()
     }
 
     pub(in crate::compositor) fn pointer_target_for_surface_at_output(

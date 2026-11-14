@@ -992,10 +992,19 @@ fn special_workspace_visibility_controls_fullscreen_composition() {
     assert_eq!(opened_metrics.fullscreen_allowed_application_roots, 1);
     assert_eq!(opened_metrics.fullscreen_culled_application_roots, 0);
     assert_eq!(opened_metrics.fullscreen_culled_layer_roots, 1);
-    assert_eq!(
+    // The shown special window takes focus; the pointer resting over the
+    // fullscreen window behind the special must not pull focus back to it.
+    assert_ne!(
         capture_configure_serial(&commands),
         configure_serial_before_open
     );
+    {
+        let (reply, receiver) = std::sync::mpsc::channel();
+        commands
+            .send(ServerCommand::CaptureFocusedSurfaceId(reply))
+            .unwrap();
+        assert_eq!(receiver.recv().unwrap(), Some(surface_ids[1]));
+    }
     assert_eq!(
         capture_pointer_input_metrics(&commands).pointer_scene_hit_calls,
         pointer_hits_before_open + 1

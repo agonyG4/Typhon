@@ -330,8 +330,10 @@ fn sourced_drag_retargets_workspace_at_stationary_pointer_without_cancellation()
     wait_for_server_commands(&commands);
     queue.roundtrip(&mut state).unwrap();
     assert_eq!(state.data_source_cancelled_count, 0);
-    assert_eq!(state.data_device_enter_count, enters_before_special);
-    assert_eq!(state.data_device_leave_count, leaves_before_special);
+    // The shown special workspace covers the regular destination, so the
+    // drag leaves it and re-enters once the special closes.
+    assert_eq!(state.data_device_enter_count, enters_before_special + 1);
+    assert_eq!(state.data_device_leave_count, leaves_before_special + 1);
     assert_eq!(
         capture_active_drag_icon_surface(&commands),
         Some(special_icon_surface_id)

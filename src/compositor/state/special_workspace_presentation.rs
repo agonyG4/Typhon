@@ -336,6 +336,11 @@ impl CompositorState {
         }
     }
 
+    /// The Hyprland slide moves windows fully off screen, so it needs no fade.
+    pub(in crate::compositor) fn special_workspace_slide_is_opaque(&self) -> bool {
+        self.special_workspace_effect() == AnimationEffect::SpecialSlideHyprland
+    }
+
     pub(in crate::compositor) fn special_workspace_presentation_active(&self) -> bool {
         self.special_workspace_presentation.is_active()
     }
@@ -585,6 +590,51 @@ mod tests {
             (f64::from(state.output_size.width), 0.0)
         );
         assert_eq!(state.special_workspace_slide_translation(1.0), (0.0, 0.0));
+        assert!(state.special_workspace_slide_is_opaque());
+    }
+
+    #[test]
+    fn only_the_short_drop_fades_special_windows() {
+        let mut state = CompositorState::new(None);
+        enable_special_slide(&mut state);
+        assert!(!state.special_workspace_slide_is_opaque());
+    }
+
+    #[test]
+    fn easing_retarget_restarts_the_curve_without_carrying_velocity() {
+        let curve = crate::animation_control::HYPRLAND_SPECIAL_WORKSPACE_CURVE;
+        let mut presentation = SpecialWorkspacePresentationState::default();
+        let id = crate::wm::SpecialWorkspaceId::DEFAULT;
+        presentation.begin_for_outcome(
+            crate::wm::SpecialWorkspaceToggleOutcome::Opened { id },
+            at_ms(0),
+            curve,
+        );
+        // Close 50 ms into the open, while the expo curve is still fast.
+        let reversed_at = at_ms(50);
+        let presence_at_reverse = presentation
+            .sample_at(reversed_at)
+            .and_then(|sample| sample.presence_of(id))
+            .expect("presence");
+        presentation.begin_for_outcome(
+            crate::wm::SpecialWorkspaceToggleOutcome::Closed { id },
+            reversed_at,
+            curve,
+        );
+        let mut previous = presence_at_reverse;
+        for ms in (55..=400).step_by(5) {
+            let presence = presentation
+                .sample_at(at_ms(ms))
+                .and_then(|sample| sample.presence_of(id))
+                .expect("presence");
+            assert!(
+                presence <= previous + 1e-9,
+                "closing moved back toward shown at {ms} ms: {previous} -> {presence}"
+            );
+            assert!((0.0..=1.0).contains(&presence));
+            previous = presence;
+        }
+        assert_eq!(previous, 0.0);
     }
 
     fn enable_special_slide(state: &mut CompositorState) {

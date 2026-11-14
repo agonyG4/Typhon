@@ -53,7 +53,8 @@ pub(crate) const HYPRLAND_FADE_IN_CURVE: AnimationCurve =
 /// fadeOut: speed 1.5, quick.
 pub(crate) const HYPRLAND_FADE_OUT_CURVE: AnimationCurve =
     AnimationCurve::easing(Duration::from_millis(150), EasingCurve::Quick);
-/// specialWorkspace: speed 3.5, easeOutExpo, slide (horizontal, with fade).
+/// specialWorkspace: speed 3.5, easeOutExpo, slide (horizontal; Hyprland's
+/// plain `slide` pins the workspace alpha at 1, so there is no fade).
 pub(crate) const HYPRLAND_SPECIAL_WORKSPACE_CURVE: AnimationCurve =
     AnimationCurve::easing(Duration::from_millis(350), EasingCurve::EaseOutExpo);
 
