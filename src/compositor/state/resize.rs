@@ -191,6 +191,11 @@ impl CompositorState {
             if snapshot.resizing {
                 self.resize_configure_lead
                     .note_response(surface_id, snapshot.emitted_at.elapsed());
+                if self.resize_configure_lead.awaiting_start_ns.is_some() {
+                    let now_ns = crate::native::event_loop::monotonic_now_ns().unwrap_or_default();
+                    self.resize_configure_lead
+                        .note_lead_outcome(surface_id, now_ns);
+                }
             }
             self.resize_flow_metrics.commits_captured =
                 self.resize_flow_metrics.commits_captured.saturating_add(1);

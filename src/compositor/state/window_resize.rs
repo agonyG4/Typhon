@@ -283,7 +283,8 @@ impl CompositorState {
         let lead_ns = self.resize_configure_lead_ns(target.surface_id)?;
         // A client-led commit is composited when it lands; it has to land
         // before the last composite start that still makes the refresh.
-        let next_refresh_ns = if self.client_led_resize_surface(target.surface_id) {
+        let client_led = self.client_led_resize_surface(target.surface_id);
+        let next_refresh_ns = if client_led {
             self.resize_configure_lead
                 .composite_start_ns(now_ns, next_refresh_ns)
         } else {
@@ -301,6 +302,10 @@ impl CompositorState {
         self.resize_configure_lead.target = None;
         self.resize_configure_lead.sent_for_refresh_ns = next_refresh_ns;
         self.resize_configure_lead.unserviced_admissions = 0;
+        // Only a composite start that the runtime reported can be missed.
+        self.resize_configure_lead.awaiting_start_ns = (client_led
+            && self.resize_configure_lead.composite_lead_ns != 0)
+            .then_some(next_refresh_ns);
         let Some(interaction) = self.window_interaction else {
             return None;
         };

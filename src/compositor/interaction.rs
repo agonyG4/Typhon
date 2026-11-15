@@ -360,6 +360,11 @@ const RESIZE_CONFIGURE_LEAD_MARGIN_NS: u64 = 700_000;
 /// configure at render admission.
 const RESIZE_CONFIGURE_LEAD_MIN_GAIN_NS: u64 = 1_000_000;
 const RESIZE_RESPONSE_SAMPLES: usize = 4;
+/// Extra lead added past the overshoot of a commit that missed the
+/// composite start it was timed for.
+const RESIZE_LEAD_MISS_STEP_NS: u64 = 250_000;
+/// Share of the learned extra lead kept per commit that made its start.
+const RESIZE_LEAD_HIT_DECAY_SHIFT: u32 = 3;
 
 /// 0 = environment not read yet, 1 = lead, 2 = admission.
 static RESIZE_CONFIGURE_TIMING: std::sync::atomic::AtomicU8 =
@@ -442,6 +447,12 @@ pub(super) struct ResizeConfigureLead {
     /// runtime: a client-led resize commit must land this long before the
     /// refresh to make it. Zero until reported.
     pub(super) composite_lead_ns: u64,
+    /// The composite start a client-led lead configure was sent for, until
+    /// the commit answering it arrives.
+    pub(super) awaiting_start_ns: Option<u64>,
+    /// Lead learned on top of the measured response from commits that
+    /// missed their composite start; decays while commits make it.
+    extra_lead_ns: u64,
     response_surface_id: u32,
     response_samples_ns: [u64; RESIZE_RESPONSE_SAMPLES],
     response_sample_count: usize,
@@ -454,6 +465,8 @@ impl ResizeConfigureLead {
         if self.response_surface_id != surface_id {
             self.response_surface_id = surface_id;
             self.response_sample_count = 0;
+            self.extra_lead_ns = 0;
+            self.awaiting_start_ns = None;
         }
         let index = self.response_sample_count % RESIZE_RESPONSE_SAMPLES;
         self.response_samples_ns[index] = u64::try_from(response.as_nanos()).unwrap_or(u64::MAX);
@@ -469,9 +482,41 @@ impl ResizeConfigureLead {
         let known = self.response_sample_count.min(RESIZE_RESPONSE_SAMPLES);
         let slowest = self.response_samples_ns[..known].iter().copied().max()?;
         let lead = slowest.saturating_add(RESIZE_CONFIGURE_LEAD_MARGIN_NS);
-        (self.refresh_ns != 0
-            && lead.saturating_add(RESIZE_CONFIGURE_LEAD_MIN_GAIN_NS) <= self.refresh_ns)
-            .then_some(lead)
+        let max_lead = self
+            .refresh_ns
+            .checked_sub(RESIZE_CONFIGURE_LEAD_MIN_GAIN_NS)?;
+        // The learned extra may push the lead to the whole-refresh limit, but
+        // never past it: a client that measures fast enough keeps its lead.
+        (lead <= max_lead).then(|| lead.saturating_add(self.extra_lead_ns).min(max_lead))
+    }
+
+    /// Records whether the commit answering a client-led lead configure for
+    /// `surface_id` landed (at `now_ns`) before the composite start it was
+    /// sent for. A miss grows the extra lead by its overshoot; a hit lets it
+    /// decay. Response samples alone are blind to this: the commit's own
+    /// dispatch and the timer's wake lateness vary per frame.
+    pub(super) fn note_lead_outcome(&mut self, surface_id: u32, now_ns: u64) {
+        if self.response_surface_id != surface_id {
+            return;
+        }
+        let Some(start_ns) = self.awaiting_start_ns.take() else {
+            return;
+        };
+        if now_ns > start_ns {
+            let cap = self.refresh_ns / 2;
+            self.extra_lead_ns = self
+                .extra_lead_ns
+                .saturating_add(now_ns - start_ns)
+                .saturating_add(RESIZE_LEAD_MISS_STEP_NS)
+                .min(cap);
+        } else {
+            self.extra_lead_ns -= self.extra_lead_ns >> RESIZE_LEAD_HIT_DECAY_SHIFT;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn extra_lead_ns(&self) -> u64 {
+        self.extra_lead_ns
     }
 
     /// When the composite that can still make `next_refresh_ns` (or the
@@ -1131,6 +1176,60 @@ pub(super) fn window_frame_action_for_local_point(
 mod tests {
     use super::*;
     use std::num::NonZeroU64;
+
+    fn measured_lead(response_ns: u64) -> ResizeConfigureLead {
+        let mut lead = ResizeConfigureLead {
+            refresh_ns: 6_000_000,
+            ..ResizeConfigureLead::default()
+        };
+        for _ in 0..2 {
+            lead.note_response(7, std::time::Duration::from_nanos(response_ns));
+        }
+        lead
+    }
+
+    #[test]
+    fn lead_miss_grows_the_lead_by_its_overshoot() {
+        let mut lead = measured_lead(2_000_000);
+        assert_eq!(lead.lead_ns(7), Some(2_700_000));
+        lead.awaiting_start_ns = Some(10_000_000);
+        lead.note_lead_outcome(7, 10_400_000);
+        assert_eq!(lead.extra_lead_ns(), 650_000);
+        assert_eq!(lead.lead_ns(7), Some(3_350_000));
+    }
+
+    #[test]
+    fn lead_hits_decay_the_learned_extra() {
+        let mut lead = measured_lead(2_000_000);
+        lead.awaiting_start_ns = Some(10_000_000);
+        lead.note_lead_outcome(7, 10_550_000);
+        assert_eq!(lead.extra_lead_ns(), 800_000);
+        lead.awaiting_start_ns = Some(16_000_000);
+        lead.note_lead_outcome(7, 15_000_000);
+        assert_eq!(lead.extra_lead_ns(), 700_000);
+        // Without an awaited start nothing is judged.
+        lead.note_lead_outcome(7, 99_000_000);
+        assert_eq!(lead.extra_lead_ns(), 700_000);
+    }
+
+    #[test]
+    fn learned_lead_stops_at_the_whole_refresh_limit() {
+        let mut lead = measured_lead(3_500_000);
+        lead.awaiting_start_ns = Some(10_000_000);
+        lead.note_lead_outcome(7, 20_000_000);
+        assert_eq!(lead.extra_lead_ns(), 3_000_000);
+        assert_eq!(lead.lead_ns(7), Some(5_000_000));
+    }
+
+    #[test]
+    fn a_new_surface_forgets_the_learned_lead() {
+        let mut lead = measured_lead(2_000_000);
+        lead.awaiting_start_ns = Some(10_000_000);
+        lead.note_lead_outcome(7, 11_000_000);
+        lead.note_response(8, std::time::Duration::from_nanos(2_000_000));
+        lead.note_response(8, std::time::Duration::from_nanos(2_000_000));
+        assert_eq!(lead.lead_ns(8), Some(2_700_000));
+    }
 
     #[test]
     fn composite_start_is_the_refresh_without_a_reported_lead() {
