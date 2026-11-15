@@ -383,6 +383,26 @@ impl super::CompositorState {
             .filter(|instance| matches!(instance.anchor, EffectAnchor::ReplaceSurface(_)))
     }
 
+    /// The region-free blur signature of a window resized by its client,
+    /// whose blur then captures the whole output (see
+    /// [`ResolvedEffectInstance::stable_backdrop_signature`]).
+    fn resize_stable_backdrop_signature(
+        &self,
+        root_surface_id: u32,
+        surface_id: u32,
+        program: EffectProgramId,
+        parameter_block: &EffectParameterBlock,
+    ) -> Option<u64> {
+        (self.client_led_resize_root() == Some(root_surface_id)).then(|| {
+            stable_backdrop_effect_signature(
+                surface_id,
+                EffectAnchor::BeforeSurface(surface_id),
+                program,
+                parameter_block,
+            )
+        })
+    }
+
     pub(in crate::compositor) fn resolved_effect_scene(&self) -> ResolvedEffectScene {
         #[cfg(test)]
         RESOLVED_EFFECT_SCENE_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
@@ -447,19 +467,14 @@ impl super::CompositorState {
                 } else {
                     self.window_corner_coverage(surface, *origin)
                 };
-                let stable_backdrop_signature = (self.client_led_resize_root()
-                    == Some(root_surface_id))
-                .then(|| {
-                    stable_backdrop_effect_signature(
-                        surface.surface_id,
-                        EffectAnchor::BeforeSurface(surface.surface_id),
-                        selected_program,
-                        &selected_parameter_block,
-                    )
-                });
                 let mut instance = ResolvedEffectInstance {
                     composite_opacity: None,
-                    stable_backdrop_signature,
+                    stable_backdrop_signature: self.resize_stable_backdrop_signature(
+                        root_surface_id,
+                        surface.surface_id,
+                        selected_program,
+                        &selected_parameter_block,
+                    ),
                     id: background_effect_instance_id(surface.surface_id),
                     program: selected_program,
                     anchor: EffectAnchor::BeforeSurface(surface.surface_id),
@@ -605,7 +620,12 @@ impl super::CompositorState {
                     self.window_corner_coverage(surface, *origin)
                 };
                 let mut instance = ResolvedEffectInstance {
-                    stable_backdrop_signature: None,
+                    stable_backdrop_signature: self.resize_stable_backdrop_signature(
+                        root_surface_id,
+                        surface.surface_id,
+                        selected_program,
+                        &selected_parameter_block,
+                    ),
                     composite_opacity: None,
                     id: background_effect_instance_id(surface.surface_id),
                     program: selected_program,
