@@ -294,24 +294,18 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
 /// the commands differ only in surface pixels and the frame's scene damage,
 /// which covers every changed surface pixel since the last presented frame
 /// (and so since the baseline frame), misses the sampled region.
-/// The damage of the surfaces whose content changed below `draw_end`, when
-/// surface content is the only change there and every such surface has
-/// known damage.
+/// Where the scene below `draw_end` may have changed since the cache
+/// baseline: surface damage for content-only changes, old and new bounds
+/// for anything else.
 fn prefix_surface_damage(
     baseline: Option<&crate::egl_renderer::checkpoint::CheckpointCausalState>,
     current: Option<&crate::egl_renderer::checkpoint::EglCheckpointSceneCausalSnapshot>,
     surface_damage: Option<&rustc_hash::FxHashMap<u32, EffectRegion>>,
     draw_end: usize,
 ) -> Option<EffectRegion> {
-    let (baseline, current, surface_damage) = (baseline?, current?, surface_damage?);
-    let surfaces = baseline
+    baseline?
         .scene
-        .content_changed_surfaces_before(current, draw_end)?;
-    surfaces.iter().try_fold(EffectRegion::empty(), |region, surface_id| {
-        surface_damage
-            .get(surface_id)
-            .map(|damage| region.union(damage))
-    })
+        .prefix_change_damage(current?, draw_end, surface_damage?)
 }
 
 fn scene_damage_misses_unchanged_geometry(

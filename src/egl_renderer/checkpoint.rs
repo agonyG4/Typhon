@@ -224,32 +224,91 @@ impl EglCheckpointSceneCausalSnapshot {
             })
     }
 
-    /// The surfaces whose committed content differs within the first `end`
-    /// commands, when that is the only difference
-    /// ([`Self::only_surface_content_changed_before`]).
-    pub(in crate::egl_renderer) fn content_changed_surfaces_before(
+    /// Where the first `end` commands may draw different pixels in `current`,
+    /// in output pixels. A command whose only change is its surface's
+    /// committed content contributes that surface's damage; any other change
+    /// contributes its previous and current bounds, which hold everything it
+    /// draws. `None` when the commands cannot be paired one to one (count,
+    /// layer or group changed) or a change has no bounded evidence.
+    pub(in crate::egl_renderer) fn prefix_change_damage(
         &self,
         current: &Self,
         end: usize,
-    ) -> Option<Vec<u32>> {
-        if !self.only_surface_content_changed_before(current, end) {
+        surface_damage: &rustc_hash::FxHashMap<u32, oblivion_one::effects::EffectRegion>,
+    ) -> Option<oblivion_one::effects::EffectRegion> {
+        use oblivion_one::effects::{EffectRect, EffectRegion};
+        if self.output_size != current.output_size
+            || self.commands.len() < end
+            || current.commands.len() < end
+        {
             return None;
         }
-        let mut surfaces = Vec::new();
+        let output = EffectRect::new(0, 0, self.output_size.0, self.output_size.1)?;
+        let bounds_rect = |bits: EglCheckpointRectBits| {
+            let [x, y, width, height] = bits.0.map(f32::from_bits);
+            if !(x.is_finite() && y.is_finite() && width.is_finite() && height.is_finite()) {
+                return None;
+            }
+            let left = x.floor().max(0.0);
+            let top = y.floor().max(0.0);
+            let right = (x + width).ceil().min(self.output_size.0 as f32);
+            let bottom = (y + height).ceil().min(self.output_size.1 as f32);
+            Some(
+                (right > left && bottom > top)
+                    .then(|| {
+                        EffectRect::new(
+                            left as i32,
+                            top as i32,
+                            (right - left) as u32,
+                            (bottom - top) as u32,
+                        )
+                    })
+                    .flatten()
+                    .and_then(|rect| rect.intersect(output)),
+            )
+        };
+        let mut damage = EffectRegion::empty();
         for (previous, current) in self.commands[..end].iter().zip(&current.commands[..end]) {
-            if previous.pixel_source == current.pixel_source {
+            if previous.layer != current.layer || previous.visual_group != current.visual_group {
+                return None;
+            }
+            let (Some(previous_source), Some(current_source)) =
+                (previous.pixel_source, current.pixel_source)
+            else {
+                return None;
+            };
+            // A shifted vertex range alone draws the same pixels.
+            let same_drawing = previous.bounds == current.bounds
+                && previous.opaque_regions == current.opaque_regions
+                && previous.presentation_clip == current.presentation_clip
+                && previous.corner_mask == current.corner_mask
+                && previous.shadow_mask == current.shadow_mask
+                && previous.vertex_count == current.vertex_count
+                && previous.sampling == current.sampling
+                && previous.presentation_opacity_bits == current.presentation_opacity_bits
+                && previous.presentation_owner_root == current.presentation_owner_root
+                && previous.vertices == current.vertices;
+            if same_drawing && previous_source == current_source {
                 continue;
             }
-            match current.pixel_source {
-                Some(EglCheckpointPixelSourceIdentity::Surface(signature)) => {
-                    if !surfaces.contains(&signature.surface_id) {
-                        surfaces.push(signature.surface_id);
-                    }
+            let same_placement = match (previous_source, current_source) {
+                (
+                    EglCheckpointPixelSourceIdentity::Surface(previous),
+                    EglCheckpointPixelSourceIdentity::Surface(current),
+                ) => previous.same_placement_as(&current).then_some(current.surface_id),
+                _ => None,
+            };
+            if same_drawing && let Some(surface_id) = same_placement {
+                damage = damage.union(surface_damage.get(&surface_id)?);
+                continue;
+            }
+            for bits in [previous.bounds, current.bounds] {
+                if let Some(rect) = bounds_rect(bits)? {
+                    damage.push(rect);
                 }
-                _ => return None,
             }
         }
-        Some(surfaces)
+        Some(damage)
     }
 
     /// Names the first field that ends the unchanged prefix at `index`, for
@@ -326,4 +385,84 @@ pub(in crate::egl_renderer) struct CheckpointCausalState {
     pub(in crate::egl_renderer) scene: EglCheckpointSceneCausalSnapshot,
     pub(in crate::egl_renderer) effects:
         HashMap<oblivion_one::effects::EffectInstanceId, CheckpointEffectCausalState>,
+}
+
+#[cfg(test)]
+mod prefix_change_damage_tests {
+    use super::*;
+    use oblivion_one::effects::EffectRect;
+
+    fn command(layer: EglDrawLayer, x: f32, y: f32, w: f32, h: f32) -> EglCheckpointCommandCausalSnapshot {
+        EglCheckpointCommandCausalSnapshot {
+            layer,
+            visual_group: None,
+            bounds: EglCheckpointRectBits([x.to_bits(), y.to_bits(), w.to_bits(), h.to_bits()]),
+            opaque_regions: Vec::new(),
+            presentation_clip: None,
+            corner_mask: None,
+            shadow_mask: None,
+            vertex_start: 0,
+            vertex_count: 6,
+            sampling: super::super::geometry::SurfaceSampling::ScaledLinear,
+            presentation_opacity_bits: 1.0_f32.to_bits(),
+            presentation_owner_root: None,
+            vertices: vec![[x.to_bits(), y.to_bits(), w.to_bits(), h.to_bits()]],
+            pixel_source: Some(EglCheckpointPixelSourceIdentity::Layer(layer)),
+        }
+    }
+
+    fn scene(commands: Vec<EglCheckpointCommandCausalSnapshot>) -> EglCheckpointSceneCausalSnapshot {
+        EglCheckpointSceneCausalSnapshot {
+            output_size: (1920, 1080),
+            commands,
+            presentation_visual_group_owners: Default::default(),
+        }
+    }
+
+    const WALLPAPER: EglDrawLayer = EglDrawLayer::SolidRgba(1);
+    const SHADOW: EglDrawLayer = EglDrawLayer::SolidRgba(2);
+
+    #[test]
+    fn a_resized_command_damages_its_old_and_new_bounds_only() {
+        let previous = scene(vec![
+            command(WALLPAPER, 0.0, 0.0, 1920.0, 1080.0),
+            command(SHADOW, 100.0, 100.0, 640.0, 400.0),
+        ]);
+        let current = scene(vec![
+            command(WALLPAPER, 0.0, 0.0, 1920.0, 1080.0),
+            command(SHADOW, 100.0, 100.0, 700.5, 450.0),
+        ]);
+        let damage = previous
+            .prefix_change_damage(&current, 2, &Default::default())
+            .expect("paired commands give bounded damage");
+        assert!(damage.intersects_rect(EffectRect::new(790, 540, 10, 10).unwrap()));
+        assert!(!damage.intersects_rect(EffectRect::new(720, 1000, 480, 68).unwrap()));
+    }
+
+    #[test]
+    fn a_shifted_vertex_range_is_no_change() {
+        let previous = scene(vec![command(WALLPAPER, 0.0, 0.0, 1920.0, 1080.0)]);
+        let mut moved = command(WALLPAPER, 0.0, 0.0, 1920.0, 1080.0);
+        moved.vertex_start = 42;
+        let damage = previous
+            .prefix_change_damage(&scene(vec![moved]), 1, &Default::default())
+            .unwrap();
+        assert!(damage.is_empty());
+    }
+
+    #[test]
+    fn unpaired_commands_have_no_bounded_damage() {
+        let previous = scene(vec![command(WALLPAPER, 0.0, 0.0, 1920.0, 1080.0)]);
+        let swapped = scene(vec![command(SHADOW, 0.0, 0.0, 1920.0, 1080.0)]);
+        assert!(
+            previous
+                .prefix_change_damage(&swapped, 1, &Default::default())
+                .is_none()
+        );
+        assert!(
+            previous
+                .prefix_change_damage(&scene(Vec::new()), 1, &Default::default())
+                .is_none()
+        );
+    }
 }

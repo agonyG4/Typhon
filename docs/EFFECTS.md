@@ -153,7 +153,10 @@ blur, and the window returns to its local domain once the drag ends.
 `stabilityMissesByInstance` in `astreactl effects retained` names the reasons
 an instance still re-blurs.
 
-A retained blur is checked against the damage of only the surfaces below it:
+A retained blur is checked against what changed below it only: a surface's
+committed damage when only its content changed, or a command's old and new
+bounds when it moved or resized (a window resized away from the dock leaves
+the dock's blur cached):
 damage drawn above the blur (the window itself, a cursor, a bar) never
 invalidates its backdrop. When surfaces below change only their content, the
 retained texture drops just the pixels within the blur's sample radius of that
