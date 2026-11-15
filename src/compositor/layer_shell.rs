@@ -287,6 +287,9 @@ impl LayerLayoutRect {
     }
 }
 
+/// Retired configure serials remembered per layer surface for late acks.
+const RETIRED_CONFIGURE_SERIAL_LIMIT: usize = 32;
+
 #[derive(Debug, Clone)]
 pub(super) struct LayerSurfaceRole {
     pub(super) surface: wl_surface::WlSurface,
@@ -641,11 +644,19 @@ impl CompositorState {
         role.initial_configure_acknowledged = false;
         role.pending_ack_for_next_surface_commit = None;
         role.last_acknowledged_serial = None;
-        role.retired_configure_serials = role
+        // Keep earlier retirements: the client can unmap, remap (which sends a new
+        // configure) and only then ack the configure it had in flight.
+        let retired: Vec<u32> = role
             .pending_configures
             .drain(..)
             .map(|configure| configure.serial)
             .collect();
+        role.retired_configure_serials.extend(retired);
+        let excess = role
+            .retired_configure_serials
+            .len()
+            .saturating_sub(RETIRED_CONFIGURE_SERIAL_LIMIT);
+        role.retired_configure_serials.drain(..excess);
         role.last_configure_size = None;
         role.initial_configure_sent = false;
         if was_mapped {
@@ -911,7 +922,6 @@ impl CompositorState {
         role.geometry = Some(geometry);
         role.last_configure_size = Some(geometry.size());
         role.pending_configures.push_back(configure);
-        role.retired_configure_serials.clear();
         role.resource
             .configure(serial, geometry.width, geometry.height);
         layer_shell_debug_log(|| {

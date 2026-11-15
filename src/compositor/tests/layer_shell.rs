@@ -996,6 +996,29 @@ fn late_ack_of_configure_retired_by_unmap_is_ignored() {
         .roundtrip(&mut state)
         .expect("a late ack of a retired configure must not be a protocol error");
 
+    // Unmap again with a configure in flight, remap (which sends a fresh configure) and only
+    // then ack the retired one: the remap must not forget the retirement.
+    layer_surface.set_size(320, 70);
+    surface.commit();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    let in_flight_before_remap = *state.layer_surface_configure_serials.last().unwrap();
+    surface.attach(None, 0, 0);
+    surface.commit();
+    surface.commit();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    assert_ne!(
+        *state.layer_surface_configure_serials.last().unwrap(),
+        in_flight_before_remap,
+        "the remap commit must send a new configure"
+    );
+    layer_surface.ack_configure(in_flight_before_remap);
+    connection.flush().unwrap();
+    queue
+        .roundtrip(&mut state)
+        .expect("a late ack retired before a remap must not be a protocol error");
+
     // An ack of a serial never sent is still rejected.
     layer_surface.ack_configure(in_flight.wrapping_add(1000));
     connection.flush().unwrap();
