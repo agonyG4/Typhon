@@ -766,8 +766,19 @@ impl NativeRuntime {
         // A client-led resize commit lands by the last start that makes the
         // refresh; the lead timer aims its configures there.
         let render_latch_margin_ns = presentation_timing.render_latch_margin_ns(scheduler_now.get());
+        let client_led_resize = server.client_led_resize_active();
+        // A resize latch plans against the recent p95, not the window max: one
+        // slow render before the drag (the window mapping) otherwise held the
+        // predicted cost above a refresh for the first 120 samples and left
+        // ~0.5 s of every drag unlatched (measured 2026-11-15). A real
+        // overload still shows in the p95, and a miss resets the estimator.
+        let latch_cost = if client_led_resize && !render_start_late_latch() {
+            Duration::from_nanos(prediction.sustained_total_cost_ns.min(prediction.total_cost_ns))
+        } else {
+            predicted_total_cost
+        };
         server.note_resize_composite_lead(
-            u64::try_from(predicted_total_cost.as_nanos())
+            u64::try_from(latch_cost.as_nanos())
                 .unwrap_or(u64::MAX)
                 .saturating_add(render_latch_margin_ns),
         );
@@ -778,7 +789,7 @@ impl NativeRuntime {
         // start still presents at the same refresh (measured 2026-11-14:
         // cfg->present p50 10.5 -> 4.2 ms on the GL probe, 0 late frames).
         *render_latch_target = (explicit_output
-            && (render_start_late_latch() || server.client_led_resize_active())
+            && (render_start_late_latch() || client_led_resize)
             && !reactive_presentation_candidate
             && !confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
             && scheduled_presentation_target.is_none()
@@ -788,7 +799,7 @@ impl NativeRuntime {
             late_latched_render_target(
                 presentation_deadline,
                 scheduler_now,
-                predicted_total_cost,
+                latch_cost,
                 prediction.p90_recent_render_ns,
                 presentation_timing.apply_guard_ns(),
                 render_latch_margin_ns,
