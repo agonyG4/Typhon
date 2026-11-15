@@ -790,6 +790,43 @@ impl CompositorState {
         sent
     }
 
+    /// Without a preview the visual is the client's last commit, which can
+    /// trail the pointer by several configures. The final configure has to
+    /// carry the pointer's last target instead: the one the lead timer still
+    /// holds, else the newest one sent.
+    fn client_led_resize_end_target(
+        &mut self,
+        surface_id: u32,
+        edges: ResizeEdges,
+        interaction_id: ResizeInteractionId,
+    ) -> Option<PendingResizeConfigure> {
+        if self.active_toplevel_resizes.contains_key(&surface_id) {
+            return None;
+        }
+        let pointer_target = self
+            .resize_configure_lead
+            .target
+            .take_if(|target| target.surface_id == surface_id)
+            .map(|target| self.clamp_resize_geometry(surface_id, target.geometry, target.edges));
+        let geometry = pointer_target.or_else(|| {
+            let (sent, sent_interaction) = self
+                .resize_configure_flows
+                .get(&surface_id)?
+                .latest_sent_target()?;
+            (sent_interaction == interaction_id)
+                .then(|| WindowGeometry::new(sent.placement, sent.width, sent.height))
+        })?;
+        Some(PendingResizeConfigure {
+            surface_id,
+            width: geometry.width,
+            height: geometry.height,
+            placement: geometry.placement,
+            edges,
+            resizing: false,
+            interaction_id,
+        })
+    }
+
     pub(in crate::compositor) fn send_resize_end_configure(
         &mut self,
         surface_id: u32,
@@ -824,6 +861,7 @@ impl CompositorState {
                 resizing: false,
                 ..pending
             })
+            .or_else(|| self.client_led_resize_end_target(surface_id, edges, interaction_id))
             .or_else(|| {
                 self.current_visual_root_window_geometry(surface_id)
                     .map(|geometry| PendingResizeConfigure {

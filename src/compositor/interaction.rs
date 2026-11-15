@@ -869,6 +869,19 @@ impl ResizeConfigureFlow {
         self.final_pending.or(self.queued_latest)
     }
 
+    /// The newest target already sent to the client, answered or not.
+    pub(super) fn latest_sent_target(&self) -> Option<(PendingResizeCommit, ResizeInteractionId)> {
+        self.outstanding
+            .back()
+            .or(self.acked_uncaptured.as_ref())
+            .map(|sent| (sent.resize, sent.interaction_id))
+            .or_else(|| {
+                self.captured
+                    .back()
+                    .map(|snapshot| (snapshot.resize_commit(), snapshot.interaction_id))
+            })
+    }
+
     pub(super) fn has_in_flight(&self) -> bool {
         self.in_flight_configure_count() > 0
     }

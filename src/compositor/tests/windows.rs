@@ -2502,6 +2502,27 @@ fn client_led_left_edge_resize_moves_with_the_client_commit() {
 }
 
 #[test]
+fn client_led_resize_release_before_commit_keeps_the_pointer_target() {
+    let socket_name = unique_socket_name();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    server.set_resize_visual_client_led_for_test(true);
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let state = create_buffered_toplevel_then_left_edge_shrink_and_release_before_commit(
+        &socket_path,
+        &commands,
+    )
+    .unwrap();
+    let _server = stop_controllable_test_server(commands, server_thread);
+
+    // The final configure carries the dragged size, not the size the client
+    // last committed (which would snap the window back).
+    assert_eq!((state.toplevel_width, state.toplevel_height), (260, 200));
+    assert!(!state.toplevel_has_state(client_xdg_toplevel::State::Resizing));
+}
+
+#[test]
 fn preview_left_edge_resize_commit_mid_drag_lands_at_the_same_place() {
     let socket_name = unique_socket_name();
     let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
