@@ -561,6 +561,11 @@ pub(crate) struct EffectInstanceCausalStability {
 pub(crate) struct CheckpointCausalStabilityPlan {
     pub(crate) captures: rustc_hash::FxHashMap<GraphPassId, CheckpointCaptureCausalStability>,
     pub(crate) instances: rustc_hash::FxHashMap<EffectInstanceId, EffectInstanceCausalStability>,
+    /// Instances whose backdrop changed only in surface content below them,
+    /// and everything else proven unchanged: the processed texture pixels
+    /// that may now be stale, as the surfaces' damage widened by the
+    /// instance's sample radius. The rest of a retained output stays valid.
+    pub(crate) backdrop_damage: rustc_hash::FxHashMap<EffectInstanceId, EffectRegion>,
 }
 
 #[derive(Debug)]

@@ -95,16 +95,34 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
         // changed and the frame's scene damage stays outside every pixel the
         // instance samples. Only the instance's output relies on the second
         // proof; cached captures below still require an unchanged prefix.
-        let ordinary_prefix_unchanged =
-            current_composition_boundary.is_some_and(|(draw_end, _, _, _)| {
-                common_prefix_end.is_some_and(|common_prefix_end| draw_end <= common_prefix_end)
-                    || scene_damage_misses_unchanged_geometry(
-                        cache_baseline,
-                        current_scene,
-                        scene_damage,
-                        draw_end,
-                        &instance.capture_region,
-                    )
+        let prefix_unchanged = current_composition_boundary
+            .is_some_and(|(draw_end, ..)| common_prefix_end.is_some_and(|end| draw_end <= end));
+        // Where the content below the instance changed, from the damage of
+        // only the surfaces below it: damage above (the window itself, say)
+        // never reaches its backdrop.
+        let prefix_damage = (!prefix_unchanged)
+            .then_some(())
+            .and(current_composition_boundary)
+            .and_then(|(draw_end, ..)| {
+                prefix_surface_damage(
+                    cache_baseline,
+                    current_scene,
+                    scene.current_surface_damage.as_ref(),
+                    draw_end,
+                )
+            });
+        let ordinary_prefix_unchanged = prefix_unchanged
+            || prefix_damage
+                .as_ref()
+                .is_some_and(|damage| !damage.intersects(&instance.capture_region))
+            || current_composition_boundary.is_some_and(|(draw_end, _, _, _)| {
+                scene_damage_misses_unchanged_geometry(
+                    cache_baseline,
+                    current_scene,
+                    scene_damage,
+                    draw_end,
+                    &instance.capture_region,
+                )
             });
         let composition_boundary_unchanged = previous_instance
             .zip(current_composition_boundary.as_ref())
@@ -131,6 +149,25 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
                 && previous.frame_demand != EffectFrameDemand::Continuous
         });
         let output_unchanged = source_unchanged && semantic_state_unchanged;
+        if !ordinary_prefix_unchanged
+            && supported_topology
+            && composition_boundary_unchanged
+            && capture_owner_unchanged
+            && dependency_outputs_unchanged
+            && semantic_state_unchanged
+            && let Some(damage) = prefix_damage.as_ref()
+            && let Some(bounds) = oblivion_one::effects::EffectRect::new(
+                0,
+                0,
+                scene.current_size.0,
+                scene.current_size.1,
+            )
+        {
+            plan.backdrop_damage.insert(
+                instance.id,
+                damage.expand_clamped_xy(instance.sample_radius.0, instance.sample_radius.1, bounds),
+            );
+        }
         let mut miss_reasons = 0;
         if !output_unchanged {
             use super::pass_counters::*;
@@ -257,6 +294,26 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
 /// the commands differ only in surface pixels and the frame's scene damage,
 /// which covers every changed surface pixel since the last presented frame
 /// (and so since the baseline frame), misses the sampled region.
+/// The damage of the surfaces whose content changed below `draw_end`, when
+/// surface content is the only change there and every such surface has
+/// known damage.
+fn prefix_surface_damage(
+    baseline: Option<&crate::egl_renderer::checkpoint::CheckpointCausalState>,
+    current: Option<&crate::egl_renderer::checkpoint::EglCheckpointSceneCausalSnapshot>,
+    surface_damage: Option<&rustc_hash::FxHashMap<u32, EffectRegion>>,
+    draw_end: usize,
+) -> Option<EffectRegion> {
+    let (baseline, current, surface_damage) = (baseline?, current?, surface_damage?);
+    let surfaces = baseline
+        .scene
+        .content_changed_surfaces_before(current, draw_end)?;
+    surfaces.iter().try_fold(EffectRegion::empty(), |region, surface_id| {
+        surface_damage
+            .get(surface_id)
+            .map(|damage| region.union(damage))
+    })
+}
+
 fn scene_damage_misses_unchanged_geometry(
     baseline: Option<&crate::egl_renderer::checkpoint::CheckpointCausalState>,
     current: Option<&crate::egl_renderer::checkpoint::EglCheckpointSceneCausalSnapshot>,

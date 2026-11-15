@@ -153,6 +153,15 @@ blur, and the window returns to its local domain once the drag ends.
 `stabilityMissesByInstance` in `astreactl effects retained` names the reasons
 an instance still re-blurs.
 
+A retained blur is checked against the damage of only the surfaces below it:
+damage drawn above the blur (the window itself, a cursor, a bar) never
+invalidates its backdrop. When surfaces below change only their content, the
+retained texture drops just the pixels within the blur's sample radius of that
+damage instead of being discarded; a frame whose window slice avoids them still
+composites from the cache, and a miss re-renders only what its composite needs
+into the same texture. `retainedBackdropDamage` counts those partial
+invalidations.
+
 When GPU timing is active, `event=effect_gpu_timing` reports
 `replay_capture_cache_hits`, `replay_capture_cache_full_refreshes`,
 `replay_capture_cache_zero_copy_hits`, `replay_capture_cache_update_pixels`,

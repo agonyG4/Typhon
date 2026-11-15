@@ -96,6 +96,14 @@ pub(crate) fn record_stability_miss(instance: EffectInstanceId, reasons: u8) {
     }
 }
 
+static RETAINED_BACKDROP_DAMAGE: AtomicU64 = AtomicU64::new(0);
+
+/// A retained output kept with the pixels a backdrop content change reached
+/// removed, instead of being dropped.
+pub(crate) fn record_retained_backdrop_damage() {
+    RETAINED_BACKDROP_DAMAGE.fetch_add(1, Relaxed);
+}
+
 pub(crate) fn record_retained_outcome(index: usize) {
     RETAINED[index].fetch_add(1, Relaxed);
 }
@@ -228,6 +236,7 @@ pub(crate) fn effect_pass_counters_json() -> serde_json::Value {
             "instances": last.1,
             "demotions": DEMOTIONS.lock().map(|d| d.clone()).unwrap_or_default(),
         })).unwrap_or_default(),
+        "retainedBackdropDamage": RETAINED_BACKDROP_DAMAGE.load(Relaxed),
         "stabilityMissesByInstance": STABILITY_MISSES_BY_INSTANCE
             .lock()
             .map(|by_instance| {

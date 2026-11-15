@@ -296,6 +296,7 @@ pub(in crate::egl_renderer::tests) fn translated_capture_test_graph() -> (
         passes: vec![pass],
         textures: vec![target.clone()],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,

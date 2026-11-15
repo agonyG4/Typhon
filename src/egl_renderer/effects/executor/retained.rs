@@ -191,14 +191,27 @@ pub(crate) fn plan_retained_effect_outputs(
             .get(&instance)
             .is_some_and(|stability| stability.output_unchanged)
     };
+    let damaged = |instance: EffectInstanceId| stability.backdrop_damage.contains_key(&instance);
     runtime
         .effect_resources
         .refresh_retained_effect_outputs(|instance, identity| {
-            unchanged(instance)
+            (unchanged(instance) || damaged(instance))
                 && candidates.iter().any(|candidate| {
                     candidate.instance == instance && candidate.identity == *identity
                 })
         });
+
+    // A backdrop that changed only in some surfaces' content keeps the
+    // retained pixels it cannot have reached; misses then render only what
+    // the composite needs into the same texture.
+    for (instance, damage) in &stability.backdrop_damage {
+        if runtime
+            .effect_resources
+            .invalidate_retained_effect_output_region(*instance, damage)
+        {
+            super::pass_counters::record_retained_backdrop_damage();
+        }
+    }
 
     use super::pass_counters::record_retained_outcome as outcome;
     for candidate in &mut candidates {

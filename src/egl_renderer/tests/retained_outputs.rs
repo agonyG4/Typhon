@@ -311,6 +311,17 @@ fn run_surface_content_change(
     retained: bool,
     changed: OutputRect,
 ) -> (Vec<u8>, usize, oblivion_one::effects::CompiledFrameGraph) {
+    run_surface_content_change_with_damage(retained, changed, None)
+}
+
+/// [`run_surface_content_change`] with the background surface's own damage
+/// known, and the frame's scene damage widened by `damage_above`: damage of
+/// content drawn above every effect, which no backdrop samples.
+fn run_surface_content_change_with_damage(
+    retained: bool,
+    changed: OutputRect,
+    damage_above: Option<OutputRect>,
+) -> (Vec<u8>, usize, oblivion_one::effects::CompiledFrameGraph) {
     let fixture = wide_three_checkpoint_fixture();
     let full_region = EffectRegion::from_rect(fixture.output_bounds);
     let full_repair = OutputRect::new(0, 0, fixture.output_size.0, fixture.output_size.1);
@@ -332,8 +343,15 @@ fn run_surface_content_change(
         None,
     );
 
-    let damage = diagnostic_region(changed);
+    let surface_damage = diagnostic_region(changed);
+    let damage = damage_above.map_or_else(
+        || surface_damage.clone(),
+        |above| surface_damage.union(&diagnostic_region(above)),
+    );
     let second_graph = compile_native_three_checkpoint_graph(fixture, &damage);
+    harness.renderer.scene_state.current_surface_damage = damage_above.map(|_| {
+        std::iter::once((fixture.scene.background_surface, surface_damage.clone())).collect()
+    });
     update_diagnostic_background_for_surface(
         &harness,
         fixture.scene.background_surface,
@@ -386,6 +404,45 @@ fn retained_outputs_hit_when_surface_damage_misses_the_sampled_region() {
         hits > 0,
         "a backdrop whose sampled pixels saw no damage composites from retained output"
     );
+    assert!(
+        cached == uncached,
+        "{}",
+        diagnostic_difference(&cached, &uncached)
+    );
+}
+
+#[test]
+fn retained_outputs_ignore_damage_from_content_above_the_backdrop() {
+    let fixture = wide_three_checkpoint_fixture();
+    let far_corner = OutputRect::new(
+        fixture.output_size.0 as i32 - 4,
+        fixture.output_size.1 as i32 - 4,
+        4,
+        4,
+    );
+    // Frame damage covers every sampled region, but only the far corner of
+    // the background surface below the effects changed.
+    let above = Some(fixture.repair);
+    let (cached, hits, _) = run_surface_content_change_with_damage(true, far_corner, above);
+    let (uncached, _, _) = run_surface_content_change_with_damage(false, far_corner, above);
+    assert!(
+        hits > 0,
+        "damage above the backdrop never invalidates retained output"
+    );
+    assert!(
+        cached == uncached,
+        "{}",
+        diagnostic_difference(&cached, &uncached)
+    );
+}
+
+#[test]
+fn retained_outputs_keep_unreached_pixels_when_backdrop_content_changes() {
+    let fixture = wide_three_checkpoint_fixture();
+    let (cached, _, _) =
+        run_surface_content_change_with_damage(true, fixture.repair, Some(fixture.repair));
+    let (uncached, _, _) =
+        run_surface_content_change_with_damage(false, fixture.repair, Some(fixture.repair));
     assert!(
         cached == uncached,
         "{}",

@@ -574,6 +574,9 @@ impl FramePipeline<'_> {
             )
         });
         let damage_authority_available = request.current_damage.is_some();
+        self.scene.current_surface_damage = (damage_authority_available
+            && !request.effects.is_empty())
+        .then(|| surface_output_damage(request.surfaces, request.output_scale, frame.width, frame.height));
         let output_damage = self.scene.damage_tracker.damage_for_frame(
             frame.width,
             frame.height,
@@ -1301,6 +1304,52 @@ pub(in crate::egl_renderer) fn resolve_scene_damage_authority(
     } else {
         (output_damage, false)
     }
+}
+
+/// Where each surface's content may differ from the last presented frame,
+/// in output pixels, from the same per-surface damage that builds the
+/// frame's damage authority.
+fn surface_output_damage(
+    surfaces: &[compositor::RenderableSurface],
+    output_scale: f64,
+    width: u32,
+    height: u32,
+) -> rustc_hash::FxHashMap<u32, oblivion_one::effects::EffectRegion> {
+    use oblivion_one::compositor::{RenderSceneElementId, RenderableSurfaceDamage};
+    use oblivion_one::effects::{EffectRect, EffectRegion};
+    let output = EffectRect::new(0, 0, width, height);
+    let to_rect = |target: compositor::SurfaceTargetRect| {
+        EffectRect::new(target.x(), target.y(), target.width(), target.height())
+            .and_then(|rect| output.and_then(|output| rect.intersect(output)))
+    };
+    compositor::render_scene_elements_for_surfaces(surfaces, output_scale)
+        .iter()
+        .map(|element| {
+            let RenderSceneElementId::Surface(surface_id) = element.id();
+            let mut region = EffectRegion::empty();
+            match element.damage() {
+                RenderableSurfaceDamage::Empty => {}
+                RenderableSurfaceDamage::Full | RenderableSurfaceDamage::HistoryLost => {
+                    region.extend_rects(to_rect(element.visible_target()));
+                }
+                RenderableSurfaceDamage::Partial(_) => {
+                    let buffer_size = element.buffer_size();
+                    for rect in element
+                        .damage()
+                        .clipped_rects(buffer_size.width, buffer_size.height)
+                    {
+                        region.extend_rects(
+                            element
+                                .output_damage_targets_for_buffer_rect(rect)
+                                .into_iter()
+                                .filter_map(to_rect),
+                        );
+                    }
+                }
+            }
+            (surface_id, region)
+        })
+        .collect()
 }
 
 #[cfg(test)]

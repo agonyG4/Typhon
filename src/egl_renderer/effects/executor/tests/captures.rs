@@ -897,6 +897,7 @@ fn checkpoint_dependency_region_requires_prior_effect_influence_coverage() {
         ],
         instances: vec![
             oblivion_one::effects::CompiledEffectInstance {
+                sample_radius: (0, 0),
                 semantic_signature: 0,
                 frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
                 id: earlier,
@@ -905,6 +906,7 @@ fn checkpoint_dependency_region_requires_prior_effect_influence_coverage() {
                 dependencies: Vec::new(),
             },
             oblivion_one::effects::CompiledEffectInstance {
+                sample_radius: (0, 0),
                 semantic_signature: 0,
                 frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
                 id: later,

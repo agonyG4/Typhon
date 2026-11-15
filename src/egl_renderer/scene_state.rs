@@ -90,6 +90,10 @@ pub(crate) struct SceneRenderState {
     /// output pixel whose scene content may differ from the last presented
     /// frame. `None` outside ordinary frame planning.
     pub(in crate::egl_renderer) current_scene_damage: Option<oblivion_one::effects::EffectRegion>,
+    /// Per-surface part of `current_scene_damage`, in output pixels: where
+    /// each surface's committed content may differ from the last presented
+    /// frame. `None` when the frame has no damage authority.
+    pub(in crate::egl_renderer) current_surface_damage: Option<rustc_hash::FxHashMap<u32, oblivion_one::effects::EffectRegion>>,
     pub(in crate::egl_renderer) damage_tracker: EglOutputDamageTracker,
     pub(in crate::egl_renderer) repaint_planner: PartialRepaintPlanner,
     pub(in crate::egl_renderer) active_output_framebuffer: Option<glow::Framebuffer>,
@@ -143,6 +147,7 @@ pub(in crate::egl_renderer) struct SceneCaptureSnapshot {
     presented_scene_key: Option<EglSceneCacheKey>,
     current_checkpoint_scene_causal_snapshot: Option<EglCheckpointSceneCausalSnapshot>,
     current_scene_damage: Option<oblivion_one::effects::EffectRegion>,
+    current_surface_damage: Option<rustc_hash::FxHashMap<u32, oblivion_one::effects::EffectRegion>>,
     damage_tracker: EglOutputDamageTracker,
     repaint_planner: PartialRepaintPlanner,
     frame_stats: GlesSceneFrameStats,
@@ -163,6 +168,7 @@ impl SceneCaptureSnapshot {
                 .current_checkpoint_scene_causal_snapshot
                 .clone(),
             current_scene_damage: scene.current_scene_damage.clone(),
+            current_surface_damage: scene.current_surface_damage.clone(),
             damage_tracker: scene.damage_tracker.clone(),
             repaint_planner: scene.repaint_planner.clone(),
             frame_stats: scene.frame_stats,
@@ -181,6 +187,7 @@ impl SceneCaptureSnapshot {
         scene.current_checkpoint_scene_causal_snapshot =
             self.current_checkpoint_scene_causal_snapshot;
         scene.current_scene_damage = self.current_scene_damage;
+        scene.current_surface_damage = self.current_surface_damage;
         scene.damage_tracker = self.damage_tracker;
         scene.repaint_planner = self.repaint_planner;
         scene.frame_stats = self.frame_stats;

@@ -1417,6 +1417,25 @@ impl EffectGlResourceCache {
         }
     }
 
+    /// Drops `region` from the instance's retained valid pixels. Returns
+    /// whether a retained output was there.
+    pub(crate) fn invalidate_retained_effect_output_region(
+        &mut self,
+        instance: EffectInstanceId,
+        region: &oblivion_one::effects::EffectRegion,
+    ) -> bool {
+        let frame_serial = self.checkpoint_frame_serial;
+        let Some(entry) = self
+            .retained_outputs
+            .get_mut(&instance)
+            .filter(|entry| entry.frame_serial == frame_serial)
+        else {
+            return false;
+        };
+        entry.valid = entry.valid.subtract(region);
+        true
+    }
+
     /// The retained texture and its valid region, when refreshed this frame.
     pub(crate) fn retained_effect_output(
         &self,

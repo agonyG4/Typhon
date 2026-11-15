@@ -438,6 +438,7 @@ impl GlesSceneRenderer {
                 presented_scene_key: None,
                 current_checkpoint_scene_causal_snapshot: None,
                 current_scene_damage: None,
+                current_surface_damage: None,
                 damage_tracker: EglOutputDamageTracker::with_cursor_image(cursor_image.clone()),
                 repaint_planner: PartialRepaintPlanner::new_configured(
                     (width, height),

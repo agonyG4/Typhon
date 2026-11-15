@@ -623,6 +623,9 @@ pub struct CompiledEffectInstance {
     pub output_influence_region: EffectRegion,
     pub capture_region: EffectRegion,
     pub dependencies: Vec<EffectInstanceId>,
+    /// How far, in output pixels, a backdrop change spreads into this
+    /// instance's processed texture.
+    pub sample_radius: (u32, u32),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2989,6 +2992,10 @@ fn compile_frame_execution_graph(
         compiled_instances.push(CompiledEffectInstance {
             id: instance.id,
             semantic_signature: stable_backdrop_signature.unwrap_or(instance.signature),
+            sample_radius: (
+                program.aggregate_footprint.sample_radius_x,
+                program.aggregate_footprint.sample_radius_y,
+            ),
             frame_demand: instance.frame_demand,
             output_influence_region: effect_damage.dependency_region.clone(),
             capture_region: effect_damage.capture_region,
@@ -5824,6 +5831,7 @@ mod tests {
         dependencies: Vec<EffectInstanceId>,
     ) -> CompiledEffectInstance {
         CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             id: EffectInstanceId::new(id).unwrap(),
             frame_demand: EffectFrameDemand::OnDamage,
@@ -8414,6 +8422,7 @@ mod tests {
                 ),
             ],
             instances: vec![CompiledEffectInstance {
+                sample_radius: (0, 0),
                 semantic_signature: 0,
                 id: instance,
                 frame_demand: EffectFrameDemand::OnDamage,

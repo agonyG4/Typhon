@@ -21,6 +21,7 @@ fn current_frame_validity_guard_rejects_unproduced_input_texels() {
             test_texture(2, GraphTextureSource::Intermediate, domain),
         ],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -71,6 +72,7 @@ fn blend_sensitive_execution_regions_have_single_coverage() {
             test_texture(2, GraphTextureSource::Intermediate, domain),
         ],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -119,6 +121,7 @@ fn preserve_composite_execution_regions_have_single_coverage() {
             test_texture(2, GraphTextureSource::Output, domain),
         ],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -175,6 +178,7 @@ fn internal_single_coverage_overflow_uses_bounded_work_fallback() {
             test_texture(2, GraphTextureSource::Intermediate, domain),
         ],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -223,6 +227,7 @@ fn final_composite_overflow_uses_the_authoritative_disconnected_clip() {
             test_texture(2, GraphTextureSource::Output, domain),
         ],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -373,6 +378,7 @@ fn pruned_instance_does_not_realize_textures() {
         textures: Vec::new(),
         instances: vec![
             oblivion_one::effects::CompiledEffectInstance {
+                sample_radius: (0, 0),
                 semantic_signature: 0,
                 frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
                 id: first,
@@ -385,6 +391,7 @@ fn pruned_instance_does_not_realize_textures() {
                 dependencies: Vec::new(),
             },
             oblivion_one::effects::CompiledEffectInstance {
+                sample_radius: (0, 0),
                 semantic_signature: 0,
                 frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
                 id: second,
@@ -447,6 +454,7 @@ fn precise_pass_demand_replaces_full_texture_domain_damage() {
             test_texture(2, GraphTextureSource::Intermediate, domain),
         ],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -491,6 +499,7 @@ fn conservative_composite_scissor_excludes_capture_padding() {
             test_texture(2, GraphTextureSource::Output, output_domain),
         ],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -547,6 +556,7 @@ fn final_composite_scissors_stay_within_fragmented_output_clip() {
             test_texture(2, GraphTextureSource::Output, output_domain),
         ],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -618,6 +628,7 @@ fn empty_pass_demand_skips_execution_and_resource_acquisition() {
             test_texture(4, GraphTextureSource::Intermediate, domain),
         ],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -668,6 +679,7 @@ fn malformed_producer_metadata_uses_full_domain_for_affected_instance() {
             test_texture(2, GraphTextureSource::Intermediate, domain),
         ],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,

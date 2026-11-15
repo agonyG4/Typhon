@@ -224,6 +224,34 @@ impl EglCheckpointSceneCausalSnapshot {
             })
     }
 
+    /// The surfaces whose committed content differs within the first `end`
+    /// commands, when that is the only difference
+    /// ([`Self::only_surface_content_changed_before`]).
+    pub(in crate::egl_renderer) fn content_changed_surfaces_before(
+        &self,
+        current: &Self,
+        end: usize,
+    ) -> Option<Vec<u32>> {
+        if !self.only_surface_content_changed_before(current, end) {
+            return None;
+        }
+        let mut surfaces = Vec::new();
+        for (previous, current) in self.commands[..end].iter().zip(&current.commands[..end]) {
+            if previous.pixel_source == current.pixel_source {
+                continue;
+            }
+            match current.pixel_source {
+                Some(EglCheckpointPixelSourceIdentity::Surface(signature)) => {
+                    if !surfaces.contains(&signature.surface_id) {
+                        surfaces.push(signature.surface_id);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(surfaces)
+    }
+
     /// Names the first field that ends the unchanged prefix at `index`, for
     /// the causal trace.
     pub(in crate::egl_renderer) fn command_difference(

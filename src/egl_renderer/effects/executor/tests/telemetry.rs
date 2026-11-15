@@ -17,6 +17,7 @@ fn direct_framebuffer_capture_is_intentionally_conservative() {
         passes: vec![pass.clone()],
         textures: vec![test_texture(1, GraphTextureSource::CapturedScene, domain)],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -816,6 +817,7 @@ fn effect_surface_consumer_plan_keeps_capture_only_source() {
             last_use: None,
         }],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -884,6 +886,7 @@ fn effect_surface_consumer_plan_uses_precise_capture_demand() {
         passes: vec![pass.clone()],
         textures: vec![test_texture(1, GraphTextureSource::CapturedScene, domain)],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -951,6 +954,7 @@ fn effect_surface_consumer_plan_framebuffer_scene_work_includes_upper_surface() 
             capture_domain,
         )],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -1026,6 +1030,7 @@ fn effect_surface_consumer_plan_replay_checkpoint_uses_checkpoint_scene_work() {
             capture_domain,
         )],
         instances: vec![oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id: instance,
@@ -1126,6 +1131,7 @@ fn effect_selection_follows_direct_presentation_and_graph_dependencies() {
     };
     let instance = |id, output_x, capture_x, capture_width, dependencies| {
         oblivion_one::effects::CompiledEffectInstance {
+            sample_radius: (0, 0),
             semantic_signature: 0,
             frame_demand: oblivion_one::effects::EffectFrameDemand::OnDamage,
             id,
