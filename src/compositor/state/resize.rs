@@ -586,7 +586,7 @@ impl CompositorState {
         size: ToplevelConfigureSize,
         states: &[xdg_toplevel::State],
     ) -> Option<u32> {
-        let (width, height) = self.configured_toplevel_size(surface_id, size);
+        let (width, height) = self.configured_toplevel_size(surface_id, size, states);
         let toplevel = self.toplevel_surfaces.get(&surface_id).cloned()?;
         let serial =
             self.send_toplevel_configure(surface_id, &toplevel, width, height, states, false)?;
@@ -600,8 +600,22 @@ impl CompositorState {
         Some(serial)
     }
 
-    fn configured_toplevel_size(&self, surface_id: u32, size: ToplevelConfigureSize) -> (u32, u32) {
+    fn configured_toplevel_size(
+        &self,
+        surface_id: u32,
+        size: ToplevelConfigureSize,
+        states: &[xdg_toplevel::State],
+    ) -> (u32, u32) {
         match size {
+            // Fullscreen covers the output exactly, whatever the size hints say. Wine pins
+            // min == max to the current size on non-resizable (WS_POPUP) windows, so clamping
+            // here would configure a borderless game to its old windowed size. KWin and
+            // Hyprland ignore size constraints for fullscreen for the same reason.
+            ToplevelConfigureSize::Suggested { width, height }
+                if width > 0 && height > 0 && states.contains(&xdg_toplevel::State::Fullscreen) =>
+            {
+                (width, height)
+            }
             ToplevelConfigureSize::Suggested { width, height } => (
                 self.clamp_toplevel_width(surface_id, width),
                 self.clamp_toplevel_height(surface_id, height),
@@ -626,6 +640,7 @@ mod configure_size_tests {
                     width: 520,
                     height: 515,
                 },
+                &[],
             ),
             (520, 515)
         );
@@ -642,8 +657,24 @@ mod configure_size_tests {
                     width: 0,
                     height: 0,
                 },
+                &[],
             ),
             (160, 120)
+        );
+    }
+
+    #[test]
+    fn fullscreen_configure_size_ignores_size_constraints() {
+        let state = CompositorState::default();
+        let size = ToplevelConfigureSize::Suggested {
+            width: 100,
+            height: 80,
+        };
+
+        assert_eq!(state.configured_toplevel_size(1, size, &[]), (160, 120));
+        assert_eq!(
+            state.configured_toplevel_size(1, size, &[xdg_toplevel::State::Fullscreen]),
+            (100, 80)
         );
     }
 
@@ -652,7 +683,7 @@ mod configure_size_tests {
         let state = CompositorState::default();
 
         assert_eq!(
-            state.configured_toplevel_size(1, ToplevelConfigureSize::Unspecified),
+            state.configured_toplevel_size(1, ToplevelConfigureSize::Unspecified, &[]),
             (0, 0)
         );
     }
