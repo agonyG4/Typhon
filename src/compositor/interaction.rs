@@ -365,9 +365,6 @@ const RESIZE_RESPONSE_SAMPLES: usize = 4;
 const RESIZE_LEAD_MISS_STEP_NS: u64 = 250_000;
 /// Share of the learned extra lead kept per commit that made its start.
 const RESIZE_LEAD_HIT_DECAY_SHIFT: u32 = 3;
-/// Longest a due client-led configure waits for the surface's pending frame
-/// callback, so a callback that never completes cannot stall the resize.
-const RESIZE_LEAD_CALLBACK_HOLD_NS: u64 = 3_000_000;
 
 /// 0 = environment not read yet, 1 = lead, 2 = admission.
 static RESIZE_CONFIGURE_TIMING: std::sync::atomic::AtomicU8 =
@@ -453,9 +450,6 @@ pub(super) struct ResizeConfigureLead {
     /// The composite start a client-led lead configure was sent for, until
     /// the commit answering it arrives.
     pub(super) awaiting_start_ns: Option<u64>,
-    /// When render admission first held a client-led configure (no lead
-    /// yet) for the surface's pending frame callback.
-    pub(super) callback_held_since_ns: Option<u64>,
     /// Lead learned on top of the measured response from commits that
     /// missed their composite start; decays while commits make it.
     extra_lead_ns: u64,
@@ -537,22 +531,6 @@ impl ResizeConfigureLead {
             start_ns = start_ns.saturating_add(self.refresh_ns);
         }
         start_ns
-    }
-
-    /// Until when a due configure (`send_at_ns`) is held because the client
-    /// still waits for a frame callback. Clients that draw on the callback
-    /// (kitty, Chromium) cannot start on a configure before it, so sending
-    /// earlier only carries a staler pointer position and inflates the
-    /// response sample with the wait, which pushes the next lead earlier
-    /// still (measured kitty 2026-11-15: commit 0.35 ms after the callback,
-    /// callback 1.7 ms after the configure).
-    pub(super) fn callback_hold_until_ns(
-        now_ns: u64,
-        send_at_ns: u64,
-        frame_callback_pending: bool,
-    ) -> Option<u64> {
-        let hold_until_ns = send_at_ns.saturating_add(RESIZE_LEAD_CALLBACK_HOLD_NS);
-        (frame_callback_pending && now_ns < hold_until_ns).then_some(hold_until_ns)
     }
 
     /// Whether `next_refresh_ns` is the refresh the last configure aimed at.
@@ -1251,26 +1229,6 @@ mod tests {
         lead.note_response(8, std::time::Duration::from_nanos(2_000_000));
         lead.note_response(8, std::time::Duration::from_nanos(2_000_000));
         assert_eq!(lead.lead_ns(8), Some(2_700_000));
-    }
-
-    #[test]
-    fn due_configure_waits_for_a_pending_frame_callback() {
-        assert_eq!(
-            ResizeConfigureLead::callback_hold_until_ns(10_500_000, 10_000_000, true),
-            Some(13_000_000)
-        );
-        assert_eq!(
-            ResizeConfigureLead::callback_hold_until_ns(10_500_000, 10_000_000, false),
-            None
-        );
-    }
-
-    #[test]
-    fn callback_hold_gives_up_after_its_cap() {
-        assert_eq!(
-            ResizeConfigureLead::callback_hold_until_ns(13_000_000, 10_000_000, true),
-            None
-        );
     }
 
     #[test]

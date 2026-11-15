@@ -215,13 +215,6 @@ impl CompositorState {
         self.resize_configure_lead.lead_ns(surface_id)
     }
 
-    /// Whether `surface_id` asked for a frame callback that has not gone out.
-    fn surface_frame_callback_pending(&self, surface_id: u32) -> bool {
-        self.pending_frame_callback_surfaces
-            .values()
-            .any(|pending| *pending == surface_id)
-    }
-
     /// Whether a floating resize of `surface_id` shows the client's committed
     /// size (no compositor preview owns it).
     pub(in crate::compositor) fn client_led_resize_surface(&self, surface_id: u32) -> bool {
@@ -287,21 +280,7 @@ impl CompositorState {
     ) -> Option<u64> {
         self.resize_configure_lead.refresh_ns = refresh_ns;
         let target = self.resize_configure_lead.target?;
-        let Some(lead_ns) = self.resize_configure_lead_ns(target.surface_id) else {
-            // No lead: admission held this configure for the frame callback.
-            let held_since_ns = self.resize_configure_lead.callback_held_since_ns?;
-            if let Some(hold_until_ns) = ResizeConfigureLead::callback_hold_until_ns(
-                now_ns,
-                held_since_ns,
-                self.surface_frame_callback_pending(target.surface_id),
-            ) {
-                return Some(hold_until_ns);
-            }
-            self.resize_configure_lead.target = None;
-            self.resize_configure_lead.callback_held_since_ns = None;
-            self.send_resize_configure_lead_target(target);
-            return None;
-        };
+        let lead_ns = self.resize_configure_lead_ns(target.surface_id)?;
         // A client-led commit is composited when it lands; it has to land
         // before the last composite start that still makes the refresh.
         let client_led = self.client_led_resize_surface(target.surface_id);
@@ -320,44 +299,25 @@ impl CompositorState {
         if now_ns < send_at_ns {
             return Some(send_at_ns);
         }
-        // The runtime recomputes its wake plan after the admission that sends
-        // the callback, so the held configure goes out on that pass.
-        if client_led
-            && let Some(hold_until_ns) = ResizeConfigureLead::callback_hold_until_ns(
-                now_ns,
-                send_at_ns,
-                self.surface_frame_callback_pending(target.surface_id),
-            )
-        {
-            return Some(hold_until_ns);
-        }
         self.resize_configure_lead.target = None;
-        self.resize_configure_lead.callback_held_since_ns = None;
         self.resize_configure_lead.sent_for_refresh_ns = next_refresh_ns;
         self.resize_configure_lead.unserviced_admissions = 0;
         // Only a composite start that the runtime reported can be missed.
         self.resize_configure_lead.awaiting_start_ns = (client_led
             && self.resize_configure_lead.composite_lead_ns != 0)
             .then_some(next_refresh_ns);
-        self.send_resize_configure_lead_target(target);
-        None
-    }
-
-    /// Sends a held or lead-timed pointer target, unless the drag it belongs
-    /// to has ended or changed.
-    fn send_resize_configure_lead_target(&mut self, target: PendingFloatingResize) {
         let Some(interaction) = self.window_interaction else {
-            return;
+            return None;
         };
         if interaction.id != target.interaction_id
             || interaction.root_surface_id != target.surface_id
             || interaction.tiled_resize
             || !matches!(interaction.kind, WindowInteractionKind::Resize(_))
         {
-            return;
+            return None;
         }
         let Some(resize_interaction_id) = interaction.resize_interaction_id else {
-            return;
+            return None;
         };
         self.queue_resize_configure_target(
             target.surface_id,
@@ -366,26 +326,7 @@ impl CompositorState {
             resize_interaction_id,
         );
         self.flush_pending_resize_configure();
-    }
-
-    /// Whether render admission should hold a client-led configure for
-    /// `surface_id` until its pending frame callback goes out. Returns false
-    /// once a hold has run past its cap, so admission sends it itself.
-    pub(in crate::compositor) fn resize_configure_admission_holds_for_callback(
-        &mut self,
-        surface_id: u32,
-    ) -> bool {
-        if !crate::compositor::resize_configure_lead_enabled()
-            || !self.surface_frame_callback_pending(surface_id)
-        {
-            return false;
-        }
-        let now_ns = crate::native::event_loop::monotonic_now_ns().unwrap_or_default();
-        let held_since_ns = *self
-            .resize_configure_lead
-            .callback_held_since_ns
-            .get_or_insert(now_ns);
-        ResizeConfigureLead::callback_hold_until_ns(now_ns, held_since_ns, true).is_some()
+        None
     }
 
     pub(in crate::compositor) fn clamp_resize_geometry(
