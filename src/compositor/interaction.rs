@@ -392,8 +392,10 @@ pub fn set_resize_configure_lead_enabled(lead: bool) {
 static RESIZE_VISUAL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Whether a floating interactive resize shows the client's committed size
-/// instead of a compositor preview that follows the pointer
-/// (`TYPHON_RESIZE_VISUAL=client`).
+/// instead of a compositor preview that follows the pointer. On by default;
+/// `TYPHON_RESIZE_VISUAL=preview` turns it off. Unit tests default to the
+/// preview, which most resize tests were written against; client-led tests
+/// opt in per server.
 ///
 /// The preview moves frame, shadow and blur ahead of the content, which
 /// trails it by one or two refreshes. Client-led keeps frame and content in
@@ -403,7 +405,8 @@ pub fn resize_visual_client_led() -> bool {
     use std::sync::atomic::Ordering;
     match RESIZE_VISUAL.load(Ordering::Relaxed) {
         0 => {
-            let client = std::env::var("TYPHON_RESIZE_VISUAL").is_ok_and(|value| value == "client");
+            let client = std::env::var("TYPHON_RESIZE_VISUAL")
+                .map_or(!cfg!(test), |value| value != "preview");
             set_resize_visual_client_led(client);
             client
         }
