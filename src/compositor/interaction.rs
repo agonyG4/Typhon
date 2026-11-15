@@ -453,6 +453,9 @@ pub(super) struct ResizeConfigureLead {
     /// The composite start a client-led lead configure was sent for, until
     /// the commit answering it arrives.
     pub(super) awaiting_start_ns: Option<u64>,
+    /// When render admission first held a client-led configure (no lead
+    /// yet) for the surface's pending frame callback.
+    pub(super) callback_held_since_ns: Option<u64>,
     /// Lead learned on top of the measured response from commits that
     /// missed their composite start; decays while commits make it.
     extra_lead_ns: u64,

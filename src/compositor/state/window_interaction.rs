@@ -1980,8 +1980,16 @@ impl CompositorState {
                 if self.resize_configure_lead.target.is_some() {
                     self.resize_configure_lead.unserviced_admissions = 1;
                 }
+            } else if !terminal
+                && self.resize_configure_admission_holds_for_callback(pending.surface_id)
+            {
+                // The client draws on its frame callback, which this frame's
+                // admission sends; the runtime sends the configure after it
+                // with the freshest pointer target.
+                self.resize_configure_lead.target = Some(pending);
             } else {
                 self.resize_configure_lead.target = None;
+                self.resize_configure_lead.callback_held_since_ns = None;
                 self.queue_resize_configure_target(
                     pending.surface_id,
                     pending.geometry,
