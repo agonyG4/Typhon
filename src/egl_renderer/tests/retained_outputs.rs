@@ -439,6 +439,7 @@ fn window_blur_stays_retained_beside_a_shared_shell_backdrop() {
     let instance = |id: u64, surface: u32, bounds: EffectRect, group, scope, reuse| {
         let anchor = oblivion_one::compositor::EffectAnchor::BeforeSurface(surface);
         oblivion_one::compositor::ResolvedEffectInstance {
+            stable_backdrop_signature: None,
             composite_opacity: None,
             id: oblivion_one::effects::EffectInstanceId::new(id).expect("non-zero id"),
             program: program_id,

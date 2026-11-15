@@ -1061,6 +1061,7 @@ fn ordered_backdrop_frame(frame_id: u64, changed_surface: Option<u32>) -> Native
     let effects = ResolvedEffectScene::new(
         1,
         vec![ResolvedEffectInstance {
+            stable_backdrop_signature: None,
             id: EffectInstanceId::new(1).unwrap(),
             program: oblivion_one::effects::builtin_background_blur_program_id(),
             anchor,

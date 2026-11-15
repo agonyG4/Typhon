@@ -62,12 +62,36 @@ const STABILITY_MISS_NAMES: [&str; 8] = [
 ];
 static STABILITY_MISSES: [AtomicU64; 8] = [ZERO; 8];
 
+/// Reason counts per effect instance, so a bench can tell which instance a
+/// miss belongs to.
+static STABILITY_MISSES_BY_INSTANCE: std::sync::Mutex<Vec<(u64, [u64; 8])>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Counts each reason bit of a candidate whose backdrop is not proven
 /// unchanged.
-pub(crate) fn record_stability_miss(reasons: u8) {
+pub(crate) fn record_stability_miss(instance: EffectInstanceId, reasons: u8) {
     for (bit, counter) in STABILITY_MISSES.iter().enumerate() {
         if reasons & (1 << bit) != 0 {
             counter.fetch_add(1, Relaxed);
+        }
+    }
+    let Ok(mut by_instance) = STABILITY_MISSES_BY_INSTANCE.lock() else {
+        return;
+    };
+    let index = match by_instance
+        .iter()
+        .position(|(id, _)| *id == instance.get())
+    {
+        Some(index) => index,
+        None if by_instance.len() < 64 => {
+            by_instance.push((instance.get(), [0; 8]));
+            by_instance.len() - 1
+        }
+        None => return,
+    };
+    for (bit, count) in by_instance[index].1.iter_mut().enumerate() {
+        if reasons & (1 << bit) != 0 {
+            *count += 1;
         }
     }
 }
@@ -204,6 +228,26 @@ pub(crate) fn effect_pass_counters_json() -> serde_json::Value {
             "instances": last.1,
             "demotions": DEMOTIONS.lock().map(|d| d.clone()).unwrap_or_default(),
         })).unwrap_or_default(),
+        "stabilityMissesByInstance": STABILITY_MISSES_BY_INSTANCE
+            .lock()
+            .map(|by_instance| {
+                by_instance
+                    .iter()
+                    .map(|(id, counts)| {
+                        (
+                            format!("{id:#x}"),
+                            STABILITY_MISS_NAMES
+                                .iter()
+                                .zip(counts)
+                                .filter(|(_, count)| **count != 0)
+                                .map(|(name, count)| ((*name).to_owned(), (*count).into()))
+                                .collect::<serde_json::Map<_, _>>()
+                                .into(),
+                        )
+                    })
+                    .collect::<serde_json::Map<_, _>>()
+            })
+            .unwrap_or_default(),
         "stabilityMisses": STABILITY_MISS_NAMES
             .iter()
             .zip(&STABILITY_MISSES)

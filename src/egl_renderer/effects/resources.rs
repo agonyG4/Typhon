@@ -2166,6 +2166,7 @@ mod tests {
             .map(|id| {
                 let anchor = EffectAnchor::BeforeSurface(1);
                 ResolvedEffectInstance {
+                    stable_backdrop_signature: None,
                     composite_opacity: None,
                     id: EffectInstanceId::new(id).unwrap(),
                     program: EffectProgramId::new(1).unwrap(),

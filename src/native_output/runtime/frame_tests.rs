@@ -1168,6 +1168,7 @@ fn finalized_snapshot_contains_all_dynamic_metadata_fields() {
     let effects = ResolvedEffectScene::new(
         9,
         vec![ResolvedEffectInstance {
+            stable_backdrop_signature: None,
             composite_opacity: None,
             id: EffectInstanceId::new(1).unwrap(),
             program: EffectProgramId::new(2).unwrap(),
@@ -1521,6 +1522,7 @@ fn stationary_effect_damage_ignores_scene_publication_generation() {
     let region = EffectRegion::from_rect(EffectRect::new(10, 10, 50, 40).unwrap());
     let anchor = EffectAnchor::BeforeSurface(7);
     let instance = ResolvedEffectInstance {
+        stable_backdrop_signature: None,
         composite_opacity: None,
         id: EffectInstanceId::new(1).unwrap(),
         program: oblivion_one::effects::builtin_background_blur_program_id(),

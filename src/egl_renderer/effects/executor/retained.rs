@@ -215,6 +215,7 @@ pub(crate) fn plan_retained_effect_outputs(
             } else {
                 outcome(1);
                 super::pass_counters::record_stability_miss(
+                    candidate.instance,
                     stability
                         .instances
                         .get(&candidate.instance)

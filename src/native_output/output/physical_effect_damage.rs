@@ -269,6 +269,7 @@ mod tests {
         frame_demand: EffectFrameDemand,
     ) -> ResolvedEffectInstance {
         ResolvedEffectInstance {
+            stable_backdrop_signature: None,
             composite_opacity: None,
             id: EffectInstanceId::new(id).expect("effect instance id"),
             program,

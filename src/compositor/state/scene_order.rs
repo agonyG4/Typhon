@@ -115,6 +115,7 @@ impl CompositorState {
         let (program, parameter_block, frame_demand) = self.selected_background_blur_material();
         let anchor = EffectAnchor::AfterSurface(last_dimmed.surface_id);
         let mut instance = ResolvedEffectInstance {
+            stable_backdrop_signature: None,
             id: special_workspace_blur_instance_id(),
             program,
             anchor,

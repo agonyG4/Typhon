@@ -405,6 +405,7 @@ mod presentation_effect_influence_tests {
         rect: EffectRect,
     ) -> ResolvedEffectInstance {
         ResolvedEffectInstance {
+            stable_backdrop_signature: None,
             composite_opacity: None,
             id: EffectInstanceId::new(id).expect("test instance id"),
             program,

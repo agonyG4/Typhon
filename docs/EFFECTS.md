@@ -140,6 +140,19 @@ and still blurs the windows (and blurs) beneath it. This mirrors Hyprland's
 `new_optimizations`, which reserves the precomputed blur for windows with only
 the wallpaper and bottom layers beneath them.
 
+## Resize-stable window blur
+
+While a window is resized by its client (a pointer drag of a floating window),
+its own blur captures and blurs the whole output instead of a domain around the
+window. The blurred texture then depends only on the backdrop, so its retained
+identity leaves out the window's region and corner coverage: the drag blurs
+once and every later frame composites the window's current slice of the same
+texture, as long as nothing below the window changes. The blur stays exact,
+including over other windows. The first frame of a drag pays one full-output
+blur, and the window returns to its local domain once the drag ends.
+`stabilityMissesByInstance` in `astreactl effects retained` names the reasons
+an instance still re-blurs.
+
 When GPU timing is active, `event=effect_gpu_timing` reports
 `replay_capture_cache_hits`, `replay_capture_cache_full_refreshes`,
 `replay_capture_cache_zero_copy_hits`, `replay_capture_cache_update_pixels`,

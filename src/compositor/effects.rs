@@ -159,6 +159,12 @@ pub struct ResolvedEffectInstance {
     /// for this instance's final composite. `None` keeps the visual group's
     /// opacity. Folded into `signature` when present.
     pub composite_opacity: Option<f32>,
+    /// Set while the window under this blur is being resized by its client:
+    /// the backdrop is captured and blurred over the whole output, so the
+    /// blurred texture no longer depends on the window's region or coverage,
+    /// and this signature (the instance's without them) identifies it. A
+    /// drag then blurs once and composites the window's slice every frame.
+    pub stable_backdrop_signature: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -441,8 +447,19 @@ impl super::CompositorState {
                 } else {
                     self.window_corner_coverage(surface, *origin)
                 };
+                let stable_backdrop_signature = (self.client_led_resize_root()
+                    == Some(root_surface_id))
+                .then(|| {
+                    stable_backdrop_effect_signature(
+                        surface.surface_id,
+                        EffectAnchor::BeforeSurface(surface.surface_id),
+                        selected_program,
+                        &selected_parameter_block,
+                    )
+                });
                 let mut instance = ResolvedEffectInstance {
                     composite_opacity: None,
+                    stable_backdrop_signature,
                     id: background_effect_instance_id(surface.surface_id),
                     program: selected_program,
                     anchor: EffectAnchor::BeforeSurface(surface.surface_id),
@@ -588,6 +605,7 @@ impl super::CompositorState {
                     self.window_corner_coverage(surface, *origin)
                 };
                 let mut instance = ResolvedEffectInstance {
+                    stable_backdrop_signature: None,
                     composite_opacity: None,
                     id: background_effect_instance_id(surface.surface_id),
                     program: selected_program,
@@ -879,6 +897,7 @@ impl super::CompositorState {
             id
         };
         let instance = ResolvedEffectInstance {
+            stable_backdrop_signature: None,
             composite_opacity: None,
             id,
             program,
@@ -1095,6 +1114,7 @@ impl super::CompositorState {
             id
         };
         let instance = ResolvedEffectInstance {
+            stable_backdrop_signature: None,
             composite_opacity: None,
             id,
             program,
@@ -1490,6 +1510,26 @@ pub(in crate::compositor) fn fold_composite_opacity_signature(
 }
 
 #[allow(dead_code)] // Called by the staged internal assignment API.
+/// The signature of a blur whose backdrop is captured over the whole output:
+/// the region and coverage only shape its final composite, so they are left
+/// out and a resizing window keeps one blurred texture.
+pub(in crate::compositor) fn stable_backdrop_effect_signature(
+    surface_id: u32,
+    anchor: EffectAnchor,
+    program: EffectProgramId,
+    parameter_block: &EffectParameterBlock,
+) -> u64 {
+    (internal_effect_signature(
+        surface_id,
+        anchor,
+        program,
+        &EffectRegion::empty(),
+        parameter_block,
+        None,
+    ) ^ 0x5354_4142_4c45_0000)
+        .wrapping_mul(0x1000_0000_01b3)
+}
+
 pub(in crate::compositor) fn internal_effect_signature(
     surface_id: u32,
     anchor: EffectAnchor,
@@ -1611,6 +1651,7 @@ fn scene_signature(generation: u64, instances: &[ResolvedEffectInstance]) -> u64
             u64::from(instance.scene_order.group_order),
             u64::from(instance.scene_order.surface_order),
             u64::from(instance.scene_order.phase),
+            instance.stable_backdrop_signature.unwrap_or(0),
         ] {
             signature ^= value;
             signature = signature.wrapping_mul(0x1000_0000_01b3);
@@ -1649,6 +1690,7 @@ mod tests {
             .bounding_rect()
             .expect("test effect region must not be empty");
         ResolvedEffectInstance {
+            stable_backdrop_signature: None,
             composite_opacity: None,
             id,
             program: EffectProgramId::new(1).unwrap(),

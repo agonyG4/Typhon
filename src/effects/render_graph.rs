@@ -2925,6 +2925,16 @@ fn compile_frame_execution_graph(
             source_damage,
             output_bounds,
         );
+        let stable_backdrop_signature = instance
+            .stable_backdrop_signature
+            .filter(|_| {
+                program.lowering.uses_backdrop && !precomputed_consumers.contains(&instance.id)
+            });
+        if stable_backdrop_signature.is_some() {
+            // Capture and blur the whole output: the blurred texture then
+            // depends only on the backdrop, not on this window's size.
+            effect_damage.capture_region = EffectRegion::from_rect(output_bounds);
+        }
         if shell_damage.consumers.contains(&instance.id) {
             effect_damage.output_damage = if shell_damage.backdrop_static {
                 // Its input is a cached texture that cannot change this frame,
@@ -2978,7 +2988,7 @@ fn compile_frame_execution_graph(
         )?;
         compiled_instances.push(CompiledEffectInstance {
             id: instance.id,
-            semantic_signature: instance.signature,
+            semantic_signature: stable_backdrop_signature.unwrap_or(instance.signature),
             frame_demand: instance.frame_demand,
             output_influence_region: effect_damage.dependency_region.clone(),
             capture_region: effect_damage.capture_region,
@@ -3955,6 +3965,7 @@ mod tests {
         let mut registry = EffectRegistry::empty();
         registry.insert(validated).unwrap();
         let instance = ResolvedEffectInstance {
+            stable_backdrop_signature: None,
             composite_opacity: None,
             id: EffectInstanceId::new(1).unwrap(),
             program: EffectProgramId::new(1).unwrap(),
@@ -3989,6 +4000,7 @@ mod tests {
         region: EffectRegion,
     ) -> ResolvedEffectInstance {
         ResolvedEffectInstance {
+            stable_backdrop_signature: None,
             composite_opacity: None,
             id: EffectInstanceId::new(id).expect("test instance id is non-zero"),
             program,
@@ -4037,6 +4049,7 @@ mod tests {
                 EffectRect::new(30 + i32::try_from(index).unwrap() * 120, 40, 80, 60).unwrap(),
             );
             instances.push(ResolvedEffectInstance {
+                stable_backdrop_signature: None,
                 composite_opacity: None,
                 id: EffectInstanceId::new(id).unwrap(),
                 program: program_id,
@@ -4596,6 +4609,7 @@ mod tests {
                         .expect("test effect region"),
                 );
                 ResolvedEffectInstance {
+                    stable_backdrop_signature: None,
                     composite_opacity: None,
                     id: EffectInstanceId::new(
                         u64::try_from(index + 1).expect("test instance id fits"),
@@ -5341,6 +5355,7 @@ mod tests {
         let scene = ResolvedEffectScene::new(
             1,
             vec![ResolvedEffectInstance {
+                stable_backdrop_signature: None,
                 composite_opacity: None,
                 id: EffectInstanceId::new(1).unwrap(),
                 program: EffectProgramId::new(19).unwrap(),
@@ -5491,6 +5506,59 @@ mod tests {
                 EffectRect::new(0, 0, 1920, 1080).unwrap(),
             )
         );
+    }
+
+    #[test]
+    fn stable_backdrop_blurs_the_output_once_whatever_the_window_size() {
+        let output = EffectRect::new(0, 0, 1920, 1080).unwrap();
+        let composite_input = |width, height| {
+            let region = EffectRegion::from_rect(EffectRect::new(100, 80, width, height).unwrap());
+            let (mut scene, registry) = blur_scene_with_region(region.clone());
+            scene.instances[0].stable_backdrop_signature = Some(42);
+            let FrameExecutionPlan::EffectGraph(graph) =
+                compile_frame_execution_plan(&scene, &region, output, &registry).unwrap()
+            else {
+                panic!("visible effects must compile to an effect graph");
+            };
+            let capture = graph
+                .textures
+                .iter()
+                .find(|texture| texture.source == GraphTextureSource::CapturedScene)
+                .unwrap();
+            assert_eq!(capture.domain, output);
+            assert_eq!(graph.instances[0].semantic_signature, 42);
+            let composite = graph
+                .passes
+                .iter()
+                .find(|pass| pass.kind == RenderPassKind::Composite)
+                .unwrap();
+            let mut input = graph
+                .textures
+                .iter()
+                .find(|texture| composite.inputs.first() == Some(&texture.id))
+                .unwrap()
+                .clone();
+            input.id = GraphTextureId::new(1).unwrap();
+            input.first_use = None;
+            input.last_use = None;
+            input
+        };
+        assert_eq!(composite_input(320, 180), composite_input(400, 240));
+    }
+
+    #[test]
+    fn ordinary_backdrop_keeps_the_instance_signature() {
+        let (scene, registry) = blur_scene();
+        let FrameExecutionPlan::EffectGraph(graph) = compile_frame_execution_plan(
+            &scene,
+            &scene.instances[0].region,
+            EffectRect::new(0, 0, 1920, 1080).unwrap(),
+            &registry,
+        )
+        .unwrap() else {
+            panic!("visible effects must compile to an effect graph");
+        };
+        assert_eq!(graph.instances[0].semantic_signature, 7);
     }
 
     #[test]
@@ -6538,6 +6606,7 @@ mod tests {
         let child = |id, surface_id, surface_order| {
             let region = EffectRegion::from_rect(EffectRect::new(100, 80, 320, 180).unwrap());
             ResolvedEffectInstance {
+                stable_backdrop_signature: None,
                 composite_opacity: None,
                 id: EffectInstanceId::new(id).unwrap(),
                 program,
@@ -6848,6 +6917,7 @@ mod tests {
         let scene = ResolvedEffectScene::new(
             1,
             vec![ResolvedEffectInstance {
+                stable_backdrop_signature: None,
                 composite_opacity: None,
                 id: EffectInstanceId::new(1).unwrap(),
                 program: EffectProgramId::new(9).unwrap(),
@@ -6913,6 +6983,7 @@ mod tests {
         let scene = ResolvedEffectScene::new(
             1,
             vec![ResolvedEffectInstance {
+                stable_backdrop_signature: None,
                 composite_opacity: None,
                 id: EffectInstanceId::new(1).unwrap(),
                 program: EffectProgramId::new(11).unwrap(),
@@ -7103,6 +7174,7 @@ mod tests {
         let scene = ResolvedEffectScene::new(
             1,
             vec![ResolvedEffectInstance {
+                stable_backdrop_signature: None,
                 composite_opacity: None,
                 id: EffectInstanceId::new(1).unwrap(),
                 program: EffectProgramId::new(12).unwrap(),
@@ -7292,6 +7364,7 @@ mod tests {
         let scene = ResolvedEffectScene::new(
             1,
             vec![ResolvedEffectInstance {
+                stable_backdrop_signature: None,
                 composite_opacity: None,
                 id: EffectInstanceId::new(1).unwrap(),
                 program: EffectProgramId::new(10).unwrap(),
@@ -8696,6 +8769,7 @@ mod tests {
         let make_instance = |id, surface, rect| {
             let region = EffectRegion::from_rect(rect);
             ResolvedEffectInstance {
+                stable_backdrop_signature: None,
                 composite_opacity: None,
                 id: EffectInstanceId::new(id).unwrap(),
                 program: EffectProgramId::new(1).unwrap(),
@@ -8870,6 +8944,7 @@ mod tests {
                 let id = u64::try_from(index + 1).unwrap();
                 let surface = u32::try_from(index + 1).unwrap();
                 ResolvedEffectInstance {
+                    stable_backdrop_signature: None,
                     composite_opacity: None,
                     id: EffectInstanceId::new(id).unwrap(),
                     program: program_ids[index],
