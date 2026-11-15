@@ -2845,9 +2845,9 @@ impl OwnCompositorServer {
         let _ = self.display.flush_clients();
     }
 
-    /// See `CompositorState::resize_commit_awaited`.
-    pub fn resize_commit_awaited(&self) -> bool {
-        self.state.resize_commit_awaited()
+    /// See `CompositorState::client_led_resize_active`.
+    pub fn client_led_resize_active(&self) -> bool {
+        self.state.client_led_resize_active()
     }
 
     /// See `CompositorState::note_resize_composite_lead`.

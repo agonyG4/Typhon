@@ -235,14 +235,11 @@ impl CompositorState {
         .then_some(interaction.root_surface_id)
     }
 
-    /// Whether a client-led resize has a configure out whose commit has not
-    /// arrived: the next composite is worth holding for it.
-    pub(in crate::compositor) fn resize_commit_awaited(&self) -> bool {
-        self.client_led_resize_root().is_some_and(|root| {
-            self.resize_configure_flows
-                .get(&root)
-                .is_some_and(ResizeConfigureFlow::has_in_flight)
-        })
+    /// Whether the pointer drives a client-led resize. Its next commit is
+    /// always on the way, so a composite without new content is worth
+    /// holding for it.
+    pub(in crate::compositor) fn client_led_resize_active(&self) -> bool {
+        self.client_led_resize_root().is_some()
     }
 
     /// Records how long before a refresh a composite has to start (render

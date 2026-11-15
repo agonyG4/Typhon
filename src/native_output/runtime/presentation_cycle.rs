@@ -772,11 +772,13 @@ impl NativeRuntime {
                 .saturating_add(render_latch_margin_ns),
         );
         // Fixed refresh, nothing in flight: start the render late enough
-        // that it still makes the refresh it would get now. While a
-        // client-led resize commit is due, hold the render for it the same
-        // way; its arrival ends the hold.
+        // that it still makes the refresh it would get now. A client-led
+        // resize is always latched: its next commit is always on the way,
+        // the lead timer lands it just before the latched start, and a later
+        // start still presents at the same refresh (measured 2026-11-14:
+        // cfg->present p50 10.5 -> 4.2 ms on the GL probe, 0 late frames).
         *render_latch_target = (explicit_output
-            && (render_start_late_latch() || server.resize_commit_awaited())
+            && (render_start_late_latch() || server.client_led_resize_active())
             && !reactive_presentation_candidate
             && !confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
             && scheduled_presentation_target.is_none()

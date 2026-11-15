@@ -2502,22 +2502,7 @@ fn client_led_left_edge_resize_moves_with_the_client_commit() {
 }
 
 #[test]
-fn client_led_resize_awaits_the_commit_of_a_sent_configure() {
-    let socket_name = unique_socket_name();
-    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
-    server.set_resize_visual_client_led_for_test(true);
-    let socket_path = runtime_socket_path(&socket_name);
-    let (commands, server_thread) = spawn_controllable_test_server(server);
-
-    create_buffered_toplevel_then_left_edge_shrink_before_client_commit(&socket_path, &commands)
-        .unwrap();
-    let server = stop_controllable_test_server(commands, server_thread);
-
-    assert!(server.resize_commit_awaited());
-}
-
-#[test]
-fn client_led_resize_stops_awaiting_once_the_client_commits() {
+fn client_led_resize_is_active_while_the_pointer_drags() {
     let socket_name = unique_socket_name();
     let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
     server.set_resize_visual_client_led_for_test(true);
@@ -2528,7 +2513,25 @@ fn client_led_resize_stops_awaiting_once_the_client_commits() {
         .unwrap();
     let server = stop_controllable_test_server(commands, server_thread);
 
-    assert!(!server.resize_commit_awaited());
+    assert!(server.client_led_resize_active());
+}
+
+#[test]
+fn client_led_resize_is_inactive_after_release() {
+    let socket_name = unique_socket_name();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    server.set_resize_visual_client_led_for_test(true);
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    create_buffered_toplevel_then_left_edge_shrink_and_release_before_commit(
+        &socket_path,
+        &commands,
+    )
+    .unwrap();
+    let server = stop_controllable_test_server(commands, server_thread);
+
+    assert!(!server.client_led_resize_active());
 }
 
 #[test]
@@ -2543,7 +2546,7 @@ fn preview_resize_never_holds_the_composite() {
         .unwrap();
     let server = stop_controllable_test_server(commands, server_thread);
 
-    assert!(!server.resize_commit_awaited());
+    assert!(!server.client_led_resize_active());
 }
 
 #[test]
