@@ -121,6 +121,9 @@ pub struct FrameCallbackMetrics {
     pub callbacks_completed_after_ready_admission: u64,
     pub callbacks_deferred_ready: u64,
     pub callbacks_completed_at_presentation_fallback: u64,
+    /// Sent as a client-led resize window's content was captured, before
+    /// the frame rendered.
+    pub callbacks_sent_at_resize_capture: u64,
     pub callbacks_retained_after_failed_admission: u64,
     pub callbacks_completed_after_abandonment: u64,
     pub callbacks_found_at_pageflip: u64,

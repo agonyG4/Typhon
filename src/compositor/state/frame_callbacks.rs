@@ -1117,7 +1117,40 @@ impl CompositorState {
         }
     }
 
-    fn record_surface_callback_admission(
+    /// Splits off and sends the frame callbacks of a client-led resize's
+    /// window as its content is captured for a frame, leaving the rest for
+    /// the batch. Such a client draws the next size on its callback; waiting
+    /// for the render to finish (as KWin and Mutter do, and Typhon did) made
+    /// kitty and Brave sit 1.3-1.7 ms on every configure (measured
+    /// 2026-11-15). The captured content no longer depends on the client,
+    /// and buffer reuse is governed by release, not by the callback, so this
+    /// is sway's `max_render_time` order: callback before the repaint.
+    pub(in crate::compositor) fn send_client_led_resize_callbacks_at_capture(
+        &mut self,
+        callbacks: Vec<wl_callback::WlCallback>,
+    ) -> Vec<wl_callback::WlCallback> {
+        let Some(root) = self.client_led_resize_root() else {
+            return callbacks;
+        };
+        let (early, kept): (Vec<_>, Vec<_>) = callbacks.into_iter().partition(|callback| {
+            self.pending_frame_callback_surfaces
+                .get(&callback.id())
+                .is_some_and(|surface_id| {
+                    self.presentation_owner_root_for_surface(*surface_id) == root
+                })
+        });
+        if !early.is_empty() {
+            self.frame_callback_metrics.callbacks_sent_at_resize_capture = self
+                .frame_callback_metrics
+                .callbacks_sent_at_resize_capture
+                .saturating_add(early.len() as u64);
+            self.record_surface_callback_admission(&early, client_pacing_now_ns());
+            self.complete_frame_callbacks(early);
+        }
+        kept
+    }
+
+    pub(in crate::compositor) fn record_surface_callback_admission(
         &mut self,
         callbacks: &[wl_callback::WlCallback],
         admission_ns: u64,

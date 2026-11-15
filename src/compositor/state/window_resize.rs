@@ -226,7 +226,7 @@ impl CompositorState {
 
     /// The root of the floating resize the pointer drives, when it is
     /// client-led.
-    fn client_led_resize_root(&self) -> Option<u32> {
+    pub(in crate::compositor) fn client_led_resize_root(&self) -> Option<u32> {
         let interaction = self.window_interaction?;
         (matches!(interaction.kind, WindowInteractionKind::Resize(_))
             && !interaction.tiled_resize

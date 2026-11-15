@@ -405,6 +405,7 @@ impl CompositorState {
             dmabuf_releases_to_complete_on_present.append(&mut self.pending_dmabuf_buffer_releases);
         }
         let callbacks = self.take_visible_pending_frame_callbacks();
+        let callbacks = self.send_client_led_resize_callbacks_at_capture(callbacks);
         let callback_count = callbacks.len();
         let (mut callback_timing, callback_timing_ambiguous) =
             select_callback_timing(callbacks.iter().filter_map(|callback| {
