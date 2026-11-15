@@ -3892,6 +3892,10 @@ impl NativeFramePacing {
         self.active_origin = PreparedFrameOrigin::Normal;
     }
 
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     pub(crate) fn begin_render_attempt(
         &mut self,
         pacing_mode: NativeOutputPacingMode,

@@ -1259,10 +1259,20 @@ impl NativeRuntime {
         if pending_interactive_visual_work {
             server.record_interactive_scheduler_decision();
         }
-        if scheduler_decision == SchedulerDecision::RenderAhead {
+        if matches!(
+            scheduler_decision,
+            SchedulerDecision::Render | SchedulerDecision::RenderAhead
+        ) {
             let scheduler_visual_work = frame_scheduler.visual_work_queued();
             let pacing_active = frame_pacing.active.is_some();
-            if !scheduler_visual_work || !pacing_active {
+            // A plain Render needs only the pacing owner: begin_render_attempt
+            // rejects a missing one, and that used to end the session.
+            let ownership_broken = if scheduler_decision == SchedulerDecision::RenderAhead {
+                !scheduler_visual_work || !pacing_active
+            } else {
+                frame_pacing.enabled() && !pacing_active
+            };
+            if ownership_broken {
                 frame_pacing.log(
                     "render_admission_ownership_violation",
                     vec![
@@ -1287,7 +1297,7 @@ impl NativeRuntime {
                 // owners through the canonical path; if a render-worker owner
                 // still prevents that, retry the visual work next cycle.
                 eprintln!(
-                    "typhon pacing: event=render_admission_ownership_recovery scheduler_visual_work={scheduler_visual_work} pacing_active={pacing_active} worker_reservation_present={} active_worker_owned={} queued_redraw_requested={} render_generation={render_generation}",
+                    "typhon pacing: event=render_admission_ownership_recovery decision={scheduler_decision:?} scheduler_visual_work={scheduler_visual_work} pacing_active={pacing_active} worker_reservation_present={} active_worker_owned={} queued_redraw_requested={} render_generation={render_generation}",
                     frame_pacing.worker_reservation_present(),
                     frame_pacing.active_worker_owned(),
                     *queued_redraw_requested,
