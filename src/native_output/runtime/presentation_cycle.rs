@@ -514,7 +514,19 @@ impl NativeRuntime {
             presentation_timing.apply_guard_ns(),
         );
         frame_pacing.note_prediction(prediction);
-        let predicted_total_cost = Duration::from_nanos(prediction.total_cost_ns);
+        // A client-led resize plans against the recent p95, not the window
+        // max: one slow render before the drag (the window mapping) otherwise
+        // stays the max for 120 samples, and its cost either kept the latch
+        // off or planned two refreshes ahead, so the first ~0.5 s of every
+        // drag showed content 2-3 refreshes late (measured 2026-11-15). A
+        // real overload still shows in the p95, and a miss resets the
+        // estimator to its independent floor.
+        let client_led_resize = server.client_led_resize_active();
+        let predicted_total_cost = Duration::from_nanos(if client_led_resize {
+            prediction.sustained_total_cost_ns.min(prediction.total_cost_ns)
+        } else {
+            prediction.total_cost_ns
+        });
         let explicit_output = matches!(&**scanout, NativeScanoutBackend::AtomicEglGbm(_));
         let pending_target = if explicit_output {
             pending_fixed_target_for_scanout(scanout)?
@@ -766,19 +778,8 @@ impl NativeRuntime {
         // A client-led resize commit lands by the last start that makes the
         // refresh; the lead timer aims its configures there.
         let render_latch_margin_ns = presentation_timing.render_latch_margin_ns(scheduler_now.get());
-        let client_led_resize = server.client_led_resize_active();
-        // A resize latch plans against the recent p95, not the window max: one
-        // slow render before the drag (the window mapping) otherwise held the
-        // predicted cost above a refresh for the first 120 samples and left
-        // ~0.5 s of every drag unlatched (measured 2026-11-15). A real
-        // overload still shows in the p95, and a miss resets the estimator.
-        let latch_cost = if client_led_resize && !render_start_late_latch() {
-            Duration::from_nanos(prediction.sustained_total_cost_ns.min(prediction.total_cost_ns))
-        } else {
-            predicted_total_cost
-        };
         server.note_resize_composite_lead(
-            u64::try_from(latch_cost.as_nanos())
+            u64::try_from(predicted_total_cost.as_nanos())
                 .unwrap_or(u64::MAX)
                 .saturating_add(render_latch_margin_ns),
         );
@@ -799,7 +800,7 @@ impl NativeRuntime {
             late_latched_render_target(
                 presentation_deadline,
                 scheduler_now,
-                latch_cost,
+                predicted_total_cost,
                 prediction.p90_recent_render_ns,
                 presentation_timing.apply_guard_ns(),
                 render_latch_margin_ns,
