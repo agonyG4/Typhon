@@ -353,6 +353,126 @@ pub(super) struct PendingFloatingResize {
     pub(super) edges: ResizeEdges,
 }
 
+/// Slack added to the client's measured response time: timer wake lateness
+/// plus the commit's own dispatch before the composite starts.
+const RESIZE_CONFIGURE_LEAD_MARGIN_NS: u64 = 700_000;
+/// A lead this close to a whole refresh gains nothing over sending the
+/// configure at render admission.
+const RESIZE_CONFIGURE_LEAD_MIN_GAIN_NS: u64 = 1_000_000;
+const RESIZE_RESPONSE_SAMPLES: usize = 4;
+
+/// 0 = environment not read yet, 1 = lead, 2 = admission.
+static RESIZE_CONFIGURE_TIMING: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Whether interactive resize configures are timed against the client's
+/// response time instead of being sent at render admission
+/// (`TYPHON_RESIZE_CONFIGURE=admission` turns it off).
+pub fn resize_configure_lead_enabled() -> bool {
+    use std::sync::atomic::Ordering;
+    match RESIZE_CONFIGURE_TIMING.load(Ordering::Relaxed) {
+        0 => {
+            let lead = std::env::var("TYPHON_RESIZE_CONFIGURE")
+                .map_or(true, |value| value != "admission");
+            set_resize_configure_lead_enabled(lead);
+            lead
+        }
+        policy => policy == 1,
+    }
+}
+
+pub fn set_resize_configure_lead_enabled(lead: bool) {
+    RESIZE_CONFIGURE_TIMING.store(
+        if lead { 1 } else { 2 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// 0 = environment not read yet, 1 = preview, 2 = client.
+static RESIZE_VISUAL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether a floating interactive resize shows the client's committed size
+/// instead of a compositor preview that follows the pointer
+/// (`TYPHON_RESIZE_VISUAL=client`).
+///
+/// The preview moves frame, shadow and blur ahead of the content, which
+/// trails it by one or two refreshes. Client-led keeps frame and content in
+/// step, as KWin does, at the cost of following the pointer at the client's
+/// pace. Configures are still coalesced to one in flight.
+pub fn resize_visual_client_led() -> bool {
+    use std::sync::atomic::Ordering;
+    match RESIZE_VISUAL.load(Ordering::Relaxed) {
+        0 => {
+            let client = std::env::var("TYPHON_RESIZE_VISUAL").is_ok_and(|value| value == "client");
+            set_resize_visual_client_led(client);
+            client
+        }
+        policy => policy == 2,
+    }
+}
+
+pub fn set_resize_visual_client_led(client: bool) {
+    RESIZE_VISUAL.store(
+        if client { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Times interactive resize configures so the client's commit lands just
+/// before the next composite starts.
+///
+/// A configure sent at render admission is answered right after that
+/// composite began, so the new content waits a whole refresh. Sending it
+/// `response + margin` before the next refresh instead carries a fresher
+/// pointer position into the same composite the old timing reached.
+#[derive(Debug, Default)]
+pub(super) struct ResizeConfigureLead {
+    /// Latest pointer target that has not gone out as a configure.
+    pub(super) target: Option<PendingFloatingResize>,
+    /// Refresh interval of the servicing output; zero until it services.
+    pub(super) refresh_ns: u64,
+    /// The refresh the last lead configure was timed for.
+    pub(super) sent_for_refresh_ns: u64,
+    /// Render admissions that left a configure to a lead that never came.
+    pub(super) unserviced_admissions: u8,
+    response_surface_id: u32,
+    response_samples_ns: [u64; RESIZE_RESPONSE_SAMPLES],
+    response_sample_count: usize,
+}
+
+impl ResizeConfigureLead {
+    /// Records how long the client took from a resize configure to the
+    /// commit that answered it.
+    pub(super) fn note_response(&mut self, surface_id: u32, response: std::time::Duration) {
+        if self.response_surface_id != surface_id {
+            self.response_surface_id = surface_id;
+            self.response_sample_count = 0;
+        }
+        let index = self.response_sample_count % RESIZE_RESPONSE_SAMPLES;
+        self.response_samples_ns[index] = u64::try_from(response.as_nanos()).unwrap_or(u64::MAX);
+        self.response_sample_count = self.response_sample_count.saturating_add(1);
+    }
+
+    /// How long before the next refresh a configure for `surface_id` has to
+    /// go out. None while the client is unmeasured or too slow to gain.
+    pub(super) fn lead_ns(&self, surface_id: u32) -> Option<u64> {
+        if self.response_surface_id != surface_id || self.response_sample_count < 2 {
+            return None;
+        }
+        let known = self.response_sample_count.min(RESIZE_RESPONSE_SAMPLES);
+        let slowest = self.response_samples_ns[..known].iter().copied().max()?;
+        let lead = slowest.saturating_add(RESIZE_CONFIGURE_LEAD_MARGIN_NS);
+        (self.refresh_ns != 0
+            && lead.saturating_add(RESIZE_CONFIGURE_LEAD_MIN_GAIN_NS) <= self.refresh_ns)
+            .then_some(lead)
+    }
+
+    /// Whether `next_refresh_ns` is the refresh the last configure aimed at.
+    pub(super) fn already_sent_for(&self, next_refresh_ns: u64) -> bool {
+        self.sent_for_refresh_ns.abs_diff(next_refresh_ns) < self.refresh_ns / 2
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PendingResizeConfigure {
     pub(super) surface_id: u32,

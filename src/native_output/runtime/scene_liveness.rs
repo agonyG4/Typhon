@@ -21,6 +21,18 @@ impl NativeRuntime {
         self.install_native_wake_plan(plan, now_ns)
     }
 
+    fn service_resize_configure_lead(&mut self, now_ns: u64) -> Option<u64> {
+        if !self.server.has_pending_resize_configure_lead() {
+            return None;
+        }
+        let (next_refresh_ns, refresh_ns) = self
+            .head
+            .presentation_deadline
+            .next_anchored_refresh_ns(MonotonicTimestampNs::new(now_ns))?;
+        self.server
+            .service_resize_configure_lead(now_ns, next_refresh_ns, refresh_ns)
+    }
+
     /// Wake plan for the active head plus the global deadlines; heads are
     /// merged by `arm_runtime_deadline`.
     fn head_runtime_wake_plan(&mut self, now_ns: u64) -> NativeResult<NativeWakePlan> {
@@ -87,6 +99,9 @@ impl NativeRuntime {
             .vrr_cadence
             .secondary_hold()
             .wake_deadline_ns(now_ns);
+        // Interactive resize configures go out timed against the next
+        // refresh; this sends one that is due and reports the next instant.
+        let resize_configure_lead_deadline_ns = self.service_resize_configure_lead(now_ns);
         let scene_visual_debt_continuation = visual_scene_debt
             && scheduler_wake_requirement.is_none()
             && !scene_visual_debt_has_external_wake_owner
@@ -138,6 +153,7 @@ impl NativeRuntime {
             scratch_maintenance_deadline_ns,
             cursor_animation_deadline_ns,
             secondary_hold_deadline_ns,
+            resize_configure_lead_deadline_ns,
             input_backlog: self.input_epoch.backlog_pending(),
             astrea_publication: self.server.has_pending_astrea_toplevel_publication(),
             commit_timing_planning: self.server.has_pending_commit_timing_planning(),
@@ -181,6 +197,9 @@ impl NativeRuntime {
                     NativeDeadlineOwner::ScratchMaintenance => "deadline:scratch_maintenance",
                     NativeDeadlineOwner::CursorAnimation => "deadline:cursor_animation",
                     NativeDeadlineOwner::SecondaryHold => "deadline:secondary_hold",
+                    NativeDeadlineOwner::ResizeConfigureLead => {
+                        "deadline:resize_configure_lead"
+                    }
                 }
             } else if plan
                 .continuation

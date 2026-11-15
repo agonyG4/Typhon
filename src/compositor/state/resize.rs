@@ -188,6 +188,10 @@ impl CompositorState {
             .get_mut(&surface_id)
             .and_then(|flow| flow.capture(commit_sequence));
         if let Some(snapshot) = snapshot {
+            if snapshot.resizing {
+                self.resize_configure_lead
+                    .note_response(surface_id, snapshot.emitted_at.elapsed());
+            }
             self.resize_flow_metrics.commits_captured =
                 self.resize_flow_metrics.commits_captured.saturating_add(1);
             self.update_resize_captures_pending_metrics(surface_id);
@@ -357,6 +361,21 @@ impl CompositorState {
             .saturating_add(1);
         self.update_resize_captures_pending_metrics(surface_id);
         let resize_metadata = self.active_toplevel_resizes.get(&surface_id).copied();
+        if resize_metadata.is_none()
+            && let Some((width, height)) = snapshot.committed_size
+        {
+            // No preview owns the placement (client-led resize): anchor the
+            // committed size now that the commit's own window geometry is
+            // effective. The commit path anchored it against the previous one.
+            let placement = snapshot.placement_for_committed_size(width, height);
+            if placement != self.surface_placement(surface_id) {
+                self.set_surface_placement_with_cause(
+                    surface_id,
+                    placement,
+                    RenderGenerationCause::WindowResize,
+                );
+            }
+        }
         let _resize_edges = resize_metadata.map(|metadata| metadata.edges);
         let owns_preview = resize_metadata
             .is_some_and(|metadata| metadata.interaction_id == snapshot.interaction_id);

@@ -760,6 +760,13 @@ impl PresentationDeadlinePlanner {
         Some(future_primary.physical_claim())
     }
 
+    /// The first refresh strictly after `now` and the refresh interval, both
+    /// in nanoseconds. None until a presentation has anchored the cadence.
+    pub fn next_anchored_refresh_ns(&self, now: MonotonicTimestampNs) -> Option<(u64, u64)> {
+        let (_, at, estimated) = self.first_future_refresh(now)?;
+        (!estimated).then(|| (at.get(), duration_ns(self.refresh_interval).max(1)))
+    }
+
     /// Select the first fixed-vsync opportunity strictly after `now`.
     /// Prediction is intentionally not an input to cadence selection.
     fn first_future_refresh(

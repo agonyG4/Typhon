@@ -1097,6 +1097,13 @@ pub struct PresentationPolicySnapshot {
     pub held_commits: String,
     pub credit_grant: String,
     pub render_start: String,
+    /// `lead` or `admission`: when interactive resize configures go out.
+    #[serde(default)]
+    pub resize_configure: String,
+    /// `preview` or `client`: whether the resize box follows the pointer or
+    /// the client's committed size.
+    #[serde(default)]
+    pub resize_visual: String,
 }
 
 /// The effect demand planner selected at runtime.

@@ -44,9 +44,10 @@ pub(crate) enum NativeDeadlineOwner {
     ScratchMaintenance,
     CursorAnimation,
     SecondaryHold,
+    ResizeConfigureLead,
 }
 
-const DEADLINE_OWNER_COUNT: usize = 17;
+const DEADLINE_OWNER_COUNT: usize = 18;
 
 const fn deadline_owner_index(owner: NativeDeadlineOwner) -> usize {
     match owner {
@@ -67,6 +68,7 @@ const fn deadline_owner_index(owner: NativeDeadlineOwner) -> usize {
         NativeDeadlineOwner::ScratchMaintenance => 14,
         NativeDeadlineOwner::CursorAnimation => 15,
         NativeDeadlineOwner::SecondaryHold => 16,
+        NativeDeadlineOwner::ResizeConfigureLead => 17,
     }
 }
 
@@ -144,6 +146,8 @@ pub(crate) struct NativeWakePlanInputs {
     pub(crate) cursor_animation_deadline_ns: Option<u64>,
     /// A secondary-only repaint held for the fullscreen cadence owner.
     pub(crate) secondary_hold_deadline_ns: Option<u64>,
+    /// When the pending interactive resize configure has to go out.
+    pub(crate) resize_configure_lead_deadline_ns: Option<u64>,
     pub(crate) input_backlog: bool,
     pub(crate) astrea_publication: bool,
     pub(crate) commit_timing_planning: bool,
@@ -288,7 +292,8 @@ impl NativeWakeAuthorityMetrics {
                     }
                     NativeDeadlineOwner::SystemActionTransport
                     | NativeDeadlineOwner::CursorAnimation
-                    | NativeDeadlineOwner::SecondaryHold => {}
+                    | NativeDeadlineOwner::SecondaryHold
+                    | NativeDeadlineOwner::ResizeConfigureLead => {}
                     NativeDeadlineOwner::SurfacePacing => {
                         self.deadline_owner_surface_pacing =
                             self.deadline_owner_surface_pacing.saturating_add(1)
@@ -451,6 +456,15 @@ pub(crate) fn build_native_wake_plan(inputs: NativeWakePlanInputs) -> NativeWake
             .secondary_hold_deadline_ns
             .map(|at_ns| NativeDeadline {
                 owner: NativeDeadlineOwner::SecondaryHold,
+                at_ns,
+            }),
+    );
+    deadline = earliest_deadline(
+        deadline,
+        inputs
+            .resize_configure_lead_deadline_ns
+            .map(|at_ns| NativeDeadline {
+                owner: NativeDeadlineOwner::ResizeConfigureLead,
                 at_ns,
             }),
     );

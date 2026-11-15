@@ -1108,7 +1108,8 @@ impl NativeRuntime {
             self.input_epoch.backlog_pending(),
             visual_scene_debt,
             cursor_temporal_work,
-        ) {
+        ) || self.server.has_pending_resize_configure_lead()
+        {
             self.arm_runtime_deadline()?;
         }
         if !cycle.shutdown_requested

@@ -2444,6 +2444,86 @@ fn left_edge_resize_shrink_updates_visual_target_before_client_commit() {
 }
 
 #[test]
+fn client_led_left_edge_resize_keeps_committed_visual_before_client_commit() {
+    let socket_name = unique_socket_name();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    server.set_resize_visual_client_led_for_test(true);
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let state = create_buffered_toplevel_then_left_edge_shrink_before_client_commit(
+        &socket_path,
+        &commands,
+    )
+    .unwrap();
+    let server = stop_controllable_test_server(commands, server_thread);
+    let origins = render::surface_origins(server.renderable_surfaces());
+
+    // The configure still tracks the pointer...
+    assert_eq!(state.toplevel_width, 260);
+    assert_eq!(state.toplevel_height, 200);
+    // ...but frame and content stay at the committed geometry.
+    assert_eq!(server.renderable_surfaces()[0].width, 300);
+    assert_eq!(logical_visual_clip(&server.renderable_surfaces()[0]), None);
+    assert_eq!(
+        origins.first().copied(),
+        Some(render::FIRST_SURFACE_OFFSET)
+    );
+}
+
+#[test]
+fn client_led_left_edge_resize_moves_with_the_client_commit() {
+    let socket_name = unique_socket_name();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    server.set_resize_visual_client_led_for_test(true);
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let state = create_buffered_toplevel_then_left_edge_shrink_and_commit_mid_drag(
+        &socket_path,
+        &commands,
+    )
+    .unwrap();
+    let server = stop_controllable_test_server(commands, server_thread);
+    let origins = render::surface_origins(server.renderable_surfaces());
+
+    assert_eq!(state.toplevel_width, 260);
+    let surface = &server.renderable_surfaces()[0];
+    assert_eq!((surface.width, surface.height), (260, 200));
+    assert_eq!(logical_visual_clip(surface), None);
+    // The right edge stays anchored: the commit moves the origin by 40.
+    assert_eq!(
+        origins.first().copied(),
+        Some((
+            render::FIRST_SURFACE_OFFSET.0 + 40,
+            render::FIRST_SURFACE_OFFSET.1,
+        ))
+    );
+}
+
+#[test]
+fn preview_left_edge_resize_commit_mid_drag_lands_at_the_same_place() {
+    let socket_name = unique_socket_name();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    server.set_resize_visual_client_led_for_test(false);
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    create_buffered_toplevel_then_left_edge_shrink_and_commit_mid_drag(&socket_path, &commands)
+        .unwrap();
+    let server = stop_controllable_test_server(commands, server_thread);
+    let origins = render::surface_origins(server.renderable_surfaces());
+
+    assert_eq!(
+        origins.first().copied(),
+        Some((
+            render::FIRST_SURFACE_OFFSET.0 + 40,
+            render::FIRST_SURFACE_OFFSET.1,
+        ))
+    );
+}
+
+#[test]
 fn resize_preview_clamps_to_toplevel_min_size_before_client_commit() {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind(&socket_name).unwrap();

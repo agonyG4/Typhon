@@ -1137,6 +1137,7 @@ impl CompositorState {
         );
         self.pending_window_interaction_pointer = None;
         self.pending_floating_resize = None;
+        self.resize_configure_lead.target = None;
         if matches!(kind, WindowInteractionKind::Move)
             && let Some(active_resize) = self.active_toplevel_resizes.get_mut(&root_surface_id)
         {
@@ -1359,6 +1360,7 @@ impl CompositorState {
     ) -> bool {
         self.pending_window_interaction_pointer = None;
         self.pending_floating_resize = None;
+        self.resize_configure_lead.target = None;
         let interaction = self.window_interaction;
         let snapshot = interaction.map(WindowInteraction::debug_snapshot);
         let root_surface_id = snapshot.map(|snapshot| snapshot.root_surface_id);
@@ -1662,6 +1664,14 @@ impl CompositorState {
             .resize_flow_metrics
             .raw_pointer_resize_updates
             .saturating_add(1);
+        // The configure side tracks the pointer on its own clock; the visual
+        // side below may already show this geometry.
+        self.resize_configure_lead.target = Some(PendingFloatingResize {
+            interaction_id,
+            surface_id: interaction.root_surface_id,
+            geometry: target,
+            edges,
+        });
         if self
             .pending_floating_resize
             .is_some_and(|pending| pending.geometry == target)
@@ -1958,16 +1968,60 @@ impl CompositorState {
                 .floating_geometry_frame_flushes
                 .saturating_add(1);
         }
-        let applied = self.queue_resize_root_window_to(
-            pending.surface_id,
-            pending.geometry.width,
-            pending.geometry.height,
-            pending.geometry.placement,
-            pending.edges,
-            interaction
-                .resize_interaction_id
-                .expect("resize interaction has an ID"),
-        );
+        let resize_interaction_id = interaction
+            .resize_interaction_id
+            .expect("resize interaction has an ID");
+        // Client-led: only the configure moves; the visual follows the
+        // committed size. A preview already active (policy flipped mid-drag)
+        // keeps its owner until the interaction ends.
+        let client_led = self
+            .resize_visual_override
+            .unwrap_or_else(crate::compositor::resize_visual_client_led)
+            && self.toplevel_surfaces.contains_key(&pending.surface_id)
+            && !self.active_toplevel_resizes.contains_key(&pending.surface_id);
+        let applied = if client_led {
+            if !terminal && self.resize_configure_lead_defers_admission(pending.surface_id) {
+                if self.resize_configure_lead.target.is_some() {
+                    self.resize_configure_lead.unserviced_admissions = 1;
+                }
+            } else {
+                self.resize_configure_lead.target = None;
+                self.queue_resize_configure_target(
+                    pending.surface_id,
+                    pending.geometry,
+                    pending.edges,
+                    resize_interaction_id,
+                );
+            }
+            true
+        } else if !terminal && self.resize_configure_lead_defers_admission(pending.surface_id)
+        {
+            // The lead timer sends the configure; admission only moves the
+            // preview. Count it so an absent timer hands the configure back.
+            if self.resize_configure_lead.target.is_some() {
+                self.resize_configure_lead.unserviced_admissions = 1;
+            }
+            let geometry =
+                self.clamp_resize_geometry(pending.surface_id, pending.geometry, pending.edges);
+            self.preview_resize_root_window_to(
+                pending.surface_id,
+                geometry.width,
+                geometry.height,
+                geometry.placement,
+                pending.edges,
+                resize_interaction_id,
+            )
+        } else {
+            self.resize_configure_lead.target = None;
+            self.queue_resize_root_window_to(
+                pending.surface_id,
+                pending.geometry.width,
+                pending.geometry.height,
+                pending.geometry.placement,
+                pending.edges,
+                resize_interaction_id,
+            )
+        };
         if applied {
             self.resize_flow_metrics.resize_updates_applied = self
                 .resize_flow_metrics

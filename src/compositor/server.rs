@@ -1264,6 +1264,11 @@ impl OwnCompositorServer {
         self.state.xdg_popups
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_resize_visual_client_led_for_test(&mut self, client_led: bool) {
+        self.state.resize_visual_override = Some(client_led);
+    }
+
     pub fn renderable_surfaces(&self) -> &[RenderableSurface] {
         &self.state.renderable_surfaces
     }
@@ -2838,6 +2843,27 @@ impl OwnCompositorServer {
         color::flush_pending_color_info(&mut self.state);
         self.state.flush_pending_resize_configure();
         let _ = self.display.flush_clients();
+    }
+
+    pub fn has_pending_resize_configure_lead(&self) -> bool {
+        self.state.has_pending_resize_configure_lead()
+    }
+
+    /// See `CompositorState::service_resize_configure_lead`.
+    pub fn service_resize_configure_lead(
+        &mut self,
+        now_ns: u64,
+        next_refresh_ns: u64,
+        refresh_ns: u64,
+    ) -> Option<u64> {
+        let sent_before = self.state.resize_flow_metrics.configures_sent;
+        let again_at_ns =
+            self.state
+                .service_resize_configure_lead(now_ns, next_refresh_ns, refresh_ns);
+        if self.state.resize_flow_metrics.configures_sent != sent_before {
+            let _ = self.display.flush_clients();
+        }
+        again_at_ns
     }
 
     pub fn flush_pending_interactive_visual_state_for_render_admission(

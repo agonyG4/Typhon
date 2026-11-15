@@ -69,6 +69,18 @@ impl NativeRuntime {
                 "immediate"
             }
             .to_string(),
+            resize_configure: if oblivion_one::compositor::resize_configure_lead_enabled() {
+                "lead"
+            } else {
+                "admission"
+            }
+            .to_string(),
+            resize_visual: if oblivion_one::compositor::resize_visual_client_led() {
+                "client"
+            } else {
+                "preview"
+            }
+            .to_string(),
         }
     }
 
@@ -243,6 +255,10 @@ struct PresentationPolicySetArgs {
     held_commits: Option<String>,
     credit_grant: Option<String>,
     render_start: Option<String>,
+    /// `lead` or `admission`: when interactive resize configures go out.
+    resize_configure: Option<String>,
+    /// `preview` or `client`: what the interactive resize box follows.
+    resize_visual: Option<String>,
 }
 
 impl NativeRuntime {
@@ -258,7 +274,9 @@ impl NativeRuntime {
                         && args.kms_worker.is_none()
                         && args.held_commits.is_none()
                         && args.credit_grant.is_none()
-                        && args.render_start.is_none()) =>
+                        && args.render_start.is_none()
+                        && args.resize_configure.is_none()
+                        && args.resize_visual.is_none()) =>
             {
                 args
             }
@@ -269,6 +287,36 @@ impl NativeRuntime {
                         ControlErrorCode::InvalidArgument,
                         "invalid presentation policy arguments",
                     ),
+                );
+            }
+        };
+        let resize_configure_lead = match args.resize_configure.as_deref() {
+            None => None,
+            Some("lead") => Some(true),
+            Some("admission") => Some(false),
+            Some(_) => {
+                return ControlResponse::failure(
+                    request.id,
+                    ControlError::new(
+                        ControlErrorCode::InvalidArgument,
+                        "presentation policy was not applied",
+                    )
+                    .with_detail("invalid_resize_configure"),
+                );
+            }
+        };
+        let resize_visual_client_led = match args.resize_visual.as_deref() {
+            None => None,
+            Some("client") => Some(true),
+            Some("preview") => Some(false),
+            Some(_) => {
+                return ControlResponse::failure(
+                    request.id,
+                    ControlError::new(
+                        ControlErrorCode::InvalidArgument,
+                        "presentation policy was not applied",
+                    )
+                    .with_detail("invalid_resize_visual"),
                 );
             }
         };
@@ -297,6 +345,12 @@ impl NativeRuntime {
                 ControlError::new(code, "presentation policy was not applied")
                     .with_detail(error.detail()),
             );
+        }
+        if let Some(lead) = resize_configure_lead {
+            oblivion_one::compositor::set_resize_configure_lead_enabled(lead);
+        }
+        if let Some(client_led) = resize_visual_client_led {
+            oblivion_one::compositor::set_resize_visual_client_led(client_led);
         }
         match serde_json::to_value(self.presentation_policy_snapshot()) {
             Ok(result) => ControlResponse::success(request.id, result),

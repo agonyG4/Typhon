@@ -255,7 +255,7 @@ pub fn human(result: &AstreactlResult) -> String {
                 .unwrap_or_default(),
         ),
         AstreactlResult::PresentationPolicy(snapshot) => format!(
-            "Triple buffering: {} (mode {})\nKMS worker: {} (transport {})\nHeld commits: {}\nCredit 2 grant: {}\nRender start: {}",
+            "Triple buffering: {} (mode {})\nKMS worker: {} (transport {})\nHeld commits: {}\nCredit 2 grant: {}\nRender start: {}\nResize configure: {}\nResize visual: {}",
             sanitize_terminal_text(&snapshot.triple_buffering),
             sanitize_terminal_text(&snapshot.buffering_mode),
             sanitize_terminal_text(&snapshot.kms_worker),
@@ -263,6 +263,8 @@ pub fn human(result: &AstreactlResult) -> String {
             sanitize_terminal_text(&snapshot.held_commits),
             sanitize_terminal_text(&snapshot.credit_grant),
             sanitize_terminal_text(&snapshot.render_start),
+            sanitize_terminal_text(&snapshot.resize_configure),
+            sanitize_terminal_text(&snapshot.resize_visual),
         ),
         AstreactlResult::Wallpaper(snapshot) => format!(
             "State: {}\nEffective: {}\nConfigured: {}\nFallback: {}\nGeneration: {}\nError: {}",

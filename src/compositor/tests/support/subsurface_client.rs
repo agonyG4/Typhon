@@ -130,6 +130,47 @@ pub(in crate::compositor::tests) fn create_scaled_buffer_toplevel_then_left_edge
     Ok(state)
 }
 
+/// Left-edge shrink by 40 px mid-drag, then the client answers the configure
+/// with a 260x200 buffer while the pointer is still held.
+pub(in crate::compositor::tests) fn create_buffered_toplevel_then_left_edge_shrink_and_commit_mid_drag(
+    socket_path: &PathBuf,
+    commands: &Sender<ServerCommand>,
+) -> Result<RegistryTestState, Box<dyn std::error::Error>> {
+    let stream = UnixStream::connect(socket_path)?;
+    let connection = Connection::from_socket(stream)?;
+    retain_live_test_connection(connection.clone());
+    let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection)?;
+    let qh = queue.handle();
+
+    let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ())?;
+    let wm_base: client_xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ())?;
+    let shm: client_wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
+    let (surface, _xdg_surface, _toplevel) =
+        create_test_buffered_toplevel(&compositor, &wm_base, &shm, &qh, 300, 200)?;
+    surface.commit();
+    connection.flush()?;
+
+    let mut state = RegistryTestState::default();
+    queue.roundtrip(&mut state)?;
+    commands.send(ServerCommand::BeginFrameAction {
+        x: f64::from(render::FIRST_SURFACE_OFFSET.0) - 3.0,
+        y: f64::from(render::FIRST_SURFACE_OFFSET.1) + 100.0,
+    })?;
+    commands.send(ServerCommand::UpdateInteraction {
+        x: f64::from(render::FIRST_SURFACE_OFFSET.0) + 37.0,
+        y: f64::from(render::FIRST_SURFACE_OFFSET.1) + 100.0,
+    })?;
+    commands.send(ServerCommand::PresentFrame)?;
+    wait_for_server_commands(commands);
+    queue.roundtrip(&mut state)?;
+
+    commit_test_buffered_surface(&surface, &shm, &qh, 260, 200)?;
+    connection.flush()?;
+    queue.roundtrip(&mut state)?;
+    wait_for_server_commands(commands);
+    Ok(state)
+}
+
 pub(in crate::compositor::tests) fn create_toplevel_then_map_subsurface_before_button_release(
     socket_path: &PathBuf,
     commands: &Sender<ServerCommand>,

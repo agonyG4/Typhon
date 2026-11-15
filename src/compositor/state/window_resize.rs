@@ -113,11 +113,32 @@ impl CompositorState {
         if !self.toplevel_surfaces.contains_key(&surface_id) {
             return false;
         };
-        let geometry = self.clamp_resize_geometry(
+        let geometry = self.queue_resize_configure_target(
             surface_id,
             WindowGeometry::new(placement, width, height),
             edges,
+            interaction_id,
         );
+        self.preview_resize_root_window_to(
+            surface_id,
+            geometry.width,
+            geometry.height,
+            geometry.placement,
+            edges,
+            interaction_id,
+        )
+    }
+
+    /// Queues `target` as the next resize configure of an xdg toplevel
+    /// without touching its visual geometry. Returns the clamped geometry.
+    pub(in crate::compositor) fn queue_resize_configure_target(
+        &mut self,
+        surface_id: u32,
+        target: WindowGeometry,
+        edges: ResizeEdges,
+        interaction_id: ResizeInteractionId,
+    ) -> WindowGeometry {
+        let geometry = self.clamp_resize_geometry(surface_id, target, edges);
         let width = geometry.width;
         let height = geometry.height;
         let placement = geometry.placement;
@@ -180,14 +201,81 @@ impl CompositorState {
                 Some(WindowGeometry::new(placement, width, height)),
             );
         }
-        self.preview_resize_root_window_to(
-            surface_id,
-            width,
-            height,
-            placement,
-            edges,
-            interaction_id,
-        )
+        geometry
+    }
+
+    /// The lead for `surface_id` when its interactive resize configures are
+    /// timed by the output runtime rather than sent at render admission.
+    fn resize_configure_lead_ns(&self, surface_id: u32) -> Option<u64> {
+        if !crate::compositor::resize_configure_lead_enabled()
+            || !self.toplevel_surfaces.contains_key(&surface_id)
+        {
+            return None;
+        }
+        self.resize_configure_lead.lead_ns(surface_id)
+    }
+
+    /// Whether render admission should only preview `surface_id` and leave
+    /// its configure to the lead timer. A lead the runtime did not service
+    /// since the previous admission hands the configure back to admission.
+    pub(in crate::compositor) fn resize_configure_lead_defers_admission(
+        &self,
+        surface_id: u32,
+    ) -> bool {
+        self.resize_configure_lead.unserviced_admissions == 0
+            && self.resize_configure_lead_ns(surface_id).is_some()
+    }
+
+    pub(in crate::compositor) fn has_pending_resize_configure_lead(&self) -> bool {
+        self.resize_configure_lead.target.is_some()
+            && crate::compositor::resize_configure_lead_enabled()
+    }
+
+    /// Sends the pending interactive resize target once the client's measured
+    /// response time says its commit will just make the composite that
+    /// starts at `next_refresh_ns`. Returns when to call again, if at all.
+    pub(in crate::compositor) fn service_resize_configure_lead(
+        &mut self,
+        now_ns: u64,
+        next_refresh_ns: u64,
+        refresh_ns: u64,
+    ) -> Option<u64> {
+        self.resize_configure_lead.refresh_ns = refresh_ns;
+        let target = self.resize_configure_lead.target?;
+        let lead_ns = self.resize_configure_lead_ns(target.surface_id)?;
+        // One configure per refresh: a later pointer target waits for the
+        // next interval instead of making the client draw twice.
+        if self.resize_configure_lead.already_sent_for(next_refresh_ns) {
+            return Some(next_refresh_ns);
+        }
+        let send_at_ns = next_refresh_ns.saturating_sub(lead_ns);
+        if now_ns < send_at_ns {
+            return Some(send_at_ns);
+        }
+        self.resize_configure_lead.target = None;
+        self.resize_configure_lead.sent_for_refresh_ns = next_refresh_ns;
+        self.resize_configure_lead.unserviced_admissions = 0;
+        let Some(interaction) = self.window_interaction else {
+            return None;
+        };
+        if interaction.id != target.interaction_id
+            || interaction.root_surface_id != target.surface_id
+            || interaction.tiled_resize
+            || !matches!(interaction.kind, WindowInteractionKind::Resize(_))
+        {
+            return None;
+        }
+        let Some(resize_interaction_id) = interaction.resize_interaction_id else {
+            return None;
+        };
+        self.queue_resize_configure_target(
+            target.surface_id,
+            target.geometry,
+            target.edges,
+            resize_interaction_id,
+        );
+        self.flush_pending_resize_configure();
+        None
     }
 
     pub(in crate::compositor) fn clamp_resize_geometry(

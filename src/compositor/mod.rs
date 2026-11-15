@@ -274,10 +274,15 @@ use input::{
     wayland_event_time, wayland_event_time_from_usec,
 };
 pub use interaction::X11MoveResizeBeginResult;
+pub use interaction::{
+    resize_configure_lead_enabled, resize_visual_client_led, set_resize_configure_lead_enabled,
+    set_resize_visual_client_led,
+};
 use interaction::{
     InteractionCursorOverride, InteractionCursorShape, PendingFloatingResize, PendingNormalRestore,
     PendingNormalRestorePolicy, PendingResizeConfigure, PointerPress, PointerTarget,
-    ResizeAckDecision, ResizeCommitSnapshot, ResizeConfigureFlow, ResizeEdges, RootSurfaceHit,
+    ResizeAckDecision, ResizeCommitSnapshot, ResizeConfigureFlow, ResizeConfigureLead, ResizeEdges,
+    RootSurfaceHit,
     WindowFrameHit, WindowInteraction, WindowInteractionEndReason, WindowInteractionSource,
     interactive_resize_geometry, resize_drag_threshold_reached, resize_edges_for_window_point,
     resize_edges_from_xdg, window_frame_action_for_local_point,
@@ -856,10 +861,10 @@ pub struct CompositorState {
     pub(in crate::compositor) special_workspace_presentation:
         state::special_workspace_presentation::SpecialWorkspacePresentationState,
     pub(in crate::compositor) window_stacking: Vec<WindowId>,
-    pub(in crate::compositor) applied_override_redirect_stack: Option<(XwaylandGeneration, u64)>,
-    xwayland_scene_batch: XwaylandSceneBatchState,
     /// Windows slid to the edges by a click on the bare desktop.
     pub(in crate::compositor) desktop_reveal: Option<state::desktop_reveal::DesktopReveal>,
+    pub(in crate::compositor) applied_override_redirect_stack: Option<(XwaylandGeneration, u64)>,
+    xwayland_scene_batch: XwaylandSceneBatchState,
     pub(in crate::compositor) backend_commands: Vec<window_backend::WindowBackendCommand>,
     cursor_surface_ids: HashSet<u32>,
     focused_client_cursor: Option<ClientCursorChoice>,
@@ -932,6 +937,9 @@ pub struct CompositorState {
     last_pointer_motion_usec: Option<u64>,
     pending_window_interaction_pointer: Option<(WindowInteractionId, f64, f64)>,
     pending_floating_resize: Option<PendingFloatingResize>,
+    resize_configure_lead: ResizeConfigureLead,
+    /// Per-instance override of `resize_visual_client_led` (tests).
+    resize_visual_override: Option<bool>,
     last_relative_pointer_motion: Option<RelativePointerMotion>,
     last_pointer_press: Option<PointerPress>,
     held_pointer_buttons: Vec<PointerPress>,
