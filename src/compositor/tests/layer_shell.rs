@@ -947,6 +947,64 @@ fn remap_after_null_buffer_requires_fresh_configure_ack() {
     stop_test_server(running, server_thread);
 }
 
+// xwayland-satellite unmaps its notification layer surfaces with a null commit while a
+// configure can still be in flight; its late ack of that configure must not kill the client.
+#[test]
+fn late_ack_of_configure_retired_by_unmap_is_ignored() {
+    let socket_name = unique_socket_name();
+    let socket_path = runtime_socket_path(&socket_name);
+    let server = OwnCompositorServer::bind_cpu_composition(socket_name).unwrap();
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+    let (connection, mut queue, qh, compositor, shm, layer_shell) =
+        connect_layer_client(&socket_path);
+    let mut state = RegistryTestState::default();
+
+    let (surface, layer_surface) = create_layer_surface(
+        &compositor,
+        &layer_shell,
+        &qh,
+        client_zwlr_layer_shell_v1::Layer::Top,
+        "notification",
+    );
+    layer_surface.set_anchor(
+        client_zwlr_layer_surface_v1::Anchor::Top | client_zwlr_layer_surface_v1::Anchor::Left,
+    );
+    layer_surface.set_size(200, 50);
+    surface.commit();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    commit_test_buffered_surface(&surface, &shm, &qh, 200, 50).unwrap();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+
+    // A new configure arrives but stays unacked while the client unmaps.
+    state.suppress_layer_surface_ack = true;
+    layer_surface.set_size(300, 60);
+    surface.commit();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    let in_flight = *state.layer_surface_configure_serials.last().unwrap();
+
+    surface.attach(None, 0, 0);
+    surface.commit();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+
+    layer_surface.ack_configure(in_flight);
+    connection.flush().unwrap();
+    queue
+        .roundtrip(&mut state)
+        .expect("a late ack of a retired configure must not be a protocol error");
+
+    // An ack of a serial never sent is still rejected.
+    layer_surface.ack_configure(in_flight.wrapping_add(1000));
+    connection.flush().unwrap();
+    assert!(queue.roundtrip(&mut state).is_err());
+
+    commands.send(ServerCommand::Stop).unwrap();
+    let _server = server_thread.join().unwrap();
+}
+
 #[test]
 fn unmapping_exclusive_panel_rearranges_remaining_layer_surfaces() {
     let socket_name = unique_socket_name();

@@ -304,6 +304,10 @@ pub(super) struct LayerSurfaceRole {
     pub(super) pending_configures: VecDeque<PendingLayerConfigure>,
     pub(super) pending_ack_for_next_surface_commit: Option<PendingLayerConfigure>,
     pub(super) last_acknowledged_serial: Option<u32>,
+    /// Serials sent to this role that an unmap retired before the client acked them. The
+    /// client may still ack one of those: the configure was in flight when it unmapped. That
+    /// late ack is harmless and is ignored instead of killing the client.
+    pub(super) retired_configure_serials: Vec<u32>,
     pub(super) last_configure_size: Option<(u32, u32)>,
     pub(super) mapped: bool,
     pub(super) geometry: Option<LayerGeometry>,
@@ -342,6 +346,7 @@ impl LayerSurfaceRole {
             pending_configures: VecDeque::new(),
             pending_ack_for_next_surface_commit: None,
             last_acknowledged_serial: None,
+            retired_configure_serials: Vec::new(),
             last_configure_size: None,
             mapped: false,
             geometry: None,
@@ -636,7 +641,11 @@ impl CompositorState {
         role.initial_configure_acknowledged = false;
         role.pending_ack_for_next_surface_commit = None;
         role.last_acknowledged_serial = None;
-        role.pending_configures.clear();
+        role.retired_configure_serials = role
+            .pending_configures
+            .drain(..)
+            .map(|configure| configure.serial)
+            .collect();
         role.last_configure_size = None;
         role.initial_configure_sent = false;
         if was_mapped {
@@ -732,6 +741,12 @@ impl CompositorState {
             .iter()
             .position(|configure| configure.serial == serial)
         else {
+            if role.retired_configure_serials.contains(&serial) {
+                layer_shell_debug_log(|| {
+                    format!("ack surface={surface_id} serial={serial} retired by unmap, ignored")
+                });
+                return true;
+            }
             layer_shell_debug_log(|| format!("ack surface={surface_id} serial={serial} unknown"));
             return false;
         };
@@ -896,6 +911,7 @@ impl CompositorState {
         role.geometry = Some(geometry);
         role.last_configure_size = Some(geometry.size());
         role.pending_configures.push_back(configure);
+        role.retired_configure_serials.clear();
         role.resource
             .configure(serial, geometry.width, geometry.height);
         layer_shell_debug_log(|| {
