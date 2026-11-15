@@ -215,6 +215,13 @@ impl CompositorState {
         self.resize_configure_lead.lead_ns(surface_id)
     }
 
+    /// Whether `surface_id` asked for a frame callback that has not gone out.
+    fn surface_frame_callback_pending(&self, surface_id: u32) -> bool {
+        self.pending_frame_callback_surfaces
+            .values()
+            .any(|pending| *pending == surface_id)
+    }
+
     /// Whether a floating resize of `surface_id` shows the client's committed
     /// size (no compositor preview owns it).
     pub(in crate::compositor) fn client_led_resize_surface(&self, surface_id: u32) -> bool {
@@ -298,6 +305,17 @@ impl CompositorState {
         let send_at_ns = next_refresh_ns.saturating_sub(lead_ns);
         if now_ns < send_at_ns {
             return Some(send_at_ns);
+        }
+        // The runtime recomputes its wake plan after the admission that sends
+        // the callback, so the held configure goes out on that pass.
+        if client_led
+            && let Some(hold_until_ns) = ResizeConfigureLead::callback_hold_until_ns(
+                now_ns,
+                send_at_ns,
+                self.surface_frame_callback_pending(target.surface_id),
+            )
+        {
+            return Some(hold_until_ns);
         }
         self.resize_configure_lead.target = None;
         self.resize_configure_lead.sent_for_refresh_ns = next_refresh_ns;
