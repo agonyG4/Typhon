@@ -215,6 +215,47 @@ impl CompositorState {
         self.resize_configure_lead.lead_ns(surface_id)
     }
 
+    /// Whether a floating resize of `surface_id` shows the client's committed
+    /// size (no compositor preview owns it).
+    pub(in crate::compositor) fn client_led_resize_surface(&self, surface_id: u32) -> bool {
+        self.resize_visual_override
+            .unwrap_or_else(crate::compositor::resize_visual_client_led)
+            && self.toplevel_surfaces.contains_key(&surface_id)
+            && !self.active_toplevel_resizes.contains_key(&surface_id)
+    }
+
+    /// The root of the floating resize the pointer drives, when it is
+    /// client-led.
+    fn client_led_resize_root(&self) -> Option<u32> {
+        let interaction = self.window_interaction?;
+        (matches!(interaction.kind, WindowInteractionKind::Resize(_))
+            && !interaction.tiled_resize
+            && interaction.drag_committed
+            && self.client_led_resize_surface(interaction.root_surface_id))
+        .then_some(interaction.root_surface_id)
+    }
+
+    /// Whether a client-led resize has a configure out whose commit has not
+    /// arrived: the next composite is worth holding for it.
+    pub(in crate::compositor) fn resize_commit_awaited(&self) -> bool {
+        self.client_led_resize_root().is_some_and(|root| {
+            self.resize_configure_flows
+                .get(&root)
+                .is_some_and(ResizeConfigureFlow::has_in_flight)
+        })
+    }
+
+    /// Records how long before a refresh a composite has to start (render
+    /// cost plus margin) so lead configures aim at that start. Only kept
+    /// while a client-led resize runs.
+    pub(in crate::compositor) fn note_resize_composite_lead(&mut self, lead_ns: u64) {
+        self.resize_configure_lead.composite_lead_ns = if self.client_led_resize_root().is_some() {
+            lead_ns
+        } else {
+            0
+        };
+    }
+
     /// Whether render admission should only preview `surface_id` and leave
     /// its configure to the lead timer. A lead the runtime did not service
     /// since the previous admission hands the configure back to admission.
@@ -243,6 +284,14 @@ impl CompositorState {
         self.resize_configure_lead.refresh_ns = refresh_ns;
         let target = self.resize_configure_lead.target?;
         let lead_ns = self.resize_configure_lead_ns(target.surface_id)?;
+        // A client-led commit is composited when it lands; it has to land
+        // before the last composite start that still makes the refresh.
+        let next_refresh_ns = if self.client_led_resize_surface(target.surface_id) {
+            self.resize_configure_lead
+                .composite_start_ns(now_ns, next_refresh_ns)
+        } else {
+            next_refresh_ns
+        };
         // One configure per refresh: a later pointer target waits for the
         // next interval instead of making the client draw twice.
         if self.resize_configure_lead.already_sent_for(next_refresh_ns) {

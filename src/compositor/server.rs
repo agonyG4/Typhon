@@ -2845,6 +2845,16 @@ impl OwnCompositorServer {
         let _ = self.display.flush_clients();
     }
 
+    /// See `CompositorState::resize_commit_awaited`.
+    pub fn resize_commit_awaited(&self) -> bool {
+        self.state.resize_commit_awaited()
+    }
+
+    /// See `CompositorState::note_resize_composite_lead`.
+    pub fn note_resize_composite_lead(&mut self, lead_ns: u64) {
+        self.state.note_resize_composite_lead(lead_ns);
+    }
+
     pub fn has_pending_resize_configure_lead(&self) -> bool {
         self.state.has_pending_resize_configure_lead()
     }

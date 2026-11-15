@@ -763,10 +763,20 @@ impl NativeRuntime {
             *triple_buffer_policy == AdaptiveTripleBufferPolicy::Force,
             *scheduled_presentation_target,
         );
+        // A client-led resize commit lands by the last start that makes the
+        // refresh; the lead timer aims its configures there.
+        let render_latch_margin_ns = presentation_timing.render_latch_margin_ns(scheduler_now.get());
+        server.note_resize_composite_lead(
+            u64::try_from(predicted_total_cost.as_nanos())
+                .unwrap_or(u64::MAX)
+                .saturating_add(render_latch_margin_ns),
+        );
         // Fixed refresh, nothing in flight: start the render late enough
-        // that it still makes the refresh it would get now.
+        // that it still makes the refresh it would get now. While a
+        // client-led resize commit is due, hold the render for it the same
+        // way; its arrival ends the hold.
         *render_latch_target = (explicit_output
-            && render_start_late_latch()
+            && (render_start_late_latch() || server.resize_commit_awaited())
             && !reactive_presentation_candidate
             && !confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
             && scheduled_presentation_target.is_none()
@@ -779,7 +789,7 @@ impl NativeRuntime {
                 predicted_total_cost,
                 prediction.p90_recent_render_ns,
                 presentation_timing.apply_guard_ns(),
-                presentation_timing.render_latch_margin_ns(scheduler_now.get()),
+                render_latch_margin_ns,
             )
         })
         .flatten();

@@ -1974,11 +1974,7 @@ impl CompositorState {
         // Client-led: only the configure moves; the visual follows the
         // committed size. A preview already active (policy flipped mid-drag)
         // keeps its owner until the interaction ends.
-        let client_led = self
-            .resize_visual_override
-            .unwrap_or_else(crate::compositor::resize_visual_client_led)
-            && self.toplevel_surfaces.contains_key(&pending.surface_id)
-            && !self.active_toplevel_resizes.contains_key(&pending.surface_id);
+        let client_led = self.client_led_resize_surface(pending.surface_id);
         let applied = if client_led {
             if !terminal && self.resize_configure_lead_defers_admission(pending.surface_id) {
                 if self.resize_configure_lead.target.is_some() {

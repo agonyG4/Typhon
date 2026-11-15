@@ -438,6 +438,10 @@ pub(super) struct ResizeConfigureLead {
     pub(super) sent_for_refresh_ns: u64,
     /// Render admissions that left a configure to a lead that never came.
     pub(super) unserviced_admissions: u8,
+    /// Predicted render cost plus margin of the output, reported by the
+    /// runtime: a client-led resize commit must land this long before the
+    /// refresh to make it. Zero until reported.
+    pub(super) composite_lead_ns: u64,
     response_surface_id: u32,
     response_samples_ns: [u64; RESIZE_RESPONSE_SAMPLES],
     response_sample_count: usize,
@@ -468,6 +472,20 @@ impl ResizeConfigureLead {
         (self.refresh_ns != 0
             && lead.saturating_add(RESIZE_CONFIGURE_LEAD_MIN_GAIN_NS) <= self.refresh_ns)
             .then_some(lead)
+    }
+
+    /// When the composite that can still make `next_refresh_ns` (or the
+    /// refresh after it, once that start has passed) has to start. Without a
+    /// reported composite lead this is the refresh itself.
+    pub(super) fn composite_start_ns(&self, now_ns: u64, next_refresh_ns: u64) -> u64 {
+        if self.composite_lead_ns == 0 || self.refresh_ns == 0 {
+            return next_refresh_ns;
+        }
+        let mut start_ns = next_refresh_ns.saturating_sub(self.composite_lead_ns);
+        while start_ns <= now_ns {
+            start_ns = start_ns.saturating_add(self.refresh_ns);
+        }
+        start_ns
     }
 
     /// Whether `next_refresh_ns` is the refresh the last configure aimed at.
@@ -1113,6 +1131,35 @@ pub(super) fn window_frame_action_for_local_point(
 mod tests {
     use super::*;
     use std::num::NonZeroU64;
+
+    #[test]
+    fn composite_start_is_the_refresh_without_a_reported_lead() {
+        let lead = ResizeConfigureLead {
+            refresh_ns: 6_000_000,
+            ..ResizeConfigureLead::default()
+        };
+        assert_eq!(lead.composite_start_ns(10_000_000, 12_000_000), 12_000_000);
+    }
+
+    #[test]
+    fn composite_start_sits_one_composite_lead_before_the_refresh() {
+        let lead = ResizeConfigureLead {
+            refresh_ns: 6_000_000,
+            composite_lead_ns: 3_000_000,
+            ..ResizeConfigureLead::default()
+        };
+        assert_eq!(lead.composite_start_ns(7_000_000, 12_000_000), 9_000_000);
+    }
+
+    #[test]
+    fn composite_start_moves_to_the_next_refresh_once_passed() {
+        let lead = ResizeConfigureLead {
+            refresh_ns: 6_000_000,
+            composite_lead_ns: 3_000_000,
+            ..ResizeConfigureLead::default()
+        };
+        assert_eq!(lead.composite_start_ns(10_000_000, 12_000_000), 15_000_000);
+    }
 
     fn resize_interaction(edges: ResizeEdges) -> WindowInteraction {
         WindowInteraction {
