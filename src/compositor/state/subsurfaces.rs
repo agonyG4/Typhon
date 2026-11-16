@@ -694,7 +694,7 @@ impl CompositorState {
         }
         let mut external_content_update_dependencies = external_content_update_dependencies;
         if submission_kind == SurfaceTreeSubmissionKind::ClientAdmission {
-            self.note_partial_present_candidate(surface_id, &nodes);
+            self.note_partial_present_candidate(&nodes);
             external_content_update_dependencies.extend(
                 self.surface_transactions
                     .freeze_pending_descendant_content_updates(surface_id),

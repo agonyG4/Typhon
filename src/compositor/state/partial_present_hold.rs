@@ -53,49 +53,48 @@ pub(in crate::compositor) fn damage_is_partial_present(
 }
 
 impl CompositorState {
-    /// Record the dmabuf attached by a client content update on
-    /// `surface_id` and hold the update when it is a partial frame in a
-    /// buffer the surface has never shown.
+    /// Record the dmabufs attached by a client content update and hold the
+    /// update when one of them is a partial frame in a buffer its surface
+    /// has never shown. Every node counts: during an interactive resize a
+    /// desynchronized page arrives as a child node of the root's commit.
     pub(in crate::compositor) fn note_partial_present_candidate(
         &mut self,
-        surface_id: u32,
         nodes: &[(u32, CachedSubsurfaceCommit)],
     ) {
-        let Some((_, commit)) = nodes.iter().find(|(node_id, _)| *node_id == surface_id) else {
-            return;
-        };
-        let Some(PendingSurfaceAttachment::Buffer(buffer)) = commit.attachment.as_ref() else {
-            return;
-        };
-        let PendingBufferData::Dmabuf(data) = &buffer.data else {
-            return;
-        };
-        let buffer_id = data.identity.id();
-        let recent = self.recent_dmabuf_buffers.entry(surface_id).or_default();
-        if recent.contains(&buffer_id) {
-            return;
-        }
-        let had_content = !recent.is_empty();
-        if recent.len() == RECENT_DMABUF_BUFFERS_PER_SURFACE {
-            recent.pop_front();
-        }
-        recent.push_back(buffer_id);
-        if !had_content
-            || !damage_is_partial_present(commit.damage.as_ref(), data.width(), data.height())
-        {
-            return;
-        }
-        let deadline = fifo_forward_progress_deadline(
-            client_pacing_now_ns(),
-            self.output_refresh.presentation_refresh_nsec(),
-        );
-        self.partial_present_holds.insert(commit.commit_id, deadline);
-        self.invalidate_surface_pacing_deadline_cache();
-        if compositor_debug_surface_logging_enabled() {
+        for (surface_id, commit) in nodes {
+            let Some(PendingSurfaceAttachment::Buffer(buffer)) = commit.attachment.as_ref() else {
+                continue;
+            };
+            let PendingBufferData::Dmabuf(data) = &buffer.data else {
+                continue;
+            };
+            let buffer_id = data.identity.id();
+            let recent = self.recent_dmabuf_buffers.entry(*surface_id).or_default();
+            if recent.contains(&buffer_id) {
+                continue;
+            }
+            let had_content = !recent.is_empty();
+            if recent.len() == RECENT_DMABUF_BUFFERS_PER_SURFACE {
+                recent.pop_front();
+            }
+            recent.push_back(buffer_id);
+            if !had_content
+                || !damage_is_partial_present(commit.damage.as_ref(), data.width(), data.height())
+            {
+                continue;
+            }
+            let deadline = fifo_forward_progress_deadline(
+                client_pacing_now_ns(),
+                self.output_refresh.presentation_refresh_nsec(),
+            );
+            self.partial_present_holds.insert(commit.commit_id, deadline);
+            self.invalidate_surface_pacing_deadline_cache();
             eprintln!(
-                "oblivion-one compositor: partial-present hold surface={surface_id} buffer={}x{}",
+                "typhon.partial_present event=hold surface={surface_id} buffer={}x{} damage={:?} t_ns={}",
                 data.width(),
-                data.height()
+                data.height(),
+                commit.damage,
+                client_pacing_now_ns()
             );
         }
     }
@@ -127,7 +126,15 @@ impl CompositorState {
             return;
         }
         let now = client_pacing_now_ns();
-        self.partial_present_holds.retain(|_, deadline| now < *deadline);
+        self.partial_present_holds.retain(|commit_id, deadline| {
+            let live = now < *deadline;
+            if !live {
+                eprintln!(
+                    "typhon.partial_present event=expired commit={commit_id:?} t_ns={now}"
+                );
+            }
+            live
+        });
         let mut released = Vec::new();
         for (index, transaction) in transactions.iter().enumerate() {
             let held = transaction
@@ -152,6 +159,7 @@ impl CompositorState {
         }
         for commit_id in released {
             self.partial_present_holds.remove(&commit_id);
+            eprintln!("typhon.partial_present event=released commit={commit_id:?} t_ns={now}");
         }
         self.invalidate_surface_pacing_deadline_cache();
     }

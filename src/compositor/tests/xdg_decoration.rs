@@ -1808,6 +1808,89 @@ fn desynchronized_child_waits_for_root_commit_after_resize_ack() {
     stop_server(commands, server_thread);
 }
 
+// Zen recreates its swapchain on a resize step and can present a
+// hover-only frame into the first new page buffer. The page arrives as a
+// child node of the root commit while the resize hold is active.
+#[test]
+fn partial_page_frame_in_fresh_dmabuf_waits_for_the_next_root_commit_during_resize() {
+    let (socket_path, commands, server_thread) = start_server();
+    let mut client = MappedDecorationClient::connect(&socket_path, &commands, 2)
+        .expect("connect decoration client");
+    let dmabuf = client.dmabuf.clone().expect("dmabuf global");
+    let qh = client.queue.handle();
+    let child = client.compositor.create_surface(&qh, ());
+    let subsurface = client
+        .subcompositor
+        .get_subsurface(&child, &client.surface, &qh, ());
+    subsurface.set_desync();
+    client.commit_surface(&commands).unwrap();
+    let first = create_test_dmabuf_buffer_with_size(&dmabuf, &qh, 0xff11_1111, 280, 180).unwrap();
+    child.attach(Some(&first), 0, 0);
+    child.damage_buffer(0, 0, 280, 180);
+    child.commit();
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    let child_width = |commands: &Sender<ServerCommand>| {
+        capture_renderable_surface_snapshot(commands)
+            .iter()
+            .find(|surface| surface.parent_surface_id.is_some())
+            .map(|surface| surface.width)
+    };
+    assert_eq!(child_width(&commands), Some(280));
+
+    commands
+        .send(ServerCommand::BeginResize {
+            x: f64::from(render::FIRST_SURFACE_OFFSET.0) + 290.0,
+            y: f64::from(render::FIRST_SURFACE_OFFSET.1) + 190.0,
+        })
+        .unwrap();
+    commands
+        .send(ServerCommand::UpdateInteraction {
+            x: f64::from(render::FIRST_SURFACE_OFFSET.0) + 330.0,
+            y: f64::from(render::FIRST_SURFACE_OFFSET.1) + 230.0,
+        })
+        .unwrap();
+    commands.send(ServerCommand::PresentFrame).unwrap();
+    wait_for_server_commands(&commands);
+    client.pump(&commands).unwrap();
+    let resize_serial = *client.state.surface_configure_serials.last().unwrap();
+    client.xdg_surface.ack_configure(resize_serial);
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+
+    let partial = create_test_dmabuf_buffer_with_size(&dmabuf, &qh, 0xff22_2222, 320, 220).unwrap();
+    child.attach(Some(&partial), 0, 0);
+    child.damage_buffer(250, 40, 60, 50);
+    child.commit();
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    client.commit_surface(&commands).unwrap();
+    assert_eq!(
+        child_width(&commands),
+        Some(280),
+        "the partial page frame does not publish with the root commit"
+    );
+
+    let full = create_test_dmabuf_buffer_with_size(&dmabuf, &qh, 0xff33_3333, 320, 220).unwrap();
+    child.attach(Some(&full), 0, 0);
+    child.damage_buffer(0, 0, 320, 220);
+    child.commit();
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    client.commit_surface(&commands).unwrap();
+    assert_eq!(
+        child_width(&commands),
+        Some(320),
+        "the next full page frame publishes"
+    );
+
+    commands.send(ServerCommand::EndInteraction).unwrap();
+    wait_for_server_commands(&commands);
+    drop(subsurface);
+    drop(client);
+    stop_server(commands, server_thread);
+}
+
 #[test]
 fn desynchronized_child_waits_for_root_commit_after_mode_transition_ack() {
     let (socket_path, commands, server_thread) = start_server();
