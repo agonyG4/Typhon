@@ -606,6 +606,9 @@ impl SceneRenderState {
                             csd_window_frame(
                                 assignment.target,
                                 (surface.width, surface.height),
+                                surface
+                                    .content_uv_extent
+                                    .is_some_and(|extent| !extent.edge_extend),
                                 mask.insets,
                                 assignment
                                     .visual_clip
@@ -1077,17 +1080,35 @@ impl SceneRenderState {
 fn csd_window_frame(
     target: compositor::SurfaceTargetRect,
     surface_size: (u32, u32),
+    natural_scale: bool,
     insets: [f32; 4],
     visual_clip: Option<compositor::SurfaceTargetRect>,
     scale: f32,
 ) -> Option<EglRect> {
-    let sx = target.width() as f32 / surface_size.0.max(1) as f32;
-    let sy = target.height() as f32 / surface_size.1.max(1) as f32;
     let [left, top, right, bottom] = insets;
-    let mut x0 = target.x() as f32 + left * sx;
-    let mut y0 = target.y() as f32 + top * sy;
-    let mut x1 = target.x() as f32 + target.width() as f32 - right * sx;
-    let mut y1 = target.y() as f32 + target.height() as f32 - bottom * sy;
+    let (mut x0, mut y0, mut x1, mut y1) = if natural_scale {
+        // A client-side decorated window in a maximize/fullscreen transition
+        // is drawn 1:1 from the animated box's top-left, cropped by the box
+        // and otherwise uncovered. The frame follows the drawn window, not
+        // the box, or the shadow outlines an empty box around the content.
+        let box_right = target.x() as f32 + target.width() as f32;
+        let box_bottom = target.y() as f32 + target.height() as f32;
+        (
+            target.x() as f32 + left,
+            target.y() as f32 + top,
+            (target.x() as f32 + surface_size.0 as f32 - right).min(box_right),
+            (target.y() as f32 + surface_size.1 as f32 - bottom).min(box_bottom),
+        )
+    } else {
+        let sx = target.width() as f32 / surface_size.0.max(1) as f32;
+        let sy = target.height() as f32 / surface_size.1.max(1) as f32;
+        (
+            target.x() as f32 + left * sx,
+            target.y() as f32 + top * sy,
+            target.x() as f32 + target.width() as f32 - right * sx,
+            target.y() as f32 + target.height() as f32 - bottom * sy,
+        )
+    };
     if let Some(clip) = visual_clip {
         x0 = x0.max(clip.x() as f32);
         y0 = y0.max(clip.y() as f32);
@@ -1108,15 +1129,29 @@ mod csd_window_frame_tests {
         let target = compositor::SurfaceTargetRect::new(100, 50, 840, 640);
         // 20 px client shadow on every side around an 800x600 window.
         let insets = [20.0, 20.0, 20.0, 20.0];
-        let frame = csd_window_frame(target, (840, 640), insets, None, 1.0).unwrap();
+        let frame = csd_window_frame(target, (840, 640), false, insets, None, 1.0).unwrap();
         assert_eq!(frame, EglRect::new(120.0, 70.0, 800.0, 600.0));
         // Shrinking to a 500x400 preview box crops the frame to the box.
         let clip = compositor::SurfaceTargetRect::new(120, 70, 500, 400);
-        let frame = csd_window_frame(target, (840, 640), insets, Some(clip), 1.0).unwrap();
+        let frame = csd_window_frame(target, (840, 640), false, insets, Some(clip), 1.0).unwrap();
         assert_eq!(frame, EglRect::new(120.0, 70.0, 500.0, 400.0));
         // Growing past the committed window keeps the drawn window.
         let clip = compositor::SurfaceTargetRect::new(120, 70, 1000, 800);
-        let frame = csd_window_frame(target, (840, 640), insets, Some(clip), 1.0).unwrap();
+        let frame = csd_window_frame(target, (840, 640), false, insets, Some(clip), 1.0).unwrap();
         assert_eq!(frame, EglRect::new(120.0, 70.0, 800.0, 600.0));
+    }
+
+    #[test]
+    fn natural_scale_transition_frames_the_drawn_content_not_the_box() {
+        // Restoring from maximized: the box is still 1920x1040 while the
+        // client already drew its 840x640 normal buffer (20 px shadow).
+        let target = compositor::SurfaceTargetRect::new(0, 40, 1920, 1040);
+        let insets = [20.0, 20.0, 20.0, 20.0];
+        let frame = csd_window_frame(target, (840, 640), true, insets, None, 1.0).unwrap();
+        assert_eq!(frame, EglRect::new(20.0, 60.0, 800.0, 600.0));
+        // A box smaller than the content crops the frame at the box edge.
+        let target = compositor::SurfaceTargetRect::new(100, 50, 500, 400);
+        let frame = csd_window_frame(target, (840, 640), true, insets, None, 1.0).unwrap();
+        assert_eq!(frame, EglRect::new(120.0, 70.0, 480.0, 380.0));
     }
 }
