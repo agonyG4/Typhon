@@ -156,6 +156,9 @@ The target contract is:
 | `ext_image_copy_capture_manager_v1` | 1 | always |
 | `ext_foreign_toplevel_list_v1` | 1 | always |
 | `zwp_pointer_gestures_v1` | 3 | always |
+| `zwp_text_input_manager_v3` | 2 | always |
+| `zwp_input_method_manager_v2` | 1 | always |
+| `zwp_virtual_keyboard_manager_v1` | 1 | always |
 | `ext_foreign_toplevel_image_capture_source_manager_v1` | 1 | always |
 | `zxdg_decoration_manager_v1` | 2 | always |
 | `xdg_activation_v1` | 1 | always |
@@ -297,6 +300,19 @@ their existing versions.
   surface, as for `wl_pointer.axis`). The recipients are fixed at `begin`, so
   a gesture ends on the surface where it began; gestures are dropped during
   drag-and-drop.
+- `zwp_text_input_manager_v3` v2 text inputs follow keyboard focus (enter on
+  the `wl_keyboard`-focused surface); the enabled one is the seat's active
+  text input. Only one text input may be enabled at a time. Version 2
+  actions and input-panel requests are accepted and ignored.
+- `zwp_input_method_manager_v2` serves one input method; later ones get
+  `unavailable`. Its commit applies to the active text input (the commit
+  serial is not checked). The keyboard grab receives presses only while a
+  text input is active, and a release always follows its press. Input popup
+  surfaces receive `text_input_rectangle` but are not drawn yet.
+- `zwp_virtual_keyboard_manager_v1` keys go to the focused client with the
+  seat keymap, bypassing the input-method grab; the client keymap is not
+  applied and the `modifiers` request is ignored (modifiers follow the
+  physical keyboard). Keys before a keymap raise `no_keymap`.
 - The compositor keeps default buffer scale 1 and normal transform until it
   has a preference to announce. A non-default single-output scale is announced
   with `wl_surface.preferred_buffer_scale` only once per resource generation

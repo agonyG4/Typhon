@@ -46,6 +46,9 @@ Core/XDG request matrix, but they must remain synchronized with
 | `ext_image_copy_capture_manager_v1` | 1 | Partial |
 | `ext_foreign_toplevel_list_v1` | 1 | Implemented |
 | `zwp_pointer_gestures_v1` | 3 | Implemented |
+| `zwp_text_input_manager_v3` | 2 | Implemented |
+| `zwp_input_method_manager_v2` | 1 | Partial |
+| `zwp_virtual_keyboard_manager_v1` | 1 | Partial |
 | `ext_foreign_toplevel_image_capture_source_manager_v1` | 1 | Implemented |
 | `wp_color_manager_v1` | 3 | Partial |
 | `astrea_effects_manager_v1` | 1 | Implemented (qualified native background-effect profile only) |

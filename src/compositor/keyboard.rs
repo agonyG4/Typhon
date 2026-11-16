@@ -1185,6 +1185,33 @@ impl KeyboardStateHandle {
         })
     }
 
+    /// Current keymap as a sealed-on-read file, for non-`wl_keyboard`
+    /// consumers such as input-method keyboard grabs.
+    pub(super) fn keymap_file(&self) -> Option<(File, u32)> {
+        let KeyboardStateStatus::Ready(id) = self.status else {
+            return None;
+        };
+        KEYBOARD_STATES.with(|states| {
+            states
+                .borrow()
+                .get(&id)
+                .and_then(|state| state.keymap_file().ok())
+        })
+    }
+
+    /// `(rate, delay)` as announced by `wl_keyboard.repeat_info`.
+    pub(super) fn repeat_info(&self) -> Option<(i32, i32)> {
+        let KeyboardStateStatus::Ready(id) = self.status else {
+            return None;
+        };
+        KEYBOARD_STATES.with(|states| {
+            states
+                .borrow()
+                .get(&id)
+                .map(|state| (state.config.repeat_rate, state.config.repeat_delay))
+        })
+    }
+
     pub(super) fn send_repeat_info(&self, keyboard: &wl_keyboard::WlKeyboard) {
         let KeyboardStateStatus::Ready(id) = self.status else {
             return;

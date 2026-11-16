@@ -124,6 +124,7 @@ mod idle_notify;
 mod image_copy_capture;
 mod ext_foreign_toplevel;
 mod pointer_gestures;
+mod text_input;
 mod server;
 mod server_backend;
 mod server_error;
@@ -964,6 +965,7 @@ pub struct CompositorState {
     ext_toplevel_lists: Vec<ext_foreign_toplevel::ExtToplevelListBinding>,
     ext_toplevel_identifiers: ext_foreign_toplevel::ExtToplevelIdentifiers,
     pointer_gestures: pointer_gestures::PointerGestureState,
+    text_input: text_input::TextInputRuntime,
     dmabuf_gpu_release_leases: HashMap<DmabufGpuReleaseLeaseId, DmabufGpuReleaseLease>,
     buffer_release_metrics: BufferReleaseMetrics,
     shm_buffer_lifetime_metrics: ShmBufferLifetimeMetrics,

@@ -30,6 +30,7 @@ serde_json = "1.0"
 unicode-normalization = "0.1"
 wayland-protocols = { version = "0.32.13", features = ["client", "server", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client", "server"] }
+wayland-protocols-misc = { version = "0.3.9", features = ["client", "server"] }
 wayland-backend = "0.3.15"
 wayland-client = "0.31.15"
 wayland-server = { version = "0.31.14", features = ["libwayland_1_23"] }

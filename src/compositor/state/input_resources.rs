@@ -89,7 +89,7 @@ impl CompositorState {
         self.keyboard_state.fail_for_test();
     }
 
-    fn keyboard_serialized_state(&self) -> KeyboardSerializedState {
+    pub(in crate::compositor) fn keyboard_serialized_state(&self) -> KeyboardSerializedState {
         self.keyboard_state
             .wayland_serialized_state()
             .unwrap_or_default()
@@ -643,6 +643,9 @@ impl CompositorState {
         } else {
             self.pressed_keys.remove(&key);
         }
+        if self.route_key_to_input_method(key, pressed, modifiers_changed) {
+            return;
+        }
         let Some(surface) = self.focused_surface.clone() else {
             return;
         };
@@ -796,6 +799,7 @@ impl CompositorState {
             wayland_resource_client_label(surface)
         ));
         self.keyboard_surface = Some(surface.clone());
+        self.text_input_focus_changed();
         self.refresh_keyboard_shortcut_inhibition();
     }
 
@@ -825,6 +829,7 @@ impl CompositorState {
         let Some(surface) = self.keyboard_surface.take() else {
             return;
         };
+        self.text_input_focus_changed();
         if let Some(client_id) = surface.client().map(|client| client.id()) {
             self.retire_clipboard_selection_offers_for_client(&client_id);
             self.retire_primary_selection_offers_for_client(&client_id);
