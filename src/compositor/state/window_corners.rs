@@ -9,16 +9,22 @@ use crate::{
 impl CompositorState {
     /// One mask per normal-mode managed window that has a mapped root surface.
     /// Maximized and fullscreen windows are square and therefore omitted.
+    /// Closing windows keep their frozen mask after leaving the desktop model.
     pub(in crate::compositor) fn window_corner_masks(
         &self,
         surfaces: &[RenderableSurface],
     ) -> Vec<WindowCornerMask> {
-        let radius = self.window_corner_radius;
-        if radius <= 0.0 {
-            return Vec::new();
-        }
         let mut masks = Vec::new();
         for window in self.desktop_windows.values() {
+            // An active exit owns its original shape and shadow strength even
+            // while its live window still exists or focus changes on close.
+            if self
+                .window_exit_payloads
+                .active_payloads()
+                .any(|(_, payload)| payload.content.root_surface_id == window.root_surface_id)
+            {
+                continue;
+            }
             let Some(root) = surfaces
                 .iter()
                 .find(|surface| surface.surface_id == window.root_surface_id)
@@ -26,6 +32,15 @@ impl CompositorState {
                 continue;
             };
             if let Some(mask) = self.window_corner_mask_for_root(root) {
+                masks.push(mask);
+            }
+        }
+        for (_, payload) in self.window_exit_payloads.active_payloads() {
+            if let Some(mask) = payload.content.frozen_corner_mask
+                && surfaces
+                    .iter()
+                    .any(|surface| surface.surface_id == mask.root_surface_id)
+            {
                 masks.push(mask);
             }
         }
@@ -88,13 +103,24 @@ impl CompositorState {
         if width <= 0.0 || height <= 0.0 {
             return None;
         }
+        let client = crate::presentation_animation::PresentationRect::new(
+            f64::from(origin.0) + left,
+            f64::from(origin.1) + top,
+            width,
+            height,
+        )?;
+        // Match the renderer's outer frame: the titlebar owns the upper
+        // corners, so the client/titlebar join must not get a second cutout.
+        let frame = self.server_decoration_outer_rect(root.surface_id, client);
         Some(crate::effects::EffectCoverage {
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
-                x: f64::from(origin.0) + left,
-                y: f64::from(origin.1) + top,
-                width,
-                height,
-                radius: f64::from(mask.radius).min(width / 2.0).min(height / 2.0),
+                x: frame.x(),
+                y: frame.y(),
+                width: frame.width(),
+                height: frame.height(),
+                radius: f64::from(mask.radius)
+                    .min(frame.width() / 2.0)
+                    .min(frame.height() / 2.0),
             }),
             triangle: None,
         })

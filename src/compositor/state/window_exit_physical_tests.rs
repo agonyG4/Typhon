@@ -417,6 +417,87 @@ fn canonical_scene_for_sample(
 }
 
 #[test]
+fn closing_window_keeps_its_corner_and_shadow_mask_after_teardown() {
+    let (mut state, root, node, window_id) =
+        admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
+    state.window_corner_radius = 12.0;
+    let source_mask = state.window_corner_masks(&state.renderable_surfaces);
+    assert_eq!(source_mask.len(), 1);
+    publish_admission_evidence(&mut state, root, node, 1);
+    assert!(state.prepare_window_exit(root));
+    assert!(state.activate_prepared_window_exit(root));
+    state.window_corner_radius = 24.0;
+    assert_eq!(
+        state.window_corner_masks(&state.renderable_surfaces),
+        source_mask
+    );
+    state.desktop_windows.remove(&window_id);
+    // Changing the live policy must not change the frozen exit's shape.
+    state.window_corner_radius = 0.0;
+    let exits = state.active_window_exit_render_groups();
+    let (surfaces, _, _) = state.merge_window_exit_surfaces(
+        std::borrow::Cow::Owned(Vec::new()),
+        std::borrow::Cow::Owned(Vec::new()),
+        std::borrow::Cow::Owned(Vec::new()),
+        &exits,
+    );
+    assert_eq!(state.window_corner_masks(&surfaces), source_mask);
+    assert!(state.retire_window_exit_for_root(root));
+    assert!(state.window_corner_masks(&surfaces).is_empty());
+}
+
+#[test]
+fn titlebar_owns_the_upper_corner_coverage_instead_of_rounding_the_client_join() {
+    let (mut state, root, _, window_id) =
+        admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
+    state.window_corner_radius = 12.0;
+    state
+        .window_mut(window_id)
+        .expect("test window")
+        .decoration_policy = crate::wm::WindowDecorationPolicy::Server;
+    let surface = state
+        .renderable_surfaces
+        .iter()
+        .find(|s| s.surface_id == root)
+        .unwrap();
+    let coverage = state
+        .window_corner_coverage(surface, (100, 100))
+        .expect("window coverage")
+        .rounded_rect
+        .expect("rounded outer contour");
+    assert!(
+        coverage.y + coverage.radius <= 100.0,
+        "upper rounding belongs above the client, in the titlebar: {coverage:?}"
+    );
+    assert!(coverage.height > f64::from(surface.height));
+}
+
+#[test]
+fn closing_square_windows_do_not_acquire_a_corner_or_shadow_mask() {
+    use super::super::window_state::ToplevelMode;
+    for (mode, radius) in [
+        (ToplevelMode::Normal, 0.0),
+        (ToplevelMode::Maximized, 12.0),
+        (ToplevelMode::Fullscreen, 12.0),
+    ] {
+        let (mut state, root, node, window_id) = admission_window(mode, (500, 400));
+        state.window_corner_radius = radius;
+        publish_admission_evidence(&mut state, root, node, 1);
+        assert!(state.prepare_window_exit(root));
+        assert!(state.activate_prepared_window_exit(root));
+        state.desktop_windows.remove(&window_id);
+        state.window_corner_radius = 24.0;
+        let exits = state.active_window_exit_render_groups();
+        assert!(
+            state
+                .window_corner_masks(&exits[0].content.surfaces)
+                .is_empty(),
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
 fn default_normal_xdg_window_is_admitted_with_sparse_default_properties() {
     let (mut state, root_surface_id, scene_node_id, _) =
         admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
@@ -1140,6 +1221,7 @@ fn activate_window_exit(
             source_presented_opacity: PresentationOpacity::OPAQUE,
             source_presented_clip: PresentationClip::Unbounded,
             frozen_decoration: None,
+            frozen_corner_mask: None,
             effect_scene: Arc::new(crate::compositor::ResolvedEffectScene::default()),
             painter_order: WindowExitPainterOrder {
                 scene_band: 2,

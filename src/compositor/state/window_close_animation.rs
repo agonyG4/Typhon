@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-const WINDOW_CLOSE_BASE_DURATION: Duration = Duration::from_millis(180);
+const WINDOW_CLOSE_BASE_DURATION: Duration = Duration::from_millis(200);
 const WINDOW_CLOSE_SCALE_FACTOR: f64 = 0.94;
 /// Hyprland's popin with no percentage shrinks to its 5x5 minimum, centered.
 const WINDOW_CLOSE_POPIN_MIN_EXTENT: f64 = 5.0;
@@ -81,7 +81,7 @@ pub(super) fn window_close_animation_plan(
             opacity_curve: scale_curve(crate::animation_control::HYPRLAND_FADE_OUT_CURVE, speed),
         });
     }
-    let curve = || {
+    let curve = |scale_easing| {
         let (duration, easing) = if effect == AnimationEffect::WindowGlide {
             // KWin's Glide closes on Qt's OutCurve.
             (
@@ -89,7 +89,7 @@ pub(super) fn window_close_animation_plan(
                 EasingCurve::QtOutCurve,
             )
         } else {
-            (WINDOW_CLOSE_BASE_DURATION, EasingCurve::EaseInCubic)
+            (WINDOW_CLOSE_BASE_DURATION, scale_easing)
         };
         scale_curve(AnimationCurve::easing(duration, easing), speed)
     };
@@ -99,8 +99,10 @@ pub(super) fn window_close_animation_plan(
         geometry_target,
         opacity_start: source_presented_opacity,
         opacity_target: PresentationOpacity::TRANSPARENT,
-        geometry_curve: curve(),
-        opacity_curve: curve(),
+        // Let the shrink respond immediately while the fade eases in and out.
+        // Both finish together, including the group's retained shadow.
+        geometry_curve: curve(EasingCurve::EaseOutCubic),
+        opacity_curve: curve(EasingCurve::EaseInOutCubic),
     })
 }
 
@@ -375,6 +377,10 @@ impl CompositorState {
             return self.decline_window_exit(root_surface_id, "visual_root_evidence_missing");
         };
 
+        let frozen_corner_mask = current_group_surfaces
+            .iter()
+            .find(|surface| surface.surface_id == root_surface_id)
+            .and_then(|root| self.window_corner_mask_for_root(root));
         let content = Arc::new(WindowExitFrozenContent {
             window_id,
             root_surface_id,
@@ -391,6 +397,7 @@ impl CompositorState {
             source_presented_opacity: physical_opacity,
             source_presented_clip: physical_clip,
             frozen_decoration,
+            frozen_corner_mask,
             effect_scene,
             painter_order: super::window_exit_retained::WindowExitPainterOrder {
                 scene_band,

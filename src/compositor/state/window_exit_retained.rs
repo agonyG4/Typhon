@@ -57,6 +57,8 @@ pub struct WindowExitFrozenContent {
     pub source_presented_opacity: PresentationOpacity,
     pub source_presented_clip: PresentationClip,
     pub frozen_decoration: Option<DecorationRenderInstance>,
+    /// Keeps the frame shape and shadow focus independent of canonical teardown.
+    pub frozen_corner_mask: Option<crate::window_corners::WindowCornerMask>,
     pub effect_scene: Arc<ResolvedEffectScene>,
     pub painter_order: WindowExitPainterOrder,
     pub render_generation: u64,
@@ -577,6 +579,7 @@ mod tests {
                 source_presented_opacity: PresentationOpacity::OPAQUE,
                 source_presented_clip: PresentationClip::Unbounded,
                 frozen_decoration: None,
+                frozen_corner_mask: None,
                 effect_scene: Arc::new(crate::compositor::ResolvedEffectScene::default()),
                 painter_order: WindowExitPainterOrder {
                     scene_band: 2,

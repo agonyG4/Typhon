@@ -51,23 +51,35 @@ fn glide_close_recedes_about_the_bottom_edge_like_kwin() {
 }
 
 #[test]
-fn close_uses_ease_in_cubic_and_existing_speed_scaling() {
+fn scale_close_separates_motion_from_fade_and_respects_speed_scaling() {
     let source = rect(10.0, 20.0, 100.0, 80.0);
     let opacity = PresentationOpacity::new(0.6).expect("presented opacity");
 
-    for (speed, expected_duration) in [(1.0, 180), (2.0, 90), (0.5, 360)] {
+    for (speed, expected_duration) in [(1.0, 200), (2.0, 100), (0.5, 400)] {
         let plan =
             window_close_animation_plan(AnimationEffect::WindowScale, source, opacity, speed)
                 .expect("scale close plan");
-        for curve in [plan.geometry_curve, plan.opacity_curve] {
-            assert!(matches!(
-                curve,
-                AnimationCurve::Easing {
-                    duration,
-                    curve: EasingCurve::EaseInCubic,
-                } if duration == Duration::from_millis(expected_duration)
-            ));
-        }
+        let AnimationCurve::Easing {
+            duration,
+            curve: motion,
+        } = plan.geometry_curve
+        else {
+            panic!("scale motion must use easing");
+        };
+        let AnimationCurve::Easing {
+            duration: fade_duration,
+            curve: fade,
+        } = plan.opacity_curve
+        else {
+            panic!("scale fade must use easing");
+        };
+        assert_eq!(duration, Duration::from_millis(expected_duration));
+        assert_eq!(fade_duration, duration);
+        // Motion is already visible while the body and shadow remain mostly opaque.
+        assert!(motion.evaluate(0.25).0 > 0.5);
+        assert!(fade.evaluate(0.25).0 < 0.1);
+        assert_eq!(motion.evaluate(1.0).0, 1.0);
+        assert_eq!(fade.evaluate(1.0), (1.0, 0.0));
     }
 }
 
