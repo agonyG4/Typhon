@@ -45,9 +45,10 @@ pub(crate) enum NativeDeadlineOwner {
     CursorAnimation,
     SecondaryHold,
     ResizeConfigureLead,
+    IdleNotification,
 }
 
-const DEADLINE_OWNER_COUNT: usize = 18;
+const DEADLINE_OWNER_COUNT: usize = 19;
 
 const fn deadline_owner_index(owner: NativeDeadlineOwner) -> usize {
     match owner {
@@ -69,6 +70,7 @@ const fn deadline_owner_index(owner: NativeDeadlineOwner) -> usize {
         NativeDeadlineOwner::CursorAnimation => 15,
         NativeDeadlineOwner::SecondaryHold => 16,
         NativeDeadlineOwner::ResizeConfigureLead => 17,
+        NativeDeadlineOwner::IdleNotification => 18,
     }
 }
 
@@ -148,6 +150,8 @@ pub(crate) struct NativeWakePlanInputs {
     pub(crate) secondary_hold_deadline_ns: Option<u64>,
     /// When the pending interactive resize configure has to go out.
     pub(crate) resize_configure_lead_deadline_ns: Option<u64>,
+    /// Earliest ext-idle-notify timer.
+    pub(crate) idle_notification_deadline_ns: Option<u64>,
     pub(crate) input_backlog: bool,
     pub(crate) astrea_publication: bool,
     pub(crate) commit_timing_planning: bool,
@@ -293,7 +297,8 @@ impl NativeWakeAuthorityMetrics {
                     NativeDeadlineOwner::SystemActionTransport
                     | NativeDeadlineOwner::CursorAnimation
                     | NativeDeadlineOwner::SecondaryHold
-                    | NativeDeadlineOwner::ResizeConfigureLead => {}
+                    | NativeDeadlineOwner::ResizeConfigureLead
+                    | NativeDeadlineOwner::IdleNotification => {}
                     NativeDeadlineOwner::SurfacePacing => {
                         self.deadline_owner_surface_pacing =
                             self.deadline_owner_surface_pacing.saturating_add(1)
@@ -465,6 +470,15 @@ pub(crate) fn build_native_wake_plan(inputs: NativeWakePlanInputs) -> NativeWake
             .resize_configure_lead_deadline_ns
             .map(|at_ns| NativeDeadline {
                 owner: NativeDeadlineOwner::ResizeConfigureLead,
+                at_ns,
+            }),
+    );
+    deadline = earliest_deadline(
+        deadline,
+        inputs
+            .idle_notification_deadline_ns
+            .map(|at_ns| NativeDeadline {
+                owner: NativeDeadlineOwner::IdleNotification,
                 at_ns,
             }),
     );

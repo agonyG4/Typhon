@@ -151,6 +151,7 @@ The target contract is:
 | `wp_presentation` | 2 | always |
 | `zwlr_layer_shell_v1` | 5 | always |
 | `ext_session_lock_manager_v1` | 1 | always |
+| `ext_idle_notifier_v1` | 2 | always |
 | `zxdg_decoration_manager_v1` | 2 | always |
 | `xdg_activation_v1` | 1 | always |
 | `astrea_shell_auth_manager_v1` | 1 | always |
@@ -258,6 +259,13 @@ their existing versions.
   dead lock client leaves the session locked until a new client locks and
   unlocks. Limitation: `locked` waits for one presented batch, not one per
   output.
+- `ext_idle_notifier_v1` v2: each notification has its own timer, started at
+  creation and restarted by meaningful user input. `get_idle_notification`
+  objects never go idle while an effective `zwp_idle_inhibitor_v1` exists (an
+  inhibitor appearing resumes them, its removal restarts their timer);
+  `get_input_idle_notification` objects ignore inhibitors. Timers are
+  serviced from the compositor tick and the native wake plan
+  (`IdleNotification` deadline owner).
 - The compositor keeps default buffer scale 1 and normal transform until it
   has a preference to announce. A non-default single-output scale is announced
   with `wl_surface.preferred_buffer_scale` only once per resource generation

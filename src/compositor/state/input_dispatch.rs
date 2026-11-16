@@ -1,8 +1,10 @@
 use super::*;
 
 impl CompositorState {
-    pub(in crate::compositor) fn notify_user_activity_at(&mut self, now: std::time::Instant) {
+    /// Returns whether an ext-idle-notify `resumed` event was sent.
+    pub(in crate::compositor) fn notify_user_activity_at(&mut self, now: std::time::Instant) -> bool {
         self.idle_manager.notify_activity_at(now);
+        self.idle_notify.note_activity(now)
     }
 
     pub(in crate::compositor) fn refresh_input_serial_focus_generation(&mut self, serial: u32) {
@@ -53,6 +55,8 @@ impl CompositorState {
             .filter(|binding| self.idle_inhibitor_is_effective(binding))
             .count();
         self.idle_manager.reconcile_inhibited_count(effective_count);
+        self.idle_notify
+            .note_inhibited(effective_count > 0, std::time::Instant::now());
     }
 
     fn idle_inhibitor_is_effective(&self, binding: &IdleInhibitorBinding) -> bool {

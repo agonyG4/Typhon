@@ -224,7 +224,9 @@ impl OwnCompositorServer {
 
     /// Records meaningful user input through the compositor's shared idle authority.
     pub fn notify_user_activity(&mut self) {
-        self.state.notify_user_activity_at(Instant::now());
+        if self.state.notify_user_activity_at(Instant::now()) {
+            let _ = self.display.flush_clients();
+        }
     }
 
     pub fn native_output_id(&self) -> Option<OutputId> {
@@ -2855,6 +2857,16 @@ impl OwnCompositorServer {
         self.state.note_resize_composite_lead(lead_ns);
     }
 
+    /// Sends due ext-idle-notify `idled` events and returns the next timer
+    /// deadline.
+    pub fn service_idle_notifications(&mut self, now: Instant) -> Option<Instant> {
+        let (sent, next) = self.state.service_idle_notifications(now);
+        if sent {
+            let _ = self.display.flush_clients();
+        }
+        next
+    }
+
     pub fn has_pending_resize_configure_lead(&self) -> bool {
         self.state.has_pending_resize_configure_lead()
     }
@@ -3169,6 +3181,7 @@ impl OwnCompositorServer {
 
     pub fn tick_with_outcome(&mut self) -> Result<(usize, bool), CompositorError> {
         let (accepted, _) = self.dispatch_wayland_with_outcome()?;
+        let _ = self.service_idle_notifications(Instant::now());
         let pacing_visual_work =
             self.progress_surface_pacing(super::pacing::client_pacing_now_ns())?;
         Ok((accepted, pacing_visual_work))

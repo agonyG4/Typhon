@@ -120,6 +120,7 @@ mod screencopy;
 mod wlr_foreign_toplevel;
 mod selection;
 mod session_lock;
+mod idle_notify;
 mod server;
 mod server_backend;
 mod server_error;
@@ -955,6 +956,7 @@ pub struct CompositorState {
     /// updates, waiting for the release of their buffer token.
     buffer_release_callbacks: HashMap<BufferReleaseCallbackKey, Vec<wl_callback::WlCallback>>,
     session_lock: session_lock::SessionLockState,
+    idle_notify: idle_notify::IdleNotifyState,
     dmabuf_gpu_release_leases: HashMap<DmabufGpuReleaseLeaseId, DmabufGpuReleaseLease>,
     buffer_release_metrics: BufferReleaseMetrics,
     shm_buffer_lifetime_metrics: ShmBufferLifetimeMetrics,

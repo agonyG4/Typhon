@@ -102,6 +102,16 @@ impl NativeRuntime {
         // Interactive resize configures go out timed against the next
         // refresh; this sends one that is due and reports the next instant.
         let resize_configure_lead_deadline_ns = self.service_resize_configure_lead(now_ns);
+        let idle_notification_deadline_ns = self
+            .server
+            .service_idle_notifications(scratch_deadline_now)
+            .map(|deadline| {
+                super::wake_plan::instant_deadline_to_monotonic_ns(
+                    deadline,
+                    scratch_deadline_now,
+                    now_ns,
+                )
+            });
         let scene_visual_debt_continuation = visual_scene_debt
             && scheduler_wake_requirement.is_none()
             && !scene_visual_debt_has_external_wake_owner
@@ -154,6 +164,7 @@ impl NativeRuntime {
             cursor_animation_deadline_ns,
             secondary_hold_deadline_ns,
             resize_configure_lead_deadline_ns,
+            idle_notification_deadline_ns,
             input_backlog: self.input_epoch.backlog_pending(),
             astrea_publication: self.server.has_pending_astrea_toplevel_publication(),
             commit_timing_planning: self.server.has_pending_commit_timing_planning(),
@@ -200,6 +211,7 @@ impl NativeRuntime {
                     NativeDeadlineOwner::ResizeConfigureLead => {
                         "deadline:resize_configure_lead"
                     }
+                    NativeDeadlineOwner::IdleNotification => "deadline:idle_notification",
                 }
             } else if plan
                 .continuation

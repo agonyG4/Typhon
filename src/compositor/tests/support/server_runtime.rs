@@ -584,6 +584,7 @@ pub(in crate::compositor::tests) enum ServerCommand {
         reason: FrameBatchDiscardReason,
     },
     PresentFrame,
+    NotifyUserActivity,
     MarkRenderDamagePresented,
     Stop,
 }
@@ -2615,6 +2616,9 @@ pub(in crate::compositor::tests) fn spawn_controllable_test_server(
                     }
                     ServerCommand::PresentFrame => {
                         server.present_frame();
+                    }
+                    ServerCommand::NotifyUserActivity => {
+                        server.notify_user_activity();
                     }
                     ServerCommand::MarkRenderDamagePresented => {
                         server.mark_render_damage_presented();
