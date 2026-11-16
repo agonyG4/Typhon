@@ -440,6 +440,7 @@ pub(super) struct SurfaceData {
     pending_surface_damage: Mutex<Vec<PendingSurfaceDamageRect>>,
     pending_buffer_damage: Mutex<Vec<PendingBufferDamageRect>>,
     frame_callbacks: Mutex<Vec<wl_callback::WlCallback>>,
+    release_callbacks: Mutex<Vec<wl_callback::WlCallback>>,
     explicit_sync: Mutex<Option<Arc<SyncobjSurfaceState>>>,
     pub(super) pending_pacing: Mutex<PendingSurfacePacingState>,
     pub(super) presentation: Mutex<SurfacePresentationState>,
@@ -518,6 +519,7 @@ impl SurfaceData {
                         x,
                         y,
                         explicit_release: None,
+                        release_callbacks: BufferReleaseCallbacks::default(),
                         surface_size: None,
                         viewport_source: None,
                         viewport_destination: None,
@@ -536,6 +538,7 @@ impl SurfaceData {
                             x,
                             y,
                             explicit_release: None,
+                            release_callbacks: BufferReleaseCallbacks::default(),
                             surface_size: None,
                             viewport_source: None,
                             viewport_destination: None,
@@ -628,6 +631,19 @@ impl SurfaceData {
         if let Ok(mut callbacks) = self.frame_callbacks.lock() {
             callbacks.push(callback);
         }
+    }
+
+    pub(super) fn push_release_callback(&self, callback: wl_callback::WlCallback) {
+        if let Ok(mut callbacks) = self.release_callbacks.lock() {
+            callbacks.push(callback);
+        }
+    }
+
+    pub(super) fn take_release_callbacks(&self) -> Vec<wl_callback::WlCallback> {
+        self.release_callbacks
+            .lock()
+            .map(|mut callbacks| std::mem::take(&mut *callbacks))
+            .unwrap_or_default()
     }
 
     pub(super) fn take_frame_callbacks(&self) -> Vec<wl_callback::WlCallback> {
@@ -1722,6 +1738,63 @@ fn push_opaque_rect(
     }
 }
 
+/// Per-content-update `wl_surface.get_release` callbacks. The slot is shared
+/// between clones of a [`PendingSurfaceBuffer`]; `take` empties it for all of
+/// them so the callbacks reach the release registry exactly once.
+#[derive(Debug, Clone, Default)]
+pub(super) struct BufferReleaseCallbacks(Option<Arc<Mutex<Vec<wl_callback::WlCallback>>>>);
+
+impl BufferReleaseCallbacks {
+    pub(super) fn new(callbacks: Vec<wl_callback::WlCallback>) -> Self {
+        if callbacks.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Arc::new(Mutex::new(callbacks))))
+        }
+    }
+
+    pub(super) fn take(&self) -> Vec<wl_callback::WlCallback> {
+        self.0
+            .as_ref()
+            .and_then(|slot| slot.lock().ok().map(|mut v| std::mem::take(&mut *v)))
+            .unwrap_or_default()
+    }
+}
+
+/// Release token a `wl_surface.get_release` callback waits for: the plain
+/// `wl_buffer` release, or one explicit-sync release point of that buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum BufferReleaseCallbackKey {
+    Buffer(BufferId),
+    ExplicitSync(BufferId, u64),
+}
+
+impl BufferReleaseCallbackKey {
+    pub(super) fn for_release(buffer_id: BufferId, release: &SurfaceBufferRelease) -> Self {
+        match release {
+            SurfaceBufferRelease::WlBuffer(_) => Self::Buffer(buffer_id),
+            SurfaceBufferRelease::ExplicitSync(point) => Self::ExplicitSync(buffer_id, point.point),
+        }
+    }
+
+    pub(super) fn for_pending(pending: &PendingSurfaceBuffer) -> Self {
+        let buffer_id = pending.data.buffer_id();
+        match pending.explicit_release.as_ref() {
+            Some(point) => Self::ExplicitSync(buffer_id, point.point),
+            None => Self::Buffer(buffer_id),
+        }
+    }
+
+    pub(super) fn for_resource(buffer: &wl_buffer::WlBuffer) -> Option<Self> {
+        if let Some(data) = buffer.data::<ShmBufferData>() {
+            return Some(Self::Buffer(data.identity.id()));
+        }
+        buffer
+            .data::<DmabufBufferData>()
+            .map(|data| Self::Buffer(data.identity.id()))
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub(super) enum PendingSurfaceAttachment {
@@ -1736,6 +1809,10 @@ pub(super) struct PendingSurfaceBuffer {
     pub(super) x: i32,
     pub(super) y: i32,
     pub(super) explicit_release: Option<ExplicitSyncPoint>,
+    /// wl_surface.get_release callbacks (v7) for the content update that
+    /// carried this buffer. Shared by every clone of the pending buffer so
+    /// the callbacks are adopted exactly once.
+    pub(super) release_callbacks: BufferReleaseCallbacks,
     pub(super) surface_size: Option<BufferSize>,
     pub(super) viewport_source: Option<ViewportSourceRect>,
     pub(super) viewport_destination: Option<BufferSize>,

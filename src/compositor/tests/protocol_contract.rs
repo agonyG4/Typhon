@@ -8,11 +8,13 @@ use wayland_protocols::xwayland::shell::v1::client::xwayland_shell_v1 as client_
 
 #[test]
 fn advertised_global_versions_are_centralized() {
-    assert_eq!(versions::WL_COMPOSITOR, 6);
+    assert_eq!(versions::WL_COMPOSITOR, 7);
     assert_eq!(versions::WL_SUBCOMPOSITOR, 1);
-    assert_eq!(versions::WL_SHM, 2);
-    assert_eq!(versions::WL_DATA_DEVICE_MANAGER, 3);
-    assert_eq!(versions::XDG_WM_BASE, 6);
+    assert_eq!(versions::WL_SHM, 3);
+    assert_eq!(versions::WL_DATA_DEVICE_MANAGER, 4);
+    assert_eq!(versions::XDG_WM_BASE, 7);
+    assert_eq!(versions::ZWLR_LAYER_SHELL_V1, 5);
+    assert_eq!(versions::WP_COLOR_MANAGER_V1, 3);
     assert_eq!(versions::WL_OUTPUT, 4);
     assert_eq!(versions::WL_SEAT, 11);
     assert_eq!(versions::WP_CURSOR_SHAPE_MANAGER_V1, 2);
@@ -26,11 +28,11 @@ fn advertised_global_versions_are_centralized() {
     assert_eq!(versions::ASTREA_BACKGROUND_EFFECT_COVERAGE_MANAGER_V1, 1);
 
     let globals = versions::all_globals();
-    assert!(globals.contains(&GlobalAdvertisement::new("wl_compositor", 6)));
+    assert!(globals.contains(&GlobalAdvertisement::new("wl_compositor", 7)));
     assert!(globals.contains(&GlobalAdvertisement::new("wl_subcompositor", 1)));
-    assert!(globals.contains(&GlobalAdvertisement::new("wl_shm", 2)));
-    assert!(globals.contains(&GlobalAdvertisement::new("wl_data_device_manager", 3)));
-    assert!(globals.contains(&GlobalAdvertisement::new("xdg_wm_base", 6)));
+    assert!(globals.contains(&GlobalAdvertisement::new("wl_shm", 3)));
+    assert!(globals.contains(&GlobalAdvertisement::new("wl_data_device_manager", 4)));
+    assert!(globals.contains(&GlobalAdvertisement::new("xdg_wm_base", 7)));
     assert!(globals.contains(&GlobalAdvertisement::new("wl_output", 4)));
     assert!(globals.contains(&GlobalAdvertisement::new("wl_seat", 11)));
     assert!(globals.contains(&GlobalAdvertisement::new("wp_cursor_shape_manager_v1", 2)));

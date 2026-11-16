@@ -63,7 +63,7 @@ impl Dispatch<wl_shm_pool::WlShmPool, ShmPoolData> for CompositorState {
                     state.post_protocol_error(
                         client,
                         resource,
-                        wl_shm::Error::InvalidFormat,
+                        wl_shm_pool::Error::InvalidFormat,
                         "wl_shm format was not advertised by Typhon".to_string(),
                     );
                     return;
@@ -72,7 +72,7 @@ impl Dispatch<wl_shm_pool::WlShmPool, ShmPoolData> for CompositorState {
                     state.post_protocol_error(
                         client,
                         resource,
-                        wl_shm::Error::InvalidStride,
+                        wl_shm_pool::Error::InvalidStride,
                         "wl_shm row-byte calculation overflowed".to_string(),
                     );
                     return;
@@ -92,7 +92,7 @@ impl Dispatch<wl_shm_pool::WlShmPool, ShmPoolData> for CompositorState {
                     state.post_protocol_error(
                         client,
                         resource,
-                        wl_shm::Error::InvalidStride,
+                        wl_shm_pool::Error::InvalidStride,
                         "wl_shm buffer metadata is outside the advertised pool".to_string(),
                     );
                     return;
@@ -118,14 +118,14 @@ impl Dispatch<wl_shm_pool::WlShmPool, ShmPoolData> for CompositorState {
                     state.post_protocol_error(
                         client,
                         resource,
-                        wl_shm::Error::InvalidStride,
+                        wl_shm_pool::Error::InvalidStride,
                         "wl_shm_pool size must be positive".to_string(),
                     );
                 } else if data.grow_to(size).is_err() {
                     state.post_protocol_error(
                         client,
                         resource,
-                        wl_shm::Error::InvalidStride,
+                        wl_shm_pool::Error::InvalidStride,
                         "shrinking wl_shm_pool is invalid".to_string(),
                     );
                 }

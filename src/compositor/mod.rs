@@ -949,6 +949,9 @@ pub struct CompositorState {
     pending_dmabuf_buffer_releases: Vec<DmabufReleaseObligation>,
     deferred_dmabuf_buffer_releases: Vec<DmabufReleaseObligation>,
     explicit_release_signal_retries: Vec<DmabufReleaseObligation>,
+    /// wl_surface.get_release callbacks of applied or discarded content
+    /// updates, waiting for the release of their buffer token.
+    buffer_release_callbacks: HashMap<BufferReleaseCallbackKey, Vec<wl_callback::WlCallback>>,
     dmabuf_gpu_release_leases: HashMap<DmabufGpuReleaseLeaseId, DmabufGpuReleaseLease>,
     buffer_release_metrics: BufferReleaseMetrics,
     shm_buffer_lifetime_metrics: ShmBufferLifetimeMetrics,

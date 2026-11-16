@@ -37,6 +37,8 @@ impl GlobalDispatch<wp_color_manager_v1::WpColorManagerV1, ()> for CompositorSta
         data_init: &mut DataInit<'_, Self>,
     ) {
         let manager = data_init.init(resource, ());
+        // Version 2 deprecates the ambiguous sRGB transfer function; a
+        // compositor must not advertise deprecated names to such clients.
         send_supported_color_manager_state(&manager);
     }
 }
@@ -65,6 +67,26 @@ impl Dispatch<wp_color_manager_v1::WpColorManagerV1, ()> for CompositorState {
             }
             wp_color_manager_v1::Request::CreateParametricCreator { obj } => {
                 data_init.init(obj, ());
+            }
+            wp_color_manager_v1::Request::GetImageDescription {
+                image_description, ..
+            } => {
+                // Typhon never hands out wp_image_description_reference_v1
+                // objects, so no reference can name a description it knows.
+                let image_description = data_init.init(image_description, ());
+                let _ = image_description.send_event(wp_image_description_v1::Event::Failed {
+                    cause: WEnum::Unknown(CAUSE_UNSUPPORTED),
+                    msg: "image description references are not supported".to_string(),
+                });
+            }
+            wp_color_manager_v1::Request::CreateWindowsBt2100 { image_description } => {
+                data_init.init(image_description, ());
+                state.post_protocol_error(
+                    client,
+                    resource,
+                    ERROR_UNSUPPORTED_FEATURE,
+                    "windows_bt2100 is not an advertised feature".to_string(),
+                );
             }
             wp_color_manager_v1::Request::CreateIccCreator { obj } => {
                 data_init.init(obj, ());
@@ -231,9 +253,11 @@ fn send_supported_color_manager_state(manager: &wp_color_manager_v1::WpColorMana
     let _ = manager.send_event(wp_color_manager_v1::Event::SupportedPrimariesNamed {
         primaries: WEnum::Unknown(PRIMARIES_SRGB),
     });
-    let _ = manager.send_event(wp_color_manager_v1::Event::SupportedTfNamed {
-        tf: WEnum::Unknown(TRANSFER_FUNCTION_SRGB),
-    });
+    if manager.version() < 2 {
+        let _ = manager.send_event(wp_color_manager_v1::Event::SupportedTfNamed {
+            tf: WEnum::Unknown(TRANSFER_FUNCTION_SRGB),
+        });
+    }
     let _ = manager.send_event(wp_color_manager_v1::Event::SupportedTfNamed {
         tf: WEnum::Unknown(TRANSFER_FUNCTION_GAMMA22),
     });
@@ -246,25 +270,47 @@ fn send_supported_color_manager_state(manager: &wp_color_manager_v1::WpColorMana
 fn send_preferred_surface_color_description(
     feedback: &wp_color_management_surface_feedback_v1::WpColorManagementSurfaceFeedbackV1,
 ) {
-    let _ = feedback.send_event(
-        wp_color_management_surface_feedback_v1::Event::PreferredChanged {
-            identity: SRGB_IMAGE_DESCRIPTION_ID,
-        },
-    );
+    if feedback.version() >= 2 {
+        let _ = feedback.send_event(
+            wp_color_management_surface_feedback_v1::Event::PreferredChanged2 {
+                identity_hi: 0,
+                identity_lo: SRGB_IMAGE_DESCRIPTION_ID,
+            },
+        );
+    } else {
+        let _ = feedback.send_event(
+            wp_color_management_surface_feedback_v1::Event::PreferredChanged {
+                identity: SRGB_IMAGE_DESCRIPTION_ID,
+            },
+        );
+    }
 }
 
 fn send_image_description_ready(image_description: &wp_image_description_v1::WpImageDescriptionV1) {
-    let _ = image_description.send_event(wp_image_description_v1::Event::Ready {
-        identity: SRGB_IMAGE_DESCRIPTION_ID,
-    });
+    if image_description.version() >= 2 {
+        let _ = image_description.send_event(wp_image_description_v1::Event::Ready2 {
+            identity_hi: 0,
+            identity_lo: SRGB_IMAGE_DESCRIPTION_ID,
+        });
+    } else {
+        let _ = image_description.send_event(wp_image_description_v1::Event::Ready {
+            identity: SRGB_IMAGE_DESCRIPTION_ID,
+        });
+    }
 }
 
 fn send_srgb_image_description_info(info: &wp_image_description_info_v1::WpImageDescriptionInfoV1) {
     let _ = info.send_event(wp_image_description_info_v1::Event::PrimariesNamed {
         primaries: WEnum::Unknown(PRIMARIES_SRGB),
     });
+    // From version 2 the display-referred sRGB curve is named gamma22.
+    let tf = if info.version() >= 2 {
+        TRANSFER_FUNCTION_GAMMA22
+    } else {
+        TRANSFER_FUNCTION_SRGB
+    };
     let _ = info.send_event(wp_image_description_info_v1::Event::TfNamed {
-        tf: WEnum::Unknown(TRANSFER_FUNCTION_SRGB),
+        tf: WEnum::Unknown(tf),
     });
     let _ = info.send_event(wp_image_description_info_v1::Event::Luminances {
         min_lum: 100,

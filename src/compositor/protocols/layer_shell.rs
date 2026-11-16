@@ -149,6 +149,17 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData> for C
             zwlr_layer_surface_v1::Request::SetExclusiveZone { zone } => {
                 state.set_layer_surface_pending_exclusive_zone(surface_id, zone);
             }
+            zwlr_layer_surface_v1::Request::SetExclusiveEdge { edge } => {
+                match crate::compositor::layer_shell::exclusive_edge_from_protocol(edge) {
+                    Ok(edge) => state.set_layer_surface_pending_exclusive_edge(surface_id, edge),
+                    Err(()) => state.post_protocol_error(
+                        client,
+                        resource,
+                        zwlr_layer_surface_v1::Error::InvalidExclusiveEdge,
+                        "exclusive edge must be exactly one anchor edge".to_string(),
+                    ),
+                }
+            }
             zwlr_layer_surface_v1::Request::SetMargin {
                 top,
                 right,

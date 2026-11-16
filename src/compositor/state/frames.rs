@@ -1068,6 +1068,9 @@ impl CompositorState {
         release: SafeShmRelease,
     ) {
         let buffer = release.into_buffer();
+        if let Some(key) = BufferReleaseCallbackKey::for_resource(&buffer) {
+            self.complete_buffer_release_callbacks(key);
+        }
         if !buffer.is_alive() {
             self.buffer_release_metrics.buffer_releases_discarded = self
                 .buffer_release_metrics
@@ -1119,7 +1122,12 @@ impl CompositorState {
         obligation: DmabufReleaseObligation,
     ) -> DmabufReleaseCompletion {
         let buffer_id = obligation.buffer_id;
-        match obligation.release.release() {
+        let callback_key = BufferReleaseCallbackKey::for_release(buffer_id, &obligation.release);
+        let outcome = obligation.release.release();
+        if !matches!(outcome, SurfaceBufferReleaseOutcome::ExplicitSyncFailed(_)) {
+            self.complete_buffer_release_callbacks(callback_key);
+        }
+        match outcome {
             SurfaceBufferReleaseOutcome::Completed => {
                 self.buffer_release_metrics.buffer_releases_completed = self
                     .buffer_release_metrics

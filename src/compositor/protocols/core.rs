@@ -24,7 +24,7 @@ impl Dispatch<wl_compositor::WlCompositor, ()> for CompositorState {
             wl_compositor::Request::Release => {}
             other => {
                 // The generated enum is non-exhaustive. Every request
-                // available through the advertised v6 object is explicit
+                // available through the advertised v7 object is explicit
                 // above; this hook records only an unsupported future request.
                 let _ = other;
                 state.compliance_metrics.note_unhandled_request(
@@ -125,8 +125,22 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompositorState {
                 let presentation_feedbacks =
                     state.take_and_bind_surface_presentation_feedbacks(surface_id, commit_sequence);
                 let mut attachment = data.take_pending();
+                let release_callbacks = data.take_release_callbacks();
+                if !release_callbacks.is_empty()
+                    && !matches!(attachment, Some(PendingSurfaceAttachment::Buffer(_)))
+                {
+                    state.post_protocol_error(
+                        client,
+                        resource,
+                        wl_surface::Error::NoBuffer,
+                        "wl_surface.get_release requires a non-null buffer attached in the same content update"
+                            .to_string(),
+                    );
+                    return;
+                }
                 if let Some(PendingSurfaceAttachment::Buffer(buffer)) = attachment.as_mut() {
                     buffer.commit_sequence = commit_sequence;
+                    buffer.release_callbacks = BufferReleaseCallbacks::new(release_callbacks);
                 }
                 let has_attachment_change = attachment.is_some();
                 let lineage =
@@ -341,6 +355,10 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompositorState {
             }
             wl_surface::Request::Offset { x, y } => {
                 data.set_pending_offset(x, y);
+            }
+            wl_surface::Request::GetRelease { callback } => {
+                let callback = data_init.init(callback, ());
+                data.push_release_callback(callback);
             }
             other => {
                 let _ = other;

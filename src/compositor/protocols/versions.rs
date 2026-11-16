@@ -68,7 +68,7 @@ pub(crate) const CORE_XDG_REQUEST_CONTRACTS: &[RequestContract] = &[
     contract!(
         "wl_compositor",
         "release",
-        5,
+        7,
         DestroyedResourceNoFurtherDispatch,
         "core_surface"
     ),
@@ -143,6 +143,13 @@ pub(crate) const CORE_XDG_REQUEST_CONTRACTS: &[RequestContract] = &[
         "offset",
         5,
         Implemented,
+        "core_surface_compliance"
+    ),
+    contract!(
+        "wl_surface",
+        "get_release",
+        7,
+        ProtocolError,
         "core_surface_compliance"
     ),
     contract!("wl_seat", "get_pointer", 1, Implemented, "input_serial"),
@@ -263,7 +270,7 @@ pub(crate) const CORE_XDG_REQUEST_CONTRACTS: &[RequestContract] = &[
     contract!(
         "wl_data_device_manager",
         "release",
-        2,
+        4,
         DestroyedResourceNoFurtherDispatch,
         "data_device"
     ),
@@ -538,15 +545,15 @@ pub(crate) const CORE_XDG_REQUEST_CONTRACTS: &[RequestContract] = &[
     ),
 ];
 
-pub(crate) const WL_COMPOSITOR: u32 = 6;
+pub(crate) const WL_COMPOSITOR: u32 = 7;
 pub(crate) const WL_SUBCOMPOSITOR: u32 = 1;
-pub(crate) const WL_SHM: u32 = 2;
-pub(crate) const WL_DATA_DEVICE_MANAGER: u32 = 3;
+pub(crate) const WL_SHM: u32 = 3;
+pub(crate) const WL_DATA_DEVICE_MANAGER: u32 = 4;
 pub(crate) const WP_VIEWPORTER: u32 = 1;
 pub(crate) const WP_FRACTIONAL_SCALE_MANAGER_V1: u32 = 1;
 pub(crate) const WP_PRESENTATION: u32 = 2;
-pub(crate) const ZWLR_LAYER_SHELL_V1: u32 = 4;
-pub(crate) const WP_COLOR_MANAGER_V1: u32 = 1;
+pub(crate) const ZWLR_LAYER_SHELL_V1: u32 = 5;
+pub(crate) const WP_COLOR_MANAGER_V1: u32 = 3;
 pub(crate) const ZWP_RELATIVE_POINTER_MANAGER_V1: u32 = 1;
 pub(crate) const ZWP_POINTER_CONSTRAINTS_V1: u32 = 1;
 pub(crate) const WP_POINTER_WARP_V1: u32 = 1;
@@ -574,7 +581,7 @@ pub(crate) const ASTREA_SHELL_CONTROL_MANAGER_V1: u32 = 1;
 pub(crate) const ASTREA_EFFECTS_MANAGER_V1: u32 = 1;
 pub(crate) const ASTREA_BACKGROUND_EFFECT_COVERAGE_MANAGER_V1: u32 = 1;
 pub(crate) const ASTREA_TOPLEVEL_MANAGER_V1: u32 = 5;
-pub(crate) const XDG_WM_BASE: u32 = 6;
+pub(crate) const XDG_WM_BASE: u32 = 7;
 pub(crate) const WL_OUTPUT: u32 = 4;
 pub(crate) const ZXDG_OUTPUT_MANAGER_V1: u32 = 3;
 // Wayland 1.26 adds wl_pointer.warp at wl_pointer/wl_seat version 11. All

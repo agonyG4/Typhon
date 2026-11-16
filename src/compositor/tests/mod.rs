@@ -172,6 +172,7 @@ mod primary_selection;
 mod protocol_buffers;
 mod protocol_contract;
 mod protocol_error;
+mod protocol_version_upgrades;
 mod subsurface;
 mod subsurface_geometry_convergence;
 mod surface_frames;

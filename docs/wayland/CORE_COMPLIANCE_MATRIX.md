@@ -22,7 +22,7 @@ and `DestroyedResourceNoFurtherDispatch`.
 | source | interfaces | requests | events | advertised bound |
 |---|---:|---:|---:|---|
 | locked core `wayland.xml` through `wl_subcompositor` | 22 | 70 | 61 | per `wl_*` global / resource versions |
-| locked stable `xdg-shell.xml` | 5 | 36 | 9 | `xdg_wm_base` v6 |
+| locked stable `xdg-shell.xml` | 5 | 36 | 9 | `xdg_wm_base` v7 |
 
 ## Advertised-version consistency inventory
 
@@ -32,15 +32,15 @@ Core/XDG request matrix, but they must remain synchronized with
 
 | interface | advertised | status |
 |---|---:|---|
-| `wl_compositor` | 6 | Implemented |
+| `wl_compositor` | 7 | Implemented |
 | `wl_subcompositor` | 1 | Implemented |
-| `wl_shm` | 2 | Implemented |
-| `wl_data_device_manager` | 3 | Partial |
+| `wl_shm` | 3 | Implemented |
+| `wl_data_device_manager` | 4 | Partial |
 | `wp_viewporter` | 1 | Partial |
 | `wp_fractional_scale_manager_v1` | 1 | Partial |
 | `wp_presentation` | 2 | Partial |
-| `zwlr_layer_shell_v1` | 4 | Partial |
-| `wp_color_manager_v1` | 1 | Partial |
+| `zwlr_layer_shell_v1` | 5 | Partial |
+| `wp_color_manager_v1` | 3 | Partial |
 | `astrea_effects_manager_v1` | 1 | Implemented (qualified native background-effect profile only) |
 | `astrea_background_effect_coverage_manager_v1` | 1 | Implemented (qualified native background-effect profile only; authenticated private refinement) |
 | `zwp_relative_pointer_manager_v1` | 1 | Partial |
@@ -61,11 +61,12 @@ Core/XDG request matrix, but they must remain synchronized with
 | `astrea_screen_capture_manager_v1` | 3 | Implemented (authenticated native screenshot and window preview capability) |
 | `astrea_toplevel_manager_v1` | 5 | Partial |
 | `ext_workspace_manager_v1` | 1 | Partial |
-| `xdg_wm_base` | 6 | Implemented |
+| `xdg_wm_base` | 7 | Implemented |
+| `xdg_toplevel_icon_manager_v1` | 1 | Implemented (named and buffer icons; applied on the next wl_surface commit) |
 | `wl_output` | 4 | Implemented |
 | `zxdg_output_manager_v1` | 3 | Implemented |
 | `zwlr_foreign_toplevel_manager_v1` | 3 | Implemented (title, app_id, state; activate, close, minimize, maximize; fullscreen and rectangle hints ignored) |
-| `zwlr_screencopy_manager_v1` | 3 | Implemented (output and region capture into wl_shm buffers; no DMA-BUF) |
+| `zwlr_screencopy_manager_v1` | 3 | Implemented (output and region capture into wl_shm and DMA-BUF buffers) |
 | `wl_seat` | 11 | Implemented |
 | `wp_cursor_shape_manager_v1` | 2 | Implemented (pointer capability gated) |
 | `xwayland_shell_v1` | 1 | Implemented for the active private XWayland client |
@@ -128,12 +129,12 @@ contract until the bound is upgraded, which this milestone forbids.
 
 | interface | advertised | request/event | XML since | dispatch owner | classification | status |
 |---|---:|---|---:|---|---|---|
-| `wl_compositor` | 6 | request `create_surface` | 1 | `protocols/core.rs` | Implemented | Implemented |
-| `wl_compositor` | 6 | request `create_region` | 1 | `protocols/core.rs` | Implemented | Implemented |
-| `wl_compositor` | 6 | request `release` | 5 | `protocols/core.rs` | DestroyedResourceNoFurtherDispatch | Implemented |
-| `wl_shm` | 2 | request `create_pool` | 1 | `protocols/buffers.rs` | ProtocolError | Implemented |
-| `wl_shm` | 2 | event `format` | 1 | `protocols/buffers.rs` | Implemented | Implemented |
-| `wl_shm` | 2 | request `release` | 1 | `protocols/buffers.rs` | DestroyedResourceNoFurtherDispatch | Implemented |
+| `wl_compositor` | 7 | request `create_surface` | 1 | `protocols/core.rs` | Implemented | Implemented |
+| `wl_compositor` | 7 | request `create_region` | 1 | `protocols/core.rs` | Implemented | Implemented |
+| `wl_compositor` | 7 | request `release` | 7 | `protocols/core.rs` | DestroyedResourceNoFurtherDispatch | Implemented |
+| `wl_shm` | 3 | request `create_pool` | 1 | `protocols/buffers.rs` | ProtocolError | Implemented |
+| `wl_shm` | 3 | event `format` | 1 | `protocols/buffers.rs` | Implemented | Implemented |
+| `wl_shm` | 3 | request `release` | 1 | `protocols/buffers.rs` | DestroyedResourceNoFurtherDispatch | Implemented |
 | `wl_shm_pool` | n/a | request `create_buffer` | 1 | `protocols/buffers.rs` | ProtocolError | Implemented |
 | `wl_shm_pool` | n/a | request `destroy` | 1 | `protocols/buffers.rs` | DestroyedResourceNoFurtherDispatch | Implemented |
 | `wl_shm_pool` | n/a | request `resize` | 1 | `protocols/buffers.rs` | ProtocolError | Implemented |
@@ -165,25 +166,26 @@ contract until the bound is upgraded, which this milestone forbids.
 | `wl_data_device` | n/a | event `drop` | 1 | data-device state | Implemented | Implemented |
 | `wl_data_device` | n/a | event `selection` | 1 | selection/clipboard | Implemented | Partial |
 | `wl_data_device` | n/a | request `release` | 2 | `protocols/data_device.rs` | DestroyedResourceNoFurtherDispatch | Implemented |
-| `wl_data_device_manager` | 3 | request `create_data_source` | 1 | `protocols/data_device.rs` | Implemented | Implemented |
-| `wl_data_device_manager` | 3 | request `get_data_device` | 1 | `protocols/data_device.rs` | Implemented | Implemented |
-| `wl_data_device_manager` | 3 | request `release` | 2 | `protocols/data_device.rs` | DestroyedResourceNoFurtherDispatch | Implemented |
-| `wl_surface` | 6 | request `destroy` | 1 | `protocols/core.rs` | CompatibilityRecovery | Partial |
-| `wl_surface` | 6 | request `attach` | 1 | `protocols/core.rs` | ProtocolError | Implemented |
-| `wl_surface` | 6 | request `damage` | 1 | `protocols/core.rs` | Implemented | Partial |
-| `wl_surface` | 6 | request `frame` | 1 | `protocols/core.rs` | Implemented | Implemented |
-| `wl_surface` | 6 | request `set_opaque_region` | 1 | `protocols/core.rs` | Implemented | Implemented |
-| `wl_surface` | 6 | request `set_input_region` | 1 | `protocols/core.rs` | Implemented | Partial |
-| `wl_surface` | 6 | request `commit` | 1 | `protocols/core.rs` | ProtocolError | Partial |
-| `wl_surface` | 6 | event `enter` | 1 | output membership | Implemented | Implemented |
-| `wl_surface` | 6 | event `leave` | 1 | output membership | Implemented | Implemented |
-| `wl_surface` | 6 | request `set_buffer_transform` | 2 | `protocols/core.rs` | ProtocolError | Implemented |
-| `wl_surface` | 6 | request `set_buffer_scale` | 3 | `protocols/core.rs` | ProtocolError | Partial |
-| `wl_surface` | 6 | request `damage_buffer` | 4 | `protocols/core.rs` | Implemented | Partial |
-| `wl_surface` | 6 | request `offset` | 5 | `protocols/core.rs` | Implemented | Partial |
-| `wl_surface` | 6 | event `preferred_buffer_scale` | 6 | output membership | Implemented | Implemented |
-| `wl_surface` | 6 | event `preferred_buffer_transform` | 6 | output membership | Implemented | Implemented |
-| `wl_surface` | 6 | request `get_release` | 6 | explicit-sync/frame ownership | BackendOwned | Partial |
+| `wl_data_device_manager` | 4 | request `create_data_source` | 1 | `protocols/data_device.rs` | Implemented | Implemented |
+| `wl_data_device_manager` | 4 | request `get_data_device` | 1 | `protocols/data_device.rs` | Implemented | Implemented |
+| `wl_data_device_manager` | 4 | request `release` | 4 | `protocols/data_device.rs` | DestroyedResourceNoFurtherDispatch | Implemented |
+| `wl_surface` | 7 | request `destroy` | 1 | `protocols/core.rs` | CompatibilityRecovery | Partial |
+| `wl_surface` | 7 | request `attach` | 1 | `protocols/core.rs` | ProtocolError | Implemented |
+| `wl_surface` | 7 | request `damage` | 1 | `protocols/core.rs` | Implemented | Partial |
+| `wl_surface` | 7 | request `frame` | 1 | `protocols/core.rs` | Implemented | Implemented |
+| `wl_surface` | 7 | request `set_opaque_region` | 1 | `protocols/core.rs` | Implemented | Implemented |
+| `wl_surface` | 7 | request `set_input_region` | 1 | `protocols/core.rs` | Implemented | Partial |
+| `wl_surface` | 7 | request `commit` | 1 | `protocols/core.rs` | ProtocolError | Partial |
+| `wl_surface` | 7 | event `enter` | 1 | output membership | Implemented | Implemented |
+| `wl_surface` | 7 | event `leave` | 1 | output membership | Implemented | Implemented |
+| `wl_surface` | 7 | request `set_buffer_transform` | 2 | `protocols/core.rs` | ProtocolError | Implemented |
+| `wl_surface` | 7 | request `set_buffer_scale` | 3 | `protocols/core.rs` | ProtocolError | Partial |
+| `wl_surface` | 7 | request `damage_buffer` | 4 | `protocols/core.rs` | Implemented | Partial |
+| `wl_surface` | 7 | request `offset` | 5 | `protocols/core.rs` | Implemented | Partial |
+| `wl_surface` | 7 | request `get_release` | 7 | `protocols/core.rs`, `state/surface_commits.rs` | ProtocolError | Implemented |
+| `wl_surface` | 7 | event `preferred_buffer_scale` | 6 | output membership | Implemented | Implemented |
+| `wl_surface` | 7 | event `preferred_buffer_transform` | 6 | output membership | Implemented | Implemented |
+| `wl_surface` | 7 | request `get_release` | 6 | explicit-sync/frame ownership | BackendOwned | Partial |
 | `wl_seat` | 11 | event `capabilities` | 1 | `protocols/input.rs` | Implemented | Implemented |
 | `wl_seat` | 11 | request `get_pointer` | 1 | `protocols/input.rs` | Implemented | Implemented |
 | `wl_seat` | 11 | request `get_keyboard` | 1 | `protocols/input.rs` | Implemented | Implemented |
@@ -248,11 +250,11 @@ the other gaps represented by that row.
 
 | interface | advertised | request/event | XML since | dispatch owner | classification | status |
 |---|---:|---|---:|---|---|---|
-| `xdg_wm_base` | 6 | request `destroy` | 1 | `protocols/xdg.rs` | ProtocolError | Implemented |
-| `xdg_wm_base` | 6 | request `create_positioner` | 1 | `protocols/xdg.rs` | Implemented | Implemented |
-| `xdg_wm_base` | 6 | request `get_xdg_surface` | 1 | `protocols/xdg.rs` | ProtocolError | Implemented |
-| `xdg_wm_base` | 6 | request `pong` | 1 | `protocols/xdg.rs` | ValidatedNoOp | Implemented |
-| `xdg_wm_base` | 6 | event `ping` | 1 | xdg lifecycle | Implemented | Not applicable |
+| `xdg_wm_base` | 7 | request `destroy` | 1 | `protocols/xdg.rs` | ProtocolError | Implemented |
+| `xdg_wm_base` | 7 | request `create_positioner` | 1 | `protocols/xdg.rs` | Implemented | Implemented |
+| `xdg_wm_base` | 7 | request `get_xdg_surface` | 1 | `protocols/xdg.rs` | ProtocolError | Implemented |
+| `xdg_wm_base` | 7 | request `pong` | 1 | `protocols/xdg.rs` | ValidatedNoOp | Implemented |
+| `xdg_wm_base` | 7 | event `ping` | 1 | xdg lifecycle | Implemented | Not applicable |
 | `xdg_positioner` | n/a | request `destroy` | 1 | `protocols/xdg.rs` | DestroyedResourceNoFurtherDispatch | Implemented |
 | `xdg_positioner` | n/a | request `set_size` | 1 | `protocols/xdg.rs` | ProtocolError | Partial |
 | `xdg_positioner` | n/a | request `set_anchor_rect` | 1 | `protocols/xdg.rs` | ProtocolError | Partial |

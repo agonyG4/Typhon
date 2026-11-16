@@ -1562,6 +1562,24 @@ impl CompositorState {
                 xdg_toplevel::State::TiledBottom,
             ]);
         }
+        // xdg-shell v7: a maximized or fullscreen window fills its area and
+        // cannot be resized from any edge, so every edge is constrained.
+        // Clients stop drawing resize affordances there.
+        if toplevel.toplevel.version() >= 7
+            && states.iter().any(|state| {
+                matches!(
+                    state,
+                    xdg_toplevel::State::Maximized | xdg_toplevel::State::Fullscreen
+                )
+            })
+        {
+            sent_states.extend_from_slice(&[
+                xdg_toplevel::State::ConstrainedLeft,
+                xdg_toplevel::State::ConstrainedRight,
+                xdg_toplevel::State::ConstrainedTop,
+                xdg_toplevel::State::ConstrainedBottom,
+            ]);
+        }
         if let Err(error) = toplevel
             .toplevel
             .send_event(xdg_toplevel::Event::Configure {

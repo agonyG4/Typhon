@@ -48,6 +48,15 @@ pub(super) struct LayerAnchors {
 }
 
 impl LayerAnchors {
+    const fn contains_edge(self, edge: ExclusiveEdge) -> bool {
+        match edge {
+            ExclusiveEdge::Top => self.top,
+            ExclusiveEdge::Bottom => self.bottom,
+            ExclusiveEdge::Left => self.left,
+            ExclusiveEdge::Right => self.right,
+        }
+    }
+
     const fn horizontal_opposite(self) -> bool {
         self.left && self.right
     }
@@ -83,7 +92,7 @@ impl LayerAnchors {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExclusiveEdge {
+pub(super) enum ExclusiveEdge {
     Top,
     Bottom,
     Left,
@@ -111,14 +120,21 @@ pub(super) struct LayerSurfaceCommitState {
     pub(super) size: LayerRequestedSize,
     pub(super) margins: LayerMargins,
     pub(super) exclusive_zone: i32,
+    /// Explicit exclusive edge (layer-shell v5 `set_exclusive_edge`). When
+    /// unset the edge is deduced from the anchors.
+    pub(super) exclusive_edge: Option<ExclusiveEdge>,
     pub(super) keyboard_interactivity: KeyboardInteractivity,
 }
 
 impl LayerSurfaceCommitState {
     fn exclusive_edge(self) -> Option<ExclusiveEdge> {
-        (self.exclusive_zone > 0)
-            .then(|| self.anchors.exclusive_edge())
-            .flatten()
+        if self.exclusive_zone <= 0 {
+            return None;
+        }
+        match self.exclusive_edge {
+            Some(edge) if self.anchors.contains_edge(edge) => Some(edge),
+            _ => self.anchors.exclusive_edge(),
+        }
     }
 
     fn reservation_extent(self, edge: ExclusiveEdge) -> u32 {
@@ -142,6 +158,7 @@ impl Default for LayerSurfaceCommitState {
             size: LayerRequestedSize::default(),
             margins: LayerMargins::default(),
             exclusive_zone: 0,
+            exclusive_edge: None,
             keyboard_interactivity: KeyboardInteractivity::None,
         }
     }
@@ -163,7 +180,8 @@ impl LayerSurfaceCommitEffects {
                 || previous.anchors != next.anchors
                 || previous.size != next.size
                 || previous.margins != next.margins
-                || previous.exclusive_zone != next.exclusive_zone,
+                || previous.exclusive_zone != next.exclusive_zone
+                || previous.exclusive_edge != next.exclusive_edge,
             stack_changed,
             focus_policy_changed: stack_changed
                 || previous.keyboard_interactivity != next.keyboard_interactivity,
@@ -485,6 +503,24 @@ impl CompositorState {
         let Some(role) = self.layer_surfaces.get(&surface_id) else {
             return Ok(None);
         };
+        if let Some(edge) = role.pending.exclusive_edge
+            && !role.pending.anchors.contains_edge(edge)
+        {
+            let resource = role.resource.clone();
+            if let Some(client) = resource.client() {
+                self.post_protocol_error_deferred_with_details(
+                    &client,
+                    &resource,
+                    zwlr_layer_surface_v1::Error::InvalidExclusiveEdge,
+                    "exclusive edge is not one of the surface anchors".to_string(),
+                    Some(surface_id),
+                    ProtocolErrorCategory::InvalidState,
+                );
+            } else {
+                self.note_protocol_error_metric();
+            }
+            return Err(());
+        }
         if let Err(message) = validate_layer_surface_size(role.pending) {
             let resource = role.resource.clone();
             if let Some(client) = resource.client() {
@@ -826,6 +862,16 @@ impl CompositorState {
     ) {
         if let Some(role) = self.layer_surfaces.get_mut(&surface_id) {
             role.pending.exclusive_zone = exclusive_zone;
+        }
+    }
+
+    pub(in crate::compositor) fn set_layer_surface_pending_exclusive_edge(
+        &mut self,
+        surface_id: u32,
+        edge: Option<ExclusiveEdge>,
+    ) {
+        if let Some(role) = self.layer_surfaces.get_mut(&surface_id) {
+            role.pending.exclusive_edge = edge;
         }
     }
 
@@ -1591,6 +1637,31 @@ pub(super) fn anchors_from_protocol(
     })
 }
 
+/// Maps a `set_exclusive_edge` argument. Zero clears the explicit edge; any
+/// other value must name exactly one edge.
+pub(super) fn exclusive_edge_from_protocol(
+    edge: WEnum<zwlr_layer_surface_v1::Anchor>,
+) -> Result<Option<ExclusiveEdge>, ()> {
+    let WEnum::Value(edge) = edge else {
+        return Err(());
+    };
+    use zwlr_layer_surface_v1::Anchor;
+    if edge.is_empty() {
+        return Ok(None);
+    }
+    if edge == Anchor::Top {
+        Ok(Some(ExclusiveEdge::Top))
+    } else if edge == Anchor::Bottom {
+        Ok(Some(ExclusiveEdge::Bottom))
+    } else if edge == Anchor::Left {
+        Ok(Some(ExclusiveEdge::Left))
+    } else if edge == Anchor::Right {
+        Ok(Some(ExclusiveEdge::Right))
+    } else {
+        Err(())
+    }
+}
+
 pub(super) fn keyboard_interactivity_from_protocol(
     keyboard_interactivity: WEnum<zwlr_layer_surface_v1::KeyboardInteractivity>,
 ) -> Result<KeyboardInteractivity, zwlr_layer_surface_v1::Error> {
@@ -1626,5 +1697,63 @@ pub(super) fn layer_shell_debug_log(message: impl FnOnce() -> String) {
     {
         let now_ms = crate::native::event_loop::monotonic_now_ns().map_or(0, |ns| ns / 1_000_000);
         eprintln!("oblivion-one layer-shell: t={now_ms} {}", message());
+    }
+}
+
+#[cfg(test)]
+mod exclusive_edge_tests {
+    use super::*;
+
+    fn state(anchors: LayerAnchors, edge: Option<ExclusiveEdge>) -> LayerSurfaceCommitState {
+        LayerSurfaceCommitState {
+            anchors,
+            exclusive_zone: 30,
+            exclusive_edge: edge,
+            ..LayerSurfaceCommitState::default()
+        }
+    }
+
+    #[test]
+    fn explicit_edge_disambiguates_a_corner_anchor() {
+        let corner = LayerAnchors {
+            top: true,
+            left: true,
+            ..LayerAnchors::default()
+        };
+        assert_eq!(state(corner, None).exclusive_edge(), None);
+        assert_eq!(
+            state(corner, Some(ExclusiveEdge::Left)).exclusive_edge(),
+            Some(ExclusiveEdge::Left)
+        );
+        assert_eq!(
+            state(corner, Some(ExclusiveEdge::Top)).exclusive_edge(),
+            Some(ExclusiveEdge::Top)
+        );
+    }
+
+    #[test]
+    fn deduced_edge_is_kept_without_an_explicit_edge() {
+        let top_bar = LayerAnchors {
+            top: true,
+            left: true,
+            right: true,
+            ..LayerAnchors::default()
+        };
+        assert_eq!(
+            state(top_bar, None).exclusive_edge(),
+            Some(ExclusiveEdge::Top)
+        );
+    }
+
+    #[test]
+    fn explicit_edge_needs_a_positive_exclusive_zone() {
+        let corner = LayerAnchors {
+            bottom: true,
+            right: true,
+            ..LayerAnchors::default()
+        };
+        let mut no_zone = state(corner, Some(ExclusiveEdge::Right));
+        no_zone.exclusive_zone = 0;
+        assert_eq!(no_zone.exclusive_edge(), None);
     }
 }

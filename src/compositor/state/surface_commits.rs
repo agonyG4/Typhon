@@ -389,10 +389,63 @@ impl CompositorState {
         self.release_pending_surface_buffer(pending);
     }
 
+    /// Moves the content update's `wl_surface.get_release` callbacks into the
+    /// release registry under the buffer token that will complete them. Runs
+    /// when the update is applied or discarded, never at commit time, so a
+    /// release of an older use of the same buffer cannot complete them early.
+    pub(in crate::compositor) fn adopt_buffer_release_callbacks(
+        &mut self,
+        pending: &PendingSurfaceBuffer,
+    ) {
+        let callbacks = pending.release_callbacks.take();
+        if callbacks.is_empty() {
+            return;
+        }
+        self.buffer_release_callbacks.retain(|_, waiting| {
+            waiting.retain(|callback| callback.is_alive());
+            !waiting.is_empty()
+        });
+        self.buffer_release_callbacks
+            .entry(BufferReleaseCallbackKey::for_pending(pending))
+            .or_default()
+            .extend(callbacks);
+    }
+
+    pub(in crate::compositor) fn complete_buffer_release_callbacks(
+        &mut self,
+        key: BufferReleaseCallbackKey,
+    ) {
+        if self.buffer_release_callbacks.is_empty() {
+            return;
+        }
+        if !self.buffer_release_callbacks.contains_key(&key) {
+            return;
+        }
+        // A superseded unmaterialized SHM use of a buffer is released even
+        // when the same wl_buffer is the new current content. Its storage is
+        // still going to be read, so the callbacks wait for the next release.
+        let still_read = self.current_surface_buffers.values().any(|current| {
+            matches!(current, CurrentSurfaceBuffer::Unmaterialized(pending)
+                if BufferReleaseCallbackKey::for_pending(pending) == key)
+        });
+        if still_read {
+            return;
+        }
+        let Some(callbacks) = self.buffer_release_callbacks.remove(&key) else {
+            return;
+        };
+        for callback in callbacks {
+            if callback.is_alive() {
+                callback.done(0);
+            }
+        }
+    }
+
     pub(in crate::compositor) fn release_pending_surface_buffer(
         &mut self,
         pending: PendingSurfaceBuffer,
     ) {
+        self.adopt_buffer_release_callbacks(&pending);
         if pending.data.is_dmabuf() || pending.explicit_release.is_some() {
             let obligation = DmabufReleaseObligation {
                 buffer_id: pending.data.buffer_id(),
@@ -409,6 +462,9 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn release_wl_buffer_direct(&mut self, buffer: wl_buffer::WlBuffer) {
+        if let Some(key) = BufferReleaseCallbackKey::for_resource(&buffer) {
+            self.complete_buffer_release_callbacks(key);
+        }
         if !buffer.is_alive() {
             self.buffer_release_metrics.buffer_releases_discarded = self
                 .buffer_release_metrics
@@ -479,6 +535,7 @@ impl CompositorState {
         surface_id: u32,
         pending: &PendingSurfaceBuffer,
     ) {
+        self.adopt_buffer_release_callbacks(pending);
         if pending.data.is_shm() {
             if let Some(release) = self.active_dmabuf_buffers.remove(&surface_id) {
                 self.queue_dmabuf_buffer_release(release);

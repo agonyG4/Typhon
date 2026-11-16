@@ -136,6 +136,7 @@ fn terminal_buffer_surface_tree_transaction_releases_owned_buffer_once() {
         x: 0,
         y: 0,
         explicit_release: Some(release),
+        release_callbacks: crate::compositor::state_data::BufferReleaseCallbacks::default(),
         surface_size: Some(BufferSize::new(1, 1).expect("buffer size")),
         viewport_source: None,
         viewport_destination: None,

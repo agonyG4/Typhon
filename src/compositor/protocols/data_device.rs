@@ -33,6 +33,8 @@ impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for CompositorSta
                 );
                 state.register_data_device(device, client.id(), seat.id());
             }
+            // v4 destructor: the manager owns no state beyond the resource.
+            wl_data_device_manager::Request::Release => {}
             other => {
                 let _ = other;
                 state.compliance_metrics.note_unhandled_request(

@@ -142,14 +142,14 @@ The target contract is:
 
 | global | advertised version | condition |
 |---|---:|---|
-| `wl_compositor` | 6 | always |
+| `wl_compositor` | 7 | always |
 | `wl_subcompositor` | 1 | always |
-| `wl_shm` | 2 | always |
-| `wl_data_device_manager` | 3 | clipboard capability |
+| `wl_shm` | 3 | always |
+| `wl_data_device_manager` | 4 | clipboard capability |
 | `wp_viewporter` | 1 | always |
 | `wp_fractional_scale_manager_v1` | 1 | always |
 | `wp_presentation` | 2 | always |
-| `zwlr_layer_shell_v1` | 4 | always |
+| `zwlr_layer_shell_v1` | 5 | always |
 | `zxdg_decoration_manager_v1` | 2 | always |
 | `xdg_activation_v1` | 1 | always |
 | `astrea_shell_auth_manager_v1` | 1 | always |
@@ -160,7 +160,8 @@ The target contract is:
 | `astrea_background_effect_coverage_manager_v1` | 1 | qualified native background-effect capability; authenticated Astrea refinement |
 | `astrea_toplevel_manager_v1` | 5 | always |
 | `ext_workspace_manager_v1` | 1 | always |
-| `xdg_wm_base` | 6 | always |
+| `xdg_wm_base` | 7 | always |
+| `xdg_toplevel_icon_manager_v1` | 1 | always |
 | `wl_output` | 4 | always |
 | `zxdg_output_manager_v1` | 3 | always |
 | `zwlr_foreign_toplevel_manager_v1` | 3 | always; required by xdg-desktop-portal-hyprland ScreenCast; XML from `wayland-protocols-wlr` 0.3.12 |
@@ -173,7 +174,7 @@ The target contract is:
 | `wp_tearing_control_manager_v1` | 1 | qualified native presentation-metadata capability |
 | `wp_content_type_manager_v1` | 1 | qualified native presentation-metadata capability |
 | `ext_background_effect_manager_v1` | 1 | qualified native background-effect capability |
-| `wp_color_manager_v1` | 1 | color capability |
+| `wp_color_manager_v1` | 3 | color capability |
 | `zwp_relative_pointer_manager_v1` | 1 | relative-pointer capability |
 | `zwp_pointer_constraints_v1` | 1 | pointer-constraints capability |
 | `wp_pointer_warp_v1` | 1 | pointer-warp capability |
@@ -229,9 +230,25 @@ their existing versions.
   partial because Typhon's normalized axis frame does not preserve physical
   direction metadata. The v10 repeated key state is optional and existing
   keyboard delivery remains unchanged.
-- `wl_data_device_manager` remains v3 when clipboard capability is enabled;
-  v3 drag-and-drop is part of the contract and is not removed by lowering the
-  version.
+- `wl_data_device_manager` is v4 when clipboard capability is enabled; v4
+  only adds the manager `release` destructor, and v3 drag-and-drop remains
+  part of the contract.
+- `wl_compositor` v7 adds `wl_surface.get_release`. The callbacks are
+  double-buffered with the attached buffer, adopted into the release registry
+  when the content update is applied or discarded (never at commit time), and
+  complete with the same token that completes `wl_buffer.release` or the
+  explicit-sync release point. A commit carrying release callbacks without a
+  non-null attached buffer raises `wl_surface.error.no_buffer`.
+- `wl_shm` v3 moves pool errors to `wl_shm_pool.error`; the codes are
+  numerically identical to the old `wl_shm.error` values.
+- `xdg_wm_base` v7: maximized and fullscreen toplevels also carry the four
+  `constrained_*` states.
+- `zwlr_layer_shell_v1` v5: `set_exclusive_edge` overrides the edge deduced
+  from anchors; a non-anchored edge raises `invalid_exclusive_edge` at commit.
+- `wp_color_manager_v1` v3: v2+ resources get `ready2`/`preferred_changed2`
+  and never see the deprecated `srgb` transfer-function name (`gamma22` is
+  used); `create_windows_bt2100` raises `unsupported_feature` because the
+  feature is not advertised.
 - The compositor keeps default buffer scale 1 and normal transform until it
   has a preference to announce. A non-default single-output scale is announced
   with `wl_surface.preferred_buffer_scale` only once per resource generation
@@ -250,7 +267,7 @@ their existing versions.
 
 | topic | local XML observation | resolution |
 |---|---|---|
-| `xdg-shell` source interface maximum | locked XML defines v7; Typhon advertises v6 | use v6 only and gate v4/v5 events by bound resource version; no upgrade |
+| `xdg-shell` source interface maximum | locked XML defines v7; Typhon advertises v7 | gate v4/v5/v7 events by bound resource version |
 | output membership for hidden/unmapped surfaces | Core XML does not equate visibility and output membership | preserve one deterministic single-output policy and test enter/leave transitions |
 | preferred scale/transform defaults | Core XML permits compositor preference events; defaults remain scale 1/normal transform | emit only when a non-default preference is actually announced, version-gated |
 | DnD modifier policy | XML gives common guidance but leaves modifier behavior implementation-defined | deterministic bit-order action selection first; add modifier overrides only with tests/docs |
