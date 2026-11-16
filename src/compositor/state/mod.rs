@@ -55,7 +55,7 @@ mod presentation_coverage;
 mod resize;
 mod roles;
 mod scene;
-mod scene_order;
+pub(crate) mod scene_order;
 #[cfg(test)]
 mod scene_tests;
 mod scene_work;

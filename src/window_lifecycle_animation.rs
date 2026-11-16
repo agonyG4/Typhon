@@ -28,7 +28,7 @@ pub const ASTREA_LAMP_RETREAT_END: f64 = 0.30;
 /// Thickness of the legacy sink rectangle kept in the visual group identity.
 pub const ASTREA_LAMP_SINK_THICKNESS: f64 = 1.0;
 /// Fully opaque until here, then a smooth fade to zero at progress 1.
-pub const ASTREA_LAMP_FINAL_OPACITY_START: f64 = 0.88;
+pub const ASTREA_LAMP_FINAL_OPACITY_START: f64 = 1.0;
 const MAX_LIFECYCLE_RENDER_EVIDENCE_ENTRIES: usize = 65_536;
 const MAX_LIFECYCLE_RENDER_FALLBACK_ENTRIES: usize = 65_536;
 
@@ -846,8 +846,13 @@ pub(crate) fn lifecycle_sample_requires_physical_ack(
         progress,
         output_width,
         output_height,
-    ) && (effect_opacity > f64::EPSILON
-        || (effect == LifecycleEffectKind::Squash && mathematically_settled))
+    ) && match effect {
+        // The Lamp stays opaque through p = 1 (the Dock reveals its tile at
+        // landing), so opacity no longer marks the end: a settled Lamp has
+        // nothing left to present and may retire without a physical ack.
+        LifecycleEffectKind::Lamp => effect_opacity > f64::EPSILON && !mathematically_settled,
+        LifecycleEffectKind::Squash => effect_opacity > f64::EPSILON || mathematically_settled,
+    }
 }
 
 pub fn squash_client_rect_at_progress(
@@ -1323,12 +1328,13 @@ pub fn presented_visual_rect(
 }
 
 /// Fit the complete visual group inside the Dock anchor while preserving its
-/// aspect ratio. The edge facing the Dock is flush with the corresponding
-/// edge of the anchor; the perpendicular axis is centered.
+/// aspect ratio. The portal is centered on both axes, matching the Dock's
+/// aspect-fitted, centered minimized-window tile, so the genie lands exactly
+/// on the tile for every direction.
 pub fn lamp_portal_rect(
     source_rect: PresentationRect,
     anchor_rect: PresentationRect,
-    direction: LampDirection,
+    _direction: LampDirection,
 ) -> Option<PresentationRect> {
     if !valid_rect(source_rect) || !valid_rect(anchor_rect) {
         return None;
@@ -1340,14 +1346,8 @@ pub fn lamp_portal_rect(
     }
     let width = source_rect.width() * scale;
     let height = source_rect.height() * scale;
-    let cross_x = anchor_rect.x() + (anchor_rect.width() - width) * 0.5;
-    let cross_y = anchor_rect.y() + (anchor_rect.height() - height) * 0.5;
-    let (x, y) = match direction {
-        LampDirection::Bottom => (cross_x, anchor_rect.y()),
-        LampDirection::Top => (cross_x, anchor_rect.y() + anchor_rect.height() - height),
-        LampDirection::Right => (anchor_rect.x(), cross_y),
-        LampDirection::Left => (anchor_rect.x() + anchor_rect.width() - width, cross_y),
-    };
+    let x = anchor_rect.x() + (anchor_rect.width() - width) * 0.5;
+    let y = anchor_rect.y() + (anchor_rect.height() - height) * 0.5;
     let portal = PresentationRect::new(x, y, width, height)?;
     (valid_rect(portal) && rect_contains_rect(anchor_rect, portal)).then_some(portal)
 }
@@ -1805,17 +1805,18 @@ pub fn lamp_warp_point(
 }
 
 pub fn lamp_opacity(progress: f64) -> f64 {
+    // The Dock reveals its tile at the landing time, so the genie stays fully
+    // opaque through p = 1 and the final frame is the portal-shaped image.
     let progress = normalized_progress(progress);
     if progress <= ASTREA_LAMP_FINAL_OPACITY_START {
         return 1.0;
     }
-    if progress >= 1.0 {
-        return 0.0;
+    let tail = 1.0 - ASTREA_LAMP_FINAL_OPACITY_START;
+    if tail <= f64::EPSILON {
+        return 1.0;
     }
-    let normalized =
-        (progress - ASTREA_LAMP_FINAL_OPACITY_START) / (1.0 - ASTREA_LAMP_FINAL_OPACITY_START);
-    let smooth = normalized * normalized * (3.0 - 2.0 * normalized);
-    (1.0 - smooth).clamp(0.0, 1.0)
+    let normalized = (progress - ASTREA_LAMP_FINAL_OPACITY_START) / tail;
+    (1.0 - normalized * normalized * (3.0 - 2.0 * normalized)).clamp(0.0, 1.0)
 }
 
 pub fn lamp_warp_visual_point(

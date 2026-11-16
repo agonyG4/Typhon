@@ -3045,9 +3045,16 @@ fn lifecycle_marker_insertions(
         .map(|sample| {
             let order = sample.painter_order;
             let stable_order = usize::try_from(order.stable_order).unwrap_or(usize::MAX);
-            let marker_order = oblivion_one::compositor::window_exit_stack_order_key(
+            // A Lamp genie flows into the Dock, so it paints above Top-layer
+            // surfaces (and below Overlay-layer surfaces and the cursor).
+            let (scene_band, layer_rank) = oblivion_one::compositor::lifecycle_marker_scene_band(
+                sample.effect,
                 order.scene_band,
                 order.layer_rank,
+            );
+            let marker_order = oblivion_one::compositor::window_exit_stack_order_key(
+                scene_band,
+                layer_rank,
                 order.stack_position,
                 true,
                 stable_order,

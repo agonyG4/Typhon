@@ -23,6 +23,63 @@ const SCENE_BAND_OVERLAY_LAYER: u8 = 9;
 const SCENE_BAND_DRAG_ICON: u8 = 10;
 const SCENE_BAND_SESSION_LOCK: u8 = 11;
 
+/// Scene band and layer rank used to place a lifecycle marker.
+///
+/// A Lamp (Genie) flows into the Dock, so its marker sits at the start of the
+/// Overlay-layer band: above every Top-layer surface (Dock, bar), raised
+/// windows and regular windows, but below Overlay-layer surfaces, drag icons,
+/// the session lock and the cursor. Other effects keep the window's own
+/// stacking band. `stack_position` and `stable_order` stay the sample's own so
+/// concurrent genies keep their relative order.
+#[doc(hidden)]
+pub const fn lifecycle_marker_scene_band(
+    effect: crate::window_lifecycle_animation::LifecycleEffectKind,
+    scene_band: u8,
+    layer_rank: u8,
+) -> (u8, u8) {
+    match effect {
+        crate::window_lifecycle_animation::LifecycleEffectKind::Lamp => {
+            (SCENE_BAND_OVERLAY_LAYER, 0)
+        }
+        _ => (scene_band, layer_rank),
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_marker_order_tests {
+    use super::*;
+    use crate::window_lifecycle_animation::LifecycleEffectKind;
+
+    fn key(band: u8, rank: u8, pos: u64, exit: bool, stable: usize) -> (u8, u8, u64, u8, usize) {
+        crate::compositor::window_exit_stack_order_key(band, rank, pos, exit, stable)
+    }
+
+    #[test]
+    fn lamp_marker_sits_above_top_layers_and_below_overlay_layers() {
+        // Any window band, including raised and fullscreen-allowed windows.
+        for window_band in [2u8, 3, 4, 5, SCENE_BAND_RAISED_WINDOW] {
+            let (band, rank) =
+                lifecycle_marker_scene_band(LifecycleEffectKind::Lamp, window_band, 2);
+            let marker = key(band, rank, 5, true, 3);
+            let dock = key(SCENE_BAND_TOP_LAYER, 3, u64::MAX, false, usize::MAX);
+            let overlay = key(SCENE_BAND_OVERLAY_LAYER, 4, 0, false, 0);
+            let drag = key(SCENE_BAND_DRAG_ICON, 0, 0, false, 0);
+            let lock = key(SCENE_BAND_SESSION_LOCK, 5, 0, false, 0);
+            assert!(dock < marker, "genie must paint over the Dock/bar");
+            assert!(marker < overlay, "genie must stay below the Overlay layer");
+            assert!(marker < drag && marker < lock);
+        }
+    }
+
+    #[test]
+    fn squash_marker_keeps_the_window_band() {
+        assert_eq!(
+            lifecycle_marker_scene_band(LifecycleEffectKind::Squash, 3, 2),
+            (3, 2)
+        );
+    }
+}
+
 /// Opacity of the black dim drawn behind a visible special workspace. The dim
 /// sits between the regular bands and the special bands (see
 /// `special_workspace_dim_anchor_surface_id`).

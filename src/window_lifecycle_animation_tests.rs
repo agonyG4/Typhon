@@ -650,36 +650,16 @@ fn portal_rect_is_aspect_fit_centered_and_direction_aligned() {
                     (portal.width() / portal.height() - source.width() / source.height()).abs()
                         < 1.0e-12
                 );
-                match direction {
-                    LampDirection::Bottom => {
-                        assert_eq!(portal.y(), anchor.y());
-                        assert_eq!(
-                            portal.x() + portal.width() * 0.5,
-                            anchor.x() + anchor.width() * 0.5
-                        );
-                    }
-                    LampDirection::Top => {
-                        assert_eq!(portal.y() + portal.height(), anchor.y() + anchor.height());
-                        assert_eq!(
-                            portal.x() + portal.width() * 0.5,
-                            anchor.x() + anchor.width() * 0.5
-                        );
-                    }
-                    LampDirection::Left => {
-                        assert_eq!(portal.x() + portal.width(), anchor.x() + anchor.width());
-                        assert_eq!(
-                            portal.y() + portal.height() * 0.5,
-                            anchor.y() + anchor.height() * 0.5
-                        );
-                    }
-                    LampDirection::Right => {
-                        assert_eq!(portal.x(), anchor.x());
-                        assert_eq!(
-                            portal.y() + portal.height() * 0.5,
-                            anchor.y() + anchor.height() * 0.5
-                        );
-                    }
-                }
+                let _ = direction;
+                // Centered on both axes, like the Dock's minimized tile.
+                assert_eq!(
+                    portal.x() + portal.width() * 0.5,
+                    anchor.x() + anchor.width() * 0.5
+                );
+                assert_eq!(
+                    portal.y() + portal.height() * 0.5,
+                    anchor.y() + anchor.height() * 0.5
+                );
             }
         }
     }
@@ -744,31 +724,25 @@ fn lamp_sink_terminates_at_target_ingress_edge_for_all_directions() {
         match direction {
             LampDirection::Bottom => {
                 assert!((sink.y() - portal.y()).abs() <= epsilon);
-                assert!((sink.y() - directional_anchor.y()).abs() <= epsilon);
                 assert_eq!(sink.x(), portal.x());
                 assert_eq!(sink.width(), portal.width());
             }
             LampDirection::Top => {
                 let sink_bottom = sink.y() + sink.height();
                 let portal_bottom = portal.y() + portal.height();
-                let anchor_bottom = directional_anchor.y() + directional_anchor.height();
                 assert!((sink_bottom - portal_bottom).abs() <= epsilon);
-                assert!((sink_bottom - anchor_bottom).abs() <= epsilon);
                 assert_eq!(sink.x(), portal.x());
                 assert_eq!(sink.width(), portal.width());
             }
             LampDirection::Right => {
                 assert!((sink.x() - portal.x()).abs() <= epsilon);
-                assert!((sink.x() - directional_anchor.x()).abs() <= epsilon);
                 assert_eq!(sink.y(), portal.y());
                 assert_eq!(sink.height(), portal.height());
             }
             LampDirection::Left => {
                 let sink_right = sink.x() + sink.width();
                 let portal_right = portal.x() + portal.width();
-                let anchor_right = directional_anchor.x() + directional_anchor.width();
                 assert!((sink_right - portal_right).abs() <= epsilon);
-                assert!((sink_right - anchor_right).abs() <= epsilon);
                 assert_eq!(sink.y(), portal.y());
                 assert_eq!(sink.height(), portal.height());
             }
@@ -783,7 +757,7 @@ fn steam_dock_anchor_does_not_use_deep_absorb_terminal() {
     let group = LifecycleVisualGroup::from_bounds(source, source, source, anchor, 1920, 1080)
         .expect("Steam reproduction visual group");
     assert_eq!(group.lamp_direction, LampDirection::Bottom);
-    assert!((group.sink_rect.y() - anchor.y()).abs() <= 1.0e-9);
+    assert!((group.sink_rect.y() - group.portal_rect.y()).abs() <= 1.0e-9);
     assert_eq!(group.sink_rect.height(), ASTREA_LAMP_SINK_THICKNESS);
     assert!(
         (group.sink_rect.y() + group.sink_rect.height() * 0.5
@@ -821,7 +795,7 @@ fn lamp_ingress_terminal_is_finite_for_tiny_targets() {
         .all(f64::is_finite)
     );
     assert!(tiny_sink.height() <= tiny_portal.height());
-    assert!((tiny_sink.y() - tiny_anchor.y()).abs() <= 1.0e-9);
+    assert!((tiny_sink.y() - tiny_portal.y()).abs() <= 1.0e-9);
 }
 
 #[test]
@@ -1262,10 +1236,10 @@ fn lifecycle_footprint_intersection_is_finite_at_every_output_edge() {
 }
 
 #[test]
-fn lamp_opacity_stays_full_until_narrow_endpoint_interval() {
-    assert_eq!(lamp_opacity(0.85), 1.0);
-    assert!(lamp_opacity(0.95) > 0.0);
-    assert_eq!(lamp_opacity(1.0), 0.0);
+fn lamp_opacity_stays_full_through_the_final_frame() {
+    for step in 0..=100 {
+        assert_eq!(lamp_opacity(f64::from(step) / 100.0), 1.0);
+    }
 }
 
 #[test]
@@ -1647,7 +1621,7 @@ fn lamp_is_identity_at_zero_and_reaches_sink_at_one() {
     ];
     assert_eq!(warped, expected);
     assert_eq!(lamp_opacity(0.0), 1.0);
-    assert_eq!(lamp_opacity(1.0), 0.0);
+    assert_eq!(lamp_opacity(1.0), 1.0);
 }
 
 #[test]
@@ -1662,7 +1636,7 @@ fn full_window_reference_freezes_the_presented_affine_basis() {
     );
     assert_eq!(
         lamp_warp_window_point(full, source, anchor, point, 1.0),
-        [1232.0, 924.0]
+        [1232.0, 932.0]
     );
 }
 

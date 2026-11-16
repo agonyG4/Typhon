@@ -1351,6 +1351,8 @@ pub use state::special_workspace_presentation::{
     SpecialWorkspacePresentationSample, SpecialWorkspaceTrackSample,
 };
 #[doc(hidden)]
+pub use state::scene_order::lifecycle_marker_scene_band;
+#[doc(hidden)]
 pub use state::window_exit_retained::{
     WindowExitFrozenContent, WindowExitPainterOrder, WindowExitRenderGroup, WindowExitSurfaceMerge,
     window_exit_stack_order_key,
