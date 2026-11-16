@@ -1434,7 +1434,7 @@ impl CompositorState {
         let target = match scene_hit {
             PointerSceneHit::Client { target } => Some(target),
             PointerSceneHit::Decoration { .. } => {
-                self.focus_desktop_window_at_pointer_scene_hit(&scene_hit);
+                self.focus_desktop_window_for_scene_refresh(&scene_hit);
                 self.clear_pointer_focus();
                 pointer_debug_log("post-unlock focus target=decoration");
                 return;
@@ -1453,7 +1453,9 @@ impl CompositorState {
             return;
         };
 
-        self.focus_desktop_window_at_pointer_target(&target);
+        self.focus_desktop_window_for_scene_refresh(&PointerSceneHit::Client {
+            target: target.clone(),
+        });
 
         pointer_debug_log(format!(
             "post-unlock focus target={} x={} y={}",
@@ -1517,7 +1519,7 @@ impl CompositorState {
             return;
         }
         if matches!(scene_hit, PointerSceneHit::Decoration { .. }) {
-            self.focus_desktop_window_at_pointer_scene_hit(&scene_hit);
+            self.focus_desktop_window_for_scene_refresh(&scene_hit);
         }
         let target = match scene_hit {
             PointerSceneHit::Client { target } if target.surface.is_alive() => Some(target),
@@ -1526,7 +1528,9 @@ impl CompositorState {
             | PointerSceneHit::None => None,
         };
         if let Some(target) = target.as_ref() {
-            self.focus_desktop_window_at_pointer_target(target);
+            self.focus_desktop_window_for_scene_refresh(&PointerSceneHit::Client {
+                target: target.clone(),
+            });
         }
         let target_surface = target.as_ref().map(|target| target.surface.clone());
         let same_target = self

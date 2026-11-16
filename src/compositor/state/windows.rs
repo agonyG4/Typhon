@@ -512,6 +512,26 @@ impl CompositorState {
         self.focus_desktop_window_at_pointer_target(target);
     }
 
+    /// Focus follows the mouse only when the mouse moves, like Hyprland's
+    /// `follow_mouse = 1`. A scene change under a resting pointer (a window
+    /// mapping, a workspace switch, a decoration update) re-picks the pointer
+    /// target but keeps keyboard focus, so a newly opened window is not
+    /// replaced by the window the pointer happens to rest on. Only when no
+    /// window holds focus (the focused one closed) does the window under the
+    /// pointer take it.
+    pub(in crate::compositor) fn focus_desktop_window_for_scene_refresh(
+        &mut self,
+        hit: &PointerSceneHit,
+    ) -> WindowFocusOutcome {
+        if self
+            .focused_window_id
+            .is_some_and(|window_id| self.window(window_id).is_some())
+        {
+            return WindowFocusOutcome::NoChange;
+        }
+        self.focus_desktop_window_at_pointer_scene_hit(hit)
+    }
+
     pub(in crate::compositor) fn focus_desktop_window_at_pointer_scene_hit(
         &mut self,
         hit: &PointerSceneHit,
