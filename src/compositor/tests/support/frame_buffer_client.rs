@@ -742,6 +742,78 @@ pub(in crate::compositor::tests) fn create_dmabuf_surface_then_replace_buffer_in
     Ok(state)
 }
 
+/// Widths the scene shows for a dmabuf toplevel at each step of a partial
+/// frame presented into a fresh buffer: after the partial commit, after its
+/// full replacement, and after a lone partial commit outlives its hold.
+pub(in crate::compositor::tests) fn partial_present_in_fresh_dmabuf_widths(
+    socket_path: &PathBuf,
+    commands: &Sender<ServerCommand>,
+    fifo_barriers: bool,
+) -> Result<[Option<u32>; 3], Box<dyn std::error::Error>> {
+    let stream = UnixStream::connect(socket_path)?;
+    let connection = Connection::from_socket(stream)?;
+    let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection)?;
+    let qh = queue.handle();
+
+    let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ())?;
+    let dmabuf: client_zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 = globals.bind(&qh, 3..=3, ())?;
+    let surface = compositor.create_surface(&qh, ());
+    assign_test_toplevel(&globals, &qh, &surface)?;
+    commit_initial_xdg_handshake(&surface, &connection, &mut queue)?;
+    // Firefox sets a FIFO barrier on every commit, which keeps each
+    // content update in its own transaction.
+    let fifo = if fifo_barriers {
+        let manager: client_wp_fifo_manager_v1::WpFifoManagerV1 = globals.bind(&qh, 1..=1, ())?;
+        Some(manager.get_fifo(&surface, &qh, ()))
+    } else {
+        None
+    };
+    let mut state = RegistryTestState::default();
+    let commit = |buffer: &client_wl_buffer::WlBuffer,
+                  damage: (i32, i32, i32, i32),
+                  queue: &mut wayland_client::EventQueue<RegistryTestState>,
+                  state: &mut RegistryTestState|
+     -> Result<Option<u32>, Box<dyn std::error::Error>> {
+        surface.attach(Some(buffer), 0, 0);
+        surface.damage_buffer(damage.0, damage.1, damage.2, damage.3);
+        if let Some(fifo) = fifo.as_ref() {
+            fifo.set_barrier();
+        }
+        surface.commit();
+        connection.flush()?;
+        queue.roundtrip(state)?;
+        wait_for_server_commands(commands);
+        Ok(capture_renderable_surface_snapshot(commands)
+            .iter()
+            .find(|snapshot| snapshot.parent_surface_id.is_none())
+            .map(|snapshot| snapshot.width))
+    };
+
+    let first = create_test_dmabuf_buffer_with_size(&dmabuf, &qh, 0xff11_1111, 20, 20)?;
+    commit(&first, (0, 0, 20, 20), &mut queue, &mut state)?;
+    commands.send(ServerCommand::PresentFrame)?;
+    queue.roundtrip(&mut state)?;
+
+    let partial = create_test_dmabuf_buffer_with_size(&dmabuf, &qh, 0xff22_2222, 30, 30)?;
+    let after_partial = commit(&partial, (25, 4, 4, 4), &mut queue, &mut state)?;
+    let full = create_test_dmabuf_buffer_with_size(&dmabuf, &qh, 0xff33_3333, 30, 30)?;
+    let after_full = commit(&full, (0, 0, 30, 30), &mut queue, &mut state)?;
+    commands.send(ServerCommand::PresentFrame)?;
+    queue.roundtrip(&mut state)?;
+
+    let lone = create_test_dmabuf_buffer_with_size(&dmabuf, &qh, 0xff44_4444, 40, 40)?;
+    commit(&lone, (1, 1, 4, 4), &mut queue, &mut state)?;
+    std::thread::sleep(Duration::from_millis(80));
+    commands.send(ServerCommand::PresentFrame)?;
+    queue.roundtrip(&mut state)?;
+    wait_for_server_commands(commands);
+    let after_deadline = capture_renderable_surface_snapshot(commands)
+        .iter()
+        .find(|snapshot| snapshot.parent_surface_id.is_none())
+        .map(|snapshot| snapshot.width);
+    Ok([after_partial, after_full, after_deadline])
+}
+
 pub(in crate::compositor::tests) fn create_syncobj_dmabuf_surface_and_present(
     socket_path: &PathBuf,
     commands: &Sender<ServerCommand>,

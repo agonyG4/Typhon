@@ -1204,6 +1204,45 @@ fn destroyed_clients_scrub_pending_captured_and_retired_releases() {
     assert_eq!(metrics.buffer_release_duplicate_attempts, 0);
 }
 
+// Firefox 160 presents a hover-only frame into the first buffer of a
+// recreated swapchain; the rest of that buffer is transparent.
+fn assert_partial_frame_in_fresh_dmabuf_waits_for_its_replacement(fifo_barriers: bool) {
+    let socket_name = unique_socket_name();
+    let server = if fifo_barriers {
+        OwnCompositorServer::bind_with_capabilities_and_frame_pacing(
+            &socket_name,
+            true,
+            InputProtocolCapabilities::desktop_baseline(),
+            SelectionProtocolCapabilities::core_clipboard(),
+            RendererProtocolCapabilities::unsupported(),
+            FramePacingProtocolCapabilities::qualified_native(),
+        )
+        .unwrap()
+    } else {
+        OwnCompositorServer::bind(&socket_name).unwrap()
+    };
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let widths = partial_present_in_fresh_dmabuf_widths(&socket_path, &commands, fifo_barriers);
+    let _server = stop_controllable_test_server(commands, server_thread);
+
+    let [after_partial, after_full, after_deadline] = widths.unwrap();
+    assert_eq!(after_partial, Some(20), "the partial frame is held");
+    assert_eq!(after_full, Some(30), "its full replacement publishes");
+    assert_eq!(after_deadline, Some(40), "a lone partial frame publishes after the hold");
+}
+
+#[test]
+fn partial_frame_in_fresh_dmabuf_waits_for_its_replacement() {
+    assert_partial_frame_in_fresh_dmabuf_waits_for_its_replacement(false);
+}
+
+#[test]
+fn partial_frame_in_fresh_dmabuf_waits_for_its_fifo_paced_replacement() {
+    assert_partial_frame_in_fresh_dmabuf_waits_for_its_replacement(true);
+}
+
 #[test]
 fn wayland_client_dmabuf_release_is_sent_on_matching_present_after_replacement() {
     let socket_name = unique_socket_name();

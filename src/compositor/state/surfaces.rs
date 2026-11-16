@@ -1553,6 +1553,7 @@ impl CompositorState {
         self.release_cached_subsurface_commits(cached);
         self.cleanup_subsurface_stack_state_for_surface(surface_id);
         self.surface_resources.remove(&surface_id);
+        self.forget_partial_present_surface(surface_id);
         self.surface_client_ids.remove(&surface_id);
         self.scrub_surface_lifecycle(surface_id);
         self.cursor_surface_ids.remove(&surface_id);

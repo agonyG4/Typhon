@@ -67,6 +67,7 @@ impl CompositorState {
         }
         let mut pacing_deadline_changed = false;
         loop {
+            self.release_partial_present_holds(&transactions);
             let root_heads = transactions
                 .iter()
                 .enumerate()

@@ -368,7 +368,30 @@ impl CompositorState {
         &self,
         transaction: &PendingSurfaceTreeTransaction,
     ) -> bool {
-        if !self.content_update_dependencies_ready(transaction) {
+        self.transaction_is_ready_after(transaction, None)
+    }
+
+    /// Readiness of `transaction` once `predecessor`, when given, has
+    /// published right before it in the same readiness pass.
+    pub(in crate::compositor) fn transaction_is_ready_after(
+        &self,
+        transaction: &PendingSurfaceTreeTransaction,
+        predecessor: Option<&PendingSurfaceTreeTransaction>,
+    ) -> bool {
+        let dependencies_ready = match predecessor {
+            None => self.content_update_dependencies_ready(transaction),
+            Some(predecessor) => transaction
+                .external_content_update_dependencies
+                .iter()
+                .all(|dependency| {
+                    transaction_covers_content_update_ref(predecessor, *dependency)
+                        || self.content_update_dependency_ready(transaction, *dependency)
+                }),
+        };
+        if !dependencies_ready {
+            return false;
+        }
+        if self.partial_present_hold_blocks(transaction) {
             return false;
         }
         if let Some(requested) = transaction.commit_timing_request() {
@@ -444,7 +467,10 @@ impl CompositorState {
                     .saturating_add(1),
             );
         }
-        let deadline = self.surface_pacing_deadline_cache.get();
+        let mut deadline = self.surface_pacing_deadline_cache.get();
+        if let Some(hold) = self.next_partial_present_hold_deadline_ns() {
+            deadline = Some(deadline.map_or(hold, |current| current.min(hold)));
+        }
         if self.surface_pacing_readiness_pending() {
             let now = client_pacing_now_ns();
             Some(deadline.map_or(now, |deadline| deadline.min(now)))

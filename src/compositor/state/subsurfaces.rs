@@ -121,12 +121,18 @@ impl CompositorState {
         transaction
             .external_content_update_dependencies
             .iter()
-            .all(|dependency| {
-                transaction_covers_content_update_ref(transaction, *dependency)
-                    || self.content_update_ref_is_published(*dependency)
-                    || (!self.content_update_ref_is_pending(*dependency)
-                        && self.content_update_ref_is_terminal(*dependency))
-            })
+            .all(|dependency| self.content_update_dependency_ready(transaction, *dependency))
+    }
+
+    pub(in crate::compositor) fn content_update_dependency_ready(
+        &self,
+        transaction: &PendingSurfaceTreeTransaction,
+        dependency: ContentUpdateRef,
+    ) -> bool {
+        transaction_covers_content_update_ref(transaction, dependency)
+            || self.content_update_ref_is_published(dependency)
+            || (!self.content_update_ref_is_pending(dependency)
+                && self.content_update_ref_is_terminal(dependency))
     }
 
     pub(super) fn extract_content_update_candidate(
@@ -688,6 +694,7 @@ impl CompositorState {
         }
         let mut external_content_update_dependencies = external_content_update_dependencies;
         if submission_kind == SurfaceTreeSubmissionKind::ClientAdmission {
+            self.note_partial_present_candidate(surface_id, &nodes);
             external_content_update_dependencies.extend(
                 self.surface_transactions
                     .freeze_pending_descendant_content_updates(surface_id),

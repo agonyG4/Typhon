@@ -811,6 +811,10 @@ pub struct CompositorState {
     active_fifo_barriers: HashMap<u32, ActiveFifoBarrier>,
     active_commit_timing_targets:
         HashMap<u32, Vec<(u64, SurfaceCommitSequence, CommitTimingReadiness)>>,
+    /// Content updates held as partial frames in a fresh dmabuf, with their
+    /// forward-progress deadline (state/partial_present_hold.rs).
+    partial_present_holds: HashMap<SurfaceCommitId, u64>,
+    recent_dmabuf_buffers: HashMap<u32, VecDeque<BufferId>>,
     next_fifo_barrier_generation: u64,
     surface_pacing_readiness_generation: u64,
     surface_pacing_serviced_generation: u64,
