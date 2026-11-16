@@ -71,6 +71,7 @@ pub(super) fn register_minimum_globals(
     crate::compositor::image_copy_capture::register_image_copy_capture_globals(display);
     crate::compositor::pointer_gestures::register_pointer_gestures_global(display);
     crate::compositor::text_input::register_text_input_globals(display);
+    crate::compositor::single_pixel_buffer::register_single_pixel_buffer_global(display);
     display.create_global::<CompositorState, zxdg_output_manager_v1::ZxdgOutputManagerV1, _>(
         versions::ZXDG_OUTPUT_MANAGER_V1,
         (),

@@ -179,6 +179,7 @@ mod image_copy_capture;
 mod ext_foreign_toplevel;
 mod pointer_gestures;
 mod text_input;
+mod single_pixel_buffer;
 mod subsurface;
 mod subsurface_geometry_convergence;
 mod surface_frames;

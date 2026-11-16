@@ -598,6 +598,7 @@ pub(crate) const ZWP_POINTER_GESTURES_V1: u32 = 3;
 pub(crate) const ZWP_TEXT_INPUT_MANAGER_V3: u32 = 2;
 pub(crate) const ZWP_INPUT_METHOD_MANAGER_V2: u32 = 1;
 pub(crate) const ZWP_VIRTUAL_KEYBOARD_MANAGER_V1: u32 = 1;
+pub(crate) const WP_SINGLE_PIXEL_BUFFER_MANAGER_V1: u32 = 1;
 pub(crate) const EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1: u32 = 1;
 pub(crate) const XWAYLAND_SHELL_V1: u32 = crate::xwayland::XWAYLAND_SHELL_V1_VERSION;
 
@@ -697,6 +698,10 @@ pub(crate) const ALL_GLOBALS: &[GlobalAdvertisement] = &[
     GlobalAdvertisement::new(
         "zwp_virtual_keyboard_manager_v1",
         ZWP_VIRTUAL_KEYBOARD_MANAGER_V1,
+    ),
+    GlobalAdvertisement::new(
+        "wp_single_pixel_buffer_manager_v1",
+        WP_SINGLE_PIXEL_BUFFER_MANAGER_V1,
     ),
     GlobalAdvertisement::new(
         "ext_foreign_toplevel_image_capture_source_manager_v1",

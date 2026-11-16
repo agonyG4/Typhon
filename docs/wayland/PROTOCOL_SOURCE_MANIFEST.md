@@ -159,6 +159,7 @@ The target contract is:
 | `zwp_text_input_manager_v3` | 2 | always |
 | `zwp_input_method_manager_v2` | 1 | always |
 | `zwp_virtual_keyboard_manager_v1` | 1 | always |
+| `wp_single_pixel_buffer_manager_v1` | 1 | always |
 | `ext_foreign_toplevel_image_capture_source_manager_v1` | 1 | always |
 | `zxdg_decoration_manager_v1` | 2 | always |
 | `xdg_activation_v1` | 1 | always |
@@ -317,6 +318,9 @@ their existing versions.
   seat keymap, bypassing the input-method grab; the client keymap is not
   applied and the `modifiers` request is ignored (modifiers follow the
   physical keyboard). Keys before a keymap raise `no_keymap`.
+- `wp_single_pixel_buffer_manager_v1` buffers are read-only 1×1 `wl_shm`
+  buffers (8-bit premultiplied ARGB8888, XRGB8888 when opaque) sharing one
+  backing file per colour, so they follow the regular SHM path.
 - The compositor keeps default buffer scale 1 and normal transform until it
   has a preference to announce. A non-default single-output scale is announced
   with `wl_surface.preferred_buffer_scale` only once per resource generation

@@ -125,6 +125,7 @@ mod image_copy_capture;
 mod ext_foreign_toplevel;
 mod pointer_gestures;
 pub(in crate::compositor) mod text_input;
+mod single_pixel_buffer;
 mod server;
 mod server_backend;
 mod server_error;
@@ -966,6 +967,7 @@ pub struct CompositorState {
     ext_toplevel_identifiers: ext_foreign_toplevel::ExtToplevelIdentifiers,
     pointer_gestures: pointer_gestures::PointerGestureState,
     text_input: text_input::TextInputRuntime,
+    single_pixel_buffer_files: single_pixel_buffer::SinglePixelBufferFiles,
     dmabuf_gpu_release_leases: HashMap<DmabufGpuReleaseLeaseId, DmabufGpuReleaseLease>,
     buffer_release_metrics: BufferReleaseMetrics,
     shm_buffer_lifetime_metrics: ShmBufferLifetimeMetrics,
