@@ -277,7 +277,7 @@ impl CompositorState {
         ) else {
             return self.decline_window_exit(root_surface_id, "evidence_capture_failed");
         };
-        if !super::window_exit_physical::prove_window_exit_source(
+        if let Some(reason) = super::window_exit_physical::window_exit_source_mismatch(
             Some(promoted),
             output_id,
             root_surface_id,
@@ -286,7 +286,7 @@ impl CompositorState {
             &current_evidence.surfaces,
             true,
         ) {
-            return self.decline_window_exit(root_surface_id, "source_not_proven");
+            return self.decline_window_exit(root_surface_id, reason);
         }
 
         let canonical_geometry = window

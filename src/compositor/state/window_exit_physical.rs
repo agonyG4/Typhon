@@ -1,6 +1,7 @@
 use super::*;
 use crate::compositor::{PresentedCanonicalSceneSnapshot, PresentedSurfaceContentEvidence};
 
+#[cfg(test)]
 pub(super) fn prove_window_exit_source(
     promoted: Option<&PresentedCanonicalSceneSnapshot>,
     output_id: OutputId,
@@ -10,15 +11,43 @@ pub(super) fn prove_window_exit_source(
     current_surfaces: &[PresentedSurfaceContentEvidence],
     has_physically_presented_geometry: bool,
 ) -> bool {
+    window_exit_source_mismatch(
+        promoted,
+        output_id,
+        root_surface_id,
+        current_render_generation,
+        current_effect_identity_signature,
+        current_surfaces,
+        has_physically_presented_geometry,
+    )
+    .is_none()
+}
+
+/// Names the first reason the promoted scene does not prove the current
+/// source of `root_surface_id`, or `None` when it does.
+pub(super) fn window_exit_source_mismatch(
+    promoted: Option<&PresentedCanonicalSceneSnapshot>,
+    output_id: OutputId,
+    root_surface_id: u32,
+    current_render_generation: u64,
+    current_effect_identity_signature: u64,
+    current_surfaces: &[PresentedSurfaceContentEvidence],
+    has_physically_presented_geometry: bool,
+) -> Option<&'static str> {
     let Some(promoted) = promoted else {
-        return false;
+        return Some("source_no_promoted_scene");
     };
-    if !has_physically_presented_geometry
-        || promoted.output_id != output_id
-        || promoted.render_generation != current_render_generation
-        || promoted.effect_identity_signature != current_effect_identity_signature
-    {
-        return false;
+    if !has_physically_presented_geometry {
+        return Some("source_no_physical_geometry");
+    }
+    if promoted.output_id != output_id {
+        return Some("source_output_mismatch");
+    }
+    if promoted.render_generation != current_render_generation {
+        return Some("source_render_generation_mismatch");
+    }
+    if promoted.effect_identity_signature != current_effect_identity_signature {
+        return Some("source_effect_signature_mismatch");
     }
 
     let expected = promoted.surfaces_for_owner(root_surface_id);
@@ -27,8 +56,11 @@ pub(super) fn prove_window_exit_source(
         .copied()
         .filter(|surface| surface.presentation_owner_root_surface_id == root_surface_id)
         .collect::<Vec<_>>();
-    if expected.is_empty() || current.is_empty() {
-        return false;
+    if expected.is_empty() {
+        return Some("source_not_in_promoted_scene");
+    }
+    if current.is_empty() {
+        return Some("source_not_in_current_scene");
     }
 
     current.sort_unstable_by_key(|surface| (surface.key.surface_id, surface.key.generation));
@@ -39,10 +71,10 @@ pub(super) fn prove_window_exit_source(
             .windows(2)
             .any(|pair| pair[0].key.surface_id == pair[1].key.surface_id)
     {
-        return false;
+        return Some("source_duplicate_surface");
     }
 
-    expected == current
+    (expected != current).then_some("source_content_mismatch")
 }
 
 impl CompositorState {
