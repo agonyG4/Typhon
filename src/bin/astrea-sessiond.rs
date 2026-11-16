@@ -251,8 +251,11 @@ fn media(args: &[&str]) {
                     .find_map(|line| line.strip_suffix(" Playing").map(str::to_owned))
             });
         let mut command = Command::new("playerctl");
-        // Nothing playing: playerctld proxies the most recently active player.
-        command.args(["-p", target.as_deref().unwrap_or("playerctld")]);
+        // Nothing playing: let playerctl pick its default player (playerctld's
+        // most recently active one when that daemon runs, else the first).
+        if let Some(target) = target.as_deref() {
+            command.args(["-p", target]);
+        }
         let _ = command
             .args(&args)
             .stdin(Stdio::null())
