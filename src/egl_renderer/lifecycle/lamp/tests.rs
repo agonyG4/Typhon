@@ -558,10 +558,10 @@ fn lamp_mesh_topology_upload_count_is_independent_of_progress_frames() {
 fn lamp_mesh_reaches_preferred_cell_size_before_global_budget() {
     let (columns, rows) = lamp_grid_subdivisions(1920.0, 1080.0, MAX_LAMP_VERTICES)
         .expect("preferred Lamp grid fits in global budget");
-    assert_eq!(columns, 60);
-    assert_eq!(rows, 34);
-    assert!(1920.0 / columns as f32 <= 36.0);
-    assert!(1080.0 / rows as f32 <= 36.0);
+    assert_eq!(columns, 96);
+    assert_eq!(rows, 68);
+    assert!(1920.0 / columns as f32 <= 20.0);
+    assert!(1080.0 / rows as f32 <= 20.0);
 }
 
 #[test]
