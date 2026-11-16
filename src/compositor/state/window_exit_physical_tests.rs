@@ -1365,13 +1365,12 @@ fn mathematically_settled_exit_waits_for_exact_physical_ack_before_retiring() {
     );
 
     state.publish_presented_presentation(1, &settled_snapshot);
+    // Once the physical ack removed every track, the exit has no motion left;
+    // it retires even when the frame's evidence is stale, or it would be
+    // drawn forever at its frozen rect (the close ghost).
     let mut stale_evidence = evidence;
     stale_evidence.payload_id = stale_evidence.payload_id.saturating_add(1);
     state.settle_window_exit_physical(1, &settled_snapshot, &[stale_evidence]);
-    assert!(state.window_exit_payloads.get_exact(identity).is_some());
-    assert!(state.buffer_release_is_owned(&obligation));
-
-    state.settle_window_exit_physical(1, &settled_snapshot, &[evidence]);
     assert!(state.window_exit_payloads.get_exact(identity).is_none());
     assert!(
         state

@@ -85,9 +85,11 @@ impl CompositorState {
     ) {
         for evidence in rendered_exits {
             let Some(payload) = self.window_exit_payloads.get_exact(evidence.identity) else {
+                log_window_exit_settlement(evidence, "payload_missing");
                 continue;
             };
             let Some(revisions) = payload.property_revisions else {
+                log_window_exit_settlement(evidence, "no_property_revisions");
                 continue;
             };
             if payload.payload_id != evidence.payload_id
@@ -101,6 +103,7 @@ impl CompositorState {
                     crate::presentation_animation::PresentationRetainedVisualKind::WindowExit,
                 ) != Some(evidence.identity)
             {
+                log_window_exit_settlement(evidence, "identity_mismatch");
                 continue;
             }
 
@@ -120,32 +123,107 @@ impl CompositorState {
                             && transition.mathematically_settled
                     })
             });
-            if !geometry_settled
-                || !opacity_settled
-                || self
-                    .presentation_animator
-                    .transaction_record(revisions.transaction_id)
-                    .is_some()
-                || self
-                    .presentation_animator
-                    .has_geometry_track(evidence.scene_node_id)
-                || self
-                    .presentation_animator
-                    .has_opacity_track(evidence.scene_node_id)
+            let pending = if !geometry_settled {
+                Some("geometry_not_settled")
+            } else if !opacity_settled {
+                Some("opacity_not_settled")
+            } else if self
+                .presentation_animator
+                .transaction_record(revisions.transaction_id)
+                .is_some()
             {
+                Some("transaction_record_alive")
+            } else if self
+                .presentation_animator
+                .has_geometry_track(evidence.scene_node_id)
+            {
+                Some("geometry_track_alive")
+            } else if self
+                .presentation_animator
+                .has_opacity_track(evidence.scene_node_id)
+            {
+                Some("opacity_track_alive")
+            } else {
+                None
+            };
+            if let Some(reason) = pending {
+                log_window_exit_settlement(evidence, reason);
                 continue;
             }
             if !self
                 .presentation_animator
                 .retire_active_retained_visual_exact(evidence.identity)
             {
+                log_window_exit_settlement(evidence, "retire_visual_failed");
                 continue;
             }
             let Some(payload) = self.window_exit_payloads.retire_exact(evidence.identity) else {
+                log_window_exit_settlement(evidence, "retire_payload_failed");
                 continue;
             };
+            log_window_exit_settlement(evidence, "retired");
+            self.release_retired_window_exit(payload);
+            self.advance_scene_render_generation_for_window_exit();
+        }
+        self.retire_window_exits_without_motion();
+    }
+
+    /// Retires active exits whose close motion no longer exists. A presented
+    /// frame acknowledges settled tracks and removes them; if that frame did
+    /// not also carry the exit's evidence (or a track was cancelled), the
+    /// exit would otherwise stay forever and be drawn at its frozen rect and
+    /// source opacity: the close "ghost".
+    fn retire_window_exits_without_motion(&mut self) {
+        let finished = self
+            .window_exit_payloads
+            .active_payloads()
+            .filter_map(|(identity, payload)| {
+                let revisions = payload.property_revisions?;
+                let scene_node_id = payload.content.scene_node_id;
+                let animator = &self.presentation_animator;
+                (animator.transaction_record(revisions.transaction_id).is_none()
+                    && !animator.has_geometry_track(scene_node_id)
+                    && !animator.has_opacity_track(scene_node_id)
+                    && !animator.has_clip_track(scene_node_id))
+                .then_some((identity, payload.content.root_surface_id))
+            })
+            .collect::<Vec<_>>();
+        for (identity, root_surface_id) in finished {
+            let _ = self
+                .presentation_animator
+                .retire_active_retained_visual_exact(identity);
+            let Some(payload) = self.window_exit_payloads.retire_exact(identity) else {
+                continue;
+            };
+            eprintln!(
+                "typhon.window_exit_settlement root_surface_id={root_surface_id} state=retired_without_motion"
+            );
             self.release_retired_window_exit(payload);
             self.advance_scene_render_generation_for_window_exit();
         }
     }
+}
+
+/// Logs each rendered window exit's settlement state once per change, so a
+/// retained exit that never retires (and reappears once its tracks end)
+/// names what it waits for.
+fn log_window_exit_settlement(evidence: &crate::compositor::WindowExitFrameEvidence, state: &str) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else {
+        return;
+    };
+    let map = last.get_or_insert_with(HashMap::new);
+    if map.get(&evidence.root_surface_id).map(String::as_str) == Some(state) {
+        return;
+    }
+    if map.len() > 256 {
+        map.clear();
+    }
+    map.insert(evidence.root_surface_id, state.to_string());
+    eprintln!(
+        "typhon.window_exit_settlement root_surface_id={} scene_node={:?} state={state}",
+        evidence.root_surface_id, evidence.scene_node_id
+    );
 }

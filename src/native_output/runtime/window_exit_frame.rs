@@ -53,7 +53,11 @@ pub(super) fn resolve_window_exit_frame_parts<'a>(
                 exit.content.root_surface_id,
                 exit.content.canonical_rect,
             )
-            .with_canonical_opacity(exit.content.source_presented_opacity)
+            // A close always ends invisible; without a live fade track the
+            // exit must not fall back to its source opacity (ghost).
+            .with_canonical_opacity(
+                oblivion_one::presentation_animation::PresentationOpacity::TRANSPARENT,
+            )
             .with_canonical_clip(exit.content.source_presented_clip),
         );
     }
