@@ -164,6 +164,10 @@ pub(in crate::compositor) struct XwaylandShellGlobalData {
 pub(in crate::compositor) struct TyphonClientData {
     disconnected_clients: Arc<Mutex<Vec<DisconnectedClient>>>,
     pub(in crate::compositor) client_pids: Arc<Mutex<HashMap<ClientId, i32>>>,
+    /// Sandbox metadata of a client that connected through a security
+    /// context listener.
+    pub(in crate::compositor) security_context:
+        Option<Arc<super::security_context::SecurityContextMetadata>>,
 }
 #[derive(Debug, Clone)]
 struct DisconnectedClient {
@@ -698,6 +702,46 @@ impl OwnCompositorServer {
 
     pub fn listener_fd(&self) -> BorrowedFd<'_> {
         self.socket.as_fd()
+    }
+
+    /// Readable when sandboxed (security context) clients are waiting to be
+    /// inserted; poll it like the listener.
+    pub fn security_context_wake_fd(&mut self) -> Option<BorrowedFd<'_>> {
+        self.state
+            .security_contexts
+            .runtime()
+            .map(super::security_context::SecurityContextRuntime::wake_fd)
+    }
+
+    fn accept_security_context_clients(&mut self) -> Result<usize, CompositorError> {
+        let Some(accepted) = self
+            .state
+            .security_contexts
+            .existing_runtime()
+            .map(super::security_context::SecurityContextRuntime::take_accepted)
+        else {
+            return Ok(0);
+        };
+        let count = accepted.len();
+        for (stream, metadata) in accepted {
+            let mut handle = self.display.handle();
+            let client = handle.insert_client(
+                stream,
+                Arc::new(TyphonClientData {
+                    disconnected_clients: self.disconnected_clients.clone(),
+                    client_pids: self.client_pids.clone(),
+                    security_context: Some(metadata),
+                }),
+            )?;
+            let client_id = client.id();
+            self.wayland_dispatch_clients.push_back(client_id.clone());
+            if let Ok(credentials) = client.get_credentials(&handle)
+                && let Ok(mut client_pids) = self.client_pids.lock()
+            {
+                client_pids.insert(client_id, credentials.pid);
+            }
+        }
+        Ok(count)
     }
 
     pub fn client_dispatch_fd(&self) -> BorrowedFd<'_> {
@@ -3120,6 +3164,7 @@ impl OwnCompositorServer {
                 Arc::new(TyphonClientData {
                     disconnected_clients: self.disconnected_clients.clone(),
                     client_pids: self.client_pids.clone(),
+                    security_context: None,
                 }),
             )?;
             let client_id = client.id();
@@ -3131,6 +3176,7 @@ impl OwnCompositorServer {
             }
             accepted += 1;
         }
+        accepted += self.accept_security_context_clients()?;
 
         self.state.accepted_clients += accepted;
         self.state.poll_clipboard_bridge();

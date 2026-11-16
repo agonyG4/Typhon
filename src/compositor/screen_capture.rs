@@ -72,6 +72,10 @@ impl GlobalDispatch<astrea_screen_capture_manager_v1::AstreaScreenCaptureManager
     ) {
         data_init.init(resource, ());
     }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
+    }
 }
 
 impl Dispatch<astrea_screen_capture_manager_v1::AstreaScreenCaptureManagerV1, ()>

@@ -398,6 +398,7 @@ impl CompositorState {
         if let Some(icon_surface_id) = self.active_drag_icon_surface_id() {
             self.activate_drag_icon_visual(icon_surface_id);
         }
+        self.update_toplevel_drag_position();
     }
 
     pub(in crate::compositor) fn active_drag_icon_surface_id(&self) -> Option<u32> {

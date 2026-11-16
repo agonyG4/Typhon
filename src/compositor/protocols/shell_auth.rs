@@ -21,6 +21,10 @@ impl GlobalDispatch<astrea_shell_auth_manager_v1::AstreaShellAuthManagerV1, ()>
     ) {
         data_init.init(resource, AstreaShellAuthData::default());
     }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
+    }
 }
 
 impl Dispatch<astrea_shell_auth_manager_v1::AstreaShellAuthManagerV1, AstreaShellAuthData>

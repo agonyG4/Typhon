@@ -72,6 +72,9 @@ pub(super) fn register_minimum_globals(
     crate::compositor::pointer_gestures::register_pointer_gestures_global(display);
     crate::compositor::text_input::register_text_input_globals(display);
     crate::compositor::single_pixel_buffer::register_single_pixel_buffer_global(display);
+    crate::compositor::xdg_foreign::register_xdg_foreign_globals(display);
+    crate::compositor::xdg_toplevel_drag::register_toplevel_drag_global(display);
+    crate::compositor::security_context::register_security_context_global(display);
     display.create_global::<CompositorState, zxdg_output_manager_v1::ZxdgOutputManagerV1, _>(
         versions::ZXDG_OUTPUT_MANAGER_V1,
         (),

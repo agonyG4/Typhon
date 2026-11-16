@@ -438,6 +438,10 @@ impl
     ) {
         data_init.init(resource, ());
     }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
+    }
 }
 
 impl Dispatch<ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1, ()>
@@ -489,6 +493,10 @@ impl GlobalDispatch<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManage
     ) {
         data_init.init(resource, ());
     }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
+    }
 }
 
 fn source_target(source: &ext_image_capture_source_v1::ExtImageCaptureSourceV1) -> ImageCaptureSourceData {
@@ -515,6 +523,10 @@ impl
         data_init: &mut DataInit<'_, Self>,
     ) {
         data_init.init(resource, ());
+    }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
     }
 }
 

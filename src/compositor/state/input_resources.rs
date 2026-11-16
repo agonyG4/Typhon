@@ -1063,6 +1063,7 @@ impl CompositorState {
         self.last_pointer_y = y;
         if changed {
             self.update_active_drag_icon_position();
+            self.update_toplevel_drag_position();
             self.follow_pointer_to_output(x, y);
             self.update_ext_capture_cursor_sessions();
         }

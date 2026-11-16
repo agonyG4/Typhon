@@ -30,6 +30,10 @@ impl
     ) {
         data_init.init(resource, ());
     }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
+    }
 }
 
 impl

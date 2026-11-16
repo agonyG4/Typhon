@@ -243,6 +243,10 @@ impl GlobalDispatch<astrea_toplevel_manager_v1::AstreaToplevelManagerV1, ()> for
             // terminally isolated to that manager through `failed`.
         }
     }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
+    }
 }
 
 impl Dispatch<astrea_toplevel_manager_v1::AstreaToplevelManagerV1, ()> for CompositorState {

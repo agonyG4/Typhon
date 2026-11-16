@@ -757,6 +757,10 @@ impl GlobalDispatch<zwp_input_method_manager_v2::ZwpInputMethodManagerV2, ()>
     ) {
         data_init.init(resource, ());
     }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
+    }
 }
 
 impl Dispatch<zwp_input_method_manager_v2::ZwpInputMethodManagerV2, ()> for CompositorState {
@@ -988,6 +992,10 @@ impl GlobalDispatch<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1
         data_init: &mut DataInit<'_, Self>,
     ) {
         data_init.init(resource, ());
+    }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
     }
 }
 

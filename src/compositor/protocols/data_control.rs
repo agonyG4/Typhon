@@ -33,6 +33,10 @@ impl GlobalDispatch<ext_data_control_manager_v1::ExtDataControlManagerV1, ()> fo
     ) {
         data_init.init(resource, ());
     }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
+    }
 }
 
 impl Dispatch<ext_data_control_manager_v1::ExtDataControlManagerV1, ()> for CompositorState {

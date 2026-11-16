@@ -23,6 +23,10 @@ impl GlobalDispatch<ext_workspace_manager_v1::ExtWorkspaceManagerV1, ()> for Com
         );
         state.bind_workspace_manager(handle, client, manager);
     }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
+    }
 }
 
 impl Dispatch<ext_workspace_manager_v1::ExtWorkspaceManagerV1, WorkspaceManagerResourceData>

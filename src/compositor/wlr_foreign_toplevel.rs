@@ -106,6 +106,10 @@ impl GlobalDispatch<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManager
         }
         state.wlr_toplevel_managers.push(binding);
     }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
+    }
 }
 
 impl Dispatch<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, ()>

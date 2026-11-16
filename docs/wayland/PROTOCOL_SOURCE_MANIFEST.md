@@ -160,6 +160,12 @@ The target contract is:
 | `zwp_input_method_manager_v2` | 1 | always |
 | `zwp_virtual_keyboard_manager_v1` | 1 | always |
 | `wp_single_pixel_buffer_manager_v1` | 1 | always |
+| `zxdg_exporter_v2` | 1 | always |
+| `zxdg_importer_v2` | 1 | always |
+| `zxdg_exporter_v1` | 1 | always |
+| `zxdg_importer_v1` | 1 | always |
+| `xdg_toplevel_drag_manager_v1` | 1 | always |
+| `wp_security_context_manager_v1` | 1 | always |
 | `ext_foreign_toplevel_image_capture_source_manager_v1` | 1 | always |
 | `zxdg_decoration_manager_v1` | 2 | always |
 | `xdg_activation_v1` | 1 | always |
@@ -321,6 +327,22 @@ their existing versions.
 - `wp_single_pixel_buffer_manager_v1` buffers are read-only 1×1 `wl_shm`
   buffers (8-bit premultiplied ARGB8888, XRGB8888 when opaque) sharing one
   backing file per colour, so they follow the regular SHM path.
+- `zxdg_exporter_v2`/`zxdg_importer_v2` (and the v1 pair for older
+  portals) export a toplevel as a random 128-bit handle. An imported handle
+  parents another client's toplevel (portal dialogs over the app window);
+  the import gets `destroyed` when the export is withdrawn or its toplevel
+  unmaps, and the children lose that parent.
+- `xdg_toplevel_drag_manager_v1` moves the attached toplevel under the
+  pointer (minus the attach offset, from the xdg window geometry) while its
+  data source's drag is in progress. The window takes no pointer input during
+  the drag, so it is never its own drop target, and stays where the drag ends.
+- `wp_security_context_manager_v1` serves each committed listener on its own
+  thread until `close_fd` hangs up; accepted clients carry the sandbox
+  metadata. Sandboxed clients do not see privileged globals: layer shell,
+  screen capture (wlr screencopy, ext image copy capture, Astrea capture),
+  window lists (wlr/ext foreign toplevel, toplevel management, workspaces),
+  session lock, data control, input method, virtual keyboard, the Astrea
+  shell protocols, or the security context manager itself.
 - The compositor keeps default buffer scale 1 and normal transform until it
   has a preference to announce. A non-default single-output scale is announced
   with `wl_surface.preferred_buffer_scale` only once per resource generation

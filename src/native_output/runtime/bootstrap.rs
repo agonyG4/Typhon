@@ -499,6 +499,10 @@ impl NativeRuntime {
             server.listener_fd().as_raw_fd(),
             NativeEventSource::WaylandListener,
         )?;
+        // Sandboxed (security context) connections wake the same accept path.
+        if let Some(fd) = server.security_context_wake_fd() {
+            event_loop.register(fd.as_raw_fd(), NativeEventSource::WaylandListener)?;
+        }
         event_loop.register(
             server.client_dispatch_fd().as_raw_fd(),
             NativeEventSource::WaylandClients,

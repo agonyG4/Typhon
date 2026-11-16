@@ -1368,6 +1368,12 @@ impl CompositorState {
         ) {
             return false;
         }
+        // The window following a drag is never its own drop target.
+        if let Some(dragged_root) = self.toplevel_drag_window_root()
+            && self.root_surface_id_for_surface(surface.surface_id) == dragged_root
+        {
+            return false;
+        }
 
         self.surface_resource_by_id(surface.surface_id)
             .and_then(|resource| {

@@ -202,6 +202,7 @@ impl OwnCompositorServer {
             Arc::new(TyphonClientData {
                 disconnected_clients: self.disconnected_clients.clone(),
                 client_pids: self.client_pids.clone(),
+                security_context: None,
             }),
         )?;
         self.wayland_dispatch_clients.push_back(client.id());

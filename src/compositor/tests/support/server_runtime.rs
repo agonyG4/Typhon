@@ -416,6 +416,8 @@ pub(in crate::compositor::tests) enum ServerCommand {
         reply: Sender<Option<PointerConstraintSurfaceSnapshot>>,
     },
     CaptureLastPointerPosition(Sender<(f64, f64)>),
+    /// `(toplevel root surface, parent root surface)` for every toplevel.
+    CaptureToplevelParents(Sender<Vec<(u32, Option<u32>)>>),
     CapturePointerFocusSurfaceId(Sender<Option<u32>>),
     CaptureActiveLockedPointerAnchor(Sender<Option<(f64, f64)>>),
     CaptureFocusedSurfaceId(Sender<Option<u32>>),
@@ -2253,6 +2255,23 @@ pub(in crate::compositor::tests) fn spawn_controllable_test_server(
                     ServerCommand::CaptureLastPointerPosition(reply) => {
                         let _ =
                             reply.send((server.state.last_pointer_x, server.state.last_pointer_y));
+                    }
+                    ServerCommand::CaptureToplevelParents(reply) => {
+                        let state = &server.state;
+                        let mut parents: Vec<(u32, Option<u32>)> = state
+                            .toplevel_surfaces
+                            .iter()
+                            .map(|(surface_id, toplevel)| {
+                                let parent = state
+                                    .window(toplevel.window_id)
+                                    .and_then(|window| window.relationships.parent)
+                                    .and_then(|parent| state.window(parent))
+                                    .map(|parent| parent.root_surface_id);
+                                (*surface_id, parent)
+                            })
+                            .collect();
+                        parents.sort_unstable();
+                        let _ = reply.send(parents);
                     }
                     ServerCommand::CapturePointerFocusSurfaceId(reply) => {
                         let _ = reply.send(

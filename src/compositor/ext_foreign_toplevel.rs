@@ -82,6 +82,10 @@ impl GlobalDispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()>
         }
         state.ext_toplevel_lists.push(binding);
     }
+
+    fn can_view(client: Client, _global_data: &()) -> bool {
+        !crate::compositor::security_context::client_is_sandboxed(&client)
+    }
 }
 
 impl Dispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()> for CompositorState {

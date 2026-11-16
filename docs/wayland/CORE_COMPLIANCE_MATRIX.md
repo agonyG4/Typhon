@@ -50,6 +50,12 @@ Core/XDG request matrix, but they must remain synchronized with
 | `zwp_input_method_manager_v2` | 1 | Implemented |
 | `zwp_virtual_keyboard_manager_v1` | 1 | Partial |
 | `wp_single_pixel_buffer_manager_v1` | 1 | Implemented |
+| `zxdg_exporter_v2` | 1 | Implemented |
+| `zxdg_importer_v2` | 1 | Implemented |
+| `zxdg_exporter_v1` | 1 | Implemented |
+| `zxdg_importer_v1` | 1 | Implemented |
+| `xdg_toplevel_drag_manager_v1` | 1 | Implemented |
+| `wp_security_context_manager_v1` | 1 | Implemented |
 | `ext_foreign_toplevel_image_capture_source_manager_v1` | 1 | Implemented |
 | `wp_color_manager_v1` | 3 | Partial |
 | `astrea_effects_manager_v1` | 1 | Implemented (qualified native background-effect profile only) |

@@ -787,6 +787,7 @@ impl CompositorState {
 
     pub(in crate::compositor) fn unregister_xdg_surface_role(&mut self, surface_id: u32) {
         let window_id = self.window_id_for_surface(surface_id);
+        self.xdg_foreign_surface_gone(surface_id);
         self.destroy_popup_children_for_parent(surface_id);
 
         self.unregister_toplevel_surface(surface_id);
