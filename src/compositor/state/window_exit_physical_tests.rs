@@ -1244,28 +1244,28 @@ fn missing_or_stale_physical_evidence_rejects_the_window_exit_source() {
         Some(&promoted),
         promoted.output_id,
         10,
-        51,
-        900,
-        &current,
-        true,
-    ));
-    assert!(!prove_window_exit_source(
-        Some(&promoted),
-        promoted.output_id,
-        10,
-        50,
-        901,
-        &current,
-        true,
-    ));
-    assert!(!prove_window_exit_source(
-        Some(&promoted),
-        promoted.output_id,
-        10,
         50,
         900,
         &current,
         false,
+    ));
+}
+
+#[test]
+fn unrelated_scene_changes_do_not_reject_an_exact_window_source() {
+    // Another window committing, a focus change or another window's blur
+    // advances the scene-wide generation and effect signature between the
+    // last promoted frame and the close; the closing window's own surfaces
+    // still match what was shown.
+    let (promoted, current) = fixture();
+    assert!(prove_window_exit_source(
+        Some(&promoted),
+        promoted.output_id,
+        10,
+        51,
+        901,
+        &current,
+        true,
     ));
 }
 

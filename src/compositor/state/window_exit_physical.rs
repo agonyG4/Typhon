@@ -43,12 +43,11 @@ pub(super) fn window_exit_source_mismatch(
     if promoted.output_id != output_id {
         return Some("source_output_mismatch");
     }
-    if promoted.render_generation != current_render_generation {
-        return Some("source_render_generation_mismatch");
-    }
-    if promoted.effect_identity_signature != current_effect_identity_signature {
-        return Some("source_effect_signature_mismatch");
-    }
+    // The scene-wide render generation and effect signature advance with any
+    // change anywhere on the output (another window's commit, focus, another
+    // blur). Requiring them equal declined nearly every live close. The exact
+    // per-surface content comparison below proves the closing window's pixels.
+    let _ = (current_render_generation, current_effect_identity_signature);
 
     let expected = promoted.surfaces_for_owner(root_surface_id);
     let mut current = current_surfaces

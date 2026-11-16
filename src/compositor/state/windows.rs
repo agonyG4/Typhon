@@ -713,7 +713,8 @@ impl CompositorState {
         // content, so reuse it instead of re-admitting a scrubbed surface.
         let prepared_window_exit = window_id.is_some()
             && (self.window_exit_payloads.has_prepared_root(surface_id)
-                || self.prepare_window_exit(surface_id));
+                || (self.surface_role(surface_id) == SurfaceRole::XdgToplevel
+                    && self.prepare_window_exit(surface_id)));
         self.unmap_xdg_role_surfaces(surface_id);
         self.toplevel_surfaces.remove(&surface_id);
         let removed_window = window_id
