@@ -1111,7 +1111,7 @@ fn unconsumed_endpoint_pageflip_does_not_retire_lifecycle_transition() {
             .sample(transition_id, AnimationTime::from_nanos(0))
             .is_some()
     );
-    let endpoint = state.lifecycle_scene_sample_at(AnimationTime::from_nanos(280_000_000));
+    let endpoint = state.lifecycle_scene_sample_at(AnimationTime::from_nanos(400_000_000));
     assert_eq!(state.presentation_animator.transaction_count(), 1);
     assert_eq!(
         state.presentation_animator.active_retained_visual(
@@ -1394,7 +1394,7 @@ fn unactivated_lifecycle_reservation_and_orphan_executor_do_not_drive_compositor
             .sample(identity, sample_time)
             .expect("orphan remains cached but inactive")
             .progress,
-        100_000_000.0 / 280_000_000.0
+        100_000_000.0 / 400_000_000.0
     );
     assert!(state.window_lifecycle_animator.cancel(identity).is_some());
 }

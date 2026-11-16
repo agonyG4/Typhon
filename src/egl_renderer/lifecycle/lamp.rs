@@ -2,22 +2,22 @@ use super::super::*;
 use super::{frame_state::LifecycleFrameState, visual_store::LifecycleVisualStore};
 
 pub(super) const MAX_LAMP_VERTICES: usize = 65_536;
-pub(super) const LAMP_TARGET_CELL_PIXELS: f32 = 32.0;
-pub(super) const LAMP_MAX_GRID_SUBDIVISIONS: usize = 64;
+pub(super) const LAMP_TARGET_CELL_PIXELS: f32 = 16.0;
+pub(super) const LAMP_MAX_GRID_SUBDIVISIONS: usize = 96;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct LampUniformLocations {
     pub(super) output_size: Option<glow::UniformLocation>,
     pub(super) canonical_visual_rect: Option<glow::UniformLocation>,
     pub(super) source_visual_rect: Option<glow::UniformLocation>,
-    pub(super) sink_rect: Option<glow::UniformLocation>,
+    pub(super) portal_rect: Option<glow::UniformLocation>,
     pub(super) progress: Option<glow::UniformLocation>,
     pub(super) opacity: Option<glow::UniformLocation>,
     pub(super) direction: Option<glow::UniformLocation>,
-    pub(super) shape_factor: Option<glow::UniformLocation>,
     pub(super) bump_distance: Option<glow::UniformLocation>,
     pub(super) contraction_progress: Option<glow::UniformLocation>,
     pub(super) translation_progress: Option<glow::UniformLocation>,
+    pub(super) near_translation_progress: Option<glow::UniformLocation>,
     pub(super) retreat_progress: Option<glow::UniformLocation>,
     pub(super) framebuffer_origin_bottom_left: Option<glow::UniformLocation>,
     pub(super) capture_target: Option<glow::UniformLocation>,
@@ -56,14 +56,15 @@ impl LampUniformLocations {
                 output_size: gl.get_uniform_location(program, "u_output_size"),
                 canonical_visual_rect: gl.get_uniform_location(program, "u_canonical_visual_rect"),
                 source_visual_rect: gl.get_uniform_location(program, "u_source_visual_rect"),
-                sink_rect: gl.get_uniform_location(program, "u_sink_rect"),
+                portal_rect: gl.get_uniform_location(program, "u_portal_rect"),
                 progress: gl.get_uniform_location(program, "u_progress"),
                 opacity: gl.get_uniform_location(program, "u_opacity"),
                 direction: gl.get_uniform_location(program, "u_direction"),
-                shape_factor: gl.get_uniform_location(program, "u_shape_factor"),
                 bump_distance: gl.get_uniform_location(program, "u_bump_distance"),
                 contraction_progress: gl.get_uniform_location(program, "u_contraction_progress"),
                 translation_progress: gl.get_uniform_location(program, "u_translation_progress"),
+                near_translation_progress: gl
+                    .get_uniform_location(program, "u_near_translation_progress"),
                 retreat_progress: gl.get_uniform_location(program, "u_retreat_progress"),
                 framebuffer_origin_bottom_left: gl
                     .get_uniform_location(program, "u_framebuffer_origin_bottom_left"),
@@ -780,8 +781,8 @@ impl LampRenderState {
                 );
                 set_lamp_uniform_rect(
                     &context.gl,
-                    uniforms.sink_rect.as_ref(),
-                    sample.visual_group.sink_rect,
+                    uniforms.portal_rect.as_ref(),
+                    sample.visual_group.portal_rect,
                     output_scale,
                 );
                 if let Some(location) = &uniforms.direction {
@@ -792,11 +793,6 @@ impl LampRenderState {
                         oblivion_one::window_lifecycle_animation::LampDirection::Left => 3,
                     };
                     context.gl.uniform_1_i32(Some(location), direction);
-                }
-                if let Some(location) = &uniforms.shape_factor {
-                    context
-                        .gl
-                        .uniform_1_f32(Some(location), sample.visual_group.shape_factor as f32);
                 }
                 if let Some(location) = &uniforms.bump_distance {
                     context.gl.uniform_1_f32(
@@ -815,6 +811,11 @@ impl LampRenderState {
                     context
                         .gl
                         .uniform_1_f32(Some(location), channels.translation_progress as f32);
+                }
+                if let Some(location) = &uniforms.near_translation_progress {
+                    context
+                        .gl
+                        .uniform_1_f32(Some(location), channels.near_translation_progress as f32);
                 }
                 if let Some(location) = &uniforms.retreat_progress {
                     context

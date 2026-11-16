@@ -7,33 +7,28 @@ use crate::presentation_animation::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Keep the default in the existing short desktop-animation class; spatial
-/// deformation supplies the visual richness rather than extra duration.
-pub const ASTREA_LAMP_BASE_DURATION_MS: u64 = 280;
-/// The frozen shape factor starts gently and grows toward a compact funnel as
-/// the Dock gets closer to the moving visual group.
+/// macOS Genie runs roughly 0.4-0.5 s; the longer timeline lets the curve and
+/// slide phases overlap without a fast, hard-to-follow final dive.
+pub const ASTREA_LAMP_BASE_DURATION_MS: u64 = 400;
+/// Shape-factor range kept for visual-group identity; the funnel S-curve itself
+/// is shape independent.
 pub const ASTREA_LAMP_INITIAL_SHAPE_FACTOR: f64 = 0.20;
 pub const ASTREA_LAMP_MAX_SHAPE_FACTOR: f64 = 0.80;
-/// The contraction channel completes in globally eased-time space.
-pub const ASTREA_LAMP_CONTRACTION_END: f64 = 0.42;
-/// Translation begins while contraction is still active.
+/// The curve phase (side edges bending into S-curves) ends here, in raw
+/// lifecycle-progress space.
+pub const ASTREA_LAMP_CONTRACTION_END: f64 = 0.45;
+/// The far (top for a bottom dock) edge slides over `[START, END]`.
 pub const ASTREA_LAMP_TRANSLATION_START: f64 = 0.15;
-/// Fraction of normalized translation time spent in the quadratic soft start.
-pub const ASTREA_LAMP_TRANSLATION_BLEND: f64 = 0.25;
+pub const ASTREA_LAMP_TRANSLATION_END: f64 = 1.0;
+/// The near edge leads the far edge: it slides over `[START, END]`.
+pub const ASTREA_LAMP_NEAR_TRANSLATION_START: f64 = 0.10;
+pub const ASTREA_LAMP_NEAR_TRANSLATION_END: f64 = 0.92;
 /// Overlap retreat completes in raw lifecycle-progress space.
 pub const ASTREA_LAMP_RETREAT_END: f64 = 0.30;
-/// Spatial delay power applied to rows away from the destination edge.
-pub const ASTREA_LAMP_STRETCH_POWER: f64 = 2.0;
-/// Keep the sink non-degenerate while the terminal opacity interval hides it.
+/// Thickness of the legacy sink rectangle kept in the visual group identity.
 pub const ASTREA_LAMP_SINK_THICKNESS: f64 = 1.0;
-/// Cubic rail control ordinates for the least pronounced frozen shape.
-pub const ASTREA_LAMP_RAIL_C1_LOW_SHAPE: f64 = 0.14;
-pub const ASTREA_LAMP_RAIL_C2_LOW_SHAPE: f64 = 0.55;
-/// Cubic rail control ordinates for the most pronounced frozen shape.
-pub const ASTREA_LAMP_RAIL_C1_HIGH_SHAPE: f64 = 0.04;
-pub const ASTREA_LAMP_RAIL_C2_HIGH_SHAPE: f64 = 0.24;
-/// Keep the Genie opaque until its final endpoint cleanup interval.
-pub const ASTREA_LAMP_FINAL_OPACITY_START: f64 = 0.98;
+/// Fully opaque until here, then a smooth fade to zero at progress 1.
+pub const ASTREA_LAMP_FINAL_OPACITY_START: f64 = 0.88;
 const MAX_LIFECYCLE_RENDER_EVIDENCE_ENTRIES: usize = 65_536;
 const MAX_LIFECYCLE_RENDER_FALLBACK_ENTRIES: usize = 65_536;
 
@@ -1577,45 +1572,52 @@ fn smoothstep01(value: f64) -> f64 {
     value * value * (3.0 - 2.0 * value)
 }
 
-/// Blend a short zero-slope quadratic into a linear translation ramp.
-///
-/// For normalized `t` and blend width `b`, the unnormalized function is
-/// `t^2/(2b)` before the join and `t-b/2` after it. Both branches equal `b/2`
-/// and have derivative one at `t=b`. Dividing by `1-b/2` normalizes the final
-/// value to one without changing that derivative equality.
-fn translation_soft_start(temporal_progress: f64) -> f64 {
-    let temporal_progress = if temporal_progress.is_finite() {
-        temporal_progress.clamp(0.0, 1.0)
+/// Smooth in-out quadratic used for the slide phase: no flat dead zone, peak
+/// speed is only twice the mean speed.
+fn in_out_quad(value: f64) -> f64 {
+    let value = if value.is_finite() {
+        value.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let normalized = ((temporal_progress - ASTREA_LAMP_TRANSLATION_START)
-        / (1.0 - ASTREA_LAMP_TRANSLATION_START))
-        .clamp(0.0, 1.0);
-    let blend = ASTREA_LAMP_TRANSLATION_BLEND;
-    let raw = if normalized < blend {
-        normalized * normalized / (2.0 * blend)
+    if value < 0.5 {
+        2.0 * value * value
     } else {
-        normalized - blend * 0.5
-    };
-    (raw / (1.0 - blend * 0.5)).clamp(0.0, 1.0)
+        1.0 - (-2.0 * value + 2.0).powi(2) * 0.5
+    }
+}
+
+fn windowed(progress: f64, start: f64, end: f64) -> f64 {
+    ((progress - start) / (end - start)).clamp(0.0, 1.0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LampMotionChannels {
     pub temporal_progress: f64,
+    /// Curve phase: how far the side edges have bent toward the portal.
     pub contraction_progress: f64,
+    /// Slide phase of the far edge toward the portal's far edge.
     pub translation_progress: f64,
+    /// Slide phase of the near edge toward the portal's near edge.
+    pub near_translation_progress: f64,
     pub retreat_progress: f64,
 }
 
 pub fn lamp_motion_channels(progress: f64, bump_distance: f64) -> LampMotionChannels {
     let progress = normalized_progress(progress);
-    let temporal_progress = in_out_cubic(progress);
     LampMotionChannels {
-        temporal_progress,
-        contraction_progress: smoothstep01(temporal_progress / ASTREA_LAMP_CONTRACTION_END),
-        translation_progress: translation_soft_start(temporal_progress),
+        temporal_progress: progress,
+        contraction_progress: in_out_cubic(progress / ASTREA_LAMP_CONTRACTION_END),
+        translation_progress: in_out_quad(windowed(
+            progress,
+            ASTREA_LAMP_TRANSLATION_START,
+            ASTREA_LAMP_TRANSLATION_END,
+        )),
+        near_translation_progress: in_out_quad(windowed(
+            progress,
+            ASTREA_LAMP_NEAR_TRANSLATION_START,
+            ASTREA_LAMP_NEAR_TRANSLATION_END,
+        )),
         retreat_progress: if bump_distance.is_finite() && bump_distance > f64::EPSILON {
             smoothstep01(progress / ASTREA_LAMP_RETREAT_END)
         } else {
@@ -1624,54 +1626,17 @@ pub fn lamp_motion_channels(progress: f64, bump_distance: f64) -> LampMotionChan
     }
 }
 
-fn normalized_shape_factor(shape_factor: f64) -> f64 {
-    let shape_factor = if shape_factor.is_finite() {
-        shape_factor.clamp(
-            ASTREA_LAMP_INITIAL_SHAPE_FACTOR,
-            ASTREA_LAMP_MAX_SHAPE_FACTOR,
-        )
-    } else {
-        ASTREA_LAMP_INITIAL_SHAPE_FACTOR
-    };
-    (shape_factor - ASTREA_LAMP_INITIAL_SHAPE_FACTOR)
-        / (ASTREA_LAMP_MAX_SHAPE_FACTOR - ASTREA_LAMP_INITIAL_SHAPE_FACTOR)
-}
-
-/// Evaluate the monotonic cubic rail that bounds the spatial funnel.
-///
-/// The control ordinates gather the high-shape rail later and more strongly;
-/// they are derived from the frozen v2.2 shape factor rather than settings.
-pub fn cubic_funnel_profile(t: f64, shape_factor: f64) -> f64 {
-    let t = if t.is_finite() {
-        t.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let normalized_shape = normalized_shape_factor(shape_factor);
-    let c1 = ASTREA_LAMP_RAIL_C1_LOW_SHAPE
-        + normalized_shape * (ASTREA_LAMP_RAIL_C1_HIGH_SHAPE - ASTREA_LAMP_RAIL_C1_LOW_SHAPE);
-    let c2 = ASTREA_LAMP_RAIL_C2_LOW_SHAPE
-        + normalized_shape * (ASTREA_LAMP_RAIL_C2_HIGH_SHAPE - ASTREA_LAMP_RAIL_C2_LOW_SHAPE);
-    let u = 1.0 - t;
-    (3.0 * u * u * t * c1 + 3.0 * u * t * t * c2 + t * t * t).clamp(0.0, 1.0)
+/// Funnel S-curve along the movement axis: zero tangent at both ends (cubic
+/// Bezier with control ordinates 0 and 1), `0` at the source far edge, `1` at
+/// the slot's near edge and beyond.
+pub fn cubic_funnel_profile(t: f64) -> f64 {
+    smoothstep01(t)
 }
 
 fn retreat_source_axis(source_axis: f64, direction: LampDirection, retreat_distance: f64) -> f64 {
     match direction {
         LampDirection::Top | LampDirection::Left => source_axis + retreat_distance,
         LampDirection::Bottom | LampDirection::Right => source_axis - retreat_distance,
-    }
-}
-
-fn lamp_row_translation(channels: LampMotionChannels, movement_normalized: f64) -> f64 {
-    let movement_normalized = movement_normalized.clamp(0.0, 1.0);
-    let contraction_progress = channels.contraction_progress.clamp(0.0, 1.0);
-    let stretch = ASTREA_LAMP_STRETCH_POWER * contraction_progress * (1.0 - movement_normalized);
-    let translation_progress = channels.translation_progress.clamp(0.0, 1.0);
-    if translation_progress >= 1.0 {
-        1.0
-    } else {
-        translation_progress.powf(1.0 + stretch)
     }
 }
 
@@ -1713,12 +1678,9 @@ pub fn lamp_warp_point_directional(
     let Some(portal) = lamp_portal_rect(source, anchor, direction) else {
         return [0.0, 0.0];
     };
-    let Some(sink) = lamp_sink_rect(anchor, portal, direction, ASTREA_LAMP_SINK_THICKNESS) else {
-        return [0.0, 0.0];
-    };
     lamp_warp_point_directional_to_target(
         source,
-        sink,
+        portal,
         direction,
         shape_factor,
         bump_distance,
@@ -1731,7 +1693,7 @@ fn lamp_warp_point_directional_to_target(
     source: PresentationRect,
     target: PresentationRect,
     direction: LampDirection,
-    shape_factor: f64,
+    _shape_factor: f64,
     bump_distance: f64,
     channels: LampMotionChannels,
     point: [f64; 2],
@@ -1751,10 +1713,6 @@ fn lamp_warp_point_directional_to_target(
         LampDirection::Top | LampDirection::Bottom => u,
         LampDirection::Left | LampDirection::Right => v,
     };
-    let funnel_weight = cubic_funnel_profile(movement_normalized, shape_factor);
-    let early_contraction =
-        (channels.contraction_progress.clamp(0.0, 1.0) * funnel_weight).clamp(0.0, 1.0);
-    let row_translation = lamp_row_translation(channels, movement_normalized);
     let retreat_distance = if bump_distance.is_finite() {
         bump_distance
             .max(0.0)
@@ -1763,18 +1721,42 @@ fn lamp_warp_point_directional_to_target(
     } else {
         0.0
     };
-    let source_axis = retreat_source_axis(
-        axis_position(source, direction, movement_normalized),
+    // Far and near edges travel independently; rows are spread linearly
+    // between them.
+    let far_source = retreat_source_axis(
+        axis_position(source, direction, 0.0),
         direction,
         retreat_distance,
     );
-    let target_axis = axis_position(target, direction, movement_normalized);
-    let axis = source_axis + (target_axis - source_axis) * row_translation;
+    let near_source = retreat_source_axis(
+        axis_position(source, direction, 1.0),
+        direction,
+        retreat_distance,
+    );
+    let far_target = axis_position(target, direction, 0.0);
+    let near_target = axis_position(target, direction, 1.0);
+    let far =
+        far_source + (far_target - far_source) * channels.translation_progress.clamp(0.0, 1.0);
+    let near = near_source
+        + (near_target - near_source) * channels.near_translation_progress.clamp(0.0, 1.0);
+    let axis = far + (near - far) * movement_normalized;
 
+    // The funnel lives in screen space: S is evaluated at the row's current
+    // axis position, from the source far edge (0) to the slot near edge (1).
+    let sign = match direction {
+        LampDirection::Bottom | LampDirection::Right => 1.0,
+        LampDirection::Top | LampDirection::Left => -1.0,
+    };
+    let span = sign * (far_target - far_source);
+    let funnel = if span > 1.0 {
+        cubic_funnel_profile(sign * (axis - far_source) / span)
+    } else {
+        1.0
+    };
+    let cross_completion = (channels.contraction_progress.clamp(0.0, 1.0) * funnel).clamp(0.0, 1.0);
     let source_cross = cross_position(source, direction, cross_normalized);
     let target_cross = cross_position(target, direction, cross_normalized);
-    let cross_completion = 1.0 - (1.0 - early_contraction) * (1.0 - row_translation);
-    let cross = source_cross + (target_cross - source_cross) * cross_completion.clamp(0.0, 1.0);
+    let cross = source_cross + (target_cross - source_cross) * cross_completion;
 
     let warped = match direction {
         LampDirection::Top | LampDirection::Bottom => [cross, axis],
@@ -1801,19 +1783,19 @@ pub fn lamp_warp_point(
     let Some(portal) = lamp_portal_rect(source, anchor, direction) else {
         return [0.0, 0.0];
     };
-    let Some(sink) = lamp_sink_rect(anchor, portal, direction, ASTREA_LAMP_SINK_THICKNESS) else {
-        return [0.0, 0.0];
-    };
     if progress >= 1.0 {
         let u = ((point[0] - source.x()) / source.width()).clamp(0.0, 1.0);
         let v = ((point[1] - source.y()) / source.height()).clamp(0.0, 1.0);
-        return [sink.x() + u * sink.width(), sink.y() + v * sink.height()];
+        return [
+            portal.x() + u * portal.width(),
+            portal.y() + v * portal.height(),
+        ];
     }
     let shape_factor = lamp_shape_factor(source, anchor, direction);
     let bump_distance = lamp_bump_distance(source, anchor, direction);
     lamp_warp_point_directional_to_target(
         source,
-        sink,
+        portal,
         direction,
         shape_factor,
         bump_distance,
@@ -1853,13 +1835,13 @@ pub fn lamp_warp_visual_point(
         let u = ((point[0] - source.x()) / source.width()).clamp(0.0, 1.0);
         let v = ((point[1] - source.y()) / source.height()).clamp(0.0, 1.0);
         return [
-            visual_group.sink_rect.x() + u * visual_group.sink_rect.width(),
-            visual_group.sink_rect.y() + v * visual_group.sink_rect.height(),
+            visual_group.portal_rect.x() + u * visual_group.portal_rect.width(),
+            visual_group.portal_rect.y() + v * visual_group.portal_rect.height(),
         ];
     }
     lamp_warp_point_directional_to_target(
         source,
-        visual_group.sink_rect,
+        visual_group.portal_rect,
         visual_group.lamp_direction,
         visual_group.shape_factor,
         visual_group.bump_distance,

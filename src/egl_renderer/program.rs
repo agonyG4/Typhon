@@ -181,26 +181,19 @@ out vec2 v_uv;
 uniform vec2 u_output_size;
 uniform vec4 u_canonical_visual_rect;
 uniform vec4 u_source_visual_rect;
-uniform vec4 u_sink_rect;
+uniform vec4 u_portal_rect;
 uniform float u_progress;
 uniform int u_direction;
-uniform float u_shape_factor;
 uniform float u_bump_distance;
 uniform float u_contraction_progress;
 uniform float u_translation_progress;
+uniform float u_near_translation_progress;
 uniform float u_retreat_progress;
 uniform int u_framebuffer_origin_bottom_left;
 uniform int u_capture_target;
 uniform vec4 u_capture_domain;
 
-// These are spatial constants. All temporal channels arrive from the CPU.
-const float LAMP_SHAPE_MIN = 0.20;
-const float LAMP_SHAPE_MAX = 0.80;
-const float LAMP_STRETCH_POWER = 2.0;
-const float LAMP_RAIL_C1_LOW_SHAPE = 0.14;
-const float LAMP_RAIL_C1_HIGH_SHAPE = 0.04;
-const float LAMP_RAIL_C2_LOW_SHAPE = 0.55;
-const float LAMP_RAIL_C2_HIGH_SHAPE = 0.24;
+// All temporal channels (curve, far/near slide, retreat) arrive from the CPU.
 
 float axis_position(vec4 rectangle, float normalized) {
     if (u_direction == 0) {
@@ -226,21 +219,9 @@ float movement_extent(vec4 rectangle) {
     return max((u_direction == 0 || u_direction == 2) ? rectangle.w : rectangle.z, 1.0);
 }
 
-float cubic_funnel_profile(float t, float shape_factor) {
+float cubic_funnel_profile(float t) {
     t = clamp(t, 0.0, 1.0);
-    float normalized = (
-        clamp(shape_factor, LAMP_SHAPE_MIN, LAMP_SHAPE_MAX) - LAMP_SHAPE_MIN
-    ) / (LAMP_SHAPE_MAX - LAMP_SHAPE_MIN);
-    float c1 = mix(LAMP_RAIL_C1_LOW_SHAPE, LAMP_RAIL_C1_HIGH_SHAPE, normalized);
-    float c2 = mix(LAMP_RAIL_C2_LOW_SHAPE, LAMP_RAIL_C2_HIGH_SHAPE, normalized);
-    float u = 1.0 - t;
-    return clamp(
-        3.0 * u * u * t * c1
-        + 3.0 * u * t * t * c2
-        + t * t * t,
-        0.0,
-        1.0
-    );
+    return t * t * (3.0 - 2.0 * t);
 }
 
 void main() {
@@ -253,7 +234,7 @@ void main() {
         0.0,
         1.0
     );
-    vec2 target = u_sink_rect.xy + group_uv * u_sink_rect.zw;
+    vec2 target = u_portal_rect.xy + group_uv * u_portal_rect.zw;
     vec2 warped = source_point;
     if (progress >= 1.0) {
         warped = target;
@@ -265,39 +246,37 @@ void main() {
         float cross_normalized = (u_direction == 0 || u_direction == 2)
             ? group_uv.x
             : group_uv.y;
-        float funnel_weight = cubic_funnel_profile(
-            movement_normalized,
-            u_shape_factor
-        );
-        float early_contraction = clamp(
-            clamp(u_contraction_progress, 0.0, 1.0) * funnel_weight,
-            0.0,
-            1.0
-        );
-        float stretch = LAMP_STRETCH_POWER
-            * clamp(u_contraction_progress, 0.0, 1.0)
-            * (1.0 - movement_normalized);
-        float translation_progress = clamp(u_translation_progress, 0.0, 1.0);
-        float row_translation = translation_progress >= 1.0
-            ? 1.0
-            : pow(translation_progress, 1.0 + stretch);
         float retreat_distance = clamp(
             u_bump_distance,
             0.0,
             movement_extent(u_source_visual_rect)
         ) * clamp(u_retreat_progress, 0.0, 1.0);
         float retreat_sign = (u_direction == 0 || u_direction == 3) ? 1.0 : -1.0;
-        float source_axis = axis_position(u_source_visual_rect, movement_normalized)
+        float far_source = axis_position(u_source_visual_rect, 0.0)
             + retreat_sign * retreat_distance;
-        float target_axis = axis_position(u_sink_rect, movement_normalized);
-        float axis = mix(source_axis, target_axis, row_translation);
-        float source_cross = cross_position(u_source_visual_rect, cross_normalized);
-        float target_cross = cross_position(u_sink_rect, cross_normalized);
+        float near_source = axis_position(u_source_visual_rect, 1.0)
+            + retreat_sign * retreat_distance;
+        float far_target = axis_position(u_portal_rect, 0.0);
+        float near_target = axis_position(u_portal_rect, 1.0);
+        float far_edge = mix(
+            far_source, far_target, clamp(u_translation_progress, 0.0, 1.0)
+        );
+        float near_edge = mix(
+            near_source, near_target, clamp(u_near_translation_progress, 0.0, 1.0)
+        );
+        float axis = mix(far_edge, near_edge, movement_normalized);
+        float axis_sign = (u_direction == 0 || u_direction == 3) ? -1.0 : 1.0;
+        float span = axis_sign * (far_target - far_source);
+        float funnel = span > 1.0
+            ? cubic_funnel_profile(axis_sign * (axis - far_source) / span)
+            : 1.0;
         float cross_completion = clamp(
-            1.0 - (1.0 - early_contraction) * (1.0 - row_translation),
+            clamp(u_contraction_progress, 0.0, 1.0) * funnel,
             0.0,
             1.0
         );
+        float source_cross = cross_position(u_source_visual_rect, cross_normalized);
+        float target_cross = cross_position(u_portal_rect, cross_normalized);
         float cross = mix(source_cross, target_cross, cross_completion);
         warped = (u_direction == 0 || u_direction == 2)
             ? vec2(cross, axis)
@@ -334,9 +313,7 @@ void main() {
 mod tests {
     use super::LAMP_VERTEX_SHADER;
     use oblivion_one::presentation_animation::PresentationRect;
-    use oblivion_one::window_lifecycle_animation::{
-        LifecycleVisualGroup, cubic_funnel_profile, lamp_warp_visual_point,
-    };
+    use oblivion_one::window_lifecycle_animation::{LifecycleVisualGroup, lamp_warp_visual_point};
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> PresentationRect {
         PresentationRect::new(x, y, width, height).expect("valid test rectangle")
@@ -405,8 +382,8 @@ mod tests {
             ];
             let endpoint = lamp_warp_visual_point(group, source_point, 1.0);
             let expected_endpoint = [
-                group.sink_rect.x() + normalized[0] * group.sink_rect.width(),
-                group.sink_rect.y() + normalized[1] * group.sink_rect.height(),
+                group.portal_rect.x() + normalized[0] * group.portal_rect.width(),
+                group.portal_rect.y() + normalized[1] * group.portal_rect.height(),
             ];
             assert_eq!(endpoint, expected_endpoint);
         }
@@ -415,22 +392,23 @@ mod tests {
             "u_source_visual_rect.xy\n        + ((a_position - u_canonical_visual_rect.xy)"
         ));
         assert!(LAMP_VERTEX_SHADER.contains("uniform vec4 u_canonical_visual_rect;"));
-        assert!(LAMP_VERTEX_SHADER.contains("uniform vec4 u_sink_rect;"));
+        assert!(LAMP_VERTEX_SHADER.contains("uniform vec4 u_portal_rect;"));
         assert!(LAMP_VERTEX_SHADER.contains("movement_extent(u_source_visual_rect)"));
         assert!(LAMP_VERTEX_SHADER.contains("axis_position(u_source_visual_rect"));
         assert!(LAMP_VERTEX_SHADER.contains("cross_position(u_source_visual_rect"));
-        assert!(LAMP_VERTEX_SHADER.contains("axis_position(u_sink_rect"));
-        assert!(LAMP_VERTEX_SHADER.contains("cross_position(u_sink_rect"));
-        assert!(LAMP_VERTEX_SHADER.contains("float cubic_funnel_profile"));
-        assert!(LAMP_VERTEX_SHADER.contains("3.0 * u * u * t * c1"));
-        assert!(LAMP_VERTEX_SHADER.contains("LAMP_RAIL_C1_LOW_SHAPE = 0.14"));
-        assert!(LAMP_VERTEX_SHADER.contains("LAMP_RAIL_C1_HIGH_SHAPE = 0.04"));
-        assert!(LAMP_VERTEX_SHADER.contains("LAMP_RAIL_C2_LOW_SHAPE = 0.55"));
-        assert!(LAMP_VERTEX_SHADER.contains("LAMP_RAIL_C2_HIGH_SHAPE = 0.24"));
+        assert!(LAMP_VERTEX_SHADER.contains("axis_position(u_portal_rect"));
+        assert!(LAMP_VERTEX_SHADER.contains("cross_position(u_portal_rect"));
+        // Mirror of the CPU funnel: smoothstep S-curve evaluated at the row's
+        // current axis position between the source far edge and the slot edge.
+        assert!(LAMP_VERTEX_SHADER.contains("float cubic_funnel_profile(float t)"));
+        assert!(LAMP_VERTEX_SHADER.contains("t * t * (3.0 - 2.0 * t)"));
+        assert!(LAMP_VERTEX_SHADER.contains("mix(far_edge, near_edge, movement_normalized)"));
+        assert!(LAMP_VERTEX_SHADER.contains("axis_sign * (axis - far_source) / span"));
         for uniform in [
             "uniform float u_progress;",
             "uniform float u_contraction_progress;",
             "uniform float u_translation_progress;",
+            "uniform float u_near_translation_progress;",
             "uniform float u_retreat_progress;",
         ] {
             assert!(
@@ -438,30 +416,24 @@ mod tests {
                 "missing Lamp uniform {uniform}"
             );
         }
-        for obsolete_uniform in ["u_bump_progress", "u_stretch_progress", "u_squash_progress"] {
+        for obsolete in [
+            "u_bump_progress",
+            "u_stretch_progress",
+            "u_squash_progress",
+            "u_sink_rect",
+            "u_shape_factor",
+            "LAMP_RAIL_",
+            "LAMP_STRETCH_POWER",
+            "smoothstep",
+            "in_out_cubic",
+            "u_source_rect",
+            "u_full_window_rect",
+            "u_anchor_rect",
+        ] {
             assert!(
-                !LAMP_VERTEX_SHADER.contains(obsolete_uniform),
-                "obsolete sequential uniform remains: {obsolete_uniform}"
+                !LAMP_VERTEX_SHADER.contains(obsolete),
+                "obsolete Lamp shader token remains: {obsolete}"
             );
-        }
-        assert!(!LAMP_VERTEX_SHADER.contains("smoothstep"));
-        assert!(!LAMP_VERTEX_SHADER.contains("in_out_cubic"));
-        assert!(!LAMP_VERTEX_SHADER.contains("u_source_rect"));
-        assert!(!LAMP_VERTEX_SHADER.contains("u_full_window_rect"));
-        assert!(!LAMP_VERTEX_SHADER.contains("u_anchor_rect"));
-        assert!(!LAMP_VERTEX_SHADER.contains("u_portal_rect"));
-        assert!(!LAMP_VERTEX_SHADER.contains("spatial_funnel_exponent"));
-        assert!(!LAMP_VERTEX_SHADER.contains("LAMP_SPATIAL_EXPONENT"));
-
-        let expected_rails = [
-            (0.00, 0.0, 0.0, 0.0),
-            (0.50, 0.38375, 0.306875, 0.23),
-            (1.00, 1.0, 1.0, 1.0),
-        ];
-        for (t, expected_min, expected_middle, expected_max) in expected_rails {
-            assert!((cubic_funnel_profile(t, 0.20) - expected_min).abs() < 1.0e-12);
-            assert!((cubic_funnel_profile(t, 0.50) - expected_middle).abs() < 1.0e-12);
-            assert!((cubic_funnel_profile(t, 0.80) - expected_max).abs() < 1.0e-12);
         }
     }
 }

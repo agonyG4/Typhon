@@ -312,7 +312,7 @@ impl LifecycleRenderState {
         [
             uniforms.canonical_visual_rect.is_some(),
             uniforms.source_visual_rect.is_some(),
-            uniforms.sink_rect.is_some(),
+            uniforms.portal_rect.is_some(),
             uniforms.progress.is_some(),
             uniforms.contraction_progress.is_some(),
             uniforms.translation_progress.is_some(),

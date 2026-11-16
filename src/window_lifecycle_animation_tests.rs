@@ -504,7 +504,7 @@ fn reversal_keeps_scene_owner_and_visual_sample_but_replaces_presentation_identi
         ),
         Some(first_identity)
     );
-    let reverse_at = AnimationTime::from_nanos(120_400_000);
+    let reverse_at = AnimationTime::from_nanos(172_000_000);
     let before = animator
         .sample(first_identity, reverse_at)
         .expect("sample before");
@@ -686,34 +686,21 @@ fn portal_rect_is_aspect_fit_centered_and_direction_aligned() {
 }
 
 #[test]
-fn sink_terminal_thickness_is_source_aspect_independent() {
+fn lamp_terminal_state_is_the_aspect_fitted_portal_not_a_sink_line() {
     let anchor = rect(900.0, 900.0, 64.0, 64.0);
-    let sources = [
-        rect(100.0, 100.0, 1600.0, 900.0), // wide
-        rect(600.0, 100.0, 900.0, 1600.0), // portrait
-        rect(600.0, 100.0, 800.0, 800.0),  // square
-    ];
-    let terminal_depths = |source: PresentationRect| {
+    for source in [
+        rect(100.0, 100.0, 1600.0, 900.0),
+        rect(600.0, 100.0, 900.0, 1600.0),
+        rect(600.0, 100.0, 800.0, 800.0),
+    ] {
         let group = LifecycleVisualGroup::from_bounds(source, source, source, anchor, 1920, 1080)
             .expect("valid visual group");
         let center_x = source.x() + source.width() * 0.5;
         let leading = lamp_warp_visual_point(group, [center_x, source.y()], 1.0);
         let trailing = lamp_warp_visual_point(group, [center_x, source.y() + source.height()], 1.0);
-        ((trailing[1] - leading[1]).abs(), group.portal_rect.height())
-    };
-
-    let depths = sources.map(terminal_depths);
-    let sink_depths = depths.map(|(sink_depth, _)| sink_depth);
-    let v23_portal_depths = depths.map(|(_, portal_depth)| portal_depth);
-    assert_eq!(v23_portal_depths, [36.0, 64.0, 64.0]);
-    assert!((v23_portal_depths[0] - v23_portal_depths[1]).abs() > 1.0e-12);
-    assert!(
-        sink_depths
-            .windows(2)
-            .all(|pair| (pair[0] - pair[1]).abs() < 1.0e-12),
-        "sink depth must be source-aspect independent; measured depths were {sink_depths:?}"
-    );
-    assert_eq!(sink_depths, [ASTREA_LAMP_SINK_THICKNESS; 3]);
+        assert!((trailing[1] - leading[1] - group.portal_rect.height()).abs() < 1.0e-9);
+        assert!(group.portal_rect.height() > ASTREA_LAMP_SINK_THICKNESS);
+    }
 }
 
 #[test]
@@ -852,16 +839,13 @@ fn lamp_warp_never_crosses_target_ingress_edge() {
 
     for (direction, anchor) in separated_cases {
         let portal = lamp_portal_rect(source, anchor, direction).expect("valid portal");
-        let movement_extent = match direction {
-            LampDirection::Top | LampDirection::Bottom => portal.height(),
-            LampDirection::Left | LampDirection::Right => portal.width(),
-        };
-        let thickness = ASTREA_LAMP_SINK_THICKNESS.min(movement_extent);
+        // The warp lands the window inside the slot: its leading edge may
+        // never pass the portal's far boundary.
         let ingress_limit = match direction {
-            LampDirection::Bottom => anchor.y() + thickness,
-            LampDirection::Top => anchor.y() + anchor.height() - thickness,
-            LampDirection::Right => anchor.x() + thickness,
-            LampDirection::Left => anchor.x() + anchor.width() - thickness,
+            LampDirection::Bottom => portal.y() + portal.height(),
+            LampDirection::Top => portal.y(),
+            LampDirection::Right => portal.x() + portal.width(),
+            LampDirection::Left => portal.x(),
         };
         let bump_distance = lamp_bump_distance(source, anchor, direction);
         assert_eq!(bump_distance, 0.0);
@@ -911,7 +895,13 @@ fn lamp_warp_never_crosses_target_ingress_edge() {
         LampDirection::Bottom,
     );
     assert_eq!(bump_distance, 50.0);
-    let ingress_limit = overlapping_anchor.y() + ASTREA_LAMP_SINK_THICKNESS;
+    let overlapping_portal = lamp_portal_rect(
+        overlapping_source,
+        overlapping_anchor,
+        LampDirection::Bottom,
+    )
+    .expect("valid overlapping portal");
+    let ingress_limit = overlapping_portal.y() + overlapping_portal.height();
     for progress in progress_samples {
         let channels = lamp_motion_channels(progress, bump_distance);
         for x_fraction in normalized_samples {
@@ -956,50 +946,28 @@ fn lamp_warp_never_crosses_target_ingress_edge() {
             );
             assert!(warped.into_iter().all(f64::is_finite));
             assert!(
-                warped[1] <= already_overlapping_point[1] + epsilon,
-                "overlap retreat deepened target penetration at progress {progress}"
+                warped[1] <= ingress_limit + epsilon,
+                "overlap retreat passed the portal at progress {progress}"
             );
         }
     }
 }
 
 #[test]
-fn cubic_funnel_profile_is_bounded_monotonic_and_wider_than_linear_mid_funnel() {
+fn cubic_funnel_profile_is_a_bounded_monotonic_s_curve() {
     let samples = [0.00, 0.10, 0.25, 0.50, 0.75, 0.90, 1.00];
-    let expected = [
-        [0.0, 0.04987, 0.15203125, 0.38375, 0.67359375, 0.86643, 1.0],
-        [
-            0.0,
-            0.033535,
-            0.109140625,
-            0.306875,
-            0.601171875,
-            0.827415,
-            1.0,
-        ],
-        [0.0, 0.0172, 0.06625, 0.23, 0.52875, 0.7884, 1.0],
-    ];
-    for (shape, expected_values) in [
-        (ASTREA_LAMP_INITIAL_SHAPE_FACTOR, expected[0]),
-        (0.50, expected[1]),
-        (ASTREA_LAMP_MAX_SHAPE_FACTOR, expected[2]),
-    ] {
-        let values = samples.map(|t| cubic_funnel_profile(t, shape));
-        assert_eq!(values[0], 0.0);
-        assert_eq!(values[6], 1.0);
-        assert!(
-            values
-                .into_iter()
-                .zip(expected_values)
-                .all(|(value, expected)| {
-                    value.is_finite()
-                        && (0.0..=1.0).contains(&value)
-                        && (value - expected).abs() < 1.0e-12
-                })
-        );
-        assert!(values.windows(2).all(|pair| pair[1] >= pair[0]));
-        assert!(cubic_funnel_profile(0.50, shape) < 0.50);
-    }
+    let values = samples.map(cubic_funnel_profile);
+    assert_eq!(values[0], 0.0);
+    assert_eq!(values[6], 1.0);
+    assert!((values[3] - 0.5).abs() < 1.0e-12);
+    assert!(
+        values
+            .windows(2)
+            .all(|pair| pair[1] > pair[0] || pair[1] == 1.0)
+    );
+    // Zero tangent at both ends: the curve leaves and enters vertically.
+    assert!(cubic_funnel_profile(1.0e-4) < 1.0e-7);
+    assert!(1.0 - cubic_funnel_profile(1.0 - 1.0e-4) < 1.0e-7);
 }
 
 #[test]
@@ -1124,7 +1092,7 @@ fn independent_motion_starts_from_its_direction_endpoint() {
             1.0,
         )
         .expect("minimize starts");
-    assert!(animator.snap_to_endpoint(first, AnimationTime::from_nanos(280_000_000),));
+    assert!(animator.snap_to_endpoint(first, AnimationTime::from_nanos(400_000_000),));
     assert_eq!(animator.acknowledge(first, true), Some(first));
     let second = animator
         .start_or_reverse(
@@ -1295,8 +1263,8 @@ fn lifecycle_footprint_intersection_is_finite_at_every_output_edge() {
 
 #[test]
 fn lamp_opacity_stays_full_until_narrow_endpoint_interval() {
-    assert_eq!(lamp_opacity(0.97), 1.0);
-    assert!(lamp_opacity(0.99) > 0.0);
+    assert_eq!(lamp_opacity(0.85), 1.0);
+    assert!(lamp_opacity(0.95) > 0.0);
     assert_eq!(lamp_opacity(1.0), 0.0);
 }
 
@@ -1357,8 +1325,8 @@ fn lamp_continuous_funnel_has_no_internal_aggregate_stop() {
         "aggregate mesh velocity stopped internally: minimum={minimum}, maximum={maximum}"
     );
 
-    for boundary in [0.29577464788732394, 0.07792207792207792] {
-        let bump_distance = if boundary < 0.1 { 48.0 } else { 0.0 };
+    for boundary in [ASTREA_LAMP_CONTRACTION_END, ASTREA_LAMP_TRANSLATION_START] {
+        let bump_distance = 0.0;
         let before = aggregate_velocity(boundary - 0.01, bump_distance);
         let at_boundary = aggregate_velocity(boundary, bump_distance);
         let after = aggregate_velocity(boundary + 0.01, bump_distance);
@@ -1377,7 +1345,8 @@ fn lamp_motion_channels_use_one_overlapping_timeline() {
     assert_eq!(at_zero.retreat_progress, 0.0);
 
     let representative = lamp_motion_channels(0.4, 0.0);
-    assert!((representative.temporal_progress - 0.256).abs() < 1.0e-12);
+    assert!((representative.temporal_progress - 0.4).abs() < 1.0e-12);
+    assert!(representative.near_translation_progress > representative.translation_progress);
     assert!(representative.contraction_progress > 0.0);
     assert!(representative.translation_progress > 0.0);
     assert_eq!(representative.retreat_progress, 0.0);
@@ -1390,51 +1359,25 @@ fn lamp_motion_channels_use_one_overlapping_timeline() {
     assert_eq!(lamp_motion_channels(0.5, 0.0).retreat_progress, 0.0);
     assert_eq!(lamp_motion_channels(1.0, 48.0).temporal_progress, 1.0);
     assert_eq!(lamp_motion_channels(1.0, 48.0).translation_progress, 1.0);
+    assert_eq!(
+        lamp_motion_channels(1.0, 48.0).near_translation_progress,
+        1.0
+    );
+    assert_eq!(lamp_motion_channels(1.0, 48.0).contraction_progress, 1.0);
 }
 
 #[test]
-fn lamp_translation_soft_start_is_c1_at_its_internal_join() {
-    let start = ASTREA_LAMP_TRANSLATION_START;
-    let blend = ASTREA_LAMP_TRANSLATION_BLEND;
-    let join = start + (1.0 - start) * blend;
-    let step = 1.0e-6;
-    let left_slope = (translation_soft_start(join) - translation_soft_start(join - step)) / step;
-    let right_slope = (translation_soft_start(join + step) - translation_soft_start(join)) / step;
-    assert!((left_slope - right_slope).abs() < 1.0e-4);
-    assert_eq!(translation_soft_start(start), 0.0);
-    assert_eq!(translation_soft_start(1.0), 1.0);
-}
-
-#[test]
-fn lamp_motion_channels_have_c1_boundaries_without_hidden_stages() {
+fn lamp_motion_channels_have_zero_slope_at_phase_boundaries() {
     let finite_difference_slope = |function: &dyn Fn(f64) -> f64, value: f64| {
         let step = 1.0e-6;
         (function(value + step) - function(value - step)) / (2.0 * step)
     };
-
-    let translation_start = |value| translation_soft_start(value);
-    let translation_start_slope =
-        finite_difference_slope(&translation_start, ASTREA_LAMP_TRANSLATION_START);
-    assert!(translation_start_slope.abs() < 1.0e-4);
-
-    let translation_join = ASTREA_LAMP_TRANSLATION_START
-        + (1.0 - ASTREA_LAMP_TRANSLATION_START) * ASTREA_LAMP_TRANSLATION_BLEND;
-    let translation_join_left = {
-        let step = 1.0e-6;
-        (translation_soft_start(translation_join) - translation_soft_start(translation_join - step))
-            / step
-    };
-    let translation_join_right = {
-        let step = 1.0e-6;
-        (translation_soft_start(translation_join + step) - translation_soft_start(translation_join))
-            / step
-    };
-    assert!((translation_join_left - translation_join_right).abs() < 1.0e-4);
-
-    let contraction = |value| smoothstep01(value / ASTREA_LAMP_CONTRACTION_END);
-    let contraction_slope = finite_difference_slope(&contraction, ASTREA_LAMP_CONTRACTION_END);
-    assert!(contraction_slope.abs() < 1.0e-4);
-
+    let slide_far = |value| lamp_motion_channels(value, 0.0).translation_progress;
+    assert!(finite_difference_slope(&slide_far, 1.0 - 1.0e-5).abs() < 1.0e-3);
+    let near = |value| lamp_motion_channels(value, 0.0).near_translation_progress;
+    assert!(finite_difference_slope(&near, ASTREA_LAMP_NEAR_TRANSLATION_END).abs() < 1.0e-3);
+    let curve = |value| lamp_motion_channels(value, 0.0).contraction_progress;
+    assert!(finite_difference_slope(&curve, ASTREA_LAMP_CONTRACTION_END).abs() < 1.0e-3);
     let retreat = |value| smoothstep01(value / ASTREA_LAMP_RETREAT_END);
     let retreat_slope = finite_difference_slope(&retreat, ASTREA_LAMP_RETREAT_END);
     assert!(retreat_slope.abs() < 1.0e-4);
@@ -1499,7 +1442,7 @@ fn lamp_funnel_moves_near_edge_before_trailing_edge() {
         channels,
         [620.0, 200.0],
     );
-    let near_axis_fraction = (near_edge[1] - 680.0) / (964.0 - 680.0);
+    let near_axis_fraction = (near_edge[1] - 680.0) / (948.0 - 680.0);
     let trailing_axis_fraction = (trailing_edge[1] - 200.0) / (900.0 - 200.0);
     assert!(near_axis_fraction > trailing_axis_fraction);
 
@@ -1583,8 +1526,8 @@ fn lamp_directional_endpoints_are_exact_for_all_output_edges() {
         assert_eq!(
             endpoint,
             [
-                group.sink_rect.x() + 0.3 * group.sink_rect.width(),
-                group.sink_rect.y() + 0.6 * group.sink_rect.height(),
+                group.portal_rect.x() + 0.3 * group.portal_rect.width(),
+                group.portal_rect.y() + 0.6 * group.portal_rect.height(),
             ]
         );
     }
@@ -1626,18 +1569,11 @@ fn directional_warp_has_exact_endpoints_and_finite_intermediates() {
     assert!(intermediate.into_iter().all(f64::is_finite));
     assert_eq!(lamp_warp_point(source, anchor, point, 0.0), point);
     let portal = lamp_portal_rect(source, anchor, LampDirection::Bottom).expect("portal");
-    let sink = lamp_sink_rect(
-        anchor,
-        portal,
-        LampDirection::Bottom,
-        ASTREA_LAMP_SINK_THICKNESS,
-    )
-    .expect("sink");
     assert_eq!(
         lamp_warp_point(source, anchor, point, 1.0),
         [
-            sink.x() + 0.5 * sink.width(),
-            sink.y() + 0.5 * sink.height()
+            portal.x() + 0.5 * portal.width(),
+            portal.y() + 0.5 * portal.height()
         ]
     );
 }
@@ -1705,16 +1641,9 @@ fn lamp_is_identity_at_zero_and_reaches_sink_at_one() {
     assert_eq!(lamp_warp_point(source, anchor, point, 0.0), point);
     let warped = lamp_warp_point(source, anchor, point, 1.0);
     let portal = lamp_portal_rect(source, anchor, LampDirection::Bottom).expect("portal");
-    let sink = lamp_sink_rect(
-        anchor,
-        portal,
-        LampDirection::Bottom,
-        ASTREA_LAMP_SINK_THICKNESS,
-    )
-    .expect("sink");
     let expected = [
-        sink.x() + 0.5 * sink.width(),
-        sink.y() + 0.4 * sink.height(),
+        portal.x() + 0.5 * portal.width(),
+        portal.y() + 0.4 * portal.height(),
     ];
     assert_eq!(warped, expected);
     assert_eq!(lamp_opacity(0.0), 1.0);
@@ -1733,7 +1662,7 @@ fn full_window_reference_freezes_the_presented_affine_basis() {
     );
     assert_eq!(
         lamp_warp_window_point(full, source, anchor, point, 1.0),
-        [1232.0, 900.5]
+        [1232.0, 924.0]
     );
 }
 
@@ -1805,18 +1734,18 @@ fn reversal_preserves_progress_and_rejects_stale_ack() {
         )
         .expect("minimize starts");
     let before = animator
-        .sample(first, AnimationTime::from_nanos(103_600_000))
+        .sample(first, AnimationTime::from_nanos(148_000_000))
         .expect("active sample");
     let second = animator
         .start_or_reverse(
             request(window, 7, source, anchor, LifecycleDirection::Restore),
             Some(first),
-            AnimationTime::from_nanos(103_600_000),
+            AnimationTime::from_nanos(148_000_000),
             1.0,
         )
         .expect("restore reverses");
     let after = animator
-        .sample(second, AnimationTime::from_nanos(103_600_000))
+        .sample(second, AnimationTime::from_nanos(148_000_000))
         .expect("reversed sample");
 
     assert!((before.progress - 0.37).abs() < 1e-9);
@@ -1825,7 +1754,7 @@ fn reversal_preserves_progress_and_rejects_stale_ack() {
     assert_eq!(animator.acknowledge(first, true), None);
     assert!(
         animator
-            .sample(second, AnimationTime::from_nanos(103_600_000))
+            .sample(second, AnimationTime::from_nanos(148_000_000))
             .is_some()
     );
 }
@@ -1845,7 +1774,7 @@ fn exact_endpoint_stays_owned_until_matching_ack() {
         )
         .expect("minimize starts");
     let endpoint = animator
-        .sample(transition, AnimationTime::from_nanos(280_000_000))
+        .sample(transition, AnimationTime::from_nanos(400_000_000))
         .expect("motion endpoint");
     assert!(endpoint.mathematically_settled);
     assert_eq!(animator.active_count(), 1);
@@ -2258,15 +2187,224 @@ fn speed_scales_the_linear_timeline_and_disable_snaps_to_target() {
         .expect("minimize starts");
     assert_eq!(
         animator
-            .sample(transition, AnimationTime::from_nanos(70_000_000))
+            .sample(transition, AnimationTime::from_nanos(100_000_000))
             .expect("active sample")
             .progress,
         0.5
     );
-    animator.set_enabled(false, &[transition], AnimationTime::from_nanos(70_000_000));
+    animator.set_enabled(false, &[transition], AnimationTime::from_nanos(100_000_000));
     let endpoint = animator
-        .sample(transition, AnimationTime::from_nanos(70_000_000))
+        .sample(transition, AnimationTime::from_nanos(100_000_000))
         .expect("disabled animation retains endpoint");
     assert_eq!(endpoint.progress, 1.0);
     assert!(endpoint.mathematically_settled);
+}
+
+mod genie_motion {
+    use super::*;
+
+    fn scenario() -> (PresentationRect, PresentationRect, PresentationRect) {
+        let source = rect(360.0, 50.0, 1200.0, 800.0);
+        let anchor = rect(933.0, 1020.0, 54.0, 54.0);
+        let portal = lamp_portal_rect(source, anchor, LampDirection::Bottom).expect("portal");
+        (source, anchor, portal)
+    }
+
+    /// Warp the far-edge-center, near-edge-center and the left/right corners
+    /// of the far and near rows at `progress`.
+    fn edges(progress: f64) -> ([f64; 2], [f64; 2], [f64; 2], [f64; 2], [f64; 2], [f64; 2]) {
+        let (source, anchor, _) = scenario();
+        let warp = |u: f64, v: f64| {
+            let point = [
+                source.x() + source.width() * u,
+                source.y() + source.height() * v,
+            ];
+            lamp_warp_point_directional(
+                source,
+                anchor,
+                LampDirection::Bottom,
+                0.5,
+                0.0,
+                lamp_motion_channels(progress, 0.0),
+                point,
+            )
+        };
+        (
+            warp(0.0, 0.0),
+            warp(1.0, 0.0),
+            warp(0.0, 1.0),
+            warp(1.0, 1.0),
+            warp(0.5, 0.0),
+            warp(0.5, 1.0),
+        )
+    }
+
+    #[test]
+    fn far_edge_slides_continuously_without_a_dead_zone_or_jump() {
+        let steps = 120;
+        let far_axis = |step: i32| edges(f64::from(step) / f64::from(steps)).4[1];
+        let slide_start = (ASTREA_LAMP_TRANSLATION_START * f64::from(steps)).floor() as i32;
+        let mut previous = far_axis(0);
+        let mut deltas = Vec::new();
+        for step in 1..=steps {
+            let current = far_axis(step);
+            assert!(
+                current + 1.0e-9 >= previous,
+                "far edge moved backwards at step {step}"
+            );
+            if step > slide_start {
+                deltas.push(current - previous);
+            }
+            previous = current;
+        }
+        let mean = deltas.iter().sum::<f64>() / deltas.len() as f64;
+        let maximum = deltas.iter().copied().fold(0.0, f64::max);
+        assert!(
+            maximum <= 2.5 * mean,
+            "far edge step {maximum} exceeds 2.5x the mean step {mean}"
+        );
+        // No teleport: the final frame covers a small part of the travel.
+        assert!(deltas.last().copied().unwrap() < 0.1 * (edges(1.0).4[1] - edges(0.0).4[1]));
+    }
+
+    #[test]
+    fn near_edge_slides_continuously_and_leads_the_far_edge() {
+        let steps = 120;
+        let mut previous = edges(0.0).5[1];
+        let mut maximum_step = 0.0_f64;
+        for step in 1..=steps {
+            let progress = f64::from(step) / f64::from(steps);
+            let (_, _, _, _, far, near) = edges(progress);
+            assert!(near[1] + 1.0e-9 >= previous);
+            assert!(near[1] > far[1]);
+            maximum_step = maximum_step.max(near[1] - previous);
+            previous = near[1];
+        }
+        let total = edges(1.0).5[1] - edges(0.0).5[1];
+        assert!(maximum_step <= 0.05 * total.abs().max(1.0) * 2.5 + 1.0e-9);
+    }
+
+    #[test]
+    fn far_edge_is_moving_by_a_quarter_of_the_timeline() {
+        let start = edges(0.0).4[1];
+        assert!(edges(0.25).4[1] - start > 1.0);
+        assert_eq!(edges(0.1).4[1], start);
+    }
+
+    #[test]
+    fn final_frame_equals_the_portal_corners() {
+        let (source, anchor, portal) = scenario();
+        let (far_left, far_right, near_left, near_right, _, _) = edges(1.0);
+        let _ = (source, anchor);
+        // p == 1 is the exact portal mapping.
+        let group = LifecycleVisualGroup::from_bounds(source, source, source, anchor, 1920, 1080)
+            .expect("group");
+        for (u, v, warped) in [
+            (
+                0.0,
+                0.0,
+                lamp_warp_visual_point(group, [source.x(), source.y()], 1.0),
+            ),
+            (
+                1.0,
+                1.0,
+                lamp_warp_visual_point(
+                    group,
+                    [source.x() + source.width(), source.y() + source.height()],
+                    1.0,
+                ),
+            ),
+        ] {
+            assert_eq!(
+                warped,
+                [
+                    portal.x() + u * portal.width(),
+                    portal.y() + v * portal.height()
+                ]
+            );
+        }
+        // The directional math converges to the same corners (not a sink line).
+        for (warped, u, v) in [
+            (far_left, 0.0, 0.0),
+            (far_right, 1.0, 0.0),
+            (near_left, 0.0, 1.0),
+            (near_right, 1.0, 1.0),
+        ] {
+            assert!((warped[0] - (portal.x() + u * portal.width())).abs() < 1.0e-9);
+            assert!((warped[1] - (portal.y() + v * portal.height())).abs() < 1.0e-9);
+        }
+        assert!(portal.height() > 10.0);
+    }
+
+    #[test]
+    fn lower_part_narrows_before_the_top_part() {
+        let (source, _, _) = scenario();
+        let (far_left, far_right, near_left, near_right, _, _) = edges(0.3);
+        let far_width = (far_right[0] - far_left[0]) / source.width();
+        let near_width = (near_right[0] - near_left[0]) / source.width();
+        assert!(near_width < far_width, "near {near_width} far {far_width}");
+        assert!(
+            far_width > 0.9,
+            "far edge keeps its width early: {far_width}"
+        );
+        assert!(near_width < 0.9);
+    }
+
+    #[test]
+    fn restore_is_the_exact_reverse_of_minimize() {
+        let (source, anchor, _) = scenario();
+        let window = WindowId::from_raw(77).expect("valid window id");
+        let sample_at = |direction: LifecycleDirection, at_ms: u64| {
+            let mut animator = WindowLifecycleAnimator::new(true);
+            let identity = animator
+                .start_or_reverse(
+                    request(window, 77, source, anchor, direction),
+                    None,
+                    AnimationTime::from_nanos(0),
+                    1.0,
+                )
+                .expect("transition starts");
+            animator
+                .sample(identity, AnimationTime::from_nanos(at_ms * 1_000_000))
+                .expect("sample")
+        };
+        for at_ms in [0, 40, 100, 160, 200, 280, 360, 400] {
+            let minimize = sample_at(LifecycleDirection::Minimize, at_ms);
+            let restore = sample_at(LifecycleDirection::Restore, 400 - at_ms);
+            assert!((minimize.progress - restore.progress).abs() < 1.0e-9);
+            assert!((minimize.effect_opacity - restore.effect_opacity).abs() < 1.0e-9);
+            let a = edges(minimize.progress);
+            let b = edges(restore.progress);
+            assert!((a.5[1] - b.5[1]).abs() < 1.0e-6 && (a.4[1] - b.4[1]).abs() < 1.0e-6);
+        }
+        assert_eq!(edges(0.0).4, [960.0, 50.0]);
+    }
+
+    #[test]
+    fn lamp_duration_matches_the_macos_genie_class() {
+        assert_eq!(ASTREA_LAMP_BASE_DURATION_MS, 400);
+    }
+
+    #[test]
+    #[ignore = "prints the genie table; run with --ignored --nocapture"]
+    fn print_genie_table() {
+        let (source, _, portal) = scenario();
+        let far0 = edges(0.0).4[1];
+        let near0 = edges(0.0).5[1];
+        let far_total = portal.y() - far0;
+        let near_total = portal.y() + portal.height() - near0;
+        println!("p    far_travel near_travel far_width near_width opacity");
+        for step in 0..=10 {
+            let p = f64::from(step) / 10.0;
+            let (fl, fr, nl, nr, fc, nc) = edges(p);
+            println!(
+                "{p:.1}  {:.3}      {:.3}       {:.3}     {:.3}     {:.3}",
+                (fc[1] - far0) / far_total,
+                (nc[1] - near0) / near_total,
+                (fr[0] - fl[0]) / source.width(),
+                (nr[0] - nl[0]) / source.width(),
+                lamp_opacity(p),
+            );
+        }
+    }
 }
