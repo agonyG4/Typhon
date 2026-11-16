@@ -1471,6 +1471,7 @@ fn atomic_ready_scene_publication_uses_physical_generation_after_cursor_change()
         owner,
         PresentationFrameSnapshot::empty_for_output(owner.output_id),
         LifecycleFrameSnapshot::default(),
+        Default::default(),
         (None, None),
     )
     .expect("atomic READY scene publication should succeed");

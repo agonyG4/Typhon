@@ -55,12 +55,21 @@ pub(super) fn record_composited_scene_identity(
     Ok(())
 }
 
+/// Canonical scene and window-exit evidence an Atomic frame carries from its
+/// resolved scene to the READY scene history.
+#[derive(Default)]
+pub(super) struct AtomicSceneEvidence {
+    pub(super) canonical_scene: Option<oblivion_one::compositor::PresentedCanonicalSceneSnapshot>,
+    pub(super) window_exits: Vec<oblivion_one::compositor::WindowExitFrameEvidence>,
+}
+
 pub(super) fn replace_atomic_ready_scene(
     scene_history: &mut NativeSceneHistory,
     resolved_snapshot: NativeSceneSnapshot,
     physical_owner: crate::native_output::scanout::OutputFrameIdentitySnapshot,
     presentation: oblivion_one::compositor::PresentationFrameSnapshot,
     lifecycle: oblivion_one::window_lifecycle_animation::LifecycleFrameSnapshot,
+    evidence: AtomicSceneEvidence,
     cursor: (
         Option<NativeClientCursorDamageState>,
         Option<NativeDamageRect>,
@@ -84,8 +93,8 @@ pub(super) fn replace_atomic_ready_scene(
         cursor_damage,
         presentation,
         lifecycle,
-        canonical_scene_evidence: None,
-        window_exit_evidence: Vec::new(),
+        canonical_scene_evidence: evidence.canonical_scene,
+        window_exit_evidence: evidence.window_exits,
     }) || scene_history.ready_frame_identity() != Some(scene_owner)
     {
         return Err(io::Error::other(format!(
@@ -109,6 +118,7 @@ pub(super) fn record_atomic_rendered_scene(
     resolved_snapshot: NativeSceneSnapshot,
     presentation: oblivion_one::compositor::PresentationFrameSnapshot,
     lifecycle: oblivion_one::window_lifecycle_animation::LifecycleFrameSnapshot,
+    evidence: AtomicSceneEvidence,
     resolved_scene_signature: u64,
     render_damage_signature: u64,
     repair_damage_signature: u64,
@@ -126,6 +136,7 @@ pub(super) fn record_atomic_rendered_scene(
         physical_owner,
         presentation,
         lifecycle,
+        evidence,
         cursor,
     )?;
     record_composited_scene_identity(
@@ -286,6 +297,10 @@ pub(super) fn settle_atomic_rendered_outcome(
         resolved_snapshot,
         presentation,
         lifecycle_snapshot,
+        AtomicSceneEvidence {
+            canonical_scene: outer.canonical_scene_evidence.take(),
+            window_exits: std::mem::take(&mut outer.window_exit_evidence),
+        },
         resolved_scene_signature,
         render_damage_signature,
         repair_damage_signature,

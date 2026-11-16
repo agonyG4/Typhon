@@ -119,6 +119,12 @@ pub(super) struct AtomicRenderOuterContinuation {
     pub(super) output_height: u32,
     pub(super) o1_admission: Option<O1AdmissionObservation>,
     pub(super) presentation_snapshot: Option<oblivion_one::compositor::PresentationFrameSnapshot>,
+    /// Canonical scene and window-exit evidence of the frame being rendered.
+    /// Window close admission reads the promoted scene's evidence; dropping
+    /// it here declined every close animation on the Atomic path.
+    pub(super) canonical_scene_evidence:
+        Option<oblivion_one::compositor::PresentedCanonicalSceneSnapshot>,
+    pub(super) window_exit_evidence: Vec<oblivion_one::compositor::WindowExitFrameEvidence>,
     pub(super) cursor_damage: Option<(
         Option<NativeClientCursorDamageState>,
         Option<NativeDamageRect>,
@@ -2049,6 +2055,10 @@ impl NativeRuntime {
                                     .take()
                                     .expect("Atomic continuation owns presentation snapshot"),
                             ),
+                            canonical_scene_evidence: resolved_scene
+                                .canonical_scene_evidence
+                                .clone(),
+                            window_exit_evidence: resolved_scene.window_exit_evidence.clone(),
                             cursor_damage: Some(
                                 cursor_damage
                                     .take()
