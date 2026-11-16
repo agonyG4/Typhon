@@ -42,6 +42,8 @@ Core/XDG request matrix, but they must remain synchronized with
 | `zwlr_layer_shell_v1` | 5 | Partial |
 | `ext_session_lock_manager_v1` | 1 | Implemented |
 | `ext_idle_notifier_v1` | 2 | Implemented |
+| `ext_output_image_capture_source_manager_v1` | 1 | Implemented |
+| `ext_image_copy_capture_manager_v1` | 1 | Partial |
 | `wp_color_manager_v1` | 3 | Partial |
 | `astrea_effects_manager_v1` | 1 | Implemented (qualified native background-effect profile only) |
 | `astrea_background_effect_coverage_manager_v1` | 1 | Implemented (qualified native background-effect profile only; authenticated private refinement) |

@@ -121,6 +121,7 @@ mod wlr_foreign_toplevel;
 mod selection;
 mod session_lock;
 mod idle_notify;
+mod image_copy_capture;
 mod server;
 mod server_backend;
 mod server_error;
@@ -957,6 +958,7 @@ pub struct CompositorState {
     buffer_release_callbacks: HashMap<BufferReleaseCallbackKey, Vec<wl_callback::WlCallback>>,
     session_lock: session_lock::SessionLockState,
     idle_notify: idle_notify::IdleNotifyState,
+    image_copy_capture: image_copy_capture::ImageCopyCaptureState,
     dmabuf_gpu_release_leases: HashMap<DmabufGpuReleaseLeaseId, DmabufGpuReleaseLease>,
     buffer_release_metrics: BufferReleaseMetrics,
     shm_buffer_lifetime_metrics: ShmBufferLifetimeMetrics,

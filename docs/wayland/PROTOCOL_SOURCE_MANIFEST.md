@@ -152,6 +152,8 @@ The target contract is:
 | `zwlr_layer_shell_v1` | 5 | always |
 | `ext_session_lock_manager_v1` | 1 | always |
 | `ext_idle_notifier_v1` | 2 | always |
+| `ext_output_image_capture_source_manager_v1` | 1 | always |
+| `ext_image_copy_capture_manager_v1` | 1 | always |
 | `zxdg_decoration_manager_v1` | 2 | always |
 | `xdg_activation_v1` | 1 | always |
 | `astrea_shell_auth_manager_v1` | 1 | always |
@@ -266,6 +268,19 @@ their existing versions.
   `get_input_idle_notification` objects ignore inhibitors. Timers are
   serviced from the compositor tick and the native wake plan
   (`IdleNotification` deadline owner).
+- `ext_image_copy_capture_manager_v1` v1 with output sources
+  (`ext_output_image_capture_source_manager_v1`): frames share the
+  wlr-screencopy pipeline (wl_shm via the private re-render capture, DMA-BUF
+  blitted from the composited frame and answered on its render fence). The
+  first frame of a session is copied at once, later ones wait for scene (or,
+  with `paint_cursors`, pointer) damage since the session's previous copy.
+  Damage is always reported as the full buffer, transform is `normal`.
+  Constraints: XRGB8888/ARGB8888 for wl_shm and DMA-BUF (modifiers from the
+  renderer's importable set, device = linux-dmabuf main device); re-sent on
+  output resize. Output withdrawal stops sessions and fails pending frames
+  with `stopped`. Cursor sessions report enter/leave/position (hotspot 0,0);
+  their image session is stopped at once (cursor images are not exported).
+  Toplevel sources need `ext_foreign_toplevel_list_v1` and are not offered.
 - The compositor keeps default buffer scale 1 and normal transform until it
   has a preference to announce. A non-default single-output scale is announced
   with `wl_surface.preferred_buffer_scale` only once per resource generation

@@ -1189,6 +1189,7 @@ impl CompositorState {
         if let Some(native) = self.native_logical_output_mut() {
             native.size = output_size;
         }
+        self.refresh_ext_capture_constraints();
         if let Some(transition) = self.workspace_presentation.transition() {
             if crate::pointer_debug::cursor_responsiveness_trace_enabled() {
                 eprintln!(

@@ -1059,6 +1059,7 @@ impl CompositorState {
         if changed {
             self.update_active_drag_icon_position();
             self.follow_pointer_to_output(x, y);
+            self.update_ext_capture_cursor_sessions();
         }
         if moves_visible_cursor {
             self.advance_cursor_generation();

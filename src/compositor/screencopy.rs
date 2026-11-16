@@ -5,6 +5,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1;
 use wayland_protocols_wlr::screencopy::v1::server::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
 };
@@ -36,10 +37,10 @@ pub(crate) struct ScreencopyRegion {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScreencopySource {
-    output_id: OutputId,
-    overlay_cursor: bool,
-    output_size: OutputSize,
-    region: Option<ScreencopyRegion>,
+    pub(super) output_id: OutputId,
+    pub(super) overlay_cursor: bool,
+    pub(super) output_size: OutputSize,
+    pub(super) region: Option<ScreencopyRegion>,
 }
 
 impl ScreencopySource {
@@ -57,6 +58,42 @@ pub(crate) struct ScreencopyStreamKey {
     client_id: ClientId,
     output_id: OutputId,
     region: Option<ScreencopyRegion>,
+    /// ext-image-copy-capture session; wlr frames share one stream per
+    /// client, output and region.
+    session: Option<ObjectId>,
+}
+
+/// The protocol object a capture request answers to.
+#[derive(Debug, Clone)]
+pub(super) enum ScreencopyFrame {
+    Wlr(zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1),
+    Ext {
+        frame: ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1,
+        session: ObjectId,
+    },
+}
+
+impl ScreencopyFrame {
+    fn id(&self) -> ObjectId {
+        match self {
+            Self::Wlr(frame) => frame.id(),
+            Self::Ext { frame, .. } => frame.id(),
+        }
+    }
+
+    fn session(&self) -> Option<&ObjectId> {
+        match self {
+            Self::Wlr(_) => None,
+            Self::Ext { session, .. } => Some(session),
+        }
+    }
+
+    fn failed(&self, reason: ext_image_copy_capture_frame_v1::FailureReason) {
+        match self {
+            Self::Wlr(frame) => frame.failed(),
+            Self::Ext { frame, .. } => frame.failed(reason),
+        }
+    }
 }
 
 /// Scene state the last copy taken for a stream was made from.
@@ -75,7 +112,7 @@ pub struct ScreencopyFrameData {
 
 /// Destination buffer of a screencopy request.
 #[derive(Debug)]
-enum ScreencopyTarget {
+pub(super) enum ScreencopyTarget {
     /// Filled on the CPU from a rendered RGBA capture.
     Shm(ShmBufferData),
     /// Filled on the GPU by blitting the composited display frame.
@@ -87,7 +124,7 @@ enum ScreencopyTarget {
 
 #[derive(Debug)]
 pub struct ScreencopyPending {
-    frame: zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+    frame: ScreencopyFrame,
     client_id: ClientId,
     target: ScreencopyTarget,
     source: ScreencopySource,
@@ -127,6 +164,7 @@ impl ScreencopyPending {
             client_id: self.client_id.clone(),
             output_id: self.source.output_id,
             region: self.source.region,
+            session: self.frame.session().cloned(),
         }
     }
 
@@ -152,7 +190,13 @@ impl ScreencopyPending {
     }
 
     pub fn fail(&self) {
-        self.frame.failed();
+        self.frame
+            .failed(ext_image_copy_capture_frame_v1::FailureReason::Unknown);
+    }
+
+    fn fail_stopped(&self) {
+        self.frame
+            .failed(ext_image_copy_capture_frame_v1::FailureReason::Stopped);
     }
 
     /// Report a frame whose pixels the GPU has already written into the
@@ -162,7 +206,7 @@ impl ScreencopyPending {
         debug_assert!(self.is_gpu_copy());
         if let Err(error) = self.send_ready_at(presented_at_ns) {
             eprintln!("screencopy GPU copy timestamp failed: {error}");
-            self.frame.failed();
+            self.fail();
         }
     }
 
@@ -183,12 +227,23 @@ impl ScreencopyPending {
             }
         };
         let (buffer_width, buffer_height) = self.source.buffer_size();
-        self.frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
-        if self.with_damage && self.frame.version() >= FRAME_DAMAGE_SINCE {
-            self.frame.damage(0, 0, buffer_width, buffer_height);
+        match &self.frame {
+            ScreencopyFrame::Wlr(frame) => {
+                frame.flags(zwlr_screencopy_frame_v1::Flags::empty());
+                if self.with_damage && frame.version() >= FRAME_DAMAGE_SINCE {
+                    frame.damage(0, 0, buffer_width, buffer_height);
+                }
+                frame.ready((seconds >> 32) as u32, seconds as u32, nanoseconds);
+            }
+            ScreencopyFrame::Ext { frame, .. } => {
+                // Contents are copied untransformed and always in full.
+                frame.transform(wl_output::Transform::Normal);
+                let clamp = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
+                frame.damage(0, 0, clamp(buffer_width), clamp(buffer_height));
+                frame.presentation_time((seconds >> 32) as u32, seconds as u32, nanoseconds);
+                frame.ready();
+            }
         }
-        self.frame
-            .ready((seconds >> 32) as u32, seconds as u32, nanoseconds);
         Ok(())
     }
 
@@ -200,7 +255,7 @@ impl ScreencopyPending {
         {
             Ok(()) => Ok(()),
             Err(error) => {
-                self.frame.failed();
+                self.fail();
                 Err(error)
             }
         }
@@ -507,7 +562,7 @@ impl CompositorState {
             return;
         };
         let mut pending = ScreencopyPending {
-            frame: resource.clone(),
+            frame: ScreencopyFrame::Wlr(resource.clone()),
             client_id: client.id(),
             target,
             source,
@@ -519,6 +574,48 @@ impl CompositorState {
             .get(&pending.stream_key())
             .copied();
         self.screencopy_pending.push_back(pending);
+    }
+
+    /// Queues an ext-image-copy-capture frame on the shared capture path.
+    pub(super) fn queue_ext_capture(
+        &mut self,
+        frame: ScreencopyFrame,
+        client_id: ClientId,
+        target: ScreencopyTarget,
+        source: ScreencopySource,
+    ) {
+        let mut pending = ScreencopyPending {
+            frame,
+            client_id,
+            target,
+            source,
+            // The first capture of a session is immediate; later ones wait
+            // for damage since the session's previous copy.
+            with_damage: true,
+            baseline: None,
+        };
+        pending.baseline = self
+            .screencopy_baselines
+            .get(&pending.stream_key())
+            .copied();
+        self.screencopy_pending.push_back(pending);
+    }
+
+    pub(super) fn remove_screencopy_frame_id(&mut self, frame: &ObjectId) {
+        self.screencopy_pending
+            .retain(|pending| pending.frame.id() != *frame);
+    }
+
+    pub(super) fn forget_screencopy_session(&mut self, session: &ObjectId) {
+        self.screencopy_baselines
+            .retain(|key, _| key.session.as_ref() != Some(session));
+        let (stopped, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.screencopy_pending)
+            .into_iter()
+            .partition(|pending| pending.frame.session() == Some(session));
+        self.screencopy_pending = kept.into();
+        for pending in stopped {
+            pending.fail_stopped();
+        }
     }
 
     /// Ready wl_shm requests, served by the private re-render capture path.
@@ -578,8 +675,7 @@ impl CompositorState {
         &mut self,
         resource: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
     ) {
-        self.screencopy_pending
-            .retain(|pending| pending.frame.id() != resource.id());
+        self.remove_screencopy_frame_id(&resource.id());
     }
 
     pub(in crate::compositor) fn clear_screencopy_client(&mut self, client_id: &ClientId) {
@@ -587,6 +683,7 @@ impl CompositorState {
             .retain(|pending| pending.client_id != *client_id);
         self.screencopy_baselines
             .retain(|key, _| key.client_id != *client_id);
+        self.clear_ext_capture_client(client_id);
     }
 
     pub(in crate::compositor) fn fail_screencopy_for_output(&mut self, output_id: OutputId) {
@@ -597,8 +694,9 @@ impl CompositorState {
         self.screencopy_baselines
             .retain(|key, _| key.output_id != output_id);
         for pending in failed {
-            pending.fail();
+            pending.fail_stopped();
         }
+        self.stop_ext_capture_sessions_for_output(output_id);
     }
 }
 
@@ -610,6 +708,32 @@ impl OwnCompositorServer {
     pub fn take_ready_gpu_screencopies(&mut self) -> Vec<ScreencopyPending> {
         self.state.take_ready_gpu_screencopies()
     }
+}
+
+/// Capture target for `buffer` when it matches the `width`x`height`
+/// XRGB8888/ARGB8888 constraints; `None` otherwise.
+pub(super) fn capture_target_for_buffer(
+    buffer: &wl_buffer::WlBuffer,
+    width: u32,
+    height: u32,
+) -> Option<ScreencopyTarget> {
+    if let Some(dmabuf) = buffer.data::<DmabufBufferData>() {
+        return screencopy_dmabuf_matches(&dmabuf.handle, width, height).then(|| {
+            ScreencopyTarget::Dmabuf {
+                handle: dmabuf.handle.clone(),
+                identity: dmabuf.identity.clone(),
+            }
+        });
+    }
+    let shm = buffer.data::<ShmBufferData>().cloned()?;
+    let format_ok = matches!(
+        shm.format,
+        WEnum::Value(wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888)
+    );
+    let size_ok = u32::try_from(shm.width).ok() == Some(width)
+        && u32::try_from(shm.height).ok() == Some(height);
+    let stride_ok = i64::from(shm.stride) >= i64::from(width) * 4;
+    (format_ok && size_ok && stride_ok && shm.fits_in_pool()).then_some(ScreencopyTarget::Shm(shm))
 }
 
 fn screencopy_dmabuf_matches(handle: &DmabufBufferHandle, width: u32, height: u32) -> bool {

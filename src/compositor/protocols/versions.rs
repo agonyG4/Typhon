@@ -591,6 +591,8 @@ pub(crate) const WL_SEAT: u32 = 11;
 pub(crate) const EXT_WORKSPACE_MANAGER_V1: u32 = 1;
 pub(crate) const EXT_SESSION_LOCK_MANAGER_V1: u32 = 1;
 pub(crate) const EXT_IDLE_NOTIFIER_V1: u32 = 2;
+pub(crate) const EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1: u32 = 1;
+pub(crate) const EXT_IMAGE_COPY_CAPTURE_MANAGER_V1: u32 = 1;
 pub(crate) const XWAYLAND_SHELL_V1: u32 = crate::xwayland::XWAYLAND_SHELL_V1_VERSION;
 
 pub(crate) const ALL_GLOBALS: &[GlobalAdvertisement] = &[
@@ -674,6 +676,14 @@ pub(crate) const ALL_GLOBALS: &[GlobalAdvertisement] = &[
         EXT_SESSION_LOCK_MANAGER_V1,
     ),
     GlobalAdvertisement::new("ext_idle_notifier_v1", EXT_IDLE_NOTIFIER_V1),
+    GlobalAdvertisement::new(
+        "ext_output_image_capture_source_manager_v1",
+        EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1,
+    ),
+    GlobalAdvertisement::new(
+        "ext_image_copy_capture_manager_v1",
+        EXT_IMAGE_COPY_CAPTURE_MANAGER_V1,
+    ),
     GlobalAdvertisement::new("xwayland_shell_v1", XWAYLAND_SHELL_V1),
 ];
 
