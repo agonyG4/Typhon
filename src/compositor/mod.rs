@@ -123,6 +123,7 @@ mod session_lock;
 mod idle_notify;
 mod image_copy_capture;
 mod ext_foreign_toplevel;
+mod pointer_gestures;
 mod server;
 mod server_backend;
 mod server_error;
@@ -268,7 +269,7 @@ pub use fullscreen::{
 pub use idle::{IdleManager, IdleState};
 pub use input::{
     CursorRevealAuthority, OutputPosition, OutputRect, OutputRegion, PointerAxisComponent,
-    PointerAxisFrame, PointerAxisSource, PointerConstraintBackendId,
+    PointerAxisFrame, PointerAxisSource, PointerConstraintBackendId, PointerGestureEvent,
     PointerConstraintBackendRequest, PointerConstraintMode,
     PointerConstraintRegionResolutionTiming, PointerConstraintTransitionSnapshot,
     PointerMotionSample, PointerRestoreDecision, PointerWarpOrigin, RelativePointerMotion,
@@ -962,6 +963,7 @@ pub struct CompositorState {
     image_copy_capture: image_copy_capture::ImageCopyCaptureState,
     ext_toplevel_lists: Vec<ext_foreign_toplevel::ExtToplevelListBinding>,
     ext_toplevel_identifiers: ext_foreign_toplevel::ExtToplevelIdentifiers,
+    pointer_gestures: pointer_gestures::PointerGestureState,
     dmabuf_gpu_release_leases: HashMap<DmabufGpuReleaseLeaseId, DmabufGpuReleaseLease>,
     buffer_release_metrics: BufferReleaseMetrics,
     shm_buffer_lifetime_metrics: ShmBufferLifetimeMetrics,

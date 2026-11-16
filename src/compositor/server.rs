@@ -2604,6 +2604,11 @@ impl OwnCompositorServer {
         let _ = self.flush_wayland_clients();
     }
 
+    pub fn send_pointer_gesture(&mut self, event: super::PointerGestureEvent) {
+        self.state.send_pointer_gesture(event);
+        let _ = self.flush_wayland_clients();
+    }
+
     pub fn send_pointer_axis_frame(&mut self, frame: PointerAxisFrame) {
         self.state.send_pointer_axis_frame(frame);
         let _ = self.flush_wayland_clients();

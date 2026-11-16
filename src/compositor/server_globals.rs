@@ -69,6 +69,7 @@ pub(super) fn register_minimum_globals(
     crate::compositor::session_lock::register_session_lock_global(display);
     crate::compositor::idle_notify::register_idle_notifier_global(display);
     crate::compositor::image_copy_capture::register_image_copy_capture_globals(display);
+    crate::compositor::pointer_gestures::register_pointer_gestures_global(display);
     display.create_global::<CompositorState, zxdg_output_manager_v1::ZxdgOutputManagerV1, _>(
         versions::ZXDG_OUTPUT_MANAGER_V1,
         (),

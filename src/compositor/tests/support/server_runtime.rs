@@ -585,6 +585,7 @@ pub(in crate::compositor::tests) enum ServerCommand {
     },
     PresentFrame,
     NotifyUserActivity,
+    PointerGesture(crate::compositor::PointerGestureEvent),
     MarkRenderDamagePresented,
     Stop,
 }
@@ -2619,6 +2620,9 @@ pub(in crate::compositor::tests) fn spawn_controllable_test_server(
                     }
                     ServerCommand::NotifyUserActivity => {
                         server.notify_user_activity();
+                    }
+                    ServerCommand::PointerGesture(event) => {
+                        server.send_pointer_gesture(event);
                     }
                     ServerCommand::MarkRenderDamagePresented => {
                         server.mark_render_damage_presented();

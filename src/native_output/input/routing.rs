@@ -1073,6 +1073,8 @@ fn hardware_input_event_from_libinput(
                 vertical: continuous_axis_component(event.has_axis(Axis::Vertical), vertical),
             }))
         }
+        ::input::Event::Gesture(event) => libinput_gesture_event(event)
+            .map(NativeHardwareInputEvent::PointerGesture),
         ::input::Event::Pointer(PointerEvent::ScrollContinuous(event)) => {
             debug_assert!(should_forward_libinput_scroll_event(
                 LibinputScrollEventKind::Continuous
@@ -1092,6 +1094,60 @@ fn hardware_input_event_from_libinput(
         }
         _ => None,
     }
+}
+
+fn libinput_gesture_event(
+    event: ::input::event::GestureEvent,
+) -> Option<oblivion_one::compositor::PointerGestureEvent> {
+    use ::input::event::gesture::{
+        GestureEndEvent, GestureEvent, GestureEventCoordinates, GestureEventTrait,
+        GestureHoldEvent, GesturePinchEvent, GesturePinchEventTrait, GestureSwipeEvent,
+    };
+    use oblivion_one::compositor::PointerGestureEvent;
+    let fingers = |count: i32| u32::try_from(count).unwrap_or(0);
+    Some(match event {
+        GestureEvent::Swipe(GestureSwipeEvent::Begin(event)) => PointerGestureEvent::SwipeBegin {
+            timestamp_usec: event.time_usec(),
+            fingers: fingers(event.finger_count()),
+        },
+        GestureEvent::Swipe(GestureSwipeEvent::Update(event)) => {
+            PointerGestureEvent::SwipeUpdate {
+                timestamp_usec: event.time_usec(),
+                dx: event.dx(),
+                dy: event.dy(),
+            }
+        }
+        GestureEvent::Swipe(GestureSwipeEvent::End(event)) => PointerGestureEvent::SwipeEnd {
+            timestamp_usec: event.time_usec(),
+            cancelled: event.cancelled(),
+        },
+        GestureEvent::Pinch(GesturePinchEvent::Begin(event)) => PointerGestureEvent::PinchBegin {
+            timestamp_usec: event.time_usec(),
+            fingers: fingers(event.finger_count()),
+        },
+        GestureEvent::Pinch(GesturePinchEvent::Update(event)) => {
+            PointerGestureEvent::PinchUpdate {
+                timestamp_usec: event.time_usec(),
+                dx: event.dx(),
+                dy: event.dy(),
+                scale: event.scale(),
+                rotation: event.angle_delta(),
+            }
+        }
+        GestureEvent::Pinch(GesturePinchEvent::End(event)) => PointerGestureEvent::PinchEnd {
+            timestamp_usec: event.time_usec(),
+            cancelled: event.cancelled(),
+        },
+        GestureEvent::Hold(GestureHoldEvent::Begin(event)) => PointerGestureEvent::HoldBegin {
+            timestamp_usec: event.time_usec(),
+            fingers: fingers(event.finger_count()),
+        },
+        GestureEvent::Hold(GestureHoldEvent::End(event)) => PointerGestureEvent::HoldEnd {
+            timestamp_usec: event.time_usec(),
+            cancelled: event.cancelled(),
+        },
+        _ => return None,
+    })
 }
 
 fn libinput_scroll_v120_remainder<'a>(
@@ -1747,6 +1803,9 @@ pub(crate) fn apply_native_input_effect(
     }
     if let Some(frame) = effect.pointer_axis {
         context.server.send_pointer_axis_frame(frame);
+    }
+    for gesture in effect.pointer_gestures {
+        context.server.send_pointer_gesture(gesture);
     }
     for action in effect.window_actions {
         let toggled_special = match action {

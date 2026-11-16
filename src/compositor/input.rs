@@ -381,6 +381,62 @@ pub enum PointerAxisSource {
     Unknown,
 }
 
+/// One touchpad gesture step, forwarded through zwp_pointer_gestures_v1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PointerGestureEvent {
+    SwipeBegin {
+        timestamp_usec: u64,
+        fingers: u32,
+    },
+    SwipeUpdate {
+        timestamp_usec: u64,
+        dx: f64,
+        dy: f64,
+    },
+    SwipeEnd {
+        timestamp_usec: u64,
+        cancelled: bool,
+    },
+    PinchBegin {
+        timestamp_usec: u64,
+        fingers: u32,
+    },
+    PinchUpdate {
+        timestamp_usec: u64,
+        dx: f64,
+        dy: f64,
+        scale: f64,
+        rotation: f64,
+    },
+    PinchEnd {
+        timestamp_usec: u64,
+        cancelled: bool,
+    },
+    HoldBegin {
+        timestamp_usec: u64,
+        fingers: u32,
+    },
+    HoldEnd {
+        timestamp_usec: u64,
+        cancelled: bool,
+    },
+}
+
+impl PointerGestureEvent {
+    pub const fn timestamp_usec(self) -> u64 {
+        match self {
+            Self::SwipeBegin { timestamp_usec, .. }
+            | Self::SwipeUpdate { timestamp_usec, .. }
+            | Self::SwipeEnd { timestamp_usec, .. }
+            | Self::PinchBegin { timestamp_usec, .. }
+            | Self::PinchUpdate { timestamp_usec, .. }
+            | Self::PinchEnd { timestamp_usec, .. }
+            | Self::HoldBegin { timestamp_usec, .. }
+            | Self::HoldEnd { timestamp_usec, .. } => timestamp_usec,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PointerAxisFrame {
     pub timestamp_usec: u64,

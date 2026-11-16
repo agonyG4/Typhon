@@ -241,6 +241,7 @@ pub(crate) enum NativeHardwareInputEvent {
     PointerButton { button: u32, pressed: bool },
     PointerMotion(PointerMotionSample),
     PointerAxis(PointerAxisFrame),
+    PointerGesture(oblivion_one::compositor::PointerGestureEvent),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -302,6 +303,7 @@ impl NativeHardwareInputEvent {
                 pointer_axis_component_has_activity(frame.horizontal)
                     || pointer_axis_component_has_activity(frame.vertical)
             }
+            Self::PointerGesture(_) => true,
         }
     }
 
@@ -314,6 +316,7 @@ impl NativeHardwareInputEvent {
             Self::PointerMotion(sample) => Some(sample.timestamp_usec),
             Self::Keyboard(_) | Self::PointerButton { .. } => None,
             Self::PointerAxis(frame) => Some(frame.timestamp_usec),
+            Self::PointerGesture(event) => Some(event.timestamp_usec()),
         }
     }
 
@@ -385,6 +388,7 @@ pub(crate) struct NativeInputEffect {
     pub(crate) relative_motion: Option<RelativeMotion>,
     pub(crate) pointer_buttons: Vec<NativePointerButtonEvent>,
     pub(crate) pointer_axis: Option<PointerAxisFrame>,
+    pub(crate) pointer_gestures: Vec<oblivion_one::compositor::PointerGestureEvent>,
     pub(crate) window_actions: Vec<NativeWindowAction>,
     pub(crate) binding_action_invocations: BindingActionInvocations,
     pub(crate) launch_command: Option<Vec<String>>,
@@ -467,6 +471,7 @@ impl NativeInputEffect {
         if other.pointer_axis.is_some() {
             self.pointer_axis = other.pointer_axis;
         }
+        self.pointer_gestures.append(&mut other.pointer_gestures);
         self.window_actions.append(&mut other.window_actions);
         self.binding_action_invocations
             .append(&mut other.binding_action_invocations);

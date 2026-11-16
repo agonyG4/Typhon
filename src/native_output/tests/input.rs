@@ -4776,3 +4776,30 @@ fn head_view_reports_the_cursor_only_on_the_output_under_it() {
     assert_eq!(input.cursor_position(), (2000, 40));
     assert!(!input.cursor_on_output());
 }
+
+#[test]
+fn native_touchpad_gestures_are_forwarded_in_order_and_count_as_activity() {
+    use oblivion_one::compositor::PointerGestureEvent;
+    let mut input = NativeInputState::new(320, 200);
+    let begin = PointerGestureEvent::SwipeBegin {
+        timestamp_usec: 10,
+        fingers: 3,
+    };
+    let update = PointerGestureEvent::SwipeUpdate {
+        timestamp_usec: 20,
+        dx: 1.0,
+        dy: 2.0,
+    };
+    assert!(NativeHardwareInputEvent::PointerGesture(begin).is_meaningful_user_activity());
+    assert_eq!(
+        NativeHardwareInputEvent::PointerGesture(update).timestamp_usec(),
+        Some(20)
+    );
+
+    let mut effect =
+        input.handle_hardware_input_event(NativeHardwareInputEvent::PointerGesture(begin));
+    effect.append(input.handle_hardware_input_event(NativeHardwareInputEvent::PointerGesture(update)));
+
+    assert_eq!(effect.pointer_gestures, vec![begin, update]);
+    assert!(!effect.requires_frame_repaint(NativeCursorRenderMode::Hardware));
+}

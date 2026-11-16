@@ -319,7 +319,8 @@ impl NativeInputState {
                 });
             }
             NativeHardwareInputEvent::PointerMotion(_)
-            | NativeHardwareInputEvent::PointerAxis(_) => {}
+            | NativeHardwareInputEvent::PointerAxis(_)
+            | NativeHardwareInputEvent::PointerGesture(_) => {}
         }
     }
 
@@ -419,6 +420,10 @@ impl NativeInputState {
             }
             NativeHardwareInputEvent::PointerMotion(sample) => self.handle_pointer_motion(sample),
             NativeHardwareInputEvent::PointerAxis(frame) => self.handle_pointer_axis_frame(frame),
+            NativeHardwareInputEvent::PointerGesture(event) => NativeInputEffect {
+                pointer_gestures: vec![event],
+                ..Default::default()
+            },
         }
     }
 

@@ -594,6 +594,7 @@ pub(crate) const EXT_IDLE_NOTIFIER_V1: u32 = 2;
 pub(crate) const EXT_OUTPUT_IMAGE_CAPTURE_SOURCE_MANAGER_V1: u32 = 1;
 pub(crate) const EXT_IMAGE_COPY_CAPTURE_MANAGER_V1: u32 = 1;
 pub(crate) const EXT_FOREIGN_TOPLEVEL_LIST_V1: u32 = 1;
+pub(crate) const ZWP_POINTER_GESTURES_V1: u32 = 3;
 pub(crate) const EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1: u32 = 1;
 pub(crate) const XWAYLAND_SHELL_V1: u32 = crate::xwayland::XWAYLAND_SHELL_V1_VERSION;
 
@@ -687,6 +688,7 @@ pub(crate) const ALL_GLOBALS: &[GlobalAdvertisement] = &[
         EXT_IMAGE_COPY_CAPTURE_MANAGER_V1,
     ),
     GlobalAdvertisement::new("ext_foreign_toplevel_list_v1", EXT_FOREIGN_TOPLEVEL_LIST_V1),
+    GlobalAdvertisement::new("zwp_pointer_gestures_v1", ZWP_POINTER_GESTURES_V1),
     GlobalAdvertisement::new(
         "ext_foreign_toplevel_image_capture_source_manager_v1",
         EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1,

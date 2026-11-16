@@ -155,6 +155,7 @@ The target contract is:
 | `ext_output_image_capture_source_manager_v1` | 1 | always |
 | `ext_image_copy_capture_manager_v1` | 1 | always |
 | `ext_foreign_toplevel_list_v1` | 1 | always |
+| `zwp_pointer_gestures_v1` | 3 | always |
 | `ext_foreign_toplevel_image_capture_source_manager_v1` | 1 | always |
 | `zxdg_decoration_manager_v1` | 2 | always |
 | `xdg_activation_v1` | 1 | always |
@@ -291,6 +292,11 @@ their existing versions.
   (same set as `zwlr_foreign_toplevel_manager_v1`): title, app_id and an
   identifier that is unique per toplevel, shared by all clients and never
   reused. A destroyed handle is never re-announced to its client.
+- `zwp_pointer_gestures_v1` v3 forwards libinput touchpad swipe, pinch and
+  hold gestures to the client under the pointer (or the locked/implicit-grab
+  surface, as for `wl_pointer.axis`). The recipients are fixed at `begin`, so
+  a gesture ends on the surface where it began; gestures are dropped during
+  drag-and-drop.
 - The compositor keeps default buffer scale 1 and normal transform until it
   has a preference to announce. A non-default single-output scale is announced
   with `wl_surface.preferred_buffer_scale` only once per resource generation
