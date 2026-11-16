@@ -20,6 +20,7 @@ pub enum FullscreenAboveFullscreenReason {
     ApplicationAbove,
     LayerOverlay,
     DragIcon,
+    InputPopup,
 }
 
 impl FullscreenAboveFullscreenReason {
@@ -29,7 +30,7 @@ impl FullscreenAboveFullscreenReason {
     pub const fn is_secondary_work(self) -> bool {
         matches!(
             self,
-            Self::ApplicationNotification | Self::LayerOverlay | Self::DragIcon
+            Self::ApplicationNotification | Self::LayerOverlay | Self::DragIcon | Self::InputPopup
         )
     }
 
@@ -41,6 +42,7 @@ impl FullscreenAboveFullscreenReason {
             Self::ApplicationAbove => "application_above",
             Self::LayerOverlay => "layer_overlay",
             Self::DragIcon => "drag_icon",
+            Self::InputPopup => "input_popup",
         }
     }
 }

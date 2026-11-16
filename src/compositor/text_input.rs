@@ -11,8 +11,10 @@
 //!   on-screen keyboard) delivered to the focused client, bypassing the grab
 //!   so forwarded keys do not loop back into the input method.
 //!
-//! Input popup surfaces are accepted and told where the cursor is, but are
-//! not drawn yet.
+//! Input popup surfaces (the candidate window) get the `input_popup` role and
+//! are drawn below the active text input's cursor rectangle, above every
+//! window and shell layer but below the session lock, while a text input is
+//! active. They take no pointer input.
 
 use std::collections::HashSet;
 use std::os::fd::AsFd;
@@ -96,8 +98,56 @@ struct InputMethodRecord {
     resource: zwp_input_method_v2::ZwpInputMethodV2,
     pending: InputMethodPending,
     grab: Option<KeyboardGrab>,
-    popups: Vec<zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2>,
+    popups: Vec<InputPopupRecord>,
 }
+
+#[derive(Debug)]
+struct InputPopupRecord {
+    resource: zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
+    surface_id: u32,
+}
+
+/// Where an input popup goes: its root position and the text cursor
+/// rectangle relative to the popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::compositor) struct InputPopupPlacement {
+    pub(in crate::compositor) x: i32,
+    pub(in crate::compositor) y: i32,
+    pub(in crate::compositor) cursor: CursorRectangle,
+}
+
+/// Below the cursor, flipped above it when it would leave the output, and
+/// shifted horizontally to stay inside.
+pub(in crate::compositor) fn place_input_popup(
+    cursor: CursorRectangle,
+    popup_size: Option<(i32, i32)>,
+    output: Option<(i32, i32, i32, i32)>,
+) -> InputPopupPlacement {
+    let (cursor_x, cursor_y, cursor_width, cursor_height) = cursor;
+    let mut x = cursor_x;
+    let mut y = cursor_y.saturating_add(cursor_height);
+    if let (Some((width, height)), Some((out_x, out_y, out_width, out_height))) =
+        (popup_size, output)
+    {
+        let out_right = out_x.saturating_add(out_width);
+        let out_bottom = out_y.saturating_add(out_height);
+        if y.saturating_add(height) > out_bottom && cursor_y.saturating_sub(height) >= out_y {
+            y = cursor_y.saturating_sub(height);
+        }
+        x = x.min(out_right.saturating_sub(width)).max(out_x);
+    }
+    InputPopupPlacement {
+        x,
+        y,
+        cursor: (
+            cursor_x.saturating_sub(x),
+            cursor_y.saturating_sub(y),
+            cursor_width,
+            cursor_height,
+        ),
+    }
+}
+
 
 #[derive(Debug, Default)]
 pub(super) struct TextInputRuntime {
@@ -284,11 +334,7 @@ impl CompositorState {
         resource.text_change_cause(state.change_cause);
         resource.content_type(state.content_hint, state.content_purpose);
         resource.done();
-        if let Some((x, y, width, height)) = state.cursor_rectangle {
-            for popup in input_method.popups.iter().filter(|popup| popup.is_alive()) {
-                popup.text_input_rectangle(x, y, width, height);
-            }
-        }
+        self.refresh_input_popups();
     }
 
     fn input_method_deactivate(&mut self) {
@@ -296,6 +342,151 @@ impl CompositorState {
             input_method.resource.deactivate();
             input_method.resource.done();
         }
+        self.refresh_input_popups();
+    }
+
+    /// Whether an input popup surface is shown right now.
+    pub(in crate::compositor) fn input_popup_visible(&self, surface_id: u32) -> bool {
+        self.text_input.active.is_some()
+            && self.text_input.input_method().is_some_and(|input_method| {
+                input_method
+                    .popups
+                    .iter()
+                    .any(|popup| popup.surface_id == surface_id && popup.resource.is_alive())
+            })
+    }
+
+    /// Input popup surfaces shown right now.
+    pub(in crate::compositor) fn visible_input_popup_surface_ids(&self) -> Vec<u32> {
+        if self.text_input.active.is_none() {
+            return Vec::new();
+        }
+        self.text_input
+            .input_method()
+            .map(|input_method| {
+                input_method
+                    .popups
+                    .iter()
+                    .filter(|popup| popup.resource.is_alive())
+                    .map(|popup| popup.surface_id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Global cursor rectangle of the active text input.
+    fn active_text_cursor_global(&self) -> Option<CursorRectangle> {
+        let active = self.text_input.active.as_ref()?;
+        let record = self
+            .text_input
+            .text_inputs
+            .iter()
+            .find(|record| record.resource.id() == *active)?;
+        let surface_id = compositor_surface_id(record.entered.as_ref()?);
+        let index = self
+            .active_scene_surfaces()
+            .iter()
+            .position(|surface| surface.surface_id == surface_id)?;
+        let (origin_x, origin_y) = *self.active_scene_surface_origins().get(index)?;
+        let (x, y, width, height) = record.state.cursor_rectangle.unwrap_or((0, 0, 0, 0));
+        Some((
+            origin_x.saturating_add(x),
+            origin_y.saturating_add(y),
+            width,
+            height,
+        ))
+    }
+
+    fn logical_output_rect_containing(&self, x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
+        let rects = self.logical_outputs.values().map(|output| {
+            let (width, height) = output.logical_size();
+            (output.position.0, output.position.1, width, height)
+        });
+        let mut fallback = None;
+        for rect @ (out_x, out_y, width, height) in rects {
+            if x >= out_x && y >= out_y && x < out_x + width && y < out_y + height {
+                return Some(rect);
+            }
+            fallback.get_or_insert(rect);
+        }
+        fallback
+    }
+
+    /// Show, move or hide every input popup to match the active text input.
+    pub(in crate::compositor) fn refresh_input_popups(&mut self) {
+        let surface_ids: Vec<(u32, zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2)> = self
+            .text_input
+            .input_method
+            .as_mut()
+            .map(|input_method| {
+                input_method
+                    .popups
+                    .retain(|popup| popup.resource.is_alive());
+                input_method
+                    .popups
+                    .iter()
+                    .map(|popup| (popup.surface_id, popup.resource.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cursor = self.active_text_cursor_global();
+        for (surface_id, resource) in surface_ids {
+            match cursor.filter(|_| self.input_popup_visible(surface_id)) {
+                Some(cursor) => self.show_input_popup(surface_id, &resource, cursor),
+                None => {
+                    self.hide_renderable_surface_subtree(surface_id);
+                }
+            }
+        }
+    }
+
+    fn show_input_popup(
+        &mut self,
+        surface_id: u32,
+        resource: &zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
+        cursor: CursorRectangle,
+    ) {
+        let popup_size = self.renderable_surface_index(surface_id).map(|index| {
+            let surface = &self.renderable_surfaces[index];
+            (surface.width as i32, surface.height as i32)
+        });
+        let output = self.logical_output_rect_containing(cursor.0, cursor.1);
+        let placement = place_input_popup(cursor, popup_size, output);
+        self.set_surface_placement_with_cause(
+            surface_id,
+            SurfacePlacement::absolute_root_at(placement.x, placement.y),
+            RenderGenerationCause::SurfacePlacement,
+        );
+        let (x, y, width, height) = placement.cursor;
+        resource.text_input_rectangle(x, y, width, height);
+        if popup_size.is_none() {
+            self.adopt_current_surface_content_for_role(surface_id);
+        }
+    }
+
+    /// After a popup buffer is published its size is known: place it again
+    /// so it stays on the output.
+    pub(in crate::compositor) fn input_popup_committed(&mut self, surface_id: u32) {
+        let Some(resource) = self.text_input.input_method().and_then(|input_method| {
+            input_method
+                .popups
+                .iter()
+                .find(|popup| popup.surface_id == surface_id)
+                .map(|popup| popup.resource.clone())
+        }) else {
+            return;
+        };
+        if let Some(cursor) = self
+            .active_text_cursor_global()
+            .filter(|_| self.input_popup_visible(surface_id))
+        {
+            self.show_input_popup(surface_id, &resource, cursor);
+        }
+    }
+
+    fn retire_input_popup(&mut self, surface_id: u32) {
+        self.hide_renderable_surface_subtree(surface_id);
+        self.deactivate_role_instance(surface_id);
     }
 
     fn input_method_commit(&mut self) {
@@ -328,8 +519,11 @@ impl CompositorState {
             .input_method
             .as_ref()
             .is_some_and(|input_method| input_method.resource.id() == *id)
+            && let Some(input_method) = self.text_input.input_method.take()
         {
-            self.text_input.input_method = None;
+            for popup in input_method.popups {
+                self.retire_input_popup(popup.surface_id);
+            }
         }
     }
 
@@ -609,21 +803,29 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for CompositorState {
     ) {
         let primary = state.text_input.is_primary_input_method(resource);
         match request {
-            zwp_input_method_v2::Request::GetInputPopupSurface { id, surface: _ } => {
+            zwp_input_method_v2::Request::GetInputPopupSurface { id, surface } => {
                 let popup = data_init.init(id, ());
+                let surface_id = compositor_surface_id(&surface);
+                if state
+                    .assign_surface_role(surface_id, SurfaceRole::InputPopup)
+                    .is_err()
+                {
+                    resource.post_error(0u32, "input popup surface already has a role");
+                    return;
+                }
                 if !primary {
                     return;
                 }
-                if let Some((x, y, width, height)) = state
-                    .active_text_field_state()
-                    .and_then(|field| field.cursor_rectangle)
-                {
-                    popup.text_input_rectangle(x, y, width, height);
-                }
                 if let Some(input_method) = state.text_input.input_method.as_mut() {
-                    input_method.popups.retain(Resource::is_alive);
-                    input_method.popups.push(popup);
+                    input_method
+                        .popups
+                        .retain(|popup| popup.resource.is_alive());
+                    input_method.popups.push(InputPopupRecord {
+                        resource: popup,
+                        surface_id,
+                    });
                 }
+                state.refresh_input_popups();
             }
             zwp_input_method_v2::Request::GrabKeyboard { keyboard } => {
                 let grab = data_init.init(keyboard, ());
@@ -703,11 +905,33 @@ impl Dispatch<zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2, ()> for Compos
         _data_init: &mut DataInit<'_, Self>,
     ) {
         // Destroy is the only request.
-        if let Some(input_method) = state.text_input.input_method.as_mut() {
-            input_method
-                .popups
-                .retain(|popup| popup.id() != resource.id());
-        }
+        state.remove_input_popup(&resource.id());
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: ClientId,
+        resource: &zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
+        _data: &(),
+    ) {
+        state.remove_input_popup(&resource.id());
+    }
+}
+
+impl CompositorState {
+    fn remove_input_popup(&mut self, id: &ObjectId) {
+        let Some(input_method) = self.text_input.input_method.as_mut() else {
+            return;
+        };
+        let Some(index) = input_method
+            .popups
+            .iter()
+            .position(|popup| popup.resource.id() == *id)
+        else {
+            return;
+        };
+        let popup = input_method.popups.remove(index);
+        self.retire_input_popup(popup.surface_id);
     }
 }
 

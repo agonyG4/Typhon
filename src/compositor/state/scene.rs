@@ -184,6 +184,7 @@ fn scene_role_for_permanent(permanent: PermanentSurfaceRole) -> SceneRole {
         PermanentSurfaceRole::Subsurface => SceneRole::Subsurface,
         PermanentSurfaceRole::Cursor => SceneRole::CursorSurface,
         PermanentSurfaceRole::DragIcon => SceneRole::DragIcon,
+        PermanentSurfaceRole::InputPopup => SceneRole::InputPopup,
     }
 }
 
@@ -193,7 +194,11 @@ fn scene_domain_for_surface(
     permanent: Option<PermanentSurfaceRole>,
 ) -> SceneDomainAssignment {
     match permanent {
-        Some(PermanentSurfaceRole::Cursor | PermanentSurfaceRole::DragIcon) => {
+        Some(
+            PermanentSurfaceRole::Cursor
+            | PermanentSurfaceRole::DragIcon
+            | PermanentSurfaceRole::InputPopup,
+        ) => {
             SceneDomainAssignment::Explicit(SceneDomain::Input)
         }
         Some(PermanentSurfaceRole::LayerSurface) => {
@@ -246,6 +251,7 @@ fn scene_parent_for_surface(
         Some(LiveRoleInstance::LayerSurface)
         | Some(LiveRoleInstance::Cursor)
         | Some(LiveRoleInstance::DragIcon)
+        | Some(LiveRoleInstance::InputPopup)
         | None => None,
     }
 }

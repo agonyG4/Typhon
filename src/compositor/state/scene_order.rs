@@ -278,8 +278,12 @@ impl CompositorState {
         root_id: u32,
         original_position: usize,
     ) -> (u8, u8, u64, usize) {
-        if self.surface_role(root_id) == SurfaceRole::DragIcon {
-            return (SCENE_BAND_DRAG_ICON, 0, 0, original_position);
+        match self.surface_role(root_id) {
+            // Input popups sit with drag icons: above overlays, below the
+            // session lock; a drag icon stays on top.
+            SurfaceRole::InputPopup => return (SCENE_BAND_DRAG_ICON, 0, 0, original_position),
+            SurfaceRole::DragIcon => return (SCENE_BAND_DRAG_ICON, 1, 0, original_position),
+            _ => {}
         }
 
         if let Some(role) = self.layer_surfaces.get(&root_id) {

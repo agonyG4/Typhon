@@ -124,7 +124,7 @@ mod idle_notify;
 mod image_copy_capture;
 mod ext_foreign_toplevel;
 mod pointer_gestures;
-mod text_input;
+pub(in crate::compositor) mod text_input;
 mod server;
 mod server_backend;
 mod server_error;

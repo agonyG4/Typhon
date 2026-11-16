@@ -913,7 +913,10 @@ impl CompositorState {
                 if candidate.surface_id == surface_id {
                     return Err(PointerCertificateRejection::Unprovable);
                 }
-                if self.surface_role(candidate.surface_id) == SurfaceRole::DragIcon {
+                if matches!(
+                    self.surface_role(candidate.surface_id),
+                    SurfaceRole::DragIcon | SurfaceRole::InputPopup
+                ) {
                     continue;
                 }
                 if self.surface_resource_by_id(candidate.surface_id).is_none() {
@@ -1359,7 +1362,10 @@ impl CompositorState {
         surface_x: f64,
         surface_y: f64,
     ) -> bool {
-        if self.surface_role(surface.surface_id) == SurfaceRole::DragIcon {
+        if matches!(
+            self.surface_role(surface.surface_id),
+            SurfaceRole::DragIcon | SurfaceRole::InputPopup
+        ) {
             return false;
         }
 

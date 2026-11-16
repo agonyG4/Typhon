@@ -1095,7 +1095,19 @@ impl CompositorState {
                     source,
                     window_geometry,
                 ),
-            SurfaceRole::Unassigned | SurfaceRole::DragIcon => (
+            SurfaceRole::InputPopup if self.input_popup_visible(surface_id) => {
+                let result = self.commit_publishable_surface_buffer(
+                    surface_id,
+                    pending,
+                    damage,
+                    frame_callbacks,
+                    source,
+                    window_geometry,
+                );
+                self.input_popup_committed(surface_id);
+                result
+            }
+            SurfaceRole::Unassigned | SurfaceRole::DragIcon | SurfaceRole::InputPopup => (
                 true,
                 self.commit_unassigned_surface_buffer(surface_id, pending, frame_callbacks, source),
             ),

@@ -308,7 +308,11 @@ their existing versions.
   `unavailable`. Its commit applies to the active text input (the commit
   serial is not checked). The keyboard grab receives presses only while a
   text input is active, and a release always follows its press. Input popup
-  surfaces receive `text_input_rectangle` but are not drawn yet.
+  surfaces take the `input_popup` role and are drawn while a text input is
+  active, below its cursor rectangle (flipped above it and shifted to stay
+  on the output), above windows and shell layers but below the session lock
+  and drag icons. They take no pointer input; `text_input_rectangle` gives
+  the cursor rectangle relative to the popup.
 - `zwp_virtual_keyboard_manager_v1` keys go to the focused client with the
   seat keymap, bypassing the input-method grab; the client keymap is not
   applied and the `modifiers` request is ignored (modifiers follow the

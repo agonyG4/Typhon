@@ -10,6 +10,7 @@ use wayland_protocols::wp::text_input::zv3::client::{
 use wayland_protocols_misc::zwp_input_method_v2::client::{
     zwp_input_method_keyboard_grab_v2 as client_grab,
     zwp_input_method_manager_v2 as client_im_manager, zwp_input_method_v2 as client_im,
+    zwp_input_popup_surface_v2 as client_popup,
 };
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1 as client_vk_manager, zwp_virtual_keyboard_v1 as client_vk,
@@ -32,6 +33,7 @@ enum Seen {
     Unavailable,
     GrabKeymap,
     GrabKey(u32, bool),
+    PopupRectangle(i32, i32, i32, i32),
 }
 
 type Log = Arc<Mutex<Vec<Seen>>>;
@@ -425,4 +427,117 @@ fn virtual_keyboard_key_before_keymap_is_a_protocol_error() {
     im.peer.connection.flush().unwrap();
     assert!(im.peer.queue.roundtrip(&mut im.peer.state).is_err());
     let _ = stop_controllable_test_server(commands, server_thread);
+}
+
+impl Dispatch<client_popup::ZwpInputPopupSurfaceV2, Log> for RegistryTestState {
+    fn event(
+        _: &mut Self,
+        _: &client_popup::ZwpInputPopupSurfaceV2,
+        event: client_popup::Event,
+        log: &Log,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let client_popup::Event::TextInputRectangle {
+            x,
+            y,
+            width,
+            height,
+        } = event
+        {
+            push(log, Seen::PopupRectangle(x, y, width, height));
+        }
+    }
+}
+
+/// Origin of the renderable surface of the given logical size; surfaces of
+/// different clients can share a protocol id, so tests match by size.
+fn origin_of_size(commands: &Sender<ServerCommand>, size: (u32, u32)) -> Option<(i32, i32)> {
+    capture_renderable_surface_snapshot(commands)
+        .into_iter()
+        .find(|surface| (surface.width, surface.height) == size)
+        .map(|surface| (surface.origin_x, surface.origin_y))
+}
+
+#[test]
+fn input_popup_is_drawn_below_the_text_cursor_only_while_active() {
+    let (commands, server_thread, socket_path) = spawn_server();
+    let mut field = TextField::connect(&socket_path, &commands);
+    let field_origin = origin_of_size(&commands, (32, 32)).expect("field is visible");
+
+    let (mut im, globals) = connect(&socket_path);
+    let qh = im.queue.handle();
+    let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+    let shm: client_wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+    let seat: client_wl_seat::WlSeat = globals.bind(&qh, 1..=7, ()).unwrap();
+    let manager: client_im_manager::ZwpInputMethodManagerV2 =
+        globals.bind(&qh, 1..=1, ()).unwrap();
+    let input_method = manager.get_input_method(&seat, &qh, Log::default());
+    let popup_log = Log::default();
+    let surface = compositor.create_surface(&qh, ());
+    let popup = input_method.get_input_popup_surface(&surface, &qh, popup_log.clone());
+    // Committed before any text input is active: kept, not drawn.
+    commit_test_buffered_surface(&surface, &shm, &qh, 40, 20).unwrap();
+    im.sync();
+    wait_for_server_commands(&commands);
+    assert_eq!(origin_of_size(&commands, (40, 20)), None);
+
+    field.text_input.enable();
+    field.text_input.set_cursor_rectangle(10, 5, 2, 16);
+    field.text_input.commit();
+    field.peer.sync();
+    wait_for_server_commands(&commands);
+    im.sync();
+    assert_eq!(
+        origin_of_size(&commands, (40, 20)),
+        Some((field_origin.0 + 10, field_origin.1 + 21))
+    );
+    assert_eq!(
+        popup_log.lock().unwrap().last(),
+        Some(&Seen::PopupRectangle(0, -16, 2, 16))
+    );
+
+    // The cursor moves: the popup follows; a new buffer keeps its place.
+    field.text_input.set_cursor_rectangle(30, 5, 2, 16);
+    field.text_input.commit();
+    field.peer.sync();
+    commit_test_buffered_surface(&surface, &shm, &qh, 60, 20).unwrap();
+    im.sync();
+    wait_for_server_commands(&commands);
+    assert_eq!(
+        origin_of_size(&commands, (60, 20)),
+        Some((field_origin.0 + 30, field_origin.1 + 21))
+    );
+
+    field.text_input.disable();
+    field.text_input.commit();
+    field.peer.sync();
+    wait_for_server_commands(&commands);
+    im.sync();
+    assert_eq!(origin_of_size(&commands, (60, 20)), None);
+
+    drop((popup, input_method, manager, seat, shm, compositor, surface));
+    let server = stop_controllable_test_server(commands, server_thread);
+    assert_eq!(server.state.compliance_metrics.protocol_errors_total, 0);
+}
+
+#[test]
+fn input_popup_flips_above_and_shifts_inside_the_output() {
+    use crate::compositor::text_input::place_input_popup;
+    let output = Some((0, 0, 1920, 1080));
+    // Room below: placed under the cursor.
+    let below = place_input_popup((100, 100, 2, 20), Some((200, 50)), output);
+    assert_eq!((below.x, below.y), (100, 120));
+    assert_eq!(below.cursor, (0, -20, 2, 20));
+    // No room below: flipped above.
+    let above = place_input_popup((100, 1050, 2, 20), Some((200, 50)), output);
+    assert_eq!((above.x, above.y), (100, 1000));
+    assert_eq!(above.cursor, (0, 50, 2, 20));
+    // Past the right edge: shifted left.
+    let shifted = place_input_popup((1900, 100, 2, 20), Some((200, 50)), output);
+    assert_eq!((shifted.x, shifted.y), (1720, 120));
+    assert_eq!(shifted.cursor, (180, -20, 2, 20));
+    // Size unknown: plain placement.
+    let unknown = place_input_popup((1900, 1070, 2, 20), None, output);
+    assert_eq!((unknown.x, unknown.y), (1900, 1090));
 }

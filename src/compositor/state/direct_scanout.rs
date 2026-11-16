@@ -321,12 +321,14 @@ impl CompositorState {
         );
         let active_drag_icon_visible = self
             .active_drag_icon_surface_id()
-            .and_then(|surface_id| {
+            .into_iter()
+            .chain(self.visible_input_popup_surface_ids())
+            .filter_map(|surface_id| {
                 scene
                     .surface_index(surface_id)
                     .and_then(|index| render_targets.get(index))
             })
-            .is_some_and(|target| target.intersects(output_rect));
+            .any(|target| target.intersects(output_rect));
         if self.lifecycle_animation_has_pending_visible() {
             blockers.push(DirectScanoutSceneRejection::LifecycleAnimation);
         }

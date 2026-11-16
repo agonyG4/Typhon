@@ -25,6 +25,7 @@ pub(crate) enum SceneRole {
     LayerSurface,
     CursorSurface,
     DragIcon,
+    InputPopup,
     ServerDecoration,
 }
 

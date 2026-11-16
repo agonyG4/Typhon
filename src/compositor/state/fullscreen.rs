@@ -737,6 +737,11 @@ impl CompositorState {
                 FullscreenAboveFullscreenReason::DragIcon,
             );
         }
+        if self.surface_role(root_surface_id) == SurfaceRole::InputPopup {
+            return FullscreenRootClassification::AllowedAboveFullscreen(
+                FullscreenAboveFullscreenReason::InputPopup,
+            );
+        }
         if let Some(role) = self.layer_surfaces.get(&root_surface_id) {
             return match role.committed.layer {
                 Layer::Overlay | Layer::SessionLock => {

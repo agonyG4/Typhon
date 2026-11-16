@@ -16,6 +16,7 @@ pub(in crate::compositor) enum PermanentSurfaceRole {
     Subsurface,
     Cursor,
     DragIcon,
+    InputPopup,
     Xwayland,
 }
 
@@ -28,6 +29,7 @@ impl PermanentSurfaceRole {
             Self::Subsurface => "subsurface",
             Self::Cursor => "cursor",
             Self::DragIcon => "drag_icon",
+            Self::InputPopup => "input_popup",
             Self::Xwayland => "xwayland",
         }
     }
@@ -41,13 +43,14 @@ pub(in crate::compositor) enum LiveRoleInstance {
     Subsurface { parent_id: u32 },
     Cursor,
     DragIcon,
+    InputPopup,
     Xwayland,
 }
 
 impl LiveRoleInstance {
     const fn requires_defunct_role_object_before_surface(&self) -> bool {
         match self {
-            Self::Cursor | Self::DragIcon => false,
+            Self::Cursor | Self::DragIcon | Self::InputPopup => false,
             Self::XdgToplevel
             | Self::XdgPopup
             | Self::LayerSurface
@@ -132,6 +135,7 @@ fn validate_xdg_association_reservation(
                 PermanentSurfaceRole::Subsurface => SurfaceRole::Subsurface { parent_id: 0 },
                 PermanentSurfaceRole::Cursor => SurfaceRole::Cursor,
                 PermanentSurfaceRole::DragIcon => SurfaceRole::DragIcon,
+                PermanentSurfaceRole::InputPopup => SurfaceRole::InputPopup,
                 PermanentSurfaceRole::Xwayland => SurfaceRole::Xwayland,
             },
             requested: SurfaceRole::XdgToplevel,
@@ -172,6 +176,7 @@ fn activate_role_instance(
         SurfaceRole::Subsurface { parent_id } => LiveRoleInstance::Subsurface { parent_id },
         SurfaceRole::Cursor => LiveRoleInstance::Cursor,
         SurfaceRole::DragIcon => LiveRoleInstance::DragIcon,
+        SurfaceRole::InputPopup => LiveRoleInstance::InputPopup,
         SurfaceRole::Xwayland => LiveRoleInstance::Xwayland,
         SurfaceRole::Unassigned => unreachable!(),
     });
@@ -187,6 +192,7 @@ pub(in crate::compositor) enum SurfaceRole {
     Subsurface { parent_id: u32 },
     Cursor,
     DragIcon,
+    InputPopup,
     Xwayland,
 }
 
@@ -200,6 +206,7 @@ impl SurfaceRole {
             Self::Subsurface { .. } => "subsurface",
             Self::Cursor => "cursor",
             Self::DragIcon => "drag_icon",
+            Self::InputPopup => "input_popup",
             Self::Xwayland => "xwayland",
         }
     }
@@ -213,6 +220,7 @@ impl SurfaceRole {
             Self::Subsurface { .. } => Some(PermanentSurfaceRole::Subsurface),
             Self::Cursor => Some(PermanentSurfaceRole::Cursor),
             Self::DragIcon => Some(PermanentSurfaceRole::DragIcon),
+            Self::InputPopup => Some(PermanentSurfaceRole::InputPopup),
             Self::Xwayland => Some(PermanentSurfaceRole::Xwayland),
         }
     }
@@ -227,6 +235,7 @@ impl LiveRoleInstance {
             Self::Subsurface { parent_id } => SurfaceRole::Subsurface { parent_id },
             Self::Cursor => SurfaceRole::Cursor,
             Self::DragIcon => SurfaceRole::DragIcon,
+            Self::InputPopup => SurfaceRole::InputPopup,
             Self::Xwayland => SurfaceRole::Xwayland,
         }
     }
@@ -842,6 +851,7 @@ impl CompositorState {
             },
             Some(PermanentSurfaceRole::Cursor) => SurfaceRole::Cursor,
             Some(PermanentSurfaceRole::DragIcon) => SurfaceRole::DragIcon,
+            Some(PermanentSurfaceRole::InputPopup) => SurfaceRole::InputPopup,
             Some(PermanentSurfaceRole::Xwayland) => SurfaceRole::Xwayland,
             None => SurfaceRole::Unassigned,
         }
