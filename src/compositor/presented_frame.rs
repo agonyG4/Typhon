@@ -41,13 +41,44 @@ impl PresentedCanonicalSceneSnapshot {
         presentation_keys: &[Option<SurfacePresentationKey>],
         visual_root_surface_ids: &[u32],
     ) -> Option<Self> {
+        Self::try_capture(
+            output_id,
+            render_generation,
+            effect_identity_signature,
+            surfaces,
+            scene_node_ids,
+            presentation_owner_root_surface_ids,
+            presentation_keys,
+            visual_root_surface_ids,
+        )
+        .ok()
+    }
+
+    /// Like [`Self::capture`], naming why the evidence could not be built.
+    #[doc(hidden)]
+    pub fn try_capture(
+        output_id: OutputId,
+        render_generation: u64,
+        effect_identity_signature: u64,
+        surfaces: &[RenderableSurface],
+        scene_node_ids: &[SceneNodeId],
+        presentation_owner_root_surface_ids: &[u32],
+        presentation_keys: &[Option<SurfacePresentationKey>],
+        visual_root_surface_ids: &[u32],
+    ) -> Result<Self, String> {
         let len = surfaces.len();
         if scene_node_ids.len() != len
             || presentation_owner_root_surface_ids.len() != len
             || presentation_keys.len() != len
             || visual_root_surface_ids.len() != len
         {
-            return None;
+            return Err(format!(
+                "length_mismatch surfaces={len} nodes={} owners={} keys={} visual_roots={}",
+                scene_node_ids.len(),
+                presentation_owner_root_surface_ids.len(),
+                presentation_keys.len(),
+                visual_root_surface_ids.len(),
+            ));
         }
 
         let mut seen_surface_ids = HashSet::with_capacity(len);
@@ -60,10 +91,17 @@ impl PresentedCanonicalSceneSnapshot {
                 .zip(presentation_keys.iter().copied())
                 .zip(visual_root_surface_ids.iter().copied())
         {
-            let key = key?;
-            if key.surface_id != surface.surface_id || !seen_surface_ids.insert(surface.surface_id)
-            {
-                return None;
+            let Some(key) = key else {
+                return Err(format!("missing_key surface={}", surface.surface_id));
+            };
+            if key.surface_id != surface.surface_id {
+                return Err(format!(
+                    "key_mismatch surface={} key_surface={}",
+                    surface.surface_id, key.surface_id
+                ));
+            }
+            if !seen_surface_ids.insert(surface.surface_id) {
+                return Err(format!("duplicate_surface surface={}", surface.surface_id));
             }
             evidence.push(PresentedSurfaceContentEvidence {
                 key,
@@ -76,7 +114,7 @@ impl PresentedCanonicalSceneSnapshot {
         }
         evidence.sort_unstable_by_key(|surface| (surface.key.surface_id, surface.key.generation));
 
-        Some(Self {
+        Ok(Self {
             output_id,
             render_generation,
             effect_identity_signature,

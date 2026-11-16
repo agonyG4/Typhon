@@ -143,14 +143,23 @@ impl CompositorState {
             }
             WindowBackend::X11(_) => self.surface_role(root_surface_id) == SurfaceRole::Xwayland,
         };
-        if !valid_root_role
-            || window.root_surface_id != root_surface_id
-            || !window.is_workspace_managed()
-            || window.state.is_minimized()
-            || !self.window_is_visible_in_active_scene(window_id)
-            || !self.window_exit_payloads.can_prepare_root(root_surface_id)
-        {
-            return self.decline_window_exit(root_surface_id, "window_not_eligible");
+        let ineligible = if !valid_root_role {
+            Some("invalid_root_role")
+        } else if window.root_surface_id != root_surface_id {
+            Some("not_window_root")
+        } else if !window.is_workspace_managed() {
+            Some("not_workspace_managed")
+        } else if window.state.is_minimized() {
+            Some("minimized")
+        } else if !self.window_is_visible_in_active_scene(window_id) {
+            Some("not_in_active_scene")
+        } else if !self.window_exit_payloads.can_prepare_root(root_surface_id) {
+            Some("payload_store_busy")
+        } else {
+            None
+        };
+        if let Some(reason) = ineligible {
+            return self.decline_window_exit(root_surface_id, reason);
         }
 
         let Some(scene_node_id) = self.scene_node_id_for_window_group(window_id) else {

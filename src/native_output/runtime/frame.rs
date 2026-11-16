@@ -1208,7 +1208,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             .map(|surface| surface.visual_root_surface_id)
             .collect::<Vec<_>>();
         let canonical_scene_evidence = presenting_output_id.and_then(|output_id| {
-            PresentedCanonicalSceneSnapshot::capture(
+            let captured = PresentedCanonicalSceneSnapshot::try_capture(
                 output_id,
                 render_generation,
                 canonical_effects.signature,
@@ -1217,7 +1217,9 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                 &canonical_presented_owners,
                 &canonical_presented_keys,
                 &canonical_visual_root_surface_ids,
-            )
+            );
+            log_canonical_scene_capture(captured.as_ref().err());
+            captured.ok()
         });
         let (lifecycle_surfaces, lifecycle_decorations) = if head_translation == (0, 0) {
             (lifecycle_surfaces, lifecycle_decorations)
@@ -3134,4 +3136,22 @@ pub(crate) struct NativeFrameRequest<'a> {
 
 pub(crate) const fn native_scene_content_generation(render_generation: u64) -> u64 {
     render_generation
+}
+
+/// Logs canonical scene evidence failures once per change of reason: a
+/// missing promoted scene silently declines every window close animation.
+fn log_canonical_scene_capture(failure: Option<&String>) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else {
+        return;
+    };
+    if last.as_ref() == failure {
+        return;
+    }
+    match failure {
+        Some(reason) => eprintln!("typhon.canonical_scene event=capture_failed reason={reason}"),
+        None => eprintln!("typhon.canonical_scene event=capture_recovered"),
+    }
+    *last = failure.cloned();
 }

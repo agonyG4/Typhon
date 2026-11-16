@@ -1471,6 +1471,16 @@ impl CompositorState {
         surface_id: u32,
         reason: SurfaceTeardownReason,
     ) {
+        // Freeze a closing toplevel while its role, buffer and presentation
+        // generation still exist: the scrub below removes them before
+        // unregister_toplevel_surface runs, which used to decline every
+        // close of a client that quit without destroying its xdg_toplevel.
+        if self.toplevel_surfaces.contains_key(&surface_id)
+            && self.surface_role(surface_id) == SurfaceRole::XdgToplevel
+            && !self.window_exit_payloads.has_prepared_root(surface_id)
+        {
+            let _ = self.prepare_window_exit(surface_id);
+        }
         self.toplevel_icons.remove_surface(surface_id);
         self.forget_destroyed_drag_icon(surface_id);
         self.detach_dmabuf_surface(surface_id);

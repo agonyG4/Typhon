@@ -179,6 +179,10 @@ impl WindowExitPayloadStore {
         self.entries.len() + self.prepared.len()
     }
 
+    pub(crate) fn has_prepared_root(&self, root_surface_id: u32) -> bool {
+        self.prepared.contains_key(&root_surface_id)
+    }
+
     pub(crate) fn can_prepare_root(&self, root_surface_id: u32) -> bool {
         self.len() < MAX_RETAINED_WINDOW_EXITS
             && !self.prepared.contains_key(&root_surface_id)

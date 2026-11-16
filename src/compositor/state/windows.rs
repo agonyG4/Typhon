@@ -708,7 +708,12 @@ impl CompositorState {
                 AcquireWatchCancelReason::RoleDestroyed,
             );
         }
-        let prepared_window_exit = window_id.is_some() && self.prepare_window_exit(surface_id);
+        // A client that disconnects tears its wl_surface down first; that
+        // path prepares the exit before scrubbing the surface's role and
+        // content, so reuse it instead of re-admitting a scrubbed surface.
+        let prepared_window_exit = window_id.is_some()
+            && (self.window_exit_payloads.has_prepared_root(surface_id)
+                || self.prepare_window_exit(surface_id));
         self.unmap_xdg_role_surfaces(surface_id);
         self.toplevel_surfaces.remove(&surface_id);
         let removed_window = window_id
