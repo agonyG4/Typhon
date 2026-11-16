@@ -649,6 +649,10 @@ impl CompositorState {
         let Some(surface) = self.focused_surface.clone() else {
             return;
         };
+        if pressed {
+            let root = self.presentation_owner_root_for_surface(compositor_surface_id(&surface));
+            self.cancel_pending_close(root);
+        }
         let state = if pressed {
             wl_keyboard::KeyState::Pressed
         } else {

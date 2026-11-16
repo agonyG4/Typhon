@@ -168,7 +168,7 @@ fn zero_sized_xdg_mode_transition_state(surface_id: u32, configure_serial: u32) 
     state
 }
 
-fn install_test_toplevel_role(
+pub(super) fn install_test_toplevel_role(
     state: &mut CompositorState,
     surface_id: u32,
 ) -> (

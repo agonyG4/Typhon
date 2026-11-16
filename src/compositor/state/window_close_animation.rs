@@ -482,8 +482,32 @@ impl CompositorState {
         }
     }
 
+    /// Retain the exact physical frame while a client handles an explicit close.
+    pub(in crate::compositor) fn reserve_pending_close(&mut self, root: u32) {
+        if self.window_exit_payloads.is_pending_close(root) {
+            return;
+        }
+        let Some(now) = AnimationTime::monotonic_now() else { return; };
+        if self.prepare_window_exit(root) {
+            let deadline = now.as_nanos().saturating_add(1_000_000_000);
+            if self.window_exit_payloads.mark_pending_close(root, deadline) {
+                self.advance_scene_render_generation_for_window_exit();
+            } else {
+                self.discard_prepared_window_exit(root);
+            }
+        }
+    }
+
+    pub(in crate::compositor) fn cancel_pending_close(&mut self, root: u32) -> bool {
+        if !self.window_exit_payloads.is_pending_close(root) { return false; }
+        if self.discard_prepared_window_exit(root) {
+            self.advance_scene_render_generation_for_window_exit();
+            true
+        } else { false }
+    }
+
     /// Closes are rare, so every declined exit names the guard that refused
-    /// it; a close that silently skips its animation is otherwise invisible.
+    /// admission without adding noise to normal frame output.
     fn decline_window_exit(&self, root_surface_id: u32, reason: &'static str) -> bool {
         eprintln!(
             "typhon.window_exit_admission event=preparation_skipped root_surface_id={root_surface_id} reason={reason}"

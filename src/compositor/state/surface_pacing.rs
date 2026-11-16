@@ -468,6 +468,9 @@ impl CompositorState {
             );
         }
         let mut deadline = self.surface_pacing_deadline_cache.get();
+        if let Some(close) = self.window_exit_payloads.pending_close_deadline_ns() {
+            deadline = Some(deadline.map_or(close, |current| current.min(close)));
+        }
         if let Some(hold) = self.next_partial_present_hold_deadline_ns() {
             deadline = Some(deadline.map_or(hold, |current| current.min(hold)));
         }
@@ -491,6 +494,9 @@ impl CompositorState {
     /// a render after blocked scene-work entries have been removed.
     pub(in crate::compositor) fn progress_surface_pacing(&mut self, now_ns: u64) -> bool {
         let scene_generation_before = self.scene_render_generation;
+        for root in self.window_exit_payloads.expired_pending_closes(now_ns) {
+            self.cancel_pending_close(root);
+        }
         let serviced_generation = self.surface_pacing_readiness_generation;
         let expired = self
             .active_fifo_barriers

@@ -858,6 +858,10 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn send_pointer_button(&mut self, button: u32, pressed: bool) {
+        if pressed && let Some(surface) = self.pointer_surface.clone() {
+            let root = self.presentation_owner_root_for_surface(compositor_surface_id(&surface));
+            self.cancel_pending_close(root);
+        }
         if self.wayland_pointer_dnd_routing_active() {
             if self
                 .implicit_pointer_grab_surface("surface-destroyed")

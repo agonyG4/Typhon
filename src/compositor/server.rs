@@ -1391,6 +1391,11 @@ impl OwnCompositorServer {
     }
 
     #[doc(hidden)]
+    pub fn pending_window_close_contents(&self) -> Vec<std::sync::Arc<crate::compositor::WindowExitFrozenContent>> {
+        self.state.pending_window_close_contents()
+    }
+
+    #[doc(hidden)]
     pub fn merge_window_exit_surfaces<'a>(
         &self,
         canonical_surfaces: Cow<'a, [RenderableSurface]>,

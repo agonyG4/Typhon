@@ -878,6 +878,20 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             sample_time_source,
         );
         let exits = exit_parts.exits;
+        let pending_closes = exit_parts.pending;
+        let retained_popup_roots = pending_closes.iter().map(|content| content.as_ref())
+            .chain(exits.iter().map(|exit| exit.content.as_ref()))
+            .flat_map(|content| content.visual_root_surface_ids.iter().copied()
+                .filter(move |root| *root != content.root_surface_id))
+            .collect::<HashSet<_>>();
+        let frame_popup_surface_ids = if retained_popup_roots.is_empty() {
+            frame_popup_surface_ids
+        } else {
+            let mut ids = frame_popup_surface_ids.into_owned();
+            for root in retained_popup_roots { if !ids.contains(&root) { ids.push(root); } }
+            ids.sort_unstable();
+            Cow::Owned(ids)
+        };
         let all_canonical_ordered_surfaces = exit_parts.surfaces;
         let all_canonical_ordered_nodes = exit_parts.scene_nodes;
         let all_canonical_ordered_owners = exit_parts.owner_roots;
@@ -1042,6 +1056,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                     .iter()
                     .map(|surface| surface.surface_id)
             })
+            .chain(pending_closes.iter().flat_map(|content| content.surfaces.iter().map(|surface| surface.surface_id)))
             .collect::<HashSet<_>>();
         let mut effect_instances = canonical_effects.instances.clone();
         effect_instances.retain(|instance| {
@@ -1056,6 +1071,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             surface_id.is_none_or(|surface_id| !exit_surface_ids.contains(&surface_id))
         });
         effect_instances.extend(server.window_exit_effects_for_presentation(&presentation, &exits));
+        effect_instances.extend(pending_closes.iter().flat_map(|content| content.effect_scene.instances.iter().cloned()));
         let presented_windows = match head_viewport {
             Some(viewport) => {
                 effect_instances = effect_instances
@@ -1131,7 +1147,10 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                 },
             );
         }
-        let window_corners = server.window_corner_masks(surfaces.as_ref());
+        let mut window_corners = server.window_corner_masks(surfaces.as_ref());
+        window_corners.retain(|mask| !pending_closes.iter().any(|content| content.root_surface_id == mask.root_surface_id));
+        window_corners.extend(pending_closes.iter().filter_map(|content| content.frozen_corner_mask));
+        window_corners.sort_by_key(|mask| mask.root_surface_id);
         snapshot.shadows = snapshot.shadow_footprints(&window_corners);
         let (snapshot, mut scene_identity_signature) = finalize_snapshot(
             snapshot,

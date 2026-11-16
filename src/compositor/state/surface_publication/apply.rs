@@ -289,7 +289,9 @@ impl CompositorState {
         let copy_to_release_us = copy_started.elapsed().as_micros() as u64;
         // Old retained pixels sharing this root must relinquish their exact
         // release tokens before new canonical content becomes frame-eligible.
-        self.retire_window_exit_for_root(root_surface_id);
+        if !self.window_exit_payloads.is_pending_close(root_surface_id) {
+            self.retire_window_exit_for_root(root_surface_id);
+        }
         // The renderable keeps all unpresented damage, but the journal entry
         // must describe only this commit. Otherwise a newer entry inherits
         // damage that an older in-flight frame will already have presented.
@@ -851,7 +853,8 @@ impl CompositorState {
         let root_surface_id = self.root_surface_id_for_surface(surface_id);
         let prepared_window_exit = surface_id == root_surface_id
             && self.surface_role(surface_id) == SurfaceRole::XdgToplevel
-            && self.prepare_window_exit(root_surface_id);
+            && (self.window_exit_payloads.has_prepared_root(root_surface_id)
+                || self.prepare_window_exit(root_surface_id));
         if let Some(node) = self.popup_nodes.get_mut(&surface_id) {
             node.mapped = false;
         }

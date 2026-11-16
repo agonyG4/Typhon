@@ -174,6 +174,7 @@ fn aligned_content(content: &WindowExitFrozenContent) -> bool {
 pub(crate) struct WindowExitPayloadStore {
     entries: BTreeMap<PresentationRetainedVisualIdentity, WindowExitPayload>,
     prepared: BTreeMap<u32, PreparedWindowExit>,
+    pending_close_deadlines: BTreeMap<u32, u64>,
 }
 
 impl WindowExitPayloadStore {
@@ -183,6 +184,30 @@ impl WindowExitPayloadStore {
 
     pub(crate) fn has_prepared_root(&self, root_surface_id: u32) -> bool {
         self.prepared.contains_key(&root_surface_id)
+    }
+
+    pub(crate) fn mark_pending_close(&mut self, root: u32, deadline_ns: u64) -> bool {
+        if !self.prepared.contains_key(&root) || self.pending_close_deadlines.contains_key(&root) {
+            return false;
+        }
+        self.pending_close_deadlines.insert(root, deadline_ns);
+        true
+    }
+
+    pub(crate) fn is_pending_close(&self, root: u32) -> bool {
+        self.pending_close_deadlines.contains_key(&root)
+    }
+
+    pub(crate) fn pending_close_deadline_ns(&self) -> Option<u64> {
+        self.pending_close_deadlines.values().copied().min()
+    }
+
+    pub(crate) fn expired_pending_closes(&self, now_ns: u64) -> Vec<u32> {
+        self.pending_close_deadlines.iter().filter_map(|(&root, &deadline)| (deadline <= now_ns).then_some(root)).collect()
+    }
+
+    pub(crate) fn pending_close_contents(&self) -> Vec<Arc<WindowExitFrozenContent>> {
+        self.pending_close_deadlines.keys().filter_map(|root| self.prepared.get(root).map(|prepared| Arc::clone(&prepared.content))).collect()
     }
 
     pub(crate) fn can_prepare_root(&self, root_surface_id: u32) -> bool {
@@ -213,6 +238,7 @@ impl WindowExitPayloadStore {
         &mut self,
         root_surface_id: u32,
     ) -> Option<PreparedWindowExit> {
+        self.pending_close_deadlines.remove(&root_surface_id);
         self.prepared.remove(&root_surface_id)
     }
 
@@ -320,6 +346,7 @@ impl WindowExitPayloadStore {
         Vec<(PresentationRetainedVisualIdentity, WindowExitPayload)>,
         Vec<PreparedWindowExit>,
     ) {
+        self.pending_close_deadlines.clear();
         (
             std::mem::take(&mut self.entries).into_iter().collect(),
             std::mem::take(&mut self.prepared).into_values().collect(),
@@ -328,6 +355,10 @@ impl WindowExitPayloadStore {
 }
 
 impl CompositorState {
+    pub(in crate::compositor) fn pending_window_close_contents(&self) -> Vec<Arc<WindowExitFrozenContent>> {
+        self.window_exit_payloads.pending_close_contents()
+    }
+
     pub(in crate::compositor) fn active_window_exit_render_groups(
         &self,
     ) -> Vec<WindowExitRenderGroup> {
@@ -391,7 +422,8 @@ impl CompositorState {
     ) -> WindowExitSurfaceMerge<'a> {
         assert_eq!(canonical_surfaces.len(), canonical_scene_node_ids.len());
         assert_eq!(canonical_surfaces.len(), canonical_owner_roots.len());
-        if exits.is_empty() {
+        let pending = self.window_exit_payloads.pending_close_contents();
+        if exits.is_empty() && pending.is_empty() {
             return (
                 canonical_surfaces,
                 canonical_scene_node_ids,
@@ -419,6 +451,9 @@ impl CompositorState {
             }
         }
         for (stable_order, root_surface_id) in canonical_roots.iter().copied().enumerate() {
+            if pending.iter().any(|content| content.root_surface_id == root_surface_id) {
+                continue;
+            }
             let (scene_band, layer_rank, stack_position, _) =
                 self.renderable_root_stack_key(root_surface_id, stable_order);
             let mut surfaces = Vec::new();
@@ -468,6 +503,21 @@ impl CompositorState {
                 stack_position,
                 // The removed slot precedes a canonical group that shifted
                 // into the same stack position, yielding [A, B_exit, C].
+                tie_rank: 0,
+                stable_order,
+                root_surface_id: content.root_surface_id,
+                surfaces: content.surfaces.clone(),
+                scene_nodes: content.surface_scene_node_ids.clone(),
+            });
+        }
+        for (stable_order, content) in pending.iter().enumerate() {
+            if !canonical_roots.contains(&content.root_surface_id) {
+                continue;
+            }
+            groups.push(OrderedGroup {
+                scene_band: content.painter_order.scene_band,
+                layer_rank: content.painter_order.layer_rank,
+                stack_position: content.painter_order.stack_position,
                 tie_rank: 0,
                 stable_order,
                 root_surface_id: content.root_surface_id,
