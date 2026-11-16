@@ -426,6 +426,50 @@ impl CompositorState {
         self.adopt_current_surface_content_for_role(surface_id);
     }
 
+    /// Cursor for the live Wayland drag, like KWin's: the negotiated action
+    /// (move, copy, ask) over a target that accepts the data, and "no drop"
+    /// over anything that does not. A drag without a data source (in-client)
+    /// keeps the grabbing hand.
+    pub(in crate::compositor) fn wayland_pointer_dnd_cursor_shape(&self) -> u32 {
+        use super::super::protocols::cursor_shape::ProtocolCursorShape as Shape;
+        let Some(active) = self.active_drag.as_ref() else {
+            return Shape::Grabbing as u32;
+        };
+        let Some(source) = active.origin.wayland_source() else {
+            return Shape::Grabbing as u32;
+        };
+        let accepted = active.target.is_some()
+            && (active.accepted_mime.is_some() || active.target_action.is_some());
+        if !accepted {
+            return Shape::NoDrop as u32;
+        }
+        // Version 1-2 peers negotiate no action: an accepted mime type drops.
+        if source.version() < 3 || active.destination_actions.is_none() {
+            return Shape::Grabbing as u32;
+        }
+        match active.selected_action {
+            DND_MOVE => Shape::Grabbing as u32,
+            DND_COPY => Shape::Copy as u32,
+            DND_ASK => Shape::DndAsk as u32,
+            _ => Shape::NoDrop as u32,
+        }
+    }
+
+    /// Redraw the cursor when the drag's target or negotiated action changes
+    /// its shape.
+    pub(in crate::compositor) fn refresh_dnd_cursor_shape(&mut self) {
+        let shape = self
+            .wayland_pointer_dnd_session_active()
+            .then(|| self.wayland_pointer_dnd_cursor_shape());
+        if shape == self.dnd_cursor_shape {
+            return;
+        }
+        self.dnd_cursor_shape = shape;
+        if shape.is_some() {
+            self.advance_render_generation(RenderGenerationCause::CursorState);
+        }
+    }
+
     pub(in crate::compositor) fn update_active_drag_icon_position(&mut self) {
         let Some(surface_id) = self.active_drag_icon_surface_id() else {
             return;

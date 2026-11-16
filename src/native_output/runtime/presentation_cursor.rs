@@ -18,10 +18,7 @@ pub(super) fn active_cursor_image(
     if server.interaction_cursor_override_active() {
         cursor_manager.active_image_for_shape(server.compositor_cursor_shape())
     } else if server.wayland_pointer_dnd_cursor_active() {
-        cursor_manager.active_image_for_protocol_shape(
-            wayland_protocols::wp::cursor_shape::v1::server::wp_cursor_shape_device_v1::Shape::Grabbing
-                as u32,
-        )
+        cursor_manager.active_image_for_protocol_shape(server.wayland_pointer_dnd_cursor_shape())
     } else {
         match server.client_cursor_shape() {
             Some(shape) => cursor_manager.active_image_for_protocol_shape(shape),

@@ -2153,6 +2153,11 @@ impl OwnCompositorServer {
         self.state.wayland_pointer_dnd_session_active()
     }
 
+    /// `wp_cursor_shape` value for the live Wayland drag (its action).
+    pub fn wayland_pointer_dnd_cursor_shape(&self) -> u32 {
+        self.state.wayland_pointer_dnd_cursor_shape()
+    }
+
     pub fn compositor_cursor_shape(&self) -> crate::cursor_theme::CompositorCursorShape {
         self.state.compositor_cursor_shape()
     }
@@ -3218,6 +3223,7 @@ impl OwnCompositorServer {
         }
         let dispatch_result = dispatch_error.map_or(Ok(dispatched), Err);
         self.state.finish_client_dispatch_cycle();
+        self.state.refresh_dnd_cursor_shape();
         self.kill_pending_resource_exhaustion_clients();
         self.teardown_disconnected_clients();
         self.publish_astrea_toplevel_updates();

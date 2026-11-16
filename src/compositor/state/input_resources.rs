@@ -873,6 +873,7 @@ impl CompositorState {
             if self.wayland_pointer_dnd_session_active() {
                 let hit = self.pointer_scene_hit_at(x, y);
                 self.update_drag_target_at(x, y);
+                self.refresh_dnd_cursor_shape();
                 self.update_decoration_hover_for_scene_hit(&hit);
             }
             return;
@@ -904,6 +905,7 @@ impl CompositorState {
         self.update_pointer_position_state(x, y);
         let hit = self.pointer_scene_hit_at(x, y);
         self.update_drag_target_at(x, y);
+        self.refresh_dnd_cursor_shape();
         if self.send_implicit_pointer_grab_motion(x, y) {
             self.update_decoration_hover_for_scene_hit(&hit);
             return;

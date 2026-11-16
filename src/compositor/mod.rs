@@ -921,6 +921,8 @@ pub struct CompositorState {
     interaction_cursor_override: Option<InteractionCursorOverride>,
     // Resize cursor shown while the pointer hovers a client-decorated border band.
     border_resize_hover_cursor: Option<InteractionCursorShape>,
+    // Cursor shape last shown for the live Wayland drag (its negotiated action).
+    dnd_cursor_shape: Option<u32>,
     fullscreen_presentation: Option<FullscreenPresentationState>,
     resize_configure_flows: HashMap<u32, ResizeConfigureFlow>,
     toplevel_visual_geometries: HashMap<u32, ToplevelVisualGeometry>,

@@ -386,6 +386,8 @@ pub(in crate::compositor::tests) enum ServerCommand {
     CaptureClientCursorSnapshot(Sender<Option<ClientCursorSnapshot>>),
     CaptureInteractionCursorState(Sender<InteractionCursorStateSnapshot>),
     CaptureClipboardState(Sender<ClipboardStateSnapshot>),
+    /// `wp_cursor_shape` of the live Wayland drag, `None` without one.
+    CaptureDndCursorShape(Sender<Option<u32>>),
     CaptureDndActionSnapshot {
         offer_id: u32,
         reply: Sender<Option<DndActionSnapshot>>,
@@ -2002,6 +2004,13 @@ pub(in crate::compositor::tests) fn spawn_controllable_test_server(
                             offer_count: server.state.data_offers.len(),
                         });
                     }
+                    ServerCommand::CaptureDndCursorShape(reply) => {
+                        let shape = server
+                            .state
+                            .wayland_pointer_dnd_session_active()
+                            .then(|| server.wayland_pointer_dnd_cursor_shape());
+                        let _ = reply.send(shape);
+                    }
                     ServerCommand::CaptureDndActionSnapshot { offer_id, reply } => {
                         let offer = server
                             .state
@@ -2715,6 +2724,16 @@ pub(in crate::compositor::tests) fn capture_clipboard_state(
     receiver
         .recv_timeout(Duration::from_secs(1))
         .expect("server should report clipboard state")
+}
+
+pub(in crate::compositor::tests) fn capture_dnd_cursor_shape(
+    commands: &Sender<ServerCommand>,
+) -> Option<u32> {
+    let (reply, response) = mpsc::channel();
+    commands
+        .send(ServerCommand::CaptureDndCursorShape(reply))
+        .unwrap();
+    response.recv_timeout(Duration::from_secs(2)).unwrap()
 }
 
 pub(in crate::compositor::tests) fn capture_dnd_action_snapshot(
