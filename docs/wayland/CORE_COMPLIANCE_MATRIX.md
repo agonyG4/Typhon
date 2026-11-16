@@ -40,6 +40,7 @@ Core/XDG request matrix, but they must remain synchronized with
 | `wp_fractional_scale_manager_v1` | 1 | Partial |
 | `wp_presentation` | 2 | Partial |
 | `zwlr_layer_shell_v1` | 5 | Partial |
+| `ext_session_lock_manager_v1` | 1 | Implemented |
 | `wp_color_manager_v1` | 3 | Partial |
 | `astrea_effects_manager_v1` | 1 | Implemented (qualified native background-effect profile only) |
 | `astrea_background_effect_coverage_manager_v1` | 1 | Implemented (qualified native background-effect profile only; authenticated private refinement) |

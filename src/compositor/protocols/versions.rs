@@ -589,6 +589,7 @@ pub(crate) const ZXDG_OUTPUT_MANAGER_V1: u32 = 3;
 // reposition path before this version is advertised.
 pub(crate) const WL_SEAT: u32 = 11;
 pub(crate) const EXT_WORKSPACE_MANAGER_V1: u32 = 1;
+pub(crate) const EXT_SESSION_LOCK_MANAGER_V1: u32 = 1;
 pub(crate) const XWAYLAND_SHELL_V1: u32 = crate::xwayland::XWAYLAND_SHELL_V1_VERSION;
 
 pub(crate) const ALL_GLOBALS: &[GlobalAdvertisement] = &[
@@ -667,6 +668,10 @@ pub(crate) const ALL_GLOBALS: &[GlobalAdvertisement] = &[
     ),
     GlobalAdvertisement::new("wl_seat", WL_SEAT),
     GlobalAdvertisement::new("ext_workspace_manager_v1", EXT_WORKSPACE_MANAGER_V1),
+    GlobalAdvertisement::new(
+        "ext_session_lock_manager_v1",
+        EXT_SESSION_LOCK_MANAGER_V1,
+    ),
     GlobalAdvertisement::new("xwayland_shell_v1", XWAYLAND_SHELL_V1),
 ];
 

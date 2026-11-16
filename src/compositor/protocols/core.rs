@@ -174,6 +174,36 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompositorState {
                                 .and_then(|(width, height)| BufferSize::new(width, height))
                         }),
                 };
+                if state.is_session_lock_surface(surface_id) {
+                    let surface_size = match attachment.as_ref() {
+                        Some(PendingSurfaceAttachment::Buffer(_)) => data
+                            .viewport_for_change(viewport_change)
+                            .destination
+                            .or_else(|| {
+                                let scale = data.buffer_scale_for_change(buffer_scale_change).max(1);
+                                let size = buffer_size?;
+                                let (width, height) = match data
+                                    .buffer_transform_for_change(buffer_transform_change)
+                                {
+                                    wl_output::Transform::_90
+                                    | wl_output::Transform::_270
+                                    | wl_output::Transform::Flipped90
+                                    | wl_output::Transform::Flipped270 => (size.height, size.width),
+                                    _ => (size.width, size.height),
+                                };
+                                BufferSize::new(width / scale, height / scale)
+                            }),
+                        _ => None,
+                    };
+                    if !state.validate_session_lock_commit(
+                        client,
+                        surface_id,
+                        attachment.as_ref(),
+                        surface_size,
+                    ) {
+                        return;
+                    }
+                }
                 let damage = data.take_damage(
                     buffer_size,
                     data.buffer_scale_for_change(buffer_scale_change),

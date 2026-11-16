@@ -217,7 +217,8 @@ fn scene_domain_for_layer(layer: crate::compositor::layer_shell::Layer) -> Scene
         crate::compositor::layer_shell::Layer::Background => SceneDomain::Desktop,
         crate::compositor::layer_shell::Layer::Bottom
         | crate::compositor::layer_shell::Layer::Top
-        | crate::compositor::layer_shell::Layer::Overlay => SceneDomain::Chrome,
+        | crate::compositor::layer_shell::Layer::Overlay
+        | crate::compositor::layer_shell::Layer::SessionLock => SceneDomain::Chrome,
     }
 }
 

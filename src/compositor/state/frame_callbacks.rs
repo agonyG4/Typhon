@@ -1017,6 +1017,7 @@ impl CompositorState {
             );
         }
         let _ = self.complete_frame_batch_releases(batch_id, batch);
+        self.note_session_lock_frame_presented(batch_id);
     }
 
     pub(crate) fn complete_no_visual_change_frame_batch(

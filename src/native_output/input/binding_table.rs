@@ -420,6 +420,8 @@ pub(crate) struct AstreaBindingManager {
     table: CompiledBindingTable,
     system_capabilities: AstreaSystemActionCapabilities,
     active_sequences: ActiveBindingState,
+    /// ext-session-lock: no binding may fire, including inhibition bypasses.
+    session_locked: bool,
     #[cfg(test)]
     modifier_release_call_counts: [usize; 4],
     #[cfg(test)]
@@ -458,6 +460,7 @@ impl AstreaBindingManager {
             table: CompiledBindingTable::compile(specs)?,
             system_capabilities,
             active_sequences: ActiveBindingState::default(),
+            session_locked: false,
             #[cfg(test)]
             modifier_release_call_counts: [0; 4],
             #[cfg(test)]
@@ -518,6 +521,9 @@ impl AstreaBindingManager {
         repeated: bool,
         inhibited: bool,
     ) -> AstreaBindingMatch {
+        if self.session_locked {
+            return AstreaBindingMatch::Pass;
+        }
         let trigger = if pressed {
             BindingTrigger::Press
         } else {
@@ -568,6 +574,9 @@ impl AstreaBindingManager {
         pressed: bool,
         inhibited: bool,
     ) -> AstreaBindingMatch {
+        if self.session_locked {
+            return AstreaBindingMatch::Pass;
+        }
         let trigger = if pressed {
             BindingTrigger::PointerPress
         } else {
@@ -591,6 +600,9 @@ impl AstreaBindingManager {
     }
 
     pub(crate) fn handle_modifier_release(&mut self, released: ModifierMask) -> AstreaBindingMatch {
+        if self.session_locked {
+            return AstreaBindingMatch::Pass;
+        }
         #[cfg(test)]
         if let Some(index) = modifier_release_index(released) {
             self.modifier_release_call_counts[index] += 1;
@@ -609,6 +621,17 @@ impl AstreaBindingManager {
         AstreaBindingMatch::Pass
     }
 
+    pub(crate) fn set_session_locked(&mut self, locked: bool) {
+        if locked && !self.session_locked {
+            self.active_sequences = ActiveBindingState::default();
+        }
+        self.session_locked = locked;
+    }
+
+    pub(crate) const fn session_locked(&self) -> bool {
+        self.session_locked
+    }
+
     pub(crate) fn cancel_shortcut_sequences_for_inhibition(&mut self) {
         self.active_sequences.alt_tab_active = false;
     }
@@ -621,6 +644,9 @@ impl AstreaBindingManager {
         symbolic: Option<KeyboardSymbolicSnapshot>,
         inhibited: bool,
     ) -> Option<AstreaBindingMatch> {
+        if self.session_locked {
+            return None;
+        }
         let binding = self.table.binding(id)?;
         let trigger_matches = match binding.input {
             BindingInput::PhysicalKey(binding_code) => {

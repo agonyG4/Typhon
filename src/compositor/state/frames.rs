@@ -894,6 +894,7 @@ impl CompositorState {
         }
         let surface_damage = batch.surface_damage.clone();
         let batch = self.complete_frame_batch_releases(batch_id, batch);
+        self.note_session_lock_frame_presented(batch_id);
         if let Some(surface_damage) = surface_damage {
             self.commit_surface_damage_presented(surface_damage);
         }

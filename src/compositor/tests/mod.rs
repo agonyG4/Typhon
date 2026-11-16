@@ -173,6 +173,7 @@ mod protocol_buffers;
 mod protocol_contract;
 mod protocol_error;
 mod protocol_version_upgrades;
+mod session_lock;
 mod subsurface;
 mod subsurface_geometry_convergence;
 mod surface_frames;

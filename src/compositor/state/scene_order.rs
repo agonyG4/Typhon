@@ -21,6 +21,7 @@ const SCENE_BAND_RAISED_WINDOW: u8 = 7;
 const SCENE_BAND_FULLSCREEN_ALLOWED_WINDOW: u8 = 8;
 const SCENE_BAND_OVERLAY_LAYER: u8 = 9;
 const SCENE_BAND_DRAG_ICON: u8 = 10;
+const SCENE_BAND_SESSION_LOCK: u8 = 11;
 
 /// Opacity of the black dim drawn behind a visible special workspace. The dim
 /// sits between the regular bands and the special bands (see
@@ -287,6 +288,7 @@ impl CompositorState {
                 1 => SCENE_BAND_BOTTOM_LAYER,
                 3 => SCENE_BAND_TOP_LAYER,
                 4 => SCENE_BAND_OVERLAY_LAYER,
+                5 => SCENE_BAND_SESSION_LOCK,
                 rank => rank,
             };
             return (

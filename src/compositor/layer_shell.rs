@@ -10,6 +10,9 @@ pub(super) enum Layer {
     Bottom,
     Top,
     Overlay,
+    /// ext-session-lock surfaces. Not reachable from zwlr_layer_shell_v1;
+    /// stacks above every other layer.
+    SessionLock,
 }
 
 impl Layer {
@@ -19,6 +22,7 @@ impl Layer {
             Self::Bottom => 1,
             Self::Top => 3,
             Self::Overlay => 4,
+            Self::SessionLock => 5,
         }
     }
 
@@ -28,6 +32,7 @@ impl Layer {
             Self::Bottom => "bottom",
             Self::Top => "top",
             Self::Overlay => "overlay",
+            Self::SessionLock => "session_lock",
         }
     }
 }
@@ -305,13 +310,65 @@ impl LayerLayoutRect {
     }
 }
 
+/// Protocol object that owns a layer role: a wlr layer surface, or an
+/// ext-session-lock surface laid out through the same layer machinery.
+#[derive(Debug, Clone)]
+pub(super) enum LayerRoleResource {
+    Wlr(zwlr_layer_surface_v1::ZwlrLayerSurfaceV1),
+    SessionLock(ext_session_lock_surface_v1::ExtSessionLockSurfaceV1),
+}
+
+/// Layer-role protocol violations, mapped onto the owning protocol's codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LayerRoleError {
+    InvalidSize,
+    InvalidExclusiveEdge,
+    CommitBeforeConfigureAck,
+}
+
+impl LayerRoleResource {
+    pub(super) fn id(&self) -> ObjectId {
+        match self {
+            Self::Wlr(resource) => resource.id(),
+            Self::SessionLock(resource) => resource.id(),
+        }
+    }
+
+    pub(super) fn client(&self) -> Option<Client> {
+        match self {
+            Self::Wlr(resource) => resource.client(),
+            Self::SessionLock(resource) => resource.client(),
+        }
+    }
+
+    pub(super) fn version(&self) -> u32 {
+        match self {
+            Self::Wlr(resource) => resource.version(),
+            Self::SessionLock(resource) => resource.version(),
+        }
+    }
+
+    pub(super) const fn is_session_lock(&self) -> bool {
+        matches!(self, Self::SessionLock(_))
+    }
+
+    fn configure(&self, serial: u32, width: u32, height: u32) {
+        match self {
+            Self::Wlr(resource) => resource.configure(serial, width, height),
+            Self::SessionLock(resource) => resource.configure(serial, width, height),
+        }
+    }
+}
+
 /// Retired configure serials remembered per layer surface for late acks.
 const RETIRED_CONFIGURE_SERIAL_LIMIT: usize = 32;
 
 #[derive(Debug, Clone)]
 pub(super) struct LayerSurfaceRole {
     pub(super) surface: wl_surface::WlSurface,
-    pub(super) resource: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    pub(super) resource: LayerRoleResource,
+    /// Size of the most recently acknowledged configure.
+    pub(super) acked_size: Option<(u32, u32)>,
     pub(super) client_pid: Option<u32>,
     pub(super) output_id: Option<u32>,
     /// Logical output the surface is laid out on: the one the client asked
@@ -341,7 +398,7 @@ impl LayerSurfaceRole {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         surface: wl_surface::WlSurface,
-        resource: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        resource: LayerRoleResource,
         client_pid: Option<u32>,
         output_id: Option<u32>,
         namespace: String,
@@ -356,6 +413,7 @@ impl LayerSurfaceRole {
         Self {
             surface,
             resource,
+            acked_size: None,
             client_pid,
             output_id,
             output: None,
@@ -473,14 +531,15 @@ impl CompositorState {
                     .map(|binding| binding.output_id)
             })
             .or_else(|| self.workspace_manager.focused_output());
+        let version = resource.version();
         let mut role = LayerSurfaceRole::new(
             surface,
-            resource.clone(),
+            LayerRoleResource::Wlr(resource),
             client_pid,
             output_id,
             namespace,
             layer,
-            resource.version(),
+            version,
             self.layer_surface_order,
         );
         role.output = layout_output;
@@ -496,6 +555,85 @@ impl CompositorState {
         });
     }
 
+    fn post_layer_role_error(
+        &mut self,
+        surface_id: u32,
+        resource: &LayerRoleResource,
+        error: LayerRoleError,
+        message: String,
+    ) {
+        let Some(client) = resource.client() else {
+            self.note_protocol_error_metric();
+            return;
+        };
+        match resource {
+            LayerRoleResource::Wlr(resource) => {
+                let code = match error {
+                    LayerRoleError::InvalidSize => zwlr_layer_surface_v1::Error::InvalidSize,
+                    LayerRoleError::InvalidExclusiveEdge => {
+                        zwlr_layer_surface_v1::Error::InvalidExclusiveEdge
+                    }
+                    LayerRoleError::CommitBeforeConfigureAck => {
+                        zwlr_layer_surface_v1::Error::InvalidSurfaceState
+                    }
+                };
+                self.post_protocol_error_deferred_with_details(
+                    &client,
+                    resource,
+                    code,
+                    message,
+                    Some(surface_id),
+                    ProtocolErrorCategory::InvalidState,
+                );
+            }
+            LayerRoleResource::SessionLock(resource) => {
+                // Lock surfaces carry a compositor-owned layout, so only the
+                // configure-ordering violation is reachable from a client.
+                self.post_protocol_error_deferred_with_details(
+                    &client,
+                    resource,
+                    ext_session_lock_surface_v1::Error::CommitBeforeFirstAck,
+                    message,
+                    Some(surface_id),
+                    ProtocolErrorCategory::InvalidState,
+                );
+            }
+        }
+    }
+
+    /// Registers an ext-session-lock surface as a full-output layer role on
+    /// the session-lock layer and sends its first configure immediately.
+    pub(in crate::compositor) fn register_session_lock_layer_surface(
+        &mut self,
+        surface: wl_surface::WlSurface,
+        resource: LayerRoleResource,
+        client_pid: Option<u32>,
+        wl_output_id: Option<u32>,
+        output: Option<OutputId>,
+    ) {
+        let surface_id = compositor_surface_id(&surface);
+        self.layer_surface_order = self.layer_surface_order.saturating_add(1);
+        let version = resource.version();
+        let mut role = LayerSurfaceRole::new(
+            surface,
+            resource,
+            client_pid,
+            wl_output_id,
+            "session-lock".to_string(),
+            Layer::SessionLock,
+            version,
+            self.layer_surface_order,
+        );
+        let state = LayerSurfaceCommitState::session_lock();
+        role.pending = state;
+        role.committed = state;
+        role.output = output.or_else(|| self.workspace_manager.focused_output());
+        self.layer_surfaces.insert(surface_id, role);
+        self.store_surface_placement(surface_id, SurfacePlacement::root());
+        self.sync_scene_surface_metadata(surface_id);
+        self.configure_layer_surface(surface_id);
+    }
+
     pub(in crate::compositor) fn capture_layer_surface_commit_state(
         &mut self,
         surface_id: u32,
@@ -507,34 +645,17 @@ impl CompositorState {
             && !role.pending.anchors.contains_edge(edge)
         {
             let resource = role.resource.clone();
-            if let Some(client) = resource.client() {
-                self.post_protocol_error_deferred_with_details(
-                    &client,
-                    &resource,
-                    zwlr_layer_surface_v1::Error::InvalidExclusiveEdge,
-                    "exclusive edge is not one of the surface anchors".to_string(),
-                    Some(surface_id),
-                    ProtocolErrorCategory::InvalidState,
-                );
-            } else {
-                self.note_protocol_error_metric();
-            }
+            self.post_layer_role_error(
+                surface_id,
+                &resource,
+                LayerRoleError::InvalidExclusiveEdge,
+                "exclusive edge is not one of the surface anchors".to_string(),
+            );
             return Err(());
         }
         if let Err(message) = validate_layer_surface_size(role.pending) {
             let resource = role.resource.clone();
-            if let Some(client) = resource.client() {
-                self.post_protocol_error_deferred_with_details(
-                    &client,
-                    &resource,
-                    zwlr_layer_surface_v1::Error::InvalidSize,
-                    message,
-                    Some(surface_id),
-                    ProtocolErrorCategory::InvalidState,
-                );
-            } else {
-                self.note_protocol_error_metric();
-            }
+            self.post_layer_role_error(surface_id, &resource, LayerRoleError::InvalidSize, message);
             return Err(());
         }
         let role = self
@@ -615,18 +736,12 @@ impl CompositorState {
         if !role.initial_configure_sent || requires_initial_ack {
             let resource = role.resource.clone();
             let debug_details = layer_surface_debug_details(surface_id, role, pending_surface_size);
-            if let Some(client) = resource.client() {
-                self.post_protocol_error_deferred_with_details(
-                    &client,
-                    &resource,
-                    zwlr_layer_surface_v1::Error::InvalidSurfaceState,
-                    "layer surface buffer committed before configure was acknowledged".to_string(),
-                    Some(surface_id),
-                    ProtocolErrorCategory::InvalidState,
-                );
-            } else {
-                self.note_protocol_error_metric();
-            }
+            self.post_layer_role_error(
+                surface_id,
+                &resource,
+                LayerRoleError::CommitBeforeConfigureAck,
+                "layer surface buffer committed before configure was acknowledged".to_string(),
+            );
             layer_shell_debug_log(|| {
                 format!("commit {debug_details} rejected=buffer-before-configure-ack")
             });
@@ -808,6 +923,7 @@ impl CompositorState {
             role.initial_configure_acknowledged = true;
         }
         role.last_acknowledged_serial = Some(serial);
+        role.acked_size = Some(configure.geometry.size());
         role.pending_ack_for_next_surface_commit = Some(configure);
         let debug_details = layer_surface_debug_details(surface_id, role, None);
         layer_shell_debug_log(|| format!("ack {debug_details}"));
@@ -899,18 +1015,7 @@ impl CompositorState {
         };
         if let Err(message) = validate_layer_surface_size(captured.state) {
             let resource = self.layer_surfaces[&surface_id].resource.clone();
-            if let Some(client) = resource.client() {
-                self.post_protocol_error_deferred_with_details(
-                    &client,
-                    &resource,
-                    zwlr_layer_surface_v1::Error::InvalidSize,
-                    message,
-                    Some(surface_id),
-                    ProtocolErrorCategory::InvalidState,
-                );
-            } else {
-                self.note_protocol_error_metric();
-            }
+            self.post_layer_role_error(surface_id, &resource, LayerRoleError::InvalidSize, message);
             return None;
         }
         let effects = LayerSurfaceCommitEffects::between(previous, captured.state);
@@ -1475,6 +1580,7 @@ impl CompositorState {
                 role.mapped
                     && role.committed.keyboard_interactivity == KeyboardInteractivity::Exclusive
                     && role.surface.is_alive()
+                    && role.resource.is_session_lock() == self.session_lock.hides_content()
             })
             .max_by_key(|(_, role)| (role.committed.layer.scene_rank(), role.order))
             .map(|(surface_id, _)| *surface_id)

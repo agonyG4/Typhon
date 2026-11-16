@@ -150,6 +150,7 @@ The target contract is:
 | `wp_fractional_scale_manager_v1` | 1 | always |
 | `wp_presentation` | 2 | always |
 | `zwlr_layer_shell_v1` | 5 | always |
+| `ext_session_lock_manager_v1` | 1 | always |
 | `zxdg_decoration_manager_v1` | 2 | always |
 | `xdg_activation_v1` | 1 | always |
 | `astrea_shell_auth_manager_v1` | 1 | always |
@@ -249,6 +250,14 @@ their existing versions.
   and never see the deprecated `srgb` transfer-function name (`gamma22` is
   used); `create_windows_bt2100` raises `unsupported_feature` because the
   feature is not advertised.
+- `ext_session_lock_manager_v1` v1: a lock hides every non-lock surface from
+  the scene and from input at once and disables all compositor bindings
+  (VT switching still works); `locked` is sent after the first frame batch
+  taken after the lock is presented (or immediately with no outputs). Lock
+  surfaces are full-output layer surfaces with exclusive keyboard focus. A
+  dead lock client leaves the session locked until a new client locks and
+  unlocks. Limitation: `locked` waits for one presented batch, not one per
+  output.
 - The compositor keeps default buffer scale 1 and normal transform until it
   has a preference to announce. A non-default single-output scale is announced
   with `wl_surface.preferred_buffer_scale` only once per resource generation

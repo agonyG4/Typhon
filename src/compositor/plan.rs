@@ -104,6 +104,9 @@ impl InputProtocolCapabilities {
 pub struct KeyboardShortcutInhibitionSnapshot {
     pub effective: bool,
     pub generation: u64,
+    /// ext-session-lock is active: every compositor binding is disabled and
+    /// keys go to the lock client only.
+    pub session_locked: bool,
 }
 
 impl KeyboardShortcutInhibitionSnapshot {
@@ -111,6 +114,17 @@ impl KeyboardShortcutInhibitionSnapshot {
         Self {
             effective,
             generation,
+            session_locked: false,
+        }
+    }
+
+    /// Folds the session-lock state in. A lock behaves as an inhibitor for
+    /// key forwarding and changes the generation whenever it toggles.
+    pub const fn with_session_lock(self, locked: bool, lock_generation: u64) -> Self {
+        Self {
+            effective: self.effective || locked,
+            generation: self.generation ^ lock_generation.rotate_left(32),
+            session_locked: locked,
         }
     }
 }

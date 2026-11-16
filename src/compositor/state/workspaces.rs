@@ -385,6 +385,9 @@ impl CompositorState {
         &self,
         window_id: WindowId,
     ) -> bool {
+        if self.session_lock.hides_content() {
+            return false;
+        }
         let Some(owner_id) = self.workspace_owner_window_id(window_id) else {
             // A surface with no managed application owner is output/global
             // work. Managed auxiliary surfaces resolve to their canonical
@@ -418,6 +421,9 @@ impl CompositorState {
             .get(&surface_id)
             .map(|node| node.owner_root_id)
             .unwrap_or_else(|| self.root_surface_id_for_surface(surface_id));
+        if let Some(visible) = self.session_lock_visibility_override(root_surface_id) {
+            return visible;
+        }
         self.window_id_for_surface(root_surface_id)
             .is_none_or(|window_id| self.window_is_visible_in_active_scene(window_id))
     }

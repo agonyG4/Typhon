@@ -739,9 +739,11 @@ impl CompositorState {
         }
         if let Some(role) = self.layer_surfaces.get(&root_surface_id) {
             return match role.committed.layer {
-                Layer::Overlay => FullscreenRootClassification::AllowedAboveFullscreen(
-                    FullscreenAboveFullscreenReason::LayerOverlay,
-                ),
+                Layer::Overlay | Layer::SessionLock => {
+                    FullscreenRootClassification::AllowedAboveFullscreen(
+                        FullscreenAboveFullscreenReason::LayerOverlay,
+                    )
+                }
                 Layer::Background => FullscreenRootClassification::CulledByFullscreen(
                     FullscreenCulledRootReason::LayerBackground,
                 ),

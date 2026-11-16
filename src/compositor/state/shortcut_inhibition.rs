@@ -374,7 +374,10 @@ impl CompositorState {
     pub(in crate::compositor) fn keyboard_shortcut_inhibition_snapshot(
         &self,
     ) -> KeyboardShortcutInhibitionSnapshot {
-        self.shortcut_inhibition.snapshot()
+        self.shortcut_inhibition.snapshot().with_session_lock(
+            self.session_lock.hides_content(),
+            self.session_lock.generation(),
+        )
     }
 
     pub(in crate::compositor) fn keyboard_shortcut_inhibition_metrics(

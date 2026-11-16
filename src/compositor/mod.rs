@@ -63,6 +63,7 @@ use wayland_protocols::xdg::{
     decoration::zv1::server::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
     shell::server::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
 };
+use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v1;
 use wayland_protocols_wlr::layer_shell::v1::server::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
@@ -118,6 +119,7 @@ mod window_preview;
 mod screencopy;
 mod wlr_foreign_toplevel;
 mod selection;
+mod session_lock;
 mod server;
 mod server_backend;
 mod server_error;
@@ -952,6 +954,7 @@ pub struct CompositorState {
     /// wl_surface.get_release callbacks of applied or discarded content
     /// updates, waiting for the release of their buffer token.
     buffer_release_callbacks: HashMap<BufferReleaseCallbackKey, Vec<wl_callback::WlCallback>>,
+    session_lock: session_lock::SessionLockState,
     dmabuf_gpu_release_leases: HashMap<DmabufGpuReleaseLeaseId, DmabufGpuReleaseLease>,
     buffer_release_metrics: BufferReleaseMetrics,
     shm_buffer_lifetime_metrics: ShmBufferLifetimeMetrics,

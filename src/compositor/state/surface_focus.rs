@@ -54,6 +54,9 @@ impl CompositorState {
         let old_surface_id = self.focused_surface.as_ref().map(compositor_surface_id);
         let new_surface_id = compositor_surface_id(&surface);
         let old_window_id = self.focused_window_id;
+        if !self.session_lock_allows_input(new_surface_id) {
+            return;
+        }
         let new_window_id =
             self.window_id_for_surface(self.root_surface_id_for_surface(new_surface_id));
         if new_window_id.is_some_and(|window_id| !self.window_is_visible_in_active_scene(window_id))

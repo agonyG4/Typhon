@@ -209,6 +209,12 @@ impl NativeInputState {
         let generation_before = self.keyboard_shortcut_inhibition_generation;
         let inhibited_before = self.keyboard_shortcuts_inhibited;
         self.keyboard_shortcut_inhibition_generation = snapshot.generation;
+        if snapshot.session_locked != self.binding_manager.session_locked() {
+            self.binding_manager.set_session_locked(snapshot.session_locked);
+            if snapshot.session_locked {
+                self.keyboard_repeat.cancel();
+            }
+        }
         if self.keyboard_shortcuts_inhibited == snapshot.effective {
             input_trace_log(|| {
                 format!(

@@ -724,6 +724,13 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn ensure_keyboard_focus(&mut self, surface: &wl_surface::WlSurface) {
+        if !self.session_lock_allows_input(compositor_surface_id(surface)) {
+            // A locked session delivers keys to lock surfaces only.
+            if self.keyboard_surface.is_some() {
+                self.clear_keyboard_focus();
+            }
+            return;
+        }
         if self
             .keyboard_surface_to_restore
             .as_ref()
