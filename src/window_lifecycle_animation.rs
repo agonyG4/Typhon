@@ -21,8 +21,8 @@ pub const ASTREA_LAMP_CONTRACTION_END: f64 = 0.45;
 pub const ASTREA_LAMP_TRANSLATION_START: f64 = 0.15;
 pub const ASTREA_LAMP_TRANSLATION_END: f64 = 1.0;
 /// The near edge leads the far edge: it slides over `[START, END]`.
-pub const ASTREA_LAMP_NEAR_TRANSLATION_START: f64 = 0.10;
-pub const ASTREA_LAMP_NEAR_TRANSLATION_END: f64 = 0.92;
+pub const ASTREA_LAMP_NEAR_TRANSLATION_START: f64 = 0.0;
+pub const ASTREA_LAMP_NEAR_TRANSLATION_END: f64 = 0.55;
 /// Overlap retreat completes in raw lifecycle-progress space.
 pub const ASTREA_LAMP_RETREAT_END: f64 = 0.30;
 /// Thickness of the legacy sink rectangle kept in the visual group identity.
