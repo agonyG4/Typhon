@@ -258,6 +258,11 @@ impl NativeSystemActionTransport {
         })
     }
 
+    /// Path of the bound endpoint, for launching the session executor.
+    pub(crate) fn socket_path(&self) -> Option<&Path> {
+        self.socket_path.as_ref().map(|guard| guard.path.as_path())
+    }
+
     pub(crate) fn take_capability_update(&mut self) -> Option<AstreaSystemActionCapabilities> {
         self.pending_capabilities.take()
     }

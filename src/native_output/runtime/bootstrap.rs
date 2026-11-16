@@ -651,6 +651,9 @@ impl NativeRuntime {
             log_native_app_spawn(perf, &launch);
             pending_launches.push_back(launch);
         }
+        if let Some(socket) = system_action_transport.socket_path() {
+            launch_session_executor(&mut process_supervisor, socket);
+        }
         if let Some(command) = startup_app
             && let Some(launch) = launch_native_shell_command_with_xwayland_environment_and_cursor(
                 &server,

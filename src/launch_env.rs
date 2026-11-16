@@ -769,6 +769,11 @@ fn program_available(program: &str) -> bool {
     command_available(program)
 }
 
+/// The `astrea-sessiond` executor beside this binary (or in libexec).
+pub fn session_executor_path() -> String {
+    installed_tool_path("astrea-sessiond")
+}
+
 fn installed_tool_path(binary: &str) -> String {
     if let Ok(current_exe) = env::current_exe()
         && let Some(dir) = current_exe.parent()

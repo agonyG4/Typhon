@@ -18,8 +18,10 @@ mod system_action_protocol;
 use std::{
     env, fs, io,
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    io::BufRead,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
     thread,
     time::Duration,
 };
@@ -35,11 +37,35 @@ const SEEK_SECONDS: &str = "10";
 const MAX_OCCURRENCES: u32 = 32;
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
+/// Instance of the player that most recently reported `Playing`; play/pause
+/// with nothing playing resumes this one (what playerctld would pick).
+static LAST_PLAYING: Mutex<Option<String>> = Mutex::new(None);
+
+const REJECT_BUSY: u16 = 2;
+
 fn main() {
     let explicit = env::args().nth(1).map(PathBuf::from);
     let capabilities = detect_capabilities();
     if capabilities.wire_bits() == 0 {
         eprintln!("astrea-sessiond: no supported backend (playerctl/wpctl/brightnessctl) found");
+    }
+    if have("playerctl") {
+        thread::spawn(follow_players);
+    }
+    // Launched by Typhon with its socket path: Typhon supervises the process,
+    // so serve one connection and exit instead of reconnecting.
+    if let Some(path) = explicit.as_deref() {
+        match session(Some(path), capabilities) {
+            Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {
+                eprintln!("astrea-sessiond: another executor is already connected");
+                std::process::exit(0);
+            }
+            Err(error) => {
+                eprintln!("astrea-sessiond: {error}");
+                std::process::exit(1);
+            }
+            Ok(()) => std::process::exit(0),
+        }
     }
     let mut last_error = String::new();
     loop {
@@ -82,6 +108,7 @@ fn session(
 
 fn serve(fd: libc::c_int) -> io::Result<()> {
     let mut buffer = [0_u8; PACKET_SIZE * 2];
+    let mut welcomed = false;
     loop {
         let read = unsafe { libc::recv(fd, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
         if read < 0 {
@@ -89,13 +116,21 @@ fn serve(fd: libc::c_int) -> io::Result<()> {
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
+            // Typhon closes a second peer right after its best-effort Reject,
+            // so a reset before Welcome means the slot is taken.
+            if !welcomed {
+                return Err(io::Error::new(io::ErrorKind::ResourceBusy, error.to_string()));
+            }
             return Err(error);
+        }
+        if read == 0 && !welcomed {
+            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "closed before Welcome"));
         }
         if read == 0 {
             return Err(io::Error::new(io::ErrorKind::ConnectionReset, "Typhon closed the connection"));
         }
         match decode(&buffer[..read as usize]) {
-            Ok(SystemActionMessage::Welcome { .. }) => {}
+            Ok(SystemActionMessage::Welcome { .. }) => welcomed = true,
             Ok(SystemActionMessage::Action {
                 action,
                 occurrences,
@@ -107,6 +142,9 @@ fn serve(fd: libc::c_int) -> io::Result<()> {
                 execute(action, occurrences.min(MAX_OCCURRENCES));
             }
             Ok(SystemActionMessage::Reject { reason }) => {
+                if reason == REJECT_BUSY {
+                    return Err(io::Error::new(io::ErrorKind::ResourceBusy, "executor slot busy"));
+                }
                 return Err(io::Error::other(format!("rejected by Typhon (reason {reason})")));
             }
             Ok(_) => {}
@@ -234,22 +272,53 @@ fn run(program: &str, args: &[&str]) {
     }
 }
 
+/// Tracks which player last started playing, so a paused player can be
+/// resumed even when another paused one is listed first.
+fn follow_players() {
+    loop {
+        let child = Command::new("playerctl")
+            .args(["-a", "-F", "status", "-f", "{{playerInstance}} {{status}}"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Ok(mut child) = child {
+            if let Some(stdout) = child.stdout.take() {
+                for line in io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Some(instance) = line.strip_suffix(" Playing") {
+                        *LAST_PLAYING.lock().unwrap() = Some(instance.to_owned());
+                    }
+                }
+            }
+            let _ = child.wait();
+        }
+        thread::sleep(Duration::from_secs(5));
+    }
+}
+
 /// Runs a playerctl command against the player the user means: the one that
-/// is playing, otherwise the most recently active one (playerctl's default).
+/// is playing, otherwise the one that played last, otherwise playerctl's
+/// default.
 fn media(args: &[&str]) {
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     thread::spawn(move || {
-        let target = Command::new("playerctl")
+        let listing = Command::new("playerctl")
             .args(["-a", "status", "-f", "{{playerInstance}} {{status}}"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            .ok()
-            .and_then(|output| {
-                String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .find_map(|line| line.strip_suffix(" Playing").map(str::to_owned))
-            });
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        let playing = listing
+            .lines()
+            .find_map(|line| line.strip_suffix(" Playing").map(str::to_owned));
+        let target = playing.or_else(|| {
+            let last = LAST_PLAYING.lock().unwrap().clone()?;
+            listing
+                .lines()
+                .any(|line| line.split(' ').next() == Some(last.as_str()))
+                .then_some(last)
+        });
         let mut command = Command::new("playerctl");
         // Nothing playing: let playerctl pick its default player (playerctld's
         // most recently active one when that daemon runs, else the first).

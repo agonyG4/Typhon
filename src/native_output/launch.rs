@@ -114,6 +114,34 @@ pub(crate) fn astrea_launch_finished_status(status: std::process::ExitStatus) ->
     -255
 }
 
+/// Starts `astrea-sessiond`, the executor for media/volume/brightness keys,
+/// connected to this compositor's system-action socket. It is restarted if it
+/// fails; it exits cleanly when another executor already owns the slot.
+/// `TYPHON_SESSIOND=0` disables it.
+pub(crate) fn launch_session_executor(supervisor: &mut ChildSupervisor, socket: &std::path::Path) {
+    if std::env::var("TYPHON_SESSIOND").is_ok_and(|value| value == "0") {
+        return;
+    }
+    let program = oblivion_one::session_executor_path();
+    let socket = socket.to_path_buf();
+    let options = ProcessOptions::new(ProcessKind::SessionService)
+        .with_restart_policy(RestartPolicy::OnFailure)
+        .with_label("astrea-sessiond".to_string());
+    let factory_program = program.clone();
+    match supervisor.spawn_restartable(
+        move || {
+            let mut command = std::process::Command::new(&factory_program);
+            command.arg(&socket).stdin(std::process::Stdio::null());
+            oblivion_one::process::prepare_child_signal_mask(&mut command);
+            Ok(command)
+        },
+        options,
+    ) {
+        Ok(pid) => println!("spawned `{program}` system-action executor as pid {pid}"),
+        Err(error) => eprintln!("astrea-sessiond launch failed ({program}): {error}"),
+    }
+}
+
 pub(crate) fn launch_native_shell_command_with_xwayland_environment(
     server: &OwnCompositorServer,
     supervisor: &mut ChildSupervisor,
