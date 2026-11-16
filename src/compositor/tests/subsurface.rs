@@ -1714,6 +1714,114 @@ fn destroying_subsurface_preserves_child_acquire_constraint() {
     let _server = stop_controllable_test_server(commands, server_thread);
 }
 
+// Firefox 160 (Zen 1.24.2b) commits its desynchronized page subsurface with
+// an explicit-sync acquire point and then the toplevel's resized frame. The
+// frame must not publish ahead of the earlier page commit, or the resized
+// window shows the old page, or none, for a refresh.
+#[test]
+fn parent_commit_waits_for_earlier_desync_child_acquire() {
+    let Some(acquire_timeline) =
+        test_syncobj_device().and_then(|device| device.create_timeline_for_tests().ok())
+    else {
+        return;
+    };
+    let Some(release_timeline) =
+        test_syncobj_device().and_then(|device| device.create_timeline_for_tests().ok())
+    else {
+        return;
+    };
+
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let connection = Connection::from_socket(UnixStream::connect(&socket_path).unwrap()).unwrap();
+    let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection).unwrap();
+    let qh = queue.handle();
+    let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+    let subcompositor: client_wl_subcompositor::WlSubcompositor =
+        globals.bind(&qh, 1..=1, ()).unwrap();
+    let wm_base: client_xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ()).unwrap();
+    let dmabuf: client_zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 =
+        globals.bind(&qh, 3..=3, ()).unwrap();
+    let syncobj: client_wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1 =
+        globals.bind(&qh, 1..=1, ()).unwrap();
+    let shm: client_wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+
+    let (parent, _xdg_surface, _toplevel) =
+        create_test_buffered_toplevel(&compositor, &wm_base, &shm, &qh, 20, 15).unwrap();
+    parent.commit();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut RegistryTestState::default()).unwrap();
+
+    let child = compositor.create_surface(&qh, ());
+    let child_subsurface = subcompositor.get_subsurface(&child, &parent, &qh, ());
+    child_subsurface.set_desync();
+    commit_test_buffered_surface(&child, &shm, &qh, 5, 5).unwrap();
+    parent.commit();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut RegistryTestState::default()).unwrap();
+    wait_for_server_commands(&commands);
+
+    let acquire_timeline_fd = acquire_timeline.export_timeline_fd().unwrap();
+    let release_timeline_fd = release_timeline.export_timeline_fd().unwrap();
+    let sync_surface = syncobj.get_surface(&child, &qh, ());
+    let sync_acquire_timeline = syncobj.import_timeline(acquire_timeline_fd.as_fd(), &qh, ());
+    let sync_release_timeline = syncobj.import_timeline(release_timeline_fd.as_fd(), &qh, ());
+    let child_buffer = create_test_dmabuf_buffer(&dmabuf, &qh, 0xff11_2233).unwrap();
+    sync_surface.set_acquire_point(&sync_acquire_timeline, 0, 1);
+    sync_surface.set_release_point(&sync_release_timeline, 0, 2);
+    child.attach(Some(&child_buffer), 0, 0);
+    child.damage_buffer(0, 0, 2, 2);
+    child.commit();
+    commit_test_buffered_surface(&parent, &shm, &qh, 30, 25).unwrap();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut RegistryTestState::default()).unwrap();
+    wait_for_server_commands(&commands);
+
+    let blocked = capture_renderable_surface_snapshot(&commands);
+    assert!(
+        blocked
+            .iter()
+            .any(|surface| (surface.width, surface.height) == (20, 15)),
+        "the parent keeps its old frame while the earlier child commit waits"
+    );
+    assert!(
+        !blocked
+            .iter()
+            .any(|surface| (surface.width, surface.height) == (30, 25)),
+        "the parent's later commit must not overtake the child's"
+    );
+
+    acquire_timeline.signal_point(1).unwrap();
+    wait_for_server_commands(&commands);
+    let ready = capture_renderable_surface_snapshot(&commands);
+    assert!(
+        ready
+            .iter()
+            .any(|surface| (surface.width, surface.height) == (30, 25)),
+        "both commits publish once the child's acquire point signals"
+    );
+    assert!(
+        !ready
+            .iter()
+            .any(|surface| (surface.width, surface.height) == (5, 5)),
+        "the child's new buffer publishes with the parent"
+    );
+
+    drop(sync_surface);
+    drop(sync_acquire_timeline);
+    drop(sync_release_timeline);
+    drop(syncobj);
+    drop(dmabuf);
+    drop(child_buffer);
+    drop(child_subsurface);
+    drop(child);
+    drop(parent);
+    let _server = stop_controllable_test_server(commands, server_thread);
+}
+
 #[test]
 fn destroying_subsurface_preserves_nested_relationships_and_current_content() {
     let socket_name = unique_socket_name();

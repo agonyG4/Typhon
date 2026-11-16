@@ -687,6 +687,12 @@ impl CompositorState {
             return;
         }
         let mut external_content_update_dependencies = external_content_update_dependencies;
+        if submission_kind == SurfaceTreeSubmissionKind::ClientAdmission {
+            external_content_update_dependencies.extend(
+                self.surface_transactions
+                    .freeze_pending_descendant_content_updates(surface_id),
+            );
+        }
         normalize_external_content_dependencies_for_nodes(
             &nodes,
             &mut external_content_update_dependencies,

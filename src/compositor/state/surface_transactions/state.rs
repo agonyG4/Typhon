@@ -983,6 +983,50 @@ impl SurfaceTransactionState {
         self.pending_surface_tree_transactions.len()
     }
 
+    /// Content updates that subsurfaces below `ancestor_id` committed
+    /// earlier and that still wait (an explicit-sync acquire, FIFO, timing)
+    /// as their own desynchronized transactions. A new commit of the
+    /// ancestor must not publish before them: Firefox commits its page
+    /// subsurface (explicit sync) before the toplevel's resized frame, and
+    /// publishing the frame first showed the resized window with the old
+    /// page, or none, for a refresh (measured on Zen 1.24.2b, 2026-11-15).
+    /// The referenced commits are frozen so later commits cannot merge
+    /// them away.
+    pub(in crate::compositor) fn freeze_pending_descendant_content_updates(
+        &mut self,
+        ancestor_id: u32,
+    ) -> Vec<ContentUpdateRef> {
+        let roles = &self.roles;
+        let descends_from_ancestor = |mut surface_id: u32| {
+            for _ in 0..64 {
+                let Some(role) = roles.get(&surface_id) else {
+                    return false;
+                };
+                if role.parent_id == ancestor_id {
+                    return true;
+                }
+                surface_id = role.parent_id;
+            }
+            false
+        };
+        let mut references = Vec::new();
+        for transaction in &mut self.pending_surface_tree_transactions {
+            if transaction.root_surface_id == ancestor_id
+                || !descends_from_ancestor(transaction.root_surface_id)
+            {
+                continue;
+            }
+            let root_surface_id = transaction.root_surface_id;
+            for (surface_id, commit) in &mut transaction.nodes {
+                if *surface_id == root_surface_id && commit.attachment.is_some() {
+                    commit.lineage.merge_frozen = true;
+                    references.push(commit.content_update_ref(*surface_id));
+                }
+            }
+        }
+        references
+    }
+
     pub(in crate::compositor) fn has_pending_trees(&self) -> bool {
         !self.pending_surface_tree_transactions.is_empty()
     }
