@@ -50,6 +50,10 @@ impl TestShmBuffer {
         self.attach_with_damage(surface, 0, 0, width, height);
     }
 
+    pub(in crate::compositor::tests) fn wl_buffer(&self) -> &client_wl_buffer::WlBuffer {
+        &self.buffer
+    }
+
     pub(in crate::compositor::tests) fn attach_without_damage(
         &self,
         surface: &client_wl_surface::WlSurface,

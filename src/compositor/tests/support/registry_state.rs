@@ -63,6 +63,11 @@ pub(in crate::compositor::tests) enum TestWaylandEvent {
 
 #[derive(Default)]
 pub(in crate::compositor::tests) struct RegistryTestState {
+    /// ext-foreign-toplevel-list handles with their event logs, in order.
+    pub(in crate::compositor::tests) ext_toplevel_handles: Vec<(
+        wayland_client::backend::ObjectId,
+        std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    )>,
     pub(in crate::compositor::tests) frame_done: bool,
     pub(in crate::compositor::tests) frame_done_time: Option<u32>,
     pub(in crate::compositor::tests) frame_done_callbacks: Vec<u32>,

@@ -207,6 +207,11 @@ pub(super) fn register_minimum_globals(
         zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1,
         _,
     >(versions::ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1, ());
+    display.create_global::<
+        CompositorState,
+        wayland_protocols::ext::foreign_toplevel_list::v1::server::ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1,
+        _,
+    >(versions::EXT_FOREIGN_TOPLEVEL_LIST_V1, ());
     if renderer_capabilities.background_effect {
         display
             .create_global::<CompositorState, astrea_effects_manager_v1::AstreaEffectsManagerV1, _>(

@@ -7,13 +7,18 @@
 //! for scene or (with `paint_cursors`) pointer damage since the session's
 //! previous copy.
 //!
+//! Toplevel sources (ext-foreign-toplevel-list handles) are rendered alone
+//! through the window-preview path and accept wl_shm buffers only; their
+//! constraints follow the window size.
+//!
 //! Cursor sessions report enter/leave/position/hotspot; their image capture
 //! session is stopped at once because cursor images are not exported.
 
 use std::sync::Mutex;
 
 use wayland_protocols::ext::image_capture_source::v1::server::{
-    ext_image_capture_source_v1, ext_output_image_capture_source_manager_v1,
+    ext_foreign_toplevel_image_capture_source_manager_v1, ext_image_capture_source_v1,
+    ext_output_image_capture_source_manager_v1,
 };
 use wayland_protocols::ext::image_copy_capture::v1::server::{
     ext_image_copy_capture_cursor_session_v1, ext_image_copy_capture_frame_v1,
@@ -27,6 +32,7 @@ use wayland_server::{
 use super::screencopy::{
     ScreencopyFrame, ScreencopySource, capture_target_for_buffer,
 };
+use super::window_preview::MAX_WINDOW_PREVIEW_EDGE;
 use super::*;
 
 const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
@@ -34,17 +40,22 @@ const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
 const FRACTIONAL_SCALE_DENOMINATOR: f64 = 120.0;
 
 /// What an `ext_image_capture_source_v1` captures. `None` for a source made
-/// from an output that is gone; its sessions are stopped at once.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ImageCaptureSourceData {
-    output_id: Option<OutputId>,
+/// from an output or toplevel that is gone; its sessions are stopped at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImageCaptureSourceData {
+    Output(Option<OutputId>),
+    /// Rendered alone through the window-preview path; wl_shm only.
+    Toplevel(Option<WindowId>),
 }
+
+/// The capture source is gone for good.
+struct SourceGone;
 
 #[derive(Debug)]
 struct CaptureSession {
     resource: ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
     client_id: ClientId,
-    output_id: Option<OutputId>,
+    target: ImageCaptureSourceData,
     paint_cursors: bool,
     stopped: bool,
     frame: Option<ObjectId>,
@@ -55,7 +66,7 @@ struct CaptureSession {
 struct CursorSession {
     resource: ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1,
     client_id: ClientId,
-    output_id: Option<OutputId>,
+    target: ImageCaptureSourceData,
     has_capture_session: bool,
     /// Last position sent while the cursor was inside the output.
     inside: Option<(i32, i32)>,
@@ -90,6 +101,14 @@ pub(super) fn register_image_copy_capture_globals(display: &DisplayHandle) {
         ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
         _,
     >(protocols::versions::EXT_IMAGE_COPY_CAPTURE_MANAGER_V1, ());
+    display.create_global::<
+        CompositorState,
+        ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
+        _,
+    >(
+        protocols::versions::EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1,
+        (),
+    );
 }
 
 impl CompositorState {
@@ -97,15 +116,64 @@ impl CompositorState {
         output_id.is_some_and(|output_id| self.logical_output_ids.contains(&output_id))
     }
 
-    /// Sends the buffer constraints of the native output to `session`.
+    /// Buffer size of a capture source right now. `Ok(None)` while a
+    /// toplevel has no presentable content yet.
+    fn ext_capture_size(
+        &self,
+        target: ImageCaptureSourceData,
+    ) -> Result<Option<(u32, u32)>, SourceGone> {
+        match target {
+            ImageCaptureSourceData::Output(output_id) => {
+                if !self.ext_capture_output_is_current(output_id) {
+                    return Err(SourceGone);
+                }
+                Ok(Some((self.output_size.width, self.output_size.height)))
+            }
+            ImageCaptureSourceData::Toplevel(None) => Err(SourceGone),
+            ImageCaptureSourceData::Toplevel(Some(window_id)) => {
+                if self.window(window_id).is_none() || self.logical_output_ids.is_empty() {
+                    return Err(SourceGone);
+                }
+                // A locked session never exposes window content.
+                if self.session_lock.hides_content() {
+                    return Ok(None);
+                }
+                // The runtime renders previews no larger than the output.
+                let max_width = MAX_WINDOW_PREVIEW_EDGE.min(self.output_size.width.max(1));
+                let max_height = MAX_WINDOW_PREVIEW_EDGE.min(self.output_size.height.max(1));
+                match self.window_preview_source(window_id, max_width, max_height) {
+                    Ok(source) => Ok(Some((source.width, source.height))),
+                    Err("window_gone") => Err(SourceGone),
+                    Err(_) => Ok(None),
+                }
+            }
+        }
+    }
+
+    /// Sends the current buffer constraints to `session` when they changed;
+    /// stops it when its source is gone.
     fn send_ext_capture_constraints(&mut self, session_id: &ObjectId) {
-        let size = (self.output_size.width, self.output_size.height);
+        let Some(session) = self.image_copy_capture.sessions.get(session_id) else {
+            return;
+        };
+        if session.stopped {
+            return;
+        }
+        let target = session.target;
+        let size = match self.ext_capture_size(target) {
+            Ok(Some(size)) => size,
+            Ok(None) => return,
+            Err(SourceGone) => {
+                self.stop_ext_capture_session(session_id);
+                return;
+            }
+        };
         let device = self.dmabuf_main_device;
         let formats = self.gpu_protocol_capabilities.dmabuf_formats().to_vec();
         let Some(session) = self.image_copy_capture.sessions.get_mut(session_id) else {
             return;
         };
-        if session.stopped || session.constraints == Some(size) {
+        if session.constraints == Some(size) {
             return;
         }
         session.constraints = Some(size);
@@ -113,7 +181,8 @@ impl CompositorState {
         resource.buffer_size(size.0, size.1);
         resource.shm_format(wl_shm::Format::Xrgb8888);
         resource.shm_format(wl_shm::Format::Argb8888);
-        if device != 0 {
+        // Toplevel captures are re-rendered on the CPU-readback path only.
+        if device != 0 && matches!(target, ImageCaptureSourceData::Output(_)) {
             resource.dmabuf_device(device.to_ne_bytes().to_vec());
             for fourcc in [DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888] {
                 let modifiers: Vec<u8> = formats
@@ -127,6 +196,33 @@ impl CompositorState {
             }
         }
         resource.done();
+    }
+
+    pub(in crate::compositor) fn has_ext_toplevel_capture_sessions(&self) -> bool {
+        self.image_copy_capture.sessions.values().any(|session| {
+            !session.stopped && matches!(session.target, ImageCaptureSourceData::Toplevel(_))
+        })
+    }
+
+    /// Toplevel set or content changed: toplevel sessions get new
+    /// constraints, or `stopped` once their window is gone.
+    pub(in crate::compositor) fn refresh_ext_toplevel_capture_sessions(
+        &mut self,
+        _snapshots: &std::collections::BTreeMap<
+            WindowId,
+            super::toplevel_publication::AstreaToplevelSnapshot,
+        >,
+    ) {
+        let sessions: Vec<ObjectId> = self
+            .image_copy_capture
+            .sessions
+            .iter()
+            .filter(|(_, session)| matches!(session.target, ImageCaptureSourceData::Toplevel(_)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for session_id in sessions {
+            self.send_ext_capture_constraints(&session_id);
+        }
     }
 
     fn stop_ext_capture_session(&mut self, session_id: &ObjectId) {
@@ -144,14 +240,18 @@ impl CompositorState {
             .image_copy_capture
             .sessions
             .iter()
-            .filter(|(_, session)| session.output_id == Some(output_id))
+            .filter(|(_, session)| {
+                session.target == ImageCaptureSourceData::Output(Some(output_id))
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for session_id in stopped {
             self.stop_ext_capture_session(&session_id);
         }
         for cursor in self.image_copy_capture.cursor_sessions.values_mut() {
-            if cursor.output_id == Some(output_id) && cursor.inside.take().is_some() {
+            if cursor.target == ImageCaptureSourceData::Output(Some(output_id))
+                && cursor.inside.take().is_some()
+            {
                 cursor.resource.leave();
             }
         }
@@ -187,9 +287,12 @@ impl CompositorState {
         let position = (x as i32, y as i32);
         let current: Vec<OutputId> = self.logical_output_ids.iter().copied().collect();
         for cursor in self.image_copy_capture.cursor_sessions.values_mut() {
-            let live = cursor
-                .output_id
-                .is_some_and(|output_id| current.contains(&output_id));
+            // Toplevel cursor sessions report nothing: positions would have
+            // to follow the window, which is not tracked here.
+            let live = matches!(
+                cursor.target,
+                ImageCaptureSourceData::Output(Some(output_id)) if current.contains(&output_id)
+            );
             match (cursor.inside, inside && live) {
                 (None, true) => {
                     cursor.resource.enter();
@@ -214,30 +317,25 @@ impl CompositorState {
         &mut self,
         client: &Client,
         session: New<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1>,
-        output_id: Option<OutputId>,
+        target: ImageCaptureSourceData,
         paint_cursors: bool,
         data_init: &mut DataInit<'_, Self>,
     ) {
         let resource = data_init.init(session, ());
         let session_id = resource.id();
-        let live = self.ext_capture_output_is_current(output_id);
         self.image_copy_capture.sessions.insert(
             session_id.clone(),
             CaptureSession {
                 resource,
                 client_id: client.id(),
-                output_id,
+                target,
                 paint_cursors,
                 stopped: false,
                 frame: None,
                 constraints: None,
             },
         );
-        if live {
-            self.send_ext_capture_constraints(&session_id);
-        } else {
-            self.stop_ext_capture_session(&session_id);
-        }
+        self.send_ext_capture_constraints(&session_id);
     }
 
     fn capture_ext_frame(
@@ -251,19 +349,47 @@ impl CompositorState {
             frame.failed(ext_image_copy_capture_frame_v1::FailureReason::Stopped);
             return;
         };
-        let output_id = session.output_id;
+        let target = session.target;
         let paint_cursors = session.paint_cursors;
-        if session.stopped || !self.ext_capture_output_is_current(output_id) {
+        let constraints = session.constraints;
+        if session.stopped {
             frame.failed(ext_image_copy_capture_frame_v1::FailureReason::Stopped);
             return;
         }
-        let Some(output_id) = output_id else {
-            frame.failed(ext_image_copy_capture_frame_v1::FailureReason::Stopped);
-            return;
+        let size = match self.ext_capture_size(target) {
+            Ok(Some(size)) => size,
+            Ok(None) => {
+                frame.failed(ext_image_copy_capture_frame_v1::FailureReason::Unknown);
+                return;
+            }
+            Err(SourceGone) => {
+                frame.failed(ext_image_copy_capture_frame_v1::FailureReason::Stopped);
+                self.stop_ext_capture_session(session_id);
+                return;
+            }
         };
-        let output_size = self.output_size;
-        let Some(target) = capture_target_for_buffer(&buffer, output_size.width, output_size.height)
-        else {
+        if constraints != Some(size) {
+            self.send_ext_capture_constraints(session_id);
+            frame.failed(ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints);
+            return;
+        }
+        let (output_id, toplevel) = match target {
+            ImageCaptureSourceData::Output(Some(output_id)) => (output_id, None),
+            ImageCaptureSourceData::Toplevel(Some(window_id)) => {
+                let Some(output_id) = self.logical_output_ids.iter().next().copied() else {
+                    frame.failed(ext_image_copy_capture_frame_v1::FailureReason::Stopped);
+                    return;
+                };
+                (output_id, Some(window_id))
+            }
+            _ => {
+                frame.failed(ext_image_copy_capture_frame_v1::FailureReason::Stopped);
+                return;
+            }
+        };
+        let target_buffer = capture_target_for_buffer(&buffer, size.0, size.1)
+            .filter(|target| toplevel.is_none() || !target.is_dmabuf());
+        let Some(target_buffer) = target_buffer else {
             frame.failed(ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints);
             return;
         };
@@ -273,12 +399,13 @@ impl CompositorState {
                 session: session_id.clone(),
             },
             client.id(),
-            target,
+            target_buffer,
             ScreencopySource {
                 output_id,
-                overlay_cursor: paint_cursors,
-                output_size,
+                overlay_cursor: paint_cursors && toplevel.is_none(),
+                output_size: super::output::OutputSize::new(size.0, size.1),
                 region: None,
+                toplevel,
             },
         );
     }
@@ -329,7 +456,7 @@ impl Dispatch<ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureS
             request
         {
             let output_id = state.output_id_for_binding(&output);
-            data_init.init(source, ImageCaptureSourceData { output_id });
+            data_init.init(source, ImageCaptureSourceData::Output(output_id));
         }
     }
 }
@@ -364,10 +491,62 @@ impl GlobalDispatch<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManage
     }
 }
 
-fn source_output(source: &ext_image_capture_source_v1::ExtImageCaptureSourceV1) -> Option<OutputId> {
+fn source_target(source: &ext_image_capture_source_v1::ExtImageCaptureSourceV1) -> ImageCaptureSourceData {
     source
         .data::<ImageCaptureSourceData>()
-        .and_then(|data| data.output_id)
+        .copied()
+        .unwrap_or(ImageCaptureSourceData::Output(None))
+}
+
+impl
+    GlobalDispatch<
+        ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
+        (),
+    > for CompositorState
+{
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<
+            ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
+        >,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl
+    Dispatch<
+        ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
+        (),
+    > for CompositorState
+{
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
+        request: ext_foreign_toplevel_image_capture_source_manager_v1::Request,
+        _data: &(),
+        _handle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let ext_foreign_toplevel_image_capture_source_manager_v1::Request::CreateSource {
+            source,
+            toplevel_handle,
+        } = request
+        {
+            let window_id = toplevel_handle
+                .data::<super::ext_foreign_toplevel::ExtToplevelHandleData>()
+                .map(|data| data.window_id)
+                .filter(|window_id| {
+                    toplevel_handle.is_alive() && state.window(*window_id).is_some()
+                });
+            data_init.init(source, ImageCaptureSourceData::Toplevel(window_id));
+        }
+    }
 }
 
 impl Dispatch<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1, ()>
@@ -406,7 +585,7 @@ impl Dispatch<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1, (
                 state.create_ext_capture_session(
                     client,
                     session,
-                    source_output(&source),
+                    source_target(&source),
                     paint_cursors,
                     data_init,
                 );
@@ -422,7 +601,7 @@ impl Dispatch<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1, (
                     CursorSession {
                         resource,
                         client_id: client.id(),
-                        output_id: source_output(&source),
+                        target: source_target(&source),
                         has_capture_session: false,
                         inside: None,
                     },
@@ -630,7 +809,13 @@ impl
                 cursor.has_capture_session = true;
                 // Cursor images are not exported: the image session is
                 // stopped right away; position metadata keeps flowing.
-                state.create_ext_capture_session(client, session, None, false, data_init);
+                state.create_ext_capture_session(
+                    client,
+                    session,
+                    ImageCaptureSourceData::Output(None),
+                    false,
+                    data_init,
+                );
             }
             ext_image_copy_capture_cursor_session_v1::Request::Destroy => {
                 state

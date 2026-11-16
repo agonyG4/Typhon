@@ -41,6 +41,8 @@ pub(crate) struct ScreencopySource {
     pub(super) overlay_cursor: bool,
     pub(super) output_size: OutputSize,
     pub(super) region: Option<ScreencopyRegion>,
+    /// ext toplevel capture: the window rendered alone at `output_size`.
+    pub(super) toplevel: Option<WindowId>,
 }
 
 impl ScreencopySource {
@@ -133,6 +135,12 @@ pub struct ScreencopyPending {
     baseline: Option<ScreencopyBaseline>,
 }
 
+impl ScreencopyTarget {
+    pub(super) const fn is_dmabuf(&self) -> bool {
+        matches!(self, Self::Dmabuf { .. })
+    }
+}
+
 impl ScreencopyPending {
     pub fn output_id(&self) -> OutputId {
         self.source.output_id
@@ -140,6 +148,17 @@ impl ScreencopyPending {
 
     pub fn overlay_cursor(&self) -> bool {
         self.source.overlay_cursor
+    }
+
+    /// Toplevel captures render one window alone at the session's size.
+    pub fn window_preview_target(&self) -> Option<WindowPreviewTarget> {
+        self.source.toplevel.map(|window_id| WindowPreviewTarget {
+            window_id,
+            max_width: self.source.output_size.width,
+            max_height: self.source.output_size.height,
+            image_size: None,
+            window_size: None,
+        })
     }
 
     /// `copy_with_damage` waits for damage since the stream's last copy,
@@ -467,6 +486,7 @@ impl CompositorState {
                 overlay_cursor: overlay_cursor != 0,
                 output_size,
                 region,
+                toplevel: None,
             })
         });
         let frame = data_init.init(

@@ -25,7 +25,7 @@ impl ScreenCaptureRequest {
     pub fn window_preview_target(&self) -> Option<WindowPreviewTarget> {
         match self {
             Self::Astrea(pending) => pending.window_preview,
-            Self::Screencopy(_) => None,
+            Self::Screencopy(pending) => pending.window_preview_target(),
         }
     }
 

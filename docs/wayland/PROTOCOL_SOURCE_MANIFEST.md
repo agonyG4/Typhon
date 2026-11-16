@@ -154,6 +154,8 @@ The target contract is:
 | `ext_idle_notifier_v1` | 2 | always |
 | `ext_output_image_capture_source_manager_v1` | 1 | always |
 | `ext_image_copy_capture_manager_v1` | 1 | always |
+| `ext_foreign_toplevel_list_v1` | 1 | always |
+| `ext_foreign_toplevel_image_capture_source_manager_v1` | 1 | always |
 | `zxdg_decoration_manager_v1` | 2 | always |
 | `xdg_activation_v1` | 1 | always |
 | `astrea_shell_auth_manager_v1` | 1 | always |
@@ -280,7 +282,15 @@ their existing versions.
   output resize. Output withdrawal stops sessions and fails pending frames
   with `stopped`. Cursor sessions report enter/leave/position (hotspot 0,0);
   their image session is stopped at once (cursor images are not exported).
-  Toplevel sources need `ext_foreign_toplevel_list_v1` and are not offered.
+  Toplevel sources (`ext_foreign_toplevel_image_capture_source_manager_v1`)
+  render the window alone through the window-preview path, accept wl_shm
+  buffers only (no DMA-BUF constraints are advertised) and follow the
+  window size; capture is refused while a session lock hides content, and
+  the session is stopped when the window goes away.
+- `ext_foreign_toplevel_list_v1` v1 mirrors the Astrea toplevel snapshots
+  (same set as `zwlr_foreign_toplevel_manager_v1`): title, app_id and an
+  identifier that is unique per toplevel, shared by all clients and never
+  reused. A destroyed handle is never re-announced to its client.
 - The compositor keeps default buffer scale 1 and normal transform until it
   has a preference to announce. A non-default single-output scale is announced
   with `wl_surface.preferred_buffer_scale` only once per resource generation

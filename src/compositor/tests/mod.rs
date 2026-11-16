@@ -176,6 +176,7 @@ mod protocol_version_upgrades;
 mod session_lock;
 mod idle_notify;
 mod image_copy_capture;
+mod ext_foreign_toplevel;
 mod subsurface;
 mod subsurface_geometry_convergence;
 mod surface_frames;
