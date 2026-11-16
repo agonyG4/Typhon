@@ -816,8 +816,15 @@ impl Dispatch<xdg_surface::XdgSurface, XdgSurfaceData> for CompositorState {
                         .is_some_and(|fence| {
                             acknowledgement.consumed_configure(fence.configure_serial)
                         });
+                    // A configure acked during an interactive resize: Firefox
+                    // commits its desynchronized page for the new size before
+                    // the resized toplevel. Holding the page until the root
+                    // commits lands both in one frame instead of showing the
+                    // new page in the old frame (or the reverse) for a
+                    // refresh, which KDE shows too.
+                    let resize_acked = state.interactive_resize_root() == Some(surface_id);
                     state.ack_xdg_surface_configure(surface_id, acknowledgement);
-                    if mode_transition_acked {
+                    if mode_transition_acked || resize_acked {
                         state.hold_subsurfaces_until_root_commit(surface_id);
                     }
                 }

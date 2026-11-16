@@ -1734,6 +1734,80 @@ fn v1_destroy_recreate_keeps_baseline_until_new_configure_commit() {
     stop_server(commands, server_thread);
 }
 
+// Firefox draws its desynchronized page for an interactive resize before
+// the toplevel commits the resized frame. Without a hold the new page shows
+// in the old frame for a refresh (KDE shows it too).
+#[test]
+fn desynchronized_child_waits_for_root_commit_after_resize_ack() {
+    let (socket_path, commands, server_thread) = start_server();
+    let mut client = MappedDecorationClient::connect(&socket_path, &commands, 2)
+        .expect("connect decoration client");
+    let child = client.compositor.create_surface(&client.queue.handle(), ());
+    let subsurface =
+        client
+            .subcompositor
+            .get_subsurface(&child, &client.surface, &client.queue.handle(), ());
+    subsurface.set_desync();
+    client.commit_surface(&commands).unwrap();
+    commit_test_buffered_surface(&child, &client.shm, &client.queue.handle(), 280, 180).unwrap();
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    let child_width = |commands: &Sender<ServerCommand>| {
+        capture_renderable_surface_snapshot(commands)
+            .iter()
+            .find(|surface| surface.parent_surface_id.is_some())
+            .map(|surface| surface.width)
+    };
+    assert_eq!(child_width(&commands), Some(280));
+
+    let configures_before = client.state.surface_configure_count;
+    commands
+        .send(ServerCommand::BeginResize {
+            x: f64::from(render::FIRST_SURFACE_OFFSET.0) + 290.0,
+            y: f64::from(render::FIRST_SURFACE_OFFSET.1) + 190.0,
+        })
+        .unwrap();
+    commands
+        .send(ServerCommand::UpdateInteraction {
+            x: f64::from(render::FIRST_SURFACE_OFFSET.0) + 330.0,
+            y: f64::from(render::FIRST_SURFACE_OFFSET.1) + 230.0,
+        })
+        .unwrap();
+    commands.send(ServerCommand::PresentFrame).unwrap();
+    wait_for_server_commands(&commands);
+    client.pump(&commands).unwrap();
+    assert!(
+        client.state.surface_configure_count > configures_before,
+        "the resize drag sends a configure"
+    );
+    let resize_serial = *client.state.surface_configure_serials.last().unwrap();
+    client.xdg_surface.ack_configure(resize_serial);
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+
+    commit_test_buffered_surface(&child, &client.shm, &client.queue.handle(), 320, 220).unwrap();
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    assert_eq!(
+        child_width(&commands),
+        Some(280),
+        "the child frame waits for the root commit that applies the acked size"
+    );
+
+    client.commit_surface(&commands).unwrap();
+    assert_eq!(
+        child_width(&commands),
+        Some(320),
+        "the root commit applies the held child frame with it"
+    );
+
+    commands.send(ServerCommand::EndInteraction).unwrap();
+    wait_for_server_commands(&commands);
+    drop(subsurface);
+    drop(client);
+    stop_server(commands, server_thread);
+}
+
 #[test]
 fn desynchronized_child_waits_for_root_commit_after_mode_transition_ack() {
     let (socket_path, commands, server_thread) = start_server();
