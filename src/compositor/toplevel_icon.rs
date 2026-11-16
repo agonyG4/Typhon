@@ -94,6 +94,11 @@ impl ToplevelIcons {
         for (_, icon) in self.resources.values() {
             if let Some(data) = icon.data::<Mutex<IconBuilder>>()
                 && let Ok(data) = data.lock()
+                // Gamescope destroys the wl_buffer just before the icon object.
+                // Once assigned, our immutable pixel snapshot is independent of
+                // that buffer, so tolerate this teardown order without killing
+                // the client's entire Wayland connection.
+                && !data.immutable
                 && data
                     .buffers
                     .iter()

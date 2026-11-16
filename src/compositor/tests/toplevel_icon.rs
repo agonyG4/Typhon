@@ -98,6 +98,44 @@ fn assigned_icon_is_double_buffered_and_survives_icon_object_destruction() {
 }
 
 #[test]
+fn assigned_icon_survives_gamescope_buffer_destruction_order() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (running, thread) = spawn_test_server(server);
+    let connection = Connection::from_socket(UnixStream::connect(socket_path).unwrap()).unwrap();
+    let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection).unwrap();
+    let qh = queue.handle();
+    let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+    let shell: client_xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ()).unwrap();
+    let shm: client_wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+    let manager: icon_manager::XdgToplevelIconManagerV1 = globals.bind(&qh, 1..=1, ()).unwrap();
+    let surface = compositor.create_surface(&qh, ());
+    let xdg = shell.get_xdg_surface(&surface, &qh, ());
+    let top = xdg.get_toplevel(&qh, ());
+    let pixels = [0xff123456; 4];
+    let file = create_test_shm_file(&pixels).unwrap();
+    let pool = shm.create_pool(file.as_fd(), 16, &qh, ());
+    let buffer = pool.create_buffer(0, 2, 2, 8, client_wl_shm::Format::Argb8888, &qh, ());
+    let icon = manager.create_icon(&qh, ());
+    icon.add_buffer(&buffer, 1);
+    manager.set_icon(&top, Some(&icon));
+    // Gamescope destroys these in the reverse of the protocol's required order.
+    buffer.destroy();
+    pool.destroy();
+    icon.destroy();
+    surface.commit();
+    let result = queue.roundtrip(&mut RegistryTestState::default());
+    let server = stop_test_server(running, thread);
+    assert!(
+        result.is_ok(),
+        "assigned icon buffer teardown disconnected the client: {result:?}"
+    );
+    let current = server.state.toplevel_icons.current.values().next().unwrap();
+    assert_eq!(current.image.as_ref().unwrap().pixels(), &pixels);
+}
+
+#[test]
 fn assigning_an_icon_makes_it_immutable_before_surface_commit() {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind(&socket_name).unwrap();
