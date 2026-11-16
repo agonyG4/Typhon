@@ -6286,3 +6286,61 @@ fn fullscreen_entry_edge_extends_undersized_server_side_content() {
     assert!(plan.visual_target.width() > 500, "{target:?}");
     assert!(plan.content_uv.bottom_right[0] > 1.0);
 }
+
+#[test]
+fn steam_game_without_decoration_object_gets_server_frame_only_windowed() {
+    let mut state = xdg_state(
+        test_surface(991),
+        DecorationPreference::ClientSide,
+        ToplevelMode::Normal,
+    );
+    state.xdg_decoration_states.remove(&991);
+    let id = state.window_id_for_surface(991).unwrap();
+    state.window_mut(id).unwrap().metadata.app_id = Some("steam_app_1129580".into());
+    assert_eq!(
+        state.effective_window_decoration_mode(id),
+        DecorationMode::ServerSide
+    );
+    state
+        .window_mut(id)
+        .unwrap()
+        .state
+        .set_mode(ToplevelMode::Fullscreen);
+    assert_eq!(
+        state.effective_window_decoration_mode(id),
+        DecorationMode::None
+    );
+    state
+        .window_mut(id)
+        .unwrap()
+        .state
+        .set_mode(ToplevelMode::Normal);
+    assert_eq!(
+        state.effective_window_decoration_mode(id),
+        DecorationMode::ServerSide
+    );
+}
+
+#[test]
+fn steam_game_identity_requires_a_nonzero_numeric_app_id() {
+    let mut state = xdg_state(
+        test_surface(992),
+        DecorationPreference::ClientSide,
+        ToplevelMode::Normal,
+    );
+    state.xdg_decoration_states.remove(&992);
+    let id = state.window_id_for_surface(992).unwrap();
+    for app_id in ["steam", "steam_app_", "steam_app_0", "steam_app_123_suffix"] {
+        state.window_mut(id).unwrap().metadata.app_id = Some(app_id.into());
+        assert_eq!(
+            state.effective_window_decoration_mode(id),
+            DecorationMode::ClientSide,
+            "{app_id}"
+        );
+    }
+    state.window_mut(id).unwrap().metadata.app_id = Some("steam_app_123".into());
+    assert_eq!(
+        state.effective_window_decoration_mode(id),
+        DecorationMode::ServerSide
+    );
+}

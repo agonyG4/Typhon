@@ -1991,3 +1991,84 @@ fn fullscreen_keeps_a_client_side_window_on_client_side_mode_on_the_wire() {
     drop(client);
     stop_server(commands, server_thread);
 }
+
+#[test]
+fn game_identity_reconfigures_client_decoration_and_restores_it() {
+    let (socket_path, commands, server_thread) = start_server();
+    let mut client = DecorationClient::connect(
+        &socket_path,
+        &commands,
+        client_zxdg_toplevel_decoration_v1::Mode::ClientSide,
+    )
+    .unwrap();
+    assert_eq!(client.decoration_count(&commands), 0);
+    client.toplevel.set_app_id("steam".into());
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    assert_eq!(client.decoration_count(&commands), 0);
+    client.toplevel.set_app_id("steam_app_1129580".into());
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    assert_eq!(client.state.decoration_configure_modes.last(), Some(&2));
+    assert_eq!(client.decoration_count(&commands), 0);
+    let serial = *client.state.surface_configure_serials.last().unwrap();
+    client.commit_configure(&commands, serial).unwrap();
+    assert_eq!(client.decoration_count(&commands), 1);
+    client.toplevel.set_fullscreen(None);
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    let serial = *client.state.surface_configure_serials.last().unwrap();
+    client.commit_configure(&commands, serial).unwrap();
+    assert_eq!(client.decoration_count(&commands), 0);
+    client.toplevel.unset_fullscreen();
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    let serial = *client.state.surface_configure_serials.last().unwrap();
+    client.commit_configure(&commands, serial).unwrap();
+    assert_eq!(client.decoration_count(&commands), 1);
+    client.toplevel.set_app_id("steam".into());
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    assert_eq!(client.state.decoration_configure_modes.last(), Some(&1));
+    let serial = *client.state.surface_configure_serials.last().unwrap();
+    client.commit_configure(&commands, serial).unwrap();
+    assert_eq!(client.decoration_count(&commands), 0);
+    drop(client);
+    stop_server(commands, server_thread);
+}
+
+#[test]
+fn committed_game_content_type_reconfigures_decoration() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind_native_base(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+    let mut client = DecorationClient::connect(
+        &socket_path,
+        &commands,
+        client_zxdg_toplevel_decoration_v1::Mode::ClientSide,
+    )
+    .unwrap();
+    let (globals, _queue) = registry_queue_init::<RegistryTestState>(&client.connection).unwrap();
+    let qh = client.queue.handle();
+    let manager: client_wp_content_type_manager_v1::WpContentTypeManagerV1 =
+        globals.bind(&qh, 1..=1, ()).unwrap();
+    let content = manager.get_surface_content_type(&client.surface, &qh, ());
+    content.set_content_type(client_wp_content_type_v1::Type::Game);
+    client.connection.flush().unwrap();
+    client.pump(&commands).unwrap();
+    assert_eq!(client.decoration_count(&commands), 0);
+    client.commit_surface(&commands).unwrap();
+    assert_eq!(client.state.decoration_configure_modes.last(), Some(&2));
+    let serial = *client.state.surface_configure_serials.last().unwrap();
+    client.commit_configure(&commands, serial).unwrap();
+    assert_eq!(client.decoration_count(&commands), 1);
+    content.set_content_type(client_wp_content_type_v1::Type::None);
+    client.commit_surface(&commands).unwrap();
+    assert_eq!(client.state.decoration_configure_modes.last(), Some(&1));
+    let serial = *client.state.surface_configure_serials.last().unwrap();
+    client.commit_configure(&commands, serial).unwrap();
+    assert_eq!(client.decoration_count(&commands), 0);
+    drop((content, manager, client));
+    stop_server(commands, server_thread);
+}

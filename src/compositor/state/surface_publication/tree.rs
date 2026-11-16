@@ -138,7 +138,9 @@ impl CompositorState {
         } else {
             None
         };
+        let old_decoration = self.game_decoration_snapshot(surface_id);
         data.apply_presentation(presentation);
+        self.reconcile_game_decoration(surface_id, old_decoration);
         data.apply_viewport_change_with_owner(viewport_destination, viewport_error_owner);
         data.apply_buffer_scale_change(buffer_scale);
         data.apply_buffer_transform_change(buffer_transform);

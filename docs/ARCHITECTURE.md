@@ -336,6 +336,13 @@ protocols are enabled only after the active native scanout backend is known.
 
 ## Surface geometry and decoration ownership
 
+Managed XDG game windows use server-side decorations outside fullscreen when
+the root surface commits `wp_content_type` Game or the app ID matches
+`steam_app_` followed by a nonzero decimal ID. This also covers games exposed
+by xwayland-satellite with that app ID. Other native games need one of these
+signals to receive the automatic policy. Decoration objects still switch only
+through their configure, acknowledgement, and surface commit lifecycle.
+
 `SurfaceTopologyState` owns canonical applied `SurfacePlacement` plus pending,
 latched, and committed subsurface stack order. Live `wl_subsurface` relationship
 identity, sync phase, and pending position remain in `SurfaceTransactionState`;

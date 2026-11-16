@@ -890,6 +890,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelData> for CompositorState {
             }
             xdg_toplevel::Request::SetAppId { app_id } => {
                 let surface_id = compositor_surface_id(&data.surface);
+                let old_decoration = state.game_decoration_snapshot(surface_id);
                 let window_id = state
                     .toplevel_surfaces
                     .get(&surface_id)
@@ -901,6 +902,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelData> for CompositorState {
                     window.metadata.app_id = Some(app_id.clone());
                     state.mark_astrea_toplevel_dirty(window_id);
                 }
+                state.reconcile_game_decoration(surface_id, old_decoration);
                 state.last_app_id = Some(app_id);
             }
             xdg_toplevel::Request::ShowWindowMenu { seat, serial, x, y } => {

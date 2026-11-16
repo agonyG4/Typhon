@@ -227,10 +227,11 @@ fn xdg_configured_decoration_mode(
     window: &DesktopWindow,
     decoration_state: &WindowDecorationState,
     mode: ToplevelMode,
+    game: bool,
 ) -> DecorationMode {
     if mode == ToplevelMode::Fullscreen {
         DecorationMode::None
-    } else if window.decoration_policy == WindowDecorationPolicy::Server {
+    } else if game || window.decoration_policy == WindowDecorationPolicy::Server {
         DecorationMode::ServerSide
     } else {
         decoration_state.requested_mode(false)
@@ -241,6 +242,7 @@ fn effective_decoration_mode(
     window: &DesktopWindow,
     xdg_state: Option<&WindowDecorationState>,
     mode: ToplevelMode,
+    game: bool,
 ) -> DecorationMode {
     if window.kind != DesktopWindowKind::Managed {
         return DecorationMode::None;
@@ -257,6 +259,7 @@ fn effective_decoration_mode(
                 return DecorationMode::None;
             }
             match window.decoration_policy {
+                WindowDecorationPolicy::ClientPreference if game => DecorationMode::ServerSide,
                 WindowDecorationPolicy::ClientPreference => DecorationMode::ClientSide,
                 WindowDecorationPolicy::Server => DecorationMode::ServerSide,
             }
@@ -286,6 +289,70 @@ fn effective_decoration_mode(
 }
 
 impl super::super::CompositorState {
+    fn window_is_game(&self, window: &DesktopWindow) -> bool {
+        let steam_game = window
+            .metadata
+            .app_id
+            .as_deref()
+            .and_then(|id| id.strip_prefix("steam_app_"))
+            .is_some_and(|id| {
+                !id.is_empty()
+                    && id.bytes().all(|b| b.is_ascii_digit())
+                    && id.bytes().any(|b| b != b'0')
+            });
+        let content_game = self
+            .surface_resources
+            .get(&window.root_surface_id)
+            .and_then(|surface| surface.data::<super::super::SurfaceData>())
+            .is_some_and(|data| {
+                data.current_presentation().content_type == super::super::SurfaceContentType::Game
+            });
+        steam_game || content_game
+    }
+
+    pub(in crate::compositor) fn game_decoration_snapshot(
+        &self,
+        surface_id: u32,
+    ) -> Option<(bool, DecorationMode)> {
+        let window = self
+            .window_id_for_surface(surface_id)
+            .and_then(|id| self.window(id))?;
+        Some((
+            self.window_is_game(window),
+            self.effective_decoration_mode_for_window(window, window.state.mode()),
+        ))
+    }
+
+    pub(in crate::compositor) fn reconcile_game_decoration(
+        &mut self,
+        surface_id: u32,
+        old: Option<(bool, DecorationMode)>,
+    ) {
+        let Some((old_game, old_mode)) = old else {
+            return;
+        };
+        let Some(window_id) = self.window_id_for_surface(surface_id) else {
+            return;
+        };
+        let Some(window) = self.window(window_id) else {
+            return;
+        };
+        if !matches!(window.backend, WindowBackend::Xdg(_))
+            || old_game == self.window_is_game(window)
+        {
+            return;
+        }
+        let new_mode = self.effective_decoration_mode_for_window(window, window.state.mode());
+        if self.xdg_decoration_resources.contains_key(&surface_id) {
+            self.configure_xdg_surface_for_decoration(surface_id);
+        }
+        if old_mode != new_mode {
+            self.reconcile_native_decoration_transition(window_id, surface_id, new_mode);
+            self.advance_render_generation(RenderGenerationCause::WindowDecoration);
+            self.refresh_pointer_focus_at_last_position();
+        }
+    }
+
     fn effective_decoration_mode_for_window(
         &self,
         window: &DesktopWindow,
@@ -294,7 +361,7 @@ impl super::super::CompositorState {
         let xdg_state = matches!(window.backend, WindowBackend::Xdg(_))
             .then(|| self.xdg_decoration_states.get(&window.root_surface_id))
             .flatten();
-        effective_decoration_mode(window, xdg_state, mode)
+        effective_decoration_mode(window, xdg_state, mode, self.window_is_game(window))
     }
 
     /// The decoration mode to draw for a window. While a mode transition
@@ -598,7 +665,12 @@ impl super::super::CompositorState {
         let window = self
             .window_id_for_surface(surface_id)
             .and_then(|window_id| self.window(window_id))?;
-        let mode = xdg_configured_decoration_mode(window, decoration_state, window.state.mode());
+        let mode = xdg_configured_decoration_mode(
+            window,
+            decoration_state,
+            window.state.mode(),
+            self.window_is_game(window),
+        );
         Some(ConfiguredXdgDecorationState { generation, mode })
     }
 
@@ -623,7 +695,12 @@ impl super::super::CompositorState {
             && let Some(decoration_state) = self.xdg_decoration_states.get(&surface_id)
             && decoration_state.current_generation().is_some()
         {
-            return xdg_configured_decoration_mode(window, decoration_state, mode);
+            return xdg_configured_decoration_mode(
+                window,
+                decoration_state,
+                mode,
+                self.window_is_game(window),
+            );
         }
         self.effective_decoration_mode_for_window(window, mode)
     }
@@ -661,7 +738,12 @@ impl super::super::CompositorState {
                 .and_then(|window_id| self.window(window_id))
                 .zip(self.xdg_decoration_states.get(&surface_id))
                 .map_or(DecorationMode::ServerSide, |(window, state)| {
-                    xdg_configured_decoration_mode(window, state, ToplevelMode::Normal)
+                    xdg_configured_decoration_mode(
+                        window,
+                        state,
+                        ToplevelMode::Normal,
+                        self.window_is_game(window),
+                    )
                 }),
             mode => mode,
         };
