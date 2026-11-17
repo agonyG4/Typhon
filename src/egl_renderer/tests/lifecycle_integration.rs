@@ -948,8 +948,10 @@ fn egl_lifecycle_marker_uses_top_level_region_replay() {
 
 #[test]
 fn egl_lifecycle_scissored_replay_preserves_order_for_multiple_repairs() {
+    // A visible Lamp always repaints the whole output, so the partial path is
+    // covered by the Squash marker.
     let (overlap, _) = render_lifecycle_overlap_pixel(
-        LifecycleEffectKind::Lamp,
+        LifecycleEffectKind::Squash,
         false,
         651,
         "multiple-scissored-repairs",

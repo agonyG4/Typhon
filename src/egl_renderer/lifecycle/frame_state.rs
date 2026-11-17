@@ -95,6 +95,26 @@ impl LifecycleFrameState {
         output_size: (u32, u32),
         output_scale: f64,
     ) -> OutputDamage {
+        // A visible Genie repaints the whole output. Its footprint already
+        // spans most of the screen, and partial repairs that split it (a Dock
+        // commit inside the footprint each frame) dropped the Lamp from
+        // whole frames on screen while full repaints never did.
+        if snapshot.samples.iter().any(|sample| {
+            sample.effect == LifecycleEffectKind::Lamp
+                && lifecycle_visual_transition_bounds(
+                    sample.effect,
+                    sample.visual_group,
+                    sample.progress,
+                )
+                .is_some_and(|bounds| {
+                    bounds.x() * output_scale < f64::from(output_size.0)
+                        && bounds.y() * output_scale < f64::from(output_size.1)
+                        && (bounds.x() + bounds.width()) * output_scale > 0.0
+                        && (bounds.y() + bounds.height()) * output_scale > 0.0
+                })
+        }) {
+            return OutputDamage::Full;
+        }
         let rects: Vec<OutputRect> = snapshot
             .samples
             .iter()

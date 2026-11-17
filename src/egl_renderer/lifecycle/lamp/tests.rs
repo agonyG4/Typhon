@@ -539,6 +539,23 @@ fn every_visible_lamp_progress_sample_has_lifecycle_damage() {
 }
 
 #[test]
+fn visible_lamp_repaints_the_whole_output() {
+    for progress in [0.01, 0.5, 0.97] {
+        let sample = lamp_test_sample(progress);
+        let damage = super::super::frame_state::LifecycleFrameState::damage_for_snapshot(
+            &sample,
+            (1920, 1080),
+            1.0,
+        );
+        assert_eq!(
+            damage,
+            OutputDamage::Full,
+            "progress {progress}: a Genie frame must never be a split partial repair"
+        );
+    }
+}
+
+#[test]
 fn lamp_mesh_topology_upload_count_is_independent_of_progress_frames() {
     let early = lamp_test_sample(0.1);
     let middle = lamp_test_sample(0.5);
