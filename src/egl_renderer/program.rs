@@ -177,6 +177,7 @@ const LAMP_VERTEX_SHADER: &str = r#"#version 300 es
 layout(location = 0) in vec2 a_position;
 layout(location = 1) in vec2 a_uv;
 out vec2 v_uv;
+out vec2 v_group;
 
 uniform vec2 u_output_size;
 uniform vec4 u_canonical_visual_rect;
@@ -236,6 +237,7 @@ void main() {
         0.0,
         1.0
     );
+    v_group = group_uv;
     vec2 target = u_portal_rect.xy + group_uv * u_portal_rect.zw;
     vec2 warped = source_point;
     if (progress >= 1.0) {
@@ -320,11 +322,24 @@ const LAMP_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision mediump float;
 uniform sampler2D u_texture;
 uniform float u_opacity;
+// Landing shape: the Dock tile's rounded corners, in portal pixels. The
+// radius grows from 0 while the window lands, so the last frame is the tile.
+uniform vec2 u_portal_size;
+uniform float u_corner_radius;
 in vec2 v_uv;
+in vec2 v_group;
 out vec4 out_color;
 
 void main() {
-    out_color = texture(u_texture, v_uv) * u_opacity;
+    float coverage = 1.0;
+    if (u_corner_radius > 0.0) {
+        vec2 half_size = u_portal_size * 0.5;
+        float radius = min(u_corner_radius, min(half_size.x, half_size.y));
+        vec2 q = abs(v_group * u_portal_size - half_size) - (half_size - radius);
+        float distance = length(max(q, 0.0)) - radius;
+        coverage = clamp(0.5 - distance, 0.0, 1.0);
+    }
+    out_color = texture(u_texture, v_uv) * (u_opacity * coverage);
 }
 "#;
 

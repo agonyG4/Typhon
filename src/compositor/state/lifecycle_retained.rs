@@ -185,6 +185,18 @@ impl RetainedLifecyclePayloadStore {
         self.entries.get(&identity).map(|entry| &entry.payload)
     }
 
+    /// The most recent lifecycle payload captured for `window_id`.
+    pub(crate) fn latest_for_window(
+        &self,
+        window_id: WindowId,
+    ) -> Option<&Arc<RetainedLifecyclePayload>> {
+        self.entries
+            .values()
+            .rev()
+            .map(|entry| &entry.payload)
+            .find(|payload| payload.window_id == window_id)
+    }
+
     pub(crate) fn get_entry_exact(
         &self,
         identity: PresentationRetainedVisualIdentity,

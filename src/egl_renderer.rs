@@ -812,8 +812,12 @@ impl GlesSceneRenderer {
             })();
 
             let draw_result = setup_result.and_then(|()| {
+                // A retained visual that was never rendered falls back to the
+                // preview's live surfaces when it has any.
                 if let Some(image) = request.window_preview
                     && let Some(payload_id) = image.retained_resource
+                    && (self.lifecycle.resolved_visual_texture(payload_id).is_some()
+                        || request.surfaces.is_empty())
                 {
                     self.blit_retained_window_preview(
                         framebuffer,
@@ -977,14 +981,71 @@ impl GlesSceneRenderer {
                         io::Error::other("minimized window framebuffer is incomplete").into(),
                     );
                 }
+                self.gl.disable(glow::SCISSOR_TEST);
+                // Halve the image step by step before the final blit: one
+                // linear blit from full size down to a Dock tile samples only
+                // a few texels per output pixel and drops thin detail such as
+                // text, so the tile would not match the Genie that lands in it.
+                let mut read = source;
+                let mut read_width = visual.key.width as i32;
+                let mut read_height = visual.key.height as i32;
+                let (mut y0, mut y1) = (source_y0, source_y1);
+                let mut scratch: Vec<(glow::Framebuffer, glow::Texture)> = Vec::new();
+                while read_width / 2 >= width as i32 && read_height / 2 >= height as i32 {
+                    let next_width = (read_width / 2).max(1);
+                    let next_height = (read_height / 2).max(1);
+                    let texture = self.gl.create_texture().map_err(io::Error::other)?;
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    self.gl.tex_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        glow::RGBA8 as i32,
+                        next_width,
+                        next_height,
+                        0,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(None),
+                    );
+                    self.gl.bind_texture(glow::TEXTURE_2D, None);
+                    let framebuffer = self.gl.create_framebuffer().map_err(io::Error::other)?;
+                    scratch.push((framebuffer, texture));
+                    self.gl
+                        .bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(framebuffer));
+                    self.gl.framebuffer_texture_2d(
+                        glow::DRAW_FRAMEBUFFER,
+                        glow::COLOR_ATTACHMENT0,
+                        glow::TEXTURE_2D,
+                        Some(texture),
+                        0,
+                    );
+                    self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
+                    // Intermediate steps keep the source orientation.
+                    self.gl.blit_framebuffer(
+                        0,
+                        y0.min(y1),
+                        read_width,
+                        y0.max(y1),
+                        0,
+                        0,
+                        next_width,
+                        next_height,
+                        glow::COLOR_BUFFER_BIT,
+                        glow::LINEAR,
+                    );
+                    read = framebuffer;
+                    read_width = next_width;
+                    read_height = next_height;
+                    (y0, y1) = if y0 <= y1 { (0, next_height) } else { (next_height, 0) };
+                }
+                self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
                 self.gl
                     .bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target));
-                self.gl.disable(glow::SCISSOR_TEST);
                 self.gl.blit_framebuffer(
                     0,
-                    source_y0,
-                    visual.key.width as i32,
-                    source_y1,
+                    y0,
+                    read_width,
+                    y1,
                     0,
                     0,
                     width as i32,
@@ -992,6 +1053,10 @@ impl GlesSceneRenderer {
                     glow::COLOR_BUFFER_BIT,
                     glow::LINEAR,
                 );
+                for (framebuffer, texture) in scratch {
+                    self.gl.delete_framebuffer(framebuffer);
+                    self.gl.delete_texture(texture);
+                }
                 let error = self.gl.get_error();
                 if error != glow::NO_ERROR {
                     return Err(io::Error::other(format!(

@@ -136,6 +136,16 @@ impl CompositorState {
                 (f64::from(size.height) * scale).round().max(1.0) as u32,
             );
         }
+        // While a minimize is in flight the Dock tile shows the very image the
+        // Genie is drawing (blur and all), so the hand-off into the tile and
+        // the later promoted snapshot never swap content. The live surfaces
+        // stay as the fallback until that visual has been rendered once.
+        let retained_resource = window
+            .state
+            .is_minimized()
+            .then(|| self.retained_lifecycle_payloads.latest_for_window(window_id))
+            .flatten()
+            .map(|payload| payload.resource_payload_id);
         Ok(WindowPreviewSource {
             root_surface_id,
             width: image_width,
@@ -144,7 +154,7 @@ impl CompositorState {
             window_height: height as u32,
             surfaces,
             scene_node_ids,
-            retained_resource: None,
+            retained_resource,
         })
     }
 }
