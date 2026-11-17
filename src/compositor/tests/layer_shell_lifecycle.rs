@@ -170,8 +170,16 @@ fn active_lamp(anchor_rect: PresentationRect) -> LifecycleSceneSample {
     }
 }
 
+fn active_squash(anchor_rect: PresentationRect) -> LifecycleSceneSample {
+    let mut sample = active_lamp(anchor_rect);
+    for entry in &mut sample.samples {
+        entry.effect = LifecycleEffectKind::Squash;
+    }
+    sample
+}
+
 #[test]
-fn active_lamp_promotes_matching_astrea_dock_top_surface() {
+fn active_squash_promotes_matching_astrea_dock_top_surface_but_lamp_flows_over_it() {
     let socket_name = unique_socket_name();
     let socket_path = runtime_socket_path(&socket_name);
     let server = OwnCompositorServer::bind_cpu_composition(socket_name).unwrap();
@@ -208,7 +216,9 @@ fn active_lamp_promotes_matching_astrea_dock_top_surface() {
     dock_surface.commit();
     connection.flush().unwrap();
     queue.roundtrip(&mut state).unwrap();
-    let active_lamp = active_lamp(PresentationRect::new(608.0, 368.0, 64.0, 64.0).unwrap());
+    let dock_anchor = PresentationRect::new(608.0, 368.0, 64.0, 64.0).unwrap();
+    let genie = active_lamp(dock_anchor);
+    let active_lamp = active_squash(dock_anchor);
 
     let server = stop_controllable_test_server(commands, server_thread);
     let dock_surface_id = server
@@ -219,6 +229,12 @@ fn active_lamp_promotes_matching_astrea_dock_top_surface() {
     let external_overlay_surface_ids = server.external_overlay_surface_ids(&active_lamp);
 
     assert!(external_overlay_surface_ids.contains(&dock_surface_id));
+    assert!(
+        !server
+            .external_overlay_surface_ids(&genie)
+            .contains(&dock_surface_id),
+        "the Genie paints over the Dock, so the Dock must stay in its Top band"
+    );
     let dock_tree_ids = server
         .renderable_surfaces()
         .iter()
@@ -351,7 +367,7 @@ fn dock_promotion_is_lifecycle_scoped_and_keeps_true_overlays_ordered_after_it()
         f64::from(dock_bounds.height),
     )
     .unwrap();
-    let active_lamp = active_lamp(dock_anchor);
+    let active_lamp = active_squash(dock_anchor);
     let ordinary = server.external_overlay_surface_ids(&LifecycleSceneSample {
         sampled_at: AnimationTime::from_nanos(1),
         samples: Vec::new(),

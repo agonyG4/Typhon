@@ -1,7 +1,7 @@
 use super::*;
 use crate::compositor::render::SurfaceTargetRect;
 use crate::render_backend::buffer::SurfaceBufferSource;
-use crate::window_lifecycle_animation::LifecycleSceneSample;
+use crate::window_lifecycle_animation::{LifecycleEffectKind, LifecycleSceneSample};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1700,10 +1700,17 @@ impl CompositorState {
                         )
                         .expect("union of valid renderable surface bounds must be valid")
                     })?;
+                // Only Squash disappears behind the Dock. The Lamp (Genie) flows
+                // over it: its marker sorts above Top layers (see
+                // `lifecycle_marker_scene_band`), so promoting the Dock above
+                // every lifecycle visual would hide the end of the Genie.
                 lifecycle
                     .samples
                     .iter()
-                    .any(|lamp| presentation_rects_intersect(bounds, lamp.visual_group.anchor_rect))
+                    .filter(|sample| sample.effect == LifecycleEffectKind::Squash)
+                    .any(|sample| {
+                        presentation_rects_intersect(bounds, sample.visual_group.anchor_rect)
+                    })
                     .then_some(*root_id)
             })
             .collect()
