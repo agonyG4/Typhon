@@ -2177,6 +2177,54 @@ fn speed_scales_the_linear_timeline_and_disable_snaps_to_target() {
 mod genie_motion {
     use super::*;
 
+    /// Rows that reached the slot sit at their final place in the portal: the
+    /// tile builds up from the near edge and the far edge lands last.
+    #[test]
+    fn landed_rows_hold_their_final_portal_position() {
+        let (source, anchor, portal) = scenario();
+        let row = |v: f64, progress: f64| {
+            lamp_warp_point_directional(
+                source,
+                anchor,
+                LampDirection::Bottom,
+                0.5,
+                0.0,
+                lamp_motion_channels(progress, 0.0),
+                [
+                    source.x() + source.width() * 0.5,
+                    source.y() + source.height() * v,
+                ],
+            )
+        };
+        let final_y = |v: f64| portal.y() + portal.height() * v;
+        // The near row has landed once the near slide completes.
+        for progress in [0.56, 0.7, 0.85, 0.99] {
+            assert!((row(1.0, progress)[1] - final_y(1.0)).abs() < 1e-6);
+        }
+        // A lower row lands before a higher one and then stays put.
+        let landed_at = |v: f64| {
+            (0..=1000)
+                .map(|step| f64::from(step) / 1000.0)
+                .find(|progress| (row(v, *progress)[1] - final_y(v)).abs() < 1e-6)
+                .expect("row lands")
+        };
+        let lower = landed_at(0.8);
+        let higher = landed_at(0.3);
+        assert!(lower < higher, "lower rows land first: {lower} vs {higher}");
+        for progress in [higher, (higher + 1.0) * 0.5, 1.0] {
+            assert!((row(0.3, progress)[1] - final_y(0.3)).abs() < 1e-6);
+        }
+        // Continuity across the fill line: rows just above and below it are
+        // within one portal row of each other.
+        for progress in [0.6, 0.75, 0.9] {
+            let channels = lamp_motion_channels(progress, 0.0);
+            let fill = channels.fill_progress;
+            let above = row((fill - 1e-4).max(0.0), progress)[1];
+            let below = row(fill, progress)[1];
+            assert!((above - below).abs() < 1.0, "gap at fill line p={progress}");
+        }
+    }
+
     fn scenario() -> (PresentationRect, PresentationRect, PresentationRect) {
         let source = rect(360.0, 50.0, 1200.0, 800.0);
         let anchor = rect(933.0, 1020.0, 54.0, 54.0);
