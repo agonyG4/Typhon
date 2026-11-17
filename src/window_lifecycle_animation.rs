@@ -29,6 +29,9 @@ pub const ASTREA_LAMP_RETREAT_END: f64 = 0.30;
 pub const ASTREA_LAMP_SINK_THICKNESS: f64 = 1.0;
 /// Fully opaque until here, then a smooth fade to zero at progress 1.
 pub const ASTREA_LAMP_FINAL_OPACITY_START: f64 = 0.9;
+/// Shortest funnel, as a share of the window's extent along the movement
+/// axis, used when the window sits close to (or over) the Dock.
+pub const ASTREA_LAMP_MIN_FUNNEL_SPAN: f64 = 0.4;
 const MAX_LIFECYCLE_RENDER_EVIDENCE_ENTRIES: usize = 65_536;
 const MAX_LIFECYCLE_RENDER_FALLBACK_ENTRIES: usize = 65_536;
 
@@ -1763,15 +1766,23 @@ fn lamp_warp_point_directional_to_target(
         far + (lower - far) * (movement_normalized / fill)
     };
 
-    // The funnel lives in screen space: S is evaluated at the row's current
-    // axis position, from the source far edge (0) to the slot near edge (1).
+    // The funnel lives in screen space below the window, as on macOS: rows
+    // keep their full width (and stay readable) until they cross the window's
+    // original near edge, then narrow along the S-curve down to the slot.
+    // A window close to the Dock still gets a funnel of a usable length.
     let sign = match direction {
         LampDirection::Bottom | LampDirection::Right => 1.0,
         LampDirection::Top | LampDirection::Left => -1.0,
     };
-    let span = sign * (far_target - far_source);
+    let min_span = ASTREA_LAMP_MIN_FUNNEL_SPAN * movement_extent(source, direction);
+    let funnel_start = if sign * (far_target - near_source) < min_span {
+        far_target - sign * min_span
+    } else {
+        near_source
+    };
+    let span = sign * (far_target - funnel_start);
     let funnel = if span > 1.0 {
-        cubic_funnel_profile(sign * (axis - far_source) / span)
+        cubic_funnel_profile(sign * (axis - funnel_start) / span)
     } else {
         1.0
     };
