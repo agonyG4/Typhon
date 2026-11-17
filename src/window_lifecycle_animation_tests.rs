@@ -1236,18 +1236,10 @@ fn lifecycle_footprint_intersection_is_finite_at_every_output_edge() {
 }
 
 #[test]
-fn lamp_opacity_crossfades_into_the_tile_at_the_end() {
-    let mut previous = 1.0;
+fn lamp_opacity_stays_full_through_the_final_frame() {
     for step in 0..=100 {
-        let progress = f64::from(step) / 100.0;
-        let opacity = lamp_opacity(progress);
-        if progress <= ASTREA_LAMP_FINAL_OPACITY_START {
-            assert_eq!(opacity, 1.0);
-        }
-        assert!(opacity <= previous + 1e-12);
-        previous = opacity;
+        assert_eq!(lamp_opacity(f64::from(step) / 100.0), 1.0);
     }
-    assert_eq!(lamp_opacity(1.0), 0.0);
 }
 
 #[test]
@@ -1629,7 +1621,7 @@ fn lamp_is_identity_at_zero_and_reaches_sink_at_one() {
     ];
     assert_eq!(warped, expected);
     assert_eq!(lamp_opacity(0.0), 1.0);
-    assert_eq!(lamp_opacity(1.0), 0.0);
+    assert_eq!(lamp_opacity(1.0), 1.0);
 }
 
 #[test]
