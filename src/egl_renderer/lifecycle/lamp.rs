@@ -19,7 +19,6 @@ pub(super) struct LampUniformLocations {
     pub(super) translation_progress: Option<glow::UniformLocation>,
     pub(super) near_translation_progress: Option<glow::UniformLocation>,
     pub(super) fill_progress: Option<glow::UniformLocation>,
-    pub(super) corner_radius: Option<glow::UniformLocation>,
     pub(super) window_frame: Option<glow::UniformLocation>,
     pub(super) window_radius: Option<glow::UniformLocation>,
     pub(super) source_size: Option<glow::UniformLocation>,
@@ -71,7 +70,6 @@ impl LampUniformLocations {
                 near_translation_progress: gl
                     .get_uniform_location(program, "u_near_translation_progress"),
                 fill_progress: gl.get_uniform_location(program, "u_fill_progress"),
-                corner_radius: gl.get_uniform_location(program, "u_corner_radius"),
                 window_frame: gl.get_uniform_location(program, "u_window_frame"),
                 window_radius: gl.get_uniform_location(program, "u_window_radius"),
                 source_size: gl.get_uniform_location(program, "u_source_size"),
@@ -854,18 +852,6 @@ impl LampRenderState {
                     context
                         .gl
                         .uniform_1_f32(Some(location), channels.fill_progress as f32);
-                }
-                // Same radius the Dock gives the minimized tile (8 % of the
-                // icon, at least 3 px), faded in over the landing.
-                if let Some(location) = &uniforms.corner_radius {
-                    let anchor = sample.visual_group.anchor_rect;
-                    let tile_radius =
-                        (anchor.width().min(anchor.height()) * 0.08).round().max(3.0);
-                    let landing = (1.0 - channels.fill_progress).clamp(0.0, 1.0);
-                    context.gl.uniform_1_f32(
-                        Some(location),
-                        (tile_radius * landing * output_scale) as f32,
-                    );
                 }
                 // The window's own rounded frame, as the desktop draws it.
                 let window_corner = context

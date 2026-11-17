@@ -315,13 +315,9 @@ const LAMP_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision mediump float;
 uniform sampler2D u_texture;
 uniform float u_opacity;
-// Landing shape: the Dock tile's rounded corners, in screen pixels. The
-// radius grows from 0 while the window lands, so the last frame is the tile.
-// The group's on-screen size comes from the local derivatives, so the corner
-// stays a few pixels wide wherever the warped window is still large (a
-// portal-space radius scaled up with the window and ate its edges).
-uniform float u_corner_radius;
-// The window's own rounded frame (as drawn on the desktop): frame rect in
+// As on macOS the Genie warps the window itself: no shadow and no extra
+// rounding, only the window's own rounded frame (as drawn on the desktop),
+// shrinking with it. Frame rect in
 // group coordinates (x0, y0, x1, y1), radius in source pixels and the source
 // size in pixels, so the radius scales with the window as it shrinks.
 uniform vec4 u_window_frame;
@@ -353,17 +349,6 @@ void main() {
             u_window_frame.zw * size,
             u_window_radius * min(scale.x, scale.y)
         );
-    }
-    if (u_corner_radius > 0.0) {
-        vec2 dx = dFdx(v_group);
-        vec2 dy = dFdy(v_group);
-        vec2 group_per_pixel = vec2(length(vec2(dx.x, dy.x)), length(vec2(dx.y, dy.y)));
-        vec2 size = 1.0 / max(group_per_pixel, vec2(1.0e-6));
-        vec2 half_size = size * 0.5;
-        float radius = min(u_corner_radius, min(half_size.x, half_size.y));
-        vec2 q = abs(v_group * size - half_size) - (half_size - radius);
-        float distance = length(max(q, 0.0)) - radius;
-        coverage = clamp(0.5 - distance, 0.0, 1.0);
     }
     out_color = texture(u_texture, v_uv) * (u_opacity * coverage);
 }
