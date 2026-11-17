@@ -188,6 +188,7 @@ uniform float u_bump_distance;
 uniform float u_contraction_progress;
 uniform float u_translation_progress;
 uniform float u_near_translation_progress;
+uniform float u_fill_progress;
 uniform float u_retreat_progress;
 uniform int u_framebuffer_origin_bottom_left;
 uniform int u_capture_target;
@@ -265,7 +266,18 @@ void main() {
         float near_edge = mix(
             near_source, near_target, clamp(u_near_translation_progress, 0.0, 1.0)
         );
-        float axis = mix(far_edge, near_edge, movement_normalized);
+        // Rows past the fill line sit at their final portal position; the
+        // rest spread between the far edge and the fill line (CPU mirror).
+        float fill = clamp(u_fill_progress, 0.0, 1.0);
+        float axis;
+        if (fill >= 1.0) {
+            axis = mix(far_edge, near_edge, movement_normalized);
+        } else if (movement_normalized >= fill) {
+            axis = axis_position(u_portal_rect, movement_normalized);
+        } else {
+            float fill_edge = axis_position(u_portal_rect, fill);
+            axis = mix(far_edge, fill_edge, movement_normalized / fill);
+        }
         float axis_sign = (u_direction == 0 || u_direction == 3) ? -1.0 : 1.0;
         // Funnel below the window (CPU mirror): full width until a row
         // crosses the original near edge; a minimum length near the Dock.
@@ -410,6 +422,8 @@ mod tests {
         assert!(LAMP_VERTEX_SHADER.contains("float cubic_funnel_profile(float t)"));
         assert!(LAMP_VERTEX_SHADER.contains("t * t * (3.0 - 2.0 * t)"));
         assert!(LAMP_VERTEX_SHADER.contains("mix(far_edge, near_edge, movement_normalized)"));
+        assert!(LAMP_VERTEX_SHADER.contains("axis_position(u_portal_rect, movement_normalized)"));
+        assert!(LAMP_VERTEX_SHADER.contains("mix(far_edge, fill_edge, movement_normalized / fill)"));
         assert!(LAMP_VERTEX_SHADER.contains("axis_sign * (axis - funnel_start) / span"));
         assert!(LAMP_VERTEX_SHADER.contains("const float LAMP_MIN_FUNNEL_SPAN = 0.4;"));
         for uniform in [
@@ -417,6 +431,7 @@ mod tests {
             "uniform float u_contraction_progress;",
             "uniform float u_translation_progress;",
             "uniform float u_near_translation_progress;",
+            "uniform float u_fill_progress;",
             "uniform float u_retreat_progress;",
         ] {
             assert!(
