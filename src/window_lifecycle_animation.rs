@@ -28,7 +28,7 @@ pub const ASTREA_LAMP_RETREAT_END: f64 = 0.30;
 /// Thickness of the legacy sink rectangle kept in the visual group identity.
 pub const ASTREA_LAMP_SINK_THICKNESS: f64 = 1.0;
 /// Fully opaque until here, then a smooth fade to zero at progress 1.
-pub const ASTREA_LAMP_FINAL_OPACITY_START: f64 = 0.9;
+pub const ASTREA_LAMP_FINAL_OPACITY_START: f64 = 1.0;
 /// Shortest funnel, as a share of the window's extent along the movement
 /// axis, used when the window sits close to (or over) the Dock.
 pub const ASTREA_LAMP_MIN_FUNNEL_SPAN: f64 = 0.4;
@@ -1838,9 +1838,9 @@ pub fn lamp_warp_point(
 }
 
 pub fn lamp_opacity(progress: f64) -> f64 {
-    // The Dock shows its tile, at full size and at the portal, underneath the
-    // genie before it lands; the genie then dissolves over that same image in
-    // the last tenth so the hand-off is a crossfade instead of a cut.
+    // The genie stays opaque through its last frame, which is the Dock tile
+    // itself (same image, rect and rounded corners); the Dock reveals the
+    // tile only at the landing, so the two are never on screen together.
     let progress = normalized_progress(progress);
     if progress <= ASTREA_LAMP_FINAL_OPACITY_START {
         return 1.0;
