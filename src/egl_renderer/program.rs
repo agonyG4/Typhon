@@ -196,7 +196,6 @@ uniform int u_capture_target;
 uniform vec4 u_capture_domain;
 
 // All temporal channels (curve, far/near slide, retreat) arrive from the CPU.
-const float LAMP_MIN_FUNNEL_SPAN = 0.4;
 
 float axis_position(vec4 rectangle, float normalized) {
     if (u_direction == 0) {
@@ -281,15 +280,9 @@ void main() {
             axis = mix(far_edge, fill_edge, movement_normalized / fill);
         }
         float axis_sign = (u_direction == 0 || u_direction == 3) ? -1.0 : 1.0;
-        // Funnel below the window (CPU mirror): full width until a row
-        // crosses the original near edge; a minimum length near the Dock.
-        float min_span = LAMP_MIN_FUNNEL_SPAN * movement_extent(u_source_visual_rect);
-        float funnel_start = axis_sign * (far_target - near_source) < min_span
-            ? far_target - axis_sign * min_span
-            : near_source;
-        float span = axis_sign * (far_target - funnel_start);
+        float span = axis_sign * (far_target - far_source);
         float funnel = span > 1.0
-            ? cubic_funnel_profile(axis_sign * (axis - funnel_start) / span)
+            ? cubic_funnel_profile(axis_sign * (axis - far_source) / span)
             : 1.0;
         float cross_completion = clamp(
             clamp(u_contraction_progress, 0.0, 1.0) * funnel,
@@ -472,8 +465,7 @@ mod tests {
         assert!(LAMP_VERTEX_SHADER.contains("mix(far_edge, near_edge, movement_normalized)"));
         assert!(LAMP_VERTEX_SHADER.contains("axis_position(u_portal_rect, movement_normalized)"));
         assert!(LAMP_VERTEX_SHADER.contains("mix(far_edge, fill_edge, movement_normalized / fill)"));
-        assert!(LAMP_VERTEX_SHADER.contains("axis_sign * (axis - funnel_start) / span"));
-        assert!(LAMP_VERTEX_SHADER.contains("const float LAMP_MIN_FUNNEL_SPAN = 0.4;"));
+        assert!(LAMP_VERTEX_SHADER.contains("axis_sign * (axis - far_source) / span"));
         for uniform in [
             "uniform float u_progress;",
             "uniform float u_contraction_progress;",
