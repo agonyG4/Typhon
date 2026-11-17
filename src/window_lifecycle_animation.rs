@@ -1603,11 +1603,6 @@ pub struct LampMotionChannels {
     pub translation_progress: f64,
     /// Slide phase of the near edge toward the portal's near edge.
     pub near_translation_progress: f64,
-    /// Share of the window (from the far edge) still outside its final place.
-    /// Starts at 1 and falls to 0 once the near edge has landed: rows past the
-    /// fill line sit at their final position in the portal, so the tile builds
-    /// up from the near edge and the far edge lands last.
-    pub fill_progress: f64,
     pub retreat_progress: f64,
 }
 
@@ -1626,12 +1621,6 @@ pub fn lamp_motion_channels(progress: f64, bump_distance: f64) -> LampMotionChan
             ASTREA_LAMP_NEAR_TRANSLATION_START,
             ASTREA_LAMP_NEAR_TRANSLATION_END,
         )),
-        fill_progress: 1.0
-            - in_out_quad(windowed(
-                progress,
-                ASTREA_LAMP_NEAR_TRANSLATION_END,
-                ASTREA_LAMP_TRANSLATION_END,
-            )),
         retreat_progress: if bump_distance.is_finite() && bump_distance > f64::EPSILON {
             smoothstep01(progress / ASTREA_LAMP_RETREAT_END)
         } else {
@@ -1753,18 +1742,7 @@ fn lamp_warp_point_directional_to_target(
         far_source + (far_target - far_source) * channels.translation_progress.clamp(0.0, 1.0);
     let near = near_source
         + (near_target - near_source) * channels.near_translation_progress.clamp(0.0, 1.0);
-    // Rows past the fill line have landed in their final portal position; the
-    // rest are spread between the far edge and the fill line. The fill window
-    // starts once the near edge has landed, so both branches meet there.
-    let fill = channels.fill_progress.clamp(0.0, 1.0);
-    let axis = if fill >= 1.0 {
-        far + (near - far) * movement_normalized
-    } else if movement_normalized >= fill {
-        axis_position(target, direction, movement_normalized)
-    } else {
-        let lower = axis_position(target, direction, fill);
-        far + (lower - far) * (movement_normalized / fill)
-    };
+    let axis = far + (near - far) * movement_normalized;
 
     // The funnel lives in screen space below the window, as on macOS: rows
     // keep their full width (and stay readable) until they cross the window's

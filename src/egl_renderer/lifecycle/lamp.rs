@@ -18,7 +18,6 @@ pub(super) struct LampUniformLocations {
     pub(super) contraction_progress: Option<glow::UniformLocation>,
     pub(super) translation_progress: Option<glow::UniformLocation>,
     pub(super) near_translation_progress: Option<glow::UniformLocation>,
-    pub(super) fill_progress: Option<glow::UniformLocation>,
     pub(super) retreat_progress: Option<glow::UniformLocation>,
     pub(super) framebuffer_origin_bottom_left: Option<glow::UniformLocation>,
     pub(super) capture_target: Option<glow::UniformLocation>,
@@ -66,7 +65,6 @@ impl LampUniformLocations {
                 translation_progress: gl.get_uniform_location(program, "u_translation_progress"),
                 near_translation_progress: gl
                     .get_uniform_location(program, "u_near_translation_progress"),
-                fill_progress: gl.get_uniform_location(program, "u_fill_progress"),
                 retreat_progress: gl.get_uniform_location(program, "u_retreat_progress"),
                 framebuffer_origin_bottom_left: gl
                     .get_uniform_location(program, "u_framebuffer_origin_bottom_left"),
@@ -818,11 +816,6 @@ impl LampRenderState {
                     context
                         .gl
                         .uniform_1_f32(Some(location), channels.near_translation_progress as f32);
-                }
-                if let Some(location) = &uniforms.fill_progress {
-                    context
-                        .gl
-                        .uniform_1_f32(Some(location), channels.fill_progress as f32);
                 }
                 if let Some(location) = &uniforms.retreat_progress {
                     context
