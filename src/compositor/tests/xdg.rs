@@ -2372,6 +2372,67 @@ fn non_reactive_popup_rebases_when_parent_geometry_origin_changes() {
 }
 
 #[test]
+fn popup_first_buffer_geometry_origin_reaches_the_active_scene() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let connection = Connection::from_socket(UnixStream::connect(&socket_path).unwrap()).unwrap();
+    let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection).unwrap();
+    let qh = queue.handle();
+    let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+    let wm_base: client_xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ()).unwrap();
+    let shm: client_wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+    let parent = compositor.create_surface(&qh, ());
+    let parent_xdg_surface = wm_base.get_xdg_surface(&parent, &qh, ());
+    let _toplevel = parent_xdg_surface.get_toplevel(&qh, ());
+    parent.commit();
+    connection.flush().unwrap();
+    let mut state = RegistryTestState::default();
+    queue.roundtrip(&mut state).unwrap();
+    parent_xdg_surface.set_window_geometry(8, 9, 100, 80);
+    commit_test_buffered_surface(&parent, &shm, &qh, 120, 90).unwrap();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    wait_for_server_commands(&commands);
+    let parent_id = capture_focused_surface_id(&commands).expect("mapped parent toplevel");
+
+    // GTK menus: configure first, then the first buffer carries the shadow
+    // margin as the window geometry origin.
+    let popup_surface = compositor.create_surface(&qh, ());
+    let popup_xdg_surface = wm_base.get_xdg_surface(&popup_surface, &qh, ());
+    let positioner = wm_base.create_positioner(&qh, ());
+    positioner.set_size(40, 30);
+    positioner.set_anchor_rect(10, 20, 1, 1);
+    positioner.set_anchor(client_xdg_positioner::Anchor::TopLeft);
+    positioner.set_gravity(client_xdg_positioner::Gravity::BottomRight);
+    let _popup = popup_xdg_surface.get_popup(Some(&parent_xdg_surface), &positioner, &qh, ());
+    popup_surface.commit();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    wait_for_server_commands(&commands);
+    popup_xdg_surface.set_window_geometry(12, 14, 40, 30);
+    commit_test_buffered_surface(&popup_surface, &shm, &qh, 64, 58).unwrap();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    wait_for_server_commands(&commands);
+
+    let popup = capture_renderable_surface_snapshot(&commands)
+        .into_iter()
+        .find(|surface| surface.parent_surface_id == Some(parent_id))
+        .expect("mapped popup");
+    assert_eq!((popup.local_x, popup.local_y), (6, 15));
+    // Drawing and input read the active scene, which must follow the rebase.
+    assert_eq!(
+        popup.active_scene_origin,
+        Some((popup.origin_x, popup.origin_y))
+    );
+
+    stop_controllable_test_server(commands, server_thread);
+}
+
+#[test]
 fn popup_rebases_for_parent_geometry_change_before_its_first_buffer() {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind(&socket_name).unwrap();

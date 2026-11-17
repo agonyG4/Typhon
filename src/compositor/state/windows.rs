@@ -1397,6 +1397,13 @@ impl CompositorState {
             .find(|surface| surface.surface_id == surface_id)
         {
             surface.placement = placement;
+            // The scene caches the popup under its owning toplevel's tree, so
+            // the geometry publisher's refresh of the popup's own xdg root
+            // never reaches it: without this the popup is drawn and hit at
+            // the pre-rebase spot until its next commit (GTK menus jumped by
+            // their shadow margin when the pointer entered them).
+            self.refresh_active_scene_surface(surface_id);
+            self.advance_pointer_hit_generation();
         }
         if compositor_debug_surface_logging_enabled() {
             let reactive = self
