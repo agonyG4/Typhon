@@ -1369,14 +1369,11 @@ impl CompositorState {
         if parent_origin_delta == (0, 0) && own_origin_delta == (0, 0) {
             return false;
         }
-        let mapped = self
-            .popup_nodes
-            .get(&surface_id)
-            .is_some_and(|node| node.mapped);
-        if !self.popup_node_is_alive(surface_id)
-            || !mapped
-            || self.renderable_surface_index(surface_id).is_none()
-        {
+        // A configured popup that has no buffer yet is rebased too: its first
+        // buffer maps at the stored placement, so skipping it here would put
+        // the popup where the parent's old geometry origin was (a GTK menu
+        // jumped once it redrew under the pointer).
+        if !self.popup_node_is_alive(surface_id) {
             return false;
         }
         let previous_placement = self.surface_placement(surface_id);
