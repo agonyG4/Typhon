@@ -2747,6 +2747,51 @@ fn activate_workspace_slide_with_minimize_effect(
 }
 
 #[test]
+fn workspace_switch_while_moving_a_window_still_slides() {
+    let (mut state, window_id) = ssd_test_state(417);
+    let root_surface_id = state
+        .window(window_id)
+        .expect("test window")
+        .root_surface_id;
+    let mut configuration = crate::animation_control::AnimationConfiguration {
+        enabled: true,
+        ..crate::animation_control::AnimationConfiguration::default()
+    };
+    configuration.overrides.insert(
+        crate::animation_control::AnimationSlot::WorkspaceSwitch,
+        crate::animation_control::AnimationEffect::WorkspaceSlide,
+    );
+    state
+        .set_animation_configuration(configuration)
+        .expect("enable workspace slide");
+    state.window_interaction = Some(WindowInteraction {
+        id: WindowInteractionId::new(901),
+        window_id,
+        root_surface_id,
+        kind: WindowInteractionKind::Move,
+        source: WindowInteractionSource::NativeBinding,
+        trigger_button: Some(0x110),
+        trigger_serial: None,
+        pointer_motion_surface_id: None,
+        start_pointer_x: 0.0,
+        start_pointer_y: 0.0,
+        start_placement: SurfacePlacement::absolute_root_at(0, 0),
+        start_width: 800,
+        start_height: 600,
+        drag_committed: true,
+        first_move_geometry_logged: false,
+        resize_interaction_id: None,
+        tiled_resize: false,
+        decoration_owned: true,
+    });
+
+    state.activate_workspace(crate::wm::WorkspaceId::new(2).expect("target workspace"));
+
+    assert!(state.workspace_presentation.transition().is_some());
+    assert!(state.window_interaction.is_none());
+}
+
+#[test]
 fn minimizing_with_lamp_during_workspace_slide_skips_retained_lifecycle_capture() {
     let (mut state, window_id) = ssd_test_state(416);
     activate_workspace_slide_with_minimize_effect(

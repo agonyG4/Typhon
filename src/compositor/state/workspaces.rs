@@ -78,13 +78,10 @@ impl CompositorState {
         if self.window_exit_payloads.active_payloads().next().is_some() {
             return Some("window_exit_active");
         }
-        if self.active_drag.is_some()
-            || self.implicit_pointer_grab.is_some()
-            || !self.held_pointer_buttons.is_empty()
-            || self.window_interaction.is_some()
-        {
-            return Some("dnd_or_interaction");
-        }
+        // A held button, a window being moved or a drag in flight keeps the
+        // slide: the switch ends the departing window's interaction before the
+        // first slide frame, and the drag icon and cursor are not workspace
+        // content, so they stay put while the workspaces move.
         None
     }
 
