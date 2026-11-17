@@ -56,15 +56,6 @@ impl CompositorState {
         }
         let window = self.window(window_id).ok_or("window_gone")?;
         let root_surface_id = window.root_surface_id;
-        // Prefer the window's own surfaces: the lifecycle snapshot bakes in the
-        // blurred backdrop, which drowns translucent windows (a kitty at 30 %
-        // opacity becomes a plain blur in its Dock tile). The snapshot remains
-        // the fallback when the retained surfaces are not renderable.
-        let live =
-            self.window_preview_from_surfaces(window_id, root_surface_id, max_width, max_height);
-        if live.is_ok() {
-            return live;
-        }
         if let Some(snapshot) = window.state.minimized_visual_snapshot() {
             let width = snapshot.source_visual_rect.width();
             let height = snapshot.source_visual_rect.height();
@@ -82,16 +73,6 @@ impl CompositorState {
                 retained_resource: Some(snapshot.resource_payload_id),
             });
         }
-        live
-    }
-
-    fn window_preview_from_surfaces(
-        &self,
-        window_id: WindowId,
-        root_surface_id: u32,
-        max_width: u32,
-        max_height: u32,
-    ) -> Result<WindowPreviewSource, &'static str> {
         // This path includes WindowState's retained minimized surfaces and never
         // promotes them back into the active scene or grants frame callbacks.
         let mut surfaces = self.lifecycle_surface_candidates(window_id, root_surface_id);
