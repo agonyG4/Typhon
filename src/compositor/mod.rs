@@ -16,7 +16,9 @@ pub use clipboard_bridge::{
 };
 use gpu_protocol_capabilities::GpuProtocolCapabilities;
 pub use screen_capture::{AstreaScreenCapturePending, ScreenCaptureRequest};
-pub use window_preview::{WindowPreviewImage, WindowPreviewSource, WindowPreviewTarget};
+pub use window_preview::{
+    FULL_FRAME_UV, WindowPreviewImage, WindowPreviewSource, WindowPreviewTarget,
+};
 pub use screencopy::ScreencopyPending;
 use std::{
     cell::Cell,

@@ -30,7 +30,7 @@ pub use frame::{
 };
 pub use geometry::{
     PresentationDamageRect, PresentationGeometryTransform, PresentationRect, PresentationVelocity,
-    PresentationWindowSample, presentation_damage,
+    PresentationWindowSample, lifecycle_window_frame_uv, presentation_damage,
 };
 pub use ids::{
     PresentationPropertyKind, PresentationRevisionId, PresentationTransactionId, TransitionId,

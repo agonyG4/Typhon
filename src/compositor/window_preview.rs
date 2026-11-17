@@ -32,6 +32,10 @@ pub struct WindowPreviewSource {
     pub surfaces: Vec<RenderableSurface>,
     pub scene_node_ids: Vec<SceneNodeId>,
     pub retained_resource: Option<PresentationRetainedVisualPayloadId>,
+    /// The window frame inside the retained visual, (u0, v0, u1, v1) with a
+    /// top-left origin: the preview shows the window, never the client's
+    /// shadow margins around it (which the visual carries for CSD windows).
+    pub retained_frame_uv: [f64; 4],
 }
 
 /// Capture-only metadata; it never changes the physical output dimensions.
@@ -40,7 +44,12 @@ pub struct WindowPreviewImage {
     pub width: u32,
     pub height: u32,
     pub retained_resource: Option<PresentationRetainedVisualPayloadId>,
+    /// See [`WindowPreviewSource::retained_frame_uv`].
+    pub retained_frame_uv: [f64; 4],
 }
+
+/// The whole retained visual.
+pub const FULL_FRAME_UV: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
 
 impl CompositorState {
     pub(in crate::compositor) fn window_preview_source(
@@ -57,8 +66,15 @@ impl CompositorState {
         let window = self.window(window_id).ok_or("window_gone")?;
         let root_surface_id = window.root_surface_id;
         if let Some(snapshot) = window.state.minimized_visual_snapshot() {
-            let width = snapshot.source_visual_rect.width();
-            let height = snapshot.source_visual_rect.height();
+            let frame = crate::presentation_animation::lifecycle_window_frame_uv(
+                snapshot.source_visual_rect,
+                snapshot.source_client_rect,
+            );
+            let width = snapshot.source_visual_rect.width() * (frame[2] - frame[0]);
+            let height = snapshot.source_visual_rect.height() * (frame[3] - frame[1]);
+            if width < 1.0 || height < 1.0 {
+                return Err("not_ready");
+            }
             let scale = 1.0_f64
                 .min(f64::from(max_width) / width)
                 .min(f64::from(max_height) / height);
@@ -71,6 +87,7 @@ impl CompositorState {
                 surfaces: Vec::new(),
                 scene_node_ids: Vec::new(),
                 retained_resource: Some(snapshot.resource_payload_id),
+                retained_frame_uv: frame,
             });
         }
         // This path includes WindowState's retained minimized surfaces and never
@@ -140,12 +157,40 @@ impl CompositorState {
         // Genie is drawing (blur and all), so the hand-off into the tile and
         // the later promoted snapshot never swap content. The live surfaces
         // stay as the fallback until that visual has been rendered once.
-        let retained_resource = window
+        let retained = window
             .state
             .is_minimized()
             .then(|| self.retained_lifecycle_payloads.latest_for_window(window_id))
-            .flatten()
-            .map(|payload| payload.resource_payload_id);
+            .flatten();
+        if let Some(payload) = retained {
+            // The in-flight visual is cropped to the window frame like the
+            // Genie draws it, so the tile it lands in matches it exactly.
+            let group = &payload.visual_group;
+            let frame = crate::presentation_animation::lifecycle_window_frame_uv(
+                group.presented_source_visual_rect,
+                group.presented_source_client_rect,
+            );
+            let frame_width = group.presented_source_visual_rect.width() * (frame[2] - frame[0]);
+            let frame_height =
+                group.presented_source_visual_rect.height() * (frame[3] - frame[1]);
+            if frame_width >= 1.0 && frame_height >= 1.0 {
+                let scale = 1.0_f64
+                    .min(f64::from(max_width) / frame_width)
+                    .min(f64::from(max_height) / frame_height);
+                return Ok(WindowPreviewSource {
+                    root_surface_id,
+                    width: (frame_width * scale).round().clamp(1.0, f64::from(max_width)) as u32,
+                    height: (frame_height * scale).round().clamp(1.0, f64::from(max_height))
+                        as u32,
+                    window_width: frame_width.round().max(1.0) as u32,
+                    window_height: frame_height.round().max(1.0) as u32,
+                    surfaces,
+                    scene_node_ids,
+                    retained_resource: Some(payload.resource_payload_id),
+                    retained_frame_uv: frame,
+                });
+            }
+        }
         Ok(WindowPreviewSource {
             root_surface_id,
             width: image_width,
@@ -154,7 +199,8 @@ impl CompositorState {
             window_height: height as u32,
             surfaces,
             scene_node_ids,
-            retained_resource,
+            retained_resource: None,
+            retained_frame_uv: FULL_FRAME_UV,
         })
     }
 }

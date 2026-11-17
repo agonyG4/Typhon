@@ -597,6 +597,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             width: source.width,
             height: source.height,
             retained_resource: source.retained_resource,
+            retained_frame_uv: source.retained_frame_uv,
         });
         scene.presentation_owner_root_surface_ids =
             Cow::Owned(vec![source.root_surface_id; source.surfaces.len()]);

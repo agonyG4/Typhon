@@ -822,6 +822,7 @@ impl GlesSceneRenderer {
                     self.blit_retained_window_preview(
                         framebuffer,
                         payload_id,
+                        image.retained_frame_uv,
                         image.width,
                         image.height,
                         framebuffer_origin,
@@ -939,6 +940,7 @@ impl GlesSceneRenderer {
         &self,
         target: glow::Framebuffer,
         payload_id: compositor::PresentationRetainedVisualPayloadId,
+        frame_uv: [f64; 4],
         width: u32,
         height: u32,
         origin: OutputFramebufferOrigin,
@@ -959,9 +961,18 @@ impl GlesSceneRenderer {
         );
         // Lifecycle visual textures have bottom-left storage even when the
         // scanout uses top-left coordinates. Never re-import released buffers.
+        // Only the window frame is read: a CSD visual also holds the client's
+        // shadow margins, which the Genie never shows either.
+        let key_width = f64::from(visual.key.width);
+        let key_height = f64::from(visual.key.height);
+        let crop_x0 = (frame_uv[0] * key_width).round() as i32;
+        let crop_x1 = ((frame_uv[2] * key_width).round() as i32).max(crop_x0 + 1);
+        // Storage is bottom-left: the frame's top edge is the higher row.
+        let crop_low = ((1.0 - frame_uv[3]) * key_height).round() as i32;
+        let crop_high = (((1.0 - frame_uv[1]) * key_height).round() as i32).max(crop_low + 1);
         let (source_y0, source_y1) = match origin {
-            OutputFramebufferOrigin::BottomLeft => (0, visual.key.height as i32),
-            OutputFramebufferOrigin::TopLeftScanout => (visual.key.height as i32, 0),
+            OutputFramebufferOrigin::BottomLeft => (crop_low, crop_high),
+            OutputFramebufferOrigin::TopLeftScanout => (crop_high, crop_low),
         };
         let result = (|| {
             unsafe {
@@ -987,8 +998,9 @@ impl GlesSceneRenderer {
                 // a few texels per output pixel and drops thin detail such as
                 // text, so the tile would not match the Genie that lands in it.
                 let mut read = source;
-                let mut read_width = visual.key.width as i32;
-                let mut read_height = visual.key.height as i32;
+                let mut read_x = crop_x0;
+                let mut read_width = crop_x1 - crop_x0;
+                let mut read_height = crop_high - crop_low;
                 let (mut y0, mut y1) = (source_y0, source_y1);
                 let mut scratch: Vec<(glow::Framebuffer, glow::Texture)> = Vec::new();
                 while read_width / 2 >= width as i32 && read_height / 2 >= height as i32 {
@@ -1022,9 +1034,9 @@ impl GlesSceneRenderer {
                     self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
                     // Intermediate steps keep the source orientation.
                     self.gl.blit_framebuffer(
-                        0,
+                        read_x,
                         y0.min(y1),
-                        read_width,
+                        read_x + read_width,
                         y0.max(y1),
                         0,
                         0,
@@ -1034,6 +1046,7 @@ impl GlesSceneRenderer {
                         glow::LINEAR,
                     );
                     read = framebuffer;
+                    read_x = 0;
                     read_width = next_width;
                     read_height = next_height;
                     (y0, y1) = if y0 <= y1 { (0, next_height) } else { (next_height, 0) };
@@ -1042,9 +1055,9 @@ impl GlesSceneRenderer {
                 self.gl
                     .bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target));
                 self.gl.blit_framebuffer(
-                    0,
+                    read_x,
                     y0,
-                    read_width,
+                    read_x + read_width,
                     y1,
                     0,
                     0,

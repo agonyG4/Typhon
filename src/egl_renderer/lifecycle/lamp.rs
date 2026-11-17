@@ -451,27 +451,13 @@ fn lifecycle_draw_layer_matches_payload(
     matches!(layer, EglDrawLayer::LifecycleResolvedVisual(layer_payload_id) if layer_payload_id == payload_id)
 }
 
-/// The window frame inside the lifecycle visual, in group coordinates
-/// (x0, y0, x1, y1). A server-side titlebar sits on top of the client at full
-/// width, so the frame is the client extended up to the visual top; for
-/// client-side decorations the visual carries shadow margins and the frame is
-/// the client (window geometry) rect.
+/// The window frame inside the lifecycle visual; see
+/// [`oblivion_one::presentation_animation::lifecycle_window_frame_uv`].
 pub(super) fn lamp_window_frame_uv(
     visual: oblivion_one::presentation_animation::PresentationRect,
     client: oblivion_one::presentation_animation::PresentationRect,
 ) -> [f64; 4] {
-    let near = |a: f64, b: f64| (a - b).abs() < 0.5;
-    let ssd = near(client.x(), visual.x())
-        && near(client.width(), visual.width())
-        && client.y() >= visual.y();
-    let (x0, y0, x1, y1) = if ssd {
-        (visual.x(), visual.y(), visual.x() + visual.width(), client.y() + client.height())
-    } else {
-        (client.x(), client.y(), client.x() + client.width(), client.y() + client.height())
-    };
-    let u = |x: f64| ((x - visual.x()) / visual.width()).clamp(0.0, 1.0);
-    let v = |y: f64| ((y - visual.y()) / visual.height()).clamp(0.0, 1.0);
-    [u(x0), v(y0), u(x1), v(y1)]
+    oblivion_one::presentation_animation::lifecycle_window_frame_uv(visual, client)
 }
 
 fn set_lamp_uniform_rect(

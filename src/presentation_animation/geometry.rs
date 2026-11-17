@@ -230,3 +230,23 @@ pub fn presentation_damage(
         (bottom_i64.saturating_sub(top_i64)).min(i64::from(u32::MAX)) as u32,
     )
 }
+
+/// The window frame inside a lifecycle visual as (u0, v0, u1, v1) of the
+/// visual, top-left origin. A server-side titlebar sits on top of the client
+/// at full width, so the frame is the client extended up to the visual top;
+/// for client-side decorations the visual carries the client's shadow margins
+/// and the frame is the client (window geometry) rect.
+pub fn lifecycle_window_frame_uv(visual: PresentationRect, client: PresentationRect) -> [f64; 4] {
+    let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+    let ssd = near(client.x(), visual.x())
+        && near(client.width(), visual.width())
+        && client.y() >= visual.y();
+    let (x0, y0, x1, y1) = if ssd {
+        (visual.x(), visual.y(), visual.x() + visual.width(), client.y() + client.height())
+    } else {
+        (client.x(), client.y(), client.x() + client.width(), client.y() + client.height())
+    };
+    let u = |x: f64| ((x - visual.x()) / visual.width()).clamp(0.0, 1.0);
+    let v = |y: f64| ((y - visual.y()) / visual.height()).clamp(0.0, 1.0);
+    [u(x0), v(y0), u(x1), v(y1)]
+}

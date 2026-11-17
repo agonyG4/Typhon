@@ -233,6 +233,7 @@ fn egl_lifecycle_lamp_below_canonical_opaque_window_respects_painter_order() {
             width: retained_texture.key.width,
             height: retained_texture.key.height,
             retained_resource: Some(payload_id),
+            retained_frame_uv: compositor::FULL_FRAME_UV,
         });
         let request = frame_renderer.egl_scene_draw_request(
             320,
@@ -293,6 +294,7 @@ fn egl_lifecycle_lamp_below_canonical_opaque_window_respects_painter_order() {
         width: 64,
         height: 40,
         retained_resource: None,
+        retained_frame_uv: compositor::FULL_FRAME_UV,
     });
     let request = frame_renderer.egl_scene_draw_request(
         320,
