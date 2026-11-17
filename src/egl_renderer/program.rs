@@ -328,12 +328,39 @@ uniform float u_opacity;
 // stays a few pixels wide wherever the warped window is still large (a
 // portal-space radius scaled up with the window and ate its edges).
 uniform float u_corner_radius;
+// The window's own rounded frame (as drawn on the desktop): frame rect in
+// group coordinates (x0, y0, x1, y1), radius in source pixels and the source
+// size in pixels, so the radius scales with the window as it shrinks.
+uniform vec4 u_window_frame;
+uniform float u_window_radius;
+uniform vec2 u_source_size;
 in vec2 v_uv;
 in vec2 v_group;
 out vec4 out_color;
 
+float rounded_rect_coverage(vec2 point, vec2 rect_min, vec2 rect_max, float radius) {
+    vec2 half_size = (rect_max - rect_min) * 0.5;
+    radius = min(radius, min(half_size.x, half_size.y));
+    vec2 q = abs(point - (rect_min + half_size)) - (half_size - radius);
+    float distance = length(max(q, 0.0)) - radius;
+    return clamp(0.5 - distance, 0.0, 1.0);
+}
+
 void main() {
     float coverage = 1.0;
+    if (u_window_radius > 0.0) {
+        vec2 dx = dFdx(v_group);
+        vec2 dy = dFdy(v_group);
+        vec2 group_per_pixel = vec2(length(vec2(dx.x, dy.x)), length(vec2(dx.y, dy.y)));
+        vec2 size = 1.0 / max(group_per_pixel, vec2(1.0e-6));
+        vec2 scale = size / max(u_source_size, vec2(1.0));
+        coverage *= rounded_rect_coverage(
+            v_group * size,
+            u_window_frame.xy * size,
+            u_window_frame.zw * size,
+            u_window_radius * min(scale.x, scale.y)
+        );
+    }
     if (u_corner_radius > 0.0) {
         vec2 dx = dFdx(v_group);
         vec2 dy = dFdy(v_group);

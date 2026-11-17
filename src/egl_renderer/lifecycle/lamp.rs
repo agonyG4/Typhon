@@ -20,6 +20,9 @@ pub(super) struct LampUniformLocations {
     pub(super) near_translation_progress: Option<glow::UniformLocation>,
     pub(super) fill_progress: Option<glow::UniformLocation>,
     pub(super) corner_radius: Option<glow::UniformLocation>,
+    pub(super) window_frame: Option<glow::UniformLocation>,
+    pub(super) window_radius: Option<glow::UniformLocation>,
+    pub(super) source_size: Option<glow::UniformLocation>,
     pub(super) retreat_progress: Option<glow::UniformLocation>,
     pub(super) framebuffer_origin_bottom_left: Option<glow::UniformLocation>,
     pub(super) capture_target: Option<glow::UniformLocation>,
@@ -69,6 +72,9 @@ impl LampUniformLocations {
                     .get_uniform_location(program, "u_near_translation_progress"),
                 fill_progress: gl.get_uniform_location(program, "u_fill_progress"),
                 corner_radius: gl.get_uniform_location(program, "u_corner_radius"),
+                window_frame: gl.get_uniform_location(program, "u_window_frame"),
+                window_radius: gl.get_uniform_location(program, "u_window_radius"),
+                source_size: gl.get_uniform_location(program, "u_source_size"),
                 retreat_progress: gl.get_uniform_location(program, "u_retreat_progress"),
                 framebuffer_origin_bottom_left: gl
                     .get_uniform_location(program, "u_framebuffer_origin_bottom_left"),
@@ -445,6 +451,29 @@ fn lifecycle_draw_layer_matches_payload(
     _source_kind: LifecycleVisualSourceKind,
 ) -> bool {
     matches!(layer, EglDrawLayer::LifecycleResolvedVisual(layer_payload_id) if layer_payload_id == payload_id)
+}
+
+/// The window frame inside the lifecycle visual, in group coordinates
+/// (x0, y0, x1, y1). A server-side titlebar sits on top of the client at full
+/// width, so the frame is the client extended up to the visual top; for
+/// client-side decorations the visual carries shadow margins and the frame is
+/// the client (window geometry) rect.
+pub(super) fn lamp_window_frame_uv(
+    visual: oblivion_one::presentation_animation::PresentationRect,
+    client: oblivion_one::presentation_animation::PresentationRect,
+) -> [f64; 4] {
+    let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+    let ssd = near(client.x(), visual.x())
+        && near(client.width(), visual.width())
+        && client.y() >= visual.y();
+    let (x0, y0, x1, y1) = if ssd {
+        (visual.x(), visual.y(), visual.x() + visual.width(), client.y() + client.height())
+    } else {
+        (client.x(), client.y(), client.x() + client.width(), client.y() + client.height())
+    };
+    let u = |x: f64| ((x - visual.x()) / visual.width()).clamp(0.0, 1.0);
+    let v = |y: f64| ((y - visual.y()) / visual.height()).clamp(0.0, 1.0);
+    [u(x0), v(y0), u(x1), v(y1)]
 }
 
 fn set_lamp_uniform_rect(
@@ -836,6 +865,38 @@ impl LampRenderState {
                     context.gl.uniform_1_f32(
                         Some(location),
                         (tile_radius * landing * output_scale) as f32,
+                    );
+                }
+                // The window's own rounded frame, as the desktop draws it.
+                let window_corner = context
+                    .scene_state
+                    .window_corner_masks
+                    .iter()
+                    .find(|mask| mask.root_surface_id == sample.root_surface_id)
+                    .map(|mask| mask.radius);
+                let source = sample.visual_group.presented_source_visual_rect;
+                let frame = lamp_window_frame_uv(
+                    source,
+                    sample.visual_group.presented_source_client_rect,
+                );
+                if let Some(location) = &uniforms.window_radius {
+                    let radius = window_corner.map_or(0.0, |radius| f64::from(radius) * output_scale);
+                    context.gl.uniform_1_f32(Some(location), radius as f32);
+                }
+                if let Some(location) = &uniforms.window_frame {
+                    context.gl.uniform_4_f32(
+                        Some(location),
+                        frame[0] as f32,
+                        frame[1] as f32,
+                        frame[2] as f32,
+                        frame[3] as f32,
+                    );
+                }
+                if let Some(location) = &uniforms.source_size {
+                    context.gl.uniform_2_f32(
+                        Some(location),
+                        (source.width() * output_scale) as f32,
+                        (source.height() * output_scale) as f32,
                     );
                 }
                 if let Some(location) = &uniforms.retreat_progress {

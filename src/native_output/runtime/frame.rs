@@ -1152,6 +1152,17 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         window_corners.extend(pending_closes.iter().filter_map(|content| content.frozen_corner_mask));
         window_corners.sort_by_key(|mask| mask.root_surface_id);
         snapshot.shadows = snapshot.shadow_footprints(&window_corners);
+        // Windows inside a minimize/restore Genie keep their rounded frame:
+        // the lamp masks its mesh with the same corner mask (no shadow).
+        for mask in server.window_corner_masks(&lifecycle_surfaces) {
+            if !window_corners
+                .iter()
+                .any(|existing| existing.root_surface_id == mask.root_surface_id)
+            {
+                window_corners.push(mask);
+            }
+        }
+        window_corners.sort_by_key(|mask| mask.root_surface_id);
         let (snapshot, mut scene_identity_signature) = finalize_snapshot(
             snapshot,
             &external_overlay_surface_ids,
