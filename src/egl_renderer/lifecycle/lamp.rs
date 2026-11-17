@@ -19,7 +19,6 @@ pub(super) struct LampUniformLocations {
     pub(super) translation_progress: Option<glow::UniformLocation>,
     pub(super) near_translation_progress: Option<glow::UniformLocation>,
     pub(super) fill_progress: Option<glow::UniformLocation>,
-    pub(super) portal_size: Option<glow::UniformLocation>,
     pub(super) corner_radius: Option<glow::UniformLocation>,
     pub(super) retreat_progress: Option<glow::UniformLocation>,
     pub(super) framebuffer_origin_bottom_left: Option<glow::UniformLocation>,
@@ -69,7 +68,6 @@ impl LampUniformLocations {
                 near_translation_progress: gl
                     .get_uniform_location(program, "u_near_translation_progress"),
                 fill_progress: gl.get_uniform_location(program, "u_fill_progress"),
-                portal_size: gl.get_uniform_location(program, "u_portal_size"),
                 corner_radius: gl.get_uniform_location(program, "u_corner_radius"),
                 retreat_progress: gl.get_uniform_location(program, "u_retreat_progress"),
                 framebuffer_origin_bottom_left: gl
@@ -830,14 +828,6 @@ impl LampRenderState {
                 }
                 // Same radius the Dock gives the minimized tile (8 % of the
                 // icon, at least 3 px), faded in over the landing.
-                let portal = sample.visual_group.portal_rect;
-                if let Some(location) = &uniforms.portal_size {
-                    context.gl.uniform_2_f32(
-                        Some(location),
-                        (portal.width() * output_scale) as f32,
-                        (portal.height() * output_scale) as f32,
-                    );
-                }
                 if let Some(location) = &uniforms.corner_radius {
                     let anchor = sample.visual_group.anchor_rect;
                     let tile_radius =

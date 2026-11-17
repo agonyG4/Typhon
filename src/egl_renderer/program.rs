@@ -322,9 +322,11 @@ const LAMP_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision mediump float;
 uniform sampler2D u_texture;
 uniform float u_opacity;
-// Landing shape: the Dock tile's rounded corners, in portal pixels. The
+// Landing shape: the Dock tile's rounded corners, in screen pixels. The
 // radius grows from 0 while the window lands, so the last frame is the tile.
-uniform vec2 u_portal_size;
+// The group's on-screen size comes from the local derivatives, so the corner
+// stays a few pixels wide wherever the warped window is still large (a
+// portal-space radius scaled up with the window and ate its edges).
 uniform float u_corner_radius;
 in vec2 v_uv;
 in vec2 v_group;
@@ -333,9 +335,13 @@ out vec4 out_color;
 void main() {
     float coverage = 1.0;
     if (u_corner_radius > 0.0) {
-        vec2 half_size = u_portal_size * 0.5;
+        vec2 dx = dFdx(v_group);
+        vec2 dy = dFdy(v_group);
+        vec2 group_per_pixel = vec2(length(vec2(dx.x, dy.x)), length(vec2(dx.y, dy.y)));
+        vec2 size = 1.0 / max(group_per_pixel, vec2(1.0e-6));
+        vec2 half_size = size * 0.5;
         float radius = min(u_corner_radius, min(half_size.x, half_size.y));
-        vec2 q = abs(v_group * u_portal_size - half_size) - (half_size - radius);
+        vec2 q = abs(v_group * size - half_size) - (half_size - radius);
         float distance = length(max(q, 0.0)) - radius;
         coverage = clamp(0.5 - distance, 0.0, 1.0);
     }
