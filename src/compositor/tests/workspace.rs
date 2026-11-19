@@ -193,7 +193,13 @@ impl Dispatch<client_ext_workspace_handle_v1::ExtWorkspaceHandleV1, ()> for Work
 #[test]
 fn wire_visibility_is_atomic_and_independent_of_astrea_manager() {
     let socket_name = unique_socket_name();
-    let server = OwnCompositorServer::bind_cpu_composition(&socket_name).unwrap();
+    let mut server = OwnCompositorServer::bind_cpu_composition(&socket_name).unwrap();
+    server
+        .set_animation_configuration(crate::animation_control::AnimationConfiguration {
+            follow_moved_window: false,
+            ..Default::default()
+        })
+        .unwrap();
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
@@ -412,7 +418,13 @@ fn wire_visibility_is_atomic_and_independent_of_astrea_manager() {
 #[test]
 fn wire_regular_workspace_migration_is_atomic() {
     let socket_name = unique_socket_name();
-    let server = OwnCompositorServer::bind_cpu_composition(&socket_name).unwrap();
+    let mut server = OwnCompositorServer::bind_cpu_composition(&socket_name).unwrap();
+    server
+        .set_animation_configuration(crate::animation_control::AnimationConfiguration {
+            follow_moved_window: false,
+            ..Default::default()
+        })
+        .unwrap();
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
 

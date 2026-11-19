@@ -4,6 +4,7 @@ use crate::presentation_animation::{
     PresentationRetainedVisualIdentity, PresentationRetainedVisualKind, PresentationRevisionId,
     PresentationTransactionId,
 };
+use crate::wm::WorkspaceId;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -63,6 +64,9 @@ pub struct WindowExitFrozenContent {
     pub painter_order: WindowExitPainterOrder,
     pub render_generation: u64,
     pub effect_identity_signature: u64,
+    /// Regular workspace the window closed on, so a workspace slide that
+    /// overlaps the exit moves the retained visual with its workspace.
+    pub workspace: Option<WorkspaceId>,
 }
 
 #[derive(Debug)]
@@ -362,7 +366,23 @@ impl CompositorState {
     pub(in crate::compositor) fn active_window_exit_render_groups(
         &self,
     ) -> Vec<WindowExitRenderGroup> {
-        self.window_exit_payloads.active_render_groups()
+        self.window_exit_payloads
+            .active_render_groups()
+            .into_iter()
+            .filter(|group| self.window_exit_workspace_is_presentable(group.content.workspace))
+            .collect()
+    }
+
+    /// An exit stays drawn while its workspace is on screen or still part of a
+    /// running slide; once the user has left that workspace it must vanish.
+    fn window_exit_workspace_is_presentable(&self, workspace: Option<WorkspaceId>) -> bool {
+        let Some(workspace) = workspace else {
+            return true;
+        };
+        self.workspace_manager.is_visible(workspace)
+            || self
+                .workspace_presentation
+                .path_contains_workspace(&self.workspace_manager, workspace)
     }
 
     pub(in crate::compositor) fn window_exit_effects_for_presentation(
@@ -638,6 +658,7 @@ mod tests {
                 },
                 render_generation: 1,
                 effect_identity_signature: 1,
+                workspace: None,
             }),
             held_release_obligations: Vec::new(),
         }

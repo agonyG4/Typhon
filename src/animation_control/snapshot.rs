@@ -18,6 +18,7 @@ pub struct AnimationConfigurationSnapshot {
     pub slide_wallpaper: bool,
     #[serde(default = "default_true")]
     pub click_wallpaper_reveals_desktop: bool,
+    pub follow_moved_window: bool,
     pub preset: String,
     pub speed: f64,
     pub overrides: BTreeMap<String, String>,
@@ -32,6 +33,7 @@ impl From<&AnimationConfiguration> for AnimationConfigurationSnapshot {
             animate_maximized_window_open: configuration.animate_maximized_window_open,
             slide_wallpaper: configuration.slide_wallpaper,
             click_wallpaper_reveals_desktop: configuration.click_wallpaper_reveals_desktop,
+            follow_moved_window: configuration.follow_moved_window,
             preset: configuration.preset.id().to_string(),
             speed: configuration.speed,
             overrides: configuration

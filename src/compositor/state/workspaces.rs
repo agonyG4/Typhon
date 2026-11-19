@@ -75,9 +75,6 @@ impl CompositorState {
         if self.lifecycle_animation_has_pending_visible() {
             return Some("retained_lifecycle_active");
         }
-        if self.window_exit_payloads.active_payloads().next().is_some() {
-            return Some("window_exit_active");
-        }
         // A held button, a window being moved or a drag in flight keeps the
         // slide: the switch ends the departing window's interaction before the
         // first slide frame, and the drag icon and cursor are not workspace
@@ -666,7 +663,16 @@ impl CompositorState {
         let Some(window_id) = self.focused_window_id else {
             return false;
         };
-        self.move_window_family_to_workspace(window_id, workspace)
+        let moved = self.move_window_family_to_workspace(window_id, workspace);
+        if moved
+            && workspace != self.active_workspace()
+            && self.animation_control.configuration().follow_moved_window
+        {
+            // Topmost in the destination, so the switch focuses it.
+            let _ = self.raise_window_id(window_id);
+            let _ = self.activate_workspace(workspace);
+        }
+        moved
     }
 
     fn cancel_workspace_transition_state_for_window_ids(&mut self, window_ids: &[WindowId]) {

@@ -764,7 +764,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                     offset_x: second.translation_x - first.translation_x,
                 })
             });
-        let workspace_clips_by_owner_root = workspace_presentation_sample
+        let mut workspace_clips_by_owner_root = workspace_presentation_sample
             .as_ref()
             .map(|sample| {
                 workspace_by_owner_root
@@ -893,6 +893,31 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             ids.sort_unstable();
             Cow::Owned(ids)
         };
+        // A closing window slides with the workspace it closed on.
+        if let Some(sample) = workspace_presentation_sample.as_ref() {
+            for exit in &exits {
+                let Some(workspace) = exit.content.workspace else { continue };
+                let Some(participant) = sample
+                    .participants
+                    .iter()
+                    .find(|participant| participant.workspace == workspace)
+                else {
+                    continue;
+                };
+                let root = exit.content.root_surface_id;
+                workspace_translations_by_owner_root
+                    .insert(root, (participant.translation_x, participant.translation_y));
+                if let Some(clip) = PresentationClipRect::new(
+                    participant.logical_cell_clip.x,
+                    participant.logical_cell_clip.y,
+                    participant.logical_cell_clip.width,
+                    participant.logical_cell_clip.height,
+                ) {
+                    workspace_clips_by_owner_root
+                        .insert(root, (exit.content.scene_node_id, clip));
+                }
+            }
+        }
         let all_canonical_ordered_surfaces = exit_parts.surfaces;
         let all_canonical_ordered_nodes = exit_parts.scene_nodes;
         let all_canonical_ordered_owners = exit_parts.owner_roots;

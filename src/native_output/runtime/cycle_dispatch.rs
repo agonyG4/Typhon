@@ -389,6 +389,8 @@ struct AnimationConfigurationSetArgs {
 #[serde(deny_unknown_fields)]
 struct KeyboardLayoutSetArgs {
     index: u32,
+    #[serde(default = "default_true")]
+    follow_moved_window: bool,
 }
 
 #[derive(Debug)]
@@ -1068,6 +1070,7 @@ impl NativeRuntime {
                     Ok(configuration) => configuration,
                     Err(error) => {
                         return Some(ControlResponse::failure(
+                follow_moved_window: args.follow_moved_window,
                             request.id,
                             ControlError::new(
                                 ControlErrorCode::InvalidArgument,
@@ -3219,6 +3222,7 @@ mod tests {
             MaterialSetError::UnsupportedCapability(
                 oblivion_one::material::MaterialDimension::Blur,
             ),
+                follow_moved_window: args.follow_moved_window,
         );
 
         assert_eq!(response.id, 73);

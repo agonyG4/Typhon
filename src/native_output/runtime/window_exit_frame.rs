@@ -238,7 +238,7 @@ mod pending_tests {
             canonical_rect: canonical, close_geometry_target: physical, close_curve: curve, close_opacity_curve: curve,
             source_presented_rect: physical, source_presented_opacity: opacity, source_presented_clip: clip,
             frozen_decoration: None, frozen_corner_mask: None, effect_scene: Arc::new(Default::default()),
-            painter_order: WindowExitPainterOrder { scene_band: 0, layer_rank: 0, stack_position: 0 }, render_generation: 1, effect_identity_signature: 1,
+            painter_order: WindowExitPainterOrder { scene_band: 0, layer_rank: 0, stack_position: 0 }, render_generation: 1, effect_identity_signature: 1, workspace: None,
         });
         let id = NonZeroU64::new(1).unwrap();
         let mut sample = PresentationSceneSample::empty_for_output(OutputId::from_raw(1).unwrap(), AnimationTime::from_nanos(1), PresentationSampleTimeSource::ScheduledTarget);

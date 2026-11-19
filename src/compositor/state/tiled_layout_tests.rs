@@ -1094,6 +1094,12 @@ fn active_tiled_resize_migration_commits_inside_one_outer_layout_batch() {
 
     let before_migration_render = state.render_generation;
     let before_migration_layout = state.layout_generation;
+    state
+        .set_animation_configuration(crate::animation_control::AnimationConfiguration {
+            follow_moved_window: false,
+            ..Default::default()
+        })
+        .unwrap();
     assert!(state.move_focused_window_to_workspace(WorkspaceId::new(2).unwrap()));
 
     assert!(state.window_interaction.is_none());

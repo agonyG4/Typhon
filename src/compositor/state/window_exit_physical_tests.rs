@@ -560,7 +560,7 @@ fn popin_close_is_admitted_and_activates_with_its_own_fade_curve() {
 }
 
 #[test]
-fn active_workspace_slide_declines_new_window_exit_preparation() {
+fn active_workspace_slide_coexists_with_new_window_exit_preparation() {
     let (mut state, root_surface_id, scene_node_id, window_id) =
         admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
     let target_workspace = crate::wm::WorkspaceId::new(2).expect("target workspace");
@@ -584,15 +584,11 @@ fn active_workspace_slide_declines_new_window_exit_preparation() {
     publish_admission_evidence(&mut state, root_surface_id, scene_node_id, 3);
     assert!(state.workspace_presentation.transition().is_some());
 
-    assert!(!state.prepare_window_exit(root_surface_id));
+    assert!(state.prepare_window_exit(root_surface_id));
 
+    // The slide keeps running; the exit records the workspace it closed on.
     assert!(state.workspace_presentation.transition().is_some());
-    assert!(state.window_exit_payloads.can_prepare_root(root_surface_id));
-    assert!(state.active_window_exit_render_groups().is_empty());
-    assert!(state.remove_desktop_window(window_id).is_some());
-    assert!(state.window(window_id).is_none());
-    assert!(state.workspace_presentation.transition().is_some());
-    assert!(state.active_window_exit_render_groups().is_empty());
+    assert!(state.window_exit_payloads.has_prepared_root(root_surface_id));
 }
 
 #[test]
@@ -1230,6 +1226,7 @@ fn activate_window_exit(
             },
             render_generation: 1,
             effect_identity_signature: 1,
+            workspace: None,
         }),
         held_release_obligations,
     };

@@ -112,13 +112,6 @@ impl CompositorState {
     /// DMA-BUF release tokens move into the dedicated prepared store before
     /// canonical teardown starts.
     pub(in crate::compositor) fn prepare_window_exit(&mut self, root_surface_id: u32) -> bool {
-        if self.workspace_presentation.transition().is_some() {
-            eprintln!(
-                "typhon.window_exit_admission event=preparation_skipped root_surface_id={} reason=workspace_presentation_active",
-                root_surface_id,
-            );
-            return false;
-        }
         let effect = self.animation_control.effective_effect(
             AnimationSlot::WindowClose,
             self.animation_runtime_capabilities(),
@@ -406,6 +399,7 @@ impl CompositorState {
             },
             render_generation: current_render_generation,
             effect_identity_signature: current_effects.signature,
+            workspace: self.regular_workspace_for_presentation_owner(root_surface_id),
         });
 
         let mut held_release_obligations = Vec::new();
