@@ -810,6 +810,10 @@ impl CompositorState {
         role.retired_configure_serials.drain(..excess);
         role.last_configure_size = None;
         role.initial_configure_sent = false;
+        // The unmap returns the surface to its initial state. Send the fresh configure now
+        // instead of waiting for another empty commit: xwayland-satellite waits for a
+        // configure after its null commit and never sends one.
+        self.configure_layer_surface(surface_id);
         if was_mapped {
             self.unregister_layer_surface_popups(surface_id);
             self.arrange_layer_surfaces_and_reconfigure_stateful_windows_from(
@@ -904,6 +908,12 @@ impl CompositorState {
             .position(|configure| configure.serial == serial)
         else {
             if role.retired_configure_serials.contains(&serial) {
+                // A client that took the configure it had in flight for the remap one has
+                // handled a configure: let its next buffer map instead of killing it. The
+                // configure sent on unmap stays pending and ackable.
+                if !role.mapped && role.initial_configure_sent {
+                    role.initial_configure_acknowledged = true;
+                }
                 layer_shell_debug_log(|| {
                     format!("ack surface={surface_id} serial={serial} retired by unmap, ignored")
                 });
