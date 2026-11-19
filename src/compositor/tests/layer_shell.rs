@@ -2140,3 +2140,43 @@ fn acking_latest_configure_maps_and_repaints_without_stale_configure_error() {
     commands.send(ServerCommand::Stop).unwrap();
     let _server = server_thread.join().unwrap();
 }
+
+// A layer-shell protocol error is posted deferred; the killed client's surfaces must still be
+// torn down even while its socket stays open (satellite's Steam window outlived it).
+#[test]
+fn deferred_layer_protocol_error_tears_down_client_surfaces() {
+    let socket_name = unique_socket_name();
+    let socket_path = runtime_socket_path(&socket_name);
+    let server = OwnCompositorServer::bind_cpu_composition(socket_name).unwrap();
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+    let (connection, mut queue, qh, compositor, shm, layer_shell) =
+        connect_layer_client(&socket_path);
+    let mut state = RegistryTestState::default();
+    state.suppress_layer_surface_ack = true;
+
+    let (surface, layer_surface) = create_layer_surface(
+        &compositor,
+        &layer_shell,
+        &qh,
+        client_zwlr_layer_shell_v1::Layer::Top,
+        "doomed",
+    );
+    layer_surface.set_size(200, 50);
+    surface.commit();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    commit_test_buffered_surface(&surface, &shm, &qh, 200, 50).unwrap();
+    connection.flush().unwrap();
+    assert!(queue.roundtrip(&mut state).is_err());
+
+    wait_for_server_commands(&commands);
+    wait_for_server_commands(&commands);
+    let server = stop_controllable_test_server(commands, server_thread);
+    drop(connection);
+    assert!(
+        server.state.surface_client_ids.is_empty(),
+        "surfaces of a client killed by a deferred protocol error leaked: {:?}",
+        server.state.surface_client_ids.keys().collect::<Vec<_>>()
+    );
+    assert!(server.state.layer_surfaces.is_empty());
+}

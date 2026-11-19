@@ -61,6 +61,9 @@ pub(in crate::compositor) fn post_fatal_protocol_error<I: Resource>(
     // This is the only raw fatal emitter in compositor source. The owning client
     // is terminal and diagnostics are recorded before the wire is killed.
     resource.post_error(code, message);
+    if let Some(data) = client.get_data::<crate::compositor::server::TyphonClientData>() {
+        data.note_killed_by_protocol_error(client.id());
+    }
     true
 }
 

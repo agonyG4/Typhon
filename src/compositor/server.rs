@@ -173,17 +173,37 @@ pub(in crate::compositor) struct TyphonClientData {
 struct DisconnectedClient {
     client_id: ClientId,
     pid: Option<i32>,
+    /// Killed by a protocol error during this dispatch cycle: tear down on the next
+    /// one so requests the client queued earlier in its batch still reach the backend.
+    hold_one_cycle: bool,
 }
-impl ClientData for TyphonClientData {
-    fn disconnected(&self, client_id: ClientId, _reason: DisconnectReason) {
+impl TyphonClientData {
+    /// Queue the teardown of a client killed by a protocol error. libwayland's
+    /// backend marks the client dead in `post_error` and then skips
+    /// `ClientData::disconnected` when it destroys it, so without this the
+    /// client's windows outlive it.
+    pub(in crate::compositor) fn note_killed_by_protocol_error(&self, client_id: ClientId) {
+        self.queue_disconnect(client_id, true);
+    }
+
+    fn queue_disconnect(&self, client_id: ClientId, hold_one_cycle: bool) {
         let pid = self
             .client_pids
             .lock()
             .ok()
             .and_then(|mut pids| pids.remove(&client_id));
         if let Ok(mut clients) = self.disconnected_clients.lock() {
-            clients.push(DisconnectedClient { client_id, pid });
+            clients.push(DisconnectedClient {
+                client_id,
+                pid,
+                hold_one_cycle,
+            });
         }
+    }
+}
+impl ClientData for TyphonClientData {
+    fn disconnected(&self, client_id: ClientId, _reason: DisconnectReason) {
+        self.queue_disconnect(client_id, false);
     }
 }
 impl Drop for OwnCompositorServer {
@@ -3255,6 +3275,23 @@ impl OwnCompositorServer {
             .lock()
             .map(|mut clients| std::mem::take(&mut *clients))
             .unwrap_or_default();
+        let mut held = Vec::new();
+        let disconnected = disconnected
+            .into_iter()
+            .filter_map(|mut disconnected| {
+                if std::mem::take(&mut disconnected.hold_one_cycle) {
+                    held.push(disconnected);
+                    None
+                } else {
+                    Some(disconnected)
+                }
+            })
+            .collect::<Vec<_>>();
+        if !held.is_empty()
+            && let Ok(mut clients) = self.disconnected_clients.lock()
+        {
+            clients.extend(held);
+        }
         for disconnected in disconnected {
             let summary = self
                 .state
