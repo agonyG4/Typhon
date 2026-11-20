@@ -475,12 +475,19 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn workspace_protocol_snapshot(&self) -> WorkspaceProtocolSnapshot {
+        // Desktops kept from the Spaces bar stay listed while empty.
+        let mut listed = self.regular_workspace_occupancy();
+        listed.extend(
+            self.workspace_manager
+                .workspaces()
+                .filter(|workspace| self.workspace_is_kept(*workspace)),
+        );
         WorkspaceProtocolSnapshot::from_workspace_ids(
             self.workspace_manager.workspaces(),
             // One group spans every output; each output's shown workspace is
             // active in it.
             self.workspace_manager.visible_workspaces(),
-            &self.regular_workspace_occupancy(),
+            &listed,
         )
     }
 

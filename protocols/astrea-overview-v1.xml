@@ -62,6 +62,15 @@
       <arg name="mode" type="uint" enum="mode"/>
     </request>
 
+    <request name="rename">
+      <description summary="name a desktop">
+        Sets the name shown for a desktop. An empty name restores the default.
+        The name is trimmed and limited to 64 characters.
+      </description>
+      <arg name="workspace" type="uint"/>
+      <arg name="name" type="string"/>
+    </request>
+
     <request name="destroy" type="destructor"/>
 
     <event name="state">
@@ -94,8 +103,11 @@
       <description summary="one Spaces bar card">
         The rectangle is the expanded thumbnail; label it below. workspace is
         the Typhon workspace number (ext-workspace id typhon.workspace.N).
+        name is the user's name for the desktop, empty for the default; a card
+        being dragged moves with the pointer.
       </description>
       <arg name="workspace" type="uint"/>
+      <arg name="name" type="string"/>
       <arg name="x" type="int"/>
       <arg name="y" type="int"/>
       <arg name="width" type="int"/>
@@ -114,6 +126,18 @@
       <arg name="width" type="int"/>
       <arg name="height" type="int"/>
       <arg name="flags" type="uint" enum="window_flags"/>
+    </event>
+
+    <event name="menu">
+      <description summary="the user asked for a desktop's menu">
+        Sent on a secondary click on a desktop card, at the output-local
+        pointer position. While the shell shows a surface with exclusive
+        keyboard interactivity, the overview leaves input to it; the menu goes
+        away by destroying that surface.
+      </description>
+      <arg name="workspace" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
     </event>
 
     <event name="done">

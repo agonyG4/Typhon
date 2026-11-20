@@ -871,7 +871,7 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn send_pointer_motion(&mut self, x: f64, y: f64) {
-        if self.workspace_overview_active() {
+        if self.workspace_overview_owns_input() {
             self.update_pointer_position_state(x, y);
             return;
         }
@@ -1078,7 +1078,7 @@ impl CompositorState {
             self.workspace_overview_pointer_moved();
             self.update_active_drag_icon_position();
             self.update_toplevel_drag_position();
-            if !self.workspace_overview_active() {
+            if !self.workspace_overview_owns_input() {
                 self.follow_pointer_to_output(x, y);
             }
             self.update_ext_capture_cursor_sessions();
@@ -1155,7 +1155,7 @@ impl CompositorState {
         sample: PointerMotionSample,
     ) {
         self.last_pointer_motion_usec = Some(sample.timestamp_usec);
-        if self.workspace_overview_active() {
+        if self.workspace_overview_owns_input() {
             if let Some(position) = sample.absolute {
                 self.update_pointer_position_state(position.x, position.y);
             }

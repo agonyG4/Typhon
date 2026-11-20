@@ -225,11 +225,27 @@ impl WorkspacePresentationTransition {
     }
 }
 
+/// The one spring every desktop-level motion uses: workspace slides, special
+/// workspaces and the workspace overview, so they all move alike.
+pub(in crate::compositor) fn workspace_spring() -> SpringSpec {
+    SpringSpec::new(300.0, 38.1051)
+}
+
 /// Spring curve shared by every workspace-slide presentation (regular
 /// workspaces and special workspaces), scaled by the configured speed.
 pub(in crate::compositor) fn workspace_slide_curve(speed: f64) -> AnimationCurve {
     crate::animation_control::scale_curve(
-        AnimationCurve::spring(SpringSpec::new(300.0, 38.1051).with_settlement(0.0001, 0.002)),
+        AnimationCurve::spring(workspace_spring().with_settlement(0.0001, 0.002)),
+        speed,
+    )
+}
+
+/// [`workspace_spring`] settled for a 0..1 progress instead of workspace
+/// positions: 0.002 is a fraction of a pixel of the motion and of opacity, so
+/// it does not spend ~90 invisible frames in its tail.
+pub(in crate::compositor) fn workspace_progress_curve(speed: f64) -> AnimationCurve {
+    crate::animation_control::scale_curve(
+        AnimationCurve::spring(workspace_spring().with_settlement(0.002, 0.05)),
         speed,
     )
 }

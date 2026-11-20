@@ -491,7 +491,10 @@ impl CompositorState {
         self.restore_desktop_reveal("workspace-switch");
         let outcome = self.workspace_manager.activate(workspace);
         let previous_workspace = match outcome {
-            WorkspaceSwitchOutcome::Changed { previous, .. } => previous,
+            WorkspaceSwitchOutcome::Changed { previous, .. } => {
+                self.note_workspace_left(previous);
+                previous
+            }
             WorkspaceSwitchOutcome::FocusedOutput { .. } => {
                 self.focus_workspace_on_focused_output();
                 return outcome;
@@ -596,6 +599,14 @@ impl CompositorState {
         workspace: WorkspaceId,
     ) -> bool {
         self.move_window_family_to_location(window_id, WorkspaceLocation::Regular(workspace))
+    }
+
+    /// Moves many windows between workspaces in one membership transition.
+    pub(in crate::compositor) fn move_windows_to_locations(
+        &mut self,
+        desired: &HashMap<WindowId, WorkspaceLocation>,
+    ) -> bool {
+        self.apply_workspace_membership_transition(self.plan_workspace_membership_transition(desired))
     }
 
     fn move_window_family_to_location(
@@ -1047,7 +1058,7 @@ impl CompositorState {
         result
     }
 
-    fn queue_workspace_publication_commands(&mut self) {
+    pub(in crate::compositor) fn queue_workspace_publication_commands(&mut self) {
         let (output_width, output_height) = self.output_dimensions();
         self.backend_commands.push(
             crate::compositor::window_backend::WindowBackendCommand::PublishWorkspaceState {

@@ -103,7 +103,7 @@ impl CompositorState {
     /// Surface that receives pointer events right now, with pointer focus
     /// established on it (as `wl_pointer.axis` does).
     fn gesture_target_surface(&mut self) -> Option<wl_surface::WlSurface> {
-        if self.workspace_overview_active() {
+        if self.workspace_overview_owns_input() {
             return None;
         }
         if self.wayland_pointer_dnd_routing_active() {

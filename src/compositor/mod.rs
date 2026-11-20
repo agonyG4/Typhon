@@ -886,6 +886,11 @@ pub struct CompositorState {
     workspace_overview_buttons: HashSet<u32>,
     workspace_overview_observers:
         Vec<crate::astrea_overview::server::astrea_overview_v1::AstreaOverviewV1>,
+    /// Desktops created from the Spaces bar; listed while empty until the user
+    /// enters and leaves them still empty.
+    kept_workspaces: std::collections::BTreeSet<crate::wm::WorkspaceId>,
+    /// Names the user gave desktops; the rest show their default name.
+    workspace_names: HashMap<crate::wm::WorkspaceId, String>,
     pub(in crate::compositor) desktop_reveal: Option<state::desktop_reveal::DesktopReveal>,
     pub(in crate::compositor) applied_override_redirect_stack: Option<(XwaylandGeneration, u64)>,
     xwayland_scene_batch: XwaylandSceneBatchState,

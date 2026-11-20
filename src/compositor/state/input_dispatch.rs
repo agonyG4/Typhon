@@ -1197,7 +1197,7 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn send_pointer_axis_frame(&mut self, frame: PointerAxisFrame) {
-        if self.workspace_overview_active() {
+        if self.workspace_overview_owns_input() {
             return;
         }
         let horizontal_empty = frame.horizontal.continuous == Some(0.0)

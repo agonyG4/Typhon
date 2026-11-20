@@ -1708,7 +1708,7 @@ pub(crate) fn apply_native_input_effect(
             });
     }
     for event in effect.pointer_buttons {
-        if context.server.workspace_overview_active() {
+        if context.server.workspace_overview_owns_input() {
             context
                 .server
                 .send_pointer_button_without_publication(event.button, event.pressed);

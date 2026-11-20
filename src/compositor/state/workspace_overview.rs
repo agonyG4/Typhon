@@ -19,6 +19,9 @@ use crate::wm::{WorkspaceId, WorkspaceSwitchOutcome};
 use std::num::NonZeroU64;
 
 const LEFT_BUTTON: u32 = 0x110;
+const RIGHT_BUTTON: u32 = 0x111;
+/// Longest desktop name kept, in characters.
+const WORKSPACE_NAME_MAX_CHARS: usize = 64;
 const KEY_ESC: u32 = 1;
 const KEY_ENTER: u32 = 28;
 const KEY_SPACE: u32 = 57;
@@ -268,6 +271,13 @@ impl CompositorState {
         self.workspace_overview.is_some() && !self.session_lock.hides_content()
     }
 
+    /// The overview takes every input event, except while the shell shows a
+    /// modal surface over it (screenshot UI, desktop rename): an exclusive
+    /// keyboard layer surface gets input as usual.
+    pub(in crate::compositor) fn workspace_overview_owns_input(&self) -> bool {
+        self.workspace_overview_active() && self.active_exclusive_layer_surface_id().is_none()
+    }
+
     pub(in crate::compositor) fn workspace_overview_on_presenting_output(&self) -> bool {
         self.workspace_overview_active()
             && self.workspace_overview.as_ref().is_some_and(|overview| {
@@ -280,10 +290,7 @@ impl CompositorState {
             .animation_control
             .configuration()
             .speed_for(AnimationSlot::WorkspaceSwitch);
-        crate::animation_control::scale_curve(
-            AnimationCurve::spring(SpringSpec::new(260.0, 33.0).with_settlement(0.0005, 0.004)),
-            speed,
-        )
+        super::workspace_presentation::workspace_progress_curve(speed)
     }
 
     fn workspace_overview_now() -> AnimationTime {
@@ -374,6 +381,7 @@ impl CompositorState {
             highlight: None,
             settle_frame_pending: true,
         });
+        self.prune_workspace_names();
         self.clear_pointer_focus();
         self.workspace_overview_changed();
         true
@@ -513,17 +521,13 @@ impl CompositorState {
             .workspaces()
             .filter(|id| self.workspace_manager.workspace_output(*id) == output)
             .collect::<Vec<_>>();
-        let occupied = self
-            .window_stacking
-            .iter()
-            .filter_map(|&id| self.window(id))
-            .filter(|window| window.is_workspace_managed())
-            .filter_map(|window| self.regular_workspace_for_presentation_owner(window.root_surface_id))
-            .collect::<HashSet<_>>();
+        let occupied = self.occupied_regular_workspaces();
         let mut spaces = candidates
             .iter()
             .copied()
-            .filter(|id| *id == workspace || occupied.contains(id))
+            .filter(|id| {
+                *id == workspace || occupied.contains(id) || self.kept_workspaces.contains(id)
+            })
             .map(|workspace| OverviewSpace {
                 workspace,
                 new: false,
@@ -540,6 +544,154 @@ impl CompositorState {
             });
         }
         spaces
+    }
+
+    /// Regular workspaces holding at least one managed window.
+    fn occupied_regular_workspaces(&self) -> HashSet<WorkspaceId> {
+        self.window_stacking
+            .iter()
+            .filter_map(|&id| self.window(id))
+            .filter(|window| window.is_workspace_managed())
+            .filter_map(|window| self.regular_workspace_for_presentation_owner(window.root_surface_id))
+            .collect()
+    }
+
+    /// A desktop the user left empty goes away, with its name.
+    pub(in crate::compositor) fn note_workspace_left(&mut self, workspace: WorkspaceId) {
+        if self.occupied_regular_workspaces().contains(&workspace) {
+            return;
+        }
+        let kept = self.kept_workspaces.remove(&workspace);
+        let named = self.workspace_names.remove(&workspace).is_some();
+        if kept || named {
+            self.queue_workspace_publication_commands();
+        }
+    }
+
+    /// Forgets names of desktops that are no longer listed anywhere.
+    fn prune_workspace_names(&mut self) {
+        if self.workspace_names.is_empty() {
+            return;
+        }
+        let occupied = self.occupied_regular_workspaces();
+        let visible = self.workspace_manager.visible_workspaces();
+        let kept = &self.kept_workspaces;
+        self.workspace_names.retain(|id, _| {
+            occupied.contains(id) || kept.contains(id) || visible.contains(*id)
+        });
+    }
+
+    pub(in crate::compositor) fn workspace_name(&self, workspace: WorkspaceId) -> Option<&str> {
+        self.workspace_names.get(&workspace).map(String::as_str)
+    }
+
+    pub(in crate::compositor) fn workspace_is_kept(&self, workspace: WorkspaceId) -> bool {
+        self.kept_workspaces.contains(&workspace)
+    }
+
+    /// Names a desktop; an empty name restores the default one.
+    pub(in crate::compositor) fn rename_workspace(&mut self, workspace: u32, name: &str) -> bool {
+        let Some(workspace) = WorkspaceId::new(workspace)
+            .filter(|workspace| self.workspace_manager.contains(*workspace))
+        else {
+            return false;
+        };
+        let name = name
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(WORKSPACE_NAME_MAX_CHARS)
+            .collect::<String>();
+        let changed = if name.is_empty() {
+            self.workspace_names.remove(&workspace).is_some()
+        } else {
+            self.workspace_names.insert(workspace, name.clone()) != Some(name)
+        };
+        if changed {
+            self.queue_workspace_publication_commands();
+            self.publish_workspace_overview();
+        }
+        changed
+    }
+
+    /// Moves the desktop `from` to the position of `to` in the Spaces bar.
+    /// Positions are workspace numbers, so the desktops in between shift by
+    /// one and their windows, names and kept state move with them.
+    fn reorder_overview_workspace(&mut self, from: WorkspaceId, to: WorkspaceId) -> bool {
+        let Some(overview) = self.workspace_overview.as_ref() else {
+            return false;
+        };
+        let order = overview
+            .spaces
+            .iter()
+            .filter(|space| !space.new)
+            .map(|space| space.workspace)
+            .collect::<Vec<_>>();
+        let Some(from_index) = order.iter().position(|id| *id == from) else {
+            return false;
+        };
+        // Dropping on the new desktop moves the card to the end.
+        let to_index = order
+            .iter()
+            .position(|id| *id == to)
+            .unwrap_or(order.len() - 1);
+        if from_index == to_index {
+            return false;
+        }
+        let mut moved = order.clone();
+        let workspace = moved.remove(from_index);
+        moved.insert(to_index, workspace);
+        // The contents of moved[k] end up on workspace order[k].
+        let destination = moved
+            .iter()
+            .zip(&order)
+            .filter(|(source, target)| source != target)
+            .map(|(source, target)| (*source, *target))
+            .collect::<HashMap<_, _>>();
+
+        let desired = self
+            .desktop_windows
+            .iter()
+            .filter_map(|(window_id, window)| {
+                let source = window.management?.regular_workspace()?;
+                let target = destination.get(&source)?;
+                Some((*window_id, WorkspaceLocation::Regular(*target)))
+            })
+            .collect::<HashMap<_, _>>();
+        if !desired.is_empty() {
+            self.move_windows_to_locations(&desired);
+        }
+        let mut names = HashMap::new();
+        let mut kept = Vec::new();
+        for (source, target) in &destination {
+            if let Some(name) = self.workspace_names.remove(source) {
+                names.insert(*target, name);
+            }
+            if self.kept_workspaces.remove(source) {
+                kept.push(*target);
+            }
+        }
+        self.workspace_names.extend(names);
+        self.kept_workspaces.extend(kept);
+
+        // The shown desktop keeps being the shown one wherever it moved.
+        let shown = self.workspace_overview.as_ref().map(|overview| overview.workspace);
+        if let Some(shown) = shown
+            && let Some(target) = destination.get(&shown).copied()
+            && let Some(mut overview) = self.workspace_overview.take()
+        {
+            let kept = self.kept_workspaces.clone();
+            let names = self.workspace_names.clone();
+            self.activate_workspace(target);
+            self.kept_workspaces = kept;
+            self.workspace_names = names;
+            self.workspace_presentation.clear();
+            overview.workspace = target;
+            self.workspace_overview = Some(overview);
+        }
+        self.queue_workspace_publication_commands();
+        self.refresh_workspace_overview_spaces();
+        true
     }
 
     fn workspace_overview_geometry(&self, overview: &WorkspaceOverview) -> OverviewGeometry {
@@ -745,7 +897,7 @@ impl CompositorState {
             let canonical = target.canonical_rect();
             match self.workspace_overview_role(overview, target.root_surface_id()) {
                 Some(OverviewRole::Card(index)) => {
-                    let card = geometry.card(index);
+                    let card = self.overview_card_rect(overview, &geometry, index);
                     if let Some(rect) = geometry.thumbnail(card, canonical) {
                         transforms.push(overview_transform(target, rect));
                         opacities.push((target, open * bar));
@@ -864,7 +1016,11 @@ impl CompositorState {
         let bar = overview
             .bar
             .value(overview.curve, Self::workspace_overview_now());
+        let dragged_card = self.workspace_overview_card_drag().map(|(workspace, _)| workspace);
         for (index, space) in overview.spaces.iter().enumerate() {
+            if dragged_card == Some(space.workspace) {
+                continue;
+            }
             let hit = if bar > 0.5 {
                 Some(geometry.card(index))
             } else {
@@ -897,11 +1053,54 @@ impl CompositorState {
         (dx.hypot(dy) >= DRAG_THRESHOLD).then_some((root, dx, dy))
     }
 
+    /// A desktop card dragged along the Spaces bar, with its horizontal offset.
+    fn workspace_overview_card_drag(&self) -> Option<(WorkspaceId, f64)> {
+        let overview = self.workspace_overview.as_ref()?;
+        if overview.exit.is_some() {
+            return None;
+        }
+        let (OverviewTarget::Workspace(workspace), (x, y)) = overview.pressed? else {
+            return None;
+        };
+        if overview
+            .spaces
+            .iter()
+            .any(|space| space.workspace == workspace && space.new)
+        {
+            return None;
+        }
+        let dx = self.last_pointer_x - x;
+        let dy = self.last_pointer_y - y;
+        (dx.hypot(dy) >= DRAG_THRESHOLD).then_some((workspace, dx))
+    }
+
+    /// A card's rectangle, following the pointer while it is dragged.
+    fn overview_card_rect(
+        &self,
+        overview: &WorkspaceOverview,
+        geometry: &OverviewGeometry,
+        index: usize,
+    ) -> PresentationRect {
+        let card = geometry.card(index);
+        match self.workspace_overview_card_drag() {
+            Some((workspace, dx))
+                if overview.spaces.get(index).map(|space| space.workspace) == Some(workspace) =>
+            {
+                PresentationRect::new(card.x() + dx, card.y(), card.width(), card.height())
+                    .unwrap_or(card)
+            }
+            _ => card,
+        }
+    }
+
     pub(in crate::compositor) fn workspace_overview_dragged_root(&self) -> Option<u32> {
         self.workspace_overview_drag().map(|(root, _, _)| root)
     }
 
     pub(in crate::compositor) fn workspace_overview_pointer_moved(&mut self) {
+        if !self.workspace_overview_owns_input() {
+            return;
+        }
         let Some(overview) = self.workspace_overview.as_ref() else {
             return;
         };
@@ -910,6 +1109,7 @@ impl CompositorState {
         }
         let (x, y) = (self.last_pointer_x, self.last_pointer_y);
         let dragging = self.workspace_overview_drag().is_some();
+        let card_dragging = self.workspace_overview_card_drag().is_some();
         let target = self.workspace_overview_target_at(x, y);
         let expand = !overview.mode.is_application();
         let highlight = match target {
@@ -926,10 +1126,10 @@ impl CompositorState {
         }
         let highlight_changed = overview.highlight != highlight;
         overview.highlight = highlight;
-        if bar_changed || dragging {
+        if bar_changed || dragging || card_dragging {
             self.advance_render_generation(RenderGenerationCause::WorkspaceOverview);
         }
-        if bar_changed || highlight_changed {
+        if bar_changed || highlight_changed || card_dragging {
             self.publish_workspace_overview();
         }
     }
@@ -942,7 +1142,7 @@ impl CompositorState {
         if !pressed && self.workspace_overview_keys.remove(&key) {
             return true;
         }
-        if !self.workspace_overview_active() || (!pressed && self.pressed_keys.contains(&key)) {
+        if !self.workspace_overview_owns_input() || (!pressed && self.pressed_keys.contains(&key)) {
             return false;
         }
         if !pressed {
@@ -1042,10 +1242,10 @@ impl CompositorState {
         button: u32,
         pressed: bool,
     ) -> bool {
-        if !pressed && !self.workspace_overview_active() {
+        if !pressed && !self.workspace_overview_owns_input() {
             return self.workspace_overview_buttons.remove(&button);
         }
-        if !self.workspace_overview_active() {
+        if !self.workspace_overview_owns_input() {
             return false;
         }
         if pressed {
@@ -1053,18 +1253,25 @@ impl CompositorState {
         } else if !self.workspace_overview_buttons.remove(&button) {
             return true;
         }
-        if button != LEFT_BUTTON
-            || self
-                .workspace_overview
-                .as_ref()
-                .is_some_and(|overview| overview.exit.is_some())
+        if self
+            .workspace_overview
+            .as_ref()
+            .is_some_and(|overview| overview.exit.is_some())
         {
+            return true;
+        }
+        if button == RIGHT_BUTTON && pressed {
+            self.open_workspace_overview_menu();
+            return true;
+        }
+        if button != LEFT_BUTTON {
             return true;
         }
 
         let pointer = (self.last_pointer_x, self.last_pointer_y);
         let target = self.workspace_overview_target_at(pointer.0, pointer.1);
-        let dragged = self.workspace_overview_drag().is_some();
+        let card_drag = self.workspace_overview_card_drag();
+        let dragged = self.workspace_overview_drag().is_some() || card_drag.is_some();
         let Some(overview) = self.workspace_overview.as_mut() else {
             return true;
         };
@@ -1082,6 +1289,21 @@ impl CompositorState {
                     self.refresh_workspace_overview_spaces();
                 }
             }
+            (Some((OverviewTarget::Workspace(from), _)), OverviewTarget::Workspace(to))
+                if card_drag.is_some() =>
+            {
+                self.reorder_overview_workspace(from, to);
+            }
+            (Some((OverviewTarget::Workspace(workspace), _)), OverviewTarget::Workspace(end))
+                if workspace == end && !dragged && overview.spaces.iter().any(|space| {
+                    space.workspace == workspace && space.new
+                }) =>
+            {
+                // "+" adds a desktop and stays in Mission Control.
+                self.kept_workspaces.insert(workspace);
+                self.queue_workspace_publication_commands();
+                self.refresh_workspace_overview_spaces();
+            }
             (Some((start, _)), end) if start == end && !dragged => {
                 let exit = match end {
                     OverviewTarget::Window(root) => OverviewExit::Window(root),
@@ -1098,6 +1320,33 @@ impl CompositorState {
             self.advance_render_generation(RenderGenerationCause::WorkspaceOverview);
         }
         true
+    }
+
+    /// A secondary click on a desktop card asks the shell for its menu.
+    fn open_workspace_overview_menu(&mut self) {
+        let (x, y) = (self.last_pointer_x, self.last_pointer_y);
+        let OverviewTarget::Workspace(workspace) = self.workspace_overview_target_at(x, y) else {
+            return;
+        };
+        let Some(overview) = self.workspace_overview.as_ref() else {
+            return;
+        };
+        if overview
+            .spaces
+            .iter()
+            .any(|space| space.workspace == workspace && space.new)
+        {
+            return;
+        }
+        let geometry = self.workspace_overview_geometry(overview);
+        let local_x = (x - geometry.output.x).round() as i32;
+        let local_y = (y - geometry.output.y).round() as i32;
+        if let Some(overview) = self.workspace_overview.as_mut() {
+            overview.pressed = None;
+        }
+        for observer in &self.workspace_overview_observers {
+            observer.menu(workspace.get(), local_x, local_y);
+        }
     }
 
     fn refresh_workspace_overview_spaces(&mut self) {
@@ -1208,8 +1457,16 @@ impl CompositorState {
             if space.new {
                 flags |= astrea_overview_v1::SpaceFlags::New;
             }
-            let (x, y, width, height) = local(geometry.card(index));
-            observer.space(space.workspace.get(), x, y, width, height, flags);
+            let (x, y, width, height) = local(self.overview_card_rect(overview, &geometry, index));
+            observer.space(
+                space.workspace.get(),
+                self.workspace_name(space.workspace).unwrap_or_default().to_string(),
+                x,
+                y,
+                width,
+                height,
+                flags,
+            );
         }
         if !closing {
             let targets = self.workspace_overview_targets();
@@ -1594,6 +1851,8 @@ mod tests {
     #[test]
     fn workspace_overview_card_click_zooms_into_the_desktop_then_ends() {
         let mut state = overview_fixture();
+        let second = state.window_id_for_surface(302).unwrap();
+        assert!(state.move_window_family_to_workspace(second, workspace(2)));
         assert!(state.toggle_workspace_overview(false));
         finish_animation(&mut state);
         let (x, y) = center(card(&state, 1));
@@ -1612,6 +1871,112 @@ mod tests {
         finish_animation(&mut state);
         assert!(state.tick_workspace_overview());
         assert!(!state.workspace_overview_active());
+    }
+
+    fn click(state: &mut CompositorState, (x, y): (f64, f64)) {
+        state.send_pointer_motion(x, y);
+        state.send_pointer_button(LEFT_BUTTON, true);
+        state.send_pointer_button(LEFT_BUTTON, false);
+    }
+
+    fn listed(state: &CompositorState) -> Vec<(u32, bool)> {
+        state
+            .workspace_overview
+            .as_ref()
+            .unwrap()
+            .spaces
+            .iter()
+            .map(|space| (space.workspace.get(), space.new))
+            .collect()
+    }
+
+    #[test]
+    fn workspace_overview_new_desktop_is_added_in_place_and_kept_until_left_empty() {
+        let mut state = overview_fixture();
+        assert!(state.toggle_workspace_overview(false));
+        finish_animation(&mut state);
+        assert_eq!(listed(&state), [(1, false), (2, true)]);
+
+        let plus = center(card(&state, 1));
+        click(&mut state, plus);
+        let overview = state.workspace_overview.as_ref().unwrap();
+        assert_eq!(overview.exit, None, "adding a desktop stays in Mission Control");
+        assert_eq!(state.active_workspace(), workspace(1));
+        assert_eq!(listed(&state), [(1, false), (2, false), (3, true)]);
+
+        // Still there after the overview closes and reopens.
+        assert!(state.close_workspace_overview());
+        assert!(state.toggle_workspace_overview(false));
+        assert_eq!(listed(&state), [(1, false), (2, false), (3, true)]);
+        assert!(state.close_workspace_overview());
+
+        // Entering it and leaving it empty removes it.
+        state.activate_workspace(workspace(2));
+        state.workspace_presentation.clear();
+        assert!(state.workspace_is_kept(workspace(2)));
+        state.activate_workspace(workspace(1));
+        state.workspace_presentation.clear();
+        assert!(!state.workspace_is_kept(workspace(2)));
+        assert!(state.toggle_workspace_overview(false));
+        assert_eq!(listed(&state), [(1, false), (2, true)]);
+    }
+
+    #[test]
+    fn workspace_overview_card_drag_reorders_desktops_with_their_windows_and_names() {
+        let mut state = overview_fixture();
+        let second = state.window_id_for_surface(302).unwrap();
+        assert!(state.move_window_family_to_workspace(second, workspace(2)));
+        assert!(state.rename_workspace(2, "  Music  "));
+        assert!(state.toggle_workspace_overview(false));
+        finish_animation(&mut state);
+        assert_eq!(listed(&state), [(1, false), (2, false), (3, true)]);
+
+        // Drag "Music" (desktop 2) onto desktop 1.
+        let (x, y) = center(card(&state, 1));
+        state.send_pointer_motion(x, y);
+        state.send_pointer_button(LEFT_BUTTON, true);
+        let (x, y) = center(card(&state, 0));
+        state.send_pointer_motion(x, y);
+        state.send_pointer_button(LEFT_BUTTON, false);
+
+        let overview = state.workspace_overview.as_ref().unwrap();
+        assert_eq!(overview.exit, None);
+        let location = |state: &CompositorState, root: u32| {
+            state.regular_workspace_for_presentation_owner(root)
+        };
+        assert_eq!(location(&state, 302), Some(workspace(1)));
+        assert_eq!(location(&state, 301), Some(workspace(2)));
+        assert_eq!(state.workspace_name(workspace(1)), Some("Music"));
+        assert_eq!(state.workspace_name(workspace(2)), None);
+        // The desktop Mission Control was opened on stays the shown one.
+        assert_eq!(state.active_workspace(), workspace(2));
+        assert_eq!(overview.workspace, workspace(2));
+        assert!(state.workspace_presentation.transition().is_none());
+    }
+
+    #[test]
+    fn workspace_overview_rename_trims_limits_and_resets() {
+        let mut state = overview_fixture();
+        assert!(state.rename_workspace(1, "  Work\n "));
+        assert_eq!(state.workspace_name(workspace(1)), Some("Work"));
+        assert!(!state.rename_workspace(1, "Work"));
+        assert!(state.rename_workspace(1, &"x".repeat(200)));
+        assert_eq!(state.workspace_name(workspace(1)).unwrap().chars().count(), 64);
+        assert!(state.rename_workspace(1, "   "));
+        assert_eq!(state.workspace_name(workspace(1)), None);
+        assert!(!state.rename_workspace(999, "Nope"));
+    }
+
+    #[test]
+    fn workspace_overview_right_click_on_a_card_keeps_the_overview_open() {
+        let mut state = overview_fixture();
+        assert!(state.toggle_workspace_overview(false));
+        finish_animation(&mut state);
+        let (x, y) = center(card(&state, 0));
+        state.send_pointer_motion(x, y);
+        state.send_pointer_button(RIGHT_BUTTON, true);
+        state.send_pointer_button(RIGHT_BUTTON, false);
+        assert_eq!(state.workspace_overview.as_ref().unwrap().exit, None);
     }
 
     #[test]

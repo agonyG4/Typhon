@@ -2037,6 +2037,10 @@ impl OwnCompositorServer {
         self.state.workspace_overview_active()
     }
 
+    pub fn workspace_overview_owns_input(&self) -> bool {
+        self.state.workspace_overview_owns_input()
+    }
+
     pub fn workspace_overview_on_presenting_output(&self) -> bool {
         self.state.workspace_overview_on_presenting_output()
     }

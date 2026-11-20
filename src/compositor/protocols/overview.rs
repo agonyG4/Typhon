@@ -77,6 +77,9 @@ impl Dispatch<astrea_overview_v1::AstreaOverviewV1, ()> for CompositorState {
                     }
                 }
             }
+            astrea_overview_v1::Request::Rename { workspace, name } => {
+                state.rename_workspace(workspace, &name);
+            }
         }
     }
 

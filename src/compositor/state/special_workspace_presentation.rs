@@ -2,21 +2,15 @@ use crate::animation_control::{AnimationEffect, AnimationRuntimeCapabilities, An
 use crate::compositor::CompositorState;
 use crate::compositor::state::scene_order::SPECIAL_WORKSPACE_DIM_ALPHA;
 use crate::compositor::state::workspace_presentation::sample_slide_motion;
-use crate::presentation_animation::{AnimationCurve, AnimationTime, SpringSpec};
+use crate::presentation_animation::{AnimationCurve, AnimationTime};
 use crate::wm::{SpecialWorkspaceId, SpecialWorkspaceToggleOutcome};
 
 /// Vertical travel of a special workspace on open and close, as a fraction of
 /// the output height. The windows rest at their own position when shown.
 pub const SPECIAL_WORKSPACE_SLIDE_OFFSET_FRACTION: f64 = 0.06;
 
-/// The regular workspace-slide spring, settled for a 0..1 progress instead of
-/// workspace positions: 0.002 is a fraction of a pixel of the slide and of
-/// opacity, so the motion no longer spends ~90 invisible frames in its tail.
 pub(in crate::compositor) fn special_workspace_curve(speed: f64) -> AnimationCurve {
-    crate::animation_control::scale_curve(
-        AnimationCurve::spring(SpringSpec::new(300.0, 38.1051).with_settlement(0.002, 0.05)),
-        speed,
-    )
+    super::workspace_presentation::workspace_progress_curve(speed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
