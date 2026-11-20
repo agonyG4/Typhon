@@ -143,7 +143,7 @@ pub fn parse_agent_args(args: &[String]) -> Result<AgentOptions, io::Error> {
 }
 
 const USAGE: &str = "usage: oblivion-one agent [--socket NAME | --control PATH] \
-<start [--size WxH] [--shell CMD | --no-shell] | stop | view | move X Y | click X Y [--button B] [--count N] | button B down|up | scroll DX DY \
+<start [--size WxH] [--render-node PATH] [--sunshine-input] [--shell CMD | --no-shell] | stop | view | move X Y | click X Y [--button B] [--count N] | button B down|up | scroll DX DY \
 | key COMBO | type TEXT | shortcut NAME | screenshot PATH [--no-settle] | info | run -- CMD ARGS...>";
 
 /// `start` accepts the `headless` options that shape a new instance.
@@ -153,7 +153,7 @@ fn parse_start(rest: &[String]) -> Result<Vec<String>, io::Error> {
     while index < rest.len() {
         let (name, inline) = split_inline(&rest[index]);
         match name {
-            "--size" | "--shell" => {
+            "--size" | "--shell" | "--render-node" => {
                 let value = next_value(rest, &mut index, inline, name)?;
                 if name == "--size" {
                     super::protocol::parse_size(&value).map_err(invalid)?;
@@ -161,7 +161,7 @@ fn parse_start(rest: &[String]) -> Result<Vec<String>, io::Error> {
                 forwarded.push(name.to_string());
                 forwarded.push(value);
             }
-            "--no-shell" => forwarded.push(name.to_string()),
+            "--no-shell" | "--sunshine-input" => forwarded.push(name.to_string()),
             other => return Err(invalid(format!("unknown start option `{other}`"))),
         }
         index += 1;
@@ -461,6 +461,23 @@ mod tests {
         assert!(parse_agent_args(&strings(&["start", "--size", "huge"])).is_err());
         assert!(parse_agent_args(&strings(&["start", "--bogus"])).is_err());
         assert!(parse_agent_args(&strings(&["stop", "now"])).is_err());
+    }
+
+    #[test]
+    fn headless_agent_start_forwards_render_node() {
+        let options = parse_agent_args(&strings(&[
+            "start",
+            "--render-node=/dev/dri/renderD128",
+            "--sunshine-input",
+        ]))
+        .expect("GPU instance options");
+        let AgentAction::Start(forwarded) = options.action else {
+            panic!("expected a start request");
+        };
+        assert_eq!(
+            forwarded,
+            strings(&["--render-node", "/dev/dri/renderD128", "--sunshine-input"])
+        );
     }
 
     #[test]

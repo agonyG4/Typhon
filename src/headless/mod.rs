@@ -1,13 +1,14 @@
-//! Headless Typhon instance for AI agents: its own Wayland socket, CPU
-//! composition, input injection and PNG screenshots over a Unix control
-//! socket. It never opens DRM/KMS, libseat, libinput, Xwayland or portals.
+//! Isolated Typhon instance with its own Wayland socket, offscreen
+//! composition, input injection and screenshots over a Unix control socket.
 
 mod agent;
 mod control;
 mod environment;
+mod gpu;
 mod keys;
 mod protocol;
 mod screenshot;
+mod sunshine_input;
 mod viewer;
 
 use std::{
@@ -69,6 +70,8 @@ pub struct HeadlessOptions {
     pub socket: String,
     pub size: (u32, u32),
     pub control: Option<PathBuf>,
+    pub render_node: Option<PathBuf>,
+    pub sunshine_input: bool,
     pub shell: ShellChoice,
 }
 
@@ -124,6 +127,8 @@ impl Default for HeadlessOptions {
             socket: DEFAULT_SOCKET_NAME.to_string(),
             size: DEFAULT_SIZE,
             control: None,
+            render_node: None,
+            sunshine_input: false,
             shell: ShellChoice::Auto,
         }
     }
@@ -143,6 +148,11 @@ pub fn parse_headless_args(args: &[String]) -> Result<HeadlessOptions, io::Error
             "--control" => {
                 options.control = Some(PathBuf::from(next_value(args, &mut index, inline, name)?));
             }
+            "--render-node" => {
+                options.render_node =
+                    Some(PathBuf::from(next_value(args, &mut index, inline, name)?));
+            }
+            "--sunshine-input" => options.sunshine_input = true,
             "--no-shell" => options.shell = ShellChoice::None,
             "--shell" => {
                 options.shell = ShellChoice::Command(next_value(args, &mut index, inline, name)?);
@@ -155,6 +165,9 @@ pub fn parse_headless_args(args: &[String]) -> Result<HeadlessOptions, io::Error
 }
 
 pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
+    if options.sunshine_input && options.render_node.is_none() {
+        return Err(invalid("--sunshine-input requires --render-node").into());
+    }
     let control_path = match options.control.clone() {
         Some(path) => path,
         None => protocol::default_control_path(&options.socket)?,
@@ -171,10 +184,25 @@ pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
     environment.enter();
     install_shutdown_handlers();
 
-    let mut server = OwnCompositorServer::bind_cpu_composition(options.socket.clone())?;
+    let mut server = if options.sunshine_input {
+        OwnCompositorServer::bind_with_capabilities(
+            options.socket.clone(),
+            false,
+            oblivion_one::compositor::InputProtocolCapabilities::native_libinput(),
+            oblivion_one::compositor::SelectionProtocolCapabilities::core_clipboard(),
+            oblivion_one::compositor::RendererProtocolCapabilities::unsupported(),
+        )?
+    } else {
+        OwnCompositorServer::bind_cpu_composition(options.socket.clone())?
+    };
     server.set_output_size(width, height);
     server.set_output_refresh_hz(REFRESH_HZ);
     server.set_presentation_clock(PresentationClock::Monotonic);
+    let gpu = options
+        .render_node
+        .as_deref()
+        .map(|node| gpu::GpuSession::new(node, options.size, &mut server))
+        .transpose()?;
     server
         .initialize_keyboard_state_with_config(
             // `type` maps characters onto US key positions, so the agent
@@ -199,6 +227,10 @@ pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
         screenshots: Screenshotter::default(),
         next_frame_ns: monotonic_ns(),
         environment,
+        gpu,
+        sunshine_input: options
+            .sunshine_input
+            .then(sunshine_input::SunshineInput::default),
         children: Vec::new(),
         shell_startup_deadline_ns: None,
         frame_cache: None,
@@ -226,15 +258,18 @@ pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
     }
     io::stdout().flush()?;
 
-    while !SHUTDOWN.load(Ordering::SeqCst) {
-        let ready = session.pump(&control.poll_fds())?;
-        control.service(&ready, &mut |line| session.handle_line(line));
-        session.serve_shell_launches();
-        session.reap_children();
-    }
+    let result = (|| {
+        while !SHUTDOWN.load(Ordering::SeqCst) {
+            let ready = session.pump(&control.poll_fds())?;
+            control.service(&ready, &mut |line| session.handle_line(line));
+            session.serve_shell_launches();
+            session.reap_children();
+        }
+        Ok(())
+    })();
     session.terminate_children();
     // Dropping `control` removes the control socket file.
-    Ok(())
+    result
 }
 
 /// Polls the Wayland fds and the control fds. Returns the fds with events.
@@ -286,6 +321,8 @@ struct HeadlessSession {
     screenshots: Screenshotter,
     next_frame_ns: u64,
     environment: AgentEnvironment,
+    gpu: Option<gpu::GpuSession>,
+    sunshine_input: Option<sunshine_input::SunshineInput>,
     children: Vec<Child>,
     /// Set while the shell has not mapped anything yet: a screenshot taken
     /// right after an auto-start waits for the desktop instead of
@@ -305,7 +342,10 @@ struct FrameCache {
 impl HeadlessSession {
     /// Starts a client of this instance in its private environment.
     fn spawn(&mut self, argv: &[String]) -> io::Result<u32> {
-        let child = self.environment.command(&self.socket, argv)?.spawn()?;
+        let child = self
+            .environment
+            .command(&self.socket, argv, self.gpu.is_some())?
+            .spawn()?;
         let pid = child.id();
         self.children.push(child);
         Ok(pid)
@@ -364,7 +404,7 @@ impl HeadlessSession {
     }
 
     /// One loop turn: waits for Wayland work, `extra_fds` or the next frame
-    /// deadline, dispatches clients and runs the software frame clock.
+    /// deadline, dispatches clients and presents the offscreen frame.
     /// Returns the ready fds so the caller can serve its own.
     fn pump(&mut self, extra_fds: &[RawFd]) -> AppResult<Vec<RawFd>> {
         let now = monotonic_ns();
@@ -373,23 +413,45 @@ impl HeadlessSession {
             timeout_ns = timeout_ns.min(deadline.saturating_sub(now));
         }
         let timeout_ms = timeout_ns.div_ceil(1_000_000).clamp(1, 1_000) as libc::c_int;
-        let ready = poll_ready(&self.server, extra_fds, timeout_ms)?;
+        let ready = if let Some(input) = &mut self.sunshine_input {
+            input.refresh(now);
+            let mut fds = extra_fds.to_vec();
+            fds.extend(input.fds());
+            poll_ready(
+                &self.server,
+                &fds,
+                timeout_ms.min(input.scan_timeout_ms(now)),
+            )?
+        } else {
+            poll_ready(&self.server, extra_fds, timeout_ms)?
+        };
 
         self.server.tick()?;
         self.server.progress_surface_pacing(monotonic_ns())?;
+        if let (Some(input), Some(gpu)) = (&mut self.sunshine_input, &mut self.gpu) {
+            gpu.settle_pointer(&mut self.server, &mut self.pointer)?;
+            input.dispatch(&ready, &mut self.server, gpu, &mut self.pointer, self.size);
+        }
 
         let now = monotonic_ns();
         let mapped = !self.server.renderable_surfaces().is_empty();
+        let capture_pending = self.gpu.is_some()
+            && (self.server.has_pending_gpu_screencopy()
+                || self.server.has_pending_screen_capture());
+        let active = mapped || capture_pending;
         if now >= self.next_frame_ns {
+            if let Some(gpu) = &mut self.gpu {
+                gpu.present(&mut self.server, self.pointer)?;
+            }
             self.server.finish_frame();
-            let interval = if mapped {
+            let interval = if active {
                 FRAME_INTERVAL_NS
             } else {
                 IDLE_FRAME_INTERVAL_NS
             };
             self.next_frame_ns = next_frame_after(self.next_frame_ns, now, interval);
-        } else if mapped {
-            // A window mapped during an idle wait: return to the full rate.
+        } else if active {
+            // A new window or capture brings the idle output to full rate.
             self.next_frame_ns = self.next_frame_ns.min(now + FRAME_INTERVAL_NS);
         }
         Ok(ready)
@@ -466,9 +528,20 @@ impl HeadlessSession {
             .as_ref()
             .is_some_and(|cache| cache.signature == signature);
         if !cached {
-            let source = self
-                .screenshots
-                .compose(&self.server, self.size.0, self.size.1);
+            let argb;
+            let source = if let Some(gpu) = &mut self.gpu {
+                let rgba = gpu
+                    .capture_output(&self.server, self.pointer, false)
+                    .map_err(|error| error.to_string())?;
+                argb = rgba
+                    .chunks_exact(4)
+                    .map(|pixel| u32::from_be_bytes([pixel[3], pixel[0], pixel[1], pixel[2]]))
+                    .collect::<Vec<_>>();
+                &argb
+            } else {
+                self.screenshots
+                    .compose(&self.server, self.size.0, self.size.1)
+            };
             let mut bytes = screenshot::scale_to_xrgb(source, self.size, size);
             let scale = f64::from(size.0) / f64::from(self.size.0.max(1));
             screenshot::draw_cursor(
@@ -554,8 +627,15 @@ impl HeadlessSession {
                 }
                 let settled = if settle { self.settle()? } else { true };
                 let (width, height) = self.size;
-                self.screenshots
-                    .capture(&self.server, width, height, path)?;
+                if let Some(gpu) = &mut self.gpu {
+                    let rgba = gpu
+                        .capture_output(&self.server, self.pointer, false)
+                        .map_err(|error| error.to_string())?;
+                    screenshot::write_png(path, width, height, &rgba)?;
+                } else {
+                    self.screenshots
+                        .capture(&self.server, width, height, path)?;
+                }
                 Ok(json!({
                     "ok": true,
                     "path": path.display().to_string(),

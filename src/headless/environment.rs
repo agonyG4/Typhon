@@ -97,7 +97,7 @@ impl AgentEnvironment {
     }
 
     /// Builds a command for a client of the instance on `socket`.
-    pub fn command(&self, socket: &str, argv: &[String]) -> io::Result<Command> {
+    pub fn command(&self, socket: &str, argv: &[String], gpu: bool) -> io::Result<Command> {
         let (program, args) = argv
             .split_first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty command"))?;
@@ -121,12 +121,9 @@ impl AgentEnvironment {
             .env("GDK_BACKEND", "wayland")
             .env("QT_QPA_PLATFORM", "wayland")
             .env("MOZ_ENABLE_WAYLAND", "1")
-            .env("GSK_RENDERER", "cairo")
-            // The instance only takes SHM buffers: render with Mesa's
-            // software rasterizer, never the NVIDIA EGL vendor.
-            .env("LIBGL_ALWAYS_SOFTWARE", "1")
             // Never inherit a handle onto the user's own session.
             .env_remove("DISPLAY")
+            .env_remove("XAUTHORITY")
             .env_remove("WAYLAND_SOCKET")
             .env_remove("XDG_ACTIVATION_TOKEN")
             .env_remove("DESKTOP_STARTUP_ID")
@@ -134,8 +131,14 @@ impl AgentEnvironment {
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
             .process_group(0);
-        if Path::new(MESA_EGL_VENDOR).exists() {
-            command.env("__EGL_VENDOR_LIBRARY_FILENAMES", MESA_EGL_VENDOR);
+        if !gpu {
+            // The CPU instance only takes SHM buffers.
+            command
+                .env("GSK_RENDERER", "cairo")
+                .env("LIBGL_ALWAYS_SOFTWARE", "1");
+            if Path::new(MESA_EGL_VENDOR).exists() {
+                command.env("__EGL_VENDOR_LIBRARY_FILENAMES", MESA_EGL_VENDOR);
+            }
         }
         match &self.bus_address {
             Some(address) => command.env("DBUS_SESSION_BUS_ADDRESS", address),
@@ -239,7 +242,7 @@ mod tests {
         assert!(runtime.is_dir());
         assert!(environment.capability_file().starts_with(&runtime));
         let command = environment
-            .command("agent-test", &["true".to_string()])
+            .command("agent-test", &["true".to_string()], false)
             .expect("command");
         let envs: Vec<_> = command.get_envs().collect();
         let value = |name: &str| {

@@ -1,5 +1,8 @@
 use std::{ffi::c_void, io, os::fd::OwnedFd, ptr};
 
+mod virtual_output;
+pub(crate) use virtual_output::VirtualOutputRenderer;
+
 use gbm::AsRaw as _;
 use glow::HasContext;
 use khronos_egl as egl;

@@ -810,9 +810,9 @@ fn native_input_coalesces_consecutive_absolute_motion_to_latest_position() {
 
 #[test]
 fn input_event_paths_select_only_real_keyboard_and_mouse_devices() {
-    let root = std::env::current_dir()
-        .unwrap()
-        .join("target")
+    let root = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target"))
         .join("native-input-tests")
         .join(std::process::id().to_string());
     let dev_root = root.join("dev-input");
@@ -823,9 +823,15 @@ fn input_event_paths_select_only_real_keyboard_and_mouse_devices() {
     fs::write(dev_root.join("event3"), "").unwrap();
     fs::write(dev_root.join("event4"), "").unwrap();
     fs::write(dev_root.join("event12"), "").unwrap();
+    fs::write(dev_root.join("event13"), "").unwrap();
     fs::write(udev_root.join("c13:67"), "E:ID_INPUT_MOUSE=1\n").unwrap();
     fs::write(udev_root.join("c13:68"), "E:ID_INPUT_KEYBOARD=1\n").unwrap();
     fs::write(udev_root.join("c13:76"), "E:ID_INPUT=1\n").unwrap();
+    fs::write(
+        udev_root.join("c13:77"),
+        "E:ID_INPUT_MOUSE=1\nE:LIBINPUT_IGNORE_DEVICE=1\n",
+    )
+    .unwrap();
 
     let paths = input_event_paths_with_udev(&dev_root, &udev_root);
     let names = paths

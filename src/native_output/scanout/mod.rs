@@ -33,7 +33,7 @@ mod worker;
 pub(crate) use atomic_direct::*;
 #[allow(unused_imports)]
 pub(crate) use atomic_egl_gbm::*;
-pub(crate) use atomic_render_domain::AtomicRenderDomainInfo;
+pub(crate) use atomic_render_domain::{AtomicRenderDomainInfo, VirtualOutputRenderer};
 pub(crate) use backend::*;
 pub(crate) use direct::*;
 pub(crate) use direct_lease::*;

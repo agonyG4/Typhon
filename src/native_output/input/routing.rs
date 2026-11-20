@@ -1524,6 +1524,9 @@ pub(crate) fn input_event_is_keyboard_or_pointer(path: &Path, udev_data_root: &P
     let Ok(udev_data) = fs::read_to_string(udev_data_root.join(format!("c13:{minor}"))) else {
         return false;
     };
+    if udev_data.lines().any(|line| line == "E:LIBINPUT_IGNORE_DEVICE=1") {
+        return false;
+    }
     udev_data.lines().any(|line| {
         matches!(
             line,
