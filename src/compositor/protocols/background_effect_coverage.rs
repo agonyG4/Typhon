@@ -274,18 +274,20 @@ fn validated_rounded_rect(
         || width <= 0.0
         || height <= 0.0
         || radius < 0.0
-        || radius > width.min(height) * 0.5
         || !valid_coordinate(x + width)
         || !valid_coordinate(y + height)
     {
         return None;
     }
+    // A radius past half the short side means a full pill. Clients quantize
+    // each value to 1/256 on their own, so an exact half-height radius can
+    // arrive a hair too large; clamp it instead of disconnecting the client.
     Some(EffectCoverageRoundedRect {
         x,
         y,
         width,
         height,
-        radius,
+        radius: radius.min(width.min(height) * 0.5),
     })
 }
 
@@ -319,7 +321,11 @@ mod tests {
     #[test]
     fn geometry_validation_is_bounded_and_rejects_degenerate_values() {
         assert!(validated_rounded_rect(0.25, 0.5, 72.0, 34.0, 17.0).is_some());
-        assert!(validated_rounded_rect(0.0, 0.0, 72.0, 34.0, 17.01).is_none());
+        assert_eq!(
+            validated_rounded_rect(0.0, 0.0, 72.0, 34.0, 17.01).map(|rect| rect.radius),
+            Some(17.0)
+        );
+        assert!(validated_rounded_rect(0.0, 0.0, 72.0, 34.0, -0.01).is_none());
         assert!(validated_rounded_rect(32_767.0, 0.0, 2.0, 8.0, 0.0).is_none());
         assert!(validated_rounded_rect(f64::NAN, 0.0, 1.0, 1.0, 0.0).is_none());
         assert!(validated_triangle(0.0, 0.0, 10.0, 0.0, 2.0, 4.0).is_some());
