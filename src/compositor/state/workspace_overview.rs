@@ -39,6 +39,19 @@ const BAR_TOP_PADDING: f64 = 14.0;
 const BAR_LABEL_SPACE: f64 = 36.0;
 const CARD_GAP: f64 = 28.0;
 
+/// How the overview's chrome animates, from the `workspace.overview` effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverviewStyle {
+    None,
+    Fade,
+    /// The Spaces bar slides in with the windows and the shell samples the
+    /// same spring every frame.
+    Motion,
+}
+
+/// Room above the output the Spaces bar slides in from, past its labels.
+const BAR_SLIDE_MARGIN: f64 = 40.0;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OverviewMode {
     Workspaces,
@@ -171,6 +184,7 @@ pub(in crate::compositor) struct WorkspaceOverview {
     /// The desktop the overview was opened on; its windows fill the main area.
     workspace: WorkspaceId,
     mode: OverviewMode,
+    style: OverviewStyle,
     spaces: Vec<OverviewSpace>,
     /// While a card is dragged, where each card is drawn along the bar, in
     /// slots; the others slide aside to open the drop position. Empty when
@@ -291,6 +305,12 @@ impl OverviewGeometry {
         )
     }
 
+    /// How far the Spaces bar sits above its place while the overview opens:
+    /// at 0 it is just out of the output.
+    fn bar_slide_offset(&self, open: f64) -> f64 {
+        -(1.0 - open) * (self.card_y - self.output.y + self.card_height + BAR_SLIDE_MARGIN)
+    }
+
     fn output_rect(&self) -> Option<PresentationRect> {
         PresentationRect::new(
             self.output.x,
@@ -320,11 +340,28 @@ impl CompositorState {
             })
     }
 
+    fn workspace_overview_style(&self) -> OverviewStyle {
+        match self.animation_control.effective_effect(
+            AnimationSlot::WorkspaceOverview,
+            crate::animation_control::AnimationRuntimeCapabilities::default(),
+        ) {
+            crate::animation_control::AnimationEffect::OverviewMotion => OverviewStyle::Motion,
+            crate::animation_control::AnimationEffect::OverviewFade => OverviewStyle::Fade,
+            _ => OverviewStyle::None,
+        }
+    }
+
     fn workspace_overview_curve(&self) -> AnimationCurve {
+        if self.workspace_overview_style() == OverviewStyle::None {
+            return AnimationCurve::easing(
+                std::time::Duration::from_nanos(1),
+                crate::presentation_animation::EasingCurve::Linear,
+            );
+        }
         let speed = self
             .animation_control
             .configuration()
-            .speed_for(AnimationSlot::WorkspaceSwitch);
+            .speed_for(AnimationSlot::WorkspaceOverview);
         super::workspace_presentation::workspace_progress_curve(speed)
     }
 
@@ -376,9 +413,11 @@ impl CompositorState {
             let spaces = self.workspace_overview_spaces(workspace, &mode);
             let curve = self.workspace_overview_curve();
             let bar_target = if mode.is_application() { 0.0 } else { 1.0 };
+            let self_style = self.workspace_overview_style();
             let overview = self.workspace_overview.as_mut().expect("overview checked above");
             overview.bar.retarget(bar_target, curve, now);
             overview.mode = mode;
+            overview.style = self_style;
             overview.workspace = workspace;
             overview.spaces = spaces;
             overview.slots.clear();
@@ -406,6 +445,7 @@ impl CompositorState {
             output: self.workspace_manager.focused_output(),
             workspace,
             mode,
+            style: self.workspace_overview_style(),
             spaces,
             slots: Vec::new(),
             curve,
@@ -940,10 +980,23 @@ impl CompositorState {
             let canonical = target.canonical_rect();
             match self.workspace_overview_role(overview, target.root_surface_id()) {
                 Some(OverviewRole::Card(index)) => {
-                    let card = self.overview_card_rect(overview, &geometry, index, at);
+                    let mut card = self.overview_card_rect(overview, &geometry, index, at);
+                    // Motion slides the bar in from above; fade fades it.
+                    let opacity = if overview.style == OverviewStyle::Motion {
+                        card = PresentationRect::new(
+                            card.x(),
+                            card.y() + geometry.bar_slide_offset(open),
+                            card.width(),
+                            card.height(),
+                        )
+                        .unwrap_or(card);
+                        bar
+                    } else {
+                        open * bar
+                    };
                     if let Some(rect) = geometry.thumbnail(card, canonical) {
                         transforms.push(overview_transform(target, rect));
-                        opacities.push((target, open * bar));
+                        opacities.push((target, opacity));
                         clips.push((target, card));
                     }
                 }
@@ -1523,6 +1576,7 @@ impl CompositorState {
         else {
             observer.state(
                 astrea_overview_v1::Mode::None,
+                astrea_overview_v1::Style::None,
                 astrea_overview_v1::Phase::Hidden,
                 0,
                 0,
@@ -1551,6 +1605,11 @@ impl CompositorState {
             } else {
                 astrea_overview_v1::Mode::Workspaces
             },
+            match overview.style {
+                OverviewStyle::None => astrea_overview_v1::Style::None,
+                OverviewStyle::Fade => astrea_overview_v1::Style::Fade,
+                OverviewStyle::Motion => astrea_overview_v1::Style::Motion,
+            },
             if closing {
                 astrea_overview_v1::Phase::Closing
             } else {
@@ -1562,6 +1621,8 @@ impl CompositorState {
             geometry.output.width.round() as i32,
             geometry.output.height.round() as i32,
         );
+        send_overview_track(observer, astrea_overview_v1::Track::Open, overview.open, overview.curve);
+        send_overview_track(observer, astrea_overview_v1::Track::Bar, overview.bar, overview.curve);
         let expanded = overview.bar.target > 0.5;
         observer.bar(
             u32::from(expanded),
@@ -1610,6 +1671,41 @@ impl CompositorState {
         }
         observer.done();
     }
+}
+
+/// Publishes a track's spring so the shell samples the same motion.
+fn send_overview_track(
+    observer: &astrea_overview_v1::AstreaOverviewV1,
+    track: astrea_overview_v1::Track,
+    motion: OverviewMotion,
+    curve: AnimationCurve,
+) {
+    let micro = |value: f64| (value * 1e6).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+    let milli = |value: f64| (value * 1e3).round().clamp(0.0, u32::MAX as f64) as u32;
+    let unsigned_micro = |value: f64| (value * 1e6).round().clamp(0.0, u32::MAX as f64) as u32;
+    let (stiffness, damping, displacement_epsilon, velocity_epsilon) = match curve {
+        AnimationCurve::Spring(spec) => (
+            spec.stiffness(),
+            spec.damping(),
+            spec.displacement_epsilon(),
+            spec.velocity_epsilon(),
+        ),
+        // No spring: the shell shows the target at once.
+        AnimationCurve::Easing { .. } => (0.0, 0.0, 0.0, 0.0),
+    };
+    let started_at = motion.started_at.as_nanos();
+    observer.track(
+        track,
+        micro(motion.start),
+        micro(motion.target),
+        micro(motion.velocity),
+        (started_at >> 32) as u32,
+        started_at as u32,
+        milli(stiffness),
+        milli(damping),
+        unsigned_micro(displacement_epsilon),
+        unsigned_micro(velocity_epsilon),
+    );
 }
 
 fn overview_transform(
@@ -2114,6 +2210,19 @@ mod tests {
         state.send_pointer_button(RIGHT_BUTTON, true);
         state.send_pointer_button(RIGHT_BUTTON, false);
         assert_eq!(state.workspace_overview.as_ref().unwrap().exit, None);
+    }
+
+    #[test]
+    fn workspace_overview_motion_slides_the_spaces_bar_in_from_above_the_output() {
+        let mut state = overview_fixture();
+        assert!(state.toggle_workspace_overview(false));
+        let overview = state.workspace_overview.as_ref().unwrap();
+        let geometry = state.workspace_overview_geometry(overview);
+        let card = geometry.card(0);
+        let closed = card.y() + geometry.bar_slide_offset(0.0);
+        assert_eq!(closed + card.height(), geometry.output.y - BAR_SLIDE_MARGIN);
+        assert_eq!(geometry.bar_slide_offset(1.0), 0.0);
+        assert!(geometry.bar_slide_offset(0.5) < 0.0);
     }
 
     #[test]

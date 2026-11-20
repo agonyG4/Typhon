@@ -50,6 +50,17 @@
       <entry name="new" value="4" summary="an empty workspace offered as a new desktop"/>
     </enum>
 
+    <enum name="style">
+      <entry name="none" value="0" summary="no animation: show and hide at once"/>
+      <entry name="fade" value="1" summary="fade the chrome over duration_ms"/>
+      <entry name="motion" value="2" summary="move the chrome with the open track"/>
+    </enum>
+
+    <enum name="track">
+      <entry name="open" value="0" summary="0 the desktop, 1 the overview"/>
+      <entry name="bar" value="1" summary="0 the collapsed Spaces bar, 1 expanded"/>
+    </enum>
+
     <enum name="window_flags" bitfield="true">
       <entry name="highlighted" value="1" summary="under the pointer or keyboard selection"/>
     </enum>
@@ -77,15 +88,43 @@
       <description summary="overview phase">
         duration_ms is the length of the transition the compositor runs for
         this phase change; a shell should fade its chrome over the same time.
-        The output rectangle is in global logical coordinates.
+        The output rectangle is in global logical coordinates. style is the
+        animation the user chose; with motion, the shell samples the open
+        track every frame so its chrome moves with the windows: the Spaces
+        bar slides down from above the output by (1 - open) times the bottom
+        of its cards plus 40 pixels.
       </description>
       <arg name="mode" type="uint" enum="mode"/>
+      <arg name="style" type="uint" enum="style"/>
       <arg name="phase" type="uint" enum="phase"/>
       <arg name="duration_ms" type="uint"/>
       <arg name="output_x" type="int"/>
       <arg name="output_y" type="int"/>
       <arg name="output_width" type="int"/>
       <arg name="output_height" type="int"/>
+    </event>
+
+    <event name="track">
+      <description summary="one animation track of the overview">
+        The compositor's spring for a track, so a shell can sample the same
+        motion: at time t (CLOCK_MONOTONIC) the displacement d = start -
+        target and velocity v follow a damped spring with the given stiffness
+        and damping (unit mass) from started_at; the value is target + d,
+        clamped to 0..1, and rests at target once |d| and |v| are within the
+        epsilons or it crosses target. A stiffness of 0 means the value is
+        target at once. Values are scaled by 1e6, stiffness and damping by
+        1e3; started_at is in nanoseconds.
+      </description>
+      <arg name="track" type="uint" enum="track"/>
+      <arg name="start" type="int"/>
+      <arg name="target" type="int"/>
+      <arg name="velocity" type="int"/>
+      <arg name="started_at_hi" type="uint"/>
+      <arg name="started_at_lo" type="uint"/>
+      <arg name="stiffness" type="uint"/>
+      <arg name="damping" type="uint"/>
+      <arg name="displacement_epsilon" type="uint"/>
+      <arg name="velocity_epsilon" type="uint"/>
     </event>
 
     <event name="bar">

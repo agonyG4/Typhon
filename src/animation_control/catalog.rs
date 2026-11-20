@@ -16,10 +16,12 @@ pub enum AnimationSlot {
     WorkspaceSwitch,
     WorkspaceWindowMove,
     SpecialWorkspace,
+    /// Mission Control and App Exposé opening and closing.
+    WorkspaceOverview,
 }
 
 impl AnimationSlot {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::WindowMove,
         Self::WindowResize,
         Self::LayoutReflow,
@@ -32,6 +34,7 @@ impl AnimationSlot {
         Self::WorkspaceSwitch,
         Self::WorkspaceWindowMove,
         Self::SpecialWorkspace,
+        Self::WorkspaceOverview,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -48,6 +51,7 @@ impl AnimationSlot {
             Self::WorkspaceSwitch => "workspace.switch",
             Self::WorkspaceWindowMove => "workspace.window-move",
             Self::SpecialWorkspace => "workspace.special",
+            Self::WorkspaceOverview => "workspace.overview",
         }
     }
 
@@ -94,10 +98,15 @@ pub enum AnimationEffect {
     WorkspaceSlide,
     SpecialSlide,
     SpecialSlideHyprland,
+    /// The overview's chrome moves with the windows on one spring: the
+    /// Spaces bar slides in, the backdrop blurs in.
+    OverviewMotion,
+    /// The overview's chrome fades in and out.
+    OverviewFade,
 }
 
 impl AnimationEffect {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::None,
         Self::GeometryKde,
         Self::GeometryMacos,
@@ -110,6 +119,8 @@ impl AnimationEffect {
         Self::WorkspaceSlide,
         Self::SpecialSlide,
         Self::SpecialSlideHyprland,
+        Self::OverviewMotion,
+        Self::OverviewFade,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -126,6 +137,8 @@ impl AnimationEffect {
             Self::WorkspaceSlide => "workspace.slide",
             Self::SpecialSlide => "special.slide",
             Self::SpecialSlideHyprland => "special.slide.hyprland",
+            Self::OverviewMotion => "overview.motion",
+            Self::OverviewFade => "overview.fade",
         }
     }
 
@@ -144,6 +157,8 @@ impl AnimationEffect {
                 | Self::WorkspaceSlide
                 | Self::SpecialSlide
                 | Self::SpecialSlideHyprland
+                | Self::OverviewMotion
+                | Self::OverviewFade
         )
     }
 
@@ -157,6 +172,9 @@ impl AnimationEffect {
             Self::WorkspaceSlide => matches!(slot, AnimationSlot::WorkspaceSwitch),
             Self::SpecialSlide | Self::SpecialSlideHyprland => {
                 matches!(slot, AnimationSlot::SpecialWorkspace)
+            }
+            Self::OverviewMotion | Self::OverviewFade => {
+                matches!(slot, AnimationSlot::WorkspaceOverview)
             }
             Self::WindowScale | Self::WindowGlide | Self::WindowPopin => {
                 matches!(slot, AnimationSlot::WindowOpen | AnimationSlot::WindowClose)
@@ -247,6 +265,9 @@ impl AnimationEffect {
             Self::SpecialSlide | Self::SpecialSlideHyprland => {
                 matches!(slot, AnimationSlot::SpecialWorkspace)
             }
+            Self::OverviewMotion | Self::OverviewFade => {
+                matches!(slot, AnimationSlot::WorkspaceOverview)
+            }
         }
     }
 }
@@ -288,6 +309,7 @@ impl AnimationPreset {
                 AnimationEffect::WindowPopin
             }
             (_, AnimationSlot::WorkspaceSwitch) => AnimationEffect::WorkspaceSlide,
+            (_, AnimationSlot::WorkspaceOverview) => AnimationEffect::OverviewMotion,
             (Self::Hyprland, AnimationSlot::SpecialWorkspace) => {
                 AnimationEffect::SpecialSlideHyprland
             }

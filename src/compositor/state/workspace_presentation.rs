@@ -1319,3 +1319,24 @@ mod tests {
         assert!(compositor.regular_workspace_is_visible_for_frame_work(target));
     }
 }
+
+#[cfg(test)]
+mod progress_curve_reference_tests {
+    use super::*;
+
+    /// Eclipse's TyphonOverviewTrack::sample ports this spring; its test pins
+    /// the same values.
+    #[test]
+    fn workspace_progress_curve_reference_values() {
+        let start = AnimationTime::from_nanos(1_000_000_000);
+        let at = |ms: u64| AnimationTime::from_nanos(1_000_000_000 + ms * 1_000_000);
+        let curve = workspace_progress_curve(1.0);
+        let sample = |ms| sample_slide_motion(0.0, 1.0, 0.0, start, curve, at(ms));
+        assert!((sample(100).0 - REFERENCE_100MS).abs() < 1e-8);
+        assert!((sample(200).0 - 0.819_076_490).abs() < 1e-8);
+        assert!(!sample(100).2);
+        assert_eq!(sample(2_000), (1.0, 0.0, true));
+    }
+
+    const REFERENCE_100MS: f64 = 0.487_646_583;
+}
