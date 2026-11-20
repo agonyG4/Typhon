@@ -378,13 +378,13 @@ pub(crate) struct NativeSceneSnapshot {
     pub(crate) natural_scale_presentation: bool,
 }
 
-/// Output area one window's drop shadow can touch, plus its focus state
-/// (the shadow is darker for the focused window).
+/// Output area one window's drop shadow can touch and its visual state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NativeShadowSnapshot {
     pub(crate) root_surface_id: u32,
     pub(crate) rect: NativeDamageRect,
     pub(crate) focused: bool,
+    pub(crate) style_signature: u64,
 }
 
 impl NativeSceneSnapshot {
@@ -394,11 +394,13 @@ impl NativeSceneSnapshot {
     pub(crate) fn shadow_footprints(
         &self,
         masks: &[oblivion_one::window_corners::WindowCornerMask],
+        style: Option<oblivion_one::window_shadows::WindowShadowStyle>,
     ) -> Vec<NativeShadowSnapshot> {
-        let Some(style) = oblivion_one::window_shadows::window_shadow_style() else {
+        let Some(style) = style else {
             return Vec::new();
         };
         let reach = (style.range + style.offset_y.abs()).ceil() as i32 + 2;
+        let style_signature = style.signature();
         masks
             .iter()
             .filter_map(|mask| {
@@ -430,14 +432,14 @@ impl NativeSceneSnapshot {
                         height: base.height.saturating_add(2 * reach as u32),
                     },
                     focused: mask.focused,
+                    style_signature,
                 })
             })
             .collect()
     }
 }
 
-/// Old and new footprint of every shadow that moved, resized, changed focus,
-/// appeared or disappeared.
+/// Old and new footprint of every shadow whose placement or appearance changed.
 fn push_shadow_transition_damage(
     accumulator: &mut NativeDamageAccumulator,
     output_width: u32,

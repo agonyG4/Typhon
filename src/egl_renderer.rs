@@ -404,6 +404,7 @@ impl GlesSceneRenderer {
                 shadow_window_location,
                 shadow_params_location,
                 window_corner_masks: Vec::new(),
+                window_shadow_style: None,
                 scene_vertex_array,
                 scene_vertex_buffer,
                 scene_vertex_buffer_capacity: MIN_VERTEX_BUFFER_BYTES,

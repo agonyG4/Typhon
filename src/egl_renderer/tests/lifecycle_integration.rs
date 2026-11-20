@@ -1831,6 +1831,7 @@ fn draw_scene_reconciles_canonical_and_empty_lifecycle_decoration_resources_toge
             display,
             std::iter::empty(),
             oblivion_one::compositor::SpecialWorkspaceDim::default(),
+            None,
         )
         .expect("unused decoration textures are retired");
     assert!(required_layers.iter().all(|layer| match layer {
@@ -1927,6 +1928,7 @@ fn draw_scene_reconciles_canonical_and_empty_lifecycle_decoration_resources_toge
             display,
             std::iter::empty(),
             oblivion_one::compositor::SpecialWorkspaceDim::default(),
+            None,
         )
         .expect("unused decoration textures are retired again before draw accounting");
     renderer.scene_state.frame_stats = GlesSceneFrameStats::default();

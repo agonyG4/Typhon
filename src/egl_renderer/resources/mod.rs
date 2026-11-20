@@ -222,6 +222,7 @@ impl RendererResourceState {
         egl_display: egl::Display,
         instances: I,
         special_workspace_dim: compositor::SpecialWorkspaceDim,
+        window_shadow_style: Option<oblivion_one::window_shadows::WindowShadowStyle>,
     ) -> RendererResult<()>
     where
         I: IntoIterator<Item = &'a compositor::DecorationRenderInstance>,
@@ -232,6 +233,7 @@ impl RendererResourceState {
             egl_display,
             instances,
             special_workspace_dim,
+            window_shadow_style,
             &mut self.upload,
         )
     }

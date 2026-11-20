@@ -151,6 +151,7 @@ fn native_damage_covers_old_and_new_window_shadow_footprints() {
             height: 30,
         },
         focused,
+        style_signature: 0,
     };
     let covers = |damage: &NativeOutputDamage, x: i32| {
         damage.rects.iter().any(|rect| {
@@ -181,6 +182,19 @@ fn native_damage_covers_old_and_new_window_shadow_footprints() {
         120,
         &snapshot(vec![shadow(10, true)]),
         &snapshot(vec![shadow(10, false)]),
+        NativeCursorDamageBounds::default(),
+    );
+    assert!(covers(&damage, 10));
+
+    let restyled = NativeShadowSnapshot {
+        style_signature: 1,
+        ..shadow(10, true)
+    };
+    let damage = native_output_damage_for_scene_snapshots(
+        200,
+        120,
+        &snapshot(vec![shadow(10, true)]),
+        &snapshot(vec![restyled]),
         NativeCursorDamageBounds::default(),
     );
     assert!(covers(&damage, 10));

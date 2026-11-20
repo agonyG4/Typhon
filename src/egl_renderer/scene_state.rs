@@ -4,6 +4,7 @@ use crate::egl_renderer::geometry::{
 };
 use crate::egl_renderer::scene::{push_special_workspace_dim_command, rgba_to_pixel};
 use glow::HasContext;
+use oblivion_one::window_shadows::WindowShadowStyle;
 
 /// Where and how one window's drop shadow is inserted into the scene commands.
 struct WindowShadowPlacement {
@@ -11,7 +12,7 @@ struct WindowShadowPlacement {
     frame: EglRect,
     radius: f32,
     focused: bool,
-    style: oblivion_one::window_shadows::WindowShadowStyle,
+    style: WindowShadowStyle,
     scale: f32,
     visual_group: Option<VisualGroupId>,
     output: (u32, u32, OutputFramebufferOrigin),
@@ -76,6 +77,7 @@ pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) presentation_visual_group_clips: HashMap<VisualGroupId, EglRect>,
     /// Rounded-corner masks for the scene commands being rebuilt.
     pub(in crate::egl_renderer) window_corner_masks: Vec<oblivion_one::window_corners::WindowCornerMask>,
+    pub(in crate::egl_renderer) window_shadow_style: Option<WindowShadowStyle>,
     pub(in crate::egl_renderer) presentation_visual_group_owners: HashMap<VisualGroupId, u32>,
     pub(in crate::egl_renderer) scene_visibility_plan: Vec<EglVisibilityDecision>,
     pub(in crate::egl_renderer) checkpoint_command_surface_identities:
@@ -635,7 +637,7 @@ impl SceneRenderState {
                             corner.radius,
                         );
                     }
-                    if let Some(style) = oblivion_one::window_shadows::window_shadow_style() {
+                    if let Some(style) = self.window_shadow_style {
                         self.insert_window_shadow_command(WindowShadowPlacement {
                             command_start,
                             frame,

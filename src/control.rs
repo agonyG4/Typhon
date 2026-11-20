@@ -83,6 +83,8 @@ pub enum ControlCommand {
     DisplayWhitepointGet,
     DisplayWhitepointSet,
     MaterialConfigurationGet,
+    WindowShadowGet,
+    WindowShadowSet,
     MaterialConfigurationSet,
     MaterialProgramCatalogGet,
     MaterialProgramGet,
@@ -142,6 +144,8 @@ impl ControlCommand {
             Self::DisplayWhitepointGet => "display.whitepoint.get",
             Self::DisplayWhitepointSet => "display.whitepoint.set",
             Self::MaterialConfigurationGet => "material.config.get",
+            Self::WindowShadowGet => "window.shadow.get",
+            Self::WindowShadowSet => "window.shadow.set",
             Self::MaterialConfigurationSet => "material.config.set",
             Self::MaterialProgramCatalogGet => "material.program.catalog.get",
             Self::MaterialProgramGet => "material.program.get",
@@ -201,6 +205,8 @@ impl ControlCommand {
             "display.whitepoint.get" => Self::DisplayWhitepointGet,
             "display.whitepoint.set" => Self::DisplayWhitepointSet,
             "material.config.get" => Self::MaterialConfigurationGet,
+            "window.shadow.get" => Self::WindowShadowGet,
+            "window.shadow.set" => Self::WindowShadowSet,
             "material.config.set" => Self::MaterialConfigurationSet,
             "material.program.catalog.get" => Self::MaterialProgramCatalogGet,
             "material.program.get" => Self::MaterialProgramGet,
@@ -589,6 +595,16 @@ mod tests {
         assert_eq!(ControlCommand::BlurStatus.as_str(), "blur.status");
         assert_eq!(ControlCommand::BlurReload.as_str(), "blur.reload");
         assert_eq!(ControlCommand::parse("blur.set-enabled"), None);
+    }
+
+    #[test]
+    fn shadow_configuration_commands_are_canonical() {
+        for name in ["window.shadow.get", "window.shadow.set"] {
+            assert_eq!(
+                ControlCommand::parse(name).map(ControlCommand::as_str),
+                Some(name)
+            );
+        }
     }
 
     #[test]

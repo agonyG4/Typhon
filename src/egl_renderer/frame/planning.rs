@@ -399,6 +399,7 @@ impl FramePipeline<'_> {
                 .iter()
                 .chain(request.lifecycle_decorations.iter()),
             request.special_workspace_dim,
+            request.window_shadow_style,
         )?;
         let capture_theme_cursor = matches!(
             request.capture_cursor,
@@ -519,6 +520,12 @@ impl FramePipeline<'_> {
         if let Some(echo) = request.wallpaper_echo {
             scene_presentation_signature = echo.fold_signature(scene_presentation_signature);
         }
+        if !request.window_corners.is_empty()
+            && let Some(style) = request.window_shadow_style
+        {
+            scene_presentation_signature =
+                (scene_presentation_signature ^ style.signature()).wrapping_mul(0x1000_0000_01b3);
+        }
         // Corner radius or window-mode changes alter the drawn shape without
         // touching any surface, so they must invalidate cached commands.
         for mask in request.window_corners {
@@ -615,6 +622,7 @@ impl FramePipeline<'_> {
 
         if commands_changed {
             self.scene.frame_stats.scene_rebuilt = true;
+            self.scene.window_shadow_style = request.window_shadow_style;
             self.scene.window_corner_masks.clear();
             self.scene
                 .window_corner_masks

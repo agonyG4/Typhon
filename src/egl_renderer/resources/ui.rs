@@ -128,6 +128,7 @@ impl UiResourceStore {
         egl_display: egl::Display,
         instances: I,
         special_workspace_dim: oblivion_one::compositor::SpecialWorkspaceDim,
+        window_shadow_style: Option<oblivion_one::window_shadows::WindowShadowStyle>,
         upload: &mut UploadScratch,
     ) -> RendererResult<()>
     where
@@ -150,7 +151,7 @@ impl UiResourceStore {
         }
         // Window drop shadows are SolidRgba layers too; keep both focus
         // colours resident so screenshots never miss them.
-        if let Some(style) = oblivion_one::window_shadows::window_shadow_style() {
+        if let Some(style) = window_shadow_style {
             for focused in [true, false] {
                 required.insert(DecorationResourceKey::Solid(argb_color_key(
                     style.premultiplied_rgba(focused),

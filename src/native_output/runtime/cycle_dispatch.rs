@@ -1103,6 +1103,46 @@ impl NativeRuntime {
                 },
             );
         }
+        if matches!(
+            command,
+            ControlCommand::WindowShadowGet | ControlCommand::WindowShadowSet
+        ) {
+            use oblivion_one::window_shadows::{
+                WindowShadowSetError, set_window_shadow_configuration, window_shadow_snapshot,
+            };
+
+            let result = if command == ControlCommand::WindowShadowGet {
+                serde_json::from_value::<EmptyCursorArgs>(request.args)
+                    .map(|_| window_shadow_snapshot())
+                    .map_err(|_| WindowShadowSetError::Invalid)
+            } else {
+                serde_json::from_value(request.args)
+                    .map_err(|_| WindowShadowSetError::Invalid)
+                    .and_then(set_window_shadow_configuration)
+                    .inspect(|_| self.queued_redraw_requested = true)
+            };
+            return Some(match result {
+                Ok(snapshot) => ControlResponse::success(request.id, serde_json::json!(snapshot)),
+                Err(error) => {
+                    let error = match error {
+                        WindowShadowSetError::Invalid => ControlError::new(
+                            ControlErrorCode::InvalidArgument,
+                            "invalid window shadow configuration",
+                        ),
+                        WindowShadowSetError::Locked => ControlError::new(
+                            ControlErrorCode::InvalidArgument,
+                            "window shadows are disabled by the environment",
+                        ),
+                        WindowShadowSetError::Persistence(error) => ControlError::new(
+                            ControlErrorCode::Internal,
+                            "could not save window shadow configuration",
+                        )
+                        .with_detail(format!("{error:?}")),
+                    };
+                    ControlResponse::failure(request.id, error)
+                }
+            });
+        }
         if command == ControlCommand::MaterialConfigurationGet {
             if serde_json::from_value::<EmptyCursorArgs>(request.args).is_err() {
                 return Some(ControlResponse::failure(
