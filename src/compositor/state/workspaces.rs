@@ -43,6 +43,14 @@ impl CompositorState {
             )
     }
 
+    /// The moved window rides along with a following workspace switch.
+    fn workspace_window_move_carries(&self) -> bool {
+        self.animation_control.effective_effect(
+            AnimationSlot::WorkspaceWindowMove,
+            AnimationRuntimeCapabilities::default(),
+        ) == AnimationEffect::WorkspaceCarry
+    }
+
     fn workspace_switch_effect(&self) -> AnimationEffect {
         self.animation_control.effective_effect(
             AnimationSlot::WorkspaceSwitch,
@@ -695,6 +703,17 @@ impl CompositorState {
             // Topmost in the destination, so the switch focuses it.
             let _ = self.raise_window_id(window_id);
             let _ = self.activate_workspace(workspace);
+            if self.workspace_window_move_carries() {
+                let family_root = self.workspace_family_root(window_id);
+                let roots = self
+                    .desktop_windows
+                    .keys()
+                    .copied()
+                    .filter(|candidate| self.window_is_in_family(*candidate, family_root))
+                    .filter_map(|member| self.window(member).map(|window| window.root_surface_id))
+                    .collect::<Vec<_>>();
+                self.workspace_presentation.carry(roots);
+            }
         }
         moved
     }

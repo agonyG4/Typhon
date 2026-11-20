@@ -331,6 +331,9 @@ pub(in crate::compositor) struct WorkspacePresentationState {
     next_transition_id: u64,
     /// Workspaces slide top to bottom instead of left to right.
     vertical: bool,
+    /// Presentation owner roots of a window carried to the target workspace:
+    /// they stay on screen, untranslated and unclipped, while the slide runs.
+    carried_roots: Vec<u32>,
 }
 
 impl Default for WorkspacePresentationState {
@@ -339,6 +342,7 @@ impl Default for WorkspacePresentationState {
             transition: None,
             next_transition_id: 1,
             vertical: false,
+            carried_roots: Vec::new(),
         }
     }
 }
@@ -373,6 +377,8 @@ impl WorkspacePresentationState {
         };
         self.transition = Some(transition);
         self.next_transition_id = self.next_transition_id.saturating_add(1).max(1);
+        // A plain switch drops any carry; a carried move sets it again after.
+        self.carried_roots.clear();
         Some(id)
     }
 
@@ -435,12 +441,28 @@ impl WorkspacePresentationState {
         });
         if matching_settled_sample {
             self.transition = None;
+            self.carried_roots.clear();
         }
         matching_settled_sample
     }
 
     pub fn clear(&mut self) -> bool {
+        self.carried_roots.clear();
         self.transition.take().is_some()
+    }
+
+    /// Carries these owner roots through the transition in flight.
+    pub fn carry(&mut self, mut roots: Vec<u32>) {
+        if self.transition.is_none() {
+            return;
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        self.carried_roots = roots;
+    }
+
+    pub fn carries(&self, owner_root: u32) -> bool {
+        self.carried_roots.binary_search(&owner_root).is_ok()
     }
 }
 
@@ -540,6 +562,8 @@ impl crate::compositor::CompositorState {
         let workspace_by_owner_root = presentation_owner_root_surface_ids
             .iter()
             .copied()
+            // A carried window is not part of either sliding cell.
+            .filter(|owner_root| !self.workspace_presentation.carries(*owner_root))
             .filter_map(|owner_root| {
                 self.regular_workspace_for_presentation_owner(owner_root)
                     .map(|workspace| (owner_root, workspace))

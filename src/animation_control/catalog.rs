@@ -104,6 +104,9 @@ pub enum AnimationEffect {
     WorkspaceSlide,
     /// Workspaces stacked top to bottom, like Hyprland's `slidevert`.
     WorkspaceSlideVertical,
+    /// A window moved to another workspace stays on screen while the
+    /// workspaces slide beneath it.
+    WorkspaceCarry,
     SpecialDrop,
     SpecialSwipe,
     /// The overview's chrome moves with the windows on one spring: the
@@ -114,7 +117,7 @@ pub enum AnimationEffect {
 }
 
 impl AnimationEffect {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::None,
         Self::GeometryEase,
         Self::GeometrySpring,
@@ -133,6 +136,7 @@ impl AnimationEffect {
         Self::WindowSlide,
         Self::WindowUnfold,
         Self::WorkspaceSlideVertical,
+        Self::WorkspaceCarry,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -151,6 +155,7 @@ impl AnimationEffect {
             Self::MinimizeSquash => "minimize.squash",
             Self::WorkspaceSlide => "workspace.slide",
             Self::WorkspaceSlideVertical => "workspace.slide.vertical",
+            Self::WorkspaceCarry => "workspace.carry",
             Self::SpecialDrop => "special.drop",
             Self::SpecialSwipe => "special.swipe",
             Self::OverviewMotion => "overview.motion",
@@ -175,6 +180,7 @@ impl AnimationEffect {
                 | Self::MinimizeSquash
                 | Self::WorkspaceSlide
                 | Self::WorkspaceSlideVertical
+                | Self::WorkspaceCarry
                 | Self::SpecialDrop
                 | Self::SpecialSwipe
                 | Self::OverviewMotion
@@ -192,6 +198,7 @@ impl AnimationEffect {
             Self::WorkspaceSlide | Self::WorkspaceSlideVertical => {
                 matches!(slot, AnimationSlot::WorkspaceSwitch)
             }
+            Self::WorkspaceCarry => matches!(slot, AnimationSlot::WorkspaceWindowMove),
             Self::SpecialDrop | Self::SpecialSwipe => {
                 matches!(slot, AnimationSlot::SpecialWorkspace)
             }
@@ -302,6 +309,7 @@ impl AnimationEffect {
             Self::WorkspaceSlide | Self::WorkspaceSlideVertical => {
                 matches!(slot, AnimationSlot::WorkspaceSwitch)
             }
+            Self::WorkspaceCarry => matches!(slot, AnimationSlot::WorkspaceWindowMove),
             Self::SpecialDrop | Self::SpecialSwipe => {
                 matches!(slot, AnimationSlot::SpecialWorkspace)
             }
@@ -358,6 +366,7 @@ impl AnimationPreset {
                 AnimationEffect::WindowPopin
             }
             (_, AnimationSlot::WorkspaceSwitch) => AnimationEffect::WorkspaceSlide,
+            (_, AnimationSlot::WorkspaceWindowMove) => AnimationEffect::WorkspaceCarry,
             (_, AnimationSlot::WorkspaceOverview) => AnimationEffect::OverviewMotion,
             (Self::Snappy, AnimationSlot::SpecialWorkspace) => {
                 AnimationEffect::SpecialSwipe
@@ -471,6 +480,9 @@ mod tests {
         assert!(!effect.compatible_with(AnimationSlot::WorkspaceWindowMove));
         assert!(!effect.is_available_for_slot(AnimationSlot::WorkspaceWindowMove));
         assert!(!effect.is_executable_for(AnimationSlot::WorkspaceWindowMove, capabilities));
+        let carry = AnimationEffect::WorkspaceCarry;
+        assert!(carry.is_executable_for(AnimationSlot::WorkspaceWindowMove, capabilities));
+        assert!(!carry.compatible_with(AnimationSlot::WorkspaceSwitch));
     }
 
     #[test]
@@ -492,7 +504,7 @@ mod tests {
             );
             assert_eq!(
                 preset.requested_effect(AnimationSlot::WorkspaceWindowMove),
-                AnimationEffect::None
+                AnimationEffect::WorkspaceCarry
             );
         }
     }

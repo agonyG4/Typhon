@@ -1656,3 +1656,54 @@ fn fade_slide_and_unfold_closes_are_admitted_and_activate() {
         );
     }
 }
+
+#[test]
+fn a_followed_window_move_carries_the_window_over_the_sliding_workspaces() {
+    let (mut state, root_surface_id, scene_node_id, window_id) =
+        admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
+    let mut configuration = crate::animation_control::AnimationConfiguration {
+        enabled: true,
+        follow_moved_window: true,
+        ..crate::animation_control::AnimationConfiguration::default()
+    };
+    configuration.overrides.insert(
+        crate::animation_control::AnimationSlot::WorkspaceSwitch,
+        crate::animation_control::AnimationEffect::WorkspaceSlide,
+    );
+    state
+        .set_animation_configuration(configuration)
+        .expect("enable slide and carry");
+    publish_admission_evidence(&mut state, root_surface_id, scene_node_id, 1);
+    state.focused_window_id = Some(window_id);
+    let target = crate::wm::WorkspaceId::new(2).expect("target workspace");
+
+    assert!(state.move_focused_window_to_workspace(target));
+    assert_eq!(state.active_workspace(), target);
+    let transition = *state
+        .workspace_presentation
+        .transition()
+        .expect("the followed move slides");
+    assert!(state.workspace_presentation.carries(root_surface_id));
+
+    let sampled_at = crate::presentation_animation::AnimationTime::from_nanos(
+        transition.started_at.as_nanos().saturating_add(50_000_000),
+    );
+    let scene = state
+        .workspace_frame_presentation_scene_at(sampled_at)
+        .expect("slide frame scene");
+    assert!(
+        scene
+            .surfaces
+            .iter()
+            .any(|surface| surface.surface_id == root_surface_id),
+        "the carried window stays in the frame"
+    );
+    assert!(
+        !scene.workspace_by_owner_root.contains_key(&root_surface_id),
+        "the carried window is neither translated nor clipped by a cell"
+    );
+
+    // A plain switch afterwards lets it slide with its workspace again.
+    state.activate_workspace(crate::wm::WorkspaceId::new(1).expect("workspace 1"));
+    assert!(!state.workspace_presentation.carries(root_surface_id));
+}
