@@ -108,6 +108,32 @@ impl OverviewMotion {
         self.sample(curve, at).0
     }
 
+    /// A position along the Spaces bar, in card slots; not bounded to 0..1.
+    fn slot_sample(self, curve: AnimationCurve, at: AnimationTime) -> (f64, f64, bool) {
+        sample_slide_motion(
+            self.start,
+            self.target,
+            self.velocity,
+            self.started_at,
+            curve,
+            at,
+        )
+    }
+
+    fn slot_retarget(&mut self, target: f64, curve: AnimationCurve, at: AnimationTime) -> bool {
+        if self.target == target {
+            return false;
+        }
+        let (start, velocity, _) = self.slot_sample(curve, at);
+        *self = Self {
+            start,
+            target,
+            velocity,
+            started_at: at,
+        };
+        true
+    }
+
     fn retarget(&mut self, target: f64, curve: AnimationCurve, at: AnimationTime) -> bool {
         if self.target == target {
             return false;
@@ -146,6 +172,10 @@ pub(in crate::compositor) struct WorkspaceOverview {
     workspace: WorkspaceId,
     mode: OverviewMode,
     spaces: Vec<OverviewSpace>,
+    /// While a card is dragged, where each card is drawn along the bar, in
+    /// slots; the others slide aside to open the drop position. Empty when
+    /// every card sits in its own slot.
+    slots: Vec<OverviewMotion>,
     curve: AnimationCurve,
     /// 0 shows the desktop as it is, 1 the overview layout.
     open: OverviewMotion,
@@ -211,8 +241,13 @@ impl OverviewGeometry {
     }
 
     fn card(&self, index: usize) -> PresentationRect {
+        self.card_at(index as f64)
+    }
+
+    /// A card drawn at a fractional slot of the bar, while cards slide.
+    fn card_at(&self, slot: f64) -> PresentationRect {
         PresentationRect::new(
-            self.cards_x + index as f64 * (self.card_width + CARD_GAP),
+            self.cards_x + slot * (self.card_width + CARD_GAP),
             self.card_y,
             self.card_width,
             self.card_height,
@@ -346,6 +381,7 @@ impl CompositorState {
             overview.mode = mode;
             overview.workspace = workspace;
             overview.spaces = spaces;
+            overview.slots.clear();
             overview.exit = None;
             overview.pressed = None;
             overview.highlight = None;
@@ -371,6 +407,7 @@ impl CompositorState {
             workspace,
             mode,
             spaces,
+            slots: Vec::new(),
             curve,
             open,
             // Mission Control shows every desktop's windows right away; App
@@ -485,6 +522,16 @@ impl CompositorState {
         let curve = overview.curve;
         let open_settled = overview.open.sample(curve, now).2;
         let bar_settled = overview.bar.sample(curve, now).2;
+        let slots_settled = overview
+            .slots
+            .iter()
+            .all(|slot| slot.slot_sample(curve, now).2);
+        if !slots_settled {
+            // The shell draws the cards where Typhon draws their windows.
+            overview.settle_frame_pending = true;
+            self.publish_workspace_overview();
+            return true;
+        }
         if open_settled && bar_settled {
             if overview.settle_frame_pending {
                 overview.settle_frame_pending = false;
@@ -617,7 +664,7 @@ impl CompositorState {
     /// Moves the desktop `from` to the position of `to` in the Spaces bar.
     /// Positions are workspace numbers, so the desktops in between shift by
     /// one and their windows, names and kept state move with them.
-    fn reorder_overview_workspace(&mut self, from: WorkspaceId, to: WorkspaceId) -> bool {
+    fn reorder_overview_workspace(&mut self, from: WorkspaceId, to_index: usize) -> bool {
         let Some(overview) = self.workspace_overview.as_ref() else {
             return false;
         };
@@ -630,11 +677,7 @@ impl CompositorState {
         let Some(from_index) = order.iter().position(|id| *id == from) else {
             return false;
         };
-        // Dropping on the new desktop moves the card to the end.
-        let to_index = order
-            .iter()
-            .position(|id| *id == to)
-            .unwrap_or(order.len() - 1);
+        let to_index = to_index.min(order.len() - 1);
         if from_index == to_index {
             return false;
         }
@@ -897,7 +940,7 @@ impl CompositorState {
             let canonical = target.canonical_rect();
             match self.workspace_overview_role(overview, target.root_surface_id()) {
                 Some(OverviewRole::Card(index)) => {
-                    let card = self.overview_card_rect(overview, &geometry, index);
+                    let card = self.overview_card_rect(overview, &geometry, index, at);
                     if let Some(rect) = geometry.thumbnail(card, canonical) {
                         transforms.push(overview_transform(target, rect));
                         opacities.push((target, open * bar));
@@ -1080,6 +1123,7 @@ impl CompositorState {
         overview: &WorkspaceOverview,
         geometry: &OverviewGeometry,
         index: usize,
+        at: AnimationTime,
     ) -> PresentationRect {
         let card = geometry.card(index);
         match self.workspace_overview_card_drag() {
@@ -1089,8 +1133,67 @@ impl CompositorState {
                 PresentationRect::new(card.x() + dx, card.y(), card.width(), card.height())
                     .unwrap_or(card)
             }
-            _ => card,
+            _ => match overview.slots.get(index) {
+                Some(slot) if overview.slots.len() == overview.spaces.len() => {
+                    let slot = slot.slot_sample(overview.curve, at).0;
+                    geometry.card_at(slot)
+                }
+                _ => card,
+            },
         }
+    }
+
+    /// Where a dragged card would land: the desktop, its drop position among
+    /// the desktops (the new one excluded) and the card's own position in
+    /// slots.
+    fn workspace_overview_card_drop(&self) -> Option<(WorkspaceId, usize, f64)> {
+        let (workspace, dx) = self.workspace_overview_card_drag()?;
+        let overview = self.workspace_overview.as_ref()?;
+        let geometry = self.workspace_overview_geometry(overview);
+        let desktops = overview.spaces.iter().filter(|space| !space.new).count();
+        let from = overview
+            .spaces
+            .iter()
+            .position(|space| space.workspace == workspace)?;
+        let slot = from as f64 + dx / (geometry.card_width + CARD_GAP).max(1.0);
+        let index = slot.round().clamp(0.0, desktops.saturating_sub(1) as f64) as usize;
+        Some((workspace, index, slot))
+    }
+
+    /// Slides the other cards to open the drop position under the dragged
+    /// one, as the Spaces bar does on macOS.
+    fn update_workspace_overview_slots(&mut self) -> bool {
+        let Some((dragged, index, _)) = self.workspace_overview_card_drop() else {
+            return false;
+        };
+        let now = Self::workspace_overview_now();
+        let Some(overview) = self.workspace_overview.as_mut() else {
+            return false;
+        };
+        let mut order = overview
+            .spaces
+            .iter()
+            .filter(|space| !space.new && space.workspace != dragged)
+            .map(|space| space.workspace)
+            .collect::<Vec<_>>();
+        order.insert(index.min(order.len()), dragged);
+        if overview.slots.len() != overview.spaces.len() {
+            overview.slots = (0..overview.spaces.len())
+                .map(|slot| OverviewMotion::at_rest(slot as f64, now))
+                .collect();
+        }
+        let curve = overview.curve;
+        let mut changed = false;
+        for (slot, space) in overview.slots.iter_mut().zip(&overview.spaces) {
+            let Some(target) = order.iter().position(|id| *id == space.workspace) else {
+                continue;
+            };
+            changed |= slot.slot_retarget(target as f64, curve, now);
+        }
+        if changed {
+            overview.settle_frame_pending = true;
+        }
+        changed
     }
 
     pub(in crate::compositor) fn workspace_overview_dragged_root(&self) -> Option<u32> {
@@ -1112,7 +1215,10 @@ impl CompositorState {
         let card_dragging = self.workspace_overview_card_drag().is_some();
         let target = self.workspace_overview_target_at(x, y);
         let expand = !overview.mode.is_application();
+        let dragged_card = self.workspace_overview_card_drag().map(|(workspace, _)| workspace);
         let highlight = match target {
+            // The dragged card stays highlighted while the others slide.
+            _ if dragged_card.is_some() => dragged_card.map(OverviewTarget::Workspace),
             OverviewTarget::Background => None,
             OverviewTarget::Window(_) if dragging => None,
             target => Some(target),
@@ -1126,7 +1232,8 @@ impl CompositorState {
         }
         let highlight_changed = overview.highlight != highlight;
         overview.highlight = highlight;
-        if bar_changed || dragging || card_dragging {
+        let slots_changed = card_dragging && self.update_workspace_overview_slots();
+        if bar_changed || dragging || card_dragging || slots_changed {
             self.advance_render_generation(RenderGenerationCause::WorkspaceOverview);
         }
         if bar_changed || highlight_changed || card_dragging {
@@ -1271,6 +1378,7 @@ impl CompositorState {
         let pointer = (self.last_pointer_x, self.last_pointer_y);
         let target = self.workspace_overview_target_at(pointer.0, pointer.1);
         let card_drag = self.workspace_overview_card_drag();
+        let card_drop = self.workspace_overview_card_drop();
         let dragged = self.workspace_overview_drag().is_some() || card_drag.is_some();
         let Some(overview) = self.workspace_overview.as_mut() else {
             return true;
@@ -1289,10 +1397,23 @@ impl CompositorState {
                     self.refresh_workspace_overview_spaces();
                 }
             }
-            (Some((OverviewTarget::Workspace(from), _)), OverviewTarget::Workspace(to))
-                if card_drag.is_some() =>
-            {
-                self.reorder_overview_workspace(from, to);
+            (Some((OverviewTarget::Workspace(_), _)), _) if card_drop.is_some() => {
+                let (from, index, slot) = card_drop.expect("checked by the guard");
+                self.reorder_overview_workspace(from, index);
+                // The card glides from under the pointer into its slot.
+                let now = Self::workspace_overview_now();
+                if let Some(overview) = self.workspace_overview.as_mut() {
+                    let curve = overview.curve;
+                    overview.slots = (0..overview.spaces.len())
+                        .map(|slot| OverviewMotion::at_rest(slot as f64, now))
+                        .collect();
+                    if let Some(dropped) = overview.slots.get_mut(index) {
+                        *dropped = OverviewMotion::at_rest(slot, now);
+                        dropped.slot_retarget(index as f64, curve, now);
+                    }
+                    overview.settle_frame_pending = true;
+                }
+                self.workspace_overview_changed();
             }
             (Some((OverviewTarget::Workspace(workspace), _)), OverviewTarget::Workspace(end))
                 if workspace == end && !dragged && overview.spaces.iter().any(|space| {
@@ -1360,6 +1481,7 @@ impl CompositorState {
         let spaces = self.workspace_overview_spaces(workspace, &mode);
         if let Some(overview) = self.workspace_overview.as_mut() {
             overview.spaces = spaces;
+            overview.slots.clear();
         }
         self.workspace_overview_changed();
     }
@@ -1457,7 +1579,8 @@ impl CompositorState {
             if space.new {
                 flags |= astrea_overview_v1::SpaceFlags::New;
             }
-            let (x, y, width, height) = local(self.overview_card_rect(overview, &geometry, index));
+            let (x, y, width, height) =
+                local(self.overview_card_rect(overview, &geometry, index, now));
             observer.space(
                 space.workspace.get(),
                 self.workspace_name(space.workspace).unwrap_or_default().to_string(),
@@ -1937,10 +2060,24 @@ mod tests {
         state.send_pointer_button(LEFT_BUTTON, true);
         let (x, y) = center(card(&state, 0));
         state.send_pointer_motion(x, y);
+        // Desktop 1 slides aside to open the drop position.
+        let slots = |state: &CompositorState| {
+            state
+                .workspace_overview
+                .as_ref()
+                .unwrap()
+                .slots
+                .iter()
+                .map(|slot| slot.target)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(slots(&state), [1.0, 0.0, 2.0]);
         state.send_pointer_button(LEFT_BUTTON, false);
 
         let overview = state.workspace_overview.as_ref().unwrap();
         assert_eq!(overview.exit, None);
+        // The dropped card glides into its slot from under the pointer.
+        assert_eq!(slots(&state), [0.0, 1.0, 2.0]);
         let location = |state: &CompositorState, root: u32| {
             state.regular_workspace_for_presentation_owner(root)
         };
