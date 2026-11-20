@@ -201,6 +201,21 @@ impl CompositorState {
                     ^ workspace_sample.signature
                     ^ participant.workspace_index as u64;
             }
+
+            // A special-workspace slide draws the window moved; its blur
+            // stays with it instead of waiting at the resting position.
+            if let Some(&(translation_x, translation_y)) = frame_source
+                .special_translations_by_owner_root
+                .and_then(|translations| translations.get(&owner_root))
+            {
+                let dx = translation_x.round() as i32;
+                let dy = translation_y.round() as i32;
+                if (dx, dy) != (0, 0) {
+                    translate_effect_instance(&mut instance, dx, dy);
+                }
+                instance.signature = instance.signature.wrapping_mul(0x0000_0100_0000_01b3)
+                    ^ ((dx as u32 as u64) << 32 | dy as u32 as u64);
+            }
             instances.push(instance);
         }
 
@@ -386,6 +401,26 @@ pub(in crate::compositor) fn translate_and_clip_effect_instance(
         .as_ref()
         .and_then(|coverage| coverage.translated(f64::from(dx), f64::from(dy)))
         .and_then(|coverage| clip_effect_coverage(coverage, clip));
+}
+
+/// Moves an effect instance by `(dx, dy)` without scaling or clipping it.
+fn translate_effect_instance(instance: &mut ResolvedEffectInstance, dx: i32, dy: i32) {
+    if !instance.region.rects().is_empty() {
+        let mut translated = EffectRegion::empty();
+        for rect in instance.region.rects() {
+            if let Some(rect) = translate_effect_rect(*rect, dx, dy) {
+                translated.push(rect);
+            }
+        }
+        instance.region = translated;
+    }
+    if let Some(target_bounds) = translate_effect_rect(instance.target_bounds, dx, dy) {
+        instance.target_bounds = target_bounds;
+    }
+    instance.coverage = instance
+        .coverage
+        .as_ref()
+        .and_then(|coverage| coverage.translated(f64::from(dx), f64::from(dy)));
 }
 
 /// Translation from the canonical window rect to the animated box, and the

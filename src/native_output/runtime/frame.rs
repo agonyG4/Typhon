@@ -739,12 +739,17 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             special_workspace_presentation.as_ref(),
             &special_by_owner_root,
         );
-        for (&owner_root, &presence) in &special_presence_by_owner_root {
-            workspace_translations_by_owner_root.insert(
-                owner_root,
-                server.special_workspace_slide_translation(presence),
-            );
-        }
+        let special_translations_by_owner_root = special_presence_by_owner_root
+            .iter()
+            .map(|(&owner_root, &presence)| {
+                (owner_root, server.special_workspace_slide_translation(presence))
+            })
+            .collect::<HashMap<_, _>>();
+        workspace_translations_by_owner_root.extend(
+            special_translations_by_owner_root
+                .iter()
+                .map(|(&owner_root, &translation)| (owner_root, translation)),
+        );
         // With the wallpaper slide on, the wallpaper follows the first
         // participant and an echo fills the second participant's cell.
         let wallpaper_echo = workspace_presentation_sample
@@ -1077,6 +1082,8 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             presentation_owner_roots: effect_owner_roots.as_ref(),
             workspace_by_owner_root: &workspace_by_owner_root,
             workspace_sample: workspace_presentation_sample.as_ref(),
+            special_translations_by_owner_root: (!special_translations_by_owner_root.is_empty())
+                .then_some(&special_translations_by_owner_root),
             special_workspace_dim: if overview {
                 SpecialWorkspaceDim::default()
             } else {

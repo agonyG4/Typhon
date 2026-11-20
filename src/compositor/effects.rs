@@ -203,6 +203,10 @@ pub struct FrameEffectSceneInput<'a> {
     pub workspace_by_owner_root: &'a HashMap<u32, crate::wm::WorkspaceId>,
     /// Set only while a workspace slide composes this frame.
     pub workspace_sample: Option<&'a super::WorkspacePresentationSample>,
+    /// Slide translation of each animating special-workspace window, keyed by
+    /// presentation owner root. The windows are drawn moved; their effects
+    /// must move with them.
+    pub special_translations_by_owner_root: Option<&'a HashMap<u32, (f64, f64)>>,
     /// The special dim drawn for this frame; drives the special-workspace blur.
     pub special_workspace_dim: super::SpecialWorkspaceDim,
     /// Full output size in pixels; the special-workspace blur covers it.
@@ -1922,6 +1926,7 @@ mod tests {
             presentation_owner_roots: &selected_owner_roots,
             workspace_by_owner_root: &workspace_by_owner_root,
             workspace_sample: Some(&workspace_sample),
+            special_translations_by_owner_root: None,
             special_workspace_dim: crate::compositor::SpecialWorkspaceDim::default(),
             output_size: (1920, 1080),
         };
@@ -1969,6 +1974,76 @@ mod tests {
             scene.instances[0].signature,
             next_scene.instances[0].signature
         );
+    }
+
+    #[test]
+    fn special_workspace_slide_moves_window_effects_with_the_window() {
+        use crate::presentation_animation::{AnimationTime, PresentationSampleTimeSource};
+
+        let mut state = crate::compositor::CompositorState::new(None);
+        let region = EffectRegion::from_rect(EffectRect::new(150, 20, 100, 40).unwrap());
+        let mut effect = test_effect_instance(
+            EffectInstanceId::new(31).unwrap(),
+            crate::effects::EffectFrameDemand::OnDamage,
+            region,
+        );
+        effect.anchor = EffectAnchor::BeforeSurface(11);
+        effect.anchor_scope = EffectAnchorScope::Surface;
+        state.internal_surface_effects.insert(11, effect);
+
+        let sampled_at = AnimationTime::from_nanos(15);
+        let output_id = crate::core::OutputId::from_raw(1).unwrap();
+        let presentation = crate::presentation_animation::PresentationSceneSample::empty_for_output(
+            output_id,
+            sampled_at,
+            PresentationSampleTimeSource::ZeroFallback,
+        );
+        let surfaces = [test_effect_surface(11)];
+        let owner_roots = [11];
+        let workspace_by_owner_root = std::collections::HashMap::new();
+        let fullscreen_plan = state.fullscreen_composition_plan();
+        let lifecycle = state.lifecycle_scene_sample_at(sampled_at);
+        let frame_source = FrameEffectSceneInput {
+            surfaces: &surfaces,
+            popup_surface_ids: &[],
+            presentation_owner_roots: &owner_roots,
+            workspace_by_owner_root: &workspace_by_owner_root,
+            workspace_sample: None,
+            special_translations_by_owner_root: None,
+            special_workspace_dim: crate::compositor::SpecialWorkspaceDim::default(),
+            output_size: (1920, 1080),
+        };
+        let resting = state.resolved_effect_scene_with_frame_presentation(
+            &frame_source,
+            &presentation,
+            &fullscreen_plan,
+            &lifecycle,
+        );
+        // Leaving the special workspace slides the window to the right.
+        let translations = std::collections::HashMap::from([(11, (960.4, -64.6))]);
+        let sliding = state.resolved_effect_scene_with_frame_presentation(
+            &FrameEffectSceneInput {
+                special_translations_by_owner_root: Some(&translations),
+                ..frame_source
+            },
+            &presentation,
+            &fullscreen_plan,
+            &lifecycle,
+        );
+
+        assert_eq!(
+            resting.instances[0].region.rects(),
+            &[EffectRect::new(150, 20, 100, 40).unwrap()]
+        );
+        assert_eq!(
+            sliding.instances[0].region.rects(),
+            &[EffectRect::new(1110, -45, 100, 40).unwrap()]
+        );
+        assert_eq!(
+            sliding.instances[0].target_bounds,
+            translate_effect_rect(resting.instances[0].target_bounds, (960, -65)).unwrap()
+        );
+        assert_ne!(resting.instances[0].signature, sliding.instances[0].signature);
     }
 
     #[test]
@@ -2148,6 +2223,7 @@ mod tests {
             presentation_owner_roots: &owner_roots,
             workspace_by_owner_root: &workspace_by_owner_root,
             workspace_sample: None,
+            special_translations_by_owner_root: None,
             special_workspace_dim,
             output_size: (1920, 1080),
         };
