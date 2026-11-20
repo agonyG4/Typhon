@@ -750,7 +750,7 @@ fn window_maximize_entry_uses_the_kde_policy_curve_through_real_state() {
     assert_eq!(
         curve,
         Some(
-            PresentationAnimationPolicy::kde().curve_for(PresentationAnimationKind::MaximizeEnter,)
+            PresentationAnimationPolicy::eased().curve_for(PresentationAnimationKind::MaximizeEnter,)
         )
     );
 }
@@ -787,7 +787,7 @@ fn window_maximize_exit_uses_the_kde_policy_curve_through_real_state() {
     assert_eq!(
         curve,
         Some(
-            PresentationAnimationPolicy::kde().curve_for(PresentationAnimationKind::MaximizeExit,)
+            PresentationAnimationPolicy::eased().curve_for(PresentationAnimationKind::MaximizeExit,)
         )
     );
 }
@@ -809,7 +809,7 @@ fn window_fullscreen_configures_focused_toplevel_and_uses_the_kde_policy_curve()
     assert_eq!(
         curve,
         Some(
-            PresentationAnimationPolicy::kde()
+            PresentationAnimationPolicy::eased()
                 .curve_for(PresentationAnimationKind::FullscreenEnter,)
         )
     );
@@ -846,7 +846,7 @@ fn window_fullscreen_exit_uses_the_kde_policy_curve_through_real_state() {
     assert_eq!(
         curve,
         Some(
-            PresentationAnimationPolicy::kde()
+            PresentationAnimationPolicy::eased()
                 .curve_for(PresentationAnimationKind::FullscreenExit,)
         )
     );

@@ -75,10 +75,10 @@ pub(super) fn window_close_animation_plan(
             opacity_start: source_presented_opacity,
             opacity_target: PresentationOpacity::TRANSPARENT,
             geometry_curve: scale_curve(
-                crate::animation_control::HYPRLAND_WINDOWS_OUT_CURVE,
+                crate::animation_control::SNAPPY_WINDOWS_OUT_CURVE,
                 speed,
             ),
-            opacity_curve: scale_curve(crate::animation_control::HYPRLAND_FADE_OUT_CURVE, speed),
+            opacity_curve: scale_curve(crate::animation_control::SNAPPY_FADE_OUT_CURVE, speed),
         });
     }
     let curve = |scale_easing| {

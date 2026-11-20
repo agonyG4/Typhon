@@ -282,7 +282,7 @@ fn window_scale_preserves_existing_geometry_owner_without_adding_a_transaction()
 #[test]
 fn window_glide_still_commits_geometry_and_opacity_together() {
     let (mut state, window_id, root_surface_id) = mapped_test_window();
-    set_window_open_preset_with_maximized_policy(&mut state, AnimationPreset::Macos, false);
+    set_window_open_preset_with_maximized_policy(&mut state, AnimationPreset::Fluid, false);
     let canonical_opacity = PresentationOpacity::new(0.42).expect("canonical opacity");
     state
         .window_mut(window_id)
@@ -342,7 +342,7 @@ fn window_glide_still_commits_geometry_and_opacity_together() {
 #[test]
 fn window_glide_with_existing_geometry_owner_adds_only_its_opacity_track() {
     let (mut state, window_id, root_surface_id) = mapped_test_window();
-    set_window_open_preset(&mut state, AnimationPreset::Macos);
+    set_window_open_preset(&mut state, AnimationPreset::Fluid);
     let scene_node_id = state
         .scene_node_id_for_window_group(window_id)
         .expect("window group node");
@@ -486,22 +486,22 @@ fn popin_plan_grows_from_eighty_percent_with_hyprland_curves() {
 #[test]
 fn hyprland_preset_requests_popin_windows_and_hyprland_geometry() {
     assert_eq!(
-        AnimationPreset::Hyprland
+        AnimationPreset::Snappy
             .requested_effect(crate::animation_control::AnimationSlot::WindowOpen),
         AnimationEffect::WindowPopin
     );
     assert_eq!(
-        AnimationPreset::Hyprland
+        AnimationPreset::Snappy
             .requested_effect(crate::animation_control::AnimationSlot::WindowClose),
         AnimationEffect::WindowPopin
     );
     assert_eq!(
-        AnimationPreset::Hyprland
+        AnimationPreset::Snappy
             .requested_effect(crate::animation_control::AnimationSlot::WindowMove),
-        AnimationEffect::GeometryHyprland
+        AnimationEffect::GeometrySnap
     );
     assert_eq!(
         AnimationPreset::parse("hyprland"),
-        Some(AnimationPreset::Hyprland)
+        Some(AnimationPreset::Snappy)
     );
 }

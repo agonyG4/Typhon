@@ -3761,7 +3761,7 @@ fn maximized_x11_window_skips_window_open_when_policy_is_off() {
     let mut state = CompositorState::new(None);
     super::window_open_animation_tests::set_window_open_preset_with_maximized_policy(
         &mut state,
-        crate::animation_control::AnimationPreset::Macos,
+        crate::animation_control::AnimationPreset::Fluid,
         false,
     );
     assert_eq!(

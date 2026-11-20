@@ -39,23 +39,23 @@ const MIN_DURATION: Duration = Duration::from_nanos(1);
 // The Hyprland preset mirrors the user's hyprland.conf. Hyprland speeds are
 // in deciseconds, so speed 2.5 is 250 ms.
 /// windowsMove: speed 2.5, easeOutExpo.
-pub(crate) const HYPRLAND_WINDOWS_MOVE_CURVE: AnimationCurve =
+pub(crate) const SNAPPY_WINDOWS_MOVE_CURVE: AnimationCurve =
     AnimationCurve::easing(Duration::from_millis(250), EasingCurve::EaseOutExpo);
 /// windowsIn: speed 2.5, easeOutBack, popin 80%.
-pub(crate) const HYPRLAND_WINDOWS_IN_CURVE: AnimationCurve =
+pub(crate) const SNAPPY_WINDOWS_IN_CURVE: AnimationCurve =
     AnimationCurve::easing(Duration::from_millis(250), EasingCurve::EaseOutBack);
 /// windowsOut: speed 2.5, easeOutExpo, popin to the 5x5 minimum.
-pub(crate) const HYPRLAND_WINDOWS_OUT_CURVE: AnimationCurve =
+pub(crate) const SNAPPY_WINDOWS_OUT_CURVE: AnimationCurve =
     AnimationCurve::easing(Duration::from_millis(250), EasingCurve::EaseOutExpo);
 /// fadeIn: speed 3, easeOutExpo.
-pub(crate) const HYPRLAND_FADE_IN_CURVE: AnimationCurve =
+pub(crate) const SNAPPY_FADE_IN_CURVE: AnimationCurve =
     AnimationCurve::easing(Duration::from_millis(300), EasingCurve::EaseOutExpo);
 /// fadeOut: speed 1.5, quick.
-pub(crate) const HYPRLAND_FADE_OUT_CURVE: AnimationCurve =
+pub(crate) const SNAPPY_FADE_OUT_CURVE: AnimationCurve =
     AnimationCurve::easing(Duration::from_millis(150), EasingCurve::Quick);
 /// specialWorkspace: speed 3.5, easeOutExpo, slide (horizontal; Hyprland's
 /// plain `slide` pins the workspace alpha at 1, so there is no fade).
-pub(crate) const HYPRLAND_SPECIAL_WORKSPACE_CURVE: AnimationCurve =
+pub(crate) const SNAPPY_SPECIAL_WORKSPACE_CURVE: AnimationCurve =
     AnimationCurve::easing(Duration::from_millis(350), EasingCurve::EaseOutExpo);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -142,8 +142,8 @@ impl AnimationControlState {
             && let (Some(style), Some(_)) = (self.legacy_style, slot.geometry_kind())
         {
             requested = match style {
-                PresentationAnimationStyle::Macos => AnimationEffect::GeometryMacos,
-                PresentationAnimationStyle::Kde => AnimationEffect::GeometryKde,
+                PresentationAnimationStyle::Spring => AnimationEffect::GeometrySpring,
+                PresentationAnimationStyle::Eased => AnimationEffect::GeometryEase,
             };
         }
         effect_for_request(
@@ -157,16 +157,16 @@ impl AnimationControlState {
     pub fn curve_for(&self, kind: PresentationAnimationKind) -> Option<AnimationCurve> {
         let slot = AnimationSlot::from_geometry_kind(kind);
         match self.effective_effect(slot, AnimationRuntimeCapabilities::default()) {
-            AnimationEffect::GeometryKde => Some(scale_curve(
-                PresentationAnimationPolicy::kde().curve_for(kind),
+            AnimationEffect::GeometryEase => Some(scale_curve(
+                PresentationAnimationPolicy::eased().curve_for(kind),
                 self.configuration.speed_for(slot),
             )),
-            AnimationEffect::GeometryMacos => Some(scale_curve(
-                PresentationAnimationPolicy::macos().curve_for(kind),
+            AnimationEffect::GeometrySpring => Some(scale_curve(
+                PresentationAnimationPolicy::spring().curve_for(kind),
                 self.configuration.speed_for(slot),
             )),
-            AnimationEffect::GeometryHyprland => Some(scale_curve(
-                HYPRLAND_WINDOWS_MOVE_CURVE,
+            AnimationEffect::GeometrySnap => Some(scale_curve(
+                SNAPPY_WINDOWS_MOVE_CURVE,
                 self.configuration.speed_for(slot),
             )),
             _ => None,
@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(
             state.curve_for(PresentationAnimationKind::ProgrammaticMove),
             Some(
-                PresentationAnimationPolicy::kde()
+                PresentationAnimationPolicy::eased()
                     .curve_for(PresentationAnimationKind::ProgrammaticMove)
             )
         );
@@ -312,7 +312,7 @@ mod tests {
         let mut state = AnimationControlState::from_store(store);
         let before = state.snapshot(AnimationRuntimeCapabilities::default());
         let candidate = AnimationConfiguration {
-            preset: AnimationPreset::Macos,
+            preset: AnimationPreset::Fluid,
             ..AnimationConfiguration::default()
         };
         assert_eq!(
@@ -410,7 +410,7 @@ mod tests {
             start,
             target,
             AnimationTime::from_nanos(0),
-            PresentationAnimationPolicy::kde()
+            PresentationAnimationPolicy::eased()
                 .curve_for(PresentationAnimationKind::ProgrammaticMove),
         );
         animator.set_enabled(false);

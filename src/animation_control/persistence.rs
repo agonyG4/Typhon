@@ -194,7 +194,7 @@ mod tests {
         let configuration = store.read().unwrap();
 
         assert!(!configuration.enabled);
-        assert_eq!(configuration.preset.id(), "macos");
+        assert_eq!(configuration.preset.id(), "fluid");
         assert_eq!(configuration.speed, 1.25);
         assert!(configuration.animate_maximized_window_open);
         assert_eq!(configuration.overrides.len(), 1);

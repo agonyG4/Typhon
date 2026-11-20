@@ -11,7 +11,7 @@ use crate::presentation_animation::{AnimationCurve, EasingCurve, SpringSpec};
 const MACOS_SETTLEMENT_DISPLACEMENT_PX: f64 = 0.5;
 const MACOS_SETTLEMENT_VELOCITY_PX_PER_SEC: f64 = 8.0;
 
-const fn macos_spring(stiffness: f64, damping: f64) -> AnimationCurve {
+const fn geometry_spring(stiffness: f64, damping: f64) -> AnimationCurve {
     AnimationCurve::spring(SpringSpec::new(stiffness, damping).with_settlement(
         MACOS_SETTLEMENT_DISPLACEMENT_PX,
         MACOS_SETTLEMENT_VELOCITY_PX_PER_SEC,
@@ -31,8 +31,8 @@ pub enum PresentationAnimationKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentationAnimationStyle {
-    Macos,
-    Kde,
+    Spring,
+    Eased,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,15 +41,15 @@ pub struct PresentationAnimationPolicy {
 }
 
 impl PresentationAnimationPolicy {
-    pub const fn macos() -> Self {
+    pub const fn spring() -> Self {
         Self {
-            style: PresentationAnimationStyle::Macos,
+            style: PresentationAnimationStyle::Spring,
         }
     }
 
-    pub const fn kde() -> Self {
+    pub const fn eased() -> Self {
         Self {
-            style: PresentationAnimationStyle::Kde,
+            style: PresentationAnimationStyle::Eased,
         }
     }
 
@@ -71,40 +71,40 @@ impl PresentationAnimationPolicy {
 
     pub const fn curve_for(self, kind: PresentationAnimationKind) -> AnimationCurve {
         match (self.style, kind) {
-            (PresentationAnimationStyle::Macos, PresentationAnimationKind::ProgrammaticMove) => {
-                macos_spring(260.0, 34.0)
+            (PresentationAnimationStyle::Spring, PresentationAnimationKind::ProgrammaticMove) => {
+                geometry_spring(260.0, 34.0)
             }
-            (PresentationAnimationStyle::Macos, PresentationAnimationKind::ProgrammaticResize) => {
-                macos_spring(240.0, 32.0)
+            (PresentationAnimationStyle::Spring, PresentationAnimationKind::ProgrammaticResize) => {
+                geometry_spring(240.0, 32.0)
             }
-            (PresentationAnimationStyle::Macos, PresentationAnimationKind::LayoutReflow) => {
-                macos_spring(230.0, 30.0)
+            (PresentationAnimationStyle::Spring, PresentationAnimationKind::LayoutReflow) => {
+                geometry_spring(230.0, 30.0)
             }
-            (PresentationAnimationStyle::Macos, PresentationAnimationKind::MaximizeEnter) => {
-                macos_spring(210.0, 28.0)
+            (PresentationAnimationStyle::Spring, PresentationAnimationKind::MaximizeEnter) => {
+                geometry_spring(210.0, 28.0)
             }
-            (PresentationAnimationStyle::Macos, PresentationAnimationKind::MaximizeExit) => {
-                macos_spring(220.0, 29.0)
+            (PresentationAnimationStyle::Spring, PresentationAnimationKind::MaximizeExit) => {
+                geometry_spring(220.0, 29.0)
             }
-            (PresentationAnimationStyle::Macos, PresentationAnimationKind::FullscreenEnter) => {
-                macos_spring(205.0, 28.0)
+            (PresentationAnimationStyle::Spring, PresentationAnimationKind::FullscreenEnter) => {
+                geometry_spring(205.0, 28.0)
             }
-            (PresentationAnimationStyle::Macos, PresentationAnimationKind::FullscreenExit) => {
-                macos_spring(215.0, 29.0)
+            (PresentationAnimationStyle::Spring, PresentationAnimationKind::FullscreenExit) => {
+                geometry_spring(215.0, 29.0)
             }
-            (PresentationAnimationStyle::Kde, PresentationAnimationKind::ProgrammaticMove) => {
+            (PresentationAnimationStyle::Eased, PresentationAnimationKind::ProgrammaticMove) => {
                 AnimationCurve::easing(Duration::from_millis(160), EasingCurve::EaseOutCubic)
             }
-            (PresentationAnimationStyle::Kde, PresentationAnimationKind::ProgrammaticResize)
-            | (PresentationAnimationStyle::Kde, PresentationAnimationKind::LayoutReflow) => {
+            (PresentationAnimationStyle::Eased, PresentationAnimationKind::ProgrammaticResize)
+            | (PresentationAnimationStyle::Eased, PresentationAnimationKind::LayoutReflow) => {
                 AnimationCurve::easing(Duration::from_millis(200), EasingCurve::EaseOutCubic)
             }
-            (PresentationAnimationStyle::Kde, PresentationAnimationKind::MaximizeEnter)
-            | (PresentationAnimationStyle::Kde, PresentationAnimationKind::MaximizeExit) => {
+            (PresentationAnimationStyle::Eased, PresentationAnimationKind::MaximizeEnter)
+            | (PresentationAnimationStyle::Eased, PresentationAnimationKind::MaximizeExit) => {
                 AnimationCurve::easing(Duration::from_millis(250), EasingCurve::EaseOutCubic)
             }
-            (PresentationAnimationStyle::Kde, PresentationAnimationKind::FullscreenEnter)
-            | (PresentationAnimationStyle::Kde, PresentationAnimationKind::FullscreenExit) => {
+            (PresentationAnimationStyle::Eased, PresentationAnimationKind::FullscreenEnter)
+            | (PresentationAnimationStyle::Eased, PresentationAnimationKind::FullscreenExit) => {
                 AnimationCurve::easing(Duration::from_millis(250), EasingCurve::EaseOutExpo)
             }
         }
@@ -119,13 +119,13 @@ impl Default for PresentationAnimationPolicy {
 
 pub fn presentation_animation_style_from_env(value: Option<&str>) -> PresentationAnimationStyle {
     match value {
-        None | Some("") | Some("default") | Some("kde") => PresentationAnimationStyle::Kde,
-        Some("macos") => PresentationAnimationStyle::Macos,
+        None | Some("") | Some("default") | Some("eased") | Some("classic") | Some("kde") => PresentationAnimationStyle::Eased,
+        Some("spring") | Some("fluid") | Some("macos") => PresentationAnimationStyle::Spring,
         Some(value) => {
             eprintln!(
-                "oblivion-one presentation animation: unknown OBLIVION_ONE_ANIMATION_STYLE={value:?}; using kde policy"
+                "oblivion-one presentation animation: unknown OBLIVION_ONE_ANIMATION_STYLE={value:?}; using eased policy"
             );
-            PresentationAnimationStyle::Kde
+            PresentationAnimationStyle::Eased
         }
     }
 }
@@ -143,7 +143,7 @@ mod tests {
             PresentationAnimationKind::FullscreenEnter,
             PresentationAnimationKind::FullscreenExit,
         ] {
-            let curve = PresentationAnimationPolicy::kde().curve_for(kind);
+            let curve = PresentationAnimationPolicy::eased().curve_for(kind);
             // At Bezier parameter 0.5, (0.16, 1, 0.3, 1) gives
             // time=0.2975 and distance=0.875. speed=2.5 lasts 250 ms.
             let (value, velocity, settled) = curve.sample_scalar(0.0, 1000.0, 0.0, 0.074375, false);
@@ -169,7 +169,7 @@ mod tests {
             (PresentationAnimationKind::FullscreenExit, 215.0, 29.0),
         ];
 
-        let policy = PresentationAnimationPolicy::macos();
+        let policy = PresentationAnimationPolicy::spring();
         for (kind, stiffness, damping) in expected {
             let AnimationCurve::Spring(spec) = policy.curve_for(kind) else {
                 panic!("macOS policy should use spring curves for {kind:?}");
@@ -194,7 +194,7 @@ mod tests {
         ];
 
         for kind in kinds {
-            let AnimationCurve::Spring(spec) = PresentationAnimationPolicy::macos().curve_for(kind)
+            let AnimationCurve::Spring(spec) = PresentationAnimationPolicy::spring().curve_for(kind)
             else {
                 panic!("macOS policy should use spring curves for {kind:?}");
             };
@@ -229,7 +229,7 @@ mod tests {
                     start,
                     target,
                     crate::presentation_animation::AnimationTime::from_nanos(0),
-                    PresentationAnimationPolicy::macos().curve_for(kind),
+                    PresentationAnimationPolicy::spring().curve_for(kind),
                 )
                 .expect("transition should start");
 
@@ -292,7 +292,7 @@ mod tests {
                         start,
                         target,
                         crate::presentation_animation::AnimationTime::from_nanos(0),
-                        PresentationAnimationPolicy::macos().curve_for(kind),
+                        PresentationAnimationPolicy::spring().curve_for(kind),
                     )
                     .expect("transition should start");
 
@@ -322,16 +322,16 @@ mod tests {
         for value in [None, Some(""), Some("default"), Some("kde")] {
             assert_eq!(
                 presentation_animation_style_from_env(value),
-                PresentationAnimationStyle::Kde
+                PresentationAnimationStyle::Eased
             );
         }
         assert_eq!(
             presentation_animation_style_from_env(Some("macos")),
-            PresentationAnimationStyle::Macos
+            PresentationAnimationStyle::Spring
         );
         assert_eq!(
             presentation_animation_style_from_env(Some("unknown")),
-            PresentationAnimationStyle::Kde
+            PresentationAnimationStyle::Eased
         );
     }
 
@@ -347,7 +347,7 @@ mod tests {
 
         for (kind, duration_ms) in expected {
             assert_eq!(
-                PresentationAnimationPolicy::kde().curve_for(kind),
+                PresentationAnimationPolicy::eased().curve_for(kind),
                 AnimationCurve::easing(
                     Duration::from_millis(duration_ms),
                     EasingCurve::EaseOutCubic,

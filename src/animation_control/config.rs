@@ -307,15 +307,15 @@ mod tests {
         let mut config = AnimationConfiguration::default();
         config
             .overrides
-            .insert(AnimationSlot::WindowMove, AnimationEffect::GeometryMacos);
+            .insert(AnimationSlot::WindowMove, AnimationEffect::GeometrySpring);
         assert_eq!(
             config.requested_effect(AnimationSlot::WindowMove),
-            (AnimationEffect::GeometryMacos, true)
+            (AnimationEffect::GeometrySpring, true)
         );
         config.clear_overrides();
         assert_eq!(
             config.requested_effect(AnimationSlot::WindowMove),
-            (AnimationEffect::GeometryKde, false)
+            (AnimationEffect::GeometryEase, false)
         );
     }
 
@@ -381,7 +381,7 @@ mod tests {
         config.animate_maximized_window_open = false;
         config
             .overrides
-            .insert(AnimationSlot::WindowMove, AnimationEffect::GeometryMacos);
+            .insert(AnimationSlot::WindowMove, AnimationEffect::GeometrySpring);
         assert_eq!(
             AnimationConfiguration::from_document(config.to_document()).unwrap(),
             config
@@ -397,11 +397,11 @@ mod tests {
         let configuration = AnimationConfiguration::from_document(document).unwrap();
 
         assert!(!configuration.enabled);
-        assert_eq!(configuration.preset, AnimationPreset::Macos);
+        assert_eq!(configuration.preset, AnimationPreset::Fluid);
         assert_eq!(configuration.speed, 1.25);
         assert_eq!(
             configuration.overrides.get(&AnimationSlot::WindowMove),
-            Some(&AnimationEffect::GeometryMacos)
+            Some(&AnimationEffect::GeometrySpring)
         );
         assert!(configuration.animate_maximized_window_open);
     }

@@ -81,7 +81,7 @@ fn tiled_dwindle_reflow_uses_the_kde_layout_policy_curve() {
                 .expect("group node")
         ),
         Some(
-            PresentationAnimationPolicy::kde().curve_for(PresentationAnimationKind::LayoutReflow,)
+            PresentationAnimationPolicy::eased().curve_for(PresentationAnimationKind::LayoutReflow,)
         )
     );
 }
@@ -217,14 +217,14 @@ fn pending_geometry_mutation_preserves_first_start_and_final_target() {
             .expect("first start"),
         crate::presentation_animation::PresentationRect::new(100.0, 0.0, 100.0, 100.0)
             .expect("first target"),
-        PresentationAnimationPolicy::kde().curve_for(PresentationAnimationKind::LayoutReflow),
+        PresentationAnimationPolicy::eased().curve_for(PresentationAnimationKind::LayoutReflow),
     );
     let second = crate::presentation_animation::PresentationGeometryMutation::new(
         scene_node_id,
         first.target,
         crate::presentation_animation::PresentationRect::new(200.0, 0.0, 100.0, 100.0)
             .expect("second target"),
-        PresentationAnimationPolicy::kde().curve_for(PresentationAnimationKind::LayoutReflow),
+        PresentationAnimationPolicy::eased().curve_for(PresentationAnimationKind::LayoutReflow),
     );
     let mut pending = super::active_scene::PendingPresentationGeometryTransaction {
         started_at: crate::presentation_animation::AnimationTime::from_nanos(10),

@@ -87,17 +87,17 @@ impl AnimationSlot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AnimationEffect {
     None,
-    GeometryKde,
-    GeometryMacos,
-    GeometryHyprland,
+    GeometryEase,
+    GeometrySpring,
+    GeometrySnap,
     WindowScale,
     WindowGlide,
     WindowPopin,
     MinimizeLamp,
     MinimizeSquash,
     WorkspaceSlide,
-    SpecialSlide,
-    SpecialSlideHyprland,
+    SpecialDrop,
+    SpecialSwipe,
     /// The overview's chrome moves with the windows on one spring: the
     /// Spaces bar slides in, the backdrop blurs in.
     OverviewMotion,
@@ -108,17 +108,17 @@ pub enum AnimationEffect {
 impl AnimationEffect {
     pub const ALL: [Self; 14] = [
         Self::None,
-        Self::GeometryKde,
-        Self::GeometryMacos,
-        Self::GeometryHyprland,
+        Self::GeometryEase,
+        Self::GeometrySpring,
+        Self::GeometrySnap,
         Self::WindowScale,
         Self::WindowGlide,
         Self::WindowPopin,
         Self::MinimizeLamp,
         Self::MinimizeSquash,
         Self::WorkspaceSlide,
-        Self::SpecialSlide,
-        Self::SpecialSlideHyprland,
+        Self::SpecialDrop,
+        Self::SpecialSwipe,
         Self::OverviewMotion,
         Self::OverviewFade,
     ];
@@ -126,17 +126,17 @@ impl AnimationEffect {
     pub const fn id(self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::GeometryKde => "geometry.kde",
-            Self::GeometryMacos => "geometry.macos",
-            Self::GeometryHyprland => "geometry.hyprland",
+            Self::GeometryEase => "geometry.ease",
+            Self::GeometrySpring => "geometry.spring",
+            Self::GeometrySnap => "geometry.snap",
             Self::WindowScale => "window.scale",
             Self::WindowGlide => "window.glide",
             Self::WindowPopin => "window.popin",
             Self::MinimizeLamp => "minimize.lamp",
             Self::MinimizeSquash => "minimize.squash",
             Self::WorkspaceSlide => "workspace.slide",
-            Self::SpecialSlide => "special.slide",
-            Self::SpecialSlideHyprland => "special.slide.hyprland",
+            Self::SpecialDrop => "special.drop",
+            Self::SpecialSwipe => "special.swipe",
             Self::OverviewMotion => "overview.motion",
             Self::OverviewFade => "overview.fade",
         }
@@ -146,17 +146,17 @@ impl AnimationEffect {
         matches!(
             self,
             Self::None
-                | Self::GeometryKde
-                | Self::GeometryMacos
-                | Self::GeometryHyprland
+                | Self::GeometryEase
+                | Self::GeometrySpring
+                | Self::GeometrySnap
                 | Self::WindowScale
                 | Self::WindowGlide
                 | Self::WindowPopin
                 | Self::MinimizeLamp
                 | Self::MinimizeSquash
                 | Self::WorkspaceSlide
-                | Self::SpecialSlide
-                | Self::SpecialSlideHyprland
+                | Self::SpecialDrop
+                | Self::SpecialSwipe
                 | Self::OverviewMotion
                 | Self::OverviewFade
         )
@@ -170,7 +170,7 @@ impl AnimationEffect {
     pub const fn is_available_for_slot(self, slot: AnimationSlot) -> bool {
         match self {
             Self::WorkspaceSlide => matches!(slot, AnimationSlot::WorkspaceSwitch),
-            Self::SpecialSlide | Self::SpecialSlideHyprland => {
+            Self::SpecialDrop | Self::SpecialSwipe => {
                 matches!(slot, AnimationSlot::SpecialWorkspace)
             }
             Self::OverviewMotion | Self::OverviewFade => {
@@ -238,18 +238,24 @@ impl AnimationEffect {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        // The Hyprland workspace slide was folded back into the plain slide;
-        // saved configurations that name it keep working.
-        if value == "workspace.slide.hyprland" {
-            return Some(Self::WorkspaceSlide);
-        }
+        // Former ids named after other desktops; saved configurations that
+        // use them keep working.
+        let value = match value {
+            "workspace.slide.hyprland" => "workspace.slide",
+            "geometry.kde" => "geometry.ease",
+            "geometry.macos" => "geometry.spring",
+            "geometry.hyprland" => "geometry.snap",
+            "special.slide" => "special.drop",
+            "special.slide.hyprland" => "special.swipe",
+            value => value,
+        };
         Self::ALL.into_iter().find(|effect| effect.id() == value)
     }
 
     pub const fn compatible_with(self, slot: AnimationSlot) -> bool {
         match self {
             Self::None => true,
-            Self::GeometryKde | Self::GeometryMacos | Self::GeometryHyprland => {
+            Self::GeometryEase | Self::GeometrySpring | Self::GeometrySnap => {
                 slot.geometry_kind().is_some()
             }
             Self::WindowScale | Self::WindowGlide | Self::WindowPopin => {
@@ -262,7 +268,7 @@ impl AnimationEffect {
                 )
             }
             Self::WorkspaceSlide => matches!(slot, AnimationSlot::WorkspaceSwitch),
-            Self::SpecialSlide | Self::SpecialSlideHyprland => {
+            Self::SpecialDrop | Self::SpecialSwipe => {
                 matches!(slot, AnimationSlot::SpecialWorkspace)
             }
             Self::OverviewMotion | Self::OverviewFade => {
@@ -275,76 +281,85 @@ impl AnimationEffect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AnimationPreset {
     Astrea,
-    Kde,
-    Macos,
-    /// The user's Hyprland setup: popin 80% windows, easeOutExpo motion.
-    Hyprland,
+    Classic,
+    Fluid,
+    /// Quick and lively: windows pop in from 80% and moves ease out
+    /// exponentially (tuned to match the user's former Hyprland setup).
+    Snappy,
 }
 
 impl AnimationPreset {
-    pub const ALL: [Self; 4] = [Self::Astrea, Self::Kde, Self::Macos, Self::Hyprland];
+    pub const ALL: [Self; 4] = [Self::Astrea, Self::Classic, Self::Fluid, Self::Snappy];
 
     pub const fn id(self) -> &'static str {
         match self {
             Self::Astrea => "astrea",
-            Self::Kde => "kde",
-            Self::Macos => "macos",
-            Self::Hyprland => "hyprland",
+            Self::Classic => "classic",
+            Self::Fluid => "fluid",
+            Self::Snappy => "snappy",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
+        // Former ids named after other desktops; saved configurations that
+        // use them keep working.
+        let value = match value {
+            "kde" => "classic",
+            "macos" => "fluid",
+            "hyprland" => "snappy",
+            value => value,
+        };
         Self::ALL.into_iter().find(|preset| preset.id() == value)
     }
 
     pub const fn requested_effect(self, slot: AnimationSlot) -> AnimationEffect {
         match (self, slot) {
-            (Self::Astrea | Self::Kde, AnimationSlot::WindowOpen | AnimationSlot::WindowClose) => {
+            (Self::Astrea | Self::Classic, AnimationSlot::WindowOpen | AnimationSlot::WindowClose) => {
                 AnimationEffect::WindowScale
             }
-            (Self::Macos, AnimationSlot::WindowOpen | AnimationSlot::WindowClose) => {
+            (Self::Fluid, AnimationSlot::WindowOpen | AnimationSlot::WindowClose) => {
                 AnimationEffect::WindowGlide
             }
-            (Self::Hyprland, AnimationSlot::WindowOpen | AnimationSlot::WindowClose) => {
+            (Self::Snappy, AnimationSlot::WindowOpen | AnimationSlot::WindowClose) => {
                 AnimationEffect::WindowPopin
             }
             (_, AnimationSlot::WorkspaceSwitch) => AnimationEffect::WorkspaceSlide,
             (_, AnimationSlot::WorkspaceOverview) => AnimationEffect::OverviewMotion,
-            (Self::Hyprland, AnimationSlot::SpecialWorkspace) => {
-                AnimationEffect::SpecialSlideHyprland
+            (Self::Snappy, AnimationSlot::SpecialWorkspace) => {
+                AnimationEffect::SpecialSwipe
             }
-            (_, AnimationSlot::SpecialWorkspace) => AnimationEffect::SpecialSlide,
+            (_, AnimationSlot::SpecialWorkspace) => AnimationEffect::SpecialDrop,
             (
-                Self::Astrea | Self::Kde,
+                Self::Astrea | Self::Classic,
                 AnimationSlot::WindowMove
                 | AnimationSlot::WindowResize
                 | AnimationSlot::LayoutReflow
                 | AnimationSlot::WindowMaximize
                 | AnimationSlot::WindowFullscreen,
-            ) => AnimationEffect::GeometryKde,
+            ) => AnimationEffect::GeometryEase,
             (
-                Self::Hyprland,
+                Self::Snappy,
                 AnimationSlot::WindowMove
                 | AnimationSlot::WindowResize
                 | AnimationSlot::LayoutReflow
                 | AnimationSlot::WindowMaximize
                 | AnimationSlot::WindowFullscreen,
-            ) => AnimationEffect::GeometryHyprland,
+            ) => AnimationEffect::GeometrySnap,
             (
-                Self::Astrea | Self::Hyprland,
+                Self::Astrea | Self::Snappy,
                 AnimationSlot::WindowMinimize | AnimationSlot::WindowRestore,
             ) => AnimationEffect::MinimizeLamp,
-            (Self::Kde, AnimationSlot::WindowMinimize | AnimationSlot::WindowRestore) => {
+            (Self::Classic, AnimationSlot::WindowMinimize | AnimationSlot::WindowRestore) => {
                 AnimationEffect::MinimizeSquash
             }
             (
-                Self::Macos,
+                Self::Fluid,
                 AnimationSlot::WindowMove
                 | AnimationSlot::WindowResize
                 | AnimationSlot::LayoutReflow
                 | AnimationSlot::WindowMaximize
                 | AnimationSlot::WindowFullscreen,
-            ) => AnimationEffect::GeometryMacos,
+            ) => AnimationEffect::GeometrySpring,
             _ => AnimationEffect::None,
         }
     }
@@ -377,8 +392,37 @@ mod tests {
         assert_eq!(AnimationEffect::ALL[7].id(), "minimize.lamp");
         assert_eq!(
             AnimationPreset::ALL.map(AnimationPreset::id),
-            ["astrea", "kde", "macos", "hyprland"]
+            ["astrea", "classic", "fluid", "snappy"]
         );
+    }
+
+    #[test]
+    fn former_desktop_named_ids_still_parse() {
+        for (old, new) in [
+            ("kde", AnimationPreset::Classic),
+            ("macos", AnimationPreset::Fluid),
+            ("hyprland", AnimationPreset::Snappy),
+        ] {
+            assert_eq!(AnimationPreset::parse(old), Some(new));
+        }
+        for (old, new) in [
+            ("geometry.kde", AnimationEffect::GeometryEase),
+            ("geometry.macos", AnimationEffect::GeometrySpring),
+            ("geometry.hyprland", AnimationEffect::GeometrySnap),
+            ("special.slide", AnimationEffect::SpecialDrop),
+            ("special.slide.hyprland", AnimationEffect::SpecialSwipe),
+        ] {
+            assert_eq!(AnimationEffect::parse(old), Some(new));
+        }
+        for id in AnimationPreset::ALL
+            .map(AnimationPreset::id)
+            .into_iter()
+            .chain(AnimationEffect::ALL.map(AnimationEffect::id))
+        {
+            for name in ["kde", "macos", "hyprland"] {
+                assert!(!id.contains(name), "{id} still names another desktop");
+            }
+        }
     }
 
     #[test]
@@ -399,10 +443,10 @@ mod tests {
     fn all_presets_request_slide_only_for_workspace_switch() {
         for preset in AnimationPreset::ALL {
             let switch = AnimationEffect::WorkspaceSlide;
-            let special = if preset == AnimationPreset::Hyprland {
-                AnimationEffect::SpecialSlideHyprland
+            let special = if preset == AnimationPreset::Snappy {
+                AnimationEffect::SpecialSwipe
             } else {
-                AnimationEffect::SpecialSlide
+                AnimationEffect::SpecialDrop
             };
             assert_eq!(
                 preset.requested_effect(AnimationSlot::WorkspaceSwitch),
@@ -423,8 +467,8 @@ mod tests {
     fn special_slides_belong_only_to_the_special_workspace_slot() {
         let capabilities = super::super::AnimationRuntimeCapabilities::default();
         for effect in [
-            AnimationEffect::SpecialSlide,
-            AnimationEffect::SpecialSlideHyprland,
+            AnimationEffect::SpecialDrop,
+            AnimationEffect::SpecialSwipe,
         ] {
             assert!(effect.is_executable_for(AnimationSlot::SpecialWorkspace, capabilities));
             assert!(effect.compatible_with(AnimationSlot::SpecialWorkspace));
@@ -458,7 +502,7 @@ mod tests {
     fn kde_resolves_squash_for_minimize_and_restore() {
         for slot in [AnimationSlot::WindowMinimize, AnimationSlot::WindowRestore] {
             assert_eq!(
-                AnimationPreset::Kde.requested_effect(slot),
+                AnimationPreset::Classic.requested_effect(slot),
                 AnimationEffect::MinimizeSquash
             );
         }
@@ -546,15 +590,15 @@ mod tests {
         ] {
             assert_eq!(
                 AnimationPreset::Astrea.requested_effect(slot),
-                AnimationEffect::GeometryKde
+                AnimationEffect::GeometryEase
             );
             assert_eq!(
-                AnimationPreset::Kde.requested_effect(slot),
-                AnimationEffect::GeometryKde
+                AnimationPreset::Classic.requested_effect(slot),
+                AnimationEffect::GeometryEase
             );
             assert_eq!(
-                AnimationPreset::Macos.requested_effect(slot),
-                AnimationEffect::GeometryMacos
+                AnimationPreset::Fluid.requested_effect(slot),
+                AnimationEffect::GeometrySpring
             );
         }
     }
@@ -562,7 +606,7 @@ mod tests {
     #[test]
     fn available_and_incompatible_effects_are_validated_separately() {
         assert!(AnimationEffect::MinimizeLamp.is_available());
-        assert!(!AnimationEffect::GeometryKde.compatible_with(AnimationSlot::WindowOpen));
+        assert!(!AnimationEffect::GeometryEase.compatible_with(AnimationSlot::WindowOpen));
     }
 
     #[test]
@@ -593,11 +637,11 @@ mod tests {
             AnimationEffect::WindowScale
         );
         assert_eq!(
-            AnimationPreset::Kde.requested_effect(AnimationSlot::WindowOpen),
+            AnimationPreset::Classic.requested_effect(AnimationSlot::WindowOpen),
             AnimationEffect::WindowScale
         );
         assert_eq!(
-            AnimationPreset::Macos.requested_effect(AnimationSlot::WindowOpen),
+            AnimationPreset::Fluid.requested_effect(AnimationSlot::WindowOpen),
             AnimationEffect::WindowGlide
         );
         assert_eq!(
@@ -605,11 +649,11 @@ mod tests {
             AnimationEffect::WindowScale
         );
         assert_eq!(
-            AnimationPreset::Kde.requested_effect(AnimationSlot::WindowClose),
+            AnimationPreset::Classic.requested_effect(AnimationSlot::WindowClose),
             AnimationEffect::WindowScale
         );
         assert_eq!(
-            AnimationPreset::Macos.requested_effect(AnimationSlot::WindowClose),
+            AnimationPreset::Fluid.requested_effect(AnimationSlot::WindowClose),
             AnimationEffect::WindowGlide
         );
     }

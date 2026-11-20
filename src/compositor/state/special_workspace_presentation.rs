@@ -271,7 +271,7 @@ impl CompositorState {
         self.animation_control.enabled()
             && matches!(
                 self.special_workspace_effect(),
-                AnimationEffect::SpecialSlide | AnimationEffect::SpecialSlideHyprland
+                AnimationEffect::SpecialDrop | AnimationEffect::SpecialSwipe
             )
     }
 
@@ -297,9 +297,9 @@ impl CompositorState {
             .animation_control
             .configuration()
             .speed_for(AnimationSlot::SpecialWorkspace);
-        let curve = if self.special_workspace_effect() == AnimationEffect::SpecialSlideHyprland {
+        let curve = if self.special_workspace_effect() == AnimationEffect::SpecialSwipe {
             crate::animation_control::scale_curve(
-                crate::animation_control::HYPRLAND_SPECIAL_WORKSPACE_CURVE,
+                crate::animation_control::SNAPPY_SPECIAL_WORKSPACE_CURVE,
                 speed,
             )
         } else {
@@ -318,7 +318,7 @@ impl CompositorState {
         presence: f64,
     ) -> (f64, f64) {
         let hidden = 1.0 - presence;
-        if self.special_workspace_effect() == AnimationEffect::SpecialSlideHyprland {
+        if self.special_workspace_effect() == AnimationEffect::SpecialSwipe {
             (hidden * f64::from(self.output_size.width), 0.0)
         } else {
             (
@@ -332,7 +332,7 @@ impl CompositorState {
 
     /// The Hyprland slide moves windows fully off screen, so it needs no fade.
     pub(in crate::compositor) fn special_workspace_slide_is_opaque(&self) -> bool {
-        self.special_workspace_effect() == AnimationEffect::SpecialSlideHyprland
+        self.special_workspace_effect() == AnimationEffect::SpecialSwipe
     }
 
     pub(in crate::compositor) fn special_workspace_presentation_active(&self) -> bool {
@@ -573,7 +573,7 @@ mod tests {
         let mut configuration = state.animation_control.configuration().clone();
         configuration.overrides.insert(
             crate::animation_control::AnimationSlot::SpecialWorkspace,
-            crate::animation_control::AnimationEffect::SpecialSlideHyprland,
+            crate::animation_control::AnimationEffect::SpecialSwipe,
         );
         state
             .set_animation_configuration(configuration)
@@ -596,7 +596,7 @@ mod tests {
 
     #[test]
     fn easing_retarget_restarts_the_curve_without_carrying_velocity() {
-        let curve = crate::animation_control::HYPRLAND_SPECIAL_WORKSPACE_CURVE;
+        let curve = crate::animation_control::SNAPPY_SPECIAL_WORKSPACE_CURVE;
         let mut presentation = SpecialWorkspacePresentationState::default();
         let id = crate::wm::SpecialWorkspaceId::DEFAULT;
         presentation.begin_for_outcome(

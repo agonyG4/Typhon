@@ -94,11 +94,11 @@ pub(super) fn window_open_animation_plan(
         return Some(WindowOpenAnimationPlan {
             geometry_start,
             geometry_target: target,
-            geometry_curve: scale_curve(crate::animation_control::HYPRLAND_WINDOWS_IN_CURVE, speed),
+            geometry_curve: scale_curve(crate::animation_control::SNAPPY_WINDOWS_IN_CURVE, speed),
             opacity: Some(WindowOpenOpacityAnimationPlan {
                 start: PresentationOpacity::TRANSPARENT,
                 target: canonical_opacity,
-                curve: scale_curve(crate::animation_control::HYPRLAND_FADE_IN_CURVE, speed),
+                curve: scale_curve(crate::animation_control::SNAPPY_FADE_IN_CURVE, speed),
             }),
         });
     }

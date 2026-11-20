@@ -1031,7 +1031,7 @@ fn presented_xdg_window_glide_is_cancelled_on_late_maximize_and_restores_canonic
     let canonical_opacity = PresentationOpacity::new(0.42).expect("canonical opacity");
     let mut fixture = XdgWindowOpenFixture::new(
         3_502,
-        AnimationPreset::Macos,
+        AnimationPreset::Fluid,
         false,
         Some(canonical_opacity),
     );
@@ -1129,7 +1129,7 @@ fn opacity_only_window_glide_ownership_suppresses_late_maximize_without_claiming
     let canonical_opacity = PresentationOpacity::new(0.42).expect("canonical opacity");
     let mut fixture = XdgWindowOpenFixture::new(
         3_503,
-        AnimationPreset::Macos,
+        AnimationPreset::Fluid,
         false,
         Some(canonical_opacity),
     );
@@ -1634,7 +1634,7 @@ fn stale_superseded_window_scale_member_does_not_suppress_late_maximize() {
 
 #[test]
 fn superseded_glide_geometry_keeps_window_open_active_through_exact_opacity() {
-    let mut fixture = XdgWindowOpenFixture::new(3_509, AnimationPreset::Macos, false, None);
+    let mut fixture = XdgWindowOpenFixture::new(3_509, AnimationPreset::Fluid, false, None);
     let (open_geometry, _) = fixture.start_and_physically_present_intermediate_geometry();
     let open_opacity = fixture
         .state
