@@ -35,8 +35,6 @@ const BAR_TOP_PADDING: f64 = 14.0;
 /// Room under an expanded card for its name.
 const BAR_LABEL_SPACE: f64 = 36.0;
 const CARD_GAP: f64 = 28.0;
-/// Distance below the expanded bar the pointer may wander before it collapses.
-const BAR_COLLAPSE_SLACK: f64 = 24.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OverviewMode {
@@ -335,7 +333,9 @@ impl CompositorState {
             let workspace = self.active_workspace();
             let spaces = self.workspace_overview_spaces(workspace, &mode);
             let curve = self.workspace_overview_curve();
+            let bar_target = if mode.is_application() { 0.0 } else { 1.0 };
             let overview = self.workspace_overview.as_mut().expect("overview checked above");
+            overview.bar.retarget(bar_target, curve, now);
             overview.mode = mode;
             overview.workspace = workspace;
             overview.spaces = spaces;
@@ -356,6 +356,7 @@ impl CompositorState {
         let workspace = self.active_workspace();
         let spaces = self.workspace_overview_spaces(workspace, &mode);
         let curve = self.workspace_overview_curve();
+        let bar_target = if mode.is_application() { 0.0 } else { 1.0 };
         let mut open = OverviewMotion::at_rest(0.0, now);
         open.retarget(1.0, curve, now);
         self.workspace_overview = Some(WorkspaceOverview {
@@ -365,7 +366,9 @@ impl CompositorState {
             spaces,
             curve,
             open,
-            bar: OverviewMotion::at_rest(0.0, now),
+            // Mission Control shows every desktop's windows right away; App
+            // Exposé has no Spaces bar.
+            bar: OverviewMotion::at_rest(bar_target, now),
             exit: None,
             pressed: None,
             highlight: None,
@@ -908,13 +911,7 @@ impl CompositorState {
         let (x, y) = (self.last_pointer_x, self.last_pointer_y);
         let dragging = self.workspace_overview_drag().is_some();
         let target = self.workspace_overview_target_at(x, y);
-        let geometry = self.workspace_overview_geometry(overview);
-        let local_y = y - geometry.usable.y;
-        let expanded = overview.bar.target > 0.5;
-        let expand = !overview.mode.is_application()
-            && (dragging
-                || local_y < BAR_COLLAPSED_HEIGHT
-                || (expanded && local_y < geometry.expanded_height + BAR_COLLAPSE_SLACK));
+        let expand = !overview.mode.is_application();
         let highlight = match target {
             OverviewTarget::Background => None,
             OverviewTarget::Window(_) if dragging => None,
@@ -1552,6 +1549,17 @@ mod tests {
     }
 
     #[test]
+    fn workspace_overview_opens_with_the_spaces_bar_expanded() {
+        let mut state = overview_fixture();
+        assert!(state.toggle_workspace_overview(false));
+        assert_eq!(state.workspace_overview.as_ref().unwrap().bar.target, 1.0);
+        // The pointer leaving the bar does not collapse it.
+        finish_animation(&mut state);
+        state.send_pointer_motion(400.0, 700.0);
+        assert_eq!(state.workspace_overview.as_ref().unwrap().bar.target, 1.0);
+    }
+
+    #[test]
     fn workspace_overview_drag_moves_window_family_and_keeps_overview_open() {
         let mut state = overview_fixture();
         let original = state.current_root_window_geometry(301).unwrap();
@@ -1561,7 +1569,7 @@ mod tests {
         state.send_pointer_motion(x, y);
         state.send_pointer_button(LEFT_BUTTON, true);
 
-        // Dragging expands the Spaces bar; the new desktop card is a target.
+        // The new desktop card in the Spaces bar is a drop target.
         let (x, y) = center(card(&state, 1));
         state.send_pointer_motion(x, y);
         assert_eq!(state.workspace_overview_dragged_root(), Some(301));
@@ -1589,9 +1597,6 @@ mod tests {
         assert!(state.toggle_workspace_overview(false));
         finish_animation(&mut state);
         let (x, y) = center(card(&state, 1));
-        // Reaching the bar expands it before the card can be clicked.
-        state.send_pointer_motion(x, 2.0);
-        finish_animation(&mut state);
         state.send_pointer_motion(x, y);
         state.send_pointer_button(LEFT_BUTTON, true);
         state.send_pointer_button(LEFT_BUTTON, false);
@@ -1695,6 +1700,8 @@ mod tests {
             .app_id = Some("org.typhon.App".into());
 
         assert!(state.toggle_workspace_overview(true));
+        // App Exposé has no Spaces bar.
+        assert_eq!(state.workspace_overview.as_ref().unwrap().bar.target, 0.0);
         let scene = state
             .workspace_frame_presentation_scene_at(AnimationTime::from_nanos(0))
             .unwrap();
