@@ -2,6 +2,7 @@ use super::{
     raster::{DecorationRasterAsset, rasterize_svg},
     types::{DecorationButtonVisualState, DecorationMetrics},
 };
+use ab_glyph::{FontArc, FontVec};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -196,7 +197,7 @@ pub(crate) struct DecorationThemeSnapshot {
     asset_paths: BTreeMap<String, String>,
     asset_bytes: BTreeMap<String, Arc<[u8]>>,
     raster_assets: BTreeMap<String, DecorationRasterAsset>,
-    font_bytes: Option<Arc<[u8]>>,
+    title_fonts: Arc<[FontArc]>,
     text_cache: Arc<Mutex<BTreeMap<String, super::text::RasterizedTitle>>>,
     plan_cache: super::render_plan::DecorationPlanCache,
 }
@@ -253,7 +254,7 @@ impl DecorationThemeSnapshot {
             asset_paths,
             asset_bytes: BTreeMap::new(),
             raster_assets: BTreeMap::new(),
-            font_bytes: None,
+            title_fonts: Arc::default(),
             text_cache: Arc::new(Mutex::new(BTreeMap::new())),
             plan_cache: Default::default(),
         }
@@ -347,7 +348,6 @@ impl DecorationThemeSnapshot {
         color: [u8; 4],
         output_scale: f64,
     ) -> Option<super::text::RasterizedTitle> {
-        let font_bytes = self.font_bytes.as_deref()?;
         let key = format!(
             "{title}\0{}:{}:{}:{}:{}:{}:{}:{}:{}",
             title_rect.width,
@@ -366,15 +366,14 @@ impl DecorationThemeSnapshot {
             return Some(raster.clone());
         }
         let raster = super::text::rasterize_title(
-            font_bytes,
+            &self.title_fonts,
             title,
             title_rect,
             color,
             self.title.font_size,
             self.title.alignment,
             output_scale,
-        )
-        .ok()?;
+        )?;
         if let Ok(mut cache) = self.text_cache.lock() {
             cache.insert(key, raster.clone());
         }
@@ -400,7 +399,7 @@ pub(crate) fn snapshot_from_definition(
 ) -> Result<DecorationThemeSnapshot, DecorationThemeError> {
     let metrics = definition.metrics.into_metrics()?;
     let colors = definition.colors.parse()?;
-    let font_bytes = select_font_bytes(&definition.title)?;
+    let title_fonts = select_title_fonts(&definition.title)?;
     let mut asset_paths = BTreeMap::new();
     insert_button_paths(
         &mut asset_paths,
@@ -432,7 +431,7 @@ pub(crate) fn snapshot_from_definition(
         asset_paths,
         asset_bytes: BTreeMap::new(),
         raster_assets: BTreeMap::new(),
-        font_bytes: Some(font_bytes),
+        title_fonts,
         text_cache: Arc::new(Mutex::new(BTreeMap::new())),
         plan_cache: Default::default(),
     })
@@ -760,7 +759,9 @@ fn raster_asset_key(path: &str, scale: f64) -> String {
     format!("{path}@{}", (scale * 100.0).round() as u32)
 }
 
-fn select_font_bytes(title: &ThemeTitleDefinition) -> Result<Arc<[u8]>, DecorationThemeError> {
+fn select_title_fonts(
+    title: &ThemeTitleDefinition,
+) -> Result<Arc<[FontArc]>, DecorationThemeError> {
     let mut database = fontdb::Database::new();
     database.load_system_fonts();
     let mut families = title
@@ -770,30 +771,48 @@ fn select_font_bytes(title: &ThemeTitleDefinition) -> Result<Arc<[u8]>, Decorati
         .filter(|family| !family.is_empty())
         .map(fontdb::Family::Name)
         .collect::<Vec<_>>();
-    families.push(fontdb::Family::Name("Inter"));
-    families.push(fontdb::Family::Name("Noto Sans"));
-    families.push(fontdb::Family::SansSerif);
-    let id = database
-        .query(&fontdb::Query {
-            families: &families,
+    families.extend([
+        fontdb::Family::Name("Inter"),
+        fontdb::Family::Name("Noto Sans"),
+        fontdb::Family::SansSerif,
+        fontdb::Family::Name("DejaVu Sans"),
+        fontdb::Family::Name("Noto Sans Symbols 2"),
+    ]);
+    let mut ids = Vec::new();
+    for family in families {
+        if let Some(id) = database.query(&fontdb::Query {
+            families: &[family],
             ..fontdb::Query::default()
-        })
-        .or_else(|| {
+        }) && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        ids.extend(database.faces().find_map(|face| {
+            face.families
+                .iter()
+                .any(|(family, _)| family.contains("Sans") || family.contains("Adwaita"))
+                .then_some(face.id)
+        }));
+    }
+    let fonts: Arc<[_]> = ids
+        .into_iter()
+        .filter_map(|id| {
             database
-                .faces()
-                .find(|face| {
-                    face.families
-                        .iter()
-                        .any(|(family, _)| family.contains("Sans") || family.contains("Adwaita"))
+                .with_face_data(id, |data, index| {
+                    FontVec::try_from_vec_and_index(data.to_vec(), index)
                 })
-                .map(|face| face.id)
+                .and_then(Result::ok)
+                .map(FontArc::new)
         })
-        .ok_or_else(|| DecorationThemeError::Raster("no usable title font was found".into()))?;
-    database
-        .with_face_data(id, |data, _| Arc::<[u8]>::from(data.to_vec()))
-        .ok_or_else(|| {
-            DecorationThemeError::Raster("selected title font bytes are unavailable".into())
-        })
+        .collect();
+    if fonts.is_empty() {
+        return Err(DecorationThemeError::Raster(
+            "no usable title font was found".into(),
+        ));
+    }
+    Ok(fonts)
 }
 
 fn validate_asset_bytes(path: &str, bytes: &[u8]) -> Result<(), DecorationThemeError> {
@@ -934,6 +953,26 @@ mod tests {
             snapshot
                 .raster_asset("assets/close-active.svg", 1.25)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn title_raster_uses_fallback_for_braille_spinner_frames() {
+        let mut value = valid_theme();
+        value["title"]["font_family"] = serde_json::json!("DejaVu Sans Mono,DejaVu Sans");
+        let definition = parse_theme_json(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let theme = snapshot_from_definition(definition, 1).unwrap();
+        let rect = crate::compositor::decoration::types::DecorationRect::new(0, 0, 180, 26);
+        let raster = |title| {
+            theme
+                .rasterize_title(title, rect, [255; 4], 1.0)
+                .unwrap()
+                .asset
+        };
+
+        assert!(
+            raster("⠙ Window").rgba_premultiplied() != raster("⠹ Window").rgba_premultiplied(),
+            "distinct spinner frames must draw distinct glyphs"
         );
     }
 
