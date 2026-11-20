@@ -37,7 +37,10 @@ impl CompositorState {
     /// True when the workspace switch effect is a slide and animations are on.
     pub(in crate::compositor) fn workspace_slide_effect_enabled(&self) -> bool {
         self.animation_control.enabled()
-            && self.workspace_switch_effect() == AnimationEffect::WorkspaceSlide
+            && matches!(
+                self.workspace_switch_effect(),
+                AnimationEffect::WorkspaceSlide | AnimationEffect::WorkspaceSlideVertical
+            )
     }
 
     fn workspace_switch_effect(&self) -> AnimationEffect {
@@ -112,6 +115,9 @@ impl CompositorState {
             .speed_for(AnimationSlot::WorkspaceSwitch);
         let curve = workspace_slide_curve(speed);
         let retarget = self.workspace_presentation.transition().is_some();
+        self.workspace_presentation.set_vertical(
+            self.workspace_switch_effect() == AnimationEffect::WorkspaceSlideVertical,
+        );
         if let Some(transition_id) = self.workspace_presentation.activate_for_switch(
             outcome,
             &self.workspace_manager,

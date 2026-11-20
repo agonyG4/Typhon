@@ -34,11 +34,73 @@ pub(super) fn window_close_animation_plan(
     source_presented_rect: PresentationRect,
     source_presented_opacity: PresentationOpacity,
     speed: f64,
+    output: Option<PresentationRect>,
 ) -> Option<WindowCloseAnimationPlan> {
     if !speed.is_finite() || speed <= 0.0 {
         return None;
     }
 
+    let opacity_out = |duration, easing| {
+        scale_curve(AnimationCurve::easing(duration, easing), speed)
+    };
+    match effect {
+        AnimationEffect::WindowFade => {
+            // A retained exit needs a geometry revision; a 1.5% settle is
+            // below notice and keeps the fade itself pure.
+            let factor = 0.985;
+            let width = source_presented_rect.width() * factor;
+            let height = source_presented_rect.height() * factor;
+            return Some(WindowCloseAnimationPlan {
+                geometry_start: source_presented_rect,
+                geometry_target: PresentationRect::new(
+                    source_presented_rect.x() + (source_presented_rect.width() - width) / 2.0,
+                    source_presented_rect.y() + (source_presented_rect.height() - height) / 2.0,
+                    width,
+                    height,
+                )?,
+                opacity_start: source_presented_opacity,
+                opacity_target: PresentationOpacity::TRANSPARENT,
+                geometry_curve: opacity_out(
+                    super::window_open_animation::WINDOW_FADE_DURATION,
+                    EasingCurve::EaseOutCubic,
+                ),
+                opacity_curve: opacity_out(
+                    super::window_open_animation::WINDOW_FADE_DURATION,
+                    EasingCurve::EaseInOutCubic,
+                ),
+            });
+        }
+        AnimationEffect::WindowSlide => {
+            let duration = super::window_open_animation::WINDOW_SLIDE_CLOSE_DURATION;
+            return Some(WindowCloseAnimationPlan {
+                geometry_start: source_presented_rect,
+                geometry_target: super::window_open_animation::slide_offscreen_rect(
+                    source_presented_rect,
+                    output,
+                )?,
+                // Dims on the same ease-in as it accelerates away, so a
+                // window near the edge does not pop out at full opacity.
+                opacity_start: source_presented_opacity,
+                opacity_target: PresentationOpacity::TRANSPARENT,
+                geometry_curve: opacity_out(duration, EasingCurve::EaseInCubic),
+                opacity_curve: opacity_out(duration, EasingCurve::EaseInCubic),
+            });
+        }
+        AnimationEffect::WindowUnfold => {
+            let duration = super::window_open_animation::WINDOW_UNFOLD_DURATION;
+            return Some(WindowCloseAnimationPlan {
+                geometry_start: source_presented_rect,
+                geometry_target: super::window_open_animation::unfold_line_rect(
+                    source_presented_rect,
+                )?,
+                opacity_start: source_presented_opacity,
+                opacity_target: PresentationOpacity::TRANSPARENT,
+                geometry_curve: opacity_out(duration, EasingCurve::EaseInOutCubic),
+                opacity_curve: opacity_out(duration, EasingCurve::EaseInCubic),
+            });
+        }
+        _ => {}
+    }
     let geometry_target = match effect {
         AnimationEffect::WindowScale => {
             let width = source_presented_rect.width() * WINDOW_CLOSE_SCALE_FACTOR;
@@ -121,6 +183,9 @@ impl CompositorState {
             AnimationEffect::WindowScale
                 | AnimationEffect::WindowGlide
                 | AnimationEffect::WindowPopin
+                | AnimationEffect::WindowFade
+                | AnimationEffect::WindowSlide
+                | AnimationEffect::WindowUnfold
         ) {
             return self.decline_window_exit(root_surface_id, "effect_not_animated");
         }
@@ -321,6 +386,7 @@ impl CompositorState {
             physical_geometry.presented_rect(),
             physical_opacity,
             speed,
+            self.window_animation_output_rect(),
         ) else {
             return self.decline_window_exit(root_surface_id, "no_close_plan");
         };

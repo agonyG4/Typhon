@@ -82,7 +82,7 @@ pub(super) fn set_window_open_preset_with_maximized_policy(
 fn scale_plan_is_centered_at_ninety_four_percent_without_an_opacity_transition() {
     let target = rect(100.0, 200.0, 500.0, 400.0);
     let opacity = PresentationOpacity::new(0.37).expect("canonical opacity");
-    let plan = window_open_animation_plan(AnimationEffect::WindowScale, target, opacity, 1.0)
+    let plan = window_open_animation_plan(AnimationEffect::WindowScale, target, opacity, 1.0, None)
         .expect("scale plan");
 
     assert_eq!(plan.geometry_start, rect(115.0, 212.0, 470.0, 376.0));
@@ -94,7 +94,7 @@ fn scale_plan_is_centered_at_ninety_four_percent_without_an_opacity_transition()
 fn glide_plan_tilts_in_from_the_top_edge_like_kwin() {
     let target = rect(100.0, 200.0, 500.0, 400.0);
     let opacity = PresentationOpacity::new(0.5).expect("canonical opacity");
-    let plan = window_open_animation_plan(AnimationEffect::WindowGlide, target, opacity, 1.0)
+    let plan = window_open_animation_plan(AnimationEffect::WindowGlide, target, opacity, 1.0, None)
         .expect("glide plan");
 
     let start = plan.geometry_start;
@@ -117,7 +117,7 @@ fn open_plan_uses_ease_out_cubic_and_existing_speed_scaling() {
     let opacity = PresentationOpacity::new(0.6).expect("canonical opacity");
     for (speed, expected_duration) in [(1.0, 180), (2.0, 90), (0.5, 360)] {
         let scale_plan =
-            window_open_animation_plan(AnimationEffect::WindowScale, target, opacity, speed)
+            window_open_animation_plan(AnimationEffect::WindowScale, target, opacity, speed, None)
                 .expect("scale plan");
         assert!(matches!(
             scale_plan.geometry_curve,
@@ -128,7 +128,7 @@ fn open_plan_uses_ease_out_cubic_and_existing_speed_scaling() {
         ));
 
         let glide_plan =
-            window_open_animation_plan(AnimationEffect::WindowGlide, target, opacity, speed)
+            window_open_animation_plan(AnimationEffect::WindowGlide, target, opacity, speed, None)
                 .expect("glide plan");
         let glide_duration = Duration::from_millis(160).mul_f64(1.0 / speed);
         assert!(matches!(
@@ -465,7 +465,7 @@ fn removing_a_window_during_window_scale_cancels_geometry_ownership() {
 fn popin_plan_grows_from_eighty_percent_with_hyprland_curves() {
     let target = rect(100.0, 200.0, 500.0, 400.0);
     let opacity = PresentationOpacity::new(0.9).expect("canonical opacity");
-    let plan = window_open_animation_plan(AnimationEffect::WindowPopin, target, opacity, 1.0)
+    let plan = window_open_animation_plan(AnimationEffect::WindowPopin, target, opacity, 1.0, None)
         .expect("popin plan");
 
     assert_eq!(plan.geometry_start, rect(150.0, 240.0, 400.0, 320.0));
@@ -504,4 +504,35 @@ fn hyprland_preset_requests_popin_windows_and_hyprland_geometry() {
         AnimationPreset::parse("hyprland"),
         Some(AnimationPreset::Snappy)
     );
+}
+
+#[test]
+fn fade_slide_and_unfold_open_plans() {
+    use crate::presentation_animation::{AnimationCurve, PresentationOpacity, PresentationRect};
+    let rect = |x, y, w, h| PresentationRect::new(x, y, w, h).unwrap();
+    let target = rect(40.0, 500.0, 400.0, 300.0);
+    let output = Some(rect(0.0, 0.0, 1920.0, 1080.0));
+    let opacity = PresentationOpacity::OPAQUE;
+
+    let fade = window_open_animation_plan(AnimationEffect::WindowFade, target, opacity, 1.0, output)
+        .expect("fade");
+    assert_eq!(fade.geometry_start, target);
+    assert_eq!(
+        fade.opacity.expect("fade opacity").start,
+        PresentationOpacity::TRANSPARENT
+    );
+
+    let slide =
+        window_open_animation_plan(AnimationEffect::WindowSlide, target, opacity, 1.0, output)
+            .expect("slide");
+    // Nearest to the left edge: it enters from just off-screen, from rest.
+    assert_eq!(slide.geometry_start, rect(-400.0, 500.0, 400.0, 300.0));
+    assert!(matches!(slide.geometry_curve, AnimationCurve::Spring(_)));
+    assert!(slide.opacity.is_none());
+
+    let unfold =
+        window_open_animation_plan(AnimationEffect::WindowUnfold, target, opacity, 1.0, output)
+            .expect("unfold");
+    assert_eq!(unfold.geometry_start, rect(40.0, 649.5, 400.0, 1.0));
+    assert!(unfold.opacity.is_some());
 }

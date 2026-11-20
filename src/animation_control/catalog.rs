@@ -93,9 +93,17 @@ pub enum AnimationEffect {
     WindowScale,
     WindowGlide,
     WindowPopin,
+    /// Opacity only, like KWin's Fade.
+    WindowFade,
+    /// In from and out to the nearest output edge, like Hyprland's `slide`.
+    WindowSlide,
+    /// Opens from a line through the window's middle, like Hyprland's `gnomed`.
+    WindowUnfold,
     MinimizeLamp,
     MinimizeSquash,
     WorkspaceSlide,
+    /// Workspaces stacked top to bottom, like Hyprland's `slidevert`.
+    WorkspaceSlideVertical,
     SpecialDrop,
     SpecialSwipe,
     /// The overview's chrome moves with the windows on one spring: the
@@ -106,7 +114,7 @@ pub enum AnimationEffect {
 }
 
 impl AnimationEffect {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 18] = [
         Self::None,
         Self::GeometryEase,
         Self::GeometrySpring,
@@ -121,6 +129,10 @@ impl AnimationEffect {
         Self::SpecialSwipe,
         Self::OverviewMotion,
         Self::OverviewFade,
+        Self::WindowFade,
+        Self::WindowSlide,
+        Self::WindowUnfold,
+        Self::WorkspaceSlideVertical,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -132,9 +144,13 @@ impl AnimationEffect {
             Self::WindowScale => "window.scale",
             Self::WindowGlide => "window.glide",
             Self::WindowPopin => "window.popin",
+            Self::WindowFade => "window.fade",
+            Self::WindowSlide => "window.slide",
+            Self::WindowUnfold => "window.unfold",
             Self::MinimizeLamp => "minimize.lamp",
             Self::MinimizeSquash => "minimize.squash",
             Self::WorkspaceSlide => "workspace.slide",
+            Self::WorkspaceSlideVertical => "workspace.slide.vertical",
             Self::SpecialDrop => "special.drop",
             Self::SpecialSwipe => "special.swipe",
             Self::OverviewMotion => "overview.motion",
@@ -152,9 +168,13 @@ impl AnimationEffect {
                 | Self::WindowScale
                 | Self::WindowGlide
                 | Self::WindowPopin
+                | Self::WindowFade
+                | Self::WindowSlide
+                | Self::WindowUnfold
                 | Self::MinimizeLamp
                 | Self::MinimizeSquash
                 | Self::WorkspaceSlide
+                | Self::WorkspaceSlideVertical
                 | Self::SpecialDrop
                 | Self::SpecialSwipe
                 | Self::OverviewMotion
@@ -169,14 +189,21 @@ impl AnimationEffect {
     /// still planned.
     pub const fn is_available_for_slot(self, slot: AnimationSlot) -> bool {
         match self {
-            Self::WorkspaceSlide => matches!(slot, AnimationSlot::WorkspaceSwitch),
+            Self::WorkspaceSlide | Self::WorkspaceSlideVertical => {
+                matches!(slot, AnimationSlot::WorkspaceSwitch)
+            }
             Self::SpecialDrop | Self::SpecialSwipe => {
                 matches!(slot, AnimationSlot::SpecialWorkspace)
             }
             Self::OverviewMotion | Self::OverviewFade => {
                 matches!(slot, AnimationSlot::WorkspaceOverview)
             }
-            Self::WindowScale | Self::WindowGlide | Self::WindowPopin => {
+            Self::WindowScale
+            | Self::WindowGlide
+            | Self::WindowPopin
+            | Self::WindowFade
+            | Self::WindowSlide
+            | Self::WindowUnfold => {
                 matches!(slot, AnimationSlot::WindowOpen | AnimationSlot::WindowClose)
             }
             Self::MinimizeLamp | Self::MinimizeSquash => matches!(
@@ -258,7 +285,12 @@ impl AnimationEffect {
             Self::GeometryEase | Self::GeometrySpring | Self::GeometrySnap => {
                 slot.geometry_kind().is_some()
             }
-            Self::WindowScale | Self::WindowGlide | Self::WindowPopin => {
+            Self::WindowScale
+            | Self::WindowGlide
+            | Self::WindowPopin
+            | Self::WindowFade
+            | Self::WindowSlide
+            | Self::WindowUnfold => {
                 matches!(slot, AnimationSlot::WindowOpen | AnimationSlot::WindowClose)
             }
             Self::MinimizeLamp | Self::MinimizeSquash => {
@@ -267,7 +299,9 @@ impl AnimationEffect {
                     AnimationSlot::WindowMinimize | AnimationSlot::WindowRestore
                 )
             }
-            Self::WorkspaceSlide => matches!(slot, AnimationSlot::WorkspaceSwitch),
+            Self::WorkspaceSlide | Self::WorkspaceSlideVertical => {
+                matches!(slot, AnimationSlot::WorkspaceSwitch)
+            }
             Self::SpecialDrop | Self::SpecialSwipe => {
                 matches!(slot, AnimationSlot::SpecialWorkspace)
             }

@@ -43,6 +43,59 @@ pub(super) fn glide_rect(rect: PresentationRect, edge: GlideEdge) -> Option<Pres
 }
 /// Hyprland's `popin 80%`: the window grows from 80% of its size, centered.
 const WINDOW_OPEN_POPIN_FACTOR: f64 = 0.8;
+/// Fade and Unfold run a little longer than Scale: opacity alone carries
+/// less motion, so a 180 ms fade reads as a blink.
+pub(super) const WINDOW_FADE_DURATION: Duration = Duration::from_millis(220);
+pub(super) const WINDOW_UNFOLD_DURATION: Duration = Duration::from_millis(260);
+/// Slide travels from off-screen, so its close accelerates away over a
+/// short ease-in instead of stopping on screen.
+pub(super) const WINDOW_SLIDE_CLOSE_DURATION: Duration = Duration::from_millis(240);
+
+/// Where a window rests just outside the output edge nearest to it, like
+/// Hyprland's `slide`. Without an output it drops in from below its height.
+pub(super) fn slide_offscreen_rect(
+    rect: PresentationRect,
+    output: Option<PresentationRect>,
+) -> Option<PresentationRect> {
+    let Some(output) = output else {
+        return PresentationRect::new(rect.x(), rect.y() + rect.height(), rect.width(), rect.height());
+    };
+    let left = rect.x() - output.x();
+    let right = output.x() + output.width() - (rect.x() + rect.width());
+    let top = rect.y() - output.y();
+    let bottom = output.y() + output.height() - (rect.y() + rect.height());
+    let nearest = left.min(right).min(top).min(bottom);
+    let (x, y) = if nearest == left {
+        (output.x() - rect.width(), rect.y())
+    } else if nearest == right {
+        (output.x() + output.width(), rect.y())
+    } else if nearest == top {
+        (rect.x(), output.y() - rect.height())
+    } else {
+        (rect.x(), output.y() + output.height())
+    };
+    PresentationRect::new(x, y, rect.width(), rect.height())
+}
+
+/// A full-width line through the window's vertical middle, like Hyprland's
+/// `gnomed`.
+pub(super) fn unfold_line_rect(rect: PresentationRect) -> Option<PresentationRect> {
+    const LINE_HEIGHT: f64 = 1.0;
+    PresentationRect::new(
+        rect.x(),
+        rect.y() + (rect.height() - LINE_HEIGHT) / 2.0,
+        rect.width(),
+        LINE_HEIGHT.min(rect.height()),
+    )
+}
+
+/// The desktop spring, settled in pixels: a slide from off-screen starts
+/// from rest instead of jumping a fifth of the screen in its first frame.
+pub(super) fn window_slide_open_curve() -> AnimationCurve {
+    AnimationCurve::spring(
+        super::workspace_presentation::workspace_spring().with_settlement(0.5, 8.0),
+    )
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct WindowOpenAnimationPlan {
@@ -64,7 +117,50 @@ pub(super) fn window_open_animation_plan(
     target: PresentationRect,
     canonical_opacity: PresentationOpacity,
     speed: f64,
+    output: Option<PresentationRect>,
 ) -> Option<WindowOpenAnimationPlan> {
+    match effect {
+        AnimationEffect::WindowFade => {
+            let curve = scale_curve(
+                AnimationCurve::easing(WINDOW_FADE_DURATION, EasingCurve::EaseOutCubic),
+                speed,
+            );
+            return Some(WindowOpenAnimationPlan {
+                geometry_start: target,
+                geometry_target: target,
+                geometry_curve: curve,
+                opacity: Some(WindowOpenOpacityAnimationPlan {
+                    start: PresentationOpacity::TRANSPARENT,
+                    target: canonical_opacity,
+                    curve,
+                }),
+            });
+        }
+        AnimationEffect::WindowSlide => {
+            return Some(WindowOpenAnimationPlan {
+                geometry_start: slide_offscreen_rect(target, output)?,
+                geometry_target: target,
+                geometry_curve: scale_curve(window_slide_open_curve(), speed),
+                opacity: None,
+            });
+        }
+        AnimationEffect::WindowUnfold => {
+            let curve = |easing| {
+                scale_curve(AnimationCurve::easing(WINDOW_UNFOLD_DURATION, easing), speed)
+            };
+            return Some(WindowOpenAnimationPlan {
+                geometry_start: unfold_line_rect(target)?,
+                geometry_target: target,
+                geometry_curve: curve(EasingCurve::EaseOutCubic),
+                opacity: Some(WindowOpenOpacityAnimationPlan {
+                    start: PresentationOpacity::TRANSPARENT,
+                    target: canonical_opacity,
+                    curve: curve(EasingCurve::EaseOutCubic),
+                }),
+            });
+        }
+        _ => {}
+    }
     let geometry_start = match effect {
         AnimationEffect::WindowScale => {
             let width = target.width() * WINDOW_OPEN_SCALE_FACTOR;
@@ -338,6 +434,9 @@ impl CompositorState {
             AnimationEffect::WindowScale
                 | AnimationEffect::WindowGlide
                 | AnimationEffect::WindowPopin
+                | AnimationEffect::WindowFade
+                | AnimationEffect::WindowSlide
+                | AnimationEffect::WindowUnfold
         ) {
             return false;
         }
@@ -358,8 +457,13 @@ impl CompositorState {
             .animation_control
             .configuration()
             .speed_for(AnimationSlot::WindowOpen);
-        let Some(plan) = window_open_animation_plan(effect, target, canonical_opacity, speed)
-        else {
+        let Some(plan) = window_open_animation_plan(
+            effect,
+            target,
+            canonical_opacity,
+            speed,
+            self.window_animation_output_rect(),
+        ) else {
             return false;
         };
         let geometry_is_owned = self.presentation_animator.has_geometry_track(scene_node_id);
@@ -431,5 +535,13 @@ impl CompositorState {
         self.window_open_presentation_ownership
             .insert(root_surface_id, ownership);
         true
+    }
+}
+
+impl CompositorState {
+    /// The output rectangle open and close slides travel to and from.
+    pub(super) fn window_animation_output_rect(&self) -> Option<PresentationRect> {
+        let (width, height) = self.output_dimensions();
+        PresentationRect::new(0.0, 0.0, f64::from(width), f64::from(height))
     }
 }

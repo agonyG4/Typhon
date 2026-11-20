@@ -152,12 +152,32 @@ impl WorkspacePresentationTransition {
         )
     }
 
+    #[cfg(test)]
     pub fn sample_at(
         self,
         workspaces: &WorkspaceManager,
         sampled_at: AnimationTime,
         logical_output_width: f64,
         logical_output_height: f64,
+    ) -> WorkspacePresentationSample {
+        self.sample_on_axis(
+            workspaces,
+            sampled_at,
+            logical_output_width,
+            logical_output_height,
+            false,
+        )
+    }
+
+    /// Samples the slide along the horizontal axis, or the vertical one when
+    /// `vertical` is set: workspaces then stack top to bottom.
+    pub fn sample_on_axis(
+        self,
+        workspaces: &WorkspaceManager,
+        sampled_at: AnimationTime,
+        logical_output_width: f64,
+        logical_output_height: f64,
+        vertical: bool,
     ) -> WorkspacePresentationSample {
         let (position, velocity, mathematically_settled) = self.sample_motion(sampled_at);
         let mut participants = Vec::with_capacity(2);
@@ -175,20 +195,38 @@ impl WorkspacePresentationTransition {
                 if cell_right <= 0.0 || offset_units >= 1.0 {
                     continue;
                 }
-                let visible_left = offset_units.max(0.0);
-                let visible_right = cell_right.min(1.0);
+                let visible_start = offset_units.max(0.0);
+                let visible_end = cell_right.min(1.0);
+                let (translation_x, translation_y, logical_cell_clip) = if vertical {
+                    (
+                        0.0,
+                        offset_units * logical_output_height,
+                        WorkspaceLogicalClip {
+                            x: 0.0,
+                            y: visible_start * logical_output_height,
+                            width: logical_output_width,
+                            height: (visible_end - visible_start) * logical_output_height,
+                        },
+                    )
+                } else {
+                    (
+                        offset_units * logical_output_width,
+                        0.0,
+                        WorkspaceLogicalClip {
+                            x: visible_start * logical_output_width,
+                            y: 0.0,
+                            width: (visible_end - visible_start) * logical_output_width,
+                            height: logical_output_height,
+                        },
+                    )
+                };
                 participants.push(WorkspacePresentationParticipant {
                     workspace,
                     workspace_index: workspace_index as usize,
                     offset_units,
-                    translation_x: offset_units * logical_output_width,
-                    translation_y: 0.0,
-                    logical_cell_clip: WorkspaceLogicalClip {
-                        x: visible_left * logical_output_width,
-                        y: 0.0,
-                        width: (visible_right - visible_left) * logical_output_width,
-                        height: logical_output_height,
-                    },
+                    translation_x,
+                    translation_y,
+                    logical_cell_clip,
                 });
             }
         }
@@ -291,6 +329,8 @@ pub(in crate::compositor) fn sample_slide_motion(
 pub(in crate::compositor) struct WorkspacePresentationState {
     transition: Option<WorkspacePresentationTransition>,
     next_transition_id: u64,
+    /// Workspaces slide top to bottom instead of left to right.
+    vertical: bool,
 }
 
 impl Default for WorkspacePresentationState {
@@ -298,6 +338,7 @@ impl Default for WorkspacePresentationState {
         Self {
             transition: None,
             next_transition_id: 1,
+            vertical: false,
         }
     }
 }
@@ -335,6 +376,16 @@ impl WorkspacePresentationState {
         Some(id)
     }
 
+    /// Sets the slide axis for the transition about to start. A transition in
+    /// flight keeps sampling on the axis it started with until it is retargeted.
+    pub fn set_vertical(&mut self, vertical: bool) {
+        self.vertical = vertical;
+    }
+
+    pub const fn is_vertical(&self) -> bool {
+        self.vertical
+    }
+
     pub const fn transition(&self) -> Option<&WorkspacePresentationTransition> {
         self.transition.as_ref()
     }
@@ -352,11 +403,12 @@ impl WorkspacePresentationState {
         logical_output_height: f64,
     ) -> Option<WorkspacePresentationSample> {
         self.transition.map(|transition| {
-            transition.sample_at(
+            transition.sample_on_axis(
                 workspaces,
                 sampled_at,
                 logical_output_width,
                 logical_output_height,
+                self.vertical,
             )
         })
     }
@@ -537,7 +589,10 @@ impl crate::compositor::CompositorState {
     /// Background-layer roots that move with a regular workspace slide; empty
     /// unless the wallpaper slide is on.
     pub(in crate::compositor) fn sliding_wallpaper_roots(&self) -> Vec<u32> {
-        if !self.animation_control.configuration().slide_wallpaper {
+        // The wallpaper echo fills a horizontal neighbour cell only.
+        if !self.animation_control.configuration().slide_wallpaper
+            || self.workspace_presentation.is_vertical()
+        {
             return Vec::new();
         }
         let mut roots = self
@@ -705,6 +760,55 @@ mod tests {
             1920.0,
             1080.0,
         )
+    }
+
+    #[test]
+    fn vertical_sample_stacks_workspaces_top_to_bottom() {
+        let manager = WorkspaceManager::new(8).unwrap();
+        let sample = fixed_transition(0.25, workspace(2)).sample_on_axis(
+            &manager,
+            AnimationTime::from_nanos(0),
+            1920.0,
+            1080.0,
+            true,
+        );
+        assert_eq!(sample.participants.len(), 2);
+        let first = &sample.participants[0];
+        assert_eq!((first.translation_x, first.translation_y), (0.0, -270.0));
+        assert_eq!(
+            (
+                first.logical_cell_clip.x,
+                first.logical_cell_clip.y,
+                first.logical_cell_clip.width,
+                first.logical_cell_clip.height,
+            ),
+            (0.0, 0.0, 1920.0, 810.0)
+        );
+        let second = &sample.participants[1];
+        assert_eq!((second.translation_x, second.translation_y), (0.0, 810.0));
+        assert_eq!(second.logical_cell_clip.y, 810.0);
+        assert_eq!(second.logical_cell_clip.height, 270.0);
+    }
+
+    #[test]
+    fn vertical_slide_effect_selects_the_vertical_axis_and_keeps_the_wallpaper_still() {
+        let mut compositor = crate::compositor::CompositorState::new(None);
+        let mut configuration = crate::animation_control::AnimationConfiguration {
+            enabled: true,
+            slide_wallpaper: true,
+            ..crate::animation_control::AnimationConfiguration::default()
+        };
+        configuration.overrides.insert(
+            crate::animation_control::AnimationSlot::WorkspaceSwitch,
+            crate::animation_control::AnimationEffect::WorkspaceSlideVertical,
+        );
+        compositor
+            .set_animation_configuration(configuration)
+            .expect("enable vertical slide");
+        assert!(compositor.workspace_slide_effect_enabled());
+        compositor.activate_workspace(workspace(2));
+        assert!(compositor.workspace_presentation.is_vertical());
+        assert!(compositor.sliding_wallpaper_roots().is_empty());
     }
 
     #[test]

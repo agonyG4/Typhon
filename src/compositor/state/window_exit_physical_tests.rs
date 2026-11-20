@@ -1630,3 +1630,29 @@ fn close_focused_xdg_window_reserves_the_presented_frame() {
     state.send_keyboard_key_after_state_update(30, true, false);
     assert!(!state.window_exit_payloads.is_pending_close(root));
 }
+
+#[test]
+fn fade_slide_and_unfold_closes_are_admitted_and_activate() {
+    for effect in [
+        crate::animation_control::AnimationEffect::WindowFade,
+        crate::animation_control::AnimationEffect::WindowSlide,
+        crate::animation_control::AnimationEffect::WindowUnfold,
+    ] {
+        let (mut state, root_surface_id, scene_node_id, _) =
+            admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
+        let mut configuration = state.animation_control.configuration().clone();
+        configuration
+            .overrides
+            .insert(crate::animation_control::AnimationSlot::WindowClose, effect);
+        state
+            .set_animation_configuration(configuration)
+            .expect("select Window Close effect");
+        publish_admission_evidence(&mut state, root_surface_id, scene_node_id, 1);
+
+        assert!(state.prepare_window_exit(root_surface_id), "{effect:?} prepares");
+        assert!(
+            state.activate_prepared_window_exit(root_surface_id),
+            "{effect:?} activates"
+        );
+    }
+}
