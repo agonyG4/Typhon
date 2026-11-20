@@ -157,7 +157,9 @@
     <event name="window">
       <description summary="one overview window">
         The settled rectangle of a window in the overview layout. identifier
-        matches the astrea_toplevel_v1 identifier event.
+        matches the astrea_toplevel_v1 identifier event. source_* is where
+        the window sits on its desktop, output-local, so the shell can draw
+        it inside the shown desktop's Spaces card.
       </description>
       <arg name="identifier" type="string"/>
       <arg name="x" type="int"/>
@@ -165,6 +167,10 @@
       <arg name="width" type="int"/>
       <arg name="height" type="int"/>
       <arg name="flags" type="uint" enum="window_flags"/>
+      <arg name="source_x" type="int"/>
+      <arg name="source_y" type="int"/>
+      <arg name="source_width" type="int"/>
+      <arg name="source_height" type="int"/>
     </event>
 
     <event name="menu">

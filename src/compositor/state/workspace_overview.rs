@@ -1666,7 +1666,20 @@ impl CompositorState {
                     flags |= astrea_overview_v1::WindowFlags::Highlighted;
                 }
                 let (x, y, width, height) = local(rect);
-                observer.window(window_id.get().to_string(), x, y, width, height, flags);
+                let (source_x, source_y, source_width, source_height) =
+                    local(target.canonical_rect());
+                observer.window(
+                    window_id.get().to_string(),
+                    x,
+                    y,
+                    width,
+                    height,
+                    flags,
+                    source_x,
+                    source_y,
+                    source_width,
+                    source_height,
+                );
             }
         }
         observer.done();
