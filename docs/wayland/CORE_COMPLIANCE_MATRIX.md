@@ -75,6 +75,7 @@ Core/XDG request matrix, but they must remain synchronized with
 | `astrea_shortcuts_manager_v1` | 2 | Partial |
 | `astrea_shell_auth_manager_v1` | 1 | Partial |
 | `astrea_shell_control_manager_v1` | 1 | Partial |
+| `astrea_overview_manager_v1` | 1 | Implemented |
 | `astrea_screen_capture_manager_v1` | 3 | Implemented (authenticated native screenshot and window preview capability) |
 | `astrea_toplevel_manager_v1` | 5 | Partial |
 | `ext_workspace_manager_v1` | 1 | Partial |

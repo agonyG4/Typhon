@@ -484,6 +484,9 @@ impl CompositorState {
         &mut self,
         workspace: WorkspaceId,
     ) -> WorkspaceSwitchOutcome {
+        if let Some(outcome) = self.workspace_overview_intercepts_switch(workspace) {
+            return outcome;
+        }
         self.close_workspace_overview();
         self.restore_desktop_reveal("workspace-switch");
         let outcome = self.workspace_manager.activate(workspace);

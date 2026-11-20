@@ -1025,7 +1025,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         let popup_surface_ids = frame_popup_surface_ids;
         let external_overlay_surface_ids = server.external_overlay_surface_ids(&lifecycle);
         let special_workspace_dim = if overview {
-            server.workspace_overview_dim(surfaces.as_ref(), &presentation)
+            SpecialWorkspaceDim::default()
         } else {
             server.special_workspace_dim(
                 at,

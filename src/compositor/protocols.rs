@@ -15,6 +15,7 @@ mod idle_inhibit;
 mod input;
 mod keyboard_shortcuts_inhibit;
 mod layer_shell;
+mod overview;
 mod presentation;
 mod presentation_modes;
 mod primary_selection;

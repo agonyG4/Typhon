@@ -1,32 +1,61 @@
-//! Frame-local workspace overview. The previews never change client geometry.
+//! Workspace overview (Mission Control) and App Exposé.
+//!
+//! Typhon owns the live windows here: it lays them out, animates them in and
+//! out and handles every input event while the overview is shown. The shell
+//! draws the chrome around them (backdrop, Spaces bar labels and cards,
+//! highlight, window titles) from the geometry published through
+//! `astrea_overview_v1`. The previews never change client geometry.
 
+use super::workspace_presentation::sample_slide_motion;
 use super::*;
-use crate::compositor::decoration::types::DecorationRect;
+use crate::animation_control::AnimationSlot;
+use crate::astrea_overview::server::astrea_overview_v1;
 use crate::presentation_animation::{
-    PresentationGroupTransform, PresentationRevisionId, PresentationTransactionId,
+    PresentationClip, PresentationClipRect, PresentationGroupClip, PresentationGroupOpacity,
+    PresentationGroupTransform, PresentationOpacity, PresentationRevisionId,
+    PresentationTransactionId,
 };
-use crate::render_backend::buffer::CommittedSurfaceBuffer;
-use crate::wm::WorkspaceId;
+use crate::wm::{WorkspaceId, WorkspaceSwitchOutcome};
 use std::num::NonZeroU64;
 
 const LEFT_BUTTON: u32 = 0x110;
-const ESCAPE_KEY: u32 = 1;
-const CARD_WIDTH: u32 = 132;
-const CARD_HEIGHT: u32 = 76;
+const KEY_ESC: u32 = 1;
+const KEY_ENTER: u32 = 28;
+const KEY_SPACE: u32 = 57;
+const KEY_KPENTER: u32 = 96;
+const KEY_UP: u32 = 103;
+const KEY_LEFT: u32 = 105;
+const KEY_RIGHT: u32 = 106;
+const KEY_DOWN: u32 = 108;
 
-#[derive(Debug, PartialEq, Eq)]
+const DRAG_THRESHOLD: f64 = 6.0;
+/// Height of the collapsed Spaces bar, which shows only desktop names.
+const BAR_COLLAPSED_HEIGHT: f64 = 44.0;
+const BAR_TOP_PADDING: f64 = 14.0;
+/// Room under an expanded card for its name.
+const BAR_LABEL_SPACE: f64 = 36.0;
+const CARD_GAP: f64 = 28.0;
+/// Distance below the expanded bar the pointer may wander before it collapses.
+const BAR_COLLAPSE_SLACK: f64 = 24.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum OverviewMode {
     Workspaces,
     Application { app_id: Option<String>, root: u32 },
 }
 
-#[derive(Debug)]
-pub(in crate::compositor) struct WorkspaceOverview {
-    output: Option<OutputId>,
-    workspace: WorkspaceId,
-    mode: OverviewMode,
-    cards: Vec<(WorkspaceId, RenderableSurface)>,
-    pressed: Option<(OverviewTarget, (f64, f64))>,
+impl OverviewMode {
+    const fn is_application(&self) -> bool {
+        matches!(self, Self::Application { .. })
+    }
+}
+
+/// Where the overview goes when it closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverviewExit {
+    Restore,
+    Window(u32),
+    Workspace(WorkspaceId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +63,206 @@ enum OverviewTarget {
     Window(u32),
     Workspace(WorkspaceId),
     Background,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverviewSpace {
+    workspace: WorkspaceId,
+    /// An empty desktop offered at the end of the bar, like macOS's "+".
+    new: bool,
+}
+
+/// One scalar spring track in `[0, 1]`.
+#[derive(Debug, Clone, Copy)]
+struct OverviewMotion {
+    start: f64,
+    target: f64,
+    velocity: f64,
+    started_at: AnimationTime,
+}
+
+impl OverviewMotion {
+    const fn at_rest(value: f64, at: AnimationTime) -> Self {
+        Self {
+            start: value,
+            target: value,
+            velocity: 0.0,
+            started_at: at,
+        }
+    }
+
+    fn sample(self, curve: AnimationCurve, at: AnimationTime) -> (f64, f64, bool) {
+        let (position, velocity, settled) = sample_slide_motion(
+            self.start,
+            self.target,
+            self.velocity,
+            self.started_at,
+            curve,
+            at,
+        );
+        (position.clamp(0.0, 1.0), velocity, settled)
+    }
+
+    fn value(self, curve: AnimationCurve, at: AnimationTime) -> f64 {
+        self.sample(curve, at).0
+    }
+
+    fn retarget(&mut self, target: f64, curve: AnimationCurve, at: AnimationTime) -> bool {
+        if self.target == target {
+            return false;
+        }
+        let (start, velocity, _) = self.sample(curve, at);
+        *self = Self {
+            start,
+            target,
+            velocity,
+            started_at: at,
+        };
+        true
+    }
+
+    /// Milliseconds until the track settles, for shell chrome that animates
+    /// alongside it.
+    fn remaining_ms(self, curve: AnimationCurve, at: AnimationTime) -> u32 {
+        let mut elapsed_ms = 0u32;
+        while elapsed_ms < 3_000 {
+            let sampled = AnimationTime::from_nanos(
+                at.as_nanos().saturating_add(u64::from(elapsed_ms) * 1_000_000),
+            );
+            if self.sample(curve, sampled).2 {
+                break;
+            }
+            elapsed_ms += 4;
+        }
+        elapsed_ms
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::compositor) struct WorkspaceOverview {
+    output: Option<OutputId>,
+    /// The desktop the overview was opened on; its windows fill the main area.
+    workspace: WorkspaceId,
+    mode: OverviewMode,
+    spaces: Vec<OverviewSpace>,
+    curve: AnimationCurve,
+    /// 0 shows the desktop as it is, 1 the overview layout.
+    open: OverviewMotion,
+    /// 0 is the collapsed Spaces bar, 1 the bar with desktop thumbnails.
+    bar: OverviewMotion,
+    exit: Option<OverviewExit>,
+    pressed: Option<(OverviewTarget, (f64, f64))>,
+    highlight: Option<OverviewTarget>,
+    /// One more frame is due after the tracks settle.
+    settle_frame_pending: bool,
+}
+
+/// How a window takes part in the overview.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OverviewRole {
+    /// Laid out in the main area. A fading window's opacity follows the
+    /// overview, so it fades in on entry and out on exit.
+    Layout { fade: bool },
+    /// The desktop being entered: grows out of its Spaces card.
+    Zoom(usize),
+    /// Live thumbnail inside a Spaces card.
+    Card(usize),
+    /// App Exposé: the rest of the shown desktop fades away in place.
+    Backdrop,
+    /// Another output; left alone.
+    Passthrough,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OverviewGeometry {
+    output: OutputRect,
+    usable: OutputRect,
+    card_width: f64,
+    card_height: f64,
+    cards_x: f64,
+    card_y: f64,
+    expanded_height: f64,
+    application: bool,
+}
+
+impl OverviewGeometry {
+    fn new(output: OutputRect, usable: OutputRect, spaces: usize, application: bool) -> Self {
+        let aspect = output.width / output.height.max(1.0);
+        let count = spaces.max(1) as f64;
+        let mut card_height = (output.height * 0.115).clamp(56.0, 150.0);
+        let mut card_width = card_height * aspect;
+        let available = usable.width - 96.0;
+        if count * card_width + (count - 1.0) * CARD_GAP > available && available > 0.0 {
+            card_width = ((available - (count - 1.0) * CARD_GAP) / count).max(24.0);
+            card_height = card_width / aspect.max(0.01);
+        }
+        let total = count * card_width + (count - 1.0) * CARD_GAP;
+        Self {
+            output,
+            usable,
+            card_width,
+            card_height,
+            cards_x: usable.x + (usable.width - total) / 2.0,
+            card_y: usable.y + BAR_TOP_PADDING,
+            expanded_height: BAR_TOP_PADDING + card_height + BAR_LABEL_SPACE,
+            application,
+        }
+    }
+
+    fn card(&self, index: usize) -> PresentationRect {
+        PresentationRect::new(
+            self.cards_x + index as f64 * (self.card_width + CARD_GAP),
+            self.card_y,
+            self.card_width,
+            self.card_height,
+        )
+        .unwrap_or_else(|| PresentationRect::new(self.usable.x, self.usable.y, 1.0, 1.0).unwrap())
+    }
+
+    /// Hit area of a desktop name in the collapsed bar.
+    fn collapsed_label(&self, index: usize) -> Option<PresentationRect> {
+        let card = self.card(index);
+        PresentationRect::new(card.x(), self.usable.y, card.width(), BAR_COLLAPSED_HEIGHT)
+    }
+
+    fn bar_height(&self, bar: f64) -> f64 {
+        if self.application {
+            return 0.0;
+        }
+        BAR_COLLAPSED_HEIGHT + (self.expanded_height - BAR_COLLAPSED_HEIGHT) * bar
+    }
+
+    fn window_area(&self, bar: f64) -> Option<PresentationRect> {
+        let top = self.usable.y + self.bar_height(bar);
+        let margin = (self.usable.width.min(self.usable.height) * 0.035).clamp(16.0, 48.0);
+        let bottom = self.usable.y + self.usable.height;
+        PresentationRect::new(
+            self.usable.x + margin,
+            top + margin * 0.5,
+            self.usable.width - 2.0 * margin,
+            bottom - top - 1.5 * margin,
+        )
+    }
+
+    /// Maps a rectangle on the output into the given card.
+    fn thumbnail(&self, card: PresentationRect, rect: PresentationRect) -> Option<PresentationRect> {
+        let scale = card.width() / self.output.width.max(1.0);
+        PresentationRect::new(
+            card.x() + (rect.x() - self.output.x) * scale,
+            card.y() + (rect.y() - self.output.y) * scale,
+            rect.width() * scale,
+            rect.height() * scale,
+        )
+    }
+
+    fn output_rect(&self) -> Option<PresentationRect> {
+        PresentationRect::new(
+            self.output.x,
+            self.output.y,
+            self.output.width,
+            self.output.height,
+        )
+    }
 }
 
 impl CompositorState {
@@ -48,6 +277,23 @@ impl CompositorState {
             })
     }
 
+    fn workspace_overview_curve(&self) -> AnimationCurve {
+        let speed = self
+            .animation_control
+            .configuration()
+            .speed_for(AnimationSlot::WorkspaceSwitch);
+        crate::animation_control::scale_curve(
+            AnimationCurve::spring(SpringSpec::new(260.0, 33.0).with_settlement(0.0005, 0.004)),
+            speed,
+        )
+    }
+
+    fn workspace_overview_now() -> AnimationTime {
+        AnimationTime::monotonic_now().unwrap_or(AnimationTime::from_nanos(0))
+    }
+
+    /// Opens the overview, switches its mode, or closes it when that mode is
+    /// already shown.
     pub(in crate::compositor) fn toggle_workspace_overview(&mut self, application: bool) -> bool {
         if self.session_lock.hides_content()
             || self.wayland_pointer_dnd_routing_active()
@@ -76,65 +322,619 @@ impl CompositorState {
         } else {
             OverviewMode::Workspaces
         };
-        if self
-            .workspace_overview
-            .as_ref()
-            .is_some_and(|overview| overview.mode == mode)
-        {
-            return self.close_workspace_overview();
+
+        let now = Self::workspace_overview_now();
+        if let Some(open) = self.workspace_overview.as_ref().map(|overview| overview.exit.is_none()) {
+            let same_mode = self.workspace_overview.as_ref().is_some_and(|overview| {
+                overview.mode.is_application() == mode.is_application()
+            });
+            if open && same_mode {
+                return self.dismiss_workspace_overview();
+            }
+            // Reopen a closing overview, or switch between the two modes.
+            let workspace = self.active_workspace();
+            let spaces = self.workspace_overview_spaces(workspace, &mode);
+            let curve = self.workspace_overview_curve();
+            let overview = self.workspace_overview.as_mut().expect("overview checked above");
+            overview.mode = mode;
+            overview.workspace = workspace;
+            overview.spaces = spaces;
+            overview.exit = None;
+            overview.pressed = None;
+            overview.highlight = None;
+            overview.curve = curve;
+            overview.open.retarget(1.0, curve, now);
+            overview.settle_frame_pending = true;
+            self.workspace_overview_changed();
+            return true;
         }
 
-        self.close_workspace_overview();
         self.restore_desktop_reveal("workspace-overview");
         if self.workspace_presentation.clear() {
             self.refresh_frame_work_visibility();
         }
-        let output = self.workspace_manager.focused_output();
         let workspace = self.active_workspace();
-        let cards = if mode == OverviewMode::Workspaces {
-            let workspaces = self
-                .workspace_manager
-                .workspaces()
-                .filter(|id| self.workspace_manager.workspace_output(*id) == output)
-                .collect::<Vec<_>>();
-            workspaces
-                .into_iter()
-                .filter_map(|id| {
-                    self.create_workspace_overview_card(id, id == workspace)
-                        .map(|card| (id, card))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let spaces = self.workspace_overview_spaces(workspace, &mode);
+        let curve = self.workspace_overview_curve();
+        let mut open = OverviewMotion::at_rest(0.0, now);
+        open.retarget(1.0, curve, now);
         self.workspace_overview = Some(WorkspaceOverview {
-            output,
+            output: self.workspace_manager.focused_output(),
             workspace,
             mode,
-            cards,
+            spaces,
+            curve,
+            open,
+            bar: OverviewMotion::at_rest(0.0, now),
+            exit: None,
             pressed: None,
+            highlight: None,
+            settle_frame_pending: true,
         });
         self.clear_pointer_focus();
-        self.refresh_frame_work_visibility();
-        self.rebuild_scene_work_index();
-        self.advance_render_generation(RenderGenerationCause::WorkspaceOverview);
+        self.workspace_overview_changed();
         true
     }
 
-    pub(in crate::compositor) fn close_workspace_overview(&mut self) -> bool {
-        let Some(overview) = self.workspace_overview.take() else {
+    /// Animates the overview closed, restoring the desktop it was opened on.
+    pub(in crate::compositor) fn dismiss_workspace_overview(&mut self) -> bool {
+        if self
+            .workspace_overview
+            .as_ref()
+            .is_none_or(|overview| overview.exit.is_some())
+        {
             return false;
-        };
-        for (_, surface) in overview.cards {
-            self.remove_surface_scene_node(surface.surface_id);
-            self.surface_presentation_generations
-                .remove(&surface.surface_id);
+        }
+        self.begin_workspace_overview_exit(OverviewExit::Restore);
+        true
+    }
+
+    /// Ends the overview at once, without an animation.
+    pub(in crate::compositor) fn close_workspace_overview(&mut self) -> bool {
+        if self.workspace_overview.take().is_none() {
+            return false;
         }
         self.refresh_frame_work_visibility();
         self.rebuild_scene_work_index();
         self.advance_render_generation(RenderGenerationCause::WorkspaceOverview);
         self.refresh_pointer_focus_at_last_position();
+        self.publish_workspace_overview();
         true
+    }
+
+    /// A workspace switch requested while the overview is open zooms into
+    /// that desktop instead of sliding to it.
+    pub(in crate::compositor) fn workspace_overview_intercepts_switch(
+        &mut self,
+        workspace: WorkspaceId,
+    ) -> Option<WorkspaceSwitchOutcome> {
+        if self
+            .workspace_overview
+            .as_ref()
+            .is_none_or(|overview| overview.exit.is_some())
+            || !self.workspace_manager.contains(workspace)
+        {
+            return None;
+        }
+        Some(self.begin_workspace_overview_exit(OverviewExit::Workspace(workspace)))
+    }
+
+    fn begin_workspace_overview_exit(&mut self, exit: OverviewExit) -> WorkspaceSwitchOutcome {
+        let Some(mut overview) = self.workspace_overview.take() else {
+            return WorkspaceSwitchOutcome::NoChange;
+        };
+        let previous = self.active_workspace();
+        let exit = match exit {
+            OverviewExit::Workspace(workspace) if workspace == overview.workspace => {
+                OverviewExit::Restore
+            }
+            exit => exit,
+        };
+        match exit {
+            OverviewExit::Restore => {}
+            OverviewExit::Workspace(workspace) => {
+                self.switch_workspace_leaving_special(workspace);
+            }
+            OverviewExit::Window(root) => {
+                if let Some(workspace) = self.regular_workspace_for_presentation_owner(root)
+                    && (workspace != self.active_workspace()
+                        || self.workspace_manager.visible_special_workspace().is_some())
+                {
+                    self.switch_workspace_leaving_special(workspace);
+                }
+                self.activate_root_window(root);
+            }
+        }
+        // The overview carries the windows to their desktop; no slide.
+        self.workspace_presentation.clear();
+        let now = Self::workspace_overview_now();
+        let curve = overview.curve;
+        overview.open.retarget(0.0, curve, now);
+        overview.exit = Some(exit);
+        overview.pressed = None;
+        overview.highlight = None;
+        overview.settle_frame_pending = true;
+        self.workspace_overview = Some(overview);
+        self.workspace_overview_changed();
+        let current = self.active_workspace();
+        if current == previous {
+            WorkspaceSwitchOutcome::NoChange
+        } else {
+            WorkspaceSwitchOutcome::Changed { previous, current }
+        }
+    }
+
+    /// Advances the overview's animation clock. Returns whether the output
+    /// must keep repainting for it.
+    pub(in crate::compositor) fn tick_workspace_overview(&mut self) -> bool {
+        let now = Self::workspace_overview_now();
+        let Some(overview) = self.workspace_overview.as_mut() else {
+            return false;
+        };
+        let curve = overview.curve;
+        let open_settled = overview.open.sample(curve, now).2;
+        let bar_settled = overview.bar.sample(curve, now).2;
+        if open_settled && bar_settled {
+            if overview.settle_frame_pending {
+                overview.settle_frame_pending = false;
+                return true;
+            }
+            if overview.exit.is_some() {
+                self.close_workspace_overview();
+                return true;
+            }
+            return false;
+        }
+        overview.settle_frame_pending = true;
+        true
+    }
+
+    fn workspace_overview_changed(&mut self) {
+        self.refresh_frame_work_visibility();
+        self.rebuild_scene_work_index();
+        self.advance_render_generation(RenderGenerationCause::WorkspaceOverview);
+        self.publish_workspace_overview();
+    }
+
+    fn workspace_overview_spaces(
+        &self,
+        workspace: WorkspaceId,
+        mode: &OverviewMode,
+    ) -> Vec<OverviewSpace> {
+        if mode.is_application() {
+            return Vec::new();
+        }
+        let output = self.workspace_manager.workspace_output(workspace);
+        let candidates = self
+            .workspace_manager
+            .workspaces()
+            .filter(|id| self.workspace_manager.workspace_output(*id) == output)
+            .collect::<Vec<_>>();
+        let occupied = self
+            .window_stacking
+            .iter()
+            .filter_map(|&id| self.window(id))
+            .filter(|window| window.is_workspace_managed())
+            .filter_map(|window| self.regular_workspace_for_presentation_owner(window.root_surface_id))
+            .collect::<HashSet<_>>();
+        let mut spaces = candidates
+            .iter()
+            .copied()
+            .filter(|id| *id == workspace || occupied.contains(id))
+            .map(|workspace| OverviewSpace {
+                workspace,
+                new: false,
+            })
+            .collect::<Vec<_>>();
+        if let Some(empty) = candidates
+            .iter()
+            .copied()
+            .find(|id| !spaces.iter().any(|space| space.workspace == *id))
+        {
+            spaces.push(OverviewSpace {
+                workspace: empty,
+                new: true,
+            });
+        }
+        spaces
+    }
+
+    fn workspace_overview_geometry(&self, overview: &WorkspaceOverview) -> OverviewGeometry {
+        let location = WorkspaceLocation::Regular(overview.workspace);
+        OverviewGeometry::new(
+            self.output_geometry_for_location(location),
+            self.usable_output_geometry_for_location(location),
+            overview.spaces.len(),
+            overview.mode.is_application(),
+        )
+    }
+
+    fn workspace_overview_role(&self, overview: &WorkspaceOverview, root: u32) -> Option<OverviewRole> {
+        let window = self
+            .window_id_for_surface(root)
+            .and_then(|id| self.window(id))?;
+        if !window.is_workspace_managed() || window.state.is_minimized() {
+            return None;
+        }
+        let workspace = self.regular_workspace_for_presentation_owner(root);
+        let output = workspace.and_then(|id| self.workspace_manager.workspace_output(id));
+        if workspace.is_some() && output != overview.output {
+            return self
+                .surface_is_visible_in_active_scene(root)
+                .then_some(OverviewRole::Passthrough);
+        }
+        let workspace = workspace?;
+        match &overview.mode {
+            OverviewMode::Workspaces => {
+                let entering = match overview.exit {
+                    Some(OverviewExit::Workspace(target)) if target != overview.workspace => {
+                        Some(target)
+                    }
+                    _ => None,
+                };
+                if workspace == overview.workspace {
+                    return Some(OverviewRole::Layout {
+                        fade: entering.is_some(),
+                    });
+                }
+                let index = overview
+                    .spaces
+                    .iter()
+                    .position(|space| space.workspace == workspace)?;
+                Some(if entering == Some(workspace) {
+                    OverviewRole::Zoom(index)
+                } else {
+                    OverviewRole::Card(index)
+                })
+            }
+            OverviewMode::Application {
+                app_id,
+                root: focused,
+            } => {
+                let active = self.active_workspace();
+                let included = root == *focused
+                    || app_id
+                        .as_ref()
+                        .is_some_and(|id| window.metadata.app_id.as_ref() == Some(id));
+                if included {
+                    Some(OverviewRole::Layout {
+                        fade: workspace != active,
+                    })
+                } else if workspace == active {
+                    Some(OverviewRole::Backdrop)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub(in crate::compositor) fn workspace_overview_live_preview_workspace(
+        &self,
+        surface: u32,
+    ) -> Option<WorkspaceId> {
+        let overview = self.workspace_overview.as_ref()?;
+        if self.session_lock.hides_content() {
+            return None;
+        }
+        let root = self.presentation_owner_root_for_surface(surface);
+        let active = self.active_workspace();
+        if self.regular_workspace_for_presentation_owner(root) == Some(active) {
+            return None;
+        }
+        match self.workspace_overview_role(overview, root)? {
+            OverviewRole::Passthrough | OverviewRole::Backdrop => None,
+            _ => Some(active),
+        }
+    }
+
+    pub(in crate::compositor) fn workspace_overview_surface_is_visible(
+        &self,
+        surface: u32,
+    ) -> bool {
+        let Some(overview) = self.workspace_overview.as_ref() else {
+            return false;
+        };
+        let root = self.presentation_owner_root_for_surface(surface);
+        if self.window_id_for_surface(root).is_some() {
+            return self.workspace_overview_role(overview, root).is_some();
+        }
+        self.surface_is_visible_in_active_scene(surface)
+    }
+
+    /// Windows laid out in the main area, with their settled overview
+    /// rectangles for the given bar state.
+    fn workspace_overview_layout(
+        &self,
+        overview: &WorkspaceOverview,
+        geometry: &OverviewGeometry,
+        targets: &NativeFramePresentationTargets,
+        bar: f64,
+    ) -> Vec<(PresentationWindowTarget, bool, PresentationRect)> {
+        let mut windows = targets
+            .windows()
+            .iter()
+            .copied()
+            .filter_map(|target| match self.workspace_overview_role(overview, target.root_surface_id()) {
+                Some(OverviewRole::Layout { fade }) => Some((target, fade)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        windows.sort_by_key(|(target, _)| target.root_surface_id());
+        let Some(area) = geometry.window_area(bar) else {
+            return Vec::new();
+        };
+        let rects = windows
+            .iter()
+            .map(|(target, _)| target.canonical_rect())
+            .collect::<Vec<_>>();
+        windows
+            .into_iter()
+            .zip(spatial_layout(area, &rects))
+            .map(|((target, fade), rect)| (target, fade, rect))
+            .collect()
+    }
+
+    fn workspace_overview_targets(&self) -> NativeFramePresentationTargets {
+        let surfaces = self
+            .workspace_frame_presentation_scene_at(Self::workspace_overview_now())
+            .map(|scene| scene.surfaces)
+            .unwrap_or_default();
+        self.native_frame_presentation_targets(&surfaces)
+    }
+
+    /// Settled main-area rectangles at the bar's current position.
+    fn workspace_overview_window_rects(&self) -> Vec<(u32, PresentationRect)> {
+        let Some(overview) = self.workspace_overview.as_ref() else {
+            return Vec::new();
+        };
+        let geometry = self.workspace_overview_geometry(overview);
+        let bar = overview
+            .bar
+            .value(overview.curve, Self::workspace_overview_now());
+        let targets = self.workspace_overview_targets();
+        self.workspace_overview_layout(overview, &geometry, &targets, bar)
+            .into_iter()
+            .map(|(target, _, rect)| (target.root_surface_id(), rect))
+            .collect()
+    }
+
+    pub(in crate::compositor) fn project_workspace_overview(
+        &self,
+        presentation: &mut PresentationSceneSample,
+        targets: &NativeFramePresentationTargets,
+        at: AnimationTime,
+    ) {
+        if !self.workspace_overview_on_presenting_output() {
+            return;
+        }
+        let Some(overview) = self.workspace_overview.as_ref() else {
+            return;
+        };
+        let open = overview.open.value(overview.curve, at);
+        let bar = overview.bar.value(overview.curve, at);
+        let geometry = self.workspace_overview_geometry(overview);
+        let drag = self.workspace_overview_drag();
+
+        let mut transforms = Vec::new();
+        let mut opacities = Vec::new();
+        let mut clips = Vec::new();
+        for (target, fade, rect) in self.workspace_overview_layout(overview, &geometry, targets, bar)
+        {
+            let mut presented = lerp_rect(target.canonical_rect(), rect, open);
+            if let Some((root, dx, dy)) = drag
+                && root == target.root_surface_id()
+                && let Some(moved) = PresentationRect::new(
+                    presented.x() + dx,
+                    presented.y() + dy,
+                    presented.width(),
+                    presented.height(),
+                )
+            {
+                presented = moved;
+            }
+            transforms.push(overview_transform(target, presented));
+            if fade {
+                opacities.push((target, open));
+            }
+        }
+        for target in targets.windows().iter().copied() {
+            let canonical = target.canonical_rect();
+            match self.workspace_overview_role(overview, target.root_surface_id()) {
+                Some(OverviewRole::Card(index)) => {
+                    let card = geometry.card(index);
+                    if let Some(rect) = geometry.thumbnail(card, canonical) {
+                        transforms.push(overview_transform(target, rect));
+                        opacities.push((target, open * bar));
+                        clips.push((target, card));
+                    }
+                }
+                Some(OverviewRole::Zoom(index)) => {
+                    let card = geometry.card(index);
+                    if let Some(rect) = geometry.thumbnail(card, canonical) {
+                        transforms.push(overview_transform(target, lerp_rect(canonical, rect, open)));
+                        if let Some(output) = geometry.output_rect() {
+                            clips.push((target, lerp_rect(output, card, open)));
+                        }
+                    }
+                }
+                Some(OverviewRole::Backdrop) => opacities.push((target, 1.0 - open)),
+                _ => {}
+            }
+        }
+
+        presentation.transforms.retain(|current| {
+            !transforms
+                .iter()
+                .any(|transform| transform.scene_node_id == current.scene_node_id)
+        });
+        for clip in &mut presentation.clips {
+            if let Some(transform) = transforms
+                .iter()
+                .find(|transform| transform.scene_node_id == clip.scene_node_id)
+            {
+                clip.presented_clip = clip
+                    .clip
+                    .rect()
+                    .and_then(|rect| transform.map_clip_rect(rect));
+                clip.transition = None;
+            }
+        }
+        for (target, card) in clips {
+            let Some(transform) = transforms
+                .iter()
+                .find(|transform| transform.scene_node_id == target.scene_node_id())
+            else {
+                continue;
+            };
+            let Some(presented) =
+                PresentationClipRect::new(card.x(), card.y(), card.width(), card.height())
+            else {
+                continue;
+            };
+            let canonical = inverse_map_rect(transform, card).and_then(|rect| {
+                PresentationClipRect::new(rect.x(), rect.y(), rect.width(), rect.height())
+            });
+            if let Some(existing) = presentation
+                .clips
+                .iter_mut()
+                .find(|clip| clip.scene_node_id == target.scene_node_id())
+            {
+                existing.presented_clip = Some(
+                    existing
+                        .presented_clip
+                        .and_then(|clip| intersect_clip(clip, presented))
+                        .unwrap_or(presented),
+                );
+                if let Some(canonical) = canonical {
+                    existing.clip = PresentationClip::Rect(
+                        existing
+                            .clip
+                            .rect()
+                            .and_then(|clip| intersect_clip(clip, canonical))
+                            .unwrap_or(canonical),
+                    );
+                }
+            } else {
+                presentation.clips.push(PresentationGroupClip::with_scene_node(
+                    target.scene_node_id(),
+                    target.root_surface_id(),
+                    canonical.map_or(PresentationClip::Unbounded, PresentationClip::Rect),
+                    Some(presented),
+                    None,
+                ));
+            }
+        }
+        presentation
+            .clips
+            .sort_unstable_by_key(|clip| clip.root_surface_id);
+        for (target, value) in opacities {
+            let value = value.clamp(0.0, 1.0);
+            if let Some(existing) = presentation
+                .opacities
+                .iter_mut()
+                .find(|opacity| opacity.scene_node_id == target.scene_node_id())
+            {
+                if let Some(opacity) = PresentationOpacity::new(existing.opacity.get() * value) {
+                    existing.opacity = opacity;
+                }
+            } else if let Some(opacity) = PresentationOpacity::new(value) {
+                presentation.opacities.push(PresentationGroupOpacity {
+                    scene_node_id: target.scene_node_id(),
+                    root_surface_id: target.root_surface_id(),
+                    opacity,
+                    transition: None,
+                });
+            }
+        }
+        presentation
+            .opacities
+            .sort_unstable_by_key(|opacity| opacity.root_surface_id);
+        presentation.transforms.extend(transforms);
+    }
+
+    fn workspace_overview_target_at(&self, x: f64, y: f64) -> OverviewTarget {
+        let Some(overview) = self.workspace_overview.as_ref() else {
+            return OverviewTarget::Background;
+        };
+        let geometry = self.workspace_overview_geometry(overview);
+        let bar = overview
+            .bar
+            .value(overview.curve, Self::workspace_overview_now());
+        for (index, space) in overview.spaces.iter().enumerate() {
+            let hit = if bar > 0.5 {
+                Some(geometry.card(index))
+            } else {
+                geometry.collapsed_label(index)
+            };
+            if hit.is_some_and(|rect| contains(rect, x, y)) {
+                return OverviewTarget::Workspace(space.workspace);
+            }
+        }
+        // Topmost first: the layout keeps stacking order out of the hit test,
+        // but laid-out windows never overlap.
+        self.workspace_overview_window_rects()
+            .into_iter()
+            .find(|(_, rect)| contains(*rect, x, y))
+            .map_or(OverviewTarget::Background, |(root, _)| {
+                OverviewTarget::Window(root)
+            })
+    }
+
+    fn workspace_overview_drag(&self) -> Option<(u32, f64, f64)> {
+        let overview = self.workspace_overview.as_ref()?;
+        if overview.exit.is_some() {
+            return None;
+        }
+        let (OverviewTarget::Window(root), (x, y)) = overview.pressed? else {
+            return None;
+        };
+        let dx = self.last_pointer_x - x;
+        let dy = self.last_pointer_y - y;
+        (dx.hypot(dy) >= DRAG_THRESHOLD).then_some((root, dx, dy))
+    }
+
+    pub(in crate::compositor) fn workspace_overview_dragged_root(&self) -> Option<u32> {
+        self.workspace_overview_drag().map(|(root, _, _)| root)
+    }
+
+    pub(in crate::compositor) fn workspace_overview_pointer_moved(&mut self) {
+        let Some(overview) = self.workspace_overview.as_ref() else {
+            return;
+        };
+        if overview.exit.is_some() {
+            return;
+        }
+        let (x, y) = (self.last_pointer_x, self.last_pointer_y);
+        let dragging = self.workspace_overview_drag().is_some();
+        let target = self.workspace_overview_target_at(x, y);
+        let geometry = self.workspace_overview_geometry(overview);
+        let local_y = y - geometry.usable.y;
+        let expanded = overview.bar.target > 0.5;
+        let expand = !overview.mode.is_application()
+            && (dragging
+                || local_y < BAR_COLLAPSED_HEIGHT
+                || (expanded && local_y < geometry.expanded_height + BAR_COLLAPSE_SLACK));
+        let highlight = match target {
+            OverviewTarget::Background => None,
+            OverviewTarget::Window(_) if dragging => None,
+            target => Some(target),
+        };
+        let now = Self::workspace_overview_now();
+        let overview = self.workspace_overview.as_mut().expect("overview checked above");
+        let curve = overview.curve;
+        let bar_changed = overview.bar.retarget(if expand { 1.0 } else { 0.0 }, curve, now);
+        if bar_changed {
+            overview.settle_frame_pending = true;
+        }
+        let highlight_changed = overview.highlight != highlight;
+        overview.highlight = highlight;
+        if bar_changed || dragging {
+            self.advance_render_generation(RenderGenerationCause::WorkspaceOverview);
+        }
+        if bar_changed || highlight_changed {
+            self.publish_workspace_overview();
+        }
     }
 
     pub(in crate::compositor) fn workspace_overview_key(
@@ -148,15 +948,96 @@ impl CompositorState {
         if !self.workspace_overview_active() || (!pressed && self.pressed_keys.contains(&key)) {
             return false;
         }
-        if pressed {
-            if !self.pressed_keys.contains(&key) {
-                self.workspace_overview_keys.insert(key);
+        if !pressed {
+            return true;
+        }
+        if !self.pressed_keys.contains(&key) {
+            self.workspace_overview_keys.insert(key);
+        }
+        if self
+            .workspace_overview
+            .as_ref()
+            .is_some_and(|overview| overview.exit.is_some())
+        {
+            return true;
+        }
+        match key {
+            KEY_ESC => {
+                self.dismiss_workspace_overview();
             }
-            if key == ESCAPE_KEY {
-                self.close_workspace_overview();
+            KEY_ENTER | KEY_KPENTER | KEY_SPACE => {
+                let exit = match self
+                    .workspace_overview
+                    .as_ref()
+                    .and_then(|overview| overview.highlight)
+                {
+                    Some(OverviewTarget::Window(root)) => OverviewExit::Window(root),
+                    Some(OverviewTarget::Workspace(workspace)) => OverviewExit::Workspace(workspace),
+                    _ => OverviewExit::Restore,
+                };
+                self.begin_workspace_overview_exit(exit);
             }
+            KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN => self.move_workspace_overview_selection(key),
+            _ => {}
         }
         true
+    }
+
+    fn move_workspace_overview_selection(&mut self, key: u32) {
+        let rects = self.workspace_overview_window_rects();
+        if rects.is_empty() {
+            return;
+        }
+        let center = |rect: PresentationRect| {
+            (
+                rect.x() + rect.width() / 2.0,
+                rect.y() + rect.height() / 2.0,
+            )
+        };
+        let current = match self
+            .workspace_overview
+            .as_ref()
+            .and_then(|overview| overview.highlight)
+        {
+            Some(OverviewTarget::Window(root)) => rects.iter().find(|(id, _)| *id == root).copied(),
+            _ => None,
+        };
+        let next = match current {
+            None => {
+                let focused = self.focused_root_surface_id();
+                rects
+                    .iter()
+                    .find(|(root, _)| Some(*root) == focused)
+                    .or_else(|| rects.first())
+                    .map(|(root, _)| *root)
+            }
+            Some((root, rect)) => {
+                let (cx, cy) = center(rect);
+                rects
+                    .iter()
+                    .filter(|(candidate, _)| *candidate != root)
+                    .filter_map(|(candidate, rect)| {
+                        let (x, y) = center(*rect);
+                        let (along, across) = match key {
+                            KEY_LEFT => (cx - x, (y - cy).abs()),
+                            KEY_RIGHT => (x - cx, (y - cy).abs()),
+                            KEY_UP => (cy - y, (x - cx).abs()),
+                            _ => (y - cy, (x - cx).abs()),
+                        };
+                        (along > 1.0).then_some((*candidate, along + 2.0 * across))
+                    })
+                    .min_by(|left, right| left.1.total_cmp(&right.1))
+                    .map(|(candidate, _)| candidate)
+                    .or(Some(root))
+            }
+        };
+        if let Some(overview) = self.workspace_overview.as_mut()
+            && let Some(root) = next
+            && overview.highlight != Some(OverviewTarget::Window(root))
+        {
+            overview.highlight = Some(OverviewTarget::Window(root));
+            self.publish_workspace_overview();
+        }
     }
 
     pub(in crate::compositor) fn workspace_overview_button(
@@ -175,7 +1056,12 @@ impl CompositorState {
         } else if !self.workspace_overview_buttons.remove(&button) {
             return true;
         }
-        if button != LEFT_BUTTON {
+        if button != LEFT_BUTTON
+            || self
+                .workspace_overview
+                .as_ref()
+                .is_some_and(|overview| overview.exit.is_some())
+        {
             return true;
         }
 
@@ -196,513 +1082,390 @@ impl CompositorState {
                 if let Some(window_id) = self.window_id_for_surface(root)
                     && self.move_window_family_to_workspace(window_id, workspace)
                 {
-                    self.refresh_workspace_overview_cards();
+                    self.refresh_workspace_overview_spaces();
                 }
             }
             (Some((start, _)), end) if start == end && !dragged => {
-                self.close_workspace_overview();
-                match end {
-                    OverviewTarget::Window(root) => {
-                        if self.workspace_manager.visible_special_workspace().is_some()
-                            && let Some(workspace) =
-                                self.regular_workspace_for_presentation_owner(root)
-                        {
-                            self.switch_workspace_leaving_special(workspace);
-                        }
-                        self.activate_root_window(root);
-                    }
-                    OverviewTarget::Workspace(workspace) => {
-                        self.switch_workspace_leaving_special(workspace);
-                    }
-                    OverviewTarget::Background => {}
-                }
+                let exit = match end {
+                    OverviewTarget::Window(root) => OverviewExit::Window(root),
+                    OverviewTarget::Workspace(workspace) => OverviewExit::Workspace(workspace),
+                    OverviewTarget::Background => OverviewExit::Restore,
+                };
+                self.begin_workspace_overview_exit(exit);
+                return true;
             }
             _ => {}
         }
         if dragged {
+            self.workspace_overview_pointer_moved();
             self.advance_render_generation(RenderGenerationCause::WorkspaceOverview);
         }
         true
     }
 
-    fn workspace_overview_drag(&self) -> Option<(u32, f64, f64)> {
-        let (OverviewTarget::Window(root), (x, y)) = self.workspace_overview.as_ref()?.pressed?
+    fn refresh_workspace_overview_spaces(&mut self) {
+        let Some((workspace, mode)) = self
+            .workspace_overview
+            .as_ref()
+            .map(|overview| (overview.workspace, overview.mode.clone()))
         else {
-            return None;
+            return;
         };
-        let dx = self.last_pointer_x - x;
-        let dy = self.last_pointer_y - y;
-        (dx.hypot(dy) >= 6.0).then_some((root, dx, dy))
-    }
-
-    pub(in crate::compositor) fn workspace_overview_dragged_root(&self) -> Option<u32> {
-        self.workspace_overview_drag().map(|(root, _, _)| root)
-    }
-
-    pub(in crate::compositor) fn workspace_overview_pointer_moved(&mut self) {
-        if self.workspace_overview.as_ref().is_some_and(|overview| {
-            matches!(overview.pressed, Some((OverviewTarget::Window(_), _)))
-        }) {
-            self.advance_render_generation(RenderGenerationCause::WorkspaceOverview);
+        let spaces = self.workspace_overview_spaces(workspace, &mode);
+        if let Some(overview) = self.workspace_overview.as_mut() {
+            overview.spaces = spaces;
         }
+        self.workspace_overview_changed();
     }
 
-    fn workspace_overview_target_at(&self, x: f64, y: f64) -> OverviewTarget {
-        let Some(overview) = self.workspace_overview.as_ref() else {
-            return OverviewTarget::Background;
-        };
-        let output = self.workspace_overview_area(overview);
-        let cards = overview_card_rects(output, overview.cards.len());
-        if let Some((index, _)) = cards
-            .iter()
-            .enumerate()
-            .find(|(_, rect)| contains(**rect, x, y))
-        {
-            return OverviewTarget::Workspace(overview.cards[index].0);
-        }
-        let targets = self.native_frame_presentation_targets(&self.renderable_surfaces);
-        self.workspace_overview_transforms(overview, &targets)
-            .into_iter()
-            .find(|transform| contains(transform.presented_rect, x, y))
-            .map_or(OverviewTarget::Background, |transform| {
-                OverviewTarget::Window(transform.root_surface_id)
-            })
-    }
-
-    fn workspace_overview_area(&self, overview: &WorkspaceOverview) -> OutputRect {
-        self.usable_output_geometry_for_location(WorkspaceLocation::Regular(overview.workspace))
-    }
-
-    fn workspace_overview_includes_window(&self, overview: &WorkspaceOverview, root: u32) -> bool {
-        let Some(window) = self
-            .window_id_for_surface(root)
-            .and_then(|id| self.window(id))
-        else {
-            return false;
-        };
-        if !window.is_workspace_managed() || window.state.is_minimized() {
-            return false;
-        }
-        let workspace = self.regular_workspace_for_presentation_owner(root);
-        match &overview.mode {
-            OverviewMode::Workspaces => workspace == Some(overview.workspace),
-            OverviewMode::Application {
-                app_id,
-                root: focused,
-            } => {
-                let output = workspace.and_then(|id| self.workspace_manager.workspace_output(id));
-                root == *focused
-                    || (workspace.is_some()
-                        && output == overview.output
-                        && app_id
-                            .as_ref()
-                            .is_some_and(|id| window.metadata.app_id.as_ref() == Some(id)))
-            }
-        }
-    }
-
-    pub(in crate::compositor) fn workspace_overview_live_preview_workspace(
-        &self,
-        surface: u32,
-    ) -> Option<WorkspaceId> {
-        let overview = self.workspace_overview.as_ref()?;
-        if self.session_lock.hides_content()
-            || !matches!(overview.mode, OverviewMode::Application { .. })
-        {
-            return None;
-        }
-        let root = self.presentation_owner_root_for_surface(surface);
-        self.workspace_overview_includes_window(overview, root)
-            .then_some(overview.workspace)
-    }
-
-    pub(in crate::compositor) fn workspace_overview_surface_is_visible(
-        &self,
-        surface: u32,
-    ) -> bool {
-        let Some(overview) = self.workspace_overview.as_ref() else {
-            return false;
-        };
-        let root = self.presentation_owner_root_for_surface(surface);
-        if self.window_id_for_surface(root).is_some() {
-            return self.workspace_overview_includes_window(overview, root)
-                || self
-                    .regular_workspace_for_presentation_owner(root)
-                    .is_some_and(|workspace| {
-                        self.workspace_manager.workspace_output(workspace) != overview.output
-                            && self.surface_is_visible_in_active_scene(surface)
-                    });
-        }
-        self.surface_is_visible_in_active_scene(surface)
-    }
-
-    pub(in crate::compositor) fn workspace_overview_card_surfaces(
-        &self,
-    ) -> impl Iterator<Item = RenderableSurface> + '_ {
-        self.workspace_overview.iter().flat_map(|overview| {
-            overview
-                .cards
-                .iter()
-                .zip(overview_card_rects(
-                    self.workspace_overview_area(overview),
-                    overview.cards.len(),
-                ))
-                .filter_map(|((workspace, card), rect)| {
-                    (self.workspace_manager.workspace_output(*workspace) == overview.output).then(
-                        || {
-                            let mut card = card.clone();
-                            card.placement = SurfacePlacement::absolute_root_at(
-                                rect.x().round() as i32,
-                                rect.y().round() as i32,
-                            );
-                            card.render_target_size = BufferSize::new(
-                                rect.width().round().max(1.0) as u32,
-                                rect.height().round().max(1.0) as u32,
-                            );
-                            card
-                        },
-                    )
-                })
-        })
-    }
-
-    pub(in crate::compositor) fn project_workspace_overview(
-        &self,
-        presentation: &mut PresentationSceneSample,
-        targets: &NativeFramePresentationTargets,
+    pub(in crate::compositor) fn add_workspace_overview_observer(
+        &mut self,
+        observer: astrea_overview_v1::AstreaOverviewV1,
     ) {
-        if !self.workspace_overview_on_presenting_output() {
-            return;
-        }
-        let Some(overview) = self.workspace_overview.as_ref() else {
-            return;
-        };
-        let mut transforms = self.workspace_overview_transforms(overview, targets);
-        if let Some((root, dx, dy)) = self.workspace_overview_drag()
-            && let Some(transform) = transforms
-                .iter_mut()
-                .find(|transform| transform.root_surface_id == root)
-        {
-            let rect = transform.presented_rect;
-            if let Some(translated) =
-                PresentationRect::new(rect.x() + dx, rect.y() + dy, rect.width(), rect.height())
-            {
-                transform.presented_rect = translated;
-            }
-        }
-        presentation.transforms.retain(|current| {
-            !transforms
-                .iter()
-                .any(|transform| transform.scene_node_id == current.scene_node_id)
-        });
-        for clip in &mut presentation.clips {
-            if let Some(transform) = transforms
-                .iter()
-                .find(|transform| transform.scene_node_id == clip.scene_node_id)
-            {
-                clip.presented_clip = clip
-                    .clip
-                    .rect()
-                    .and_then(|rect| transform.map_clip_rect(rect));
-                clip.transition = None;
-            }
-        }
-        presentation.transforms.extend(transforms);
+        self.send_workspace_overview_state(&observer);
+        self.workspace_overview_observers.push(observer);
     }
 
-    pub(in crate::compositor) fn workspace_overview_dim(
-        &self,
-        surfaces: &[RenderableSurface],
-        presentation: &PresentationSceneSample,
-    ) -> SpecialWorkspaceDim {
-        let Some(overview) = self.workspace_overview.as_ref() else {
-            return SpecialWorkspaceDim::default();
-        };
-        let anchor = surfaces.iter().find(|surface| {
-            let root = self.presentation_owner_root_for_surface(surface.surface_id);
-            presentation.transform_for_root(root).is_some()
-                || overview
-                    .cards
-                    .iter()
-                    .any(|(_, card)| card.surface_id == root)
-        });
-        SpecialWorkspaceDim::new(0.38, anchor.map(|surface| surface.surface_id))
-    }
-
-    fn workspace_overview_transforms(
-        &self,
-        overview: &WorkspaceOverview,
-        targets: &NativeFramePresentationTargets,
-    ) -> Vec<PresentationGroupTransform> {
-        let mut windows = targets
-            .windows()
-            .iter()
-            .copied()
-            .filter(|target| {
-                self.workspace_overview_includes_window(overview, target.root_surface_id())
-            })
-            .collect::<Vec<_>>();
-        windows.sort_by_key(|target| target.root_surface_id());
-        let output = self.workspace_overview_area(overview);
-        let cards = overview_card_rects(output, overview.cards.len());
-        let top = cards
-            .first()
-            .map_or(output.y, |rect| rect.y() + rect.height());
-        let margin = (output.width.min(output.height) * 0.035).clamp(3.0, 36.0);
-        let Some(area) = PresentationRect::new(
-            output.x + margin,
-            top + margin,
-            output.width - 2.0 * margin,
-            output.y + output.height - top - 2.0 * margin,
-        ) else {
-            return Vec::new();
-        };
-        let geometry = windows
-            .iter()
-            .map(|window| window.canonical_rect())
-            .collect::<Vec<_>>();
-        windows
-            .into_iter()
-            .zip(window_grid(area, &geometry))
-            .map(|(window, rect)| {
-                PresentationGroupTransform::with_scene_node(
-                    window.scene_node_id(),
-                    window.root_surface_id(),
-                    PresentationTransactionId::new(NonZeroU64::MAX),
-                    PresentationRevisionId::new(NonZeroU64::MAX),
-                    window.canonical_rect(),
-                    rect,
-                    false,
-                )
-            })
-            .collect()
-    }
-
-    fn create_workspace_overview_card(
+    pub(in crate::compositor) fn remove_workspace_overview_observer(
         &mut self,
-        workspace: WorkspaceId,
-        active: bool,
-    ) -> Option<RenderableSurface> {
-        let size = BufferSize::new(CARD_WIDTH, CARD_HEIGHT)?;
-        let buffer = self.workspace_overview_card_buffer(size, workspace, active)?;
-        let surface_id = self.allocate_surface_id();
-        self.ensure_surface_scene_node(surface_id);
-        Some(RenderableSurface {
-            surface_id,
-            x: 0,
-            y: 0,
-            width: size.width,
-            height: size.height,
-            placement: SurfacePlacement::absolute_root_at(0, 0),
-            render_backend: Default::default(),
-            render_placement: None,
-            visual_clip: None,
-            render_target_size: None,
-            content_uv_extent: None,
-            generation: self.render_generation,
-            commit_sequence: crate::compositor::surface::SurfaceCommitSequence::initial(),
-            buffer,
-            buffer_scale: 1,
-            buffer_transform: wl_output::Transform::Normal,
-            viewport_source: None,
-            viewport_destination: None,
-            #[cfg(not(test))]
-            opaque_region: Default::default(),
-            damage: crate::compositor::surface::RenderableSurfaceDamage::full(),
-        })
+        observer: &astrea_overview_v1::AstreaOverviewV1,
+    ) {
+        self.workspace_overview_observers
+            .retain(|current| current != observer);
     }
 
-    fn refresh_workspace_overview_cards(&mut self) {
-        let Some(mut overview) = self.workspace_overview.take() else {
+    fn publish_workspace_overview(&mut self) {
+        self.workspace_overview_observers
+            .retain(|observer| observer.is_alive());
+        if self.workspace_overview_observers.is_empty() {
+            return;
+        }
+        let observers = std::mem::take(&mut self.workspace_overview_observers);
+        for observer in &observers {
+            self.send_workspace_overview_state(observer);
+        }
+        self.workspace_overview_observers = observers;
+    }
+
+    fn send_workspace_overview_state(&self, observer: &astrea_overview_v1::AstreaOverviewV1) {
+        let Some(overview) = self
+            .workspace_overview
+            .as_ref()
+            .filter(|_| !self.session_lock.hides_content())
+        else {
+            observer.state(
+                astrea_overview_v1::Mode::None,
+                astrea_overview_v1::Phase::Hidden,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            observer.done();
             return;
         };
-        for (workspace, surface) in &mut overview.cards {
-            if let Some(buffer) = self.workspace_overview_card_buffer(
-                surface.buffer.size(),
-                *workspace,
-                *workspace == overview.workspace,
-            ) {
-                surface.buffer = buffer;
-            }
-        }
-        self.workspace_overview = Some(overview);
-    }
-
-    fn workspace_overview_card_buffer(
-        &mut self,
-        size: BufferSize,
-        workspace: WorkspaceId,
-        active: bool,
-    ) -> Option<CommittedSurfaceBuffer> {
-        let identity = self.buffer_ids.allocate()?;
-        let mut pixels = vec![0; (size.width * size.height) as usize];
-        let output = self.output_geometry_for_location(WorkspaceLocation::Regular(workspace));
-        let windows = self.window_stacking.iter().filter_map(|&id| {
-            let window = self.window(id)?;
-            if window.state.is_minimized()
-                || self.regular_workspace_for_presentation_owner(window.root_surface_id)
-                    != Some(workspace)
-            {
-                return None;
-            }
-            self.current_root_window_geometry(window.root_surface_id)
-        });
-        paint_workspace_card(
-            &mut pixels,
-            &self.decoration_theme,
-            workspace,
-            active,
-            output,
-            windows,
+        let now = Self::workspace_overview_now();
+        let geometry = self.workspace_overview_geometry(overview);
+        let origin = (geometry.output.x, geometry.output.y);
+        let local = |rect: PresentationRect| {
+            (
+                (rect.x() - origin.0).round() as i32,
+                (rect.y() - origin.1).round() as i32,
+                rect.width().round() as i32,
+                rect.height().round() as i32,
+            )
+        };
+        let closing = overview.exit.is_some();
+        observer.state(
+            if overview.mode.is_application() {
+                astrea_overview_v1::Mode::Application
+            } else {
+                astrea_overview_v1::Mode::Workspaces
+            },
+            if closing {
+                astrea_overview_v1::Phase::Closing
+            } else {
+                astrea_overview_v1::Phase::Opening
+            },
+            overview.open.remaining_ms(overview.curve, now),
+            geometry.output.x.round() as i32,
+            geometry.output.y.round() as i32,
+            geometry.output.width.round() as i32,
+            geometry.output.height.round() as i32,
         );
-        Some(CommittedSurfaceBuffer::shm_snapshot(identity, size, pixels))
+        let expanded = overview.bar.target > 0.5;
+        observer.bar(
+            u32::from(expanded),
+            overview.bar.remaining_ms(overview.curve, now),
+            geometry.bar_height(overview.bar.target).round() as i32,
+        );
+        for (index, space) in overview.spaces.iter().enumerate() {
+            let mut flags = astrea_overview_v1::SpaceFlags::empty();
+            if space.workspace == overview.workspace {
+                flags |= astrea_overview_v1::SpaceFlags::Active;
+            }
+            if overview.highlight == Some(OverviewTarget::Workspace(space.workspace)) {
+                flags |= astrea_overview_v1::SpaceFlags::Highlighted;
+            }
+            if space.new {
+                flags |= astrea_overview_v1::SpaceFlags::New;
+            }
+            let (x, y, width, height) = local(geometry.card(index));
+            observer.space(space.workspace.get(), x, y, width, height, flags);
+        }
+        if !closing {
+            let targets = self.workspace_overview_targets();
+            for (target, _, rect) in
+                self.workspace_overview_layout(overview, &geometry, &targets, overview.bar.target)
+            {
+                let root = target.root_surface_id();
+                let Some(window_id) = self.window_id_for_surface(root) else {
+                    continue;
+                };
+                let mut flags = astrea_overview_v1::WindowFlags::empty();
+                if overview.highlight == Some(OverviewTarget::Window(root)) {
+                    flags |= astrea_overview_v1::WindowFlags::Highlighted;
+                }
+                let (x, y, width, height) = local(rect);
+                observer.window(window_id.get().to_string(), x, y, width, height, flags);
+            }
+        }
+        observer.done();
     }
+}
+
+fn overview_transform(
+    target: PresentationWindowTarget,
+    presented: PresentationRect,
+) -> PresentationGroupTransform {
+    PresentationGroupTransform::with_scene_node(
+        target.scene_node_id(),
+        target.root_surface_id(),
+        PresentationTransactionId::new(NonZeroU64::MAX),
+        PresentationRevisionId::new(NonZeroU64::MAX),
+        target.canonical_rect(),
+        presented,
+        false,
+    )
+}
+
+fn lerp_rect(from: PresentationRect, to: PresentationRect, t: f64) -> PresentationRect {
+    let lerp = |a: f64, b: f64| a + (b - a) * t;
+    PresentationRect::new(
+        lerp(from.x(), to.x()),
+        lerp(from.y(), to.y()),
+        lerp(from.width(), to.width()).max(1.0),
+        lerp(from.height(), to.height()).max(1.0),
+    )
+    .unwrap_or(from)
+}
+
+/// Maps a presented rectangle back into the window's canonical space.
+fn inverse_map_rect(
+    transform: &PresentationGroupTransform,
+    rect: PresentationRect,
+) -> Option<PresentationRect> {
+    let canonical = transform.canonical_rect;
+    let presented = transform.presented_rect;
+    let sx = presented.width() / canonical.width();
+    let sy = presented.height() / canonical.height();
+    if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+        return None;
+    }
+    PresentationRect::new(
+        canonical.x() + (rect.x() - presented.x()) / sx,
+        canonical.y() + (rect.y() - presented.y()) / sy,
+        rect.width() / sx,
+        rect.height() / sy,
+    )
+}
+
+fn intersect_clip(left: PresentationClipRect, right: PresentationClipRect) -> Option<PresentationClipRect> {
+    let x1 = left.x().max(right.x());
+    let y1 = left.y().max(right.y());
+    let x2 = (left.x() + left.width()).min(right.x() + right.width());
+    let y2 = (left.y() + left.height()).min(right.y() + right.height());
+    PresentationClipRect::new(x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0))
 }
 
 fn contains(rect: PresentationRect, x: f64, y: f64) -> bool {
     x >= rect.x() && x < rect.x() + rect.width() && y >= rect.y() && y < rect.y() + rect.height()
 }
 
-fn overview_card_rects(output: OutputRect, count: usize) -> Vec<PresentationRect> {
+/// Lays windows out the way Mission Control does: they keep their relative
+/// positions (rows follow their vertical order, each row their horizontal
+/// order), keep their relative sizes and are never enlarged.
+fn spatial_layout(area: PresentationRect, windows: &[PresentationRect]) -> Vec<PresentationRect> {
+    let count = windows.len();
     if count == 0 {
         return Vec::new();
     }
-    let gap = (output.width / (count as f64 * 10.0)).clamp(1.0, 12.0);
-    let width = ((output.width - 2.0 * gap) / count as f64 - gap)
-        .min(f64::from(CARD_WIDTH))
-        .floor();
-    let height = (width * f64::from(CARD_HEIGHT) / f64::from(CARD_WIDTH))
-        .min(output.height * 0.2)
-        .floor();
-    let start = output.x + (output.width - (width + gap) * count as f64 + gap) / 2.0;
-    (0..count)
-        .filter_map(|index| {
-            PresentationRect::new(
-                (start + (width + gap) * index as f64).round(),
-                (output.y + gap).round(),
-                width,
-                height,
-            )
-        })
-        .collect()
-}
+    let gap = (area.width().min(area.height()) * 0.03).clamp(12.0, 32.0);
+    let center_y = |rect: &PresentationRect| rect.y() + rect.height() / 2.0;
+    let center_x = |rect: &PresentationRect| rect.x() + rect.width() / 2.0;
+    let mut vertical = (0..count).collect::<Vec<_>>();
+    vertical.sort_by(|&left, &right| {
+        center_y(&windows[left])
+            .total_cmp(&center_y(&windows[right]))
+            .then(center_x(&windows[left]).total_cmp(&center_x(&windows[right])))
+            .then(left.cmp(&right))
+    });
 
-fn window_grid(area: PresentationRect, windows: &[PresentationRect]) -> Vec<PresentationRect> {
-    if windows.is_empty() {
-        return Vec::new();
-    }
-    let count = windows.len();
-    // Choose the grid that gives the thumbnails the most total area.
-    let (columns, _) = (1..=count)
-        .map(|columns| {
-            let rows = count.div_ceil(columns);
-            let width = area.width() / columns as f64;
-            let height = area.height() / rows as f64;
-            let score = windows
-                .iter()
-                .map(|rect| {
-                    let scale = (width / rect.width()).min(height / rect.height()).min(1.0);
-                    rect.width() * rect.height() * scale * scale
-                })
-                .sum::<f64>();
-            (columns, score)
-        })
-        .max_by(|(_, left), (_, right)| left.total_cmp(right))
-        .unwrap_or((1, 0.0));
-    let width = area.width() / columns as f64;
-    let height = area.height() / count.div_ceil(columns) as f64;
-    windows
-        .iter()
-        .enumerate()
-        .filter_map(|(index, rect)| {
-            let row = index / columns;
-            let row_count = (count - row * columns).min(columns);
-            let x = area.x()
-                + (area.width() - width * row_count as f64) / 2.0
-                + width * (index % columns) as f64;
-            let y = area.y() + height * row as f64;
-            let scale = (0.89 * width / rect.width())
-                .min(0.89 * height / rect.height())
-                .min(1.0);
-            let fitted_width = rect.width() * scale;
-            let fitted_height = rect.height() * scale;
-            PresentationRect::new(
-                x + (width - fitted_width) / 2.0,
-                y + (height - fitted_height) / 2.0,
-                fitted_width,
-                fitted_height,
-            )
-        })
-        .collect()
-}
-
-fn paint_workspace_card(
-    pixels: &mut [u32],
-    theme: &DecorationThemeSnapshot,
-    workspace: WorkspaceId,
-    active: bool,
-    output: OutputRect,
-    windows: impl Iterator<Item = WindowGeometry>,
-) {
-    let width = CARD_WIDTH as usize;
-    let height = CARD_HEIGHT as usize;
-    for y in 0..height {
-        for x in 0..width {
-            let edge_x = x.min(width - x - 1);
-            let edge_y = y.min(height - y - 1);
-            let corner = (8usize.saturating_sub(edge_x), 8usize.saturating_sub(edge_y));
-            if corner.0 * corner.0 + corner.1 * corner.1 > 64 {
-                continue;
+    let mut best: Option<(f64, Vec<Vec<usize>>, f64)> = None;
+    for row_count in 1..=count {
+        for mut rows in [
+            balanced_rows(windows, &vertical, row_count),
+            clustered_rows(windows, &vertical, row_count),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for row in &mut rows {
+                row.sort_by(|&left, &right| {
+                    center_x(&windows[left])
+                        .total_cmp(&center_x(&windows[right]))
+                        .then(left.cmp(&right))
+                });
             }
-            pixels[y * width + x] = if edge_x.min(edge_y) < 2 {
-                if active { 0xff91_baff } else { 0xff58_6176 }
-            } else if y < height - 24 {
-                if active { 0xff34_5278 } else { 0xff2b_3447 }
-            } else {
-                0xff1a_2230
+            let Some(scale) = rows_scale(area, windows, &rows, gap) else {
+                continue;
             };
+            // Prefer fewer rows when the windows are equally large either way.
+            let score = scale * (1.0 - 0.02 * (row_count as f64 - 1.0));
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _, _)| score > *best_score + 1e-9)
+            {
+                best = Some((score, rows, scale));
+            }
         }
     }
-    let (left, top, preview_width, preview_height) = (11, 8, width - 22, height - 40);
-    let scale = (preview_width as f64 / output.width).min(preview_height as f64 / output.height);
-    let x_offset = left as f64 + (preview_width as f64 - output.width * scale) / 2.0;
-    let y_offset = top as f64 + (preview_height as f64 - output.height * scale) / 2.0;
-    for window in windows {
-        let x = |x: f64| {
-            (x_offset + (x - output.x) * scale)
-                .clamp(left as f64, (left + preview_width) as f64)
-                .round() as usize
-        };
-        let y = |y: f64| {
-            (y_offset + (y - output.y) * scale)
-                .clamp(top as f64, (top + preview_height) as f64)
-                .round() as usize
-        };
-        let x1 = x(f64::from(window.placement.local_x));
-        let x2 = x(f64::from(window.placement.local_x) + f64::from(window.width));
-        let y1 = y(f64::from(window.placement.local_y));
-        let y2 = y(f64::from(window.placement.local_y) + f64::from(window.height));
-        for row in y1..y2 {
-            let color = if row == y1 { 0xffb8_c9e2 } else { 0xff74_89a7 };
-            pixels[row * width + x1..row * width + x2].fill(color);
-        }
-    }
+    let Some((_, rows, scale)) = best else {
+        return windows.to_vec();
+    };
 
-    if let Some(title) = theme.rasterize_title(
-        &workspace.to_string(),
-        DecorationRect::new(0, 0, CARD_WIDTH - 16, 22),
-        [255; 4],
-        1.0,
-    ) {
-        let label_width = title.asset.width() as usize;
-        let left = (width - label_width) / 2;
-        for (index, rgba) in title.asset.rgba_premultiplied().chunks_exact(4).enumerate() {
-            let alpha = u32::from(rgba[3]);
-            let blend = |background: u32| alpha + (background * (255 - alpha) + 127) / 255;
-            let pixel = (height - 23 + index / label_width) * width + left + index % label_width;
-            pixels[pixel] = 0xff00_0000 | blend(0x1a) << 16 | blend(0x22) << 8 | blend(0x30);
+    let mut placed = vec![None; count];
+    let row_heights = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|&index| windows[index].height() * scale)
+                .fold(0.0, f64::max)
+        })
+        .collect::<Vec<_>>();
+    let content_height =
+        row_heights.iter().sum::<f64>() + gap * (rows.len() as f64 - 1.0);
+    let mut y = area.y() + (area.height() - content_height) / 2.0;
+    for (row, row_height) in rows.iter().zip(&row_heights) {
+        let row_width = row
+            .iter()
+            .map(|&index| windows[index].width() * scale)
+            .sum::<f64>()
+            + gap * (row.len() as f64 - 1.0);
+        let mut x = area.x() + (area.width() - row_width) / 2.0;
+        for &index in row {
+            let width = windows[index].width() * scale;
+            let height = windows[index].height() * scale;
+            placed[index] = PresentationRect::new(x, y + (row_height - height) / 2.0, width, height);
+            x += width + gap;
+        }
+        y += row_height + gap;
+    }
+    placed
+        .into_iter()
+        .zip(windows)
+        .map(|(rect, window)| rect.unwrap_or(*window))
+        .collect()
+}
+
+/// Splits the windows, in vertical order, into rows of about equal width.
+fn balanced_rows(
+    windows: &[PresentationRect],
+    vertical: &[usize],
+    row_count: usize,
+) -> Option<Vec<Vec<usize>>> {
+    let count = vertical.len();
+    let ideal = windows.iter().map(|rect| rect.width()).sum::<f64>() / row_count as f64;
+    let mut rows = vec![Vec::new()];
+    let mut width = 0.0;
+    for (position, &index) in vertical.iter().enumerate() {
+        let remaining_windows = count - position;
+        let remaining_rows = row_count - rows.len();
+        let row = rows.last_mut().expect("rows start non-empty");
+        if !row.is_empty()
+            && remaining_rows > 0
+            && (width + windows[index].width() / 2.0 > ideal || remaining_windows <= remaining_rows)
+        {
+            rows.push(vec![index]);
+            width = windows[index].width();
+        } else {
+            row.push(index);
+            width += windows[index].width();
         }
     }
+    (rows.len() == row_count).then_some(rows)
+}
+
+/// Splits the windows at the largest vertical gaps between their centres,
+/// so windows side by side on the desktop stay side by side.
+fn clustered_rows(
+    windows: &[PresentationRect],
+    vertical: &[usize],
+    row_count: usize,
+) -> Option<Vec<Vec<usize>>> {
+    if row_count < 2 {
+        return None;
+    }
+    let center_y = |index: usize| windows[index].y() + windows[index].height() / 2.0;
+    let mut gaps = vertical
+        .windows(2)
+        .enumerate()
+        .map(|(position, pair)| (position + 1, center_y(pair[1]) - center_y(pair[0])))
+        .filter(|(_, gap)| *gap > 1.0)
+        .collect::<Vec<_>>();
+    if gaps.len() < row_count - 1 {
+        return None;
+    }
+    gaps.sort_by(|left, right| right.1.total_cmp(&left.1).then(left.0.cmp(&right.0)));
+    let mut cuts = gaps[..row_count - 1]
+        .iter()
+        .map(|(position, _)| *position)
+        .collect::<Vec<_>>();
+    cuts.sort_unstable();
+    let mut rows = Vec::with_capacity(row_count);
+    let mut start = 0;
+    for cut in cuts.into_iter().chain([vertical.len()]) {
+        rows.push(vertical[start..cut].to_vec());
+        start = cut;
+    }
+    Some(rows)
+}
+
+fn rows_scale(
+    area: PresentationRect,
+    windows: &[PresentationRect],
+    rows: &[Vec<usize>],
+    gap: f64,
+) -> Option<f64> {
+    let scale_x = rows
+        .iter()
+        .map(|row| {
+            let width = row.iter().map(|&index| windows[index].width()).sum::<f64>();
+            (area.width() - gap * (row.len() as f64 - 1.0)) / width
+        })
+        .fold(f64::INFINITY, f64::min);
+    let heights = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|&index| windows[index].height())
+                .fold(0.0, f64::max)
+        })
+        .sum::<f64>();
+    let scale_y = (area.height() - gap * (rows.len() as f64 - 1.0)) / heights;
+    let scale = scale_x.min(scale_y).min(1.0);
+    (scale.is_finite() && scale > 0.0).then_some(scale)
 }
 
 #[cfg(test)]
@@ -743,40 +1506,67 @@ mod tests {
         state
     }
 
+    fn window_rect(state: &CompositorState, root: u32) -> PresentationRect {
+        state
+            .workspace_overview_window_rects()
+            .into_iter()
+            .find(|(id, _)| *id == root)
+            .unwrap()
+            .1
+    }
+
+    fn center(rect: PresentationRect) -> (f64, f64) {
+        (
+            rect.x() + rect.width() / 2.0,
+            rect.y() + rect.height() / 2.0,
+        )
+    }
+
+    fn finish_animation(state: &mut CompositorState) {
+        let overview = state.workspace_overview.as_mut().unwrap();
+        let settled = AnimationTime::from_nanos(0);
+        overview.open = OverviewMotion::at_rest(overview.open.target, settled);
+        overview.bar = OverviewMotion::at_rest(overview.bar.target, settled);
+        overview.settle_frame_pending = false;
+    }
+
+    fn card(state: &CompositorState, index: usize) -> PresentationRect {
+        let overview = state.workspace_overview.as_ref().unwrap();
+        state.workspace_overview_geometry(overview).card(index)
+    }
+
+    #[test]
+    fn workspace_overview_lists_occupied_desktops_and_one_new_desktop() {
+        let mut state = overview_fixture();
+        let second = state.window_id_for_surface(302).unwrap();
+        assert!(state.move_window_family_to_workspace(second, workspace(3)));
+        assert!(state.toggle_workspace_overview(false));
+        let spaces = &state.workspace_overview.as_ref().unwrap().spaces;
+        assert_eq!(
+            spaces
+                .iter()
+                .map(|space| (space.workspace.get(), space.new))
+                .collect::<Vec<_>>(),
+            [(1, false), (3, false), (2, true)]
+        );
+    }
+
     #[test]
     fn workspace_overview_drag_moves_window_family_and_keeps_overview_open() {
         let mut state = overview_fixture();
         let original = state.current_root_window_geometry(301).unwrap();
         assert!(state.toggle_workspace_overview(false));
-        let scene = state
-            .workspace_frame_presentation_scene_at(AnimationTime::from_nanos(0))
-            .unwrap();
-        let targets = state.native_frame_presentation_targets(&scene.surfaces);
-        let transforms = state
-            .workspace_overview_transforms(state.workspace_overview.as_ref().unwrap(), &targets);
-        let window = transforms
-            .iter()
-            .find(|transform| transform.root_surface_id == 301)
-            .unwrap()
-            .presented_rect;
-        let center = |rect: PresentationRect| {
-            (
-                rect.x() + rect.width() / 2.0,
-                rect.y() + rect.height() / 2.0,
-            )
-        };
-        let (x, y) = center(window);
+        finish_animation(&mut state);
+        let (x, y) = center(window_rect(&state, 301));
         state.send_pointer_motion(x, y);
         state.send_pointer_button(LEFT_BUTTON, true);
 
-        let overview = state.workspace_overview.as_ref().unwrap();
-        let cards = overview_card_rects(
-            state.workspace_overview_area(overview),
-            overview.cards.len(),
-        );
-        let (x, y) = center(cards[1]);
+        // Dragging expands the Spaces bar; the new desktop card is a target.
+        let (x, y) = center(card(&state, 1));
         state.send_pointer_motion(x, y);
         assert_eq!(state.workspace_overview_dragged_root(), Some(301));
+        assert_eq!(state.workspace_overview.as_ref().unwrap().bar.target, 1.0);
+        finish_animation(&mut state);
         state.send_pointer_button(LEFT_BUTTON, false);
 
         assert!(state.workspace_overview_active());
@@ -786,48 +1576,101 @@ mod tests {
             Some(workspace(2))
         );
         assert_eq!(state.current_root_window_geometry(301), Some(original));
+        let spaces = &state.workspace_overview.as_ref().unwrap().spaces;
+        assert_eq!(
+            spaces.iter().map(|space| space.new).collect::<Vec<_>>(),
+            [false, false, true]
+        );
     }
 
     #[test]
-    fn workspace_overview_card_click_switches_workspace() {
+    fn workspace_overview_card_click_zooms_into_the_desktop_then_ends() {
         let mut state = overview_fixture();
         assert!(state.toggle_workspace_overview(false));
-        let overview = state.workspace_overview.as_ref().unwrap();
-        let cards = overview_card_rects(
-            state.workspace_overview_area(overview),
-            overview.cards.len(),
-        );
-        state.send_pointer_motion(cards[1].x() + 5.0, cards[1].y() + 5.0);
+        finish_animation(&mut state);
+        let (x, y) = center(card(&state, 1));
+        // Reaching the bar expands it before the card can be clicked.
+        state.send_pointer_motion(x, 2.0);
+        finish_animation(&mut state);
+        state.send_pointer_motion(x, y);
         state.send_pointer_button(LEFT_BUTTON, true);
         state.send_pointer_button(LEFT_BUTTON, false);
         assert_eq!(state.active_workspace(), workspace(2));
+        assert!(state.workspace_presentation.transition().is_none());
+        let overview = state.workspace_overview.as_ref().unwrap();
+        assert_eq!(overview.exit, Some(OverviewExit::Workspace(workspace(2))));
+        assert_eq!(
+            state.workspace_overview_role(overview, 301),
+            Some(OverviewRole::Layout { fade: true })
+        );
+
+        finish_animation(&mut state);
+        assert!(state.tick_workspace_overview());
         assert!(!state.workspace_overview_active());
     }
 
     #[test]
-    fn workspace_overview_escape_discards_the_drag_and_consumes_releases() {
+    fn workspace_overview_escape_animates_closed_and_consumes_releases() {
         let mut state = overview_fixture();
         assert!(state.toggle_workspace_overview(false));
-        let scene = state
-            .workspace_frame_presentation_scene_at(AnimationTime::from_nanos(0))
-            .unwrap();
-        let targets = state.native_frame_presentation_targets(&scene.surfaces);
-        let transforms = state
-            .workspace_overview_transforms(state.workspace_overview.as_ref().unwrap(), &targets);
-        let window = transforms
-            .iter()
-            .find(|transform| transform.root_surface_id == 301)
-            .unwrap()
-            .presented_rect;
-        state.send_pointer_motion(window.x() + 10.0, window.y() + 10.0);
+        finish_animation(&mut state);
+        let rect = window_rect(&state, 301);
+        state.send_pointer_motion(rect.x() + 10.0, rect.y() + 10.0);
         state.send_pointer_button(LEFT_BUTTON, true);
-        assert!(state.workspace_overview_key(ESCAPE_KEY, true));
-        assert!(!state.workspace_overview_active());
-        assert!(state.workspace_overview_key(ESCAPE_KEY, false));
+        assert!(state.workspace_overview_key(KEY_ESC, true));
+        let overview = state.workspace_overview.as_ref().unwrap();
+        assert_eq!(overview.exit, Some(OverviewExit::Restore));
+        assert_eq!(overview.open.target, 0.0);
+        assert!(state.workspace_overview_key(KEY_ESC, false));
         assert!(state.workspace_overview_button(LEFT_BUTTON, false));
         assert_eq!(
             state.regular_workspace_for_presentation_owner(301),
             Some(workspace(1))
+        );
+        finish_animation(&mut state);
+        assert!(state.tick_workspace_overview());
+        assert!(!state.workspace_overview_active());
+    }
+
+    #[test]
+    fn workspace_overview_window_click_focuses_it() {
+        let mut state = overview_fixture();
+        assert!(state.toggle_workspace_overview(false));
+        finish_animation(&mut state);
+        let (x, y) = center(window_rect(&state, 302));
+        state.send_pointer_motion(x, y);
+        assert_eq!(
+            state.workspace_overview.as_ref().unwrap().highlight,
+            Some(OverviewTarget::Window(302))
+        );
+        state.send_pointer_button(LEFT_BUTTON, true);
+        state.send_pointer_button(LEFT_BUTTON, false);
+        assert_eq!(
+            state.workspace_overview.as_ref().unwrap().exit,
+            Some(OverviewExit::Window(302))
+        );
+    }
+
+    #[test]
+    fn workspace_overview_arrow_keys_select_windows_spatially() {
+        let mut state = overview_fixture();
+        state.focused_window_id = state.window_id_for_surface(301);
+        assert!(state.toggle_workspace_overview(false));
+        finish_animation(&mut state);
+        let left = window_rect(&state, 301);
+        let right = window_rect(&state, 302);
+        let (first, second) = if left.x() < right.x() { (301, 302) } else { (302, 301) };
+        state.workspace_overview_key(KEY_RIGHT, true);
+        state.workspace_overview_key(KEY_RIGHT, false);
+        assert_eq!(
+            state.workspace_overview.as_ref().unwrap().highlight,
+            Some(OverviewTarget::Window(301))
+        );
+        state.workspace_overview.as_mut().unwrap().highlight = Some(OverviewTarget::Window(first));
+        state.workspace_overview_key(KEY_RIGHT, true);
+        assert_eq!(
+            state.workspace_overview.as_ref().unwrap().highlight,
+            Some(OverviewTarget::Window(second))
         );
     }
 
@@ -889,16 +1732,40 @@ mod tests {
     }
 
     #[test]
-    fn workspace_overview_grid_preserves_aspect_ratio_and_separates_windows() {
-        let area = PresentationRect::new(-1200.0, 180.0, 1100.0, 600.0).unwrap();
-        let wide = PresentationRect::new(0.0, 0.0, 1000.0, 500.0).unwrap();
-        let tall = PresentationRect::new(0.0, 0.0, 400.0, 800.0).unwrap();
-        let cells = window_grid(area, &[wide, tall]);
-        assert_eq!(cells.len(), 2);
-        assert!((cells[0].width() / cells[0].height() - 2.0).abs() < 0.01);
-        assert!((cells[1].width() / cells[1].height() - 0.5).abs() < 0.01);
-        assert!(cells[0].x() >= area.x());
-        assert!(cells[0].x() + cells[0].width() <= cells[1].x());
-        assert!(cells[1].x() + cells[1].width() <= area.x() + area.width());
+    fn spatial_layout_keeps_relative_positions_and_never_enlarges() {
+        let area = PresentationRect::new(0.0, 100.0, 1400.0, 700.0).unwrap();
+        let left = PresentationRect::new(0.0, 0.0, 600.0, 400.0).unwrap();
+        let right = PresentationRect::new(800.0, 0.0, 600.0, 400.0).unwrap();
+        let below = PresentationRect::new(300.0, 500.0, 500.0, 300.0).unwrap();
+        let placed = spatial_layout(area, &[right, left, below]);
+        assert_eq!(placed.len(), 3);
+        assert!(placed[1].x() + placed[1].width() <= placed[0].x());
+        assert!(placed[0].y() + placed[0].height() <= placed[2].y());
+        for (placed, window) in placed.iter().zip([right, left, below]) {
+            assert!(placed.width() <= window.width() + 1e-6);
+            assert!((placed.width() / placed.height() - window.width() / window.height()).abs() < 1e-6);
+            assert!(placed.x() >= area.x() - 1e-6);
+            assert!(placed.x() + placed.width() <= area.x() + area.width() + 1e-6);
+            assert!(placed.y() >= area.y() - 1e-6);
+            assert!(placed.y() + placed.height() <= area.y() + area.height() + 1e-6);
+        }
+    }
+
+    #[test]
+    fn spatial_layout_separates_identical_maximized_windows() {
+        let area = PresentationRect::new(0.0, 0.0, 1400.0, 800.0).unwrap();
+        let maximized = PresentationRect::new(0.0, 0.0, 1440.0, 900.0).unwrap();
+        let placed = spatial_layout(area, &[maximized; 4]);
+        for (index, rect) in placed.iter().enumerate() {
+            for other in &placed[index + 1..] {
+                let overlap_x = rect.x() < other.x() + other.width() && other.x() < rect.x() + rect.width();
+                let overlap_y =
+                    rect.y() < other.y() + other.height() && other.y() < rect.y() + rect.height();
+                assert!(!(overlap_x && overlap_y));
+            }
+        }
+        // Four equal windows arrange as a 2 × 2 grid.
+        assert!((placed[0].y() - placed[1].y()).abs() < 1e-6);
+        assert!(placed[2].y() > placed[0].y());
     }
 }

@@ -578,6 +578,7 @@ pub(crate) const ASTREA_SCREEN_CAPTURE_MANAGER_V1: u32 = 3;
 pub(crate) const ZWLR_SCREENCOPY_MANAGER_V1: u32 = 3;
 pub(crate) const ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1: u32 = 3;
 pub(crate) const ASTREA_SHELL_CONTROL_MANAGER_V1: u32 = 1;
+pub(crate) const ASTREA_OVERVIEW_MANAGER_V1: u32 = 1;
 pub(crate) const ASTREA_EFFECTS_MANAGER_V1: u32 = 1;
 pub(crate) const ASTREA_BACKGROUND_EFFECT_COVERAGE_MANAGER_V1: u32 = 1;
 pub(crate) const ASTREA_TOPLEVEL_MANAGER_V1: u32 = 5;
@@ -667,6 +668,7 @@ pub(crate) const ALL_GLOBALS: &[GlobalAdvertisement] = &[
         "astrea_shell_control_manager_v1",
         ASTREA_SHELL_CONTROL_MANAGER_V1,
     ),
+    GlobalAdvertisement::new("astrea_overview_manager_v1", ASTREA_OVERVIEW_MANAGER_V1),
     GlobalAdvertisement::new("astrea_effects_manager_v1", ASTREA_EFFECTS_MANAGER_V1),
     GlobalAdvertisement::new(
         "astrea_background_effect_coverage_manager_v1",

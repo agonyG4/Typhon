@@ -451,7 +451,6 @@ impl crate::compositor::CompositorState {
             .map(|(_, surface)| surface)
             .collect::<Vec<_>>();
         if overview {
-            surfaces.extend(self.workspace_overview_card_surfaces());
             if let Some(root) = self.workspace_overview_dragged_root() {
                 // Paint the dragged window above workspace cards.
                 surfaces.sort_by_key(|surface| {

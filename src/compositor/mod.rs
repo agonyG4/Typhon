@@ -884,6 +884,8 @@ pub struct CompositorState {
     workspace_overview: Option<state::workspace_overview::WorkspaceOverview>,
     workspace_overview_keys: HashSet<u32>,
     workspace_overview_buttons: HashSet<u32>,
+    workspace_overview_observers:
+        Vec<crate::astrea_overview::server::astrea_overview_v1::AstreaOverviewV1>,
     pub(in crate::compositor) desktop_reveal: Option<state::desktop_reveal::DesktopReveal>,
     pub(in crate::compositor) applied_override_redirect_stack: Option<(XwaylandGeneration, u64)>,
     xwayland_scene_batch: XwaylandSceneBatchState,

@@ -678,33 +678,28 @@ fn resolved_native_frame_scene_carries_workspace_presentation_sample() {
 }
 
 #[test]
-fn workspace_overview_frame_composes_cards_and_dismisses_on_escape() {
+fn workspace_overview_frame_has_no_compositor_chrome_and_blocks_scanout() {
     let socket_name = format!("typhon-workspace-overview-{}", process::id());
     let mut server = OwnCompositorServer::bind_cpu_composition(&socket_name).unwrap();
     assert!(server.set_output_size(1440, 900));
 
     assert!(server.toggle_workspace_overview(false));
     let frame = ResolvedNativeFrameScene::from_server(&server);
-    assert_eq!(frame.surface_ids().count(), 10);
-    assert!(frame.special_workspace_dim.is_active());
+    // The shell draws the overview chrome; Typhon adds no surfaces or dim.
+    assert_eq!(frame.surface_ids().count(), 0);
+    assert!(!frame.special_workspace_dim.is_active());
     assert!(frame.presentation_snapshot.presented_windows.is_empty());
     assert!(
         server.direct_scanout_scene_blockers().reasons().contains(
             &oblivion_one::compositor::DirectScanoutSceneRejection::WorkspaceOverview,
         )
     );
-    let mut renderer = NativeFrameRenderer::default();
-    let input = NativeInputState::new(1440, 900);
-    let pixels = renderer.render_server_frame(
-        1440, 900, &frame, &server, &input, NativeCursorRenderMode::Hardware,
-    ).pixels;
-    assert!(pixels.iter().any(|pixel| pixel & 0x00ff_ffff == 0x0091_baff));
     drop(frame);
 
     server.send_keyboard_key(1, true);
     server.send_keyboard_key(1, false);
-    assert!(!server.workspace_overview_active());
-    assert_eq!(ResolvedNativeFrameScene::from_server(&server).surface_ids().count(), 0);
+    // Escape animates the overview closed; it ends once the animation settles.
+    assert!(server.workspace_overview_active());
 }
 
 #[test]

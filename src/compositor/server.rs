@@ -2045,16 +2045,19 @@ impl OwnCompositorServer {
         &self,
         presentation: &mut PresentationSceneSample,
         targets: &NativeFramePresentationTargets,
+        at: AnimationTime,
     ) {
-        self.state.project_workspace_overview(presentation, targets);
+        self.state.project_workspace_overview(presentation, targets, at);
     }
 
-    pub fn workspace_overview_dim(
-        &self,
-        surfaces: &[RenderableSurface],
-        presentation: &PresentationSceneSample,
-    ) -> crate::compositor::SpecialWorkspaceDim {
-        self.state.workspace_overview_dim(surfaces, presentation)
+    /// Advances the overview animation; true while it needs repaints.
+    pub fn tick_workspace_overview(&mut self) -> bool {
+        if self.state.workspace_overview.is_none() {
+            return false;
+        }
+        let animating = self.state.tick_workspace_overview();
+        let _ = self.flush_wayland_clients();
+        animating
     }
 
     /// Show Desktop: slides the active workspace's windows to the screen

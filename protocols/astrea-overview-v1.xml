@@ -1,0 +1,126 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="astrea_overview_v1">
+  <copyright>
+    Copyright 2026 Astrea
+  </copyright>
+
+  <description summary="workspace overview (Mission Control) shell integration">
+    The compositor owns the overview: it moves and scales the live windows,
+    animates them and handles all pointer and keyboard input while the
+    overview is shown. A shell client draws the chrome around them (backdrop,
+    Spaces bar labels and card backgrounds, highlight and window titles) from
+    the geometry published here.
+
+    All rectangles are in logical pixels, relative to the top-left corner of
+    the output the overview is shown on.
+  </description>
+
+  <interface name="astrea_overview_manager_v1" version="1">
+    <enum name="error">
+      <entry name="unauthorized" value="0"/>
+    </enum>
+
+    <request name="get_overview">
+      <description summary="observe the overview">
+        Creates an overview object. The current state is sent immediately,
+        followed by done.
+      </description>
+      <arg name="id" type="new_id" interface="astrea_overview_v1"/>
+    </request>
+
+    <request name="destroy" type="destructor"/>
+  </interface>
+
+  <interface name="astrea_overview_v1" version="1">
+    <enum name="mode">
+      <entry name="none" value="0"/>
+      <entry name="workspaces" value="1" summary="Mission Control"/>
+      <entry name="application" value="2" summary="App Exposé"/>
+    </enum>
+
+    <enum name="phase">
+      <entry name="hidden" value="0"/>
+      <entry name="opening" value="1" summary="entering, or shown"/>
+      <entry name="closing" value="2"/>
+    </enum>
+
+    <enum name="space_flags" bitfield="true">
+      <entry name="active" value="1" summary="the workspace the overview was opened from"/>
+      <entry name="highlighted" value="2" summary="under the pointer or the drop target"/>
+      <entry name="new" value="4" summary="an empty workspace offered as a new desktop"/>
+    </enum>
+
+    <enum name="window_flags" bitfield="true">
+      <entry name="highlighted" value="1" summary="under the pointer or keyboard selection"/>
+    </enum>
+
+    <request name="toggle">
+      <description summary="open or close the overview">
+        Opens the overview in the given mode on the focused output, or closes
+        it when that mode is already shown. Mode none closes it.
+      </description>
+      <arg name="mode" type="uint" enum="mode"/>
+    </request>
+
+    <request name="destroy" type="destructor"/>
+
+    <event name="state">
+      <description summary="overview phase">
+        duration_ms is the length of the transition the compositor runs for
+        this phase change; a shell should fade its chrome over the same time.
+        The output rectangle is in global logical coordinates.
+      </description>
+      <arg name="mode" type="uint" enum="mode"/>
+      <arg name="phase" type="uint" enum="phase"/>
+      <arg name="duration_ms" type="uint"/>
+      <arg name="output_x" type="int"/>
+      <arg name="output_y" type="int"/>
+      <arg name="output_width" type="int"/>
+      <arg name="output_height" type="int"/>
+    </event>
+
+    <event name="bar">
+      <description summary="Spaces bar state">
+        The bar is collapsed (labels only) until the pointer reaches it or a
+        window is dragged; expanded shows the desktop thumbnails. height is the
+        bar height for the current state.
+      </description>
+      <arg name="expanded" type="uint"/>
+      <arg name="duration_ms" type="uint"/>
+      <arg name="height" type="int"/>
+    </event>
+
+    <event name="space">
+      <description summary="one Spaces bar card">
+        The rectangle is the expanded thumbnail; label it below. workspace is
+        the Typhon workspace number (ext-workspace id typhon.workspace.N).
+      </description>
+      <arg name="workspace" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="flags" type="uint" enum="space_flags"/>
+    </event>
+
+    <event name="window">
+      <description summary="one overview window">
+        The settled rectangle of a window in the overview layout. identifier
+        matches the astrea_toplevel_v1 identifier event.
+      </description>
+      <arg name="identifier" type="string"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="flags" type="uint" enum="window_flags"/>
+    </event>
+
+    <event name="done">
+      <description summary="end of a state batch">
+        Replaces the previous space and window lists with those sent since the
+        last done.
+      </description>
+    </event>
+  </interface>
+</protocol>

@@ -120,7 +120,7 @@ pub(super) fn resolve_window_exit_frame_parts<'a>(
         sample_time_source,
         &targets,
     );
-    server.project_workspace_overview(&mut presentation, &targets);
+    server.project_workspace_overview(&mut presentation, &targets, at);
     let projection = freeze_pending_projection(&mut presentation, &pending);
     let mut decorations = server
         .native_decoration_render_instances_for_scale(canonical_surfaces.as_ref(), 1.0)
