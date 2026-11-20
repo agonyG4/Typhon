@@ -297,14 +297,11 @@ impl CompositorState {
             .animation_control
             .configuration()
             .speed_for(AnimationSlot::SpecialWorkspace);
-        let curve = if self.special_workspace_effect() == AnimationEffect::SpecialSwipe {
-            crate::animation_control::scale_curve(
-                crate::animation_control::SNAPPY_SPECIAL_WORKSPACE_CURVE,
-                speed,
-            )
-        } else {
-            special_workspace_curve(speed)
-        };
+        // Drop and Swipe differ in direction and fade only. Both ride the
+        // desktop spring: it starts from rest, while an ease-out over a full
+        // output width covered 97% of the travel in the first half and read
+        // as a cut.
+        let curve = special_workspace_curve(speed);
         self.special_workspace_presentation
             .begin_for_outcome(outcome, sampled_at, curve);
     }
@@ -596,7 +593,10 @@ mod tests {
 
     #[test]
     fn easing_retarget_restarts_the_curve_without_carrying_velocity() {
-        let curve = crate::animation_control::SNAPPY_SPECIAL_WORKSPACE_CURVE;
+        let curve = AnimationCurve::easing(
+            std::time::Duration::from_millis(350),
+            crate::presentation_animation::EasingCurve::EaseOutExpo,
+        );
         let mut presentation = SpecialWorkspacePresentationState::default();
         let id = crate::wm::SpecialWorkspaceId::DEFAULT;
         presentation.begin_for_outcome(
@@ -629,6 +629,33 @@ mod tests {
             previous = presence;
         }
         assert_eq!(previous, 0.0);
+    }
+
+    #[test]
+    fn swipe_starts_from_rest_and_travels_through_its_whole_duration() {
+        let mut state = CompositorState::new(None);
+        let mut configuration = crate::animation_control::AnimationConfiguration::default();
+        configuration.overrides.insert(
+            crate::animation_control::AnimationSlot::SpecialWorkspace,
+            crate::animation_control::AnimationEffect::SpecialSwipe,
+        );
+        state
+            .set_animation_configuration(configuration)
+            .expect("enable swipe");
+        let id = crate::wm::SpecialWorkspaceId::DEFAULT;
+        state.begin_special_workspace_presentation(
+            crate::wm::SpecialWorkspaceToggleOutcome::Opened { id },
+            at_ms(0),
+        );
+        let presentation = &state.special_workspace_presentation;
+
+        // One 165 Hz frame moves a full-width swipe a few pixels, not a fifth
+        // of the screen.
+        assert!(presence(presentation, id, 6) < 0.02);
+        // Still visibly travelling past the midpoint of its settle time.
+        let middle = presence(presentation, id, 150);
+        assert!((0.5..0.95).contains(&middle), "presence at 150 ms: {middle}");
+        assert!(presence(presentation, id, 300) > 0.9);
     }
 
     fn enable_special_slide(state: &mut CompositorState) {
