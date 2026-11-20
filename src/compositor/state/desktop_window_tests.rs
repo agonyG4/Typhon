@@ -4049,3 +4049,55 @@ fn rounded_window_corners_apply_only_in_normal_mode() {
     state.window_corner_radius = 0.0;
     assert!(state.window_corner_masks(&surfaces).is_empty());
 }
+
+#[test]
+fn x11_client_resize_requests_apply_immediately_while_policy_changes_animate() {
+    let mut state = CompositorState::new(None);
+    super::window_open_animation_tests::set_window_open_preset(
+        &mut state,
+        crate::animation_control::AnimationPreset::Astrea,
+    );
+    let generation = XwaylandGeneration::new(NonZeroU64::new(1).unwrap());
+    let snapshot = x11_snapshot(generation, 117, 68);
+    let id = insert_x11(&mut state, snapshot.clone());
+    let placement = state.surface_placement(snapshot.surface_id);
+    state.append_renderable_surface(x11_shm_surface(
+        snapshot.surface_id,
+        snapshot.geometry.width,
+        snapshot.geometry.height,
+        placement,
+    ));
+    state
+        .surface_presentation_generations
+        .insert(snapshot.surface_id, 1);
+    state.rebuild_active_scene_view();
+    state.presentation_animator.set_enabled(true);
+    let scene_node_id = state
+        .scene_node_id_for_window_group(id)
+        .expect("window group node");
+
+    let mut grown = snapshot.geometry;
+    grown.width += 200;
+    grown.height += 120;
+    assert!(state.set_x11_geometry_from_source(
+        snapshot.handle,
+        grown,
+        X11GeometryAuthoritySource::ClientConfigureRequest,
+    ));
+    assert!(
+        !state
+            .presentation_animator
+            .has_geometry_track(scene_node_id),
+        "a client resizing itself is shown at its new size at once"
+    );
+
+    let mut shrunk = grown;
+    shrunk.width -= 100;
+    assert!(state.set_x11_geometry(snapshot.handle, shrunk));
+    assert!(
+        state
+            .presentation_animator
+            .has_geometry_track(scene_node_id),
+        "a size the compositor chooses still animates"
+    );
+}

@@ -1257,7 +1257,10 @@ impl CompositorState {
             );
         }
         let visual_changed = normal_managed && !resize_active && previous_visual != Some(frame);
-        let animation_kind = if visual_changed {
+        // A client that moves or resizes itself has already drawn for the new
+        // geometry; like KWin and macOS, show it at once instead of animating.
+        let client_requested = source == X11GeometryAuthoritySource::ClientConfigureRequest;
+        let animation_kind = if visual_changed && !client_requested {
             previous_visual.map(|previous| {
                 if previous.width != frame.width || previous.height != frame.height {
                     PresentationAnimationKind::ProgrammaticResize
