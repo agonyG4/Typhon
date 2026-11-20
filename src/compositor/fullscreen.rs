@@ -15,6 +15,7 @@ impl FullscreenCompositionMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FullscreenAboveFullscreenReason {
     SpecialWorkspaceApplication,
+    FocusedApplication,
     ApplicationNotification,
     ApplicationOverlay,
     ApplicationAbove,
@@ -37,6 +38,7 @@ impl FullscreenAboveFullscreenReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SpecialWorkspaceApplication => "special_workspace_application",
+            Self::FocusedApplication => "focused_application",
             Self::ApplicationNotification => "application_notification",
             Self::ApplicationOverlay => "application_overlay",
             Self::ApplicationAbove => "application_above",

@@ -64,6 +64,12 @@ impl CompositorState {
             return;
         }
         let desktop_window_changed = old_window_id != new_window_id;
+        let fullscreen_owner = self
+            .fullscreen_presentation
+            .filter(|_| desktop_window_changed)
+            .map(|owner| owner.owner_root_surface_id);
+        let old_foreground_app =
+            fullscreen_owner.and_then(|owner| self.focused_application_over_fullscreen(owner));
         let changed = !self
             .focused_surface
             .as_ref()
@@ -109,6 +115,11 @@ impl CompositorState {
             if let Some(window_id) = self.focused_window_id {
                 self.mark_astrea_toplevel_dirty(window_id);
             }
+        }
+        if fullscreen_owner.is_some_and(|owner| {
+            self.focused_application_over_fullscreen(owner) != old_foreground_app
+        }) {
+            self.restack_for_window_raise_change();
         }
         self.ensure_keyboard_focus(&surface);
         crate::xwayland::trace::emit("focus_wayland_keyboard", || {

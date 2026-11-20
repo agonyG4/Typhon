@@ -335,7 +335,10 @@ impl CompositorState {
             && geometry.placement.root_mode == RootPlacementMode::Absolute
             && geometry.placement.local_x == 0
             && geometry.placement.local_y == 0;
-        let overlays_visible = self.visible_fullscreen_overlay_count() > 0;
+        let overlays_visible = self.visible_fullscreen_overlay_count() > 0
+            || self
+                .focused_application_over_fullscreen(owner.owner_root_surface_id)
+                .is_some();
         let root = self
             .active_scene_surfaces()
             .iter()
@@ -780,6 +783,17 @@ impl CompositorState {
             .window(window_id)
             .map(|window| window.stack_layer)
             .unwrap_or(DesktopStackLayer::Normal);
+        if matches!(
+            stack_layer,
+            DesktopStackLayer::Normal | DesktopStackLayer::Popup
+        ) && self
+            .focused_application_over_fullscreen(owner_root_surface_id)
+            .is_some_and(|app| self.root_belongs_to_fullscreen_owner_family(app, root_surface_id))
+        {
+            return FullscreenRootClassification::AllowedAboveFullscreen(
+                FullscreenAboveFullscreenReason::FocusedApplication,
+            );
+        }
         match stack_layer {
             DesktopStackLayer::Notification => {
                 FullscreenRootClassification::AllowedAboveFullscreen(
@@ -799,6 +813,24 @@ impl CompositorState {
                 FullscreenCulledRootReason::RegularApplication,
             ),
         }
+    }
+
+    pub(in crate::compositor) fn focused_application_over_fullscreen(
+        &self,
+        owner_root_surface_id: u32,
+    ) -> Option<u32> {
+        let focused_window_id = self.canonical_scene_owner_window_id(self.focused_window_id?)?;
+        let focused = self.window(focused_window_id)?;
+        let fullscreen = self.window(self.window_id_for_surface(owner_root_surface_id)?)?;
+        let workspace = focused.management?.regular_workspace()?;
+        (focused.stack_layer == DesktopStackLayer::Normal
+            && fullscreen.management?.regular_workspace() == Some(workspace)
+            && !self.root_belongs_to_fullscreen_owner_family(
+                owner_root_surface_id,
+                focused.root_surface_id,
+            )
+            && self.window_is_visible_in_active_scene(focused_window_id))
+        .then_some(focused.root_surface_id)
     }
 
     pub(in crate::compositor) fn root_belongs_to_fullscreen_owner_family(

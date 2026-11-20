@@ -1119,6 +1119,40 @@ fn fullscreen_presentation_ignores_restacked_application_and_top_shell() {
 }
 
 #[test]
+fn focused_application_is_presented_above_existing_fullscreen_owner() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+    let (_, surfaces) = create_three_buffered_toplevels_then_toggle_mode(
+        &socket_path,
+        &commands,
+        ServerCommand::ToggleFullscreenFocused,
+        false,
+    )
+    .unwrap();
+    let app = surfaces[1];
+    let fullscreen = surfaces[2];
+
+    focus_root_window(&commands, app);
+    assert_eq!(capture_focused_surface_id(&commands), Some(app));
+    let presented = capture_native_frame_surface_ids(&commands);
+    assert!(
+        presented.iter().position(|&id| id == app).unwrap()
+            > presented.iter().position(|&id| id == fullscreen).unwrap()
+    );
+
+    focus_root_window(&commands, fullscreen);
+    let presented = capture_native_frame_surface_ids(&commands);
+    assert_eq!(presented.last(), Some(&fullscreen));
+    assert_eq!(
+        capture_fullscreen_render_plan_metrics(&commands).owner_root_surface_id,
+        Some(fullscreen)
+    );
+    let _server = stop_controllable_test_server(commands, server_thread);
+}
+
+#[test]
 fn fullscreen_client_request_uses_absolute_output_origin() {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind(&socket_name).unwrap();
