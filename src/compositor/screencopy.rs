@@ -15,6 +15,7 @@ use wayland_server::{
 };
 
 use super::dmabuf::DmabufBufferData;
+use super::gpu_protocol_capabilities::GpuGlobal;
 use super::output::OutputSize;
 use super::presentation::{PresentationClock, PresentationTimestamp};
 use super::shm::ShmBufferData;
@@ -512,8 +513,12 @@ impl CompositorState {
             width * XRGB8888_BYTES_PER_PIXEL,
         );
         if frame.version() >= FRAME_BUFFER_DONE_SINCE {
-            // DMA-BUF copies are blitted from the composited display frame.
-            frame.linux_dmabuf(DRM_FORMAT_XRGB8888, width, height);
+            if self
+                .gpu_protocol_capabilities
+                .global_enabled(GpuGlobal::LinuxDmabuf)
+            {
+                frame.linux_dmabuf(DRM_FORMAT_XRGB8888, width, height);
+            }
             frame.buffer_done();
         }
     }

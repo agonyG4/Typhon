@@ -15,6 +15,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 #[derive(Default)]
 struct ScreencopyTestState {
     buffers: Vec<(bool, u32, u32, u32)>,
+    dmabuf_advertised: bool,
     buffer_done: bool,
     failed: bool,
     ready: bool,
@@ -65,6 +66,9 @@ impl Dispatch<client_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for Screenc
                 height,
                 stride,
             )),
+            client_screencopy_frame_v1::Event::LinuxDmabuf { .. } => {
+                state.dmabuf_advertised = true;
+            }
             client_screencopy_frame_v1::Event::BufferDone => state.buffer_done = true,
             client_screencopy_frame_v1::Event::Failed => state.failed = true,
             client_screencopy_frame_v1::Event::Ready { .. } => state.ready = true,
@@ -179,6 +183,7 @@ fn screencopy_output_frame_advertises_xrgb_buffer_then_buffer_done() {
 
     drop(connection);
     let _ = stop_controllable_test_server(commands, server_thread);
+    assert!(!state.dmabuf_advertised);
 }
 
 #[test]
