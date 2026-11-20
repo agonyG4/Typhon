@@ -143,6 +143,7 @@ pub enum DirectScanoutSceneRejection {
     LifecycleAnimation,
     WindowExitAnimation,
     WorkspacePresentationTransition,
+    WorkspaceOverview,
     SpecialWorkspacePresentationTransition,
     SpecialWorkspaceDim,
     PendingOrUnpublishedWork,
@@ -180,6 +181,7 @@ impl DirectScanoutSceneRejection {
             Self::LifecycleAnimation => "lifecycle_animation",
             Self::WindowExitAnimation => "window_exit_animation",
             Self::WorkspacePresentationTransition => "workspace_presentation_transition",
+            Self::WorkspaceOverview => "workspace_overview",
             Self::SpecialWorkspacePresentationTransition => {
                 "special_workspace_presentation_transition"
             }

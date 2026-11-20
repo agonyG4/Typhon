@@ -87,9 +87,9 @@ impl WallpaperEcho {
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceFramePresentationScene {
-    /// `None` when only a special-workspace motion is in flight.
+    /// `None` when the frame has no regular workspace slide.
     pub workspace_sample: Option<WorkspacePresentationSample>,
-    /// `None` when only a regular workspace slide is in flight.
+    /// `None` when the frame has no special workspace motion.
     pub special_sample: Option<SpecialWorkspacePresentationSample>,
     pub surfaces: Vec<RenderableSurface>,
     pub scene_node_ids: Vec<SceneNodeId>,
@@ -407,14 +407,19 @@ impl crate::compositor::CompositorState {
         &self,
         sampled_at: AnimationTime,
     ) -> Option<WorkspaceFramePresentationScene> {
+        let overview = self.workspace_overview_on_presenting_output();
         let workspace_sample = self.workspace_presentation.sample_at(
             &self.workspace_manager,
             sampled_at,
             f64::from(self.output_size.width),
             f64::from(self.output_size.height),
         );
-        let special_sample = self.special_workspace_presentation_sample_at(sampled_at);
-        if workspace_sample.is_none() && special_sample.is_none() {
+        let special_sample = if overview {
+            None
+        } else {
+            self.special_workspace_presentation_sample_at(sampled_at)
+        };
+        if !overview && workspace_sample.is_none() && special_sample.is_none() {
             return None;
         }
         let mut surfaces = self
@@ -422,6 +427,11 @@ impl crate::compositor::CompositorState {
             .iter()
             .enumerate()
             .filter(|(_, surface)| {
+                if overview {
+                    let root = self.root_surface_id_for_surface(surface.surface_id);
+                    return !self.popup_nodes.contains_key(&root)
+                        && self.workspace_overview_surface_is_visible(surface.surface_id);
+                }
                 self.surface_is_visible_in_workspace_frame(
                     surface.surface_id,
                     workspace_sample.as_ref(),
@@ -436,10 +446,19 @@ impl crate::compositor::CompositorState {
                 *position,
             )
         });
-        let surfaces = surfaces
+        let mut surfaces = surfaces
             .into_iter()
             .map(|(_, surface)| surface)
             .collect::<Vec<_>>();
+        if overview {
+            surfaces.extend(self.workspace_overview_card_surfaces());
+            if let Some(root) = self.workspace_overview_dragged_root() {
+                // Paint the dragged window above workspace cards.
+                surfaces.sort_by_key(|surface| {
+                    self.presentation_owner_root_for_surface(surface.surface_id) == root
+                });
+            }
+        }
         let scene_node_ids = surfaces
             .iter()
             .map(|surface| {
@@ -474,7 +493,8 @@ impl crate::compositor::CompositorState {
             .copied()
             .filter(|surface_id| {
                 self.popup_nodes.get(surface_id).is_some_and(|node| {
-                    node.lifecycle == PopupLifecycle::Alive
+                    !overview
+                        && node.lifecycle == PopupLifecycle::Alive
                         && node.mapped
                         && self.surface_is_visible_in_workspace_frame(
                             *surface_id,

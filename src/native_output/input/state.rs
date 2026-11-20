@@ -1377,6 +1377,12 @@ impl NativeInputState {
                     .push(NativeWindowAction::ToggleDesktopReveal);
                 effect.request_visual_redraw();
             }
+            BindingActionDefinition::ToggleWorkspaceOverview { application } => {
+                effect.window_actions.push(NativeWindowAction::ToggleWorkspaceOverview {
+                    application: *application,
+                });
+                effect.request_visual_redraw();
+            }
             BindingActionDefinition::SwitchWorkspace(workspace) => {
                 effect
                     .window_actions

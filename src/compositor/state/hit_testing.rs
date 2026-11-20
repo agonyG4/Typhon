@@ -1394,7 +1394,7 @@ impl CompositorState {
         &mut self,
         visual_root_surface_id: Option<u32>,
     ) {
-        if self.wayland_pointer_dnd_routing_active() {
+        if self.workspace_overview_active() || self.wayland_pointer_dnd_routing_active() {
             return;
         }
         if self.workspace_scene_transition_active {

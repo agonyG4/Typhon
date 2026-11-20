@@ -304,6 +304,9 @@ impl CompositorState {
         };
 
         let mut blockers = DirectScanoutSceneBlockers::default();
+        if self.workspace_overview_on_presenting_output() {
+            blockers.push(DirectScanoutSceneRejection::WorkspaceOverview);
+        }
         if self.workspace_presentation.transition().is_some() {
             blockers.push(DirectScanoutSceneRejection::WorkspacePresentationTransition);
         }

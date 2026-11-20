@@ -283,6 +283,7 @@ impl CompositorState {
     }
 
     fn apply_session_lock_visibility(&mut self) {
+        self.close_workspace_overview();
         self.rebuild_active_scene_view();
         self.recompute_layer_keyboard_focus();
         if self.session_lock.hides_content() {

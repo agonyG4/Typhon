@@ -4,6 +4,21 @@ use crate::system_action::{AstreaSystemAction, AstreaSystemActionCapabilities};
 const KEY_EQUAL: u16 = 13;
 
 #[test]
+fn default_ctrl_arrows_toggle_workspace_overview_and_application_expose() {
+    for (code, application) in [(KEY_UP, false), (KEY_DOWN, true)] {
+        let mut input = NativeInputState::new(1280, 800);
+        let device = KeyboardDeviceId::from_raw(1).unwrap();
+        let key = |code| NativeHardwareInputEvent::Keyboard(NativeKeyboardInputEvent::Key {
+            device, code, pressed: true,
+        });
+        input.handle_hardware_input_event_at_with_symbolic(key(KEY_LEFTCTRL), None, 1);
+        let effect = input.handle_hardware_input_event_at_with_symbolic(key(code), None, 2);
+        assert!(matches!(effect.window_actions.as_slice(),
+            [NativeWindowAction::ToggleWorkspaceOverview { application: target }] if *target == application));
+    }
+}
+
+#[test]
 fn logical_keyboard_press_matches_its_raw_symbolic_binding_once() {
     let mut input = NativeInputState::new(320, 200);
     input.binding_manager = AstreaBindingManager::with_specs(vec![BindingSpec {
@@ -1082,7 +1097,7 @@ fn default_xf86_system_bindings_have_typed_actions_and_expected_policies() {
         .iter()
         .filter(|spec| !matches!(&spec.action, BindingActionDefinition::SystemAction(_)))
         .collect();
-    assert_eq!(existing_specs.len(), 47);
+    assert_eq!(existing_specs.len(), 49);
     assert!(existing_specs.iter().all(|spec| {
         matches!(
             spec.input,

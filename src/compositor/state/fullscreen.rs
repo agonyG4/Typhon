@@ -405,6 +405,9 @@ impl CompositorState {
         &self,
         eligibility: FullscreenPresentationEligibility,
     ) -> FullscreenCompositionPlan {
+        if self.workspace_overview_on_presenting_output() {
+            return FullscreenCompositionPlan::default();
+        }
         let Some(owner) = eligibility.owner else {
             return FullscreenCompositionPlan::default();
         };
@@ -1120,7 +1123,8 @@ impl CompositorState {
             // makes the frames a client draws for its old size inside the new
             // buffer read as an extra intermediate window size. Window open
             // keeps its scale animation.
-            let natural_scale = self.presentation_keeps_natural_scale(root_surface_id);
+            let natural_scale = !self.workspace_overview_on_presenting_output()
+                && self.presentation_keeps_natural_scale(root_surface_id);
             // Only a server-side decorated window's buffer edge is content.
             // A client-side decorated buffer ends in its own frame or shadow,
             // and extending that edge paints a dark slab around the old

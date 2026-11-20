@@ -638,6 +638,9 @@ impl CompositorState {
         if !self.ensure_keyboard_state() {
             return;
         }
+        if self.workspace_overview_key(key, pressed) {
+            return;
+        }
         if pressed {
             self.pressed_keys.insert(key);
         } else {
@@ -868,6 +871,10 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn send_pointer_motion(&mut self, x: f64, y: f64) {
+        if self.workspace_overview_active() {
+            self.update_pointer_position_state(x, y);
+            return;
+        }
         self.pointer_hit_metrics.raw_pointer_motion_samples = self
             .pointer_hit_metrics
             .raw_pointer_motion_samples
@@ -1068,9 +1075,12 @@ impl CompositorState {
         self.last_pointer_x = x;
         self.last_pointer_y = y;
         if changed {
+            self.workspace_overview_pointer_moved();
             self.update_active_drag_icon_position();
             self.update_toplevel_drag_position();
-            self.follow_pointer_to_output(x, y);
+            if !self.workspace_overview_active() {
+                self.follow_pointer_to_output(x, y);
+            }
             self.update_ext_capture_cursor_sessions();
         }
         if moves_visible_cursor {
@@ -1145,6 +1155,12 @@ impl CompositorState {
         sample: PointerMotionSample,
     ) {
         self.last_pointer_motion_usec = Some(sample.timestamp_usec);
+        if self.workspace_overview_active() {
+            if let Some(position) = sample.absolute {
+                self.update_pointer_position_state(position.x, position.y);
+            }
+            return;
+        }
         if let Some(relative) = sample.relative {
             self.last_relative_pointer_motion = Some(relative);
             self.send_relative_pointer_motion(sample.timestamp_usec, relative);

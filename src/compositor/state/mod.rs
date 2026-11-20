@@ -99,6 +99,7 @@ mod window_corners;
 mod window_resize;
 mod windows;
 pub(in crate::compositor) mod workspace_presentation;
+pub(in crate::compositor) mod workspace_overview;
 mod workspaces;
 mod xdg_geometry;
 mod xdg_lifecycle;

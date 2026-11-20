@@ -364,6 +364,9 @@ impl CompositorState {
         &self,
         surface_id: u32,
     ) -> SceneWorkOwner {
+        if let Some(workspace) = self.workspace_overview_live_preview_workspace(surface_id) {
+            return SceneWorkOwner::Location(WorkspaceLocation::Regular(workspace));
+        }
         let root_surface_id = self
             .popup_nodes
             .get(&surface_id)
@@ -481,6 +484,7 @@ impl CompositorState {
         &mut self,
         workspace: WorkspaceId,
     ) -> WorkspaceSwitchOutcome {
+        self.close_workspace_overview();
         self.restore_desktop_reveal("workspace-switch");
         let outcome = self.workspace_manager.activate(workspace);
         let previous_workspace = match outcome {

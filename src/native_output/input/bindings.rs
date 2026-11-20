@@ -61,6 +61,7 @@ pub(crate) enum BindingActionDefinition {
     ToggleFullscreen,
     ToggleFocusedWindowLayout,
     ToggleDesktopReveal,
+    ToggleWorkspaceOverview { application: bool },
     SwitchWorkspace(WorkspaceId),
     MoveFocusedWindowToWorkspace(WorkspaceId),
     ToggleSpecialWorkspace(SpecialWorkspaceId),
@@ -391,6 +392,15 @@ pub(crate) fn default_astrea_binding_specs() -> Vec<BindingSpec> {
             reserved: true,
         },
     ];
+    specs.extend([(KEY_UP, false), (KEY_DOWN, true)].map(|(key, application)| BindingSpec {
+        modifiers: ModifierMask::CTRL,
+        trigger: BindingTrigger::Press,
+        input: BindingInput::PhysicalKey(key),
+        action: BindingActionDefinition::ToggleWorkspaceOverview { application },
+        repeat: RepeatPolicy::Disabled,
+        inhibition: InhibitionPolicy::Respect,
+        reserved: false,
+    }));
     for special_number in 2..=SPECIAL_WORKSPACE_COUNT {
         let special =
             SpecialWorkspaceId::new(special_number).expect("special workspace binding id");

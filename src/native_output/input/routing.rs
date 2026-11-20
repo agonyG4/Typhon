@@ -1708,6 +1708,13 @@ pub(crate) fn apply_native_input_effect(
             });
     }
     for event in effect.pointer_buttons {
+        if context.server.workspace_overview_active() {
+            context
+                .server
+                .send_pointer_button_without_publication(event.button, event.pressed);
+            application.redraw_requested = true;
+            continue;
+        }
         let active = context.server.window_interaction_debug_snapshot();
         let end_attempt = !event.pressed;
         let release_outcome = if end_attempt {
@@ -1922,6 +1929,7 @@ pub(crate) fn apply_native_input_effect(
             | BindingActionDefinition::ToggleFullscreen
             | BindingActionDefinition::ToggleFocusedWindowLayout
             | BindingActionDefinition::ToggleDesktopReveal
+            | BindingActionDefinition::ToggleWorkspaceOverview { .. }
             | BindingActionDefinition::SwitchWorkspace(_)
             | BindingActionDefinition::MoveFocusedWindowToWorkspace(_)
             | BindingActionDefinition::ToggleSpecialWorkspace(_)
@@ -2468,6 +2476,15 @@ pub(crate) fn apply_native_window_action(
     perf: NativePerfLogger,
     resize_perf: &mut NativeResizePerfState,
 ) -> bool {
+    if server.workspace_overview_active()
+        && !matches!(
+            action,
+            NativeWindowAction::ToggleWorkspaceOverview { .. }
+                | NativeWindowAction::SwitchWorkspace(_)
+        )
+    {
+        return false;
+    }
     let input_trace_action = native_window_action_trace_name(&action);
     let changed = match action {
         NativeWindowAction::BeginMove {
@@ -2502,6 +2519,9 @@ pub(crate) fn apply_native_window_action(
         NativeWindowAction::ToggleFullscreen => server.toggle_fullscreen_focused_window(),
         NativeWindowAction::ToggleFocusedWindowLayout => server.toggle_focused_window_layout(),
         NativeWindowAction::ToggleDesktopReveal => server.toggle_desktop_reveal(),
+        NativeWindowAction::ToggleWorkspaceOverview { application } => {
+            server.toggle_workspace_overview(application)
+        }
         NativeWindowAction::SwitchWorkspace(workspace) => {
             server.switch_workspace_leaving_special(workspace)
         }

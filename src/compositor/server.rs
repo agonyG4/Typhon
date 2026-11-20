@@ -2026,6 +2026,37 @@ impl OwnCompositorServer {
             .move_focused_window_to_or_from_special_workspace(id)
     }
 
+    /// Toggles the focused monitor's workspace overview or App Exposé.
+    pub fn toggle_workspace_overview(&mut self, application: bool) -> bool {
+        let changed = self.state.toggle_workspace_overview(application);
+        let _ = self.flush_wayland_clients();
+        changed
+    }
+
+    pub fn workspace_overview_active(&self) -> bool {
+        self.state.workspace_overview_active()
+    }
+
+    pub fn workspace_overview_on_presenting_output(&self) -> bool {
+        self.state.workspace_overview_on_presenting_output()
+    }
+
+    pub fn project_workspace_overview(
+        &self,
+        presentation: &mut PresentationSceneSample,
+        targets: &NativeFramePresentationTargets,
+    ) {
+        self.state.project_workspace_overview(presentation, targets);
+    }
+
+    pub fn workspace_overview_dim(
+        &self,
+        surfaces: &[RenderableSurface],
+        presentation: &PresentationSceneSample,
+    ) -> crate::compositor::SpecialWorkspaceDim {
+        self.state.workspace_overview_dim(surfaces, presentation)
+    }
+
     /// Show Desktop: slides the active workspace's windows to the screen
     /// edges, or back when they are already there.
     pub fn toggle_desktop_reveal(&mut self) -> bool {
@@ -2869,8 +2900,11 @@ impl OwnCompositorServer {
         let cancelled = self
             .state
             .cancel_window_interaction(WindowInteractionEndReason::SessionSuspended);
+        let overview_closed = self.state.close_workspace_overview();
+        self.state.workspace_overview_keys.clear();
+        self.state.workspace_overview_buttons.clear();
         let _ = self.flush_wayland_clients();
-        cancelled
+        cancelled || overview_closed
     }
 
     pub fn window_interaction_active(&self) -> bool {

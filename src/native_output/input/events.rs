@@ -49,6 +49,8 @@ pub(crate) const KEY_F11: u16 = 87;
 pub(crate) const KEY_F12: u16 = 88;
 pub(crate) const KEY_RIGHTCTRL: u16 = 97;
 pub(crate) const KEY_RIGHTALT: u16 = 100;
+pub(crate) const KEY_UP: u16 = 103;
+pub(crate) const KEY_DOWN: u16 = 108;
 pub(crate) const KEY_LEFTMETA: u16 = 125;
 pub(crate) const KEY_RIGHTMETA: u16 = 126;
 pub(crate) const BTN_LEFT: u16 = 0x110;
@@ -265,6 +267,7 @@ pub(crate) enum NativeWindowAction {
     ToggleFullscreen,
     ToggleFocusedWindowLayout,
     ToggleDesktopReveal,
+    ToggleWorkspaceOverview { application: bool },
     SwitchWorkspace(WorkspaceId),
     MoveFocusedWindowToWorkspace(WorkspaceId),
     ToggleSpecialWorkspace(SpecialWorkspaceId),

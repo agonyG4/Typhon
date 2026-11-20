@@ -77,6 +77,7 @@ impl CompositorState {
     /// Re-arranges layer surfaces and every workspace's windows after an output
     /// appeared, disappeared or moved.
     pub(in crate::compositor) fn relayout_for_output_topology_change(&mut self) {
+        self.close_workspace_overview();
         self.reconfigure_layer_surfaces_for_output_change();
         let _ = self.reflow_usable_output_geometry();
     }

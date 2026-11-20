@@ -858,6 +858,9 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn send_pointer_button(&mut self, button: u32, pressed: bool) {
+        if self.workspace_overview_button(button, pressed) {
+            return;
+        }
         if pressed && let Some(surface) = self.pointer_surface.clone() {
             let root = self.presentation_owner_root_for_surface(compositor_surface_id(&surface));
             self.cancel_pending_close(root);
@@ -1194,6 +1197,9 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn send_pointer_axis_frame(&mut self, frame: PointerAxisFrame) {
+        if self.workspace_overview_active() {
+            return;
+        }
         let horizontal_empty = frame.horizontal.continuous == Some(0.0)
             && frame.horizontal.value120.is_none()
             && frame.horizontal.discrete.is_none()

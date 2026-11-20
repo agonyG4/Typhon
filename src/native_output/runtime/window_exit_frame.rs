@@ -73,9 +73,14 @@ pub(super) fn resolve_window_exit_frame_parts<'a>(
         .iter()
         .map(|surface| server.surface_presentation_key_for_surface(surface.surface_id))
         .collect::<Vec<Option<SurfacePresentationKey>>>();
-    let exits = server.active_window_exit_render_groups();
+    let overview = server.workspace_overview_on_presenting_output();
+    let exits = if overview {
+        Vec::new()
+    } else {
+        server.active_window_exit_render_groups()
+    };
     let pending = server.pending_window_close_contents().into_iter()
-        .filter(|content| canonical_owner_roots.contains(&content.root_surface_id))
+        .filter(|content| !overview && canonical_owner_roots.contains(&content.root_surface_id))
         .collect::<Vec<_>>();
     let (surfaces, scene_nodes, owner_roots) = server.merge_window_exit_surfaces(
         canonical_surfaces.clone(),
@@ -115,6 +120,7 @@ pub(super) fn resolve_window_exit_frame_parts<'a>(
         sample_time_source,
         &targets,
     );
+    server.project_workspace_overview(&mut presentation, &targets);
     let projection = freeze_pending_projection(&mut presentation, &pending);
     let mut decorations = server
         .native_decoration_render_instances_for_scale(canonical_surfaces.as_ref(), 1.0)

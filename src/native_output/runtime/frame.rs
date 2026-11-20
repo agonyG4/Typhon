@@ -699,6 +699,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         let head_viewport = server
             .presenting_output_viewport()
             .and_then(NativeHeadViewport::from_logical_rect);
+        let overview = server.workspace_overview_on_presenting_output();
         let workspace_frame_scene = server.workspace_frame_presentation_scene_at(at);
         let workspace_presentation_sample = workspace_frame_scene
             .as_ref()
@@ -961,7 +962,12 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         let mut canonical_surface_ids = exit_parts
             .canonical_surface_ids
             .into_iter()
-            .filter(|surface_id| semantic_canonical_surface_ids.contains(surface_id))
+            .filter(|surface_id| {
+                semantic_canonical_surface_ids.contains(surface_id)
+                    || (overview && presentation
+                        .transform_for_root(server.presentation_owner_root_for_surface(*surface_id))
+                        .is_some())
+            })
             .collect::<HashSet<_>>();
         let canonical_key_by_surface = exit_parts.canonical_key_by_surface;
         // Cull windows this head does not show before anything is derived
@@ -1010,16 +1016,23 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                 all_canonical_ordered_owners,
             ),
         };
-        let presented_windows =
-            server.presented_window_geometries_for_targets(&presentation, &targets);
+        let presented_windows = if overview {
+            Vec::new()
+        } else {
+            server.presented_window_geometries_for_targets(&presentation, &targets)
+        };
         let lifecycle_snapshot = LifecycleFrameSnapshot::from_sample(&lifecycle);
         let popup_surface_ids = frame_popup_surface_ids;
         let external_overlay_surface_ids = server.external_overlay_surface_ids(&lifecycle);
-        let special_workspace_dim = server.special_workspace_dim(
-            at,
-            surfaces.as_ref(),
-            all_canonical_ordered_owners.as_ref(),
-        );
+        let special_workspace_dim = if overview {
+            server.workspace_overview_dim(surfaces.as_ref(), &presentation)
+        } else {
+            server.special_workspace_dim(
+                at,
+                surfaces.as_ref(),
+                all_canonical_ordered_owners.as_ref(),
+            )
+        };
         let lifecycle_marker_insertions = lifecycle_marker_insertions(
             server,
             surfaces.as_ref(),
@@ -1064,7 +1077,11 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             presentation_owner_roots: effect_owner_roots.as_ref(),
             workspace_by_owner_root: &workspace_by_owner_root,
             workspace_sample: workspace_presentation_sample.as_ref(),
-            special_workspace_dim,
+            special_workspace_dim: if overview {
+                SpecialWorkspaceDim::default()
+            } else {
+                special_workspace_dim
+            },
             output_size: server.output_dimensions(),
         };
         let canonical_effects = server.resolved_effect_scene_for_workspace_frame_with_lifecycle(

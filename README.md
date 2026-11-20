@@ -30,6 +30,13 @@ Native startup requires a usable `XDG_RUNTIME_DIR`, a seat manager or direct
 native permissions, a DRM device with a connected connector, and usable input
 and rendering support. `oblivion-one doctor` reports the detected prerequisites.
 
+## Workspace overview
+
+Press **Ctrl+Up** to see live window previews and workspace cards on the focused
+monitor. Click a window to focus it, click a card to switch workspaces, or drag
+a window onto a card to move it there. **Ctrl+Down** shows windows of the
+focused application. Press **Esc** to dismiss either view.
+
 ## What runs by default
 
 With no environment overrides, Typhon starts with these policies. Each `auto`
