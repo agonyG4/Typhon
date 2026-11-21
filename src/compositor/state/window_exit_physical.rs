@@ -73,7 +73,26 @@ pub(super) fn window_exit_source_mismatch(
         return Some("source_duplicate_surface");
     }
 
-    (expected != current).then_some("source_content_mismatch")
+    if expected.len() != current.len() {
+        return Some("source_content_mismatch");
+    }
+    // Clients that repaint continuously (Steam/CEF through xwayland-satellite)
+    // are always a few commits ahead of the last promoted frame. Identity,
+    // scene node and membership must still match exactly; a strictly newer
+    // commit of the same surface only moves the takeover source forward by
+    // frames the user was about to see anyway.
+    let content_matches = expected.iter().zip(current.iter()).all(|(shown, now)| {
+        shown.key == now.key
+            && shown.scene_node_id == now.scene_node_id
+            && shown.visual_root_surface_id == now.visual_root_surface_id
+            && shown.presentation_owner_root_surface_id == now.presentation_owner_root_surface_id
+            && match now.commit_sequence.cmp(&shown.commit_sequence) {
+                std::cmp::Ordering::Equal => shown.buffer_id == now.buffer_id,
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+            }
+    });
+    (!content_matches).then_some("source_content_mismatch")
 }
 
 impl CompositorState {

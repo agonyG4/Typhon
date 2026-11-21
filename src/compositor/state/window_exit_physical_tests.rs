@@ -700,7 +700,7 @@ fn managed_x11_window_uses_the_same_exact_physical_admission() {
 }
 
 #[test]
-fn newer_unpresented_commit_is_not_admitted_from_older_physical_evidence() {
+fn newer_unpresented_commit_is_admitted_for_continuously_repainting_clients() {
     let (mut state, root_surface_id, scene_node_id, _) =
         admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
     publish_admission_evidence(&mut state, root_surface_id, scene_node_id, 10);
@@ -712,7 +712,7 @@ fn newer_unpresented_commit_is_not_admitted_from_older_physical_evidence() {
     current.commit_sequence = SurfaceCommitSequence(current.commit_sequence.0 + 1);
     state.rebuild_active_scene_view();
 
-    assert!(!state.prepare_window_exit(root_surface_id));
+    assert!(state.prepare_window_exit(root_surface_id));
 }
 
 #[test]
@@ -1355,7 +1355,7 @@ fn any_surface_identity_or_membership_change_rejects_window_exit_capture() {
         let mut changed = current.clone();
         match mutation {
             0 => changed[0].key.generation += 1,
-            1 => changed[0].commit_sequence.0 += 1,
+            1 => changed[0].commit_sequence.0 = changed[0].commit_sequence.0.saturating_sub(1),
             2 => changed[0].buffer_id = BufferId::for_tests(999),
             3 => changed[0].scene_node_id = SceneNodeId::from_raw(81).expect("test node"),
             4 => {
@@ -1373,6 +1373,23 @@ fn any_surface_identity_or_membership_change_rejects_window_exit_capture() {
             true,
         ));
     }
+}
+
+#[test]
+fn newer_commits_of_the_same_surfaces_still_prove_the_window_exit_source() {
+    let (promoted, current) = fixture();
+    let mut newer = current.clone();
+    newer[0].commit_sequence.0 += 3;
+    newer[0].buffer_id = BufferId::for_tests(999);
+    assert!(prove_window_exit_source(
+        Some(&promoted),
+        promoted.output_id,
+        10,
+        50,
+        900,
+        &newer,
+        true,
+    ));
 }
 
 #[test]
