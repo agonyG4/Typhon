@@ -8,7 +8,8 @@
 
 use super::*;
 use crate::presentation_animation::{
-    AnimationTime, PresentationGeometryMutation, PresentationRect, PresentationTransactionRequest,
+    AnimationCurve, AnimationTime, PresentationGeometryMutation, PresentationRect,
+    PresentationTransactionRequest, SpringSpec,
 };
 
 /// Gap left between the raised window and a window slid clear of it.
@@ -20,6 +21,14 @@ pub(in crate::compositor) enum SlideBackPhase {
     Out,
     /// Returning to the canonical position, already beneath it.
     Back,
+}
+
+/// KWin's `WindowMotionManager` spring. Every 5 ms step it blends velocity as
+/// `v = (2.5 v + 0.12 d) / 3.5` and moves by `v`; that discrete system is the
+/// critically-near damped spring below (decay 33.6/s, 22.1 rad/s ringing), and
+/// it stops within 0.5 px and 0.2 px/step, about 210 ms for a long slide.
+fn slide_back_curve() -> AnimationCurve {
+    AnimationCurve::spring(SpringSpec::new(1620.52, 67.29).with_settlement(0.5, 40.0))
 }
 
 fn rects_intersect(a: PresentationRect, b: PresentationRect) -> bool {
@@ -111,7 +120,7 @@ impl CompositorState {
         let Some(now) = AnimationTime::monotonic_now() else {
             return;
         };
-        let curve = super::window_open_animation::window_slide_open_curve();
+        let curve = slide_back_curve();
 
         let mut mutations = Vec::new();
         let mut roots = Vec::new();
@@ -201,7 +210,7 @@ impl CompositorState {
         let Some(now) = AnimationTime::monotonic_now() else {
             return false;
         };
-        let curve = super::window_open_animation::window_slide_open_curve();
+        let curve = slide_back_curve();
         let committed = self
             .presentation_animator
             .commit(PresentationTransactionRequest::geometry(
