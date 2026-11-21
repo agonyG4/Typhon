@@ -391,6 +391,10 @@ struct KeyboardLayoutSetArgs {
     index: u32,
     #[serde(default = "default_true")]
     follow_moved_window: bool,
+    #[serde(default = "default_true")]
+    window_slide_back: bool,
+    #[serde(default = "default_true")]
+    follow_moved_window: bool,
 }
 
 #[derive(Debug)]
@@ -1068,6 +1072,8 @@ impl NativeRuntime {
                     document,
                 ) {
                     Ok(configuration) => configuration,
+                follow_moved_window: args.follow_moved_window,
+                window_slide_back: args.window_slide_back,
                     Err(error) => {
                         return Some(ControlResponse::failure(
                 follow_moved_window: args.follow_moved_window,
@@ -3259,6 +3265,8 @@ mod tests {
     fn unsupported_material_set_maps_to_invalid_argument_with_matching_id() {
         let response = material_set_failure_response(
             73,
+            follow_moved_window: args.follow_moved_window,
+            window_slide_back: args.window_slide_back,
             MaterialSetError::UnsupportedCapability(
                 oblivion_one::material::MaterialDimension::Blur,
             ),

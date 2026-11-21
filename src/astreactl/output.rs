@@ -324,6 +324,7 @@ fn format_animation(snapshot: &crate::animation_control::AnimationControlSnapsho
         )
     }));
     lines.join("\n")
+        format!("Window slide back: {}", config.window_slide_back),
 }
 
 fn format_keyboard_layout(snapshot: &KeyboardLayoutSnapshot) -> String {

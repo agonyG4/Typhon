@@ -49,10 +49,6 @@ fn slide_delta(under: PresentationRect, over: PresentationRect) -> (f64, f64) {
     }
 }
 
-fn slide_back_enabled() -> bool {
-    std::env::var("TYPHON_WINDOW_SLIDE_BACK").map_or(true, |value| value != "0")
-}
-
 struct SlideBackCandidate {
     root_surface_id: u32,
     /// The window box the presentation track animates.
@@ -98,7 +94,9 @@ impl CompositorState {
         raised_id: WindowId,
         old_stacking: &[WindowId],
     ) {
-        if !slide_back_enabled() || !self.animation_control.enabled() {
+        if !self.animation_control.enabled()
+            || !self.animation_control.configuration().window_slide_back
+        {
             return;
         }
         let Some(raised) = self.slide_back_candidate(raised_id) else {

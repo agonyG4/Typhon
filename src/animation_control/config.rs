@@ -29,6 +29,9 @@ pub struct AnimationConfiguration {
     pub click_wallpaper_reveals_desktop: bool,
     /// Moving the focused window to another workspace also switches to it.
     pub follow_moved_window: bool,
+    /// Raising a window pushes the windows that covered it out of the way and
+    /// lets them settle back beneath it, like KWin's Slide Back.
+    pub window_slide_back: bool,
     pub preset: AnimationPreset,
     pub speed: f64,
     pub overrides: BTreeMap<AnimationSlot, AnimationEffect>,
@@ -43,6 +46,7 @@ impl Default for AnimationConfiguration {
             slide_wallpaper: false,
             click_wallpaper_reveals_desktop: true,
             follow_moved_window: true,
+            window_slide_back: true,
             preset: AnimationPreset::Astrea,
             speed: 1.0,
             overrides: BTreeMap::new(),
@@ -120,6 +124,7 @@ impl AnimationConfiguration {
             slide_wallpaper: self.slide_wallpaper,
             click_wallpaper_reveals_desktop: self.click_wallpaper_reveals_desktop,
             follow_moved_window: self.follow_moved_window,
+            window_slide_back: self.window_slide_back,
             preset: self.preset.id().to_string(),
             speed: self.speed,
             overrides: self
@@ -170,6 +175,7 @@ impl AnimationConfiguration {
             slide_wallpaper: document.slide_wallpaper,
             click_wallpaper_reveals_desktop: document.click_wallpaper_reveals_desktop,
             follow_moved_window: document.follow_moved_window,
+            window_slide_back: document.window_slide_back,
             preset,
             speed: document.speed,
             overrides,
@@ -193,6 +199,8 @@ pub struct AnimationConfigurationDocument {
     pub click_wallpaper_reveals_desktop: bool,
     #[serde(default = "default_true")]
     pub follow_moved_window: bool,
+    #[serde(default = "default_true")]
+    pub window_slide_back: bool,
     pub preset: String,
     pub speed: f64,
     #[serde(default)]
@@ -404,6 +412,20 @@ mod tests {
             Some(&AnimationEffect::GeometrySpring)
         );
         assert!(configuration.animate_maximized_window_open);
+        assert!(configuration.window_slide_back);
+    }
+
+    #[test]
+    fn window_slide_back_is_on_by_default_and_round_trips_when_off() {
+        let mut config = AnimationConfiguration::default();
+        assert!(config.window_slide_back);
+        config.window_slide_back = false;
+        let document = config.to_document();
+        assert!(!document.window_slide_back);
+        assert_eq!(
+            AnimationConfiguration::from_document(document).unwrap(),
+            config
+        );
     }
 
     #[test]
