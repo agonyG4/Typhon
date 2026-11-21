@@ -548,6 +548,13 @@ impl crate::compositor::CompositorState {
                 });
             }
         }
+        // A carried window rides above every app of every sliding workspace,
+        // independent of the destination's stacking. The sort is stable, so
+        // the carried family keeps its own relative order.
+        surfaces.sort_by_key(|surface| {
+            self.workspace_presentation
+                .carries(self.presentation_owner_root_for_surface(surface.surface_id))
+        });
         let scene_node_ids = surfaces
             .iter()
             .map(|surface| {
