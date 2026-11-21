@@ -53,7 +53,10 @@ fn single_pixel_buffer_maps_a_toplevel_at_its_viewport_size() {
     let mapped = capture_renderable_surface_snapshot(&commands)
         .into_iter()
         .find(|surface| (surface.width, surface.height) == (64, 48));
-    assert!(mapped.is_some(), "single-pixel toplevel is renderable at 64x48");
+    assert!(
+        mapped.is_some(),
+        "single-pixel toplevel is renderable at 64x48"
+    );
 
     drop((buffer, viewport, toplevel, xdg_surface, surface, manager));
     let server = stop_controllable_test_server(commands, server_thread);

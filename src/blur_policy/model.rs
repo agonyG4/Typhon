@@ -181,6 +181,25 @@ pub struct BlurAssignmentCounts {
     pub layer_rule: u32,
 }
 
+/// One surface currently receiving blur, for diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub struct BlurAssignmentEntry {
+    pub surface_id: u32,
+    /// "window", "layer" or "surface".
+    pub kind: String,
+    /// "wayland", "xwayland" or "satellite" for windows.
+    #[serde(default)]
+    pub backend: Option<String>,
+    /// app_id for windows, namespace for layer surfaces.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub source: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
@@ -200,6 +219,8 @@ pub struct BlurPolicySnapshot {
     pub config_path: String,
     #[serde(default)]
     pub last_reload_error: Option<String>,
+    #[serde(default)]
+    pub assignments: Vec<BlurAssignmentEntry>,
 }
 
 impl Default for BlurPolicySnapshot {
@@ -218,6 +239,7 @@ impl Default for BlurPolicySnapshot {
             assignment_counts_by_source: BlurAssignmentCounts::default(),
             config_path: String::new(),
             last_reload_error: None,
+            assignments: Vec::new(),
         }
     }
 }

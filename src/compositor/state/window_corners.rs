@@ -82,12 +82,40 @@ impl CompositorState {
                     extents.bottom as f32,
                 ]
             });
+        if self.client_rounds_own_corners(root) {
+            return None;
+        }
         Some(WindowCornerMask {
             root_surface_id: root.surface_id,
             radius,
             insets,
             focused: self.focused_root_surface_id() == Some(root.surface_id),
         })
+    }
+
+    /// Clients that declare an opaque region with their own rounded corners
+    /// (Zen, GTK4, Qt with rounded CSD) are left alone: masking them again
+    /// leaves a dark wedge where the two radii disagree.
+    fn client_rounds_own_corners(&self, root: &RenderableSurface) -> bool {
+        use crate::{
+            compositor::blur_assignment::{
+                opaque_effect_region, opaque_region_leaves_rounded_corners,
+            },
+            effects::{EffectRect, EffectRegion},
+        };
+        let Some(effective) = self.effective_xdg_window_geometry(root.surface_id) else {
+            return false;
+        };
+        let geometry = effective.geometry;
+        let (Ok(width), Ok(height)) = (u32::try_from(geometry.width), u32::try_from(geometry.height))
+        else {
+            return false;
+        };
+        let Some(rect) = EffectRect::new(geometry.x, geometry.y, width, height) else {
+            return false;
+        };
+        let opaque = opaque_effect_region(&root.opaque_region(), (0, 0));
+        opaque_region_leaves_rounded_corners(&EffectRegion::from_rect(rect), &opaque)
     }
 
     /// Analytic blur coverage that rounds a window's backdrop like its frame.

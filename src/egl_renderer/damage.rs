@@ -2135,6 +2135,11 @@ impl PartialRepaintPlanner {
             );
         }
 
+        let age = if FORCE_FULL_REPAINT.load(std::sync::atomic::Ordering::Relaxed) {
+            BufferAge::Unsupported
+        } else {
+            age
+        };
         let age = match age {
             BufferAge::Unsupported => {
                 return self.full_plan(
@@ -2542,3 +2547,9 @@ fn arbitrary_cursor_damage_rect(
 #[cfg(test)]
 #[path = "damage_tests.rs"]
 mod partial_repaint_tests;
+
+/// Runtime A/B switch (`astreactl effects retained full=on|off`): plan every
+/// frame as a full repaint, as if buffer age were unsupported, to tell a
+/// partial-repaint bug from one that a full repaint shows too.
+pub(crate) static FORCE_FULL_REPAINT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);

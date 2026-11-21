@@ -116,6 +116,7 @@ impl BlurAssignmentResolver {
             assignment_counts_by_source: counts,
             config_path: self.config_path.clone(),
             last_reload_error: self.last_reload_error.clone(),
+            assignments: Vec::new(),
         }
     }
 
@@ -442,6 +443,16 @@ fn opaque_region_covers_window(candidate: &EffectRegion, opaque: &EffectRegion) 
     })
 }
 
+/// Whether the client already rounds its own window corners: `opaque` covers
+/// the visible window `candidate` except for corner squares that it leaves
+/// out (a square opaque window has no uncovered corner and returns false).
+pub(in crate::compositor) fn opaque_region_leaves_rounded_corners(
+    candidate: &EffectRegion,
+    opaque: &EffectRegion,
+) -> bool {
+    opaque_region_covers_window(candidate, opaque) && !candidate.subtract(opaque).is_empty()
+}
+
 impl super::CompositorState {
     pub(in crate::compositor) fn blur_assignment_for_surface(
         &self,
@@ -528,8 +539,9 @@ impl super::CompositorState {
         )
     }
 
-    pub(in crate::compositor) fn active_blur_assignment_counts(&self) -> BlurAssignmentCounts {
-        let mut counts = BlurAssignmentCounts::default();
+    /// Every surface in the active scene that currently receives blur.
+    fn active_blur_assignments(&self) -> Vec<(u32, ResolvedBlurAssignment)> {
+        let mut assignments = Vec::new();
         for (surface, origin) in self
             .active_scene_surfaces()
             .iter()
@@ -555,6 +567,53 @@ impl super::CompositorState {
             if !self.is_effective_blur_assignment(&assignment) {
                 continue;
             }
+            assignments.push((surface.surface_id, assignment));
+        }
+        assignments
+    }
+
+    fn describe_blur_assignment(
+        &self,
+        surface_id: u32,
+        assignment: &ResolvedBlurAssignment,
+    ) -> crate::blur_policy::BlurAssignmentEntry {
+        let root_surface_id = self.root_surface_id_for_surface(surface_id);
+        let mut entry = crate::blur_policy::BlurAssignmentEntry {
+            surface_id,
+            kind: "surface".to_string(),
+            backend: None,
+            name: None,
+            title: None,
+            source: assignment.source.as_str().to_string(),
+        };
+        if let Some(layer) = self.layer_surfaces.get(&root_surface_id) {
+            entry.kind = "layer".to_string();
+            entry.name = Some(layer.namespace.clone());
+        } else if let Some(window) = self
+            .window_id_for_surface(root_surface_id)
+            .and_then(|window_id| self.desktop_windows.get(&window_id))
+        {
+            entry.kind = "window".to_string();
+            entry.backend = Some(
+                match window.backend {
+                    WindowBackend::Xdg(_) if window.x11_proxy_client => "satellite",
+                    WindowBackend::Xdg(_) => "wayland",
+                    WindowBackend::X11(_) => "xwayland",
+                }
+                .to_string(),
+            );
+            entry.name = window.metadata.app_id.clone();
+            entry.title = window.metadata.title.clone();
+        }
+        entry
+    }
+
+    pub(in crate::compositor) fn blur_policy_snapshot(
+        &self,
+    ) -> crate::blur_policy::BlurPolicySnapshot {
+        let assignments = self.active_blur_assignments();
+        let mut counts = BlurAssignmentCounts::default();
+        for (_, assignment) in &assignments {
             match assignment.source {
                 BlurAssignmentSource::Client => counts.client += 1,
                 BlurAssignmentSource::WaylandAuto => counts.wayland_auto += 1,
@@ -562,14 +621,12 @@ impl super::CompositorState {
                 BlurAssignmentSource::LayerRule => counts.layer_rule += 1,
             }
         }
-        counts
-    }
-
-    pub(in crate::compositor) fn blur_policy_snapshot(
-        &self,
-    ) -> crate::blur_policy::BlurPolicySnapshot {
-        self.blur_assignment
-            .status(self.active_blur_assignment_counts())
+        let mut snapshot = self.blur_assignment.status(counts);
+        snapshot.assignments = assignments
+            .iter()
+            .map(|(surface_id, assignment)| self.describe_blur_assignment(*surface_id, assignment))
+            .collect();
+        snapshot
     }
 
     pub(in crate::compositor) fn reload_blur_policy_from_disk(
@@ -605,7 +662,7 @@ impl super::CompositorState {
     }
 }
 
-fn opaque_effect_region(region: &SurfaceOpaqueRegion, origin: (i32, i32)) -> EffectRegion {
+pub(in crate::compositor) fn opaque_effect_region(region: &SurfaceOpaqueRegion, origin: (i32, i32)) -> EffectRegion {
     let SurfaceOpaqueRegion::Partial(rects) = region else {
         return EffectRegion::empty();
     };
@@ -916,6 +973,11 @@ mod tests {
         let mut whole_surface = EffectRegion::empty();
         whole_surface.push(EffectRect::new(80, 80, 240, 190).unwrap());
         assert!(opaque_region_covers_window(&window, &whole_surface));
+
+        // Only a region that leaves the corners out is a self-rounded client.
+        assert!(opaque_region_leaves_rounded_corners(&window, &rounded));
+        assert!(!opaque_region_leaves_rounded_corners(&window, &whole_surface));
+        assert!(!opaque_region_leaves_rounded_corners(&window, &EffectRegion::empty()));
     }
 
     #[test]

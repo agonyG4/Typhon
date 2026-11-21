@@ -897,6 +897,58 @@ fn parse_effects_command(
             serde_json::json!({"planner": planner}),
         ));
     }
+    if positionals.first().map(String::as_str) == Some("retained")
+        && let Some(release) = positionals.get(1).and_then(|arg| arg.strip_prefix("release="))
+    {
+        let early = match release {
+            "early" => true,
+            "present" => false,
+            _ => {
+                return Err(AstreactlError::Usage(
+                    "effects retained release=early|present".to_string(),
+                ));
+            }
+        };
+        return Ok((
+            "effects",
+            "effects.retained",
+            serde_json::json!({"early_release": early}),
+        ));
+    }
+    if positionals.first().map(String::as_str) == Some("retained")
+        && let Some(full) = positionals.get(1).and_then(|arg| arg.strip_prefix("full="))
+    {
+        let full = match full {
+            "on" => true,
+            "off" => false,
+            _ => return Err(AstreactlError::Usage("effects retained full=on|off".to_string())),
+        };
+        return Ok((
+            "effects",
+            "effects.retained",
+            serde_json::json!({"full_repaint": full}),
+        ));
+    }
+    if positionals.first().map(String::as_str) == Some("retained")
+        && let Some(frames) = positionals.get(1).and_then(|arg| arg.strip_prefix("trace="))
+    {
+        let usage = || AstreactlError::Usage("effects retained trace=FRAMES[@X,Y]".to_string());
+        let (frames, probe) = match frames.split_once('@') {
+            Some((frames, probe)) => {
+                let (x, y) = probe.split_once(',').ok_or_else(usage)?;
+                let x = x.parse::<u32>().map_err(|_| usage())?;
+                let y = y.parse::<u32>().map_err(|_| usage())?;
+                (frames, serde_json::json!([x, y]))
+            }
+            None => (frames, serde_json::Value::Null),
+        };
+        let frames = frames.parse::<u64>().map_err(|_| usage())?;
+        return Ok((
+            "effects",
+            "effects.retained",
+            serde_json::json!({"trace": frames, "probe": probe}),
+        ));
+    }
     if positionals.first().map(String::as_str) == Some("retained") && positionals.len() <= 2 {
         let enabled = match positionals.get(1).map(String::as_str) {
             None => serde_json::Value::Null,

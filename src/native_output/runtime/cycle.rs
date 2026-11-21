@@ -2340,6 +2340,9 @@ impl NativeRuntime {
     /// queued without a known buffer, or with more than one head, nothing is
     /// released early.
     fn release_superseded_dmabufs_at_last_use(&mut self) {
+        if !crate::egl_renderer::dmabuf_release_at_last_use_enabled() {
+            return;
+        }
         // Another head could hold a client buffer on its own plane.
         if !self.parked_heads.is_empty() {
             return;

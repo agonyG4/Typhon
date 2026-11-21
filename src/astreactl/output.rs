@@ -211,7 +211,8 @@ pub fn human(result: &AstreactlResult) -> String {
             "Window corner radius: {} px (max {})",
             snapshot.radius, snapshot.max_radius
         ),
-        AstreactlResult::Blur(snapshot) => format!(
+        AstreactlResult::Blur(snapshot) => {
+            let mut text = format!(
             "Enabled: {}\nRenderer: {}\nGeneration: {}\nWayland: {}\nXWayland: {}\nAuto fullscreen: {}\nLayer default: {}\nRules: {}/{}\nActive assignments: {}\nSources: client={} wayland_auto={} window_rule={} layer_rule={}\nConfig: {}\nLast error: {}",
             snapshot.enabled,
             snapshot.renderer_supported,
@@ -229,7 +230,27 @@ pub fn human(result: &AstreactlResult) -> String {
             snapshot.assignment_counts_by_source.layer_rule,
             sanitize_terminal_text(&snapshot.config_path),
             sanitize_optional_text(snapshot.last_reload_error.as_deref()),
-        ),
+            );
+            if !snapshot.assignments.is_empty() {
+                text.push_str("\nAssignments:");
+                for entry in &snapshot.assignments {
+                    text.push_str(&format!(
+                        "\n  surface={} {}{} source={} name={} title={}",
+                        entry.surface_id,
+                        sanitize_terminal_text(&entry.kind),
+                        entry
+                            .backend
+                            .as_deref()
+                            .map(|backend| format!("/{}", sanitize_terminal_text(backend)))
+                            .unwrap_or_default(),
+                        sanitize_terminal_text(&entry.source),
+                        sanitize_optional_text(entry.name.as_deref()),
+                        sanitize_optional_text(entry.title.as_deref()),
+                    ));
+                }
+            }
+            text
+        }
         AstreactlResult::Animation(snapshot) => format_animation(snapshot),
         AstreactlResult::DisplayWhitepoint(snapshot) => format!(
             "White point: {}\nChromaticity: x={:.4} y={:.4} (~{:.0} K)\nGains: R={:.4} G={:.4} B={:.4}",
@@ -303,6 +324,7 @@ fn format_animation(snapshot: &crate::animation_control::AnimationControlSnapsho
             "Animate maximized window open: {}",
             config.animate_maximized_window_open
         ),
+        format!("Window slide back: {}", config.window_slide_back),
         format!("Preset: {}", sanitize_terminal_text(&config.preset)),
         format!("Speed: {:.2}x", config.speed),
         format!("Generation: {}", snapshot.generation),
@@ -324,7 +346,6 @@ fn format_animation(snapshot: &crate::animation_control::AnimationControlSnapsho
         )
     }));
     lines.join("\n")
-        format!("Window slide back: {}", config.window_slide_back),
 }
 
 fn format_keyboard_layout(snapshot: &KeyboardLayoutSnapshot) -> String {

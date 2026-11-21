@@ -55,7 +55,7 @@ pub(in crate::egl_renderer) use checkpoint::{
 #[cfg(test)]
 pub(crate) use effects::replay_capture_region_layout;
 pub(crate) use effects::{
-    effect_pass_counters_json, retained_effect_output_counters, set_retained_effect_outputs_enabled,
+    effect_pass_counters_json, retained_effect_output_counters, set_retained_effect_outputs_enabled, set_scene_trace_frames, set_scene_trace_probe,
 };
 pub(crate) use egl_support::{
     CreatedGlesContext, EglContextPriorityPolicy, EglSwapBuffersWithDamage,
@@ -1328,3 +1328,21 @@ impl EffectGenerationPublisher for GlesSceneRenderer {
 
 #[cfg(test)]
 pub(super) mod tests;
+
+/// Runtime full-repaint switch (`astreactl effects retained full=on|off`).
+pub(crate) fn set_force_full_repaint(full: bool) {
+    damage::FORCE_FULL_REPAINT.store(full, std::sync::atomic::Ordering::Relaxed);
+}
+
+static DMABUF_RELEASE_AT_LAST_USE_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Runtime A/B switch (`astreactl effects retained release=early|present`)
+/// for releasing superseded client DMA-BUFs at their last use.
+pub(crate) fn set_dmabuf_release_at_last_use(enabled: bool) {
+    DMABUF_RELEASE_AT_LAST_USE_DISABLED.store(!enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn dmabuf_release_at_last_use_enabled() -> bool {
+    !DMABUF_RELEASE_AT_LAST_USE_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+}

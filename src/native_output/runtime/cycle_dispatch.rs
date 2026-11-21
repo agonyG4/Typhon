@@ -193,6 +193,18 @@ struct EffectsPassesArgs {
 struct EffectsRetainedArgs {
     #[serde(default)]
     enabled: Option<bool>,
+    /// Frames of per-frame scene trace to log to stderr.
+    #[serde(default)]
+    trace: Option<u64>,
+    /// Output pixel read back after each traced frame.
+    #[serde(default)]
+    probe: Option<(u32, u32)>,
+    /// Force every frame to repaint in full (buffer age ignored).
+    #[serde(default)]
+    full_repaint: Option<bool>,
+    /// Release superseded client DMA-BUFs at their last use.
+    #[serde(default)]
+    early_release: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -377,6 +389,10 @@ struct AnimationConfigurationSetArgs {
     slide_wallpaper: bool,
     #[serde(default = "default_true")]
     click_wallpaper_reveals_desktop: bool,
+    #[serde(default = "default_true")]
+    follow_moved_window: bool,
+    #[serde(default = "default_true")]
+    window_slide_back: bool,
     preset: String,
     speed: f64,
     #[serde(default)]
@@ -389,12 +405,6 @@ struct AnimationConfigurationSetArgs {
 #[serde(deny_unknown_fields)]
 struct KeyboardLayoutSetArgs {
     index: u32,
-    #[serde(default = "default_true")]
-    follow_moved_window: bool,
-    #[serde(default = "default_true")]
-    window_slide_back: bool,
-    #[serde(default = "default_true")]
-    follow_moved_window: bool,
 }
 
 #[derive(Debug)]
@@ -1062,6 +1072,8 @@ impl NativeRuntime {
                 animate_maximized_window_open: args.animate_maximized_window_open,
                 slide_wallpaper: args.slide_wallpaper,
                 click_wallpaper_reveals_desktop: args.click_wallpaper_reveals_desktop,
+                follow_moved_window: args.follow_moved_window,
+                window_slide_back: args.window_slide_back,
                 preset: args.preset,
                 speed: args.speed,
                 overrides: args.overrides,
@@ -1072,11 +1084,8 @@ impl NativeRuntime {
                     document,
                 ) {
                     Ok(configuration) => configuration,
-                follow_moved_window: args.follow_moved_window,
-                window_slide_back: args.window_slide_back,
                     Err(error) => {
                         return Some(ControlResponse::failure(
-                follow_moved_window: args.follow_moved_window,
                             request.id,
                             ControlError::new(
                                 ControlErrorCode::InvalidArgument,
@@ -1444,6 +1453,16 @@ impl NativeRuntime {
             };
             if let Some(enabled) = args.enabled {
                 crate::egl_renderer::set_retained_effect_outputs_enabled(enabled);
+            }
+            if let Some(frames) = args.trace {
+                crate::egl_renderer::set_scene_trace_probe(args.probe);
+                crate::egl_renderer::set_scene_trace_frames(frames);
+            }
+            if let Some(full) = args.full_repaint {
+                crate::egl_renderer::set_force_full_repaint(full);
+            }
+            if let Some(early) = args.early_release {
+                crate::egl_renderer::set_dmabuf_release_at_last_use(early);
             }
             let (enabled, graphs, hits, candidates) =
                 crate::egl_renderer::retained_effect_output_counters();
@@ -3246,6 +3265,8 @@ mod tests {
             animate_maximized_window_open: args.animate_maximized_window_open,
             slide_wallpaper: args.slide_wallpaper,
             click_wallpaper_reveals_desktop: args.click_wallpaper_reveals_desktop,
+            follow_moved_window: args.follow_moved_window,
+            window_slide_back: args.window_slide_back,
             preset: args.preset,
             speed: args.speed,
             overrides: args.overrides,
@@ -3265,12 +3286,9 @@ mod tests {
     fn unsupported_material_set_maps_to_invalid_argument_with_matching_id() {
         let response = material_set_failure_response(
             73,
-            follow_moved_window: args.follow_moved_window,
-            window_slide_back: args.window_slide_back,
             MaterialSetError::UnsupportedCapability(
                 oblivion_one::material::MaterialDimension::Blur,
             ),
-                follow_moved_window: args.follow_moved_window,
         );
 
         assert_eq!(response.id, 73);

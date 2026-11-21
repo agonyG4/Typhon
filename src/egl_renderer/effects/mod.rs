@@ -69,7 +69,7 @@ pub(crate) use executor::{
 pub(crate) use executor::{EffectExecutionSelection, EffectExecutionStats};
 pub(crate) use executor::{
     RetainedOutputPlan, plan_retained_effect_outputs, retained_effect_output_counters,
-    set_retained_effect_outputs_enabled,
+    set_retained_effect_outputs_enabled, set_scene_trace_frames, set_scene_trace_probe, take_scene_trace_frame, take_scene_trace_probe,
 };
 #[cfg(test)]
 pub(crate) use executor::{

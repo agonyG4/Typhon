@@ -581,6 +581,9 @@ impl FramePipeline<'_> {
             )
         });
         let damage_authority_available = request.current_damage.is_some();
+        if crate::egl_renderer::effects::take_scene_trace_frame() {
+            trace_scene_frame(request);
+        }
         self.scene.current_surface_damage = (damage_authority_available
             && !request.effects.is_empty())
         .then(|| surface_output_damage(request.surfaces, request.output_scale, frame.width, frame.height));
@@ -1413,4 +1416,66 @@ mod tests {
         assert_ne!(surface.commit_sequence.get(), frozen.commit_sequence);
         assert_ne!(surface.buffer_id().get(), frozen.buffer_id);
     }
+}
+
+/// One stderr line per traced frame (`astreactl effects retained trace=N`):
+/// every surface's placement and content extent, the effect instances and
+/// the presentation opacity/clip overrides, so a frame missing a window can
+/// be traced to the scene it was given.
+fn trace_scene_frame(request: &EglSceneDrawRequest<'_>) {
+    use std::fmt::Write as _;
+    let mono_ns = {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: valid out pointer for clock_gettime.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    };
+    let mut line = format!(
+        "scene-trace t={mono_ns} frame={:?} damage={} surfaces=",
+        request.frame_id,
+        match &request.current_damage {
+            None => "none".to_string(),
+            Some(damage) => format!("{damage:?}"),
+        }
+    );
+    for surface in request.surfaces {
+        let _ = write!(
+            line,
+            "[{}@{},{} {}x{}",
+            surface.surface_id, surface.x, surface.y, surface.width, surface.height
+        );
+        if let Some(target) = surface.render_target_size {
+            let _ = write!(line, " tgt={}x{}", target.width, target.height);
+        }
+        if let Some(uv) = surface.content_uv_extent {
+            let _ = write!(line, " uv={:.3}x{:.3}", uv.width, uv.height);
+        }
+        if let Some(clip) = &surface.visual_clip {
+            let _ = write!(line, " clip={clip:?}");
+        }
+        let _ = write!(
+            line,
+            " g{} b{}]",
+            surface.generation,
+            surface.buffer.buffer_id().get()
+        );
+    }
+    line.push_str(" effects=");
+    for instance in &request.effects.instances {
+        let _ = write!(
+            line,
+            "[{} {:?} {:?} stable={}]",
+            instance.id.get(),
+            instance.anchor,
+            instance.region.bounding_rect(),
+            instance.stable_backdrop_signature.is_some()
+        );
+    }
+    for opacity in request.presentation_opacities {
+        let _ = write!(line, " opacity={}:{:?}", opacity.root_surface_id, opacity.opacity);
+    }
+    for clip in request.presentation_clips {
+        let _ = write!(line, " clip={}:{:?}", clip.root_surface_id, clip.clip);
+    }
+    eprintln!("{line}");
 }

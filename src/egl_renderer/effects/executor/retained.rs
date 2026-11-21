@@ -342,6 +342,44 @@ static RETAINED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static RETAINED_HITS: AtomicU64 = AtomicU64::new(0);
 static RETAINED_CANDIDATES: AtomicU64 = AtomicU64::new(0);
 
+static SCENE_TRACE_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Logs the next `frames` frames' surfaces and effect instances to stderr
+/// (`astreactl effects retained trace=N`), to tell a client's missing
+/// content from a renderer that dropped it.
+pub(crate) fn set_scene_trace_frames(frames: u64) {
+    SCENE_TRACE_FRAMES.store(frames, Relaxed);
+}
+
+/// Claims one traced frame; false once the budget is spent.
+pub(crate) fn take_scene_trace_frame() -> bool {
+    let traced = SCENE_TRACE_FRAMES
+        .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+        .is_ok();
+    SCENE_TRACE_PROBE_PENDING.store(traced, Relaxed);
+    traced
+}
+
+static SCENE_TRACE_PROBE: AtomicU64 = AtomicU64::new(u64::MAX);
+static SCENE_TRACE_PROBE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Output pixel read back after each traced frame composites (`trace=N@X,Y`).
+pub(crate) fn set_scene_trace_probe(probe: Option<(u32, u32)>) {
+    SCENE_TRACE_PROBE.store(
+        probe.map_or(u64::MAX, |(x, y)| (u64::from(x) << 32) | u64::from(y)),
+        Relaxed,
+    );
+}
+
+/// The probe pixel when the frame just composited was traced.
+pub(crate) fn take_scene_trace_probe() -> Option<(u32, u32)> {
+    if !SCENE_TRACE_PROBE_PENDING.swap(false, Relaxed) {
+        return None;
+    }
+    let probe = SCENE_TRACE_PROBE.load(Relaxed);
+    (probe != u64::MAX).then_some(((probe >> 32) as u32, probe as u32))
+}
+
 /// Runtime switch for retained outputs (`astreactl effects retained on|off`).
 pub(crate) fn set_retained_effect_outputs_enabled(enabled: bool) {
     RETAINED_DISABLED.store(!enabled, Relaxed);

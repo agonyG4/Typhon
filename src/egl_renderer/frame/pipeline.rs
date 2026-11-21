@@ -69,6 +69,48 @@ impl<'a> FramePipeline<'a> {
         let consumers = self.plan_consumers(&request, &mut planned);
         self.realize_consumers(egl, egl_display, &request, &planned, &consumers)?;
         self.execute_frame(&request, &planned, framebuffer_origin)?;
+        if let Some((x, y)) = crate::egl_renderer::effects::take_scene_trace_probe() {
+            self.trace_probe_pixel(&request, x, y, framebuffer_origin);
+        }
         Ok(self.settle_frame(planned))
+    }
+}
+
+impl<'a> FramePipeline<'a> {
+    /// Reads one composited output pixel back for the scene trace, so a
+    /// frame that lost a window on screen can be matched to its scene line.
+    fn trace_probe_pixel(
+        &mut self,
+        request: &EglSceneDrawRequest<'_>,
+        x: u32,
+        y: u32,
+        framebuffer_origin: super::super::OutputFramebufferOrigin,
+    ) {
+        use glow::HasContext;
+        if x >= request.width || y >= request.height {
+            return;
+        }
+        let row = match framebuffer_origin {
+            super::super::OutputFramebufferOrigin::BottomLeft => request.height - 1 - y,
+            _ => y,
+        };
+        let mut pixel = [0_u8; 4];
+        unsafe {
+            self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, self.scene.active_output_framebuffer);
+            self.gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+            self.gl.read_pixels(
+                x as i32,
+                row as i32,
+                1,
+                1,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixel)),
+            );
+        }
+        eprintln!(
+            "scene-probe frame={:?} at={x},{y} rgba={},{},{},{}",
+            request.frame_id, pixel[0], pixel[1], pixel[2], pixel[3]
+        );
     }
 }

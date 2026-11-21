@@ -3715,6 +3715,250 @@ fn shell_backdrop_below_windows_matches_exact_gles_pixels() {
 }
 
 #[test]
+fn fusion_precomputed_probe() {
+    const PIXEL_TOLERANCE: u8 = 2;
+
+    let mut harness = GlesEffectTestHarness::new(320, 240);
+    harness.install_texture_backed_output();
+    let output_bounds = EffectRect::new(0, 0, 320, 240).expect("output bounds");
+    let full_damage = EffectRegion::from_rect(output_bounds);
+    let a_group = oblivion_one::compositor::VisualGroupId::new(1).expect("A visual group");
+    let b_group = oblivion_one::compositor::VisualGroupId::new(2).expect("B visual group");
+    let a_bounds = EffectRect::new(12, 12, 32, 24).expect("A bounds");
+    // With the 88 px Dual Kawase reach, B at (112,78) overlaps A's expanded
+    // influence and gains a checkpoint dependency. Move B clear of A's domain.
+    let b_bounds = EffectRect::new(232, 112, 32, 24).expect("B bounds");
+    install_native_stacked_diagnostic_scene(
+        &mut harness,
+        NativeStackedBackdropSceneSpec {
+            background_surface: 7,
+            a_surface: 42,
+            b_surface: 43,
+            a_content_bounds: a_bounds,
+            b_content_bounds: b_bounds,
+            a_visual_group: a_group,
+            b_visual_group: b_group,
+        },
+    );
+    let program = oblivion_one::effects::builtin_background_blur_program();
+    let program_id = program.program.id;
+    let mut registry = oblivion_one::effects::EffectRegistry::empty();
+    registry.insert(program).expect("built-in blur registry");
+    let scene = ResolvedEffectScene::new(
+        1,
+        [
+            (1_u64, 42_u32, a_bounds, a_group),
+            (2_u64, 43_u32, b_bounds, b_group),
+        ]
+        .into_iter()
+        .map(|(id, surface, bounds, visual_group)| {
+            let anchor = oblivion_one::compositor::EffectAnchor::BeforeSurface(surface);
+            oblivion_one::compositor::ResolvedEffectInstance {
+                stable_backdrop_signature: None,
+                composite_opacity: None,
+                id: oblivion_one::effects::EffectInstanceId::new(id)
+                    .expect("test effect id is non-zero"),
+                program: program_id,
+                anchor,
+                target_bounds: bounds,
+                region: EffectRegion::from_rect(bounds),
+                parameter_block: oblivion_one::effects::EffectParameterBlock::default(),
+                coverage: None,
+                signature: id,
+                frame_demand: EffectFrameDemand::OnDamage,
+                visual_group: Some(visual_group),
+                anchor_scope: oblivion_one::compositor::EffectAnchorScope::VisualGroup,
+                backdrop_reuse:
+                    oblivion_one::compositor::EffectBackdropReuse::PrecomputedWindowCandidate,
+                scene_order: oblivion_one::compositor::EffectSceneOrder::for_anchor(anchor),
+            }
+        })
+        .collect(),
+    );
+    harness.renderer.set_effect_registry(registry.clone());
+    let variants = oblivion_one::effects::compile_frame_execution_variants_with_options(
+        &scene,
+        &full_damage,
+        output_bounds,
+        &registry,
+        oblivion_one::effects::FrameExecutionCompileOptions {
+            precomputed_window_blur: true,
+            terminal_kawase_fusion: true,
+            checkpoint_dependency_pruning: true,
+            shell_backdrop_static: false,
+        },
+    )
+    .expect("exact and precomputed graphs compile");
+    let oblivion_one::effects::FrameExecutionPlan::EffectGraph(exact_graph) = &variants.exact
+    else {
+        panic!("exact baseline scene compiles to an effect graph");
+    };
+    let optimized_graph = variants
+        .precomputed_graph
+        .as_ref()
+        .expect("two candidates select the precomputed graph");
+    let precomputed = variants
+        .precomputed_backdrop
+        .as_ref()
+        .expect("safe exact baseline selects shared backdrop");
+    for candidate in &scene.instances[1..] {
+        let capture = exact_graph
+            .passes
+            .iter()
+            .find(|pass| pass.instance == candidate.id && pass.kind == RenderPassKind::SceneCapture)
+            .expect("candidate has an exact baseline capture");
+        assert!(capture.checkpoint_dependencies.is_empty());
+    }
+    let repaint = diagnostic_repaint_plan_for_repairs_in_size(&[], true, (320, 240));
+
+    let exact_demand = plan_effect_execution_demand(exact_graph, &full_damage, true);
+    let exact_selection = effects::select_effect_execution(exact_graph, &exact_demand);
+    effects::execute_effect_graph(
+        &mut harness.renderer,
+        exact_graph,
+        OutputFramebufferOrigin::BottomLeft,
+        &repaint,
+        &exact_demand,
+        &exact_selection,
+    )
+    .expect("exact graph executes in real GLES");
+    let exact_pixels = read_diagnostic_pixels(&harness);
+
+    unsafe {
+        harness.gl.bind_framebuffer(
+            glow::FRAMEBUFFER,
+            harness.renderer.scene_state.active_output_framebuffer,
+        );
+        harness.gl.disable(glow::SCISSOR_TEST);
+        harness.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+        harness.gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+    harness.renderer.establish_ordinary_scene_state();
+
+    let build =
+        oblivion_one::effects::compile_precomputed_backdrop_build(precomputed, output_bounds);
+    let capture = harness
+        .renderer
+        .effect_runtime
+        .effect_resources
+        .acquire(
+            &harness.gl,
+            EffectTextureKey::new(
+                build.capture.width,
+                build.capture.height,
+                EffectTextureFormat::Rgba8,
+                EffectTextureFilter::Linear,
+                build.capture.working_space,
+            ),
+        )
+        .expect("shared capture texture allocates");
+    let origin = harness.renderer.scene_state.current_framebuffer_origin;
+    let capture_result = {
+        let mut context = harness.renderer.effect_execution_context();
+        context
+            .replay_precomputed_backdrop_capture(
+                &capture,
+                precomputed.baseline_anchor,
+                precomputed.baseline_visual_group,
+                precomputed.baseline_anchor_scope,
+                origin,
+            )
+            .map(|_| ())
+    };
+    harness.renderer.establish_ordinary_scene_state();
+    capture_result.expect("baseline-only scene prefix replays to the shared capture");
+    let (build_stats, shared_owner) = {
+        let mut context = harness.renderer.effect_execution_context();
+        effects::execute_precomputed_backdrop_build(
+            &mut context,
+            &build,
+            capture,
+            None,
+            OutputFramebufferOrigin::BottomLeft,
+        )
+    }
+    .expect("shared capture and four Kawase stages execute in real GLES");
+    assert_eq!(build_stats.passes, 5);
+    assert_eq!(build_stats.scene_captures, 1);
+    assert_eq!(build_stats.blur_downsamples, 2);
+    assert_eq!(build_stats.blur_upsamples, 2);
+    assert_eq!(shared_owner.key.format, EffectTextureFormat::Rgba16Float);
+    assert_eq!(
+        shared_owner.key.working_space,
+        EffectWorkingSpace::LinearSrgb
+    );
+
+    harness
+        .renderer
+        .effect_runtime
+        .effect_resources
+        .prepare_graph(&harness.gl, optimized_graph)
+        .expect("optimized consumer graph preflights");
+    let optimized_demand = plan_effect_execution_demand(optimized_graph, &full_damage, true);
+    let optimized_selection = effects::select_effect_execution(optimized_graph, &optimized_demand);
+    let external_bindings = precomputed
+        .consumers
+        .iter()
+        .map(|consumer| {
+            (
+                consumer.texture,
+                effects::GraphTextureBinding::precomputed_backdrop_alias(shared_owner.clone()),
+            )
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut prepared = {
+        let mut context = harness.renderer.effect_execution_context();
+        effects::prepare_effect_graph_execution_with_external_bindings(
+            &mut context,
+            optimized_graph,
+            OutputFramebufferOrigin::BottomLeft,
+            &repaint,
+            &optimized_demand,
+            &optimized_selection,
+            *effects::effect_debug_config(),
+            None,
+            external_bindings,
+        )
+        .expect("optimized graph prepares with non-owning shared aliases")
+    };
+    let optimized_result = {
+        let mut context = harness.renderer.effect_execution_context();
+        effects::execute_prepared_effect_graph_core(&mut context, &mut prepared)
+    };
+    {
+        let mut context = harness.renderer.effect_execution_context();
+        effects::finish_prepared_effect_graph_execution(&mut context, prepared, optimized_result)
+    }
+    .expect("optimized graph executes in real GLES");
+    harness
+        .renderer
+        .effect_runtime
+        .effect_resources
+        .release(shared_owner)
+        .expect("single shared owner releases after graph execution");
+    let optimized_pixels = read_diagnostic_pixels(&harness);
+
+    let mut max_diff = 0u8;
+    let mut over = 0usize;
+    for rect in [a_bounds, b_bounds] {
+        for y in rect.y..rect.y + rect.height as i32 {
+            for x in rect.x..rect.x + rect.width as i32 {
+                let offset = (y as usize * 320 + x as usize) * 4;
+                for channel in 0..3 {
+                    let d =
+                        exact_pixels[offset + channel].abs_diff(optimized_pixels[offset + channel]);
+                    max_diff = max_diff.max(d);
+                    if d > 8 {
+                        over += 1;
+                    }
+                }
+            }
+        }
+    }
+    panic!("FUSION PROBE max_diff={max_diff} over8={over}");
+}
+
+#[test]
 fn native_faithful_full_kawase_dock_control() {
     let fixture = native_dock_fixture();
     let config = effects::EffectDebugConfig::new(
@@ -6397,4 +6641,84 @@ fn growing_blur_region_keeps_blurred_pixels_on_a_fixed_screen_grid() {
             );
         }
     }
+}
+
+// A window under client-led resize blurs its backdrop over the whole output.
+// The capture then renders the scene below the anchor far outside a small
+// repaint; none of that may stay on screen, or the window above the anchor
+// vanishes into the blurred wallpaper until the next full repaint.
+#[test]
+fn stable_backdrop_capture_leaves_pixels_outside_the_repaint_unchanged() {
+    let output_size = (160, 120);
+    let bounds = EffectRect::new(0, 0, output_size.0, output_size.1).expect("output bounds");
+    let rect = EffectRect::new(18, 14, 96, 72).expect("blur domain");
+    let visual_group = VisualGroupId::new(79).expect("test visual group");
+    let (mut scene, registry) = terminal_builtin_blur_scene(
+        rect,
+        visual_group,
+        oblivion_one::material::EffectiveMaterial {
+            blur: 0.37,
+            saturation: 1.0,
+            noise: 0.0,
+            blur_passes: 3,
+        },
+        None,
+    );
+    scene.instances[0].stable_backdrop_signature = Some(0x5154_ab1e);
+    let config = effects::EffectDebugConfig::new(
+        effects::EffectDebugCaptureMode::Replay,
+        effects::EffectDebugKawaseMode::Partial,
+    );
+    let mut harness = GlesEffectTestHarness::new(output_size.0, output_size.1);
+    install_diagnostic_scene(&mut harness, rect, visual_group);
+    let initial_graph = terminal_graph_variant(&scene, &registry, bounds, false);
+    execute_diagnostic_frame_with_origin(
+        &mut harness,
+        &initial_graph,
+        &diagnostic_repaint_plan_for_repairs_in_size(&[], true, output_size),
+        EffectRegion::from_rect(bounds),
+        true,
+        config,
+        OutputFramebufferOrigin::BottomLeft,
+    );
+    let initial_pixels = read_diagnostic_pixels(&harness);
+
+    let repair = OutputRect::new(60, 40, 4, 4);
+    update_diagnostic_background_for_surface(&harness, 7, repair, [207, 43, 89, 255]);
+    let source_damage = diagnostic_region(repair);
+    let repair_graph =
+        terminal_graph_variant_with_source_damage(&scene, &registry, bounds, &source_damage, false);
+    execute_diagnostic_frame_with_origin(
+        &mut harness,
+        &repair_graph,
+        &diagnostic_repaint_plan_for_repairs_in_size(&[repair], false, output_size),
+        source_damage,
+        false,
+        config,
+        OutputFramebufferOrigin::BottomLeft,
+    );
+    let partial_pixels = read_diagnostic_pixels(&harness);
+
+    let (width, height) = output_size;
+    let mut changed_outside_repair = 0;
+    for row in 0..height {
+        let y = (height - 1 - row) as i32;
+        for x in 0..width as i32 {
+            let inside = x >= repair.x
+                && x < repair.x + repair.width as i32
+                && y >= repair.y
+                && y < repair.y + repair.height as i32;
+            if inside {
+                continue;
+            }
+            let index = (row as usize * width as usize + x as usize) * 4;
+            if initial_pixels[index..index + 4] != partial_pixels[index..index + 4] {
+                changed_outside_repair += 1;
+            }
+        }
+    }
+    assert_eq!(
+        changed_outside_repair, 0,
+        "a partial frame must not change pixels outside its repaint"
+    );
 }
