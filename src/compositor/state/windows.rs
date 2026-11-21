@@ -470,7 +470,16 @@ impl CompositorState {
         }
         let family = self.x11_subtree_order(window_id);
         let already_topmost = !family.is_empty() && self.window_stacking.ends_with(&family);
+        let slide_back_reason = !matches!(
+            reason,
+            WindowFocusReason::InitialMap | WindowFocusReason::Restore
+        );
+        let stacking_before_raise = (!already_topmost && !was_minimized && slide_back_reason)
+            .then(|| self.window_stacking.clone());
         let raised = !already_topmost && self.raise_root_window(root_surface_id);
+        if raised && let Some(old_stacking) = stacking_before_raise {
+            self.begin_window_slide_back(window_id, &old_stacking);
+        }
         if !was_minimized && !raised && focus_outcome == WindowFocusOutcome::NoChange {
             WindowActivationOutcome::NoChange
         } else {

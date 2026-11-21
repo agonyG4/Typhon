@@ -1060,8 +1060,16 @@ impl CompositorState {
         self.presented_presentation_frame_id = frame_id;
         self.presented_presentation = Some(presentation.clone());
         self.presented_window_geometries = presentation.presented_windows.clone();
+        let mut slide_back_returned = false;
         for transform in &presentation.transforms {
             if transform.mathematically_settled {
+                if self.begin_window_slide_back_return(
+                    transform.root_surface_id,
+                    transform.canonical_rect,
+                ) {
+                    slide_back_returned = true;
+                    continue;
+                }
                 self.presentation_animator.acknowledge_presented_geometry(
                     expected_output_id,
                     crate::presentation_animation::PresentedGeometryAck::from_transform(
@@ -1098,7 +1106,9 @@ impl CompositorState {
                     .acknowledge_presented_clip(expected_output_id, ack);
             }
         }
-        let mode_transition_settled = self.sync_mode_transition_raise_roots();
+        let slide_back_settled = self.prune_window_slide_back();
+        let mode_transition_settled =
+            self.sync_mode_transition_raise_roots() || slide_back_returned || slide_back_settled;
         if mode_transition_settled {
             self.restack_for_window_raise_change();
         }

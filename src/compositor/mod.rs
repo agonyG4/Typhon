@@ -803,6 +803,9 @@ pub struct CompositorState {
     /// Roots whose mode-transition geometry animation (maximize or fullscreen
     /// enter/exit) lifts them above Top-layer surfaces until it settles.
     pub(in crate::compositor) mode_transition_raise_roots: HashSet<u32>,
+    /// Windows pushed aside by Slide Back and the leg they are on.
+    pub(in crate::compositor) window_slide_back:
+        HashMap<u32, state::window_slide_back::SlideBackPhase>,
     tiled_layout_dirty: HashSet<WorkspaceLocation>,
     tiled_floating_restores: HashMap<WindowId, WindowGeometry>,
     next_surface_id: u32,
