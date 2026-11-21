@@ -219,6 +219,20 @@ impl CompositorState {
             None
         };
         if let Some(reason) = ineligible {
+            if reason == "not_in_active_scene" {
+                let owner = self.workspace_owner_window_id(window_id);
+                let location = owner
+                    .and_then(|owner| self.window(owner))
+                    .and_then(|owner| owner.management)
+                    .map(|management| management.location());
+                let selection = self.active_scene_selection();
+                eprintln!(
+                    "typhon.window_exit_admission event=scene_detail root_surface_id={root_surface_id} window={window_id:?} owner={owner:?} location={location:?} active_regular={:?} active_special={:?} session_lock_hides={}",
+                    selection.regular,
+                    selection.special,
+                    self.session_lock.hides_content(),
+                );
+            }
             return self.decline_window_exit(root_surface_id, reason);
         }
 
