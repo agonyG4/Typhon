@@ -1951,13 +1951,18 @@ impl XwaylandService {
     }
 
     pub fn flush_managed_commands(&mut self, supervisor: &mut ChildSupervisor) -> io::Result<()> {
-        self.bump_reactor_registration_generation();
-        let result = match &mut self.state {
-            ServiceState::Running(resources) => resources.xwm.flush().err().map(io::Error::other),
-            _ => None,
+        let ServiceState::Running(resources) = &self.state else {
+            return Ok(());
         };
-        if let Some(error) = result {
-            self.fail_managed_xwm(supervisor, XwaylandFailureStage::CommandFlush, error);
+        let result = resources.xwm.flush();
+        // Flushing the managed XWM can change its writable reactor interest.
+        self.bump_reactor_registration_generation();
+        if let Err(error) = result {
+            self.fail_managed_xwm(
+                supervisor,
+                XwaylandFailureStage::CommandFlush,
+                io::Error::other(error),
+            );
         }
         Ok(())
     }

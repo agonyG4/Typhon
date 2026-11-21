@@ -2100,6 +2100,11 @@ fn satellite_listener_readiness_launches_satellite_with_listener_fds() {
     );
     assert_eq!(service.state_kind(), XwaylandStateKind::Satellite);
     assert_eq!(service.reactor_registrations().count(), 0);
+    let generation_before_flush = service.reactor_registration_generation();
+    service
+        .flush_managed_commands(&mut supervisor)
+        .expect("flush with satellite running");
+    let generation_after_flush = service.reactor_registration_generation();
     assert_eq!(supervisor.active_count(), 1);
     assert!(
         !service
@@ -2128,6 +2133,10 @@ fn satellite_listener_readiness_launches_satellite_with_listener_fds() {
     drop(service);
     drop(supervisor);
     fs::remove_dir_all(root).expect("remove test root");
+    assert_eq!(
+        generation_after_flush, generation_before_flush,
+        "a managed command flush in satellite mode must keep reactor registrations current"
+    );
 }
 
 #[test]
