@@ -25,6 +25,7 @@ pub(crate) struct NativeInputState {
     /// pointer may enter; the native output is always `(0, 0)` sized
     /// `output_width` x `output_height`.
     secondary_pointer_regions: Vec<(i32, i32, u32, u32)>,
+    pub(crate) hot_corners: HotCorners,
     pub(crate) keyboard_shortcuts_inhibited: bool,
     keyboard_shortcut_inhibition_generation: u64,
     pub(crate) pointer_constraint: NativePointerConstraintState,
@@ -62,6 +63,7 @@ impl NativeInputState {
             cursor_x: f64::from(output_width.max(1)) / 2.0,
             cursor_y: f64::from(output_height.max(1)) / 2.0,
             secondary_pointer_regions: Vec::new(),
+            hot_corners: HotCorners::default(),
             keyboard_shortcuts_inhibited: false,
             keyboard_shortcut_inhibition_generation: 0,
             pointer_constraint: NativePointerConstraintState::None,
@@ -213,6 +215,7 @@ impl NativeInputState {
             self.binding_manager.set_session_locked(snapshot.session_locked);
             if snapshot.session_locked {
                 self.keyboard_repeat.cancel();
+                self.hot_corners.cancel();
             }
         }
         if self.keyboard_shortcuts_inhibited == snapshot.effective {
@@ -945,6 +948,9 @@ impl NativeInputState {
         pressed: bool,
     ) -> NativeInputEffect {
         let mut effect = NativeInputEffect::default();
+        if pressed {
+            self.hot_corners.cancel();
+        }
         let sequence_owner_before = self.pointer_button_delivery(button);
         self.set_pointer_button_pressed(button, pressed);
 
@@ -1094,6 +1100,34 @@ impl NativeInputState {
 
     pub(crate) fn clear_pressed_pointer_buttons(&mut self) {
         self.pressed_pointer_buttons.clear();
+    }
+
+    pub(crate) fn observe_hot_corner_motion(&mut self, now_ns: u64, eligible: bool) {
+        self.hot_corners.observe_motion(
+            (self.cursor_x, self.cursor_y),
+            (0, 0, self.output_width, self.output_height),
+            &self.secondary_pointer_regions,
+            now_ns,
+            eligible && self.pressed_pointer_buttons.is_empty(),
+        );
+    }
+
+    pub(crate) fn hot_corner_deadline_ns(&self) -> Option<u64> {
+        self.hot_corners.deadline_ns()
+    }
+
+    pub(crate) fn hot_corner_due(&self, now_ns: u64) -> bool {
+        self.hot_corner_deadline_ns()
+            .is_some_and(|deadline| deadline <= now_ns)
+    }
+
+    pub(crate) fn take_hot_corner_action(&mut self, now_ns: u64) -> Option<HotCornerAction> {
+        self.hot_corners.take_action(
+            now_ns,
+            (self.cursor_x, self.cursor_y),
+            (0, 0, self.output_width, self.output_height),
+            &self.secondary_pointer_regions,
+        )
     }
 
     pub(crate) fn handle_pointer_motion(
@@ -1449,6 +1483,7 @@ impl NativeInputState {
 
     pub(crate) fn clear_pressed_state_for_session_switch(&mut self) {
         self.clear_keyboard_repeat();
+        self.hot_corners.cancel();
         self.keyboard_sources.clear();
         self.keyboard_symbolic_presses.clear();
         self.forwarded_control_keys.clear();

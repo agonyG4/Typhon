@@ -3,6 +3,26 @@ use super::*;
 use std::{fs, path::PathBuf, time::Duration};
 
 #[test]
+fn hot_corner_application_uses_binding_launch_when_no_window_matches() {
+    let mut server =
+        OwnCompositorServer::bind(format!("typhon-hot-corner-launch-{}", std::process::id()))
+            .unwrap();
+    let command = vec!["example-app".to_string(), "two words".to_string()];
+    let effect = hot_corner_effect(
+        HotCornerAction::Application {
+            app_id: "example.app".to_string(),
+            command: command.clone(),
+        },
+        &mut server,
+    );
+    assert_eq!(effect.launch_command, Some(command));
+    assert_eq!(
+        effect.launch_source,
+        Some(NativeLaunchSource::BindingApplication)
+    );
+}
+
+#[test]
 fn binding_application_launch_receives_current_xwayland_environment() {
     let _application_scopes = disable_application_scopes_for_test();
     let output = std::env::temp_dir().join(format!(

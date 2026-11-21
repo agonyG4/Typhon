@@ -160,6 +160,9 @@ impl NativeRuntime {
                 .is_running()
                 .then(|| self.input_state.keyboard_repeat_deadline_ns())
                 .flatten(),
+            hot_corner_deadline_ns: (self.shutdown.is_running() && self.session.permits_output())
+                .then(|| self.input_state.hot_corner_deadline_ns())
+                .flatten(),
             scratch_maintenance_deadline_ns,
             cursor_animation_deadline_ns,
             secondary_hold_deadline_ns,
@@ -212,6 +215,7 @@ impl NativeRuntime {
                         "deadline:resize_configure_lead"
                     }
                     NativeDeadlineOwner::IdleNotification => "deadline:idle_notification",
+                    NativeDeadlineOwner::HotCorner => "deadline:hot_corner",
                 }
             } else if plan
                 .continuation

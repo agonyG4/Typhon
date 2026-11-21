@@ -39,7 +39,7 @@ fn input_requires_full_server_progression(
 }
 
 #[inline]
-const fn should_service_keyboard_repeat(service_due: bool, input_backlog_pending: bool) -> bool {
+const fn should_service_input_deadline(service_due: bool, input_backlog_pending: bool) -> bool {
     service_due && !input_backlog_pending
 }
 
@@ -2356,9 +2356,13 @@ impl NativeRuntime {
         service_input: bool,
         service_hardware_input: bool,
         service_keyboard_repeat: bool,
+        service_hot_corner: bool,
         dispatch_wayland: bool,
     ) -> NativeResult<NativeWaylandInputDispatchOutcome> {
-        let mut service_input = service_input || service_hardware_input || service_keyboard_repeat;
+        let mut service_input = service_input
+            || service_hardware_input
+            || service_keyboard_repeat
+            || service_hot_corner;
         let mut service_hardware_input = service_hardware_input;
         let keyboard_repeat_generation = self.input_state.keyboard_repeat_generation();
         let xwayland_app_environment = self.xwayland.normal_app_environment();
@@ -2756,11 +2760,13 @@ impl NativeRuntime {
                         server.keyboard_shortcut_inhibition_snapshot(),
                     );
                     input_state.trace_semantic_input_event(input_epoch_id, event_index, &event);
-                    effect.append(input_state.handle_hardware_input_event_at_with_symbolic(
-                        event,
-                        symbolic,
-                        monotonic_now_ns()?,
-                    ));
+                    let now_ns = monotonic_now_ns()?;
+                    effect.append(
+                        input_state
+                            .handle_hardware_input_event_at_with_symbolic(event, symbolic, now_ns),
+                    );
+                    let observe_hot_corner =
+                        effect.pointer_motion.is_some() && input_state.hot_corners.enabled();
                     if effect.pointer_motion.is_some() || effect.relative_motion.is_some() {
                         render_telemetry.resource_efficiency.record_pointer_sample();
                     }
@@ -2804,6 +2810,10 @@ impl NativeRuntime {
                             return Err(error);
                         }
                     };
+                    if observe_hot_corner {
+                        input_state
+                            .observe_hot_corner_motion(now_ns, server.hot_corner_actions_allowed());
+                    }
                     super::system_action_io::submit_input_application_system_actions(
                         system_action_transport,
                         event_loop,
@@ -2882,32 +2892,48 @@ impl NativeRuntime {
                     }
                 }
             }
-            if should_service_keyboard_repeat(
-                service_keyboard_repeat,
-                input_epoch.backlog_pending(),
-            ) {
+            // Apply timed input after the hardware queue so motion away and
+            // button presses can cancel a dwell before it fires.
+            for (is_hot_corner, service_due) in
+                [(false, service_keyboard_repeat), (true, service_hot_corner)]
+            {
+                if (is_hot_corner && cycle.shutdown_requested)
+                    || !should_service_input_deadline(service_due, input_epoch.backlog_pending())
+                {
+                    continue;
+                }
                 let inhibition = server.keyboard_shortcut_inhibition_snapshot();
                 let mut effect = input_state.reconcile_keyboard_shortcut_inhibition(inhibition);
-                let repeat_now_ns = monotonic_now_ns()?;
-                let symbolic_repeat = if input_state.keyboard_repeat_generation()
-                    == keyboard_repeat_generation
-                    && input_state.keyboard_repeat_due(repeat_now_ns)
-                {
-                    input_state.keyboard_repeat_symbolic_keycode().map(|code| {
-                        native_keyboard_symbolic_snapshot(
-                            server.keyboard_binding_translation(u32::from(code)),
-                        )
-                    })
+                let now_ns = monotonic_now_ns()?;
+                if is_hot_corner {
+                    if let Some(action) = input_state.take_hot_corner_action(now_ns)
+                        && server.hot_corner_actions_allowed()
+                        && server.last_pointer_position()
+                            == (input_state.cursor_x, input_state.cursor_y)
+                    {
+                        effect.append(hot_corner_effect(action, server));
+                    }
                 } else {
-                    None
-                };
-                effect.append(
-                    input_state.service_keyboard_repeat_if_unchanged_with_symbolic(
-                        repeat_now_ns,
-                        keyboard_repeat_generation,
-                        symbolic_repeat,
-                    ),
-                );
+                    let symbolic_repeat = if input_state.keyboard_repeat_generation()
+                        == keyboard_repeat_generation
+                        && input_state.keyboard_repeat_due(now_ns)
+                    {
+                        input_state.keyboard_repeat_symbolic_keycode().map(|code| {
+                            native_keyboard_symbolic_snapshot(
+                                server.keyboard_binding_translation(u32::from(code)),
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    effect.append(
+                        input_state.service_keyboard_repeat_if_unchanged_with_symbolic(
+                            now_ns,
+                            keyboard_repeat_generation,
+                            symbolic_repeat,
+                        ),
+                    );
+                }
                 let effect_requested_redraw = effect.redraw_requested;
                 if let Err(error) = apply_cursor_position(
                     atomic_cursor,
@@ -3217,7 +3243,7 @@ mod tests {
         material_program_parameter_set_failure_response, material_program_selection_response,
         material_program_set_failure_response, material_set_failure_response,
         material_snapshot_response, promote_native_input_before_wayland_read,
-        should_service_keyboard_repeat,
+        should_service_input_deadline,
     };
     use crate::native_output::input::NativeInputEpoch;
     use oblivion_one::{
@@ -4042,9 +4068,9 @@ mod tests {
 
     #[test]
     fn hardware_backlog_defers_keyboard_repeat_service() {
-        assert!(!should_service_keyboard_repeat(true, true));
-        assert!(should_service_keyboard_repeat(true, false));
-        assert!(!should_service_keyboard_repeat(false, false));
+        assert!(!should_service_input_deadline(true, true));
+        assert!(should_service_input_deadline(true, false));
+        assert!(!should_service_input_deadline(false, false));
     }
 
     #[test]

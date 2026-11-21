@@ -4,6 +4,56 @@ use crate::system_action::{AstreaSystemAction, AstreaSystemActionCapabilities};
 const KEY_EQUAL: u16 = 13;
 
 #[test]
+fn hot_corner_dwell_fires_once_and_can_be_rearmed() {
+    let mut input = NativeInputState::new(320, 200);
+    input.hot_corners = serde_json::from_str(r#"{"top_left":"workspace_overview"}"#).unwrap();
+    let hover = |input: &mut NativeInputState, dx, dy, now_ns| {
+        input.handle_pointer_motion_delta(dx, dy);
+        input.observe_hot_corner_motion(now_ns, true);
+    };
+    hover(&mut input, -500.0, -500.0, 0);
+    let deadline = input.hot_corner_deadline_ns().unwrap();
+    hover(&mut input, -1.0, 0.0, deadline - 1);
+    assert_eq!(input.hot_corner_deadline_ns(), Some(deadline));
+    assert!(input.take_hot_corner_action(deadline - 1).is_none());
+    assert_eq!(
+        input.take_hot_corner_action(deadline),
+        Some(HotCornerAction::WorkspaceOverview)
+    );
+    hover(&mut input, 0.0, -1.0, deadline + 1);
+    assert_eq!(input.hot_corner_deadline_ns(), None);
+    hover(&mut input, 20.0, 0.0, deadline + 2);
+    hover(&mut input, -20.0, 0.0, deadline + 3);
+    assert!(input.hot_corner_deadline_ns().is_some());
+}
+
+#[test]
+fn hot_corners_skip_shared_edges_and_cancel_on_drag_or_exit() {
+    let mut input = NativeInputState::new(320, 200);
+    input.hot_corners =
+        serde_json::from_str(r#"{"top_left":"workspace_overview","top_right":"app_expose"}"#)
+            .unwrap();
+    input.set_secondary_pointer_regions(vec![(320, 0, 320, 200)]);
+
+    input.handle_pointer_motion_delta(159.0, -500.0);
+    input.observe_hot_corner_motion(0, true);
+    assert_eq!(input.hot_corner_deadline_ns(), None);
+    input.handle_pointer_motion_delta(500.0, 0.0);
+    input.observe_hot_corner_motion(1, true);
+    let deadline = input.hot_corner_deadline_ns().unwrap();
+    input.handle_pointer_motion_delta(-20.0, 0.0);
+    input.observe_hot_corner_motion(2, true);
+    assert!(input.take_hot_corner_action(deadline).is_none());
+    input.handle_pointer_motion_delta(20.0, 0.0);
+    input.observe_hot_corner_motion(3, true);
+    let deadline = input.hot_corner_deadline_ns().unwrap();
+    input.handle_pointer_button(u32::from(BTN_LEFT), true);
+    input.handle_pointer_button(u32::from(BTN_LEFT), false);
+    assert!(input.take_hot_corner_action(deadline).is_none());
+    assert_eq!(input.hot_corner_deadline_ns(), None);
+}
+
+#[test]
 fn default_ctrl_arrows_toggle_workspace_overview_and_application_expose() {
     for (code, application) in [(KEY_UP, false), (KEY_DOWN, true)] {
         let mut input = NativeInputState::new(1280, 800);

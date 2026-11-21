@@ -410,6 +410,23 @@ impl OwnCompositorServer {
         activated
     }
 
+    /// Activates the topmost managed window with the configured application ID.
+    pub fn activate_application_window(&mut self, app_id: &str) -> bool {
+        let root_surface_id = self.state.window_stacking.iter().rev().find_map(|id| {
+            let window = self.state.window(*id)?;
+            (window.kind == DesktopWindowKind::Managed
+                && window.is_normal_x11_role()
+                && window.metadata.app_id.as_deref() == Some(app_id)
+                && (window.state.is_minimized()
+                    || self
+                        .state
+                        .current_root_window_geometry(window.root_surface_id)
+                        .is_some()))
+            .then_some(window.root_surface_id)
+        });
+        root_surface_id.is_some_and(|surface_id| self.activate_window(surface_id))
+    }
+
     pub fn toggle_maximize_focused_window(&mut self) -> bool {
         let changed = self.state.toggle_maximize_focused_window();
         self.publish_astrea_toplevel_updates();

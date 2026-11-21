@@ -1611,6 +1611,36 @@ pub(crate) const fn interaction_primary_redraw_requested(
     (cursor_mode.is_software() && pointer_changed) || interaction_outcome.queued_new_visual_work()
 }
 
+pub(crate) fn hot_corner_effect(
+    action: HotCornerAction,
+    server: &mut OwnCompositorServer,
+) -> NativeInputEffect {
+    let mut effect = NativeInputEffect::default();
+    match action {
+        HotCornerAction::WorkspaceOverview | HotCornerAction::AppExpose => {
+            effect
+                .window_actions
+                .push(NativeWindowAction::ToggleWorkspaceOverview {
+                    application: action == HotCornerAction::AppExpose,
+                });
+        }
+        HotCornerAction::ShowDesktop => {
+            effect
+                .window_actions
+                .push(NativeWindowAction::ToggleDesktopReveal);
+        }
+        HotCornerAction::Application { app_id, command } => {
+            if server.activate_application_window(&app_id) {
+                effect.request_visual_redraw();
+            } else {
+                effect.launch_command = Some(command);
+                effect.launch_source = Some(NativeLaunchSource::BindingApplication);
+            }
+        }
+    }
+    effect
+}
+
 pub(crate) fn apply_native_input_effect(
     mut effect: NativeInputEffect,
     mut context: NativeInputApplyContext<'_>,

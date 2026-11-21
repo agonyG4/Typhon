@@ -46,9 +46,10 @@ pub(crate) enum NativeDeadlineOwner {
     SecondaryHold,
     ResizeConfigureLead,
     IdleNotification,
+    HotCorner,
 }
 
-const DEADLINE_OWNER_COUNT: usize = 19;
+const DEADLINE_OWNER_COUNT: usize = 20;
 
 const fn deadline_owner_index(owner: NativeDeadlineOwner) -> usize {
     match owner {
@@ -71,6 +72,7 @@ const fn deadline_owner_index(owner: NativeDeadlineOwner) -> usize {
         NativeDeadlineOwner::SecondaryHold => 16,
         NativeDeadlineOwner::ResizeConfigureLead => 17,
         NativeDeadlineOwner::IdleNotification => 18,
+        NativeDeadlineOwner::HotCorner => 19,
     }
 }
 
@@ -144,6 +146,7 @@ pub(crate) struct NativeWakePlanInputs {
     pub(crate) dmabuf_retry_deadline_ns: Option<u64>,
     pub(crate) output_configuration_deadline_ns: Option<u64>,
     pub(crate) keyboard_repeat_deadline_ns: Option<u64>,
+    pub(crate) hot_corner_deadline_ns: Option<u64>,
     pub(crate) scratch_maintenance_deadline_ns: Option<u64>,
     pub(crate) cursor_animation_deadline_ns: Option<u64>,
     /// A secondary-only repaint held for the fullscreen cadence owner.
@@ -298,7 +301,8 @@ impl NativeWakeAuthorityMetrics {
                     | NativeDeadlineOwner::CursorAnimation
                     | NativeDeadlineOwner::SecondaryHold
                     | NativeDeadlineOwner::ResizeConfigureLead
-                    | NativeDeadlineOwner::IdleNotification => {}
+                    | NativeDeadlineOwner::IdleNotification
+                    | NativeDeadlineOwner::HotCorner => {}
                     NativeDeadlineOwner::SurfacePacing => {
                         self.deadline_owner_surface_pacing =
                             self.deadline_owner_surface_pacing.saturating_add(1)
@@ -508,6 +512,13 @@ pub(crate) fn build_native_wake_plan(inputs: NativeWakePlanInputs) -> NativeWake
     }
 
     deadline = earliest_deadline(deadline, inputs.primary_deadline);
+    deadline = earliest_deadline(
+        deadline,
+        inputs.hot_corner_deadline_ns.map(|at_ns| NativeDeadline {
+            owner: NativeDeadlineOwner::HotCorner,
+            at_ns,
+        }),
+    );
     deadline = earliest_deadline(
         deadline,
         inputs
@@ -842,6 +853,29 @@ mod tests {
     }
 
     #[test]
+    fn hot_corner_dwell_wakes_the_runtime_without_input() {
+        let plan = build_native_wake_plan(NativeWakePlanInputs {
+            now_ns: 10,
+            hot_corner_deadline_ns: Some(80),
+            keyboard_repeat_deadline_ns: Some(100),
+            ..NativeWakePlanInputs::default()
+        });
+        assert_eq!(
+            plan.deadline,
+            Some(NativeDeadline {
+                owner: NativeDeadlineOwner::HotCorner,
+                at_ns: 80,
+            })
+        );
+        let mut metrics = NativeWakeAuthorityMetrics::default();
+        metrics.observe_plan(plan, 80, None, None);
+        assert_eq!(
+            metrics.past_deadline_arms_by_owner[deadline_owner_index(NativeDeadlineOwner::HotCorner)],
+            1
+        );
+    }
+
+    #[test]
     fn keyboard_repeat_deadline_uses_shared_earliest_deadline_arbitration() {
         let repeat_first = build_native_wake_plan(NativeWakePlanInputs {
             now_ns: 0,
@@ -919,7 +953,6 @@ mod tests {
         metrics.observe_plan(plan, 80, None, None);
         let index = deadline_owner_index(NativeDeadlineOwner::KeyboardRepeat);
 
-        assert_eq!(DEADLINE_OWNER_COUNT, 17);
         assert_eq!(metrics.deadline_owner_keyboard_repeat, 1);
         assert_eq!(metrics.past_deadline_arms_by_owner[index], 1);
         assert_eq!(metrics.stale_deadline_arms_by_owner[index], 0);

@@ -2033,6 +2033,10 @@ impl OwnCompositorServer {
         changed
     }
 
+    pub fn hot_corner_actions_allowed(&self) -> bool {
+        self.state.pointer_allows_desktop_action() && !self.workspace_overview_active()
+    }
+
     pub fn workspace_overview_active(&self) -> bool {
         self.state.workspace_overview_active()
     }

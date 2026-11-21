@@ -37,6 +37,35 @@ monitor. Click a window to focus it, click a card to switch workspaces, or drag
 a window onto a card to move it there. **Ctrl+Down** shows windows of the
 focused application. Press **Esc** to dismiss either view.
 
+## Hot corners
+
+Hot corners start disabled. Configure each corner in
+`${XDG_CONFIG_HOME:-$HOME/.config}/AstreaOS/typhon/hot-corners.json`:
+
+```json
+{
+  "top_left": "workspace_overview",
+  "top_right": "app_expose",
+  "bottom_left": "show_desktop",
+  "bottom_right": {
+    "application": {
+      "app_id": "org.gnome.Calculator",
+      "command": ["gtk-launch", "org.gnome.Calculator"]
+    }
+  }
+}
+```
+
+Omit a corner or set it to `null` to disable it. Use the window's application ID
+from `astreactl windows` for `app_id`. Typhon brings its existing window forward
+or runs the command if it cannot activate one. The command array contains the
+executable followed by its arguments.
+
+Use permissions `700` on the `AstreaOS` and `typhon` configuration directories
+and `600` on the JSON file. Typhon reads the file when the native session starts.
+Hold the pointer in an outer corner for 250 ms, then move out of the corner to
+rearm it. Corners shared with another monitor are skipped.
+
 ## What runs by default
 
 With no environment overrides, Typhon starts with these policies. Each `auto`

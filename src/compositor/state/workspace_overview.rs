@@ -369,17 +369,20 @@ impl CompositorState {
         AnimationTime::monotonic_now().unwrap_or(AnimationTime::from_nanos(0))
     }
 
+    pub(in crate::compositor) fn pointer_allows_desktop_action(&self) -> bool {
+        !self.session_lock.hides_content()
+            && !self.wayland_pointer_dnd_routing_active()
+            && self.implicit_pointer_grab.is_none()
+            && self.topmost_popup_grab_surface_id().is_none()
+            && self.active_locked_pointer_binding().is_none()
+            && self.active_confined_pointer_binding().is_none()
+            && self.window_interaction.is_none()
+    }
+
     /// Opens the overview, switches its mode, or closes it when that mode is
     /// already shown.
     pub(in crate::compositor) fn toggle_workspace_overview(&mut self, application: bool) -> bool {
-        if self.session_lock.hides_content()
-            || self.wayland_pointer_dnd_routing_active()
-            || self.implicit_pointer_grab.is_some()
-            || self.topmost_popup_grab_surface_id().is_some()
-            || self.active_locked_pointer_binding().is_some()
-            || self.active_confined_pointer_binding().is_some()
-            || self.window_interaction.is_some()
-        {
+        if !self.pointer_allows_desktop_action() {
             return false;
         }
         let mode = if application {

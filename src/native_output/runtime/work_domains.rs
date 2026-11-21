@@ -26,6 +26,7 @@ pub(crate) struct NativeRuntimeState {
     pub(super) shutdown_requested: bool,
     pub(super) input_backlog_pending: bool,
     pub(super) keyboard_repeat_due: bool,
+    pub(super) hot_corner_due: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -33,6 +34,7 @@ pub(crate) struct NativeWorkDomains {
     pub(super) input: bool,
     hardware_input: bool,
     keyboard_repeat: bool,
+    hot_corner: bool,
     pub(super) controller: bool,
     pub(super) wayland_protocol: bool,
     pub(super) astrea_publication: bool,
@@ -57,6 +59,7 @@ pub(crate) struct NativeCycleOperationPlan {
     pub(super) service_input: bool,
     pub(super) service_hardware_input: bool,
     pub(super) service_keyboard_repeat: bool,
+    pub(super) service_hot_corner: bool,
     pub(super) service_controller: bool,
     pub(super) dispatch_wayland_read_side: bool,
     pub(super) service_screen_capture: bool,
@@ -221,6 +224,7 @@ impl NativeWorkDomains {
             service_input: self.input,
             service_hardware_input: self.hardware_input,
             service_keyboard_repeat: self.keyboard_repeat,
+            service_hot_corner: self.hot_corner,
             service_controller: self.controller,
             dispatch_wayland_read_side: self.wayland_dispatch,
             service_screen_capture: self.screen_capture,
@@ -246,7 +250,8 @@ impl NativeWorkDomains {
                 .continuation
                 .contains(NativeContinuationReason::InputBacklog);
         let keyboard_repeat = state.keyboard_repeat_due;
-        let input = hardware_input || keyboard_repeat;
+        let hot_corner = state.hot_corner_due;
+        let input = hardware_input || keyboard_repeat || hot_corner;
         let controller = reasons.controller()
             || wakeup
                 .continuation
@@ -310,6 +315,7 @@ impl NativeWorkDomains {
             input,
             hardware_input,
             keyboard_repeat,
+            hot_corner,
             controller,
             wayland_protocol,
             astrea_publication,
@@ -440,6 +446,20 @@ mod tests {
         assert!(!domains.cursor);
         assert!(!domains.presentation);
         assert!(!domains.explicit_sync);
+    }
+
+    #[test]
+    fn hot_corner_deadline_is_input_work_without_a_hardware_event() {
+        let runtime = NativeRuntimeState {
+            hot_corner_due: true,
+            ..state()
+        };
+        let plan = NativeWorkDomains::classify(&wakeup(0), &runtime).operation_plan();
+        assert!(plan.service_input);
+        assert!(plan.service_hot_corner);
+        assert!(!plan.service_hardware_input);
+        assert!(!plan.service_keyboard_repeat);
+        assert!(!plan.dispatch_wayland_read_side);
     }
 
     #[test]

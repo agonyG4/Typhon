@@ -453,6 +453,7 @@ impl NativeRuntime {
             input_backlog_pending: self.input_epoch.backlog_pending(),
             keyboard_repeat_due: !cycle.shutdown_requested
                 && self.input_state.keyboard_repeat_due(now_ns),
+            hot_corner_due: !cycle.shutdown_requested && self.input_state.hot_corner_due(now_ns),
         }
     }
 
@@ -722,6 +723,7 @@ impl NativeRuntime {
                     operation_plan.service_input,
                     operation_plan.service_hardware_input,
                     operation_plan.service_keyboard_repeat,
+                    operation_plan.service_hot_corner,
                     operation_plan.dispatch_wayland_read_side,
                 )?
             } else {
@@ -1298,7 +1300,7 @@ impl NativeRuntime {
     ) -> NativeResult<NativeWaylandInputDispatchOutcome> {
         let baseline = cycle.microturn_baseline();
 
-        let outcome = self.dispatch_wayland_and_input(cycle, true, true, false, false)?;
+        let outcome = self.dispatch_wayland_and_input(cycle, true, true, false, false, false)?;
         cycle.merge_input_microturn(baseline);
         Ok(outcome)
     }

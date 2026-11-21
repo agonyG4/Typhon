@@ -1313,7 +1313,7 @@ impl NativeRuntime {
             .keyboard_configuration_snapshot()
             .map_err(|error| io::Error::other(format!("{error:?}")))?
             .configuration;
-        let input_state = NativeInputState::new_with_repeat_config(
+        let mut input_state = NativeInputState::new_with_repeat_config(
             target.width,
             target.height,
             KeyboardRepeatConfig::new(
@@ -1321,6 +1321,7 @@ impl NativeRuntime {
                 repeat_configuration.repeat_delay,
             ),
         );
+        input_state.hot_corners = HotCorners::load();
         let initial_cursor_visible =
             resolve_native_cursor_for_server(&server, &input_state).visible;
         let cursor_preference = NativeCursorPreference::from_env();
