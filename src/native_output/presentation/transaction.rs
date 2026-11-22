@@ -8,7 +8,7 @@ use oblivion_one::compositor::{
 };
 use oblivion_one::core::OutputId;
 use oblivion_one::native::buffering::{PresentationOpportunity, PresentationOpportunityId};
-use oblivion_one::native::kms::AtomicCursorVisualState;
+use oblivion_one::native::kms::{AtomicCursorVisualState, AtomicPlaneGeometry};
 use oblivion_one::native::kms::PageFlipToken;
 use oblivion_one::native::presentation_deadline::{
     MonotonicTimestampNs, PresentationTarget, PresentationTargetReason, PrimaryRefreshClaim,
@@ -116,7 +116,16 @@ pub(crate) enum OutputTransactionBuildError {
     VrrCannotUseDeferredO1,
     VariableRequiresAdaptiveSync,
     PresentationFeedbackBatchForCompatibilityImmediate,
-    OverlayAssignmentsUnsupported,
+    /// Two overlay assignments name the same hardware plane.
+    DuplicateOverlayPlane,
+    /// An overlay assignment carries framebuffer ID zero (which detaches).
+    ZeroOverlayFramebuffer,
+    /// An overlay assignment carries plane ID zero.
+    ZeroOverlayPlane,
+    /// Overlays need a live primary plane; the CRTC is being disabled.
+    OverlayWithDisabledPrimary,
+    /// Only composited and direct transactions carry overlay planes.
+    OverlayForUnsupportedContent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,6 +401,8 @@ pub(crate) enum CursorPlaneAssignment {
 pub(crate) struct OverlayPlaneAssignment {
     pub(crate) plane_id: u32,
     pub(crate) framebuffer_id: u32,
+    /// Source rectangle and CRTC placement of the overlay.
+    pub(crate) geometry: AtomicPlaneGeometry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -407,8 +418,22 @@ impl OutputPlanePlan {
         cursor: CursorPlaneAssignment,
         overlays: Vec<OverlayPlaneAssignment>,
     ) -> Result<Self, OutputTransactionBuildError> {
-        if !overlays.is_empty() {
-            return Err(OutputTransactionBuildError::OverlayAssignmentsUnsupported);
+        if !overlays.is_empty() && matches!(primary, PrimaryPlaneAssignment::Disabled) {
+            return Err(OutputTransactionBuildError::OverlayWithDisabledPrimary);
+        }
+        for (index, overlay) in overlays.iter().enumerate() {
+            if overlay.plane_id == 0 {
+                return Err(OutputTransactionBuildError::ZeroOverlayPlane);
+            }
+            if overlay.framebuffer_id == 0 {
+                return Err(OutputTransactionBuildError::ZeroOverlayFramebuffer);
+            }
+            if overlays[..index]
+                .iter()
+                .any(|earlier| earlier.plane_id == overlay.plane_id)
+            {
+                return Err(OutputTransactionBuildError::DuplicateOverlayPlane);
+            }
         }
         Ok(Self {
             primary,
@@ -1161,6 +1186,26 @@ impl OutputTransaction {
         &self.planes
     }
 
+    /// Attach overlay-plane assignments to a composited or direct
+    /// transaction. Other content kinds never carry overlays.
+    pub(crate) fn with_overlays(
+        mut self,
+        overlays: Vec<OverlayPlaneAssignment>,
+    ) -> Result<Self, OutputTransactionBuildError> {
+        if !matches!(
+            self.content,
+            OutputTransactionContent::Composited { .. } | OutputTransactionContent::Direct { .. }
+        ) {
+            return Err(OutputTransactionBuildError::OverlayForUnsupportedContent);
+        }
+        self.planes = OutputPlanePlan::new(
+            self.planes.primary(),
+            self.planes.cursor().clone(),
+            overlays,
+        )?;
+        Ok(self)
+    }
+
     pub(crate) const fn synchronization(&self) -> OutputSynchronizationPlan {
         self.synchronization
     }
@@ -1830,5 +1875,83 @@ mod tests {
             FramePresentationReservation::Fixed(direct_target)
         );
         assert!(transaction.reservation().variable().is_none());
+
+        let with_overlay = transaction
+            .with_overlays(vec![overlay(8, 70)])
+            .expect("direct transactions carry overlays");
+        assert_eq!(with_overlay.planes().overlays(), &[overlay(8, 70)]);
+        assert!(matches!(
+            with_overlay.planes().primary(),
+            PrimaryPlaneAssignment::ClientFramebuffer { .. }
+        ));
+    }
+
+    fn overlay(plane_id: u32, framebuffer_id: u32) -> OverlayPlaneAssignment {
+        OverlayPlaneAssignment {
+            plane_id,
+            framebuffer_id,
+            geometry: AtomicPlaneGeometry::fullscreen(640, 360).expect("test overlay geometry"),
+        }
+    }
+
+    fn composited_plan(overlays: Vec<OverlayPlaneAssignment>) -> Result<OutputPlanePlan, OutputTransactionBuildError> {
+        OutputPlanePlan::new(
+            PrimaryPlaneAssignment::CompatibilityFramebuffer { framebuffer_id: 5 },
+            CursorPlaneAssignment::Unchanged,
+            overlays,
+        )
+    }
+
+    #[test]
+    fn plane_plan_accepts_distinct_overlays_and_keeps_their_order() {
+        let plan = composited_plan(vec![overlay(8, 70), overlay(12, 71)]).expect("valid overlays");
+        let planes: Vec<u32> = plan.overlays().iter().map(|o| o.plane_id).collect();
+        assert_eq!(planes, vec![8, 12]);
+        assert!(composited_plan(Vec::new()).expect("no overlays").overlays().is_empty());
+    }
+
+    #[test]
+    fn plane_plan_rejects_invalid_overlay_assignments() {
+        assert_eq!(
+            composited_plan(vec![overlay(8, 70), overlay(8, 71)]).unwrap_err(),
+            OutputTransactionBuildError::DuplicateOverlayPlane
+        );
+        assert_eq!(
+            composited_plan(vec![overlay(8, 0)]).unwrap_err(),
+            OutputTransactionBuildError::ZeroOverlayFramebuffer
+        );
+        assert_eq!(
+            composited_plan(vec![overlay(0, 70)]).unwrap_err(),
+            OutputTransactionBuildError::ZeroOverlayPlane
+        );
+        assert_eq!(
+            OutputPlanePlan::new(
+                PrimaryPlaneAssignment::Disabled,
+                CursorPlaneAssignment::Unchanged,
+                vec![overlay(8, 70)],
+            )
+            .unwrap_err(),
+            OutputTransactionBuildError::OverlayWithDisabledPrimary
+        );
+    }
+
+    #[test]
+    fn only_composited_and_direct_transactions_carry_overlays() {
+        let immediate = OutputTransaction::compatibility_immediate(
+            OutputId::from_raw(1).expect("test output id"),
+            OutputTransactionId::new(NonZeroU64::new(14).expect("test transaction ID")),
+            7,
+            MonotonicTimestampNs::new(1),
+            target(),
+            NativeOutputPacingMode::PredictiveTriple,
+            16,
+            CompositorFrameBatchId::new(NonZeroU64::new(15).expect("test frame batch ID")),
+        )
+        .expect("compatibility immediate transaction");
+        assert_eq!(
+            immediate.with_overlays(vec![overlay(8, 70)]).unwrap_err(),
+            OutputTransactionBuildError::OverlayForUnsupportedContent
+        );
     }
 }
+
