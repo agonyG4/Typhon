@@ -69,7 +69,9 @@ rearm it. Corners shared with another monitor are skipped.
 ## Night Shift
 
 Night Shift warms the display with the CRTC color matrix, layered on top of any
-True Tone white point. Run `astrea-nightshift` in the session. It watches
+True Tone white point. It runs as a user service (`resources/systemd/astrea-nightshift.service`,
+enable it with `systemctl --user enable --now $PWD/resources/systemd/astrea-nightshift.service`);
+Settings also starts it when you turn Night Shift on, and a lock keeps it to one instance. It watches
 `${XDG_CONFIG_HOME:-$HOME/.config}/AstreaOS/typhon/night-shift.json`, so edits
 apply immediately:
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=Astrea Night Shift scheduler for Typhon
+Documentation=file://%h/GitHub/Typhon/README.md
+
+[Service]
+ExecStart=%h/GitHub/Typhon/target/release/astrea-nightshift
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
