@@ -135,10 +135,10 @@ mod display_whitepoint;
 mod dmabuf_release;
 mod frame;
 mod frame_scene_identity;
-#[cfg(test)]
-mod frame_scene_identity_tests;
 mod gpu_screencopy_cycle;
 mod head_viewport;
+#[cfg(test)]
+mod frame_scene_identity_tests;
 mod input_transition_guard;
 mod kms_worker;
 mod kms_worker_startup;
@@ -170,8 +170,8 @@ mod presentation_cycle_tests;
 mod presentation_direct;
 mod presentation_metrics;
 mod presentation_o1;
-mod presentation_pipeline;
 mod presentation_policy;
+mod presentation_pipeline;
 mod presentation_protocol;
 mod presentation_ready;
 mod presentation_transactions;
