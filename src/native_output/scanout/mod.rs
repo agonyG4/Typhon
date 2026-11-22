@@ -9,6 +9,9 @@ mod atomic_render_domain;
 mod backend;
 mod direct;
 mod direct_lease;
+// Consumed by the overlay presentation path (multiplane phase 2b).
+#[allow(dead_code)]
+mod overlay_ownership;
 mod direct_policy;
 mod direct_transition;
 mod direct_validation;
@@ -37,6 +40,8 @@ pub(crate) use atomic_render_domain::{AtomicRenderDomainInfo, VirtualOutputRende
 pub(crate) use backend::*;
 pub(crate) use direct::*;
 pub(crate) use direct_lease::*;
+#[allow(unused_imports)]
+pub(crate) use overlay_ownership::*;
 pub(crate) use direct_policy::*;
 pub(crate) use direct_validation::*;
 pub(crate) use dumb::*;
