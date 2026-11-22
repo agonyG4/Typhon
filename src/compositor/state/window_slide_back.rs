@@ -60,6 +60,10 @@ fn slide_delta(under: PresentationRect, over: PresentationRect) -> (f64, f64) {
 
 struct SlideBackCandidate {
     root_surface_id: u32,
+    /// The workspace the window lives in. Slide Back only pairs windows of the
+    /// same one: a special workspace floats over the regular windows that stay
+    /// visible behind it, and those must not react to a raise inside it.
+    location: crate::wm::WorkspaceLocation,
     /// The window box the presentation track animates.
     home: PresentationRect,
     /// The box including server chrome, for overlap tests.
@@ -91,6 +95,7 @@ impl CompositorState {
         let outer = self.server_decoration_outer_rect(root_surface_id, home);
         Some(SlideBackCandidate {
             root_surface_id,
+            location: management.location(),
             home,
             outer,
         })
@@ -136,7 +141,8 @@ impl CompositorState {
             let Some(covering) = self.slide_back_candidate(covering_id) else {
                 continue;
             };
-            if !rects_intersect(raised.outer, covering.outer) {
+            if covering.location != raised.location
+                || !rects_intersect(raised.outer, covering.outer) {
                 continue;
             }
             let Some(scene_node_id) =
@@ -356,5 +362,34 @@ mod state_tests {
         assert!(!state.mode_transition_raise_roots.contains(&92));
         // A second return for the same leg is refused.
         assert!(!state.begin_window_slide_back_return(92, home));
+    }
+
+    #[test]
+    fn windows_of_another_workspace_location_never_slide() {
+        let mut state = CompositorState::new(None);
+        let below = mapped_window(&mut state, 91);
+        let cover = mapped_window(&mut state, 92);
+        // The cover lives in a special workspace that floats above the regular
+        // one; the regular window stays visible behind it.
+        state.window_mut(cover).expect("cover").management = Some(
+            crate::wm::WindowManagementState::new(crate::wm::WorkspaceLocation::Special(
+                crate::wm::SpecialWorkspaceId::DEFAULT,
+            ))
+            .with_layout(crate::wm::LayoutMembership::Floating),
+        );
+        state.toggle_special_workspace(crate::wm::SpecialWorkspaceId::DEFAULT);
+        state.rebuild_active_scene_view();
+        state.presentation_animator.set_enabled(true);
+        assert!(state.window_is_visible_in_active_scene(below));
+        assert!(state.window_is_visible_in_active_scene(cover));
+        let old_stacking = state.window_stacking.clone();
+        assert!(old_stacking.ends_with(&[below, cover]), "{old_stacking:?}");
+
+        assert!(state.raise_window_id(below));
+        state.begin_window_slide_back(below, &old_stacking);
+
+        assert!(state.window_slide_back.is_empty());
+        let node = state.presentation_scene_node_id_for_root(92).unwrap();
+        assert!(!state.presentation_animator.has_geometry_track(node));
     }
 }
