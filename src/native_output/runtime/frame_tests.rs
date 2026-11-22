@@ -678,6 +678,69 @@ fn resolved_native_frame_scene_carries_workspace_presentation_sample() {
 }
 
 #[test]
+fn workspace_overview_frame_scales_server_titlebars_with_window_previews() {
+    let socket_name = format!("typhon-overview-scaled-ssd-{}", process::id());
+    let mut server = OwnCompositorServer::bind_cpu_composition(&socket_name).unwrap();
+    assert!(server.set_output_size(1440, 900));
+    let windows = [
+        (801, WindowId::from_raw(801).unwrap()),
+        (802, WindowId::from_raw(802).unwrap()),
+    ];
+    server.install_native_frame_test_scene_with_server_decorations(
+        windows
+            .iter()
+            .map(|(root, _)| {
+                test_surface(
+                    *root,
+                    1200,
+                    700,
+                    SurfacePlacement::absolute_root_at(100, 100),
+                )
+            })
+            .collect(),
+        &windows,
+        None,
+    );
+    for (_, window) in windows {
+        assert!(
+            server
+                .set_test_window_workspace(window, oblivion_one::wm::WorkspaceId::new(1).unwrap())
+        );
+    }
+    let canonical = ResolvedNativeFrameScene::from_server_at(&server, AnimationTime::from_nanos(0));
+    let canonical_height = canonical
+        .decorations
+        .iter()
+        .find(|decoration| decoration.root_surface_id() == 801)
+        .unwrap()
+        .scene_snapshot()
+        .bounds()
+        .3;
+    drop(canonical);
+    assert!(server.toggle_workspace_overview(false));
+    let now = AnimationTime::monotonic_now().unwrap();
+    let frame = ResolvedNativeFrameScene::from_server_at(
+        &server,
+        AnimationTime::from_nanos(now.as_nanos() + 3_000_000_000),
+    );
+    let transform = frame.presentation.transform_for_root(801).unwrap();
+    let scale = transform.presented_rect.height() / transform.canonical_rect.height();
+    assert!(scale < 0.8, "the overview must shrink these large windows");
+    let height = frame
+        .decorations
+        .iter()
+        .find(|decoration| decoration.root_surface_id() == 801)
+        .unwrap()
+        .scene_snapshot()
+        .bounds()
+        .3;
+    assert!(
+        (f64::from(height) - f64::from(canonical_height) * scale).abs() <= 2.0,
+        "titlebar must shrink with content: height={height}, canonical={canonical_height}, scale={scale}"
+    );
+}
+
+#[test]
 fn workspace_overview_frame_has_no_compositor_chrome_and_blocks_scanout() {
     let socket_name = format!("typhon-workspace-overview-{}", process::id());
     let mut server = OwnCompositorServer::bind_cpu_composition(&socket_name).unwrap();

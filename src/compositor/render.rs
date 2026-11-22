@@ -327,7 +327,24 @@ impl DecorationRenderInstance {
         &self,
         transform: PresentationGroupTransform,
     ) -> Option<Self> {
-        let mapped_origin = map_decoration_point(
+        self.with_mapped_presentation_transform(transform, map_decoration_point)
+    }
+
+    /// Scale the whole decoration with an overview thumbnail, including its
+    /// titlebar and buttons. Ordinary resizing keeps using real chrome sizes.
+    pub fn with_overview_presentation_transform(
+        &self,
+        transform: PresentationGroupTransform,
+    ) -> Option<Self> {
+        self.with_mapped_presentation_transform(transform, PresentationGroupTransform::map_point)
+    }
+
+    fn with_mapped_presentation_transform(
+        &self,
+        transform: PresentationGroupTransform,
+        map_point: fn(PresentationGroupTransform, (f64, f64)) -> (f64, f64),
+    ) -> Option<Self> {
+        let mapped_origin = map_point(
             transform,
             (f64::from(self.origin_x), f64::from(self.origin_y)),
         );
@@ -341,6 +358,7 @@ impl DecorationRenderInstance {
                 (self.origin_x, self.origin_y),
                 rect,
                 mapped_origin,
+                map_point,
             )
         };
         let mut plan = self.plan.clone();
@@ -374,6 +392,7 @@ fn map_decoration_rect(
     origin: (i32, i32),
     rect: DecorationRect,
     mapped_origin: (i32, i32),
+    map_point: fn(PresentationGroupTransform, (f64, f64)) -> (f64, f64),
 ) -> Option<DecorationRect> {
     let canonical = PresentationRect::new(
         f64::from(origin.0.saturating_add(rect.x)),
@@ -381,8 +400,8 @@ fn map_decoration_rect(
         f64::from(rect.width),
         f64::from(rect.height),
     )?;
-    let (left, top) = map_decoration_point(transform, (canonical.x(), canonical.y()));
-    let (right, bottom) = map_decoration_point(
+    let (left, top) = map_point(transform, (canonical.x(), canonical.y()));
+    let (right, bottom) = map_point(
         transform,
         (
             canonical.x() + canonical.width(),
@@ -6047,6 +6066,45 @@ mod tests {
                 before_bounds.3,
             )
         );
+    }
+
+    #[test]
+    fn overview_decoration_projection_scales_titlebar_with_thumbnail() {
+        let instance = test_decoration_instance(100, 100);
+        let transform = PresentationGroupTransform::new(
+            1,
+            crate::presentation_animation::TransitionId::new(std::num::NonZeroU64::new(3).unwrap()),
+            PresentationRect::new(100.0, 126.0, 20.0, 20.0).unwrap(),
+            PresentationRect::new(200.0, 226.0, 10.0, 10.0).unwrap(),
+            false,
+        );
+        let projected = instance
+            .with_overview_presentation_transform(transform)
+            .unwrap();
+        let DecorationRenderPrimitive::SolidRect { rect, .. } = projected.primitives()[0] else {
+            panic!("expected titlebar");
+        };
+        assert_eq!(
+            rect.height, 13,
+            "the 26px titlebar must shrink with the half-size client"
+        );
+        assert_eq!(projected.origin(), (200, 213));
+        for (before, after) in instance
+            .primitives()
+            .iter()
+            .zip(projected.primitives())
+            .skip(1)
+        {
+            let (
+                DecorationRenderPrimitive::SolidRect { rect: before, .. },
+                DecorationRenderPrimitive::SolidRect { rect: after, .. },
+            ) = (before, after)
+            else {
+                panic!("expected buttons");
+            };
+            assert!(after.width <= before.width.div_ceil(2) + 1);
+            assert!(after.height <= before.height.div_ceil(2) + 1);
+        }
     }
 
     #[test]

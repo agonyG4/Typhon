@@ -129,7 +129,13 @@ pub(super) fn resolve_window_exit_frame_parts<'a>(
         .map(|decoration| {
             presentation
                 .transform_for_root(decoration.root_surface_id())
-                .and_then(|transform| decoration.with_presentation_transform(transform))
+                .and_then(|transform| {
+                    if overview {
+                        decoration.with_overview_presentation_transform(transform)
+                    } else {
+                        decoration.with_presentation_transform(transform)
+                    }
+                })
                 .unwrap_or(decoration)
         })
         .collect::<Vec<_>>();
