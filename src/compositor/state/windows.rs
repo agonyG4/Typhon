@@ -3281,7 +3281,16 @@ impl CompositorState {
         };
         if window.mode() != ToplevelMode::Fullscreen {
             let mode = window.mode();
-            let geometry = self.window_geometry_for_surface_mode(surface_id, mode);
+            // `window_geometry_for_mode(Normal)` is the whole output, not this
+            // window's size. GTK sends unset_fullscreen right before a titlebar
+            // move, so answering it with the output size made the window grow
+            // the moment a drag began. A Normal window keeps its current size.
+            let geometry = if mode == ToplevelMode::Normal {
+                self.current_root_window_geometry(surface_id)
+                    .unwrap_or_else(|| self.window_geometry_for_surface_mode(surface_id, mode))
+            } else {
+                self.window_geometry_for_surface_mode(surface_id, mode)
+            };
             return self
                 .send_configure_root_window_to(
                     surface_id,
