@@ -130,6 +130,17 @@ impl NativeScanoutBackend {
         }
     }
 
+    /// The overlay change a direct primary commit must carry; see
+    /// `AtomicEglGbmScanout::overlay_detach_for_direct`.
+    pub(crate) fn overlay_detach_for_direct(
+        &mut self,
+    ) -> crate::native_output::kms_worker::KmsOverlayUpdate {
+        match self {
+            Self::AtomicEglGbm(scanout) => scanout.overlay_detach_for_direct(),
+            _ => Default::default(),
+        }
+    }
+
     /// A page flip carrying an overlay-plane change completed: move the
     /// attached lease into overlay ownership and return the leases that left
     /// the screen so the caller can release them.

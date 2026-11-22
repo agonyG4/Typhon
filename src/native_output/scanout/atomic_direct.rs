@@ -289,6 +289,14 @@ pub(crate) struct DirectScanoutControl {
     pub(crate) overlay_client_probe: OverlayClientProbe,
     /// Client buffers currently scanned out on overlay planes.
     pub(crate) overlay_ownership: OverlayPlaneOwnership,
+    /// Window promotion to the overlay plane is opt-in (`TYPHON_OVERLAY_PROMOTION=1`).
+    pub(crate) overlay_promotion_enabled: bool,
+    /// The last window the scene offered for promotion. A window is promoted
+    /// only once it has been offered twice in a row at the same place, so a
+    /// window being dragged never is.
+    pub(crate) overlay_promotion_last: Option<(u32, u32, u32, u32, u32)>,
+    /// The overlay plane an attach was queued for, until a detach is queued.
+    pub(crate) overlay_attached_plane: Option<u32>,
     pub(crate) live_lease_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(super) identity_viewport_metadata_logged: bool,
     pub(super) last_debug_candidate: Option<(u32, u64, u64, u64)>,
@@ -751,6 +759,10 @@ impl DirectScanoutControl {
             validation_cache: DirectPlaneValidationCache::default(),
             overlay_client_probe: OverlayClientProbe::default(),
             overlay_ownership: OverlayPlaneOwnership::default(),
+            overlay_promotion_enabled: std::env::var("TYPHON_OVERLAY_PROMOTION")
+                .is_ok_and(|value| value == "1"),
+            overlay_promotion_last: None,
+            overlay_attached_plane: None,
             live_lease_count: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             identity_viewport_metadata_logged: false,
             last_debug_candidate: None,
@@ -864,10 +876,14 @@ impl DirectScanoutControl {
     }
 
     pub(super) fn complete_suspended(&mut self) -> DirectReleaseOutcome {
+        self.overlay_ownership.release_suspended();
         self.request_direct_release(DirectReleaseProof::Restored, false)
     }
 
     pub(super) fn suspend(&mut self) -> io::Result<()> {
+        self.overlay_ownership.suspend_for_restore();
+        self.overlay_attached_plane = None;
+        self.overlay_promotion_last = None;
         self.ownership.suspend_for_restore()?;
         self.inhibit_until_composited_present = true;
         Ok(())

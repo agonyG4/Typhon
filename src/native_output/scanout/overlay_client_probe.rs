@@ -21,6 +21,9 @@ pub(crate) struct OverlayClientProbeKey {
     pub(crate) source_height: u32,
     pub(crate) output_width: u32,
     pub(crate) output_height: u32,
+    /// Where the buffer lands; zero for a fullscreen probe.
+    pub(crate) offset_x: u32,
+    pub(crate) offset_y: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +135,8 @@ mod tests {
             source_height: 1080,
             output_width: 1920,
             output_height: 1080,
+            offset_x: 0,
+            offset_y: 0,
         }
     }
 

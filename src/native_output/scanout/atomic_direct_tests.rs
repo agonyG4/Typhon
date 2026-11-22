@@ -1092,3 +1092,17 @@ fn direct_physical_ownership_rejects_second_submission() {
     assert_eq!(cleanup_count.load(Ordering::Acquire), 0);
     assert_eq!(second_cleanup.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn overlay_promotion_is_off_unless_requested_and_suspend_forgets_it() {
+    let mut control = direct_control_for_transition_test();
+    // Opt-in: the environment variable is not set in the test environment.
+    assert!(!control.overlay_promotion_enabled || std::env::var("TYPHON_OVERLAY_PROMOTION").is_ok());
+
+    control.overlay_attached_plane = Some(8);
+    control.overlay_promotion_last = Some((1, 0, 0, 640, 480));
+    control.suspend().expect("suspend an idle control");
+    assert_eq!(control.overlay_attached_plane, None);
+    assert_eq!(control.overlay_promotion_last, None);
+    assert!(control.overlay_ownership.is_empty());
+}

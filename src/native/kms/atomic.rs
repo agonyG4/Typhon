@@ -315,6 +315,15 @@ impl AtomicPlaneGeometry {
         )
     }
 
+    /// A buffer of `width` x `height` shown 1:1 with its top-left corner at
+    /// (`x`, `y`) on the CRTC. The overlay-plane geometry of a promoted window.
+    pub fn window_at(x: u32, y: u32, width: u32, height: u32) -> Result<Self, AtomicKmsError> {
+        let mut geometry = Self::full_source_to_output(width, height, width, height)?;
+        geometry.crtc_x = u64::from(x);
+        geometry.crtc_y = u64::from(y);
+        Ok(geometry)
+    }
+
     pub fn full_source_to_output(
         source_width: u32,
         source_height: u32,

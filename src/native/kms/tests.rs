@@ -2433,3 +2433,13 @@ fn overlay_update_for_an_unknown_plane_is_a_missing_object() {
     assert_eq!(error.kind, AtomicKmsErrorKind::MissingObject);
     assert_eq!(request.assignment_count(), 0);
 }
+
+#[test]
+fn window_geometry_is_one_to_one_at_an_offset() {
+    let geometry = AtomicPlaneGeometry::window_at(100, 60, 640, 480).unwrap();
+    assert_eq!((geometry.crtc_x, geometry.crtc_y), (100, 60));
+    assert_eq!((geometry.crtc_w, geometry.crtc_h), (640, 480));
+    assert_eq!((geometry.src_x, geometry.src_y), (0, 0));
+    assert_eq!((geometry.src_w, geometry.src_h), (640 << 16, 480 << 16));
+    assert!(AtomicPlaneGeometry::window_at(0, 0, 0, 480).is_err());
+}

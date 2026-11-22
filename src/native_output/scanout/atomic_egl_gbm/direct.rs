@@ -289,6 +289,160 @@ fn settle_no_visual_change_transaction(
 
 impl AtomicEglGbmScanout {
     #[allow(clippy::too_many_arguments)]
+    /// The overlay change to carry with the next primary commit: attach the
+    /// promotable window's client buffer, detach a previous attachment that
+    /// no longer applies, or leave the plane alone.
+    ///
+    /// Never fails. Anything doubtful returns a detach (when something may be
+    /// attached) or `Unchanged`, so the primary composition, which still draws
+    /// every window, stays the source of truth.
+    pub(crate) fn plan_overlay_update(
+        &mut self,
+        kms: &KmsBackendSelection,
+        server: &OwnCompositorServer,
+        primary_framebuffer: FramebufferId,
+    ) -> crate::native_output::kms_worker::KmsOverlayUpdate {
+        use crate::native_output::kms_worker::KmsOverlayUpdate;
+        if !self.direct.overlay_promotion_enabled {
+            return KmsOverlayUpdate::Unchanged;
+        }
+        let Some(atomic) = kms.atomic() else {
+            return KmsOverlayUpdate::Unchanged;
+        };
+        let Some(overlay) = atomic.discovery().pipeline.overlay_planes.first() else {
+            return KmsOverlayUpdate::Unchanged;
+        };
+        let plane_id = overlay.plane_id.get();
+        let detach = |direct: &mut DirectScanoutControl| {
+            direct.overlay_promotion_last = None;
+            direct
+                .overlay_attached_plane
+                .take()
+                .map_or(KmsOverlayUpdate::Unchanged, |plane_id| {
+                    KmsOverlayUpdate::Detach { plane_id }
+                })
+        };
+        // Display scaling (virtual resolution) scales the primary, so the
+        // overlay's 1:1 placement would no longer line up with it.
+        if std::env::var_os("TYPHON_VIRTUAL_RESOLUTION").is_some() {
+            return detach(&mut self.direct);
+        }
+        let candidate = match server.overlay_promotion_scene_decision() {
+            Ok(candidate) => candidate,
+            Err(rejection) => {
+                direct_scanout_debug(format_args!(
+                    "overlay promotion rejected={}",
+                    rejection.as_str()
+                ));
+                return detach(&mut self.direct);
+            }
+        };
+        // NVIDIA accepts TEST_ONLY for render-only buffers and then scans them
+        // out corrupted, so only buffers the client allocated for scanout.
+        if !server.surface_buffer_allocated_for_scanout(
+            candidate.surface_id,
+            candidate.buffer_identity.id().get(),
+        ) {
+            return detach(&mut self.direct);
+        }
+        let (Ok(x), Ok(y)) = (
+            u32::try_from(candidate.target.x()),
+            u32::try_from(candidate.target.y()),
+        ) else {
+            return detach(&mut self.direct);
+        };
+        let (width, height) = (candidate.target.width(), candidate.target.height());
+        let seen = (candidate.surface_id, x, y, width, height);
+        if self.direct.overlay_promotion_last != Some(seen) {
+            self.direct.overlay_promotion_last = Some(seen);
+            return detach(&mut self.direct);
+        }
+        let Some(modifier) = candidate
+            .buffer
+            .planes()
+            .first()
+            .map(|plane| plane.descriptor().modifier.0)
+        else {
+            return detach(&mut self.direct);
+        };
+        let Ok(geometry) = oblivion_one::native::kms::AtomicPlaneGeometry::window_at(x, y, width, height)
+        else {
+            return detach(&mut self.direct);
+        };
+        let Ok((framebuffer, _)) = self
+            .direct
+            .framebuffer_cache
+            .get_or_import(&candidate.buffer_identity, &candidate.buffer)
+        else {
+            return detach(&mut self.direct);
+        };
+        let Some(framebuffer_id) = FramebufferId::new(framebuffer.framebuffer.get()) else {
+            return detach(&mut self.direct);
+        };
+        let fourcc = candidate.buffer.format().as_fourcc();
+        let key = OverlayClientProbeKey {
+            overlay_plane_id: plane_id,
+            fourcc,
+            modifier,
+            source_width: width,
+            source_height: height,
+            output_width: width,
+            output_height: height,
+            offset_x: x,
+            offset_y: y,
+        };
+        let (verdict, first_observation) = self.direct.overlay_client_probe.observe(
+            key,
+            overlay.supports(fourcc, modifier),
+            || {
+                atomic
+                    .commit_submitter()
+                    .test_primary_with_overlay(primary_framebuffer, 0, framebuffer_id, geometry)
+                    .map_err(|error| error.to_string())
+            },
+        );
+        if first_observation {
+            println!(
+                "native overlay promotion: window surface={} {} modifier={:#x} {width}x{height}+{x}+{y}: {}",
+                candidate.surface_id,
+                String::from_utf8_lossy(&fourcc.to_le_bytes()),
+                modifier,
+                verdict.describe(),
+            );
+        }
+        if !matches!(verdict, OverlayClientProbeResult::Accepted) {
+            return detach(&mut self.direct);
+        }
+        self.direct.overlay_attached_plane = Some(plane_id);
+        KmsOverlayUpdate::Attach {
+            framebuffer: framebuffer_id,
+            geometry,
+            lease: OverlayPlaneLease::new(
+                plane_id,
+                candidate.surface_id,
+                geometry,
+                candidate.buffer.clone(),
+                framebuffer,
+                std::sync::Arc::clone(&self.direct.live_lease_count),
+            ),
+        }
+    }
+
+    /// A direct primary commit replaces the composition the overlay sat on, so
+    /// it must take any attached overlay away with it.
+    pub(crate) fn overlay_detach_for_direct(
+        &mut self,
+    ) -> crate::native_output::kms_worker::KmsOverlayUpdate {
+        use crate::native_output::kms_worker::KmsOverlayUpdate;
+        self.direct.overlay_promotion_last = None;
+        self.direct
+            .overlay_attached_plane
+            .take()
+            .map_or(KmsOverlayUpdate::Unchanged, |plane_id| {
+                KmsOverlayUpdate::Detach { plane_id }
+            })
+    }
+
     /// A flip that changed an overlay plane completed; see
     /// `OverlayPlaneOwnership::present_completed`.
     pub(crate) fn complete_overlay_flip(
@@ -333,6 +487,8 @@ impl AtomicEglGbmScanout {
             source_height: candidate.buffer_size.height,
             output_width: candidate.output_size.width,
             output_height: candidate.output_size.height,
+            offset_x: 0,
+            offset_y: 0,
         };
         let (result, first_observation) = self.direct.overlay_client_probe.observe(
             key,

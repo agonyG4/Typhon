@@ -1351,6 +1351,7 @@ pub(super) fn present_cursor_for_presentation(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn queue_explicit_ready_for_presentation(
     worker: &KmsCommitWorkerHandle,
+    kms_backend: &KmsBackendSelection,
     explicit: &mut AtomicEglGbmScanout,
     server: &mut OwnCompositorServer,
     output_transactions: &mut OutputTransactionLedger,
@@ -1369,6 +1370,7 @@ pub(super) fn queue_explicit_ready_for_presentation(
 ) -> NativeResult<WorkerQueueOutcome> {
     let outcome = queue_explicit_composited_frame(
         worker,
+        kms_backend,
         explicit,
         server,
         output_transactions,
@@ -1479,6 +1481,7 @@ pub(super) fn submit_explicit_ready_for_presentation(
                 });
         let result = match queue_explicit_ready_for_presentation(
             worker,
+            kms_backend,
             explicit,
             server,
             output_transactions,
@@ -1823,7 +1826,7 @@ pub(super) fn finish_direct_worker_queued(
         primary_cursor_presentation: context.primary_cursor_presentation,
         cursor_pin: worker_cursor_pin(context.atomic_cursor, effective_cursor)?,
         direct_primary_lease: Some(direct_lease),
-        overlay: Default::default(),
+        overlay: scanout.overlay_detach_for_direct(),
         test_only_duration_ns: None,
         pacing_ticket: None,
         test_policy: KmsCommitTestPolicy::from_primary(test_only),

@@ -242,6 +242,7 @@ pub(super) fn handle_fatal_worker_jobs(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn queue_explicit_composited_frame(
     worker: &KmsCommitWorkerHandle,
+    kms_backend: &KmsBackendSelection,
     explicit: &mut AtomicEglGbmScanout,
     server: &mut OwnCompositorServer,
     output_transactions: &mut OutputTransactionLedger,
@@ -408,7 +409,7 @@ pub(super) fn queue_explicit_composited_frame(
         primary_cursor_presentation,
         cursor_pin: frozen_cursor_owner.and_then(|owner| owner.pin),
         direct_primary_lease: None,
-        overlay: Default::default(),
+        overlay: explicit.plan_overlay_update(kms_backend, server, framebuffer),
         test_only_duration_ns: None,
         pacing_ticket,
         test_policy,
