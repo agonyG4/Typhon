@@ -2348,3 +2348,30 @@ fn overlay_plane_disable_and_safe_disable_detach_overlays() {
     let disable = AtomicRequest::safe_disable(&pipeline).unwrap();
     assert!(disable.touches_object_kind(DrmObjectKind::OverlayPlane));
 }
+
+#[test]
+fn primary_with_overlay_test_reports_a_missing_overlay_without_touching_drm() {
+    let (connector, crtc, plane, connector_props, crtc_props, plane_props) = ids();
+    let pipeline = AtomicPipelineProperties {
+        connector,
+        crtc,
+        plane,
+        connector_props,
+        crtc_props,
+        plane_props,
+        cursor_plane: None,
+        overlay_planes: Vec::new(),
+        primary_scaling: None,
+    };
+    // The error is raised before any ioctl, so the invalid fd is never used.
+    let submitter = AtomicCommitSubmitter::new(-1, pipeline);
+    let error = submitter
+        .test_primary_with_overlay(
+            FramebufferId::new(5).unwrap(),
+            0,
+            FramebufferId::new(6).unwrap(),
+            AtomicPlaneGeometry::fullscreen(640, 360).unwrap(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, AtomicKmsErrorKind::MissingObject);
+}

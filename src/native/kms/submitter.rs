@@ -205,6 +205,45 @@ impl AtomicCommitSubmitter {
         )
     }
 
+    /// TEST_ONLY a primary-plane flip together with `overlay_framebuffer` on
+    /// overlay plane `overlay_index`, leaving the cursor plane untouched. It
+    /// answers whether the device accepts that client buffer (format,
+    /// modifier, size, scaling) on the overlay next to the primary plane.
+    /// This method can issue only TEST_ONLY.
+    pub fn test_primary_with_overlay(
+        &self,
+        primary_framebuffer: FramebufferId,
+        overlay_index: usize,
+        overlay_framebuffer: FramebufferId,
+        overlay_geometry: super::AtomicPlaneGeometry,
+    ) -> Result<(), AtomicKmsError> {
+        let overlay = self.pipeline.overlay_planes.get(overlay_index).ok_or_else(|| {
+            AtomicKmsError::new(
+                AtomicKmsErrorKind::MissingObject,
+                "pipeline has no such overlay plane",
+            )
+        })?;
+        let mut request = AtomicRequest::primary_flip(
+            self.pipeline.plane,
+            self.pipeline.plane_props.fb_id,
+            primary_framebuffer,
+        )?;
+        request.set_test_input_fence_none(&self.pipeline)?;
+        request.append_overlay_plane(
+            self.pipeline.crtc,
+            overlay,
+            overlay_framebuffer,
+            overlay_geometry,
+            None,
+        )?;
+        let submission = AtomicSubmission::test_only(request);
+        self.submit_request(
+            &submission,
+            AtomicKmsErrorKind::TestOnlyRejected,
+            "runtime atomic TEST_ONLY primary + overlay probe",
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn submit_primary_inner(
         &self,

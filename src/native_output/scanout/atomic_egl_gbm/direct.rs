@@ -289,6 +289,70 @@ fn settle_no_visual_change_transaction(
 
 impl AtomicEglGbmScanout {
     #[allow(clippy::too_many_arguments)]
+    /// Diagnostic only: once per kind of client buffer, TEST_ONLY it on the
+    /// overlay plane next to a primary plane showing the same framebuffer and
+    /// log the verdict. Never commits and never changes the direct decision.
+    fn probe_overlay_for_client_buffer(
+        &mut self,
+        kms: &KmsBackendSelection,
+        candidate: &oblivion_one::compositor::DirectScanoutSceneCandidate,
+        framebuffer: FramebufferId,
+    ) {
+        let Some(atomic) = kms.atomic() else {
+            return;
+        };
+        let Some(overlay) = atomic.discovery().pipeline.overlay_planes.first() else {
+            return;
+        };
+        let Some(modifier) = candidate
+            .buffer
+            .planes()
+            .first()
+            .map(|plane| plane.descriptor().modifier.0)
+        else {
+            return;
+        };
+        let fourcc = candidate.buffer.format().as_fourcc();
+        let key = OverlayClientProbeKey {
+            overlay_plane_id: overlay.plane_id.get(),
+            fourcc,
+            modifier,
+            source_width: candidate.buffer_size.width,
+            source_height: candidate.buffer_size.height,
+            output_width: candidate.output_size.width,
+            output_height: candidate.output_size.height,
+        };
+        let (result, first_observation) = self.direct.overlay_client_probe.observe(
+            key,
+            overlay.supports(fourcc, modifier),
+            || {
+                let geometry = oblivion_one::native::kms::AtomicPlaneGeometry::full_source_to_output(
+                    key.source_width,
+                    key.source_height,
+                    key.output_width,
+                    key.output_height,
+                )
+                .map_err(|error| error.to_string())?;
+                atomic
+                    .commit_submitter()
+                    .test_primary_with_overlay(framebuffer, 0, framebuffer, geometry)
+                    .map_err(|error| error.to_string())
+            },
+        );
+        if first_observation {
+            println!(
+                "native overlay probe: client buffer {} modifier={:#x} {}x{} -> {}x{}: {}",
+                String::from_utf8_lossy(&fourcc.to_le_bytes()),
+                modifier,
+                key.source_width,
+                key.source_height,
+                key.output_width,
+                key.output_height,
+                result.describe(),
+            );
+        }
+    }
+
     pub(crate) fn try_direct_scanout(
         &mut self,
         kms: &KmsBackendSelection,
@@ -713,6 +777,7 @@ impl AtomicEglGbmScanout {
             }
         };
         presentation_mode = qualified_state.mode;
+        self.probe_overlay_for_client_buffer(kms, &candidate, framebuffer.framebuffer);
         let validation_key = qualified_validation_key
             .expect("qualified direct presentation mode retains its exact validation key");
         if presentation_mode != requested_presentation_mode {

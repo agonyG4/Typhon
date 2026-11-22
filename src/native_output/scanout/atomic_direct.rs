@@ -285,6 +285,8 @@ pub(crate) struct DirectScanoutControl {
     pub(crate) drm_session_generation: DrmSessionGeneration,
     pub(crate) output_epoch: OutputEpochId,
     pub(crate) validation_cache: DirectPlaneValidationCache,
+    /// TEST_ONLY verdicts for client buffers on the overlay plane; diagnostic.
+    pub(crate) overlay_client_probe: OverlayClientProbe,
     pub(crate) live_lease_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(super) identity_viewport_metadata_logged: bool,
     pub(super) last_debug_candidate: Option<(u32, u64, u64, u64)>,
@@ -745,6 +747,7 @@ impl DirectScanoutControl {
             drm_session_generation,
             output_epoch,
             validation_cache: DirectPlaneValidationCache::default(),
+            overlay_client_probe: OverlayClientProbe::default(),
             live_lease_count: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             identity_viewport_metadata_logged: false,
             last_debug_candidate: None,
@@ -769,6 +772,7 @@ impl DirectScanoutControl {
 
     pub(crate) fn invalidate_direct_validation_cache(&mut self) {
         self.validation_cache.invalidate_all();
+        self.overlay_client_probe.invalidate();
     }
 
     pub(crate) fn active_surface(&self) -> Option<u32> {
