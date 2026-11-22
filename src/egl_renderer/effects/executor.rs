@@ -109,6 +109,7 @@ use capture_exec::SceneWorkPreservation;
 use capture_exec::*;
 mod replay;
 pub(crate) use replay::SceneReplayWorkMode;
+pub(crate) use replay::disjoint_scissor_rects;
 #[cfg(test)]
 pub(crate) use replay::replay_capture_region_layout;
 use replay::*;
@@ -126,7 +127,7 @@ pub(crate) use pass_counters::{
 pub(crate) use retained::retained_output_candidates;
 pub(crate) use retained::{
     RetainedOutputPlan, plan_retained_effect_outputs, retained_effect_output_counters,
-    set_retained_effect_outputs_enabled, set_scene_trace_frames, set_scene_trace_probe, take_scene_trace_frame, take_scene_trace_probe,
+    set_retained_effect_outputs_enabled, set_scene_trace_frames, set_scene_trace_probe, set_scene_trace_probe_size, scene_trace_probe_size, scene_trace_frame_pending, exec_trace_requested, set_exec_trace_requested, take_scene_trace_frame, take_scene_trace_probe,
 };
 use retained::{retained_output_plan_for_graph, retained_trace};
 

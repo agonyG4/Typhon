@@ -957,6 +957,42 @@ fn parse_effects_command(
         ));
     }
     if positionals.first().map(String::as_str) == Some("retained")
+        && let Some((name, value)) = positionals.get(1).and_then(|arg| {
+            ["checkpoint", "fusion", "coverage"]
+                .into_iter()
+                .find_map(|name| arg.strip_prefix(&format!("{name}=")).map(|v| (name, v.to_string())))
+        })
+    {
+        let enabled = match value.as_str() {
+            "on" => true,
+            "off" => false,
+            _ => {
+                return Err(AstreactlError::Usage(format!(
+                    "effects retained {name}=on|off"
+                )));
+            }
+        };
+        return Ok((
+            "effects",
+            "effects.retained",
+            serde_json::json!({ name: enabled }),
+        ));
+    }
+    if positionals.first().map(String::as_str) == Some("retained")
+        && let Some(shared) = positionals.get(1).and_then(|arg| arg.strip_prefix("shared="))
+    {
+        let shared = match shared {
+            "on" => true,
+            "off" => false,
+            _ => return Err(AstreactlError::Usage("effects retained shared=on|off".to_string())),
+        };
+        return Ok((
+            "effects",
+            "effects.retained",
+            serde_json::json!({"shared": shared}),
+        ));
+    }
+    if positionals.first().map(String::as_str) == Some("retained")
         && let Some(full) = positionals.get(1).and_then(|arg| arg.strip_prefix("full="))
     {
         let full = match full {
@@ -973,21 +1009,35 @@ fn parse_effects_command(
     if positionals.first().map(String::as_str) == Some("retained")
         && let Some(frames) = positionals.get(1).and_then(|arg| arg.strip_prefix("trace="))
     {
-        let usage = || AstreactlError::Usage("effects retained trace=FRAMES[@X,Y]".to_string());
-        let (frames, probe) = match frames.split_once('@') {
+        let usage =
+            || AstreactlError::Usage("effects retained trace=FRAMES[@X,Y[,W,H]]".to_string());
+        let (frames, exec) = match frames.strip_suffix(",exec") {
+            Some(frames) => (frames, true),
+            None => (frames, false),
+        };
+        let (frames, probe, probe_size) = match frames.split_once('@') {
             Some((frames, probe)) => {
-                let (x, y) = probe.split_once(',').ok_or_else(usage)?;
-                let x = x.parse::<u32>().map_err(|_| usage())?;
-                let y = y.parse::<u32>().map_err(|_| usage())?;
-                (frames, serde_json::json!([x, y]))
+                let parts = probe
+                    .split(',')
+                    .map(|part| part.parse::<u32>().map_err(|_| usage()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                match parts.as_slice() {
+                    [x, y] => (frames, serde_json::json!([x, y]), serde_json::Value::Null),
+                    [x, y, w, h] => (
+                        frames,
+                        serde_json::json!([x, y]),
+                        serde_json::json!([w, h]),
+                    ),
+                    _ => return Err(usage()),
+                }
             }
-            None => (frames, serde_json::Value::Null),
+            None => (frames, serde_json::Value::Null, serde_json::Value::Null),
         };
         let frames = frames.parse::<u64>().map_err(|_| usage())?;
         return Ok((
             "effects",
             "effects.retained",
-            serde_json::json!({"trace": frames, "probe": probe}),
+            serde_json::json!({"trace": frames, "probe": probe, "probe_size": probe_size, "exec": exec}),
         ));
     }
     if positionals.first().map(String::as_str) == Some("retained") && positionals.len() <= 2 {

@@ -1335,7 +1335,10 @@ impl EffectExecutionContext<'_> {
             .saturating_add(1);
         let texture_binds_before = self.scene.frame_stats.texture_binds;
         let draw_calls_before = self.scene.frame_stats.draw_calls;
-        for rect in rects {
+        // Per-rect scene draws blend translucent surfaces once per rect;
+        // overlapping rects would composite them twice in the overlap.
+        let disjoint_rects = super::replay::disjoint_scissor_rects(rects.to_vec());
+        for rect in &disjoint_rects {
             let y = match framebuffer_origin {
                 OutputFramebufferOrigin::BottomLeft => self
                     .scene
@@ -1400,7 +1403,11 @@ impl EffectExecutionContext<'_> {
         rects: &[OutputRect],
         framebuffer_origin: OutputFramebufferOrigin,
     ) -> RendererResult<()> {
-        for rect in rects {
+        // Overlays blend once per rect; the repaint rects may overlap (a
+        // window and a menu above it), which drew translucent overlays twice
+        // in the overlap: brighter, flickering menus in partial repaints.
+        let disjoint_rects = super::replay::disjoint_scissor_rects(rects.to_vec());
+        for rect in &disjoint_rects {
             let y = match framebuffer_origin {
                 OutputFramebufferOrigin::BottomLeft => self
                     .scene

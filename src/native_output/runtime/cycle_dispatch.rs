@@ -199,12 +199,26 @@ struct EffectsRetainedArgs {
     /// Output pixel read back after each traced frame.
     #[serde(default)]
     probe: Option<(u32, u32)>,
+    /// Probe block size; larger than 1x1 also dumps PPM frames.
+    #[serde(default)]
+    probe_size: Option<(u32, u32)>,
+    #[serde(default)]
+    exec: Option<bool>,
     /// Force every frame to repaint in full (buffer age ignored).
     #[serde(default)]
     full_repaint: Option<bool>,
     /// Release superseded client DMA-BUFs at their last use.
     #[serde(default)]
     early_release: Option<bool>,
+    /// Allow shared (precomputed) window and shell backdrops.
+    #[serde(default)]
+    shared: Option<bool>,
+    #[serde(default)]
+    checkpoint: Option<bool>,
+    #[serde(default)]
+    fusion: Option<bool>,
+    #[serde(default)]
+    coverage: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1462,10 +1476,28 @@ impl NativeRuntime {
             }
             if let Some(frames) = args.trace {
                 crate::egl_renderer::set_scene_trace_probe(args.probe);
+                crate::egl_renderer::set_scene_trace_probe_size(args.probe_size);
+                crate::egl_renderer::set_exec_trace_requested(args.exec.unwrap_or(false));
                 crate::egl_renderer::set_scene_trace_frames(frames);
             }
             if let Some(full) = args.full_repaint {
                 crate::egl_renderer::set_force_full_repaint(full);
+            }
+            if let Some(enabled) = args.checkpoint {
+                crate::egl_renderer::set_checkpoint_cache_enabled(enabled);
+                self.queued_redraw_requested = true;
+            }
+            if let Some(enabled) = args.fusion {
+                crate::egl_renderer::set_terminal_fusion_allowed(enabled);
+                self.queued_redraw_requested = true;
+            }
+            if let Some(enabled) = args.coverage {
+                crate::egl_renderer::set_effect_coverage_enabled(enabled);
+                self.queued_redraw_requested = true;
+            }
+            if let Some(shared) = args.shared {
+                crate::egl_renderer::set_shared_backdrops_enabled(shared);
+                self.queued_redraw_requested = true;
             }
             if let Some(early) = args.early_release {
                 crate::egl_renderer::set_dmabuf_release_at_last_use(early);

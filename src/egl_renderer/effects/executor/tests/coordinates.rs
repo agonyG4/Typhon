@@ -651,3 +651,24 @@ fn before_surface_visual_group_execution_keeps_root_and_decoration_commands() {
         vec![0, 1, 2]
     );
 }
+
+#[test]
+fn overlapping_damage_scissors_draw_each_pixel_once() {
+    let window = OutputRect::new(72, 72, 1439, 882);
+    let menu = OutputRect::new(6, 52, 204, 274);
+    let rects = disjoint_scissor_rects(vec![window, menu, menu]);
+    for (index, a) in rects.iter().enumerate() {
+        for b in &rects[index + 1..] {
+            assert!(
+                intersect_output_rect(*a, *b).is_none(),
+                "{a:?} overlaps {b:?}"
+            );
+        }
+    }
+    let pixels: u64 = rects
+        .iter()
+        .map(|rect| u64::from(rect.width) * u64::from(rect.height))
+        .sum();
+    let overlap = u64::from(210_u32 - 72) * u64::from(326_u32 - 72);
+    assert_eq!(pixels, 1439 * 882 + 204 * 274 - overlap);
+}

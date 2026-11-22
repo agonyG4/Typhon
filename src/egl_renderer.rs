@@ -55,7 +55,7 @@ pub(in crate::egl_renderer) use checkpoint::{
 #[cfg(test)]
 pub(crate) use effects::replay_capture_region_layout;
 pub(crate) use effects::{
-    effect_pass_counters_json, retained_effect_output_counters, set_retained_effect_outputs_enabled, set_scene_trace_frames, set_scene_trace_probe,
+    effect_pass_counters_json, retained_effect_output_counters, set_retained_effect_outputs_enabled, set_shared_backdrops_enabled, set_checkpoint_cache_enabled, set_effect_coverage_enabled, set_terminal_fusion_allowed, set_scene_trace_frames, set_scene_trace_probe, set_scene_trace_probe_size, set_exec_trace_requested,
 };
 pub(crate) use egl_support::{
     CreatedGlesContext, EglContextPriorityPolicy, EglSwapBuffersWithDamage,

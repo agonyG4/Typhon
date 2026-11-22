@@ -50,8 +50,11 @@ pub(super) fn prepare_checkpoint_cache_bindings(
     active_output_texture_available: bool,
     debug_config: EffectDebugConfig,
 ) -> PreparedCheckpointCaptures {
-    let candidates =
-        checkpoint_capture_cache_candidates(graph, &debug_config, active_output_texture_available);
+    let candidates = if super::super::checkpoint_cache_enabled() {
+        checkpoint_capture_cache_candidates(graph, &debug_config, active_output_texture_available)
+    } else {
+        Vec::new()
+    };
     let graph_peak_bytes = estimate_graph_peak_bytes(graph).ok();
     effect_resources.prepare_checkpoint_captures(gl, compatibility, graph_peak_bytes, &candidates)
 }

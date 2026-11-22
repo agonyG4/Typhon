@@ -45,6 +45,49 @@ pub(crate) fn parse_precomputed_window_blur_policy(
     }
 }
 
+static SHARED_BACKDROPS_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Runtime switch for every shared backdrop, window and shell
+/// (`astreactl effects retained shared=on|off`). Off forces the exact
+/// per-instance backdrop graph without a restart, for A/B of artifacts.
+pub(crate) fn set_shared_backdrops_enabled(enabled: bool) {
+    SHARED_BACKDROPS_DISABLED.store(!enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn shared_backdrops_enabled() -> bool {
+    !SHARED_BACKDROPS_DISABLED.load(Ordering::Relaxed)
+}
+
+/// Runtime bisection switches for on-screen-only blur artifacts
+/// (`astreactl effects retained checkpoint=|fusion=|coverage=on|off`).
+static CHECKPOINT_CACHE_DISABLED: AtomicBool = AtomicBool::new(false);
+static TERMINAL_FUSION_DISABLED: AtomicBool = AtomicBool::new(false);
+static COVERAGE_DISABLED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_checkpoint_cache_enabled(enabled: bool) {
+    CHECKPOINT_CACHE_DISABLED.store(!enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn checkpoint_cache_enabled() -> bool {
+    !CHECKPOINT_CACHE_DISABLED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_terminal_fusion_allowed(enabled: bool) {
+    TERMINAL_FUSION_DISABLED.store(!enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn terminal_fusion_allowed() -> bool {
+    !TERMINAL_FUSION_DISABLED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_effect_coverage_enabled(enabled: bool) {
+    COVERAGE_DISABLED.store(!enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn effect_coverage_enabled() -> bool {
+    !COVERAGE_DISABLED.load(Ordering::Relaxed)
+}
+
 fn warn_unknown_policy_once() {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {

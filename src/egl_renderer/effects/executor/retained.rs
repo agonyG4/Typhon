@@ -351,6 +351,22 @@ pub(crate) fn set_scene_trace_frames(frames: u64) {
     SCENE_TRACE_FRAMES.store(frames, Relaxed);
 }
 
+static EXEC_TRACE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// `trace=N@X,Y,W,H,exec`: also log the effect execution trace.
+pub(crate) fn set_exec_trace_requested(enabled: bool) {
+    EXEC_TRACE_REQUESTED.store(enabled, Relaxed);
+}
+
+pub(crate) fn exec_trace_requested() -> bool {
+    EXEC_TRACE_REQUESTED.load(Relaxed)
+}
+
+/// Whether a traced frame is still pending (it will be claimed this frame).
+pub(crate) fn scene_trace_frame_pending() -> bool {
+    SCENE_TRACE_FRAMES.load(Relaxed) > 0
+}
+
 /// Claims one traced frame; false once the budget is spent.
 pub(crate) fn take_scene_trace_frame() -> bool {
     let traced = SCENE_TRACE_FRAMES
@@ -369,6 +385,20 @@ pub(crate) fn set_scene_trace_probe(probe: Option<(u32, u32)>) {
         probe.map_or(u64::MAX, |(x, y)| (u64::from(x) << 32) | u64::from(y)),
         Relaxed,
     );
+}
+
+static SCENE_TRACE_PROBE_SIZE: AtomicU64 = AtomicU64::new((1 << 32) | 1);
+
+/// Size of the probed output block (`trace=N@X,Y,W,H`); blocks larger than
+/// one pixel are also dumped as PPM images per traced frame.
+pub(crate) fn set_scene_trace_probe_size(size: Option<(u32, u32)>) {
+    let (w, h) = size.unwrap_or((1, 1));
+    SCENE_TRACE_PROBE_SIZE.store((u64::from(w.max(1)) << 32) | u64::from(h.max(1)), Relaxed);
+}
+
+pub(crate) fn scene_trace_probe_size() -> (u32, u32) {
+    let size = SCENE_TRACE_PROBE_SIZE.load(Relaxed);
+    ((size >> 32) as u32, size as u32)
 }
 
 /// The probe pixel when the frame just composited was traced.
@@ -418,3 +448,71 @@ pub(super) fn retained_trace(plan: &RetainedOutputPlan, runtime: &EffectRuntime)
         "typhon effect: event=retained_outputs frames={frames} since={previous} hits={hits} candidates={candidates} entries={entries} bytes={bytes}",
     );
 }
+
+/// Whether a traced frame with a probe block is executing now.
+pub(crate) fn scene_trace_stage_probe_active() -> bool {
+    SCENE_TRACE_PROBE_PENDING.load(Relaxed) && SCENE_TRACE_PROBE.load(Relaxed) != u64::MAX
+}
+
+/// Diagnostic: during a traced frame with a probe block, dumps the block of
+/// the given framebuffer as it stands mid-frame (`<frame>-<label>.ppm`) and
+/// logs its hash, so a wrong partial frame can be bisected by stage.
+pub(crate) fn scene_trace_stage_probe(
+    gl: &glow::Context,
+    framebuffer: Option<glow::Framebuffer>,
+    output_size: (u32, u32),
+    bottom_left_origin: bool,
+    label: &str,
+) {
+    use glow::HasContext;
+    if !SCENE_TRACE_PROBE_PENDING.load(Relaxed) {
+        return;
+    }
+    let probe = SCENE_TRACE_PROBE.load(Relaxed);
+    if probe == u64::MAX {
+        return;
+    }
+    let (x, y) = ((probe >> 32) as u32, probe as u32);
+    let (w, h) = scene_trace_probe_size();
+    if w <= 1 || x >= output_size.0 || y >= output_size.1 {
+        return;
+    }
+    let w = w.min(output_size.0 - x);
+    let h = h.min(output_size.1 - y);
+    let row = if bottom_left_origin { output_size.1 - y - h } else { y };
+    let mut pixels = vec![0_u8; w as usize * h as usize * 4];
+    unsafe {
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, framebuffer);
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+        gl.read_pixels(
+            x as i32,
+            row as i32,
+            w as i32,
+            h as i32,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(&mut pixels)),
+        );
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for r in 0..h {
+        let src = if bottom_left_origin { h - 1 - r } else { r } as usize;
+        for px in pixels[src * w as usize * 4..(src + 1) * w as usize * 4].chunks_exact(4) {
+            for c in 0..3 {
+                hash = (hash ^ u64::from(px[c])).wrapping_mul(0x100_0000_01b3);
+            }
+            ppm.extend_from_slice(&px[..3]);
+        }
+    }
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("typhon-probe");
+    let _ = std::fs::create_dir_all(&dir);
+    let seq = STAGE_PROBE_SEQ.fetch_add(1, Relaxed);
+    let _ = std::fs::write(dir.join(format!("stage-{seq:06}-{label}.ppm")), &ppm);
+    eprintln!("scene-stage seq={seq} label={label} hash={hash:016x}");
+}
+
+static STAGE_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);

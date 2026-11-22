@@ -449,6 +449,9 @@ pub(super) fn draw_damage_scissors(
                 .collect()
         });
     }
+    // One quad per scissor: overlapping scissors would blend a translucent
+    // composite twice in the overlap (brighter, flickering menus over blur).
+    let rects = disjoint_scissor_rects(rects);
     unsafe {
         gl.enable(glow::SCISSOR_TEST);
         for rect in rects {
@@ -456,6 +459,26 @@ pub(super) fn draw_damage_scissors(
             gl.draw_arrays(glow::TRIANGLES, 0, 6);
         }
     }
+}
+
+/// Splits scissor rects into disjoint pieces covering the same pixels, so
+/// every pixel is drawn exactly once.
+pub(crate) fn disjoint_scissor_rects(rects: Vec<OutputRect>) -> Vec<OutputRect> {
+    let mut disjoint = Vec::<OutputRect>::with_capacity(rects.len());
+    for rect in rects {
+        let mut fragments = vec![rect];
+        for kept in &disjoint {
+            fragments = fragments
+                .into_iter()
+                .flat_map(|fragment| subtract_output_rect(fragment, *kept))
+                .collect();
+            if fragments.is_empty() {
+                break;
+            }
+        }
+        disjoint.extend(fragments);
+    }
+    disjoint
 }
 
 pub(super) fn effect_damage_to_texture_rects(

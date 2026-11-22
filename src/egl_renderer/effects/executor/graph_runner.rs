@@ -414,6 +414,24 @@ pub(super) fn final_output_spill_work(
     extra_scene_work(&written, repaint_rects)
 }
 
+fn stage_probe(
+    renderer: &EffectExecutionContext<'_>,
+    framebuffer: Option<glow::Framebuffer>,
+    framebuffer_origin: OutputFramebufferOrigin,
+    label: impl FnOnce() -> String,
+) {
+    if !super::retained::scene_trace_stage_probe_active() {
+        return;
+    }
+    super::retained::scene_trace_stage_probe(
+        renderer.gl,
+        framebuffer,
+        renderer.scene.current_size,
+        matches!(framebuffer_origin, OutputFramebufferOrigin::BottomLeft),
+        &label(),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_graph_passes_inner(
     renderer: &mut EffectExecutionContext<'_>,
@@ -532,6 +550,7 @@ pub(super) fn execute_graph_passes_inner(
         } else {
             None
         };
+    stage_probe(renderer, targets.composition_draw.framebuffer, framebuffer_origin, || "start".into());
     let execution_result = (|| -> RendererResult<EffectExecutionStats> {
         if reconstruct_internal_scene_work {
             renderer.clear_effect_scene_work(
@@ -1779,6 +1798,12 @@ pub(super) fn execute_graph_passes_inner(
                 })?;
                 valid_regions.insert(pass.output.expect("validated pass output"), output_region);
             }
+            stage_probe(
+                renderer,
+                targets.composition_draw.framebuffer,
+                framebuffer_origin,
+                || format!("p{}-{:?}", pass.id.get(), pass.kind),
+            );
             if renderer.runtime.effect_trace.enabled() {
                 renderer.runtime.effect_trace.pass_boundary(
                     "end",
@@ -1852,6 +1877,7 @@ pub(super) fn execute_graph_passes_inner(
                 targets.composition_draw,
             )?;
         }
+        stage_probe(renderer, targets.composition_draw.framebuffer, framebuffer_origin, || "final".into());
         if !skip_final_scene_replay && renderer.runtime.effect_trace.enabled() {
             let metrics = scene_work_state.work_trace_metrics();
             renderer.runtime.effect_trace.final_scene_replay_boundary(
@@ -1873,6 +1899,7 @@ pub(super) fn execute_graph_passes_inner(
                 .release(preservation.texture);
             restore_result?;
             release_result?;
+            stage_probe(renderer, targets.composition_draw.framebuffer, framebuffer_origin, || "restored".into());
         }
         stats.instances = selection.executed_instances.len();
         stats.scene_replay_work_overflow_fallbacks =

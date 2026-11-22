@@ -998,8 +998,11 @@ impl FramePipeline<'_> {
             self.effect_execution_context_with_lifecycle_replay(replay_lifecycle)
                 .draw_scene_region_plan()?;
             if draw_external_overlays {
-                for repair_index in 0..repair_count {
-                    let repair = self.scene.scene_region_plan.repairs[repair_index];
+                // Overlays blend; overlapping repairs would draw them twice.
+                let repairs = super::super::effects::disjoint_scissor_rects(
+                    self.scene.scene_region_plan.repairs.to_vec(),
+                );
+                for repair in repairs {
                     self.draw_command_batch(false, Some(repair), replay_lifecycle)?;
                 }
             }
@@ -1051,18 +1054,31 @@ impl FramePipeline<'_> {
                                 }
                             }
                             LegacySceneScissoredPhase::ExternalOverlays(index) => {
-                                if draw_external_overlays {
-                                    let [x, y, width, height] = scissors[index];
-                                    let output_rect = super::super::gl_scissor_to_output_rect(
-                                        [x, y, width, height],
-                                        self.scene.current_size.1,
-                                        framebuffer_origin,
+                                // All overlays at once over disjoint rects:
+                                // overlapping scissors would blend them twice.
+                                if draw_external_overlays && index == 0 {
+                                    let rects = super::super::effects::disjoint_scissor_rects(
+                                        scissors
+                                            .iter()
+                                            .filter_map(|scissor| {
+                                                super::super::gl_scissor_to_output_rect(
+                                                    *scissor,
+                                                    self.scene.current_size.1,
+                                                    framebuffer_origin,
+                                                )
+                                            })
+                                            .collect(),
                                     );
-                                    draw_result = self.draw_command_batch(
-                                        false,
-                                        output_rect,
-                                        replay_lifecycle,
-                                    );
+                                    for rect in rects {
+                                        draw_result = self.draw_command_batch(
+                                            false,
+                                            Some(rect),
+                                            replay_lifecycle,
+                                        );
+                                        if draw_result.is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }

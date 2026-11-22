@@ -70,6 +70,21 @@ impl<'a> FramePipeline<'a> {
         self.realize_consumers(egl, egl_display, &request, &planned, &consumers)?;
         self.execute_frame(&request, &planned, framebuffer_origin)?;
         if let Some((x, y)) = crate::egl_renderer::effects::take_scene_trace_probe() {
+            let final_damage = match &planned.execution_plan {
+                oblivion_one::effects::FrameExecutionPlan::EffectGraph(graph) => {
+                    format!("{:?}", graph.final_damage.rects())
+                }
+                oblivion_one::effects::FrameExecutionPlan::LegacyScene => "legacy".to_string(),
+            };
+            eprintln!(
+                "scene-plan frame={:?} mode={:?} age={:?} render={:?} repair={:?} final_damage={}",
+                request.frame_id,
+                planned.plan.mode,
+                planned.plan.buffer_age,
+                planned.plan.render_damage,
+                planned.plan.repair_damage,
+                final_damage
+            );
             self.trace_probe_pixel(&request, x, y, framebuffer_origin);
         }
         Ok(self.settle_frame(planned))
@@ -90,27 +105,67 @@ impl<'a> FramePipeline<'a> {
         if x >= request.width || y >= request.height {
             return;
         }
-        let row = match framebuffer_origin {
-            super::super::OutputFramebufferOrigin::BottomLeft => request.height - 1 - y,
+        let (w, h) = crate::egl_renderer::effects::scene_trace_probe_size();
+        let w = w.min(request.width - x);
+        let h = h.min(request.height - y);
+        let bottom_row = match framebuffer_origin {
+            super::super::OutputFramebufferOrigin::BottomLeft => request.height - y - h,
             _ => y,
         };
-        let mut pixel = [0_u8; 4];
+        let mut pixels = vec![0_u8; w as usize * h as usize * 4];
         unsafe {
             self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, self.scene.active_output_framebuffer);
             self.gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
             self.gl.read_pixels(
                 x as i32,
-                row as i32,
-                1,
-                1,
+                bottom_row as i32,
+                w as i32,
+                h as i32,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(&mut pixel)),
+                glow::PixelPackData::Slice(Some(&mut pixels)),
             );
         }
+        // Rows in top-down output order.
+        let flip = matches!(framebuffer_origin, super::super::OutputFramebufferOrigin::BottomLeft);
+        let row_at = |r: u32| {
+            let src = if flip { h - 1 - r } else { r } as usize;
+            &pixels[src * w as usize * 4..(src + 1) * w as usize * 4]
+        };
+        let first = row_at(0);
+        if w == 1 && h == 1 {
+            eprintln!(
+                "scene-probe frame={:?} at={x},{y} rgba={},{},{},{}",
+                request.frame_id, first[0], first[1], first[2], first[3]
+            );
+            return;
+        }
+        let mut sum = [0_u64; 3];
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for r in 0..h {
+            for px in row_at(r).chunks_exact(4) {
+                for c in 0..3 {
+                    sum[c] += u64::from(px[c]);
+                    hash = (hash ^ u64::from(px[c])).wrapping_mul(0x100_0000_01b3);
+                }
+                ppm.extend_from_slice(&px[..3]);
+            }
+        }
+        let n = u64::from(w) * u64::from(h);
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("typhon-probe");
+        let _ = std::fs::create_dir_all(&dir);
+        let frame = request.frame_id.unwrap_or(0);
+        let _ = std::fs::write(dir.join(format!("{frame:08}.ppm")), &ppm);
         eprintln!(
-            "scene-probe frame={:?} at={x},{y} rgba={},{},{},{}",
-            request.frame_id, pixel[0], pixel[1], pixel[2], pixel[3]
+            "scene-probe frame={:?} at={x},{y} size={w}x{h} mean={},{},{} hash={hash:016x}",
+            request.frame_id,
+            sum[0] / n,
+            sum[1] / n,
+            sum[2] / n
         );
     }
 }

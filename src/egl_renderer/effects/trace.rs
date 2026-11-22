@@ -50,6 +50,10 @@ fn trace_config() -> TraceConfig {
     TraceConfig::from_env(std::env::var_os(TRACE_ENV).as_deref())
 }
 
+const fn tracing_enabled_const(env: bool, traced: bool) -> bool {
+    env || traced
+}
+
 fn tracing_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| trace_config().enabled())
@@ -675,6 +679,7 @@ impl EffectExecutionTrace {
         }
     }
 
+    #[cfg(test)]
     pub(crate) const fn with_frame_context(
         self,
         frame_id: Option<u64>,
@@ -688,6 +693,16 @@ impl EffectExecutionTrace {
             render_generation,
             scene_generation,
             scene_signature,
+        }
+    }
+
+    /// Enables the execution trace for one frame traced through
+    /// `astreactl effects retained trace=N` even without the environment
+    /// switch.
+    pub(crate) const fn with_frame_trace(self, traced: bool) -> Self {
+        Self {
+            enabled: tracing_enabled_const(self.enabled, traced),
+            ..self
         }
     }
 

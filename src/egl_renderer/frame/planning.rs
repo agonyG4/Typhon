@@ -98,7 +98,8 @@ fn shell_backdrop_validated_scene<'a>(
     if !scene.instances.iter().any(is_shell_candidate) {
         return std::borrow::Cow::Borrowed(scene);
     }
-    let point_start = scene.shared_backdrop_point.and_then(|point| {
+    let shared_enabled = super::super::effects::shared_backdrops_enabled();
+    let point_start = scene.shared_backdrop_point.filter(|_| shared_enabled).and_then(|point| {
         let (start, _) = super::super::effects::composition_range_with_metadata(
             commands,
             layers,
@@ -374,11 +375,15 @@ impl FramePipeline<'_> {
         request: &EglSceneDrawRequest<'_>,
         framebuffer_origin: super::super::OutputFramebufferOrigin,
     ) -> RendererResult<FrameBeginState> {
-        self.effects.effect_trace = self.effects.effect_trace.with_frame_context(
+        self.effects.effect_trace = super::super::effects::EffectExecutionTrace::new(
             request.frame_id,
             request.render_generation,
             Some(request.scene_generation),
             Some(request.scene_signature),
+        )
+        .with_frame_trace(
+            crate::egl_renderer::effects::scene_trace_frame_pending()
+                && crate::egl_renderer::effects::exec_trace_requested(),
         );
         if !self.effects.capture_in_progress {
             self.effects
@@ -824,13 +829,25 @@ impl FramePipeline<'_> {
             (FrameExecutionPlan::LegacyScene, None, None, 0)
         } else {
             let debug_config = *super::super::effects::effect_debug_config();
-            let terminal_kawase_fusion = super::super::effects::terminal_fusion_enabled(
+            let terminal_kawase_fusion = super::super::effects::terminal_fusion_allowed()
+                && super::super::effects::terminal_fusion_enabled(
                 self.effects.terminal_blur_fusion_policy,
                 self.effects.canonical_blur_semantics_policy,
                 debug_config.kawase_mode(),
             );
+            let uncovered_scene;
+            let scene_effects = if super::super::effects::effect_coverage_enabled() {
+                request.effects
+            } else {
+                let mut scene = request.effects.clone();
+                for instance in &mut scene.instances {
+                    instance.coverage = None;
+                }
+                uncovered_scene = scene;
+                &uncovered_scene
+            };
             let effect_scene = shell_backdrop_validated_scene(
-                request.effects,
+                scene_effects,
                 &self.scene.commands,
                 &self.scene.capture_layers,
                 &self.scene.capture_visual_groups,
@@ -873,7 +890,8 @@ impl FramePipeline<'_> {
                     &self.effects.effect_registry,
                     FrameExecutionCompileOptions {
                         precomputed_window_blur: self.effects.precomputed_window_blur_policy
-                            == super::super::effects::PrecomputedWindowBlurPolicy::On,
+                            == super::super::effects::PrecomputedWindowBlurPolicy::On
+                            && super::super::effects::shared_backdrops_enabled(),
                         terminal_kawase_fusion,
                         checkpoint_dependency_pruning: self
                             .effects

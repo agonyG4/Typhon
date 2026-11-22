@@ -12,7 +12,11 @@ mod gpu_timing;
 pub(crate) use gpu_timing::{ProfilerEnvGuard, SceneReplayWork};
 mod metrics;
 mod precomputed_window_blur;
-pub(crate) use precomputed_window_blur::PrecomputedWindowBlurPolicy;
+pub(crate) use precomputed_window_blur::{
+    PrecomputedWindowBlurPolicy, checkpoint_cache_enabled, effect_coverage_enabled,
+    set_checkpoint_cache_enabled, set_effect_coverage_enabled, set_shared_backdrops_enabled,
+    set_terminal_fusion_allowed, shared_backdrops_enabled, terminal_fusion_allowed,
+};
 mod terminal_blur_fusion;
 #[cfg(test)]
 pub(crate) use terminal_blur_fusion::TerminalBlurFusionPolicy;
@@ -66,10 +70,10 @@ pub(crate) use executor::{
     DiagnosticTextureCapture, TerminalBoundaryReplay, TerminalBoundaryReplayExecution,
     TerminalDiagnosticStage,
 };
-pub(crate) use executor::{EffectExecutionSelection, EffectExecutionStats};
+pub(crate) use executor::{EffectExecutionSelection, EffectExecutionStats, disjoint_scissor_rects};
 pub(crate) use executor::{
     RetainedOutputPlan, plan_retained_effect_outputs, retained_effect_output_counters,
-    set_retained_effect_outputs_enabled, set_scene_trace_frames, set_scene_trace_probe, take_scene_trace_frame, take_scene_trace_probe,
+    set_retained_effect_outputs_enabled, set_scene_trace_frames, set_scene_trace_probe, set_scene_trace_probe_size, scene_trace_probe_size, scene_trace_frame_pending, exec_trace_requested, set_exec_trace_requested, take_scene_trace_frame, take_scene_trace_probe,
 };
 #[cfg(test)]
 pub(crate) use executor::{

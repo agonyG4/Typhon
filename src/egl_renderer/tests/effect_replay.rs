@@ -6668,3 +6668,128 @@ fn stable_backdrop_capture_leaves_pixels_outside_the_repaint_unchanged() {
         "a partial frame must not change pixels outside its repaint"
     );
 }
+
+/// Live repro 2026-11-22: a Topbar menu blur (B) over a blurred window (A)
+/// that repaints alone. Frames whose damage was A's rect only (below B's top)
+/// double-blended the menu over the overlap; frames whose damage also covered
+/// B's top edge were correct.
+#[test]
+fn menu_blur_over_repainting_window_blur_matches_full_render() {
+    let output_size = (640_u32, 400_u32);
+    let output_bounds = EffectRect::new(0, 0, 640, 400).expect("menu repro output bounds");
+    let a_bounds = EffectRect::new(72, 72, 400, 250).expect("window bounds");
+    let b_bounds = EffectRect::new(6, 52, 204, 274).expect("menu bounds");
+    let a_rect = OutputRect::new(72, 72, 400, 250);
+    let a_with_title = OutputRect::new(72, 46, 400, 276);
+    let fixture = NativeStackedDiagnosticFixture {
+        output_size,
+        output_bounds,
+        repair: a_rect,
+        effect_a: NativeStackedBackdropEffectSpec {
+            id: 21,
+            target_bounds: a_bounds,
+            anchor: oblivion_one::compositor::EffectAnchor::BeforeSurface(11),
+            anchor_scope: oblivion_one::compositor::EffectAnchorScope::VisualGroup,
+            visual_group: Some(VisualGroupId::new(11).expect("window group")),
+            scene_order: oblivion_one::compositor::EffectSceneOrder {
+                group_order: 1,
+                surface_order: 0,
+                phase: 0,
+            },
+        },
+        effect_b: NativeStackedBackdropEffectSpec {
+            id: 22,
+            target_bounds: b_bounds,
+            anchor: oblivion_one::compositor::EffectAnchor::BeforeSurface(13),
+            anchor_scope: oblivion_one::compositor::EffectAnchorScope::Surface,
+            visual_group: Some(VisualGroupId::new(13).expect("menu group")),
+            scene_order: oblivion_one::compositor::EffectSceneOrder {
+                group_order: 2,
+                surface_order: 0,
+                phase: 0,
+            },
+        },
+        scene: NativeStackedBackdropSceneSpec {
+            background_surface: 100,
+            a_surface: 11,
+            b_surface: 13,
+            a_content_bounds: a_bounds,
+            b_content_bounds: b_bounds,
+            a_visual_group: VisualGroupId::new(11).expect("window content group"),
+            b_visual_group: VisualGroupId::new(13).expect("menu content group"),
+        },
+    };
+    let origin = OutputFramebufferOrigin::TopLeftScanout;
+    let full = EffectRegion::from_rect(output_bounds);
+    let mut failures = Vec::new();
+    // (label, compile damage, repaint rects)
+    let cases: [(&str, Vec<OutputRect>, Vec<OutputRect>); 4] = [
+        ("window", vec![a_rect], vec![a_rect]),
+        ("window+title", vec![a_with_title], vec![a_with_title]),
+        ("window, repaint with age history", vec![a_rect], vec![a_with_title]),
+        ("compile full, repaint window", vec![OutputRect::new(0, 0, 640, 400)], vec![a_rect]),
+    ];
+    for kawase in [effects::EffectDebugKawaseMode::Partial, effects::EffectDebugKawaseMode::Full] {
+        let config = effects::EffectDebugConfig::new(effects::EffectDebugCaptureMode::Replay, kawase);
+        for (label, compile_damage, repaint) in &cases {
+            let mut harness = GlesEffectTestHarness::new(output_size.0, output_size.1);
+            harness.install_texture_backed_output();
+            harness.renderer.scene_state.current_framebuffer_origin = origin;
+            install_native_stacked_diagnostic_scene(&mut harness, fixture.scene);
+            let full_graph = compile_native_stacked_graph(fixture, &full);
+            execute_diagnostic_frame_with_origin(
+                &mut harness,
+                &full_graph,
+                &diagnostic_repaint_plan_for_repairs_in_size(&[a_rect], true, output_size),
+                full.clone(),
+                true,
+                config,
+                origin,
+            );
+            let reference = read_diagnostic_pixels(&harness);
+            let mut compile_region = EffectRegion::empty();
+            for rect in compile_damage {
+                compile_region = compile_region.union(&diagnostic_region(*rect));
+            }
+            let mut repaint_region = EffectRegion::empty();
+            for rect in repaint {
+                repaint_region = repaint_region.union(&diagnostic_region(*rect));
+            }
+            for frame in 0..3 {
+                let graph = compile_native_stacked_graph(fixture, &compile_region);
+                execute_diagnostic_frame_with_origin(
+                    &mut harness,
+                    &graph,
+                    &diagnostic_repaint_plan_for_repairs_in_size(repaint, false, output_size),
+                    repaint_region.clone(),
+                    false,
+                    config,
+                    origin,
+                );
+                let candidate = read_diagnostic_pixels(&harness);
+                let mut count = 0;
+                let mut worst = (0_u8, 0_u32, 0_u32);
+                for y in 0..output_size.1 {
+                    for x in 0..output_size.0 {
+                        let a = diagnostic_pixel_for_origin(&candidate, output_size.0, output_size.1, x, y, origin);
+                        let r = diagnostic_pixel_for_origin(&reference, output_size.0, output_size.1, x, y, origin);
+                        let d = a.iter().zip(r.iter()).map(|(a, r)| a.abs_diff(*r)).max().unwrap_or(0);
+                        if d > 2 {
+                            count += 1;
+                        }
+                        if d > worst.0 {
+                            worst = (d, x, y);
+                        }
+                    }
+                }
+                if count > 0 {
+                    failures.push(format!(
+                        "{kawase:?} {label} frame {frame}: {count} px differ, worst {} at ({}, {})",
+                        worst.0, worst.1, worst.2
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
