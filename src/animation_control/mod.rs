@@ -161,6 +161,18 @@ impl AnimationControlState {
                 PresentationAnimationPolicy::spring().curve_for(kind),
                 self.configuration.speed_for(slot),
             )),
+            AnimationEffect::GeometrySnap
+                if matches!(
+                    kind,
+                    PresentationAnimationKind::MaximizeEnter
+                        | PresentationAnimationKind::MaximizeExit
+                ) =>
+            {
+                Some(scale_curve(
+                    AnimationCurve::easing(Duration::from_millis(160), EasingCurve::EaseOutExpo),
+                    self.configuration.speed_for(slot),
+                ))
+            }
             AnimationEffect::GeometrySnap => Some(scale_curve(
                 SNAPPY_WINDOWS_MOVE_CURVE,
                 self.configuration.speed_for(slot),
@@ -278,6 +290,51 @@ mod tests {
             )
         );
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn snappy_maximize_finishes_before_smooth_at_each_speed() {
+        let mut state = AnimationControlState::from_store(
+            AnimationConfigurationStore::unavailable(AnimationPersistenceError::Missing),
+        );
+        for speed in [0.5, 1.0, 2.0] {
+            state.configuration.speed = speed;
+            for slot_speed in [0.5, 1.0, 2.0] {
+                state
+                    .configuration
+                    .slot_speeds
+                    .insert(AnimationSlot::WindowMaximize, slot_speed);
+                for kind in [
+                    PresentationAnimationKind::MaximizeEnter,
+                    PresentationAnimationKind::MaximizeExit,
+                ] {
+                    let elapsed = 0.180 / (speed * slot_speed);
+                    state
+                        .configuration
+                        .overrides
+                        .insert(AnimationSlot::WindowMaximize, AnimationEffect::GeometrySnap);
+                    let fast = state
+                        .curve_for(kind)
+                        .unwrap()
+                        .sample_scalar(0.0, 100.0, 0.0, elapsed, false);
+                    assert!(
+                        fast.2,
+                        "fast {kind:?} must finish before smooth at speed {speed}, slot speed {slot_speed}"
+                    );
+                    assert_eq!(fast.0, 100.0);
+                    state
+                        .configuration
+                        .overrides
+                        .insert(AnimationSlot::WindowMaximize, AnimationEffect::GeometryEase);
+                    let smooth = state
+                        .curve_for(kind)
+                        .unwrap()
+                        .sample_scalar(0.0, 100.0, 0.0, elapsed, false);
+                    assert!(!smooth.2, "smooth {kind:?} must still be moving");
+                    assert!(smooth.0 < 100.0);
+                }
+            }
+        }
     }
 
     #[test]
