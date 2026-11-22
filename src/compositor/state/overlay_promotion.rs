@@ -1,0 +1,217 @@
+//! Scene-level eligibility for promoting a window to a hardware overlay plane.
+//! The geometric rules live in `compositor::overlay_promotion`; this adds every
+//! check that needs compositor state (animations, effects, corners, buffers).
+
+use super::*;
+use crate::compositor::direct_scanout::direct_scanout_viewport_compatibility;
+use crate::effects::EffectRect;
+use crate::render_backend::buffer::SurfaceBufferSource;
+use crate::compositor::overlay_promotion::{
+    OverlayPromotionCandidate, OverlayPromotionRejection, select_overlay_promotion_surface,
+};
+
+impl CompositorState {
+    /// The window, if any, whose client buffer can go on an overlay plane for
+    /// the current scene, or the first reason it cannot.
+    pub(in crate::compositor) fn overlay_promotion_scene_decision(
+        &self,
+    ) -> Result<OverlayPromotionCandidate, OverlayPromotionRejection> {
+        use OverlayPromotionRejection as Reject;
+        let output_size = BufferSize::new(self.output_size.width, self.output_size.height)
+            .expect("configured output size is nonzero");
+        if self.workspace_overview_on_presenting_output()
+            || self.workspace_presentation.transition().is_some()
+            || self.special_workspace_presentation_active()
+            || self.special_workspace_dim_active()
+            || self.lifecycle_animation_has_pending_visible()
+            || self.window_exit_payloads.active_payloads().next().is_some()
+            || self.active_drag_icon_surface_id().is_some()
+            || !self.visible_input_popup_surface_ids().is_empty()
+        {
+            return Err(Reject::SceneTransition);
+        }
+        let scene = self.canonical_presentation_scene();
+        if !scene
+            .fullscreen_plan
+            .composition_underlay_roots
+            .is_empty()
+        {
+            return Err(Reject::SceneTransition);
+        }
+        let surfaces = scene.surfaces.as_ref();
+        let render_targets = crate::compositor::render::surface_render_space_targets(
+            surfaces,
+            scene.surface_origins.as_ref(),
+            1.0,
+        );
+        let decorations = self.native_decoration_render_instances_for_scale_with_origins(
+            surfaces,
+            scene.surface_origins.as_ref(),
+            1.0,
+        );
+        let selection = select_overlay_promotion_surface(
+            surfaces,
+            &decorations,
+            &render_targets,
+            scene.popup_surface_ids.as_ref(),
+            output_size,
+            |root_surface_id| self.window_id_for_surface(root_surface_id).is_some(),
+        )?;
+        let root_surface_id = selection.root_surface_id;
+        if selection.surface_id != root_surface_id {
+            return Err(Reject::OwnerMissing);
+        }
+        let source = &surfaces[selection.surface_index];
+        if scene.owner_root_for_surface(source.surface_id) != Some(root_surface_id) {
+            return Err(Reject::OwnerMissing);
+        }
+
+        // The window's own presentation state must be the identity.
+        let window = self
+            .window_id_for_surface(root_surface_id)
+            .and_then(|window_id| self.window(window_id));
+        let Some(window) = window else {
+            return Err(Reject::OwnerMissing);
+        };
+        if !window.canonical_opacity().is_opaque() {
+            return Err(Reject::PresentationOpacity);
+        }
+        if !window.canonical_clip().is_unbounded() {
+            return Err(Reject::PresentationClip);
+        }
+        if window.state.is_minimized() || !self.surface_is_visible_in_active_scene(root_surface_id)
+        {
+            return Err(Reject::OwnerMissing);
+        }
+        let window_scene_node_id = scene
+            .owner_root_for_surface(root_surface_id)
+            .filter(|owner_root| *owner_root == root_surface_id)
+            .and_then(|_| self.presentation_scene_node_id_for_root(root_surface_id))
+            .ok_or(Reject::PendingOrUnpublishedWork)?;
+        if self
+            .presentation_animator
+            .has_geometry_track(window_scene_node_id)
+            || self
+                .presented_presentation_geometry_is_non_identity_for_scene_node(window_scene_node_id)
+        {
+            return Err(Reject::AnimationTransform);
+        }
+        if self
+            .presentation_animator
+            .has_opacity_track(window_scene_node_id)
+            || self.presented_presentation_opacity_is_non_identity_for_scene_node(
+                window_scene_node_id,
+            )
+        {
+            return Err(Reject::PresentationOpacity);
+        }
+        if self
+            .presentation_animator
+            .has_clip_track(window_scene_node_id)
+            || !self
+                .presented_presentation_clip_for_scene_node(window_scene_node_id)
+                .is_unbounded()
+        {
+            return Err(Reject::PresentationClip);
+        }
+
+        // The compositor draws rounded corners; an overlay plane is square.
+        if self.window_corner_mask_for_root(source).is_some() {
+            return Err(Reject::RoundedCorners);
+        }
+
+        if source.visual_clip.is_some() {
+            return Err(Reject::VisualClipPresent);
+        }
+        if self.active_toplevel_resizes.contains_key(&root_surface_id)
+            || source
+                .render_placement
+                .is_some_and(|placement| placement != source.placement)
+            || source.render_target_size.is_some()
+        {
+            return Err(Reject::ResizePreviewActive);
+        }
+
+        let buffer = match (source.buffer_source(), source.dmabuf_handle()) {
+            (SurfaceBufferSource::Dmabuf, Some(buffer)) => buffer.clone(),
+            _ => return Err(Reject::NonDmabuf),
+        };
+        if !buffer.format().is_opaque_rgb8888() {
+            return Err(Reject::FormatNotProvenOpaque);
+        }
+        let target_size = BufferSize::new(selection.target.width(), selection.target.height())
+            .ok_or(Reject::OutsideOutput)?;
+        if buffer.size() != target_size
+            || direct_scanout_viewport_compatibility(
+                buffer.size(),
+                target_size,
+                source.buffer_scale,
+                source.buffer_transform,
+                source.viewport_source,
+                source.viewport_destination,
+            )
+            .is_err()
+        {
+            return Err(Reject::BufferNotOneToOne);
+        }
+
+        // Effects: an output post-process would be skipped by the overlay, and
+        // an effect that draws at or after the window would be hidden by it.
+        if self.effect_scene_summary().visible_instance_count > 0 {
+            let lifecycle = self.lifecycle_scene_sample_at(
+                AnimationTime::monotonic_now().unwrap_or(AnimationTime::from_nanos(0)),
+            );
+            let output_bounds = EffectRect::new(0, 0, output_size.width, output_size.height)
+                .expect("configured output size is nonzero");
+            for instance in &self.resolved_effect_scene().instances {
+                if !self.effect_instance_allows_presentation(
+                    instance,
+                    &scene.fullscreen_plan,
+                    &lifecycle,
+                ) || !instance.region.intersects_rect(output_bounds)
+                {
+                    continue;
+                }
+                let hides_or_replaces_window = match instance.anchor {
+                    EffectAnchor::OutputPostProcess => true,
+                    EffectAnchor::ReplaceSurface(surface_id)
+                    | EffectAnchor::AfterSurface(surface_id) => surface_id == source.surface_id,
+                    EffectAnchor::BeforeSurface(_) => false,
+                };
+                if hides_or_replaces_window {
+                    return Err(Reject::EffectAboveWindow);
+                }
+            }
+        }
+
+        if self.has_pending_frame_prepare_work() {
+            return Err(Reject::PendingOrUnpublishedWork);
+        }
+        let surface_presentation_generation = *self
+            .surface_presentation_generations
+            .get(&source.surface_id)
+            .ok_or(Reject::PendingOrUnpublishedWork)?;
+        let surface_scene_node_id = scene
+            .scene_node_for_surface(source.surface_id)
+            .ok_or(Reject::PendingOrUnpublishedWork)?;
+
+        Ok(OverlayPromotionCandidate {
+            surface_id: source.surface_id,
+            root_surface_id,
+            surface_scene_node_id,
+            window_scene_node_id,
+            target: selection.target,
+            render_generation: self.scene_render_generation,
+            content_epoch: self
+                .surface_content_epoch(source.surface_id)
+                .map_or(source.commit_sequence.get(), |sequence| sequence.get()),
+            generation: source.generation,
+            surface_presentation_generation,
+            commit_sequence: source.commit_sequence,
+            buffer_identity: source.buffer_identity().clone(),
+            buffer_size: buffer.size(),
+            buffer,
+            output_size,
+        })
+    }
+}

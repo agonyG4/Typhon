@@ -2448,6 +2448,15 @@ impl OwnCompositorServer {
     pub fn direct_scanout_layer_shell_doctor_details(
         &self,
         visible_content: &[PresentationCoverageContent],
+    /// The window, if any, whose client buffer can be scanned out on a hardware
+    /// overlay plane for the current scene, or the first reason it cannot.
+    pub fn overlay_promotion_scene_decision(
+        &self,
+    ) -> Result<crate::compositor::OverlayPromotionCandidate, crate::compositor::OverlayPromotionRejection>
+    {
+        self.state.overlay_promotion_scene_decision()
+    }
+
     ) -> (Vec<String>, bool) {
         const MAX_VISIBLE_CONTENT: usize = 32;
         let details = visible_content

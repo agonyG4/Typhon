@@ -1,0 +1,329 @@
+//! Which window may be scanned out on a hardware overlay plane.
+//!
+//! The overlay plane sits above the primary plane, so a promoted window's
+//! client buffer replaces the primary composition only inside its own
+//! rectangle. That is sound when the window is the topmost application, is
+//! shown by exactly one buffer at 1:1 scale, lies inside the output, and no
+//! visible content is stacked above it inside that rectangle. Content above it
+//! elsewhere stays on the primary plane, which is why this is a rectangle test
+//! and not the whole-output test the primary Direct Scanout path applies.
+
+use super::{DecorationRenderInstance, RenderableSurface, SurfaceTargetRect, WindowVisualGroup};
+use crate::render_backend::buffer::BufferSize;
+
+/// Why a scene has no overlay-promotable window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverlayPromotionRejection {
+    NoApplicationWindow,
+    /// The window is made of more than one visible surface (subsurfaces).
+    MultipleVisibleSurfaces,
+    /// The window rectangle is empty or not fully inside the output.
+    OutsideOutput,
+    /// Visible content is stacked above the window inside its rectangle.
+    ContentAbove,
+    /// The compositor draws a frame for this window.
+    ServerSideDecoration,
+    /// Rounded corners are drawn by the compositor, an overlay is square.
+    RoundedCorners,
+    NonDmabuf,
+    FormatNotProvenOpaque,
+    /// The buffer is not shown 1:1 at its target rectangle (scale, viewport,
+    /// transform, or a size that differs from the rectangle).
+    BufferNotOneToOne,
+    VisualClipPresent,
+    ResizePreviewActive,
+    AnimationTransform,
+    PresentationOpacity,
+    PresentationClip,
+    /// An effect draws above the window or over the whole output.
+    EffectAboveWindow,
+    /// Workspace overview, workspace/special-workspace transition, special
+    /// dim, fullscreen underlay, drag icon, input popup or a lifecycle/exit
+    /// animation changes how the whole scene is drawn.
+    SceneTransition,
+    OwnerMissing,
+    PendingOrUnpublishedWork,
+}
+
+impl OverlayPromotionRejection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoApplicationWindow => "no_application_window",
+            Self::MultipleVisibleSurfaces => "multiple_visible_surfaces",
+            Self::OutsideOutput => "outside_output",
+            Self::ContentAbove => "content_above",
+            Self::ServerSideDecoration => "server_side_decoration",
+            Self::RoundedCorners => "rounded_corners",
+            Self::NonDmabuf => "non_dmabuf",
+            Self::FormatNotProvenOpaque => "format_not_proven_opaque",
+            Self::BufferNotOneToOne => "buffer_not_one_to_one",
+            Self::VisualClipPresent => "visual_clip_present",
+            Self::ResizePreviewActive => "resize_preview_active",
+            Self::AnimationTransform => "animation_transform",
+            Self::PresentationOpacity => "presentation_opacity",
+            Self::PresentationClip => "presentation_clip",
+            Self::EffectAboveWindow => "effect_above_window",
+            Self::SceneTransition => "scene_transition",
+            Self::OwnerMissing => "owner_missing",
+            Self::PendingOrUnpublishedWork => "pending_or_unpublished_work",
+        }
+    }
+}
+
+/// A window whose client buffer may be scanned out on an overlay plane.
+#[derive(Debug, Clone)]
+pub struct OverlayPromotionCandidate {
+    pub surface_id: u32,
+    pub root_surface_id: u32,
+    pub surface_scene_node_id: crate::core::SceneNodeId,
+    pub window_scene_node_id: crate::core::SceneNodeId,
+    /// Where the buffer lands on the output, in output pixels.
+    pub target: SurfaceTargetRect,
+    pub render_generation: u64,
+    pub content_epoch: u64,
+    pub generation: u64,
+    pub surface_presentation_generation: u64,
+    pub commit_sequence: super::SurfaceCommitSequence,
+    pub buffer_identity: crate::render_backend::buffer::BufferIdentity,
+    pub buffer: crate::render_backend::buffer::DmabufBufferHandle,
+    pub buffer_size: BufferSize,
+    pub output_size: BufferSize,
+}
+
+/// The geometric choice: which surface of which window, and where it lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OverlayPromotionSelection {
+    pub root_surface_id: u32,
+    pub surface_id: u32,
+    pub surface_index: usize,
+    pub target: SurfaceTargetRect,
+}
+
+/// Pick the topmost application window and check the rectangle rules.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_overlay_promotion_surface(
+    surfaces: &[RenderableSurface],
+    decorations: &[DecorationRenderInstance],
+    render_targets: &[SurfaceTargetRect],
+    popup_surface_ids: &[u32],
+    output_size: BufferSize,
+    is_application_group: impl Fn(u32) -> bool,
+) -> Result<OverlayPromotionSelection, OverlayPromotionRejection> {
+    let output_rect = SurfaceTargetRect::new(0, 0, output_size.width, output_size.height);
+    let groups =
+        WindowVisualGroup::stack_order_with_popups(surfaces, decorations, popup_surface_ids);
+    let visible = |index: &usize| {
+        render_targets
+            .get(*index)
+            .is_some_and(|target| target.intersects(output_rect))
+    };
+    let (group_index, group) = groups
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, group)| {
+            is_application_group(group.root_surface_id())
+                && !popup_surface_ids.contains(&group.root_surface_id())
+                && group.surface_indices().iter().any(visible)
+        })
+        .ok_or(OverlayPromotionRejection::NoApplicationWindow)?;
+
+    let mut visible_indices = group.surface_indices().iter().copied().filter(visible);
+    let surface_index = visible_indices
+        .next()
+        .ok_or(OverlayPromotionRejection::NoApplicationWindow)?;
+    if visible_indices.next().is_some() {
+        return Err(OverlayPromotionRejection::MultipleVisibleSurfaces);
+    }
+    let surface = surfaces
+        .get(surface_index)
+        .ok_or(OverlayPromotionRejection::NoApplicationWindow)?;
+    let target = *render_targets
+        .get(surface_index)
+        .ok_or(OverlayPromotionRejection::NoApplicationWindow)?;
+    if target.width() == 0
+        || target.height() == 0
+        || target.intersection(output_rect) != Some(target)
+    {
+        return Err(OverlayPromotionRejection::OutsideOutput);
+    }
+    if group
+        .decoration_index()
+        .and_then(|index| decorations.get(index))
+        .is_some_and(|decoration| !decoration.primitives().is_empty())
+    {
+        return Err(OverlayPromotionRejection::ServerSideDecoration);
+    }
+
+    for above in groups.iter().skip(group_index + 1) {
+        if above.surface_indices().iter().any(|index| {
+            render_targets
+                .get(*index)
+                .is_some_and(|other| other.intersects(target))
+        }) {
+            return Err(OverlayPromotionRejection::ContentAbove);
+        }
+        if let Some(decoration) = above
+            .decoration_index()
+            .and_then(|index| decorations.get(index))
+            && !decoration.primitives().is_empty()
+        {
+            let (x, y, width, height) = decoration.scene_snapshot().bounds();
+            if width > 0
+                && height > 0
+                && SurfaceTargetRect::new(x, y, width, height).intersects(target)
+            {
+                return Err(OverlayPromotionRejection::ContentAbove);
+            }
+        }
+    }
+
+    Ok(OverlayPromotionSelection {
+        root_surface_id: group.root_surface_id(),
+        surface_id: surface.surface_id,
+        surface_index,
+        target,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compositor::render;
+    use crate::compositor::{
+        RenderableSurfaceDamage, SurfaceCommitSequence, SurfacePlacement, SurfaceRenderBackend,
+    };
+    use crate::render_backend::buffer::{
+        BufferIdAllocator, BufferIdentity, CommittedSurfaceBuffer,
+    };
+    use std::sync::{Mutex, OnceLock};
+    use wayland_server::protocol::wl_output;
+
+    fn test_surface(surface_id: u32, x: i32, y: i32, width: u32, height: u32) -> RenderableSurface {
+        static IDS: OnceLock<Mutex<BufferIdAllocator>> = OnceLock::new();
+        let identity: BufferIdentity = IDS
+            .get_or_init(|| Mutex::new(BufferIdAllocator::default()))
+            .lock()
+            .expect("test buffer identity allocator")
+            .allocate()
+            .expect("test buffer identity");
+        RenderableSurface {
+            surface_id,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            placement: SurfacePlacement::absolute_root_at(x, y),
+            render_backend: SurfaceRenderBackend::NativeWayland,
+            render_placement: None,
+            visual_clip: None,
+            render_target_size: None,
+            content_uv_extent: None,
+            generation: 1,
+            commit_sequence: SurfaceCommitSequence::initial(),
+            buffer: CommittedSurfaceBuffer::shm_snapshot(
+                identity,
+                BufferSize::new(width, height).expect("test surface size"),
+                vec![0; (width * height) as usize],
+            ),
+            viewport_source: None,
+            viewport_destination: None,
+            buffer_scale: 1,
+            buffer_transform: wl_output::Transform::Normal,
+            damage: RenderableSurfaceDamage::full(),
+        }
+    }
+
+    fn select(
+        surfaces: &[RenderableSurface],
+        apps: &[u32],
+    ) -> Result<OverlayPromotionSelection, OverlayPromotionRejection> {
+        let origins = render::surface_origins(surfaces);
+        let render_targets = render::surface_render_space_targets(surfaces, &origins, 1.0);
+        select_overlay_promotion_surface(
+            surfaces,
+            &[],
+            &render_targets,
+            &[],
+            BufferSize::new(1280, 800).expect("test output size"),
+            |root| apps.contains(&root),
+        )
+    }
+
+    #[test]
+    fn picks_the_topmost_application_and_its_target() {
+        let surfaces = vec![
+            test_surface(10, 0, 0, 1280, 800),
+            test_surface(20, 100, 60, 640, 480),
+        ];
+        let selection = select(&surfaces, &[10, 20]).unwrap();
+        assert_eq!(selection.root_surface_id, 20);
+        assert_eq!(selection.surface_id, 20);
+        assert_eq!(selection.target, SurfaceTargetRect::new(100, 60, 640, 480));
+    }
+
+    #[test]
+    fn no_application_window_is_rejected() {
+        let surfaces = vec![test_surface(5, 0, 0, 1280, 40)];
+        assert_eq!(
+            select(&surfaces, &[]),
+            Err(OverlayPromotionRejection::NoApplicationWindow)
+        );
+    }
+
+    #[test]
+    fn a_layer_above_that_overlaps_the_window_blocks_promotion() {
+        let surfaces = vec![
+            test_surface(10, 0, 40, 1280, 760),
+            test_surface(5, 0, 0, 1280, 60),
+        ];
+        assert_eq!(
+            select(&surfaces, &[10]),
+            Err(OverlayPromotionRejection::ContentAbove)
+        );
+    }
+
+    #[test]
+    fn a_layer_above_that_stays_clear_of_the_window_is_fine() {
+        // Top bar above and dock on the right edge: the window sits between.
+        let surfaces = vec![
+            test_surface(10, 0, 40, 1200, 760),
+            test_surface(5, 0, 0, 1280, 40),
+            test_surface(6, 1200, 40, 80, 760),
+        ];
+        let selection = select(&surfaces, &[10]).unwrap();
+        assert_eq!(selection.surface_id, 10);
+        assert_eq!(selection.target, SurfaceTargetRect::new(0, 40, 1200, 760));
+    }
+
+    #[test]
+    fn a_window_that_leaves_the_output_is_rejected() {
+        let surfaces = vec![test_surface(10, 200, 0, 1280, 800)];
+        assert_eq!(
+            select(&surfaces, &[10]),
+            Err(OverlayPromotionRejection::OutsideOutput)
+        );
+    }
+
+    #[test]
+    fn a_window_with_visible_subsurfaces_is_rejected() {
+        let root = test_surface(10, 0, 0, 1280, 800);
+        let mut child = test_surface(11, 0, 0, 320, 240);
+        child.placement = SurfacePlacement::subsurface(10, 0, 0);
+        assert_eq!(
+            select(&[root, child], &[10]),
+            Err(OverlayPromotionRejection::MultipleVisibleSurfaces)
+        );
+    }
+
+    #[test]
+    fn a_window_beneath_another_application_is_not_promoted_over_it() {
+        // The topmost application is chosen; an obstructing window above the
+        // lower one never makes the lower one the answer.
+        let surfaces = vec![
+            test_surface(10, 0, 0, 1000, 700),
+            test_surface(20, 200, 100, 400, 300),
+        ];
+        assert_eq!(select(&surfaces, &[10, 20]).unwrap().root_surface_id, 20);
+    }
+}

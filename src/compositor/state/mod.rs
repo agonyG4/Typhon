@@ -51,6 +51,9 @@ mod output_state;
 mod override_redirect_stack;
 mod pointer_constraint_region;
 mod pointer_constraints;
+mod overlay_promotion;
+#[cfg(test)]
+mod overlay_promotion_tests;
 mod presentation_coverage;
 mod resize;
 mod roles;

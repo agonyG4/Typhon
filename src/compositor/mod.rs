@@ -102,6 +102,7 @@ mod lifecycle_compatibility;
 mod output;
 pub use output::OutputRefreshRate;
 pub(crate) use output::OUTPUT_NAME;
+mod overlay_promotion;
 pub(crate) mod pacing;
 mod plan;
 mod popup;
@@ -310,6 +311,7 @@ pub use keyboard::{
     KeyboardBindingModifierMask, KeyboardBindingSymbol, KeyboardBindingTranslation, KeyboardConfig,
     KeyboardConfigurationPreparation,
 };
+pub use overlay_promotion::{OverlayPromotionCandidate, OverlayPromotionRejection};
 use keyboard::{KeyboardSerializedState, KeyboardStateHandle};
 pub use presentation_coverage::{
     PresentationCoverageAnalysis, PresentationCoverageApplicationGroup,
