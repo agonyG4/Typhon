@@ -95,8 +95,22 @@ impl ImportedDirectFramebuffer {
         identity: &BufferIdentity,
         buffer: &DmabufBufferHandle,
     ) -> io::Result<Self> {
+        Self::import_as(io, cleanup_failures, identity, buffer, None)
+    }
+
+    /// Import `buffer`, registering the framebuffer as `fourcc` when given.
+    /// Only a format with the same layout is meaningful (ARGB8888 as XRGB8888:
+    /// identical bytes, alpha ignored).
+    fn import_as(
+        io: Arc<dyn DirectFramebufferIo>,
+        cleanup_failures: Arc<AtomicU64>,
+        identity: &BufferIdentity,
+        buffer: &DmabufBufferHandle,
+        fourcc: Option<u32>,
+    ) -> io::Result<Self> {
         validate_direct_dma_buf(buffer)?;
-        let key = DmabufImageKey::from_handle(identity.id(), buffer);
+        let framebuffer_fourcc = fourcc.unwrap_or_else(|| buffer.format().as_fourcc());
+        let key = DmabufImageKey::from_handle(identity.id(), buffer).with_format(framebuffer_fourcc);
         let mut planes = Vec::with_capacity(buffer.planes().len());
         let mut gem_handles = Vec::with_capacity(buffer.planes().len());
 
@@ -133,7 +147,7 @@ impl ImportedDirectFramebuffer {
         let descriptor = match ExplicitFramebufferDescriptor::new(
             buffer.size().width,
             buffer.size().height,
-            buffer.format().as_fourcc(),
+            framebuffer_fourcc,
             &planes,
         ) {
             Ok(descriptor) => descriptor,
@@ -191,7 +205,7 @@ impl ImportedDirectFramebuffer {
         Ok(Self {
             key,
             framebuffer,
-            format: buffer.format().as_fourcc(),
+            format: framebuffer_fourcc,
             modifier: buffer.planes()[0].descriptor().modifier.0,
             logical_bytes,
             gem_handles,
@@ -439,7 +453,22 @@ impl DirectFramebufferCache {
         identity: &BufferIdentity,
         buffer: &DmabufBufferHandle,
     ) -> io::Result<(Arc<ImportedDirectFramebuffer>, bool)> {
-        let key = DmabufImageKey::from_handle(identity.id(), buffer);
+        self.get_or_import_as(identity, buffer, None)
+    }
+
+    /// Like `get_or_import`, registering the framebuffer as `fourcc` when
+    /// given. The alias is cached under its own key, so the same buffer can be
+    /// a primary ARGB framebuffer and an overlay XRGB one at once.
+    pub(crate) fn get_or_import_as(
+        &mut self,
+        identity: &BufferIdentity,
+        buffer: &DmabufBufferHandle,
+        fourcc: Option<u32>,
+    ) -> io::Result<(Arc<ImportedDirectFramebuffer>, bool)> {
+        let mut key = DmabufImageKey::from_handle(identity.id(), buffer);
+        if let Some(fourcc) = fourcc {
+            key = key.with_format(fourcc);
+        }
         self.use_counter = self.use_counter.wrapping_add(1);
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.last_used = self.use_counter;
@@ -451,11 +480,12 @@ impl DirectFramebufferCache {
                 "direct scanout framebuffer cache is full of live frames",
             ));
         }
-        let framebuffer = Arc::new(ImportedDirectFramebuffer::import(
+        let framebuffer = Arc::new(ImportedDirectFramebuffer::import_as(
             Arc::clone(&self.io),
             Arc::clone(&self.cleanup_failures),
             identity,
             buffer,
+            fourcc,
         )?);
         self.imports_total = self.imports_total.saturating_add(1);
         self.entries.insert(
@@ -767,6 +797,38 @@ mod tests {
         drop(imported);
         let events = io.events.lock().unwrap().clone();
         assert_eq!(events, ["add_fb", "rm_fb", "gem_close"]);
+    }
+
+    #[test]
+    fn an_aliased_format_is_cached_separately_from_the_native_one() {
+        let mut ids = oblivion_one::render_backend::buffer::BufferIdAllocator::default();
+        let identity = ids.allocate().unwrap();
+        let io = Arc::new(FakeIo::default());
+        let mut cache =
+            DirectFramebufferCache::with_io(io.clone(), DrmSessionGeneration::new(1).unwrap());
+        let buffer = test_buffer(&identity);
+
+        let (native, native_hit) = cache.get_or_import(&identity, &buffer).unwrap();
+        // Any fourcc other than the buffer's own stands in for ARGB -> XRGB.
+        let alias_fourcc = if native.format == DrmFormat::XRGB8888_FOURCC {
+            DrmFormat::XBGR8888_FOURCC
+        } else {
+            DrmFormat::XRGB8888_FOURCC
+        };
+        let (alias, alias_hit) = cache
+            .get_or_import_as(&identity, &buffer, Some(alias_fourcc))
+            .unwrap();
+        assert!(!native_hit);
+        assert!(!alias_hit, "the alias is its own cache entry");
+        assert_eq!(alias.format, alias_fourcc);
+        assert_ne!(native.format, alias.format);
+        assert_eq!(cache.len(), 2);
+        assert!(
+            cache
+                .get_or_import_as(&identity, &buffer, Some(alias_fourcc))
+                .unwrap()
+                .1
+        );
     }
 
     #[test]

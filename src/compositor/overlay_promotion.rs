@@ -83,6 +83,10 @@ pub struct OverlayPromotionCandidate {
     /// square window; for a rounded one, the interior inside the corner arcs,
     /// so the primary plane keeps drawing the rounded ring around it.
     pub promoted: SurfaceTargetRect,
+    /// The buffer is ARGB8888 but the client declared the promoted part
+    /// opaque, so it may be scanned out as XRGB8888 (same bytes, alpha
+    /// ignored).
+    pub opaque_alias: bool,
     pub render_generation: u64,
     pub content_epoch: u64,
     pub generation: u64,
@@ -167,6 +171,32 @@ pub(crate) fn rounded_window_interior(
         u32::try_from(right - left).ok()?,
         u32::try_from(bottom - top).ok()?,
     ))
+}
+
+/// Whether `region`, in surface-local pixels, covers all of `rect` (given in
+/// output pixels for a surface whose top-left is at `origin`).
+pub(crate) fn opaque_region_covers(
+    region: &super::SurfaceOpaqueRegion,
+    rect: SurfaceTargetRect,
+    origin: (i32, i32),
+) -> bool {
+    use crate::effects::{EffectRect, EffectRegion};
+    match region {
+        super::SurfaceOpaqueRegion::None => false,
+        super::SurfaceOpaqueRegion::Full => true,
+        super::SurfaceOpaqueRegion::Partial(_) => {
+            let Some(local) = EffectRect::new(
+                rect.x().saturating_sub(origin.0),
+                rect.y().saturating_sub(origin.1),
+                rect.width(),
+                rect.height(),
+            ) else {
+                return false;
+            };
+            let opaque = super::blur_assignment::opaque_effect_region(region, (0, 0));
+            EffectRegion::from_rect(local).subtract(&opaque).is_empty()
+        }
+    }
 }
 
 /// Pick the topmost application window and check the rectangle rules.
@@ -375,6 +405,20 @@ mod tests {
             rounded_window_interior(SurfaceTargetRect::new(0, 0, 20, 20), [0.0; 4], 12.0),
             None
         );
+    }
+
+    #[test]
+    fn a_client_opaque_region_must_cover_the_promoted_rectangle() {
+        use crate::compositor::{SurfaceOpaqueRect, SurfaceOpaqueRegion};
+        let promoted = SurfaceTargetRect::new(114, 74, 600, 400);
+        let origin = (100, 60);
+        assert!(!opaque_region_covers(&SurfaceOpaqueRegion::None, promoted, origin));
+        assert!(opaque_region_covers(&SurfaceOpaqueRegion::Full, promoted, origin));
+        // Local rect is (14, 14, 600, 400).
+        let covering = SurfaceOpaqueRegion::Partial(vec![SurfaceOpaqueRect::new(0, 0, 640, 480).unwrap()]);
+        assert!(opaque_region_covers(&covering, promoted, origin));
+        let short = SurfaceOpaqueRegion::Partial(vec![SurfaceOpaqueRect::new(0, 0, 640, 300).unwrap()]);
+        assert!(!opaque_region_covers(&short, promoted, origin));
     }
 
     #[test]

@@ -5,10 +5,10 @@
 use super::*;
 use crate::compositor::direct_scanout::direct_scanout_viewport_compatibility;
 use crate::effects::EffectRect;
-use crate::render_backend::buffer::SurfaceBufferSource;
+use crate::render_backend::buffer::{DrmFormat, SurfaceBufferSource};
 use crate::compositor::overlay_promotion::{
-    OverlayPromotionCandidate, OverlayPromotionRejection, rounded_window_interior,
-    select_overlay_promotion_surface,
+    OverlayPromotionCandidate, OverlayPromotionRejection, opaque_region_covers,
+    rounded_window_interior, select_overlay_promotion_surface,
 };
 
 impl CompositorState {
@@ -141,9 +141,21 @@ impl CompositorState {
             (SurfaceBufferSource::Dmabuf, Some(buffer)) => buffer.clone(),
             _ => return Err(Reject::NonDmabuf),
         };
-        if !buffer.format().is_opaque_rgb8888() {
+        // An ARGB buffer is fine when the client declares the promoted part
+        // opaque: the overlay then scans it out as XRGB, ignoring alpha.
+        let opaque_alias = if buffer.format().is_opaque_rgb8888() {
+            false
+        } else if buffer.format() == DrmFormat::Argb8888
+            && opaque_region_covers(
+                &source.opaque_region(),
+                promoted,
+                (selection.target.x(), selection.target.y()),
+            )
+        {
+            true
+        } else {
             return Err(Reject::FormatNotProvenOpaque);
-        }
+        };
         let target_size = BufferSize::new(selection.target.width(), selection.target.height())
             .ok_or(Reject::OutsideOutput)?;
         if buffer.size() != target_size
@@ -207,6 +219,7 @@ impl CompositorState {
             window_scene_node_id,
             target: selection.target,
             promoted,
+            opaque_alias,
             render_generation: self.scene_render_generation,
             content_epoch: self
                 .surface_content_epoch(source.surface_id)

@@ -379,17 +379,23 @@ impl AtomicEglGbmScanout {
         ) else {
             return detach(&mut self.direct);
         };
-        let Ok((framebuffer, _)) = self
-            .direct
-            .framebuffer_cache
-            .get_or_import(&candidate.buffer_identity, &candidate.buffer)
-        else {
+        // An ARGB buffer the client declared opaque is scanned out as XRGB.
+        let scanout_fourcc = if candidate.opaque_alias {
+            oblivion_one::render_backend::buffer::DrmFormat::XRGB8888_FOURCC
+        } else {
+            candidate.buffer.format().as_fourcc()
+        };
+        let Ok((framebuffer, _)) = self.direct.framebuffer_cache.get_or_import_as(
+            &candidate.buffer_identity,
+            &candidate.buffer,
+            candidate.opaque_alias.then_some(scanout_fourcc),
+        ) else {
             return detach(&mut self.direct);
         };
         let Some(framebuffer_id) = FramebufferId::new(framebuffer.framebuffer.get()) else {
             return detach(&mut self.direct);
         };
-        let fourcc = candidate.buffer.format().as_fourcc();
+        let fourcc = scanout_fourcc;
         let key = OverlayClientProbeKey {
             overlay_plane_id: plane_id,
             fourcc,

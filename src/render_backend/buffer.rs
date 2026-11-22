@@ -232,6 +232,13 @@ pub struct DmabufImageKey {
 }
 
 impl DmabufImageKey {
+    /// The same buffer described with another pixel format, for scanning a
+    /// buffer out as a format with identical layout (ARGB as XRGB).
+    pub fn with_format(mut self, format: u32) -> Self {
+        self.format = format;
+        self
+    }
+
     pub fn from_handle(buffer_id: BufferId, handle: &DmabufBufferHandle) -> Self {
         let size = handle.size();
         let planes = handle
