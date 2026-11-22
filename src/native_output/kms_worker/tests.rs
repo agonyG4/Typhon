@@ -253,6 +253,7 @@ pub(super) fn test_job(token: u64) -> KmsCommitJob {
         primary_cursor_presentation: KmsPrimaryCursorPresentation::Preserve,
         cursor_pin: None,
         direct_primary_lease: None,
+        overlay: Default::default(),
         test_only_duration_ns: None,
         pacing_ticket: None,
         test_policy: KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Skip),

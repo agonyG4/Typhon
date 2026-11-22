@@ -2375,3 +2375,61 @@ fn primary_with_overlay_test_reports_a_missing_overlay_without_touching_drm() {
         .unwrap_err();
     assert_eq!(error.kind, AtomicKmsErrorKind::MissingObject);
 }
+
+fn pipeline_with_overlay(plane_id: u32) -> AtomicPipelineProperties {
+    let (connector, crtc, plane, connector_props, crtc_props, plane_props) = ids();
+    AtomicPipelineProperties {
+        connector,
+        crtc,
+        plane,
+        connector_props,
+        crtc_props,
+        plane_props,
+        cursor_plane: None,
+        overlay_planes: vec![overlay_properties(plane_id)],
+        primary_scaling: None,
+    }
+}
+
+#[test]
+fn overlay_update_attaches_or_detaches_the_named_overlay_plane() {
+    let pipeline = pipeline_with_overlay(8);
+    let plane_id = PlaneId::new(8).unwrap();
+
+    let mut attach = AtomicRequest::new();
+    attach
+        .append_overlay_update(
+            &pipeline,
+            AtomicOverlayUpdate::Attach {
+                plane_id,
+                framebuffer: FramebufferId::new(77).unwrap(),
+                geometry: AtomicPlaneGeometry::fullscreen(640, 360).unwrap(),
+            },
+        )
+        .unwrap();
+    // FB_ID, CRTC_ID, SRC x4, CRTC x4 (no rotation, no fence).
+    assert_eq!(attach.assignment_count(), 10);
+    assert!(attach.touches_object_kind(DrmObjectKind::OverlayPlane));
+
+    let mut detach = AtomicRequest::new();
+    detach
+        .append_overlay_update(&pipeline, AtomicOverlayUpdate::Detach { plane_id })
+        .unwrap();
+    assert_eq!(detach.assignment_count(), 2);
+}
+
+#[test]
+fn overlay_update_for_an_unknown_plane_is_a_missing_object() {
+    let pipeline = pipeline_with_overlay(8);
+    let mut request = AtomicRequest::new();
+    let error = request
+        .append_overlay_update(
+            &pipeline,
+            AtomicOverlayUpdate::Detach {
+                plane_id: PlaneId::new(99).unwrap(),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, AtomicKmsErrorKind::MissingObject);
+    assert_eq!(request.assignment_count(), 0);
+}

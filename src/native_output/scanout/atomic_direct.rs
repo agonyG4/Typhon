@@ -287,6 +287,8 @@ pub(crate) struct DirectScanoutControl {
     pub(crate) validation_cache: DirectPlaneValidationCache,
     /// TEST_ONLY verdicts for client buffers on the overlay plane; diagnostic.
     pub(crate) overlay_client_probe: OverlayClientProbe,
+    /// Client buffers currently scanned out on overlay planes.
+    pub(crate) overlay_ownership: OverlayPlaneOwnership,
     pub(crate) live_lease_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(super) identity_viewport_metadata_logged: bool,
     pub(super) last_debug_candidate: Option<(u32, u64, u64, u64)>,
@@ -748,6 +750,7 @@ impl DirectScanoutControl {
             output_epoch,
             validation_cache: DirectPlaneValidationCache::default(),
             overlay_client_probe: OverlayClientProbe::default(),
+            overlay_ownership: OverlayPlaneOwnership::default(),
             live_lease_count: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             identity_viewport_metadata_logged: false,
             last_debug_candidate: None,

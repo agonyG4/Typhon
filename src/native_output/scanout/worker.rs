@@ -130,6 +130,20 @@ impl NativeScanoutBackend {
         }
     }
 
+    /// A page flip carrying an overlay-plane change completed: move the
+    /// attached lease into overlay ownership and return the leases that left
+    /// the screen so the caller can release them.
+    pub(crate) fn complete_overlay_flip(
+        &mut self,
+        attached: Option<OverlayPlaneLease>,
+        detached_plane: Option<u32>,
+    ) -> Vec<OverlayPlaneLease> {
+        match self {
+            Self::AtomicEglGbm(scanout) => scanout.complete_overlay_flip(attached, detached_plane),
+            _ => Vec::new(),
+        }
+    }
+
     pub(crate) fn promote_worker_compatibility_submission(
         &mut self,
         token: PageFlipToken,

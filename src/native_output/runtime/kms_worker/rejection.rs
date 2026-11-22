@@ -1315,6 +1315,7 @@ mod ownership_tests {
             primary_cursor_presentation: KmsPrimaryCursorPresentation::Preserve,
             cursor_pin: pin,
             direct_primary_lease: None,
+            overlay: Default::default(),
             test_only_duration_ns: None,
             pacing_ticket: None,
             test_policy: KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Required),

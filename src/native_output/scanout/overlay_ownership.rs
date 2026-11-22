@@ -192,6 +192,26 @@ impl OverlayPlaneOwnership {
         Ok(retired)
     }
 
+    /// A committed page flip was confirmed by the kernel. The worker path holds
+    /// the lease inside its job until now, so it presents straight from the job:
+    /// `attached` replaces the plane's previous lease and `detached_plane`
+    /// removes it. The leases that are no longer on screen are returned so the
+    /// caller releases their buffers; nothing is released before this point.
+    pub(crate) fn present_completed(
+        &mut self,
+        attached: Option<OverlayPlaneLease>,
+        detached_plane: Option<u32>,
+    ) -> Vec<OverlayPlaneLease> {
+        let mut retired = Vec::new();
+        if let Some(plane_id) = detached_plane {
+            retired.extend(self.presented.remove(&plane_id));
+        }
+        if let Some(lease) = attached {
+            retired.extend(self.presented.insert(lease.plane_id, lease));
+        }
+        retired
+    }
+
     /// The commit was rejected or abandoned before it reached the screen:
     /// its attached leases are suspended, the previously presented leases stay.
     pub(crate) fn abandon_submitted_for_restore(
@@ -372,6 +392,28 @@ mod tests {
             .accept_submitted(flip(2, 2, vec![second], Vec::new()))
             .unwrap_err();
         assert_eq!(error.submitted.attached.len(), 1, "rejected lease is returned");
+    }
+
+    #[test]
+    fn worker_path_presents_from_the_completed_job_and_retires_the_previous_lease() {
+        let live = Arc::new(AtomicU64::new(0));
+        let mut ownership = OverlayPlaneOwnership::default();
+        let (first, first_cleanup) = lease(8, 70, &live);
+        assert!(ownership.present_completed(Some(first), None).is_empty());
+        assert_eq!(ownership.presented_lease(8).unwrap().framebuffer_id(), 70);
+
+        let (second, _second_cleanup) = lease(8, 71, &live);
+        let retired = ownership.present_completed(Some(second), None);
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].framebuffer_id(), 70);
+        drop(retired);
+        assert_eq!(first_cleanup.load(Ordering::Acquire), 1);
+
+        let retired = ownership.present_completed(None, Some(8));
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].framebuffer_id(), 71);
+        assert!(ownership.is_empty());
+        assert!(ownership.present_completed(None, Some(8)).is_empty());
     }
 
     #[test]

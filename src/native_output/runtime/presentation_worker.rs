@@ -1823,6 +1823,7 @@ pub(super) fn finish_direct_worker_queued(
         primary_cursor_presentation: context.primary_cursor_presentation,
         cursor_pin: worker_cursor_pin(context.atomic_cursor, effective_cursor)?,
         direct_primary_lease: Some(direct_lease),
+        overlay: Default::default(),
         test_only_duration_ns: None,
         pacing_ticket: None,
         test_policy: KmsCommitTestPolicy::from_primary(test_only),

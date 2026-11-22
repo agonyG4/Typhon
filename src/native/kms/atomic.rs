@@ -156,6 +156,27 @@ pub fn select_cursor_plane(
         .min_by_key(|candidate| (candidate.current_crtc != Some(crtc), candidate.id))
 }
 
+/// One overlay-plane change carried by an atomic commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicOverlayUpdate {
+    /// Scan `framebuffer` out on the overlay plane at `geometry`.
+    Attach {
+        plane_id: PlaneId,
+        framebuffer: FramebufferId,
+        geometry: AtomicPlaneGeometry,
+    },
+    /// Detach the overlay plane from the CRTC.
+    Detach { plane_id: PlaneId },
+}
+
+impl AtomicOverlayUpdate {
+    pub const fn plane_id(self) -> PlaneId {
+        match self {
+            Self::Attach { plane_id, .. } | Self::Detach { plane_id } => plane_id,
+        }
+    }
+}
+
 /// Overlay planes usable by `crtc`, lowest plane id first. The primary and
 /// cursor planes are never returned even if the driver mislabels them.
 pub fn select_overlay_planes(
@@ -556,6 +577,36 @@ impl AtomicRequest {
             self.set_overlay_plane(plane, property, value)?;
         }
         Ok(())
+    }
+
+    /// Apply `update` to the matching overlay plane of `pipeline`. Fails with
+    /// `MissingObject` when the pipeline does not expose that plane.
+    pub fn append_overlay_update(
+        &mut self,
+        pipeline: &AtomicPipelineProperties,
+        update: AtomicOverlayUpdate,
+    ) -> Result<(), AtomicKmsError> {
+        let overlay = pipeline
+            .overlay_planes
+            .iter()
+            .find(|overlay| overlay.plane_id == update.plane_id())
+            .ok_or_else(|| {
+                AtomicKmsError::new(
+                    AtomicKmsErrorKind::MissingObject,
+                    format!(
+                        "pipeline has no overlay plane {}",
+                        update.plane_id().get()
+                    ),
+                )
+            })?;
+        match update {
+            AtomicOverlayUpdate::Attach {
+                framebuffer,
+                geometry,
+                ..
+            } => self.append_overlay_plane(pipeline.crtc, overlay, framebuffer, geometry, None),
+            AtomicOverlayUpdate::Detach { .. } => self.append_overlay_disable(overlay),
+        }
     }
 
     /// Detach an overlay plane from the CRTC.

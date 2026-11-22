@@ -75,6 +75,38 @@ impl AtomicCommitSubmitter {
             test_only,
             presentation_mode,
             content_type,
+            None,
+        )
+    }
+
+    /// Primary-plane update that also changes an overlay plane in the same
+    /// atomic commit. `touch_cursor` selects whether the cursor plane state
+    /// is written (as `cursor`) or left untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_primary_with_overlay_update(
+        &self,
+        framebuffer: FramebufferId,
+        token: PageFlipToken,
+        cursor: Option<&AtomicCursorVisualState>,
+        touch_cursor: bool,
+        in_fence: Option<BorrowedFd<'_>>,
+        request_out_fence: bool,
+        test_only: bool,
+        presentation_mode: OutputPresentationMode,
+        content_type: DrmContentType,
+        overlay: super::AtomicOverlayUpdate,
+    ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
+        self.submit_primary_inner(
+            framebuffer,
+            token,
+            cursor,
+            touch_cursor,
+            in_fence,
+            request_out_fence,
+            test_only,
+            presentation_mode,
+            content_type,
+            Some(overlay),
         )
     }
 
@@ -96,6 +128,7 @@ impl AtomicCommitSubmitter {
             test_only,
             OutputPresentationMode::Vsync,
             DrmContentType::Graphics,
+            None,
         )
     }
 
@@ -120,6 +153,7 @@ impl AtomicCommitSubmitter {
             test_only,
             presentation_mode,
             content_type,
+            None,
         )
     }
 
@@ -156,6 +190,7 @@ impl AtomicCommitSubmitter {
             true,
             presentation_mode,
             content_type,
+            None,
         )
         .map(|_| ())
     }
@@ -175,6 +210,7 @@ impl AtomicCommitSubmitter {
             true,
             OutputPresentationMode::Vsync,
             DrmContentType::Graphics,
+            None,
         )
         .map(|_| ())
     }
@@ -256,6 +292,7 @@ impl AtomicCommitSubmitter {
         test_only: bool,
         presentation_mode: OutputPresentationMode,
         content_type: DrmContentType,
+        overlay: Option<super::AtomicOverlayUpdate>,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
         // This pointer is request-local and remains valid until the ioctl
         // returns. It never crosses the worker boundary in a payload.
@@ -307,6 +344,15 @@ impl AtomicCommitSubmitter {
             )?;
         } else if test_only && !presentation_mode.is_async() {
             request.set_test_input_fence_none(&self.pipeline)?;
+        }
+        if let Some(update) = overlay {
+            if presentation_mode.is_async() {
+                return Err(AtomicKmsError::new(
+                    AtomicKmsErrorKind::Unsupported,
+                    "Async pageflip cannot mutate overlay-plane state",
+                ));
+            }
+            request.append_overlay_update(&self.pipeline, update)?;
         }
         let submission =
             AtomicSubmission::for_presentation(request, token, presentation_mode, test_only);
@@ -419,6 +465,7 @@ impl AtomicCommitSubmitter {
             true,
             presentation_mode,
             content_type,
+            None,
         )
         .map(|_| ())
     }

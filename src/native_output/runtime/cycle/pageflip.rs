@@ -4380,6 +4380,24 @@ impl NativeRuntime {
                                 ownership.job.identity(),
                             )
                         });
+                    // The kernel confirmed this flip, so the overlay buffer it
+                    // attached is now on screen and the one it replaced is not.
+                    if let Some(ownership) = submitted_worker_ownership
+                        .iter_mut()
+                        .find(|ownership| ownership.job.token == pageflip_token)
+                    {
+                        use crate::native_output::kms_worker::KmsOverlayUpdate;
+                        let retired = match std::mem::take(&mut ownership.job.overlay) {
+                            KmsOverlayUpdate::Unchanged => Vec::new(),
+                            KmsOverlayUpdate::Detach { plane_id } => {
+                                scanout.complete_overlay_flip(None, Some(plane_id))
+                            }
+                            KmsOverlayUpdate::Attach { lease, .. } => {
+                                scanout.complete_overlay_flip(Some(lease), None)
+                            }
+                        };
+                        drop(retired);
+                    }
                     let sidecar_transaction_id = worker_promotion
                         .as_ref()
                         .and_then(|(_, cursor, _, _)| cursor.as_ref())

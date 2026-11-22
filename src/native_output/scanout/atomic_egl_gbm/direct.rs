@@ -289,6 +289,18 @@ fn settle_no_visual_change_transaction(
 
 impl AtomicEglGbmScanout {
     #[allow(clippy::too_many_arguments)]
+    /// A flip that changed an overlay plane completed; see
+    /// `OverlayPlaneOwnership::present_completed`.
+    pub(crate) fn complete_overlay_flip(
+        &mut self,
+        attached: Option<OverlayPlaneLease>,
+        detached_plane: Option<u32>,
+    ) -> Vec<OverlayPlaneLease> {
+        self.direct
+            .overlay_ownership
+            .present_completed(attached, detached_plane)
+    }
+
     /// Diagnostic only: once per kind of client buffer, TEST_ONLY it on the
     /// overlay plane next to a primary plane showing the same framebuffer and
     /// log the verdict. Never commits and never changes the direct decision.

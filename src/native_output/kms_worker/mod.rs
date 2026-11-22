@@ -16,7 +16,8 @@ pub(crate) use metrics::{
 pub(crate) use payload::KmsCommitPayloadError;
 pub(crate) use payload::{
     EstablishedKmsBase, KmsCommitJob, KmsCommitTestPolicy, KmsCursorUpdate,
-    KmsPrimaryCursorPresentation, KmsPrimaryUpdate, KmsSubmittedOwnership, KmsTestOnlyPolicy,
+    KmsOverlayUpdate, KmsPrimaryCursorPresentation, KmsPrimaryUpdate, KmsSubmittedOwnership,
+    KmsTestOnlyPolicy,
     KmsValidationBase, ValidationBaseDisposition, validation_base_ready,
 };
 pub(crate) use policy::{

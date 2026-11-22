@@ -64,6 +64,7 @@ pub(crate) struct OverlayClientProbe {
 }
 
 impl OverlayClientProbe {
+    #[allow(dead_code)]
     pub(crate) const fn counters(&self) -> OverlayClientProbeCounters {
         self.counters
     }

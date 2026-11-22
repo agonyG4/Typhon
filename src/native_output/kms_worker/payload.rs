@@ -10,7 +10,7 @@ use crate::native_output::presentation::plane::{
     KmsCommitBundleId, PresentedCursorDelivery, PresentedCursorState, PresentedPlaneSnapshot,
 };
 use crate::native_output::presentation::transaction::FramePresentationReservation;
-use crate::native_output::scanout::DirectPrimaryLease;
+use crate::native_output::scanout::{DirectPrimaryLease, OverlayPlaneLease};
 use crate::native_output::{
     CursorPlaneAssignment, OutputTransaction, OutputTransactionContent, OutputTransactionId,
     PrimaryPlaneAssignment,
@@ -50,6 +50,10 @@ pub(crate) struct KmsCommitJob {
     /// terminal point.
     pub(crate) cursor_pin: Option<CursorFramebufferPin>,
     pub(crate) direct_primary_lease: Option<DirectPrimaryLease>,
+    /// The overlay-plane change committed together with the primary update.
+    /// An attached lease rides here until the page flip completes, then moves
+    /// to `OverlayPlaneOwnership`.
+    pub(crate) overlay: KmsOverlayUpdate,
     pub(crate) test_only_duration_ns: Option<u64>,
     /// Exact pacing ownership captured when this job was admitted. The
     /// ticket carries logical, predictive, and physical metadata together so
@@ -179,6 +183,47 @@ pub(crate) enum KmsPrimaryUpdate {
         in_fence: Option<OwnedFd>,
         request_out_fence: bool,
     },
+}
+
+#[derive(Debug, Default)]
+pub(crate) enum KmsOverlayUpdate {
+    #[default]
+    Unchanged,
+    Detach {
+        plane_id: u32,
+    },
+    Attach {
+        framebuffer: FramebufferId,
+        geometry: oblivion_one::native::kms::AtomicPlaneGeometry,
+        lease: OverlayPlaneLease,
+    },
+}
+
+impl KmsOverlayUpdate {
+    /// The KMS-level change, or `None` when the overlay plane is untouched or
+    /// names a plane ID that is zero.
+    pub(crate) fn kms_update(&self) -> Option<oblivion_one::native::kms::AtomicOverlayUpdate> {
+        use oblivion_one::native::kms::{AtomicOverlayUpdate, PlaneId};
+        match self {
+            Self::Unchanged => None,
+            Self::Detach { plane_id } => Some(AtomicOverlayUpdate::Detach {
+                plane_id: PlaneId::new(*plane_id)?,
+            }),
+            Self::Attach {
+                framebuffer,
+                geometry,
+                lease,
+            } => Some(AtomicOverlayUpdate::Attach {
+                plane_id: PlaneId::new(lease.plane_id())?,
+                framebuffer: *framebuffer,
+                geometry: *geometry,
+            }),
+        }
+    }
+
+    pub(crate) const fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Unchanged)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -720,6 +765,55 @@ mod tests {
                 },
             ),
             ValidationBaseDisposition::Invalidated
+        );
+    }
+}
+
+#[cfg(test)]
+mod overlay_update_tests {
+    use super::*;
+    use crate::native_output::scanout::test_direct_primary_framebuffer;
+    use oblivion_one::native::kms::{AtomicOverlayUpdate, AtomicPlaneGeometry, PlaneId};
+    use std::sync::{Arc, atomic::AtomicU64};
+
+    #[test]
+    fn unchanged_overlay_updates_nothing_and_detach_names_the_plane() {
+        assert!(KmsOverlayUpdate::default().is_unchanged());
+        assert_eq!(KmsOverlayUpdate::Unchanged.kms_update(), None);
+        assert_eq!(
+            KmsOverlayUpdate::Detach { plane_id: 8 }.kms_update(),
+            Some(AtomicOverlayUpdate::Detach {
+                plane_id: PlaneId::new(8).unwrap()
+            })
+        );
+        assert_eq!(KmsOverlayUpdate::Detach { plane_id: 0 }.kms_update(), None);
+    }
+
+    #[test]
+    fn attach_carries_the_lease_plane_framebuffer_and_geometry() {
+        let (framebuffer, buffer, _cleanup) = test_direct_primary_framebuffer(70);
+        let geometry = AtomicPlaneGeometry::fullscreen(640, 360).unwrap();
+        let lease = OverlayPlaneLease::new(
+            8,
+            1,
+            geometry,
+            buffer,
+            framebuffer,
+            Arc::new(AtomicU64::new(0)),
+        );
+        let update = KmsOverlayUpdate::Attach {
+            framebuffer: FramebufferId::new(70).unwrap(),
+            geometry,
+            lease,
+        };
+        assert!(!update.is_unchanged());
+        assert_eq!(
+            update.kms_update(),
+            Some(AtomicOverlayUpdate::Attach {
+                plane_id: PlaneId::new(8).unwrap(),
+                framebuffer: FramebufferId::new(70).unwrap(),
+                geometry,
+            })
         );
     }
 }
