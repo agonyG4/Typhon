@@ -179,6 +179,19 @@ impl OverviewMotion {
 }
 
 #[derive(Debug)]
+struct OverviewModeTransition {
+    progress: OverviewMotion,
+    windows: std::collections::BTreeMap<u32, OverviewWindowVisual>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OverviewWindowVisual {
+    rect: PresentationRect,
+    opacity: f64,
+    clip: Option<PresentationRect>,
+}
+
+#[derive(Debug)]
 pub(in crate::compositor) struct WorkspaceOverview {
     output: Option<OutputId>,
     /// The desktop the overview was opened on; its windows fill the main area.
@@ -195,6 +208,7 @@ pub(in crate::compositor) struct WorkspaceOverview {
     open: OverviewMotion,
     /// 0 is the collapsed Spaces bar, 1 the bar with desktop thumbnails.
     bar: OverviewMotion,
+    mode_transition: Option<OverviewModeTransition>,
     exit: Option<OverviewExit>,
     pressed: Option<(OverviewTarget, (f64, f64))>,
     highlight: Option<OverviewTarget>,
@@ -417,8 +431,12 @@ impl CompositorState {
             let curve = self.workspace_overview_curve();
             let bar_target = if mode.is_application() { 0.0 } else { 1.0 };
             let self_style = self.workspace_overview_style();
+            let windows = self.workspace_overview_visuals_at(now);
+            let mut progress = OverviewMotion::at_rest(0.0, now);
+            progress.retarget(1.0, curve, now);
             let overview = self.workspace_overview.as_mut().expect("overview checked above");
             overview.bar.retarget(bar_target, curve, now);
+            overview.mode_transition = Some(OverviewModeTransition { progress, windows });
             overview.mode = mode;
             overview.style = self_style;
             overview.workspace = workspace;
@@ -456,6 +474,7 @@ impl CompositorState {
             // Mission Control shows every desktop's windows right away; App
             // Exposé has no Spaces bar.
             bar: OverviewMotion::at_rest(bar_target, now),
+            mode_transition: None,
             exit: None,
             pressed: None,
             highlight: None,
@@ -563,6 +582,15 @@ impl CompositorState {
             return false;
         };
         let curve = overview.curve;
+        if let Some(transition) = &overview.mode_transition {
+            if !transition.progress.sample(curve, now).2 {
+                overview.settle_frame_pending = true;
+                return true;
+            }
+            overview.mode_transition = None;
+            self.workspace_overview_changed();
+            return true;
+        }
         let open_settled = overview.open.sample(curve, now).2;
         let bar_settled = overview.bar.sample(curve, now).2;
         let slots_settled = overview
@@ -863,6 +891,13 @@ impl CompositorState {
         if self.regular_workspace_for_presentation_owner(root) == Some(active) {
             return None;
         }
+        if overview
+            .mode_transition
+            .as_ref()
+            .is_some_and(|transition| transition.windows.contains_key(&root))
+        {
+            return Some(active);
+        }
         match self.workspace_overview_role(overview, root)? {
             OverviewRole::Passthrough | OverviewRole::Backdrop => None,
             _ => Some(active),
@@ -878,7 +913,11 @@ impl CompositorState {
         };
         let root = self.presentation_owner_root_for_surface(surface);
         if self.window_id_for_surface(root).is_some() {
-            return self.workspace_overview_role(overview, root).is_some();
+            return self.workspace_overview_role(overview, root).is_some()
+                || overview
+                    .mode_transition
+                    .as_ref()
+                    .is_some_and(|transition| transition.windows.contains_key(&root));
         }
         self.surface_is_visible_in_active_scene(surface)
     }
@@ -922,6 +961,57 @@ impl CompositorState {
             .map(|scene| scene.surfaces)
             .unwrap_or_default();
         self.native_frame_presentation_targets(&surfaces)
+    }
+
+    /// Capture the current projection before changing which windows form the
+    /// layout. A fresh mode must start here, including during a rapid reversal.
+    fn workspace_overview_visuals_at(
+        &self,
+        at: AnimationTime,
+    ) -> std::collections::BTreeMap<u32, OverviewWindowVisual> {
+        let targets = self.workspace_overview_targets();
+        let Some(output) = self.native_output_id() else {
+            return std::collections::BTreeMap::new();
+        };
+        let mut sample = PresentationSceneSample::empty_for_output(
+            output,
+            at,
+            crate::presentation_animation::PresentationSampleTimeSource::MonotonicFallback,
+        );
+        self.project_workspace_overview(&mut sample, &targets, at);
+        targets
+            .windows()
+            .iter()
+            .map(|target| {
+                let root = target.root_surface_id();
+                let rect = sample
+                    .transform_for_root(root)
+                    .map_or(target.canonical_rect(), |transform| {
+                        transform.presented_rect
+                    });
+                let opacity = sample
+                    .opacities
+                    .iter()
+                    .find(|opacity| opacity.root_surface_id == root)
+                    .map_or(1.0, |opacity| opacity.opacity.get());
+                let clip = sample
+                    .clips
+                    .iter()
+                    .find(|clip| clip.root_surface_id == root)
+                    .and_then(|clip| clip.presented_clip)
+                    .and_then(|rect| {
+                        PresentationRect::new(rect.x(), rect.y(), rect.width(), rect.height())
+                    });
+                (
+                    root,
+                    OverviewWindowVisual {
+                        rect,
+                        opacity,
+                        clip,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Settled main-area rectangles at the bar's current position.
@@ -1014,6 +1104,63 @@ impl CompositorState {
                 }
                 Some(OverviewRole::Backdrop) => opacities.push((target, 1.0 - open)),
                 _ => {}
+            }
+        }
+
+        if let Some(transition) = &overview.mode_transition {
+            let progress = transition.progress.value(overview.curve, at);
+            for target in targets.windows().iter().copied() {
+                let root = target.root_surface_id();
+                let from = transition
+                    .windows
+                    .get(&root)
+                    .copied()
+                    .unwrap_or(OverviewWindowVisual {
+                        rect: target.canonical_rect(),
+                        opacity: 0.0,
+                        clip: None,
+                    });
+                let to_rect = transforms
+                    .iter()
+                    .find(|transform| transform.root_surface_id == root)
+                    .map_or(target.canonical_rect(), |transform| {
+                        transform.presented_rect
+                    });
+                let to_opacity = if self.workspace_overview_role(overview, root).is_none() {
+                    0.0
+                } else {
+                    opacities
+                        .iter()
+                        .find(|(window, _)| window.root_surface_id() == root)
+                        .map_or(1.0, |(_, opacity)| *opacity)
+                };
+                transforms.retain(|transform| transform.root_surface_id != root);
+                transforms.push(overview_transform(
+                    target,
+                    lerp_rect(from.rect, to_rect, progress),
+                ));
+                opacities.retain(|(window, _)| window.root_surface_id() != root);
+                opacities.push((
+                    target,
+                    from.opacity + (to_opacity - from.opacity) * progress,
+                ));
+                let to_clip = clips
+                    .iter()
+                    .find(|(window, _)| window.root_surface_id() == root)
+                    .map(|(_, rect)| *rect);
+                if (from.clip.is_some() || to_clip.is_some())
+                    && let Some(output) = geometry.output_rect()
+                {
+                    clips.retain(|(window, _)| window.root_surface_id() != root);
+                    clips.push((
+                        target,
+                        lerp_rect(
+                            from.clip.unwrap_or(output),
+                            to_clip.unwrap_or(output),
+                            progress,
+                        ),
+                    ));
+                }
             }
         }
 
@@ -2022,6 +2169,116 @@ mod tests {
     fn card(state: &CompositorState, index: usize) -> PresentationRect {
         let overview = state.workspace_overview.as_ref().unwrap();
         state.workspace_overview_geometry(overview).card(index)
+    }
+
+    #[test]
+    fn overview_mode_switch_keeps_windows_at_their_current_rectangles() {
+        for application in [false, true] {
+            let mut state = overview_fixture();
+            state.ensure_native_output_id().unwrap();
+            state.focused_window_id = state.window_id_for_surface(301);
+            assert!(state.toggle_workspace_overview(application));
+            finish_animation(&mut state);
+            let targets = state.workspace_overview_targets();
+            let sample = |state: &CompositorState, at| {
+                let mut sample = PresentationSceneSample::empty_for_output(
+                    OutputId::from_raw(1).unwrap(),
+                    at,
+                    crate::presentation_animation::PresentationSampleTimeSource::MonotonicFallback,
+                );
+                state.project_workspace_overview(&mut sample, &targets, at);
+                sample
+            };
+            let before = sample(&state, AnimationTime::from_nanos(0));
+            assert!(state.toggle_workspace_overview(!application));
+            let overview = state.workspace_overview.as_ref().unwrap();
+            assert!(matches!(overview.curve, AnimationCurve::Spring(_)));
+            let started = overview.bar.started_at;
+            let after = sample(&state, started);
+            assert_eq!(
+                after.transform_for_root(301).unwrap().presented_rect,
+                before.transform_for_root(301).unwrap().presented_rect,
+                "switching to App Exposé must start at the visible overview rectangle",
+            );
+            let later = sample(
+                &state,
+                AnimationTime::from_nanos(started.as_nanos() + 100_000_000),
+            );
+            let settled = sample(
+                &state,
+                AnimationTime::from_nanos(started.as_nanos() + 3_000_000_000),
+            );
+            assert_ne!(
+                later.transform_for_root(301).unwrap().presented_rect,
+                after.transform_for_root(301).unwrap().presented_rect
+            );
+            assert_ne!(
+                later.transform_for_root(301).unwrap().presented_rect,
+                settled.transform_for_root(301).unwrap().presented_rect
+            );
+            let opacity = |sample: &PresentationSceneSample| {
+                sample
+                    .opacities
+                    .iter()
+                    .find(|opacity| opacity.root_surface_id == 302)
+                    .map_or(1.0, |opacity| opacity.opacity.get())
+            };
+            assert_eq!(opacity(&after), opacity(&before));
+            assert!(opacity(&later) > 0.0 && opacity(&later) < 1.0);
+            assert_eq!(opacity(&settled), if application { 1.0 } else { 0.0 });
+        }
+    }
+
+    #[test]
+    fn overview_mode_switch_keeps_hidden_workspace_windows_until_the_fade_finishes() {
+        let mut state = overview_fixture();
+        state.ensure_native_output_id().unwrap();
+        let first = state.window_id_for_surface(301).unwrap();
+        let second = state.window_id_for_surface(302).unwrap();
+        state.focused_window_id = Some(first);
+        assert!(state.move_window_family_to_workspace(second, workspace(2)));
+        assert!(state.toggle_workspace_overview(false));
+        finish_animation(&mut state);
+        assert!(state.toggle_workspace_overview(true));
+        assert!(state.workspace_overview_surface_is_visible(302));
+        assert_eq!(
+            state.workspace_overview_live_preview_workspace(302),
+            Some(workspace(1))
+        );
+        let overview = state.workspace_overview.as_mut().unwrap();
+        overview.mode_transition.as_mut().unwrap().progress =
+            OverviewMotion::at_rest(1.0, AnimationTime::from_nanos(0));
+        state.tick_workspace_overview();
+        assert!(!state.workspace_overview_surface_is_visible(302));
+        assert_eq!(state.workspace_overview_live_preview_workspace(302), None);
+    }
+
+    #[test]
+    fn application_overview_opens_and_closes_with_the_workspace_spring() {
+        let mut state = overview_fixture();
+        state.ensure_native_output_id().unwrap();
+        state.focused_window_id = state.window_id_for_surface(301);
+        assert!(state.toggle_workspace_overview(true));
+        let overview = state.workspace_overview.as_ref().unwrap();
+        assert_eq!(
+            overview.curve,
+            super::super::workspace_presentation::workspace_progress_curve(1.0)
+        );
+        let sample = overview.open.sample(
+            overview.curve,
+            AnimationTime::from_nanos(overview.open.started_at.as_nanos() + 100_000_000),
+        );
+        assert!(sample.0 > 0.0 && sample.0 < 1.0);
+        assert!(sample.1 > 0.0);
+        finish_animation(&mut state);
+        state.dismiss_workspace_overview();
+        let overview = state.workspace_overview.as_ref().unwrap();
+        let sample = overview.open.sample(
+            overview.curve,
+            AnimationTime::from_nanos(overview.open.started_at.as_nanos() + 100_000_000),
+        );
+        assert!(sample.0 > 0.0 && sample.0 < 1.0);
+        assert!(sample.1 < 0.0);
     }
 
     #[test]
