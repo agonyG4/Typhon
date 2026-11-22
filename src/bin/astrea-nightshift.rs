@@ -49,7 +49,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: false,
-            schedule: Schedule::SunsetSunrise,
+            schedule: Schedule::Custom,
             latitude: None,
             longitude: None,
             from: "22:00".to_string(),
