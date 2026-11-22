@@ -21,7 +21,7 @@ pub enum OverlayPromotionRejection {
     OutsideOutput,
     /// Visible content is stacked above the window inside its rectangle.
     ContentAbove,
-    /// The compositor draws a frame for this window.
+    /// The compositor draws its frame (title bar, border) inside the client area.
     ServerSideDecoration,
     /// Rounded corners are drawn by the compositor, an overlay is square.
     RoundedCorners,
@@ -99,6 +99,37 @@ pub(crate) struct OverlayPromotionSelection {
     pub target: SurfaceTargetRect,
 }
 
+fn primitive_rect(
+    primitive: &crate::compositor::DecorationRenderPrimitive,
+) -> (i32, i32, u32, u32) {
+    use crate::compositor::DecorationRenderPrimitive as Primitive;
+    let rect = match primitive {
+        Primitive::SolidRect { rect, .. }
+        | Primitive::Image { rect, .. }
+        | Primitive::Text { rect, .. } => rect,
+    };
+    (rect.x, rect.y, rect.width, rect.height)
+}
+
+/// Whether any decoration primitive, placed at `origin`, intersects `target`.
+fn decoration_primitive_rects_overlap(
+    rects: impl IntoIterator<Item = (i32, i32, u32, u32)>,
+    origin: (i32, i32),
+    target: SurfaceTargetRect,
+) -> bool {
+    rects.into_iter().any(|(x, y, width, height)| {
+        width > 0
+            && height > 0
+            && SurfaceTargetRect::new(
+                origin.0.saturating_add(x),
+                origin.1.saturating_add(y),
+                width,
+                height,
+            )
+            .intersects(target)
+    })
+}
+
 /// Pick the topmost application window and check the rectangle rules.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_overlay_promotion_surface(
@@ -147,10 +178,22 @@ pub(crate) fn select_overlay_promotion_surface(
     {
         return Err(OverlayPromotionRejection::OutsideOutput);
     }
+    // The compositor's own frame (title bar, border) stays on the primary
+    // plane, so it only blocks promotion when it draws inside the client area.
     if group
         .decoration_index()
         .and_then(|index| decorations.get(index))
-        .is_some_and(|decoration| !decoration.primitives().is_empty())
+        .is_some_and(|decoration| {
+            let (origin_x, origin_y) = decoration.origin();
+            decoration_primitive_rects_overlap(
+                decoration
+                    .primitives()
+                    .iter()
+                    .map(|primitive| primitive_rect(primitive)),
+                (origin_x, origin_y),
+                target,
+            )
+        })
     {
         return Err(OverlayPromotionRejection::ServerSideDecoration);
     }
@@ -260,6 +303,19 @@ mod tests {
         assert_eq!(selection.root_surface_id, 20);
         assert_eq!(selection.surface_id, 20);
         assert_eq!(selection.target, SurfaceTargetRect::new(100, 60, 640, 480));
+    }
+
+    #[test]
+    fn a_title_bar_above_the_client_area_does_not_overlap_it() {
+        let target = SurfaceTargetRect::new(100, 80, 640, 480);
+        // Title bar occupies y 50..80 at the frame origin (100, 50).
+        let bar = [(0, 0, 640, 30)];
+        assert!(!decoration_primitive_rects_overlap(bar, (100, 50), target));
+        // A border rect that reaches into the client area does.
+        let border = [(0, 0, 640, 40)];
+        assert!(decoration_primitive_rects_overlap(border, (100, 50), target));
+        // Empty primitives never overlap.
+        assert!(!decoration_primitive_rects_overlap([(0, 0, 0, 10)], (100, 80), target));
     }
 
     #[test]
