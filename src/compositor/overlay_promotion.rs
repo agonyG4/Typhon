@@ -23,7 +23,7 @@ pub enum OverlayPromotionRejection {
     ContentAbove,
     /// The compositor draws its frame (title bar, border) inside the client area.
     ServerSideDecoration,
-    /// Rounded corners are drawn by the compositor, an overlay is square.
+    /// Rounded corners leave no interior for an overlay, which is square.
     RoundedCorners,
     NonDmabuf,
     FormatNotProvenOpaque,
@@ -77,8 +77,12 @@ pub struct OverlayPromotionCandidate {
     pub root_surface_id: u32,
     pub surface_scene_node_id: crate::core::SceneNodeId,
     pub window_scene_node_id: crate::core::SceneNodeId,
-    /// Where the buffer lands on the output, in output pixels.
+    /// Where the whole buffer lands on the output, in output pixels.
     pub target: SurfaceTargetRect,
+    /// The part of `target` an overlay plane scans out. The whole buffer for a
+    /// square window; for a rounded one, the interior inside the corner arcs,
+    /// so the primary plane keeps drawing the rounded ring around it.
+    pub promoted: SurfaceTargetRect,
     pub render_generation: u64,
     pub content_epoch: u64,
     pub generation: u64,
@@ -128,6 +132,41 @@ fn decoration_primitive_rects_overlap(
             )
             .intersects(target)
     })
+}
+
+/// The interior of a window with rounded corners that an overlay may cover.
+///
+/// `insets` are the buffer extents outside the window geometry (left, top,
+/// right, bottom), so the rounded window is `target` shrunk by them. The
+/// interior is that rectangle shrunk by the corner radius (plus a pixel of
+/// anti-aliasing and one of rounding slack) on every side, which keeps the
+/// overlay clear of the arcs. `None` when nothing is left.
+pub(crate) fn rounded_window_interior(
+    target: SurfaceTargetRect,
+    insets: [f32; 4],
+    radius: f32,
+) -> Option<SurfaceTargetRect> {
+    let to_px = |value: f32| -> i64 {
+        if value.is_finite() && value > 0.0 {
+            value.ceil() as i64
+        } else {
+            0
+        }
+    };
+    let margin = to_px(radius) + 2;
+    let left = i64::from(target.x()) + to_px(insets[0]) + margin;
+    let top = i64::from(target.y()) + to_px(insets[1]) + margin;
+    let right = i64::from(target.x()) + i64::from(target.width()) - to_px(insets[2]) - margin;
+    let bottom = i64::from(target.y()) + i64::from(target.height()) - to_px(insets[3]) - margin;
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(SurfaceTargetRect::new(
+        i32::try_from(left).ok()?,
+        i32::try_from(top).ok()?,
+        u32::try_from(right - left).ok()?,
+        u32::try_from(bottom - top).ok()?,
+    ))
 }
 
 /// Pick the topmost application window and check the rectangle rules.
@@ -316,6 +355,26 @@ mod tests {
         assert!(decoration_primitive_rects_overlap(border, (100, 50), target));
         // Empty primitives never overlap.
         assert!(!decoration_primitive_rects_overlap([(0, 0, 0, 10)], (100, 80), target));
+    }
+
+    #[test]
+    fn rounded_interior_stays_clear_of_the_corner_arcs() {
+        let target = SurfaceTargetRect::new(0, 40, 1200, 760);
+        // 12 px radius: 12 + 2 slack on every side.
+        assert_eq!(
+            rounded_window_interior(target, [0.0; 4], 12.0),
+            Some(SurfaceTargetRect::new(14, 54, 1172, 732))
+        );
+        // CSD shadow margins are outside the rounded window.
+        assert_eq!(
+            rounded_window_interior(target, [10.0, 10.0, 10.0, 10.0], 12.0),
+            Some(SurfaceTargetRect::new(24, 64, 1152, 712))
+        );
+        // A window smaller than its own corner margins has no interior.
+        assert_eq!(
+            rounded_window_interior(SurfaceTargetRect::new(0, 0, 20, 20), [0.0; 4], 12.0),
+            None
+        );
     }
 
     #[test]

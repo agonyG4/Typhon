@@ -345,17 +345,26 @@ impl AtomicEglGbmScanout {
         ) {
             return detach(&mut self.direct);
         }
-        let (Ok(x), Ok(y)) = (
-            u32::try_from(candidate.target.x()),
-            u32::try_from(candidate.target.y()),
+        let promoted = candidate.promoted;
+        let (Ok(x), Ok(y), Ok(src_x), Ok(src_y)) = (
+            u32::try_from(promoted.x()),
+            u32::try_from(promoted.y()),
+            u32::try_from(promoted.x().saturating_sub(candidate.target.x())),
+            u32::try_from(promoted.y().saturating_sub(candidate.target.y())),
         ) else {
             return detach(&mut self.direct);
         };
-        let (width, height) = (candidate.target.width(), candidate.target.height());
+        let (width, height) = (promoted.width(), promoted.height());
         let seen = (candidate.surface_id, x, y, width, height);
-        if self.direct.overlay_promotion_last != Some(seen) {
-            self.direct.overlay_promotion_last = Some(seen);
-            return detach(&mut self.direct);
+        if !self.direct.overlay_offer_is_stable(seen) {
+            // First offer at this place: promote on the next one.
+            return self
+                .direct
+                .overlay_attached_plane
+                .take()
+                .map_or(KmsOverlayUpdate::Unchanged, |plane_id| {
+                    KmsOverlayUpdate::Detach { plane_id }
+                });
         }
         let Some(modifier) = candidate
             .buffer
@@ -365,8 +374,9 @@ impl AtomicEglGbmScanout {
         else {
             return detach(&mut self.direct);
         };
-        let Ok(geometry) = oblivion_one::native::kms::AtomicPlaneGeometry::window_at(x, y, width, height)
-        else {
+        let Ok(geometry) = oblivion_one::native::kms::AtomicPlaneGeometry::window_region(
+            src_x, src_y, x, y, width, height,
+        ) else {
             return detach(&mut self.direct);
         };
         let Ok((framebuffer, _)) = self

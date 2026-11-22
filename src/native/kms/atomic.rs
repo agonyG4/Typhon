@@ -324,6 +324,23 @@ impl AtomicPlaneGeometry {
         Ok(geometry)
     }
 
+    /// The `width` x `height` region of a buffer starting at (`src_x`, `src_y`),
+    /// shown 1:1 with its top-left corner at (`x`, `y`) on the CRTC. A promoted
+    /// window's interior when its rounded border stays on the primary plane.
+    pub fn window_region(
+        src_x: u32,
+        src_y: u32,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, AtomicKmsError> {
+        let mut geometry = Self::window_at(x, y, width, height)?;
+        geometry.src_x = source_extent_16_16(src_x, "x")?;
+        geometry.src_y = source_extent_16_16(src_y, "y")?;
+        Ok(geometry)
+    }
+
     pub fn full_source_to_output(
         source_width: u32,
         source_height: u32,

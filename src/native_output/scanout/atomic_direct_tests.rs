@@ -1106,3 +1106,17 @@ fn overlay_promotion_is_off_unless_requested_and_suspend_forgets_it() {
     assert_eq!(control.overlay_promotion_last, None);
     assert!(control.overlay_ownership.is_empty());
 }
+
+#[test]
+fn a_window_is_stable_only_after_two_identical_offers() {
+    let mut control = direct_control_for_transition_test();
+    let offer = (7, 100, 60, 612, 452);
+    assert!(!control.overlay_offer_is_stable(offer), "first sighting");
+    assert!(control.overlay_offer_is_stable(offer), "second identical offer");
+    assert!(control.overlay_offer_is_stable(offer));
+    // Moving or resizing resets it: a dragged window is never promoted.
+    assert!(!control.overlay_offer_is_stable((7, 101, 60, 612, 452)));
+    assert!(control.overlay_offer_is_stable((7, 101, 60, 612, 452)));
+    // Another surface also restarts the count.
+    assert!(!control.overlay_offer_is_stable((8, 101, 60, 612, 452)));
+}

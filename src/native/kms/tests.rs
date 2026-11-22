@@ -2443,3 +2443,12 @@ fn window_geometry_is_one_to_one_at_an_offset() {
     assert_eq!((geometry.src_w, geometry.src_h), (640 << 16, 480 << 16));
     assert!(AtomicPlaneGeometry::window_at(0, 0, 0, 480).is_err());
 }
+
+#[test]
+fn window_region_crops_the_source_and_places_it_on_the_crtc() {
+    let geometry = AtomicPlaneGeometry::window_region(14, 14, 114, 74, 612, 452).unwrap();
+    assert_eq!((geometry.src_x, geometry.src_y), (14 << 16, 14 << 16));
+    assert_eq!((geometry.src_w, geometry.src_h), (612 << 16, 452 << 16));
+    assert_eq!((geometry.crtc_x, geometry.crtc_y), (114, 74));
+    assert_eq!((geometry.crtc_w, geometry.crtc_h), (612, 452));
+}

@@ -74,13 +74,20 @@ fn an_empty_scene_has_no_application_window() {
 }
 
 #[test]
-fn a_window_with_compositor_rounded_corners_is_not_promoted() {
+fn a_rounded_window_is_promoted_inside_its_corner_arcs() {
     let mut state = CompositorState::new(None);
     state.window_corner_radius = 12.0;
     install_window(&mut state, 403, DrmFormat::Xrgb8888);
 
+    let candidate = state
+        .overlay_promotion_scene_decision()
+        .expect("a rounded window keeps an interior to promote");
+
+    let (x, y, width, height) = WINDOW;
+    assert_eq!(candidate.target, SurfaceTargetRect::new(x, y, width, height));
+    // 12 px radius + 2 px slack on every side.
     assert_eq!(
-        state.overlay_promotion_scene_decision().unwrap_err(),
-        Reject::RoundedCorners
+        candidate.promoted,
+        SurfaceTargetRect::new(x + 14, y + 14, width - 28, height - 28)
     );
 }

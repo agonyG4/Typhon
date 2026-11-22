@@ -769,6 +769,15 @@ impl DirectScanoutControl {
         }
     }
 
+    /// Record that the scene offered `offer` (surface and promoted rectangle)
+    /// for overlay promotion and report whether the previous offer was the
+    /// same, i.e. the window has held still for two consecutive frames.
+    pub(crate) fn overlay_offer_is_stable(&mut self, offer: (u32, u32, u32, u32, u32)) -> bool {
+        let stable = self.overlay_promotion_last == Some(offer);
+        self.overlay_promotion_last = Some(offer);
+        stable
+    }
+
     pub(crate) fn pending_token(&self) -> Option<PageFlipToken> {
         self.ownership.submitted.as_ref().map(|frame| frame.token)
     }

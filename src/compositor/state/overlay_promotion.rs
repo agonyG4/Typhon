@@ -7,7 +7,8 @@ use crate::compositor::direct_scanout::direct_scanout_viewport_compatibility;
 use crate::effects::EffectRect;
 use crate::render_backend::buffer::SurfaceBufferSource;
 use crate::compositor::overlay_promotion::{
-    OverlayPromotionCandidate, OverlayPromotionRejection, select_overlay_promotion_surface,
+    OverlayPromotionCandidate, OverlayPromotionRejection, rounded_window_interior,
+    select_overlay_promotion_surface,
 };
 
 impl CompositorState {
@@ -115,10 +116,14 @@ impl CompositorState {
             return Err(Reject::PresentationClip);
         }
 
-        // The compositor draws rounded corners; an overlay plane is square.
-        if self.window_corner_mask_for_root(source).is_some() {
-            return Err(Reject::RoundedCorners);
-        }
+        // The compositor draws rounded corners; an overlay plane is square, so
+        // a rounded window is promoted only inside its corner arcs and the
+        // primary plane keeps drawing the ring around it.
+        let promoted = match self.window_corner_mask_for_root(source) {
+            Some(mask) => rounded_window_interior(selection.target, mask.insets, mask.radius)
+                .ok_or(Reject::RoundedCorners)?,
+            None => selection.target,
+        };
 
         if source.visual_clip.is_some() {
             return Err(Reject::VisualClipPresent);
@@ -201,6 +206,7 @@ impl CompositorState {
             surface_scene_node_id,
             window_scene_node_id,
             target: selection.target,
+            promoted,
             render_generation: self.scene_render_generation,
             content_epoch: self
                 .surface_content_epoch(source.surface_id)
