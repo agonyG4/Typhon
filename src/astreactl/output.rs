@@ -266,6 +266,18 @@ pub fn human(result: &AstreactlResult) -> String {
             snapshot.gains[1],
             snapshot.gains[2],
         ),
+        AstreactlResult::DisplayNightShift(snapshot) => format!(
+            "Night Shift: {}\nTarget: ~{:.0} K\nGains: R={:.4} G={:.4} B={:.4}",
+            match (snapshot.supported, snapshot.active) {
+                (false, _) => "unsupported (no CRTC CTM)",
+                (true, false) => "off",
+                (true, true) => "on",
+            },
+            snapshot.kelvin,
+            snapshot.gains[0],
+            snapshot.gains[1],
+            snapshot.gains[2],
+        ),
         AstreactlResult::PresentationTrace(snapshot) => format!(
             "Presentation trace: {}{}",
             if snapshot.active { "on" } else { "off" },

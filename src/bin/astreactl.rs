@@ -347,6 +347,17 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             ));
         }
         parse_presentation_command(&positionals[1..])?
+    } else if command == "nightshift" {
+        if keyboard_configure.has_any()
+            || cursor_theme.is_some()
+            || cursor_size.is_some()
+            || wallpaper_fit.is_some()
+        {
+            return Err(AstreactlError::Usage(
+                "nightshift commands do not accept unrelated options".to_string(),
+            ));
+        }
+        parse_nightshift_command(&positionals[1..])?
     } else if command == "whitepoint" {
         if keyboard_configure.has_any()
             || cursor_theme.is_some()
@@ -433,6 +444,36 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
         return Ok(7);
     }
     Ok(0)
+}
+
+fn parse_nightshift_command(
+    positionals: &[String],
+) -> Result<(&'static str, &'static str, serde_json::Value), AstreactlError> {
+    const USAGE: &str = "nightshift takes get, off, or set kelvin=K";
+    match positionals.first().map(String::as_str) {
+        Some("get") if positionals.len() == 1 => Ok((
+            "nightshift",
+            "display.nightshift.get",
+            serde_json::json!({}),
+        )),
+        Some("off") if positionals.len() == 1 => Ok((
+            "nightshift",
+            "display.nightshift.set",
+            serde_json::json!({"off": true}),
+        )),
+        Some("set") if positionals.len() == 2 => {
+            let kelvin: f64 = positionals[1]
+                .strip_prefix("kelvin=")
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| AstreactlError::Usage(USAGE.to_string()))?;
+            Ok((
+                "nightshift",
+                "display.nightshift.set",
+                serde_json::json!({"kelvin": kelvin}),
+            ))
+        }
+        _ => Err(AstreactlError::Usage(USAGE.to_string())),
+    }
 }
 
 fn parse_whitepoint_command(

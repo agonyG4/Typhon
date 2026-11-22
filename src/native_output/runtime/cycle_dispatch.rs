@@ -1029,6 +1029,12 @@ impl NativeRuntime {
         }
         if matches!(
             command,
+            ControlCommand::DisplayNightShiftGet | ControlCommand::DisplayNightShiftSet
+        ) {
+            return Some(self.dispatch_display_night_shift_command(command, request));
+        }
+        if matches!(
+            command,
             ControlCommand::PresentationTraceStart | ControlCommand::PresentationTraceStop
         ) {
             return Some(self.dispatch_presentation_trace_command(command, request));

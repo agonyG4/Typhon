@@ -169,6 +169,10 @@ fn decode_command_result(
             serde_json::from_value::<crate::control_snapshots::DisplayWhitepointSnapshot>(value)
                 .map(AstreactlResult::DisplayWhitepoint)
         }
+        "display.nightshift.get" | "display.nightshift.set" => {
+            serde_json::from_value::<crate::control_snapshots::DisplayNightShiftSnapshot>(value)
+                .map(AstreactlResult::DisplayNightShift)
+        }
         "animation.config.get" | "animation.config.set" => {
             serde_json::from_value::<crate::animation_control::AnimationControlSnapshot>(value)
                 .map(AstreactlResult::Animation)

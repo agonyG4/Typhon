@@ -12,26 +12,76 @@ use super::*;
 use oblivion_one::control::{
     ControlCommand, ControlError, ControlErrorCode, ControlRequest, ControlResponse,
 };
-use oblivion_one::control_snapshots::DisplayWhitepointSnapshot;
+use oblivion_one::control_snapshots::{DisplayNightShiftSnapshot, DisplayWhitepointSnapshot};
 use oblivion_one::native::kms::{BlobId, color};
 
 /// Retired blobs stay alive for a few updates: a presentation request built
 /// just before a set may still name the previous ID when it reaches KMS.
 const RETIRED_BLOB_DEPTH: usize = 4;
 
-struct WhitepointState {
+/// The two independent color layers whose gains multiply into the CTM: the
+/// white point (True Tone and manual sets) and Night Shift warmth.
+#[derive(Clone, Copy)]
+struct ColorLayers {
     xy: (f64, f64),
     gains: [f64; 3],
+    night_kelvin: Option<f64>,
+    night_gains: [f64; 3],
+}
+
+impl ColorLayers {
+    /// Gains programmed into the CTM: both layers multiplied, renormalized so
+    /// the brightest channel stays at 1.
+    fn combined_gains(&self) -> [f64; 3] {
+        let mut gains = [0.0; 3];
+        for channel in 0..3 {
+            gains[channel] = self.gains[channel] * self.night_gains[channel];
+        }
+        let peak = gains.iter().copied().fold(0.0_f64, f64::max);
+        if peak > 0.0 { gains.map(|gain| gain / peak) } else { [1.0; 3] }
+    }
+}
+
+struct WhitepointState {
+    layers: ColorLayers,
     live: Option<BlobId>,
     retired: VecDeque<BlobId>,
 }
 
 static STATE: Mutex<WhitepointState> = Mutex::new(WhitepointState {
-    xy: color::D65_XY,
-    gains: [1.0; 3],
+    layers: ColorLayers {
+        xy: color::D65_XY,
+        gains: [1.0; 3],
+        night_kelvin: None,
+        night_gains: [1.0; 3],
+    },
     live: None,
     retired: VecDeque::new(),
 });
+
+/// Night Shift never cools the display and never goes below candle light.
+const NIGHT_SHIFT_KELVIN_RANGE: std::ops::RangeInclusive<f64> = 1900.0..=6500.0;
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DisplayNightShiftSetArgs {
+    kelvin: Option<f64>,
+    #[serde(default)]
+    off: bool,
+}
+
+impl DisplayNightShiftSetArgs {
+    /// `Some(None)` turns Night Shift off, `Some(Some(K))` targets `K`.
+    fn target(&self) -> Option<Option<f64>> {
+        match (self.off, self.kelvin) {
+            (true, None) => Some(None),
+            (false, Some(kelvin)) if NIGHT_SHIFT_KELVIN_RANGE.contains(&kelvin) => {
+                Some(Some(kelvin))
+            }
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -99,7 +149,10 @@ impl NativeRuntime {
                     .with_detail("crtc_ctm_unsupported"),
                 );
             }
-            if let Err(detail) = self.apply_display_whitepoint((x, y), gains) {
+            if let Err(detail) = self.apply_display_color(|layers| {
+                layers.xy = (x, y);
+                layers.gains = gains;
+            }) {
                 return ControlResponse::failure(
                     request.id,
                     ControlError::new(
@@ -112,14 +165,17 @@ impl NativeRuntime {
         } else if args.reset || args.x.is_some() || args.y.is_some() || args.kelvin.is_some() {
             return invalid(request.id, "get_takes_no_arguments");
         }
-        let state = STATE.lock().unwrap_or_else(|poison| poison.into_inner());
+        let layers = STATE
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .layers;
         let snapshot = DisplayWhitepointSnapshot {
             supported,
             managed: color::managed_crtc_ctm().is_some(),
-            x: state.xy.0,
-            y: state.xy.1,
-            kelvin: color::xy_to_kelvin(state.xy.0, state.xy.1),
-            gains: state.gains,
+            x: layers.xy.0,
+            y: layers.xy.1,
+            kelvin: color::xy_to_kelvin(layers.xy.0, layers.xy.1),
+            gains: layers.gains,
         };
         match serde_json::to_value(snapshot) {
             Ok(result) => ControlResponse::success(request.id, result),
@@ -130,22 +186,93 @@ impl NativeRuntime {
         }
     }
 
-    fn apply_display_whitepoint(
+    pub(super) fn dispatch_display_night_shift_command(
         &mut self,
-        xy: (f64, f64),
-        gains: [f64; 3],
+        command: ControlCommand,
+        request: ControlRequest,
+    ) -> ControlResponse {
+        let Ok(args) = serde_json::from_value::<DisplayNightShiftSetArgs>(request.args) else {
+            return invalid(request.id, "invalid_arguments");
+        };
+        let supported = self
+            .head
+            .kms_backend
+            .atomic()
+            .is_some_and(|atomic| atomic.supports_crtc_ctm());
+        if command == ControlCommand::DisplayNightShiftSet {
+            let Some(target) = args.target() else {
+                return invalid(request.id, "expected_kelvin_1900_to_6500_or_off");
+            };
+            let gains = match target {
+                Some(kelvin) => {
+                    let (x, y) = color::kelvin_to_xy(kelvin);
+                    let Some(gains) = color::whitepoint_gains(x, y) else {
+                        return invalid(request.id, "chromaticity_out_of_range");
+                    };
+                    gains
+                }
+                None => [1.0; 3],
+            };
+            if !supported {
+                return invalid(request.id, "crtc_ctm_unsupported");
+            }
+            if let Err(detail) = self.apply_display_color(|layers| {
+                layers.night_kelvin = target;
+                layers.night_gains = gains;
+            }) {
+                return ControlResponse::failure(
+                    request.id,
+                    ControlError::new(
+                        ControlErrorCode::Internal,
+                        "night shift was not applied",
+                    )
+                    .with_detail(detail),
+                );
+            }
+        } else if args.off || args.kelvin.is_some() {
+            return invalid(request.id, "get_takes_no_arguments");
+        }
+        let layers = STATE
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .layers;
+        let snapshot = DisplayNightShiftSnapshot {
+            supported,
+            active: layers.night_kelvin.is_some(),
+            kelvin: layers.night_kelvin.unwrap_or(6500.0),
+            gains: layers.night_gains,
+        };
+        match serde_json::to_value(snapshot) {
+            Ok(result) => ControlResponse::success(request.id, result),
+            Err(_) => ControlResponse::failure(
+                request.id,
+                ControlError::new(ControlErrorCode::Internal, "night shift snapshot failed"),
+            ),
+        }
+    }
+
+    /// Update one color layer and program the combined CTM.
+    fn apply_display_color(
+        &mut self,
+        update: impl FnOnce(&mut ColorLayers),
     ) -> Result<(), &'static str> {
         let atomic = self
             .head
             .kms_backend
             .atomic()
             .ok_or("atomic_backend_unavailable")?;
-        let blob = if color::gains_are_identity(gains) {
+        let mut layers = STATE
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .layers;
+        update(&mut layers);
+        let combined = layers.combined_gains();
+        let blob = if color::gains_are_identity(combined) {
             None
         } else {
             Some(
                 atomic
-                    .create_ctm_blob(&color::ctm_from_gains(gains))
+                    .create_ctm_blob(&color::ctm_from_gains(combined))
                     .map_err(|_| "ctm_blob_creation_failed")?,
             )
         };
@@ -159,8 +286,7 @@ impl NativeRuntime {
                 atomic.destroy_property_blob(stale);
             }
         }
-        state.xy = xy;
-        state.gains = gains;
+        state.layers = layers;
         drop(state);
         // An idle desktop presents no frames, so a CTM that only rides on
         // presentation requests would wait for the next repaint. With nothing
@@ -184,10 +310,48 @@ impl NativeRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::DisplayWhitepointSetArgs;
+    use super::{ColorLayers, DisplayNightShiftSetArgs, DisplayWhitepointSetArgs};
+    use oblivion_one::native::kms::color;
 
     fn args(value: serde_json::Value) -> DisplayWhitepointSetArgs {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn night_shift_target_is_bounded_and_exclusive() {
+        let night = |value: serde_json::Value| -> DisplayNightShiftSetArgs {
+            serde_json::from_value(value).unwrap()
+        };
+        assert_eq!(night(serde_json::json!({"off": true})).target(), Some(None));
+        assert_eq!(
+            night(serde_json::json!({"kelvin": 3400.0})).target(),
+            Some(Some(3400.0))
+        );
+        assert!(night(serde_json::json!({"kelvin": 7000.0})).target().is_none());
+        assert!(night(serde_json::json!({"kelvin": 1000.0})).target().is_none());
+        assert!(night(serde_json::json!({"kelvin": 3400.0, "off": true})).target().is_none());
+        assert!(night(serde_json::json!({})).target().is_none());
+    }
+
+    #[test]
+    fn night_shift_multiplies_into_the_white_point_and_stays_normalized() {
+        let (x, y) = color::kelvin_to_xy(3400.0);
+        let warm = color::whitepoint_gains(x, y).unwrap();
+        let identity = ColorLayers {
+            xy: color::D65_XY,
+            gains: [1.0; 3],
+            night_kelvin: None,
+            night_gains: [1.0; 3],
+        };
+        assert!(color::gains_are_identity(identity.combined_gains()));
+        let tinted = ColorLayers { night_kelvin: Some(3400.0), night_gains: warm, ..identity };
+        let combined = tinted.combined_gains();
+        assert!((combined.iter().copied().fold(0.0_f64, f64::max) - 1.0).abs() < 1e-9);
+        assert!(combined[2] < combined[0]);
+        // A cool white point under Night Shift never exceeds full scale.
+        let (cx, cy) = color::kelvin_to_xy(9000.0);
+        let both = ColorLayers { gains: color::whitepoint_gains(cx, cy).unwrap(), ..tinted };
+        assert!(both.combined_gains().iter().all(|gain| *gain <= 1.0 + 1e-12));
     }
 
     #[test]

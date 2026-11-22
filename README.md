@@ -66,6 +66,32 @@ and `600` on the JSON file. Typhon reads the file when the native session starts
 Hold the pointer in an outer corner for 250 ms, then move out of the corner to
 rearm it. Corners shared with another monitor are skipped.
 
+## Night Shift
+
+Night Shift warms the display with the CRTC color matrix, layered on top of any
+True Tone white point. Run `astrea-nightshift` in the session; it reads
+`${XDG_CONFIG_HOME:-$HOME/.config}/AstreaOS/typhon/night-shift.json` every 15 s,
+so edits apply live:
+
+```json
+{
+  "enabled": true,
+  "schedule": "sunset_sunrise",
+  "latitude": -23.55,
+  "longitude": -46.63,
+  "kelvin": 3400,
+  "transition_minutes": 30
+}
+```
+
+`schedule` is `sunset_sunrise` (needs `latitude` and `longitude`), `custom`
+(`"from": "22:00"`, `"to": "07:00"`) or `always`. `kelvin` is the warmest
+temperature (1900-6500). The display fades in after the start and out after the
+end over `transition_minutes`. The daemon turns Night Shift off when it exits.
+
+Drive it by hand with `astreactl nightshift get|off|set kelvin=K`; the daemon
+overrides manual values at its next change.
+
 ## What runs by default
 
 With no environment overrides, Typhon starts with these policies. Each `auto`

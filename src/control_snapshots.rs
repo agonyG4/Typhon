@@ -1164,6 +1164,21 @@ pub struct DisplayWhitepointSnapshot {
     pub gains: [f64; 3],
 }
 
+/// Compositor-managed Night Shift warmth layered over the white point.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+pub struct DisplayNightShiftSnapshot {
+    /// The output exposes a CTM the compositor can program.
+    pub supported: bool,
+    /// Night Shift currently tints the display.
+    pub active: bool,
+    /// Correlated color temperature Night Shift targets (6500 K when off).
+    pub kelvin: f64,
+    /// Per-channel gains Night Shift multiplies into the CTM diagonal.
+    pub gains: [f64; 3],
+}
+
 /// Rounded window corner configuration as reported by `astreactl corners`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowCornersSnapshot {
@@ -1199,6 +1214,7 @@ pub enum AstreactlResult {
     PresentationPolicy(PresentationPolicySnapshot),
     PresentationTrace(PresentationTraceSnapshot),
     DisplayWhitepoint(DisplayWhitepointSnapshot),
+    DisplayNightShift(DisplayNightShiftSnapshot),
     Wallpaper(WallpaperSnapshot),
     WallpaperList(WallpaperListSnapshot),
 }
