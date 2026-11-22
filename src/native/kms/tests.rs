@@ -633,6 +633,7 @@ fn pipeline_with_cursor() -> AtomicPipelineProperties {
         crtc_props,
         plane_props,
         cursor_plane: Some(cursor_properties()),
+        overlay_planes: Vec::new(),
         primary_scaling: None,
     }
 }
@@ -670,6 +671,7 @@ fn explicit_fence_pipeline() -> AtomicPipelineProperties {
         crtc_props: AtomicCrtcProperties::discover(&crtc_properties).unwrap(),
         plane_props: AtomicPlaneProperties::discover(&plane_properties).unwrap(),
         cursor_plane: None,
+        overlay_planes: Vec::new(),
         primary_scaling: None,
     }
 }
@@ -705,6 +707,7 @@ fn presentation_state_pipeline() -> AtomicPipelineProperties {
         crtc_props,
         plane_props,
         cursor_plane: None,
+        overlay_planes: Vec::new(),
         primary_scaling: None,
     }
 }
@@ -1131,6 +1134,7 @@ fn discovery() -> AtomicDiscovery {
             crtc_props,
             plane_props,
             cursor_plane: None,
+            overlay_planes: Vec::new(),
             primary_scaling: None,
         },
         snapshot: AtomicPipelineSnapshot {
@@ -1758,6 +1762,7 @@ fn restore_and_safe_disable_requests_restore_cursor_plane() {
         crtc_props,
         plane_props,
         cursor_plane: Some(cursor_properties()),
+        overlay_planes: Vec::new(),
         primary_scaling: None,
     };
     let snapshot = AtomicPipelineSnapshot {
@@ -2205,4 +2210,141 @@ fn runtime_modeset_refuses_a_scaled_pipeline() {
     .err()
     .expect("a scaled session must not take a runtime modeset");
     assert_eq!(error.kind, AtomicKmsErrorKind::InvalidGeometry);
+}
+
+fn overlay_properties(plane_id: u32) -> AtomicOverlayPlaneProperties {
+    let mut properties = complete_plane_properties();
+    properties.push(property(40, "IN_FENCE_FD", u64::MAX));
+    properties.push(property(41, "zpos", 1));
+    AtomicOverlayPlaneProperties {
+        plane_id: PlaneId::new(plane_id).unwrap(),
+        property_ids: AtomicPlaneProperties::discover_overlay(&properties).unwrap(),
+        formats: vec![u32::from_le_bytes(*b"XR24")],
+        scanout_formats: Vec::new(),
+        alpha_maximum: None,
+        pixel_blend_mode_premultiplied: None,
+        zpos_value: Some(1),
+    }
+}
+
+#[test]
+fn overlay_plane_selection_is_compatible_ordered_and_excludes_primary_and_cursor() {
+    let format = u32::from_le_bytes(*b"XR24");
+    let crtc = CrtcId::new(42).unwrap();
+    let candidates = vec![
+        plane(12, PlaneType::Overlay, 1, &[format], 0),
+        plane(5, PlaneType::Primary, 1, &[format], 0),
+        plane(8, PlaneType::Overlay, 1, &[format], 0),
+        plane(9, PlaneType::Overlay, 2, &[format], 0),
+        plane(10, PlaneType::Overlay, 1, &[format], 99),
+        plane(11, PlaneType::Overlay, 1, &[format], 0),
+        cursor_plane(4, 1, &[format], 0),
+    ];
+
+    let selected = select_overlay_planes(
+        &candidates,
+        0,
+        crtc,
+        PlaneId::new(5).unwrap(),
+        Some(PlaneId::new(11).unwrap()),
+    );
+    let ids: Vec<u32> = selected.iter().map(|candidate| candidate.id.get()).collect();
+    // 9 is for another CRTC, 10 is bound to another CRTC, 11 aliases the
+    // cursor plane, 5 is the primary plane.
+    assert_eq!(ids, vec![8, 12]);
+}
+
+#[test]
+fn overlay_plane_selection_allows_absence_and_prefers_planes_on_the_crtc() {
+    let format = u32::from_le_bytes(*b"XR24");
+    let crtc = CrtcId::new(42).unwrap();
+    assert!(select_overlay_planes(&[], 0, crtc, PlaneId::new(5).unwrap(), None).is_empty());
+
+    let candidates = vec![
+        plane(8, PlaneType::Overlay, 1, &[format], 0),
+        plane(12, PlaneType::Overlay, 1, &[format], 42),
+    ];
+    let ids: Vec<u32> = select_overlay_planes(&candidates, 0, crtc, PlaneId::new(5).unwrap(), None)
+        .iter()
+        .map(|candidate| candidate.id.get())
+        .collect();
+    assert_eq!(ids, vec![12, 8]);
+}
+
+#[test]
+fn overlay_plane_format_support_uses_modifiers_when_in_formats_exists() {
+    let xr24 = u32::from_le_bytes(*b"XR24");
+    let mut overlay = overlay_properties(8);
+    assert!(overlay.supports(xr24, 0));
+    assert!(!overlay.supports(u32::from_le_bytes(*b"AR24"), 0));
+
+    overlay.scanout_formats = vec![DrmFormatModifierPair {
+        fourcc: xr24,
+        modifier: 0x0300_0000_0060_6014,
+    }];
+    assert!(overlay.supports(xr24, 0x0300_0000_0060_6014));
+    assert!(!overlay.supports(xr24, 0));
+}
+
+#[test]
+fn overlay_plane_assignment_sets_geometry_and_fence_without_touching_primary_or_cursor() {
+    let overlay = overlay_properties(8);
+    let crtc = CrtcId::new(42).unwrap();
+    let framebuffer = FramebufferId::new(77).unwrap();
+    let mut request = AtomicRequest::new();
+    request
+        .append_overlay_plane(
+            crtc,
+            &overlay,
+            framebuffer,
+            AtomicPlaneGeometry::fullscreen(1280, 720).unwrap(),
+            Some(9),
+        )
+        .unwrap();
+
+    // FB_ID, CRTC_ID, SRC x4, CRTC x4, IN_FENCE_FD (no rotation property).
+    assert_eq!(request.assignment_count(), 11);
+    assert!(request.touches_object_kind(DrmObjectKind::OverlayPlane));
+    assert!(!request.touches_object_kind(DrmObjectKind::PrimaryPlane));
+    assert!(!request.touches_object_kind(DrmObjectKind::CursorPlane));
+}
+
+#[test]
+fn overlay_plane_assignment_requires_in_fence_property_for_a_fence() {
+    let mut overlay = overlay_properties(8);
+    overlay.property_ids.in_fence_fd = None;
+    let mut request = AtomicRequest::new();
+    let error = request
+        .append_overlay_plane(
+            CrtcId::new(42).unwrap(),
+            &overlay,
+            FramebufferId::new(77).unwrap(),
+            AtomicPlaneGeometry::fullscreen(1280, 720).unwrap(),
+            Some(9),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, AtomicKmsErrorKind::MissingProperty);
+}
+
+#[test]
+fn overlay_plane_disable_and_safe_disable_detach_overlays() {
+    let overlay = overlay_properties(8);
+    let mut request = AtomicRequest::new();
+    request.append_overlay_disable(&overlay).unwrap();
+    assert_eq!(request.assignment_count(), 2);
+
+    let (connector, crtc, plane, connector_props, crtc_props, plane_props) = ids();
+    let pipeline = AtomicPipelineProperties {
+        connector,
+        crtc,
+        plane,
+        connector_props,
+        crtc_props,
+        plane_props,
+        cursor_plane: None,
+        overlay_planes: vec![overlay],
+        primary_scaling: None,
+    };
+    let disable = AtomicRequest::safe_disable(&pipeline).unwrap();
+    assert!(disable.touches_object_kind(DrmObjectKind::OverlayPlane));
 }

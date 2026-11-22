@@ -90,6 +90,7 @@ fn test_cursor() -> NativeAtomicCursor {
                 pixel_blend_mode: None,
                 color_encoding: None,
                 color_range: None,
+                zpos: None,
             },
             format_modifier: DrmFormatModifierPair {
                 fourcc: DRM_FORMAT_ARGB8888,

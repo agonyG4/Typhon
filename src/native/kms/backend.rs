@@ -9,15 +9,15 @@ use super::{
     AtomicCommitFlags, AtomicCommitSubmitter, AtomicConnectorProperties, AtomicCrtcProperties,
     AtomicCursorPlaneProperties, AtomicCursorPlaneSnapshot, AtomicCursorVisualState,
     AtomicFailureAction, AtomicFailurePhase, AtomicKmsError, AtomicKmsErrorKind,
-    AtomicPipelineProperties, AtomicPipelineSnapshot, AtomicPlaneGeometry, AtomicPlaneProperties,
-    AtomicPrimaryScaling, AtomicRequest, AtomicSubmission, BlobId, ConnectorId, CrtcId,
-    DrmFormatModifierPair, DrmModeBlobIo, DrmObjectKind, DrmProperty, FramebufferId,
-    KmsBackendKind, KmsPolicy, LegacyKmsBackend, ModeBlob, ModeBlobIo, PageFlipToken,
-    PlaneCandidate, PlaneId, PlaneType, PropertySet, RestorationOutcome,
-    cursor_dimension_from_capability, disable_atomic_client_capability,
+    AtomicOverlayPlaneProperties, AtomicPipelineProperties, AtomicPipelineSnapshot,
+    AtomicPlaneGeometry, AtomicPlaneProperties, AtomicPrimaryScaling, AtomicRequest,
+    AtomicSubmission, BlobId, ConnectorId, CrtcId, DrmFormatModifierPair, DrmModeBlobIo,
+    DrmObjectKind, DrmProperty, FramebufferId, KmsBackendKind, KmsPolicy, LegacyKmsBackend,
+    ModeBlob, ModeBlobIo, PageFlipToken, PlaneCandidate, PlaneId, PlaneType, PropertySet,
+    RestorationOutcome, cursor_dimension_from_capability, disable_atomic_client_capability,
     enable_atomic_client_capability, enable_universal_planes_client_capability, object_properties,
     parse_in_formats_blob, plane_type_from_value, property_blob, select_cursor_format_modifier,
-    select_cursor_plane, select_primary_plane, submit_atomic,
+    select_cursor_plane, select_overlay_planes, select_primary_plane, submit_atomic,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +63,7 @@ impl AtomicDiscovery {
         self.pipeline.connector_props = refreshed.pipeline.connector_props.clone();
         self.pipeline.crtc_props = refreshed.pipeline.crtc_props.clone();
         self.pipeline.cursor_plane = refreshed.pipeline.cursor_plane.clone();
+        self.pipeline.overlay_planes = refreshed.pipeline.overlay_planes.clone();
         self.optional.vrr_enabled = refreshed.optional.vrr_enabled;
         self.cursor_plane = refreshed.cursor_plane.clone();
         self.cursor_width = refreshed.cursor_width;
@@ -319,6 +320,53 @@ impl AtomicDiscovery {
                 pixel_blend_mode: property_value(entries, "pixel blend mode"),
             })
         });
+        let overlay_planes = select_overlay_planes(
+            &candidates,
+            crtc_index,
+            crtc,
+            selected_id,
+            cursor_plane
+                .as_ref()
+                .and_then(|cursor| PlaneId::new(cursor.plane_id)),
+        )
+        .into_iter()
+        .filter_map(|candidate| {
+            // An overlay with unusable properties is skipped, never fatal:
+            // the primary plane keeps working without it.
+            let entries = plane_property_entries
+                .iter()
+                .find(|(id, _)| *id == candidate.id)
+                .map(|(_, entries)| entries)?;
+            let property_ids = AtomicPlaneProperties::discover_overlay(entries).ok()?;
+            let property_set =
+                PropertySet::new(DrmObjectKind::OverlayPlane, entries.clone()).ok()?;
+            let alpha_maximum = property_set.alpha_maximum();
+            if property_set.contains("alpha") && alpha_maximum.is_none() {
+                return None;
+            }
+            let pixel_blend_mode_premultiplied = match property_set.premultiplied_blend_value() {
+                None => None,
+                Some(Some(value)) => Some(value),
+                Some(None) => return None,
+            };
+            let scanout_formats = match property_value(entries, "IN_FORMATS") {
+                Some(blob_id) if blob_id != 0 => {
+                    let blob_id = u32::try_from(blob_id).ok()?;
+                    parse_in_formats_blob(&property_blob(fd, blob_id).ok()?).ok()?
+                }
+                _ => Vec::new(),
+            };
+            Some(AtomicOverlayPlaneProperties {
+                plane_id: candidate.id,
+                property_ids,
+                formats: candidate.formats.clone(),
+                scanout_formats,
+                alpha_maximum,
+                pixel_blend_mode_premultiplied,
+                zpos_value: property_value(entries, "zpos"),
+            })
+        })
+        .collect::<Vec<_>>();
         let cursor_width = cursor_dimension_from_capability(
             drm_ffi::get_capability(fd, u64::from(drm_sys::DRM_CAP_CURSOR_WIDTH))
                 .ok()
@@ -372,6 +420,7 @@ impl AtomicDiscovery {
                 crtc_props,
                 plane_props,
                 cursor_plane: cursor_plane.clone(),
+                overlay_planes,
                 primary_scaling: None,
             },
             snapshot,

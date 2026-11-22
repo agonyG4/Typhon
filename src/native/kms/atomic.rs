@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use super::{
     AtomicConnectorProperties, AtomicCrtcProperties, AtomicCursorPlaneProperties, AtomicKmsError,
-    AtomicKmsErrorKind, AtomicPlaneProperties, AtomicPlaneRole, BlobId, ConnectorId,
-    ConnectorPropertyId, CrtcId, CrtcPropertyId, DrmFormatModifierPair, DrmObjectKind,
-    FramebufferId, PageFlipToken, PlaneId, PlanePropertyId,
+    AtomicKmsErrorKind, AtomicOverlayPlaneProperties, AtomicPlaneProperties, AtomicPlaneRole,
+    BlobId, ConnectorId, ConnectorPropertyId, CrtcId, CrtcPropertyId, DrmFormatModifierPair,
+    DrmObjectKind, FramebufferId, PageFlipToken, PlaneId, PlanePropertyId,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -154,6 +154,32 @@ pub fn select_cursor_plane(
         .filter(|candidate| candidate.formats.contains(&framebuffer_format))
         .filter(|candidate| candidate.current_crtc.is_none_or(|current| current == crtc))
         .min_by_key(|candidate| (candidate.current_crtc != Some(crtc), candidate.id))
+}
+
+/// Overlay planes usable by `crtc`, lowest plane id first. The primary and
+/// cursor planes are never returned even if the driver mislabels them.
+pub fn select_overlay_planes(
+    candidates: &[PlaneCandidate],
+    crtc_index: usize,
+    crtc: CrtcId,
+    primary_plane: PlaneId,
+    cursor_plane: Option<PlaneId>,
+) -> Vec<&PlaneCandidate> {
+    let Some(mask) = u32::try_from(crtc_index)
+        .ok()
+        .and_then(|index| 1u32.checked_shl(index))
+    else {
+        return Vec::new();
+    };
+    let mut overlays: Vec<&PlaneCandidate> = candidates
+        .iter()
+        .filter(|candidate| candidate.plane_type == PlaneType::Overlay)
+        .filter(|candidate| candidate.id != primary_plane && Some(candidate.id) != cursor_plane)
+        .filter(|candidate| candidate.possible_crtcs & mask != 0)
+        .filter(|candidate| candidate.current_crtc.is_none_or(|current| current == crtc))
+        .collect();
+    overlays.sort_by_key(|candidate| (candidate.current_crtc != Some(crtc), candidate.id));
+    overlays
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +355,7 @@ impl AtomicObjectId {
             Self::Crtc(_) => DrmObjectKind::Crtc,
             Self::Plane(_, AtomicPlaneRole::Primary) => DrmObjectKind::PrimaryPlane,
             Self::Plane(_, AtomicPlaneRole::Cursor) => DrmObjectKind::CursorPlane,
+            Self::Plane(_, AtomicPlaneRole::Overlay) => DrmObjectKind::OverlayPlane,
         }
     }
 }
@@ -473,6 +500,71 @@ impl AtomicRequest {
             property.0.get(),
             value,
         )
+    }
+
+    pub fn set_overlay_plane(
+        &mut self,
+        object: PlaneId,
+        property: PlanePropertyId,
+        value: u64,
+    ) -> Result<(), AtomicKmsError> {
+        self.set(
+            AtomicObjectId::Plane(object, AtomicPlaneRole::Overlay),
+            property.0.get(),
+            value,
+        )
+    }
+
+    /// Scan `framebuffer` out on an overlay plane at `geometry`. Does not touch
+    /// the primary plane; combine with a primary flip in the same commit.
+    pub fn append_overlay_plane(
+        &mut self,
+        crtc: CrtcId,
+        overlay: &AtomicOverlayPlaneProperties,
+        framebuffer: FramebufferId,
+        geometry: AtomicPlaneGeometry,
+        in_fence_fd: Option<i32>,
+    ) -> Result<(), AtomicKmsError> {
+        let props = &overlay.property_ids;
+        let plane = overlay.plane_id;
+        self.set_overlay_plane(plane, props.fb_id, u64::from(framebuffer.get()))?;
+        self.set_overlay_plane(plane, props.crtc_id, u64::from(crtc.get()))?;
+        self.set_overlay_plane(plane, props.src_x, geometry.src_x)?;
+        self.set_overlay_plane(plane, props.src_y, geometry.src_y)?;
+        self.set_overlay_plane(plane, props.src_w, geometry.src_w)?;
+        self.set_overlay_plane(plane, props.src_h, geometry.src_h)?;
+        self.set_overlay_plane(plane, props.crtc_x, geometry.crtc_x)?;
+        self.set_overlay_plane(plane, props.crtc_y, geometry.crtc_y)?;
+        self.set_overlay_plane(plane, props.crtc_w, geometry.crtc_w)?;
+        self.set_overlay_plane(plane, props.crtc_h, geometry.crtc_h)?;
+        if let Some(rotation) = props.rotation {
+            self.set_overlay_plane(plane, rotation, u64::from(drm_sys::DRM_MODE_ROTATE_0))?;
+        }
+        if let Some(fd) = in_fence_fd {
+            let property = props.in_fence_fd.ok_or_else(|| {
+                AtomicKmsError::new(
+                    AtomicKmsErrorKind::MissingProperty,
+                    "overlay plane is missing required IN_FENCE_FD",
+                )
+            })?;
+            let value = u64::try_from(fd).map_err(|_| {
+                AtomicKmsError::new(
+                    AtomicKmsErrorKind::MissingProperty,
+                    "overlay input fence FD is negative",
+                )
+            })?;
+            self.set_overlay_plane(plane, property, value)?;
+        }
+        Ok(())
+    }
+
+    /// Detach an overlay plane from the CRTC.
+    pub fn append_overlay_disable(
+        &mut self,
+        overlay: &AtomicOverlayPlaneProperties,
+    ) -> Result<(), AtomicKmsError> {
+        self.set_overlay_plane(overlay.plane_id, overlay.property_ids.fb_id, 0)?;
+        self.set_overlay_plane(overlay.plane_id, overlay.property_ids.crtc_id, 0)
     }
 
     fn set(
@@ -729,6 +821,9 @@ impl AtomicRequest {
         request.set_plane(pipeline.plane, pipeline.plane_props.fb_id, 0)?;
         request.set_plane(pipeline.plane, pipeline.plane_props.crtc_id, 0)?;
         append_cursor_plane_state(&mut request, pipeline, None)?;
+        for overlay in &pipeline.overlay_planes {
+            request.append_overlay_disable(overlay)?;
+        }
         Ok(request)
     }
 
@@ -778,6 +873,9 @@ pub struct AtomicPipelineProperties {
     pub crtc_props: AtomicCrtcProperties,
     pub plane_props: AtomicPlaneProperties,
     pub cursor_plane: Option<AtomicCursorPlaneProperties>,
+    /// Overlay planes that can scan out client buffers for this CRTC, lowest
+    /// plane id first. Empty when the driver exposes none.
+    pub overlay_planes: Vec<AtomicOverlayPlaneProperties>,
     /// Display scaling of the primary plane when the composed frame is not
     /// the mode size (virtual resolution). The cursor plane is placed in CRTC
     /// coordinates, so its position follows this scaling; its image does not.

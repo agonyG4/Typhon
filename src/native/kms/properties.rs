@@ -60,12 +60,14 @@ pub enum DrmObjectKind {
     Crtc,
     PrimaryPlane,
     CursorPlane,
+    OverlayPlane,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AtomicPlaneRole {
     Primary,
     Cursor,
+    Overlay,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,6 +296,7 @@ pub struct AtomicPlaneProperties {
     pub pixel_blend_mode: Option<PlanePropertyId>,
     pub color_encoding: Option<PlanePropertyId>,
     pub color_range: Option<PlanePropertyId>,
+    pub zpos: Option<PlanePropertyId>,
 }
 
 impl AtomicPlaneProperties {
@@ -305,6 +308,10 @@ impl AtomicPlaneProperties {
         Self::discover_for_role(properties, AtomicPlaneRole::Cursor)
     }
 
+    pub fn discover_overlay(properties: &[DrmProperty]) -> Result<Self, AtomicKmsError> {
+        Self::discover_for_role(properties, AtomicPlaneRole::Overlay)
+    }
+
     fn discover_for_role(
         properties: &[DrmProperty],
         role: AtomicPlaneRole,
@@ -312,6 +319,7 @@ impl AtomicPlaneProperties {
         let kind = match role {
             AtomicPlaneRole::Primary => DrmObjectKind::PrimaryPlane,
             AtomicPlaneRole::Cursor => DrmObjectKind::CursorPlane,
+            AtomicPlaneRole::Overlay => DrmObjectKind::OverlayPlane,
         };
         let set = PropertySet::new(kind, properties.to_vec())?;
         Ok(Self {
@@ -335,6 +343,7 @@ impl AtomicPlaneProperties {
             pixel_blend_mode: set.optional("pixel blend mode").map(PlanePropertyId),
             color_encoding: set.optional("COLOR_ENCODING").map(PlanePropertyId),
             color_range: set.optional("COLOR_RANGE").map(PlanePropertyId),
+            zpos: set.optional("zpos").map(PlanePropertyId),
         })
     }
 }
@@ -358,6 +367,35 @@ pub struct AtomicCursorPlaneProperties {
     pub format_modifier: DrmFormatModifierPair,
     pub alpha_maximum: Option<u64>,
     pub pixel_blend_mode_premultiplied: Option<u64>,
+}
+
+/// A hardware overlay plane usable by the target CRTC. Overlay planes carry a
+/// client buffer that is scanned out above (or below, see `zpos`) the primary
+/// plane without being composited by the GPU.
+#[derive(Debug, Clone)]
+pub struct AtomicOverlayPlaneProperties {
+    pub plane_id: PlaneId,
+    pub property_ids: AtomicPlaneProperties,
+    /// Plain format list from the plane object; used when `IN_FORMATS` is absent.
+    pub formats: Vec<u32>,
+    /// Exact format/modifier pairs from `IN_FORMATS`.
+    pub scanout_formats: Vec<DrmFormatModifierPair>,
+    pub alpha_maximum: Option<u64>,
+    pub pixel_blend_mode_premultiplied: Option<u64>,
+    /// Current `zpos` value, when the plane exposes the property.
+    pub zpos_value: Option<u64>,
+}
+
+impl AtomicOverlayPlaneProperties {
+    /// Whether the plane can scan out `format` with `modifier`.
+    pub fn supports(&self, format: u32, modifier: u64) -> bool {
+        if self.scanout_formats.is_empty() {
+            return self.formats.contains(&format);
+        }
+        self.scanout_formats
+            .iter()
+            .any(|pair| pair.fourcc == format && pair.modifier == modifier)
+    }
 }
 
 pub fn parse_in_formats_blob(bytes: &[u8]) -> Result<Vec<DrmFormatModifierPair>, AtomicKmsError> {
