@@ -246,7 +246,7 @@ impl CompositorState {
 /// for that corner on any aspect ratio. The push stops as soon as only
 /// `sliver` pixels of the window remain inside `usable` on the axis it leaves
 /// by; a diagonal push therefore parks the window in a corner.
-fn radial_reveal_origin(
+pub(super) fn radial_reveal_origin(
     rect: (f64, f64, f64, f64),
     output: OutputRect,
     usable: OutputRect,

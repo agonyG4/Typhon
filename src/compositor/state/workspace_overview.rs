@@ -226,7 +226,7 @@ enum OverviewRole {
     Zoom(usize),
     /// Live thumbnail inside a Spaces card.
     Card(usize),
-    /// App Exposé: the rest of the shown desktop fades away in place.
+    /// App Exposé: other apps slide outside the output with the same spring.
     Backdrop,
     /// Another output; left alone.
     Passthrough,
@@ -1102,7 +1102,27 @@ impl CompositorState {
                         }
                     }
                 }
-                Some(OverviewRole::Backdrop) => opacities.push((target, 1.0 - open)),
+                Some(OverviewRole::Backdrop) => {
+                    let outer =
+                        self.server_decoration_outer_rect(target.root_surface_id(), canonical);
+                    let (x, y) = super::desktop_reveal::radial_reveal_origin(
+                        (outer.x(), outer.y(), outer.width(), outer.height()),
+                        geometry.output,
+                        geometry.output,
+                        0.0,
+                    );
+                    let displaced = PresentationRect::new(
+                        canonical.x() + x - outer.x(),
+                        canonical.y() + y - outer.y(),
+                        canonical.width(),
+                        canonical.height(),
+                    )
+                    .unwrap_or(canonical);
+                    transforms.push(overview_transform(
+                        target,
+                        lerp_rect(canonical, displaced, open),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -2224,8 +2244,8 @@ mod tests {
                     .map_or(1.0, |opacity| opacity.opacity.get())
             };
             assert_eq!(opacity(&after), opacity(&before));
-            assert!(opacity(&later) > 0.0 && opacity(&later) < 1.0);
-            assert_eq!(opacity(&settled), if application { 1.0 } else { 0.0 });
+            assert_eq!(opacity(&later), 1.0);
+            assert_eq!(opacity(&settled), 1.0);
         }
     }
 
@@ -2251,6 +2271,80 @@ mod tests {
         state.tick_workspace_overview();
         assert!(!state.workspace_overview_surface_is_visible(302));
         assert_eq!(state.workspace_overview_live_preview_workspace(302), None);
+    }
+
+    #[test]
+    fn application_overview_moves_other_apps_without_fading() {
+        for from_overview in [false, true] {
+            let mut state = overview_fixture();
+            let output = state.ensure_native_output_id().unwrap();
+            state.focused_window_id = state.window_id_for_surface(301);
+            if from_overview {
+                assert!(state.toggle_workspace_overview(false));
+                finish_animation(&mut state);
+            }
+            assert!(state.toggle_workspace_overview(true));
+            let overview = state.workspace_overview.as_ref().unwrap();
+            let started = overview
+                .mode_transition
+                .as_ref()
+                .map_or(overview.open.started_at, |transition| {
+                    transition.progress.started_at
+                });
+            let targets = state.workspace_overview_targets();
+            let canonical = targets
+                .windows()
+                .iter()
+                .find(|window| window.root_surface_id() == 302)
+                .unwrap()
+                .canonical_rect();
+            let sample = |state: &CompositorState, at| {
+                let mut sample = PresentationSceneSample::empty_for_output(
+                    output,
+                    at,
+                    crate::presentation_animation::PresentationSampleTimeSource::MonotonicFallback,
+                );
+                state.project_workspace_overview(&mut sample, &targets, at);
+                sample
+            };
+            let moving = sample(
+                &state,
+                AnimationTime::from_nanos(started.as_nanos() + 100_000_000),
+            );
+            assert_eq!(
+                moving.opacity_for_root(302),
+                PresentationOpacity::OPAQUE,
+                "other apps must move away instead of fading"
+            );
+            assert_ne!(
+                moving.transform_for_root(302).unwrap().presented_rect,
+                canonical
+            );
+            let settled = sample(
+                &state,
+                AnimationTime::from_nanos(started.as_nanos() + 3_000_000_000),
+            );
+            let rect = settled.transform_for_root(302).unwrap().presented_rect;
+            assert!(
+                rect.x() + rect.width() <= 0.0
+                    || rect.x() >= 1440.0
+                    || rect.y() + rect.height() <= 0.0
+                    || rect.y() >= 900.0
+            );
+            finish_animation(&mut state);
+            state.workspace_overview.as_mut().unwrap().mode_transition = None;
+            state.dismiss_workspace_overview();
+            let closing = state.workspace_overview.as_ref().unwrap().open.started_at;
+            let restored = sample(
+                &state,
+                AnimationTime::from_nanos(closing.as_nanos() + 3_000_000_000),
+            );
+            assert_eq!(restored.opacity_for_root(302), PresentationOpacity::OPAQUE);
+            assert_eq!(
+                restored.transform_for_root(302).unwrap().presented_rect,
+                canonical
+            );
+        }
     }
 
     #[test]
