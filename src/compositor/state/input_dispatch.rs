@@ -865,6 +865,9 @@ impl CompositorState {
             let root = self.presentation_owner_root_for_surface(compositor_surface_id(&surface));
             self.cancel_pending_close(root);
         }
+        if !pressed {
+            self.resolve_deferred_press_raise(button);
+        }
         if self.wayland_pointer_dnd_routing_active() {
             if self
                 .implicit_pointer_grab_surface("surface-destroyed")
@@ -1114,7 +1117,10 @@ impl CompositorState {
             } else if self.layer_surfaces.contains_key(&root_surface_id) {
                 let _ = self.activate_ondemand_layer_surface(root_surface_id);
             } else if let Some(window_id) = captured_window_id {
-                let _ = self.activate_desktop_window(window_id, WindowFocusReason::PointerPress);
+                // Like KWin, a held press does not bring the window forward:
+                // the raise waits for the release, so a drag can start from or
+                // pass over a covered window without the stack changing.
+                let _ = self.activate_desktop_window_deferring_raise(window_id, button);
             } else if self
                 .window_id_for_surface(root_surface_id)
                 .and_then(|window_id| self.window(window_id))

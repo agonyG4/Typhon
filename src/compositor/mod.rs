@@ -976,6 +976,9 @@ pub struct CompositorState {
     resize_visual_override: Option<bool>,
     last_relative_pointer_motion: Option<RelativePointerMotion>,
     last_pointer_press: Option<PointerPress>,
+    /// A press that focused a window without raising it yet; see
+    /// `activate_desktop_window_deferring_raise`.
+    deferred_press_raise: Option<state::DeferredPressRaise>,
     held_pointer_buttons: Vec<PointerPress>,
     implicit_pointer_grab: Option<ImplicitPointerGrab>,
     recent_input_serials: Vec<InputSerial>,

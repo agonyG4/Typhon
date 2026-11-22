@@ -42,6 +42,13 @@ impl PendingXwaylandRestoreWaitReason {
     }
 }
 
+/// A pointer press that focused `window_id` but left its raise for the release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::compositor) struct DeferredPressRaise {
+    pub(in crate::compositor) window_id: WindowId,
+    pub(in crate::compositor) button: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PendingXwaylandRestoreWait {
     reason: PendingXwaylandRestoreWaitReason,
@@ -391,6 +398,53 @@ impl CompositorState {
         window_id: WindowId,
         reason: WindowFocusReason,
     ) -> WindowActivationOutcome {
+        self.activate_desktop_window_with(window_id, reason, false)
+    }
+
+    /// Like `activate_desktop_window`, but a window that is not yet on top keeps
+    /// its stacking position: focus moves now, the raise (and the Slide Back
+    /// that goes with it) waits for `resolve_deferred_press_raise`. Returns
+    /// whether the raise was deferred.
+    pub(in crate::compositor) fn activate_desktop_window_deferring_raise(
+        &mut self,
+        window_id: WindowId,
+        button: u32,
+    ) -> WindowActivationOutcome {
+        let outcome = self.activate_desktop_window_with(
+            window_id,
+            WindowFocusReason::PointerPress,
+            true,
+        );
+        if outcome != WindowActivationOutcome::Unavailable {
+            self.deferred_press_raise = Some(DeferredPressRaise { window_id, button });
+        }
+        outcome
+    }
+
+    /// Button release: raises the window whose press was deferred, unless the
+    /// gesture became a drag-and-drop (a raise then would cover the drop target).
+    pub(in crate::compositor) fn resolve_deferred_press_raise(&mut self, button: u32) {
+        if self
+            .deferred_press_raise
+            .is_none_or(|deferred| deferred.button != button)
+        {
+            return;
+        }
+        let Some(deferred) = self.deferred_press_raise.take() else {
+            return;
+        };
+        if self.wayland_pointer_dnd_routing_active() {
+            return;
+        }
+        let _ = self.activate_desktop_window(deferred.window_id, WindowFocusReason::PointerPress);
+    }
+
+    fn activate_desktop_window_with(
+        &mut self,
+        window_id: WindowId,
+        reason: WindowFocusReason,
+        defer_raise: bool,
+    ) -> WindowActivationOutcome {
         self.restore_desktop_reveal("activate");
         self.bring_minimized_window_to_active_workspace(window_id);
         let Some(target_location) = self
@@ -476,7 +530,9 @@ impl CompositorState {
         );
         let stacking_before_raise = (!already_topmost && !was_minimized && slide_back_reason)
             .then(|| self.window_stacking.clone());
-        let raised = !already_topmost && self.raise_root_window(root_surface_id);
+        let raised = !already_topmost
+            && !(defer_raise && !was_minimized)
+            && self.raise_root_window(root_surface_id);
         if raised && let Some(old_stacking) = stacking_before_raise {
             self.begin_window_slide_back(window_id, &old_stacking);
         }

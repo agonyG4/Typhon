@@ -80,6 +80,49 @@ fn exclusive_hit_point(
     panic!("target surface {target_surface_id} has no exclusive point below the current stack");
 }
 
+/// Like `exclusive_hit_point`, but only inside the window body: clear of the
+/// server-decoration titlebar and the resize borders, which raise on press.
+fn exclusive_body_hit_point(
+    target_surface_id: u32,
+    snapshots: &[RenderableSurfaceSnapshot],
+) -> (f64, f64) {
+    const TOP_INSET: i32 = 64;
+    const SIDE_INSET: i32 = 16;
+    const BOTTOM_INSET: i32 = 6;
+    let roots = root_snapshots(snapshots);
+    let target_index = roots
+        .iter()
+        .position(|surface| surface.surface_id == target_surface_id)
+        .expect("target root should be renderable");
+    let target = &roots[target_index];
+    let right = target.origin_x + i32::try_from(target.width).expect("test width fits i32");
+    let bottom = target.origin_y + i32::try_from(target.height).expect("test height fits i32");
+    let windows_above = &roots[target_index.saturating_add(1)..];
+
+    for y in (target.origin_y + TOP_INSET..bottom.saturating_sub(BOTTOM_INSET)).step_by(2) {
+        for x in (target.origin_x + SIDE_INSET..right.saturating_sub(SIDE_INSET)).step_by(4) {
+            // Keep clear of the covering windows' resize margins as well.
+            const CLEARANCE: i32 = 8;
+            let clear_of_windows_above = windows_above.iter().all(|surface| {
+                [
+                    (0, 0),
+                    (CLEARANCE, 0),
+                    (-CLEARANCE, 0),
+                    (0, CLEARANCE),
+                    (0, -CLEARANCE),
+                ]
+                .iter()
+                .all(|(dx, dy)| !point_is_inside(surface, x + dx, y + dy))
+            });
+            if point_is_inside(target, x, y) && clear_of_windows_above {
+                return (f64::from(x) + 0.5, f64::from(y) + 0.5);
+            }
+        }
+    }
+
+    panic!("target surface {target_surface_id} has no exclusive body point below the current stack");
+}
+
 fn rectangles_overlap(left: Geometry, right: Geometry) -> bool {
     let (left_x, left_y, left_width, left_height) = left;
     let (right_x, right_y, right_width, right_height) = right;
@@ -398,7 +441,7 @@ fn pointer_press_hits_exact_background_window_and_preserves_xdg_geometry() {
             second_window_id
         };
         let before_click = root_snapshots(&capture_renderable_surface_snapshot(&commands));
-        let (x, y) = exclusive_hit_point(expected_surface_id, &before_click);
+        let (x, y) = exclusive_body_hit_point(expected_surface_id, &before_click);
 
         commands
             .send(ServerCommand::PointerMotion { x, y })
@@ -422,11 +465,12 @@ fn pointer_press_hits_exact_background_window_and_preserves_xdg_geometry() {
             Some(expected_window_id),
             "PointerPress should focus the exact WindowId at cycle {index}"
         );
+        // Like KWin, the press focuses but the raise waits for the release.
         let after_press = root_snapshots(&capture_renderable_surface_snapshot(&commands));
         assert_eq!(
             after_press.last().map(|surface| surface.surface_id),
-            Some(expected_surface_id),
-            "PointerPress should raise the exact target at cycle {index}"
+            before_click.last().map(|surface| surface.surface_id),
+            "a held press must not change the stacking order at cycle {index}"
         );
         assert_geometry_unchanged(&baseline, &after_press, first_surface_id, second_surface_id);
 
@@ -438,6 +482,11 @@ fn pointer_press_hits_exact_background_window_and_preserves_xdg_geometry() {
             .unwrap();
         wait_for_server_commands(&commands);
         let after_release = root_snapshots(&capture_renderable_surface_snapshot(&commands));
+        assert_eq!(
+            after_release.last().map(|surface| surface.surface_id),
+            Some(expected_surface_id),
+            "the release should raise the exact target at cycle {index}"
+        );
         assert_geometry_unchanged(
             &baseline,
             &after_release,
