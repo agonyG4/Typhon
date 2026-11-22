@@ -223,7 +223,28 @@ fn sleep_until_stopped(duration: Duration) {
     }
 }
 
+/// Hold an exclusive lock for the process lifetime so Settings can start the
+/// daemon whenever Night Shift is enabled without ever running two.
+fn acquire_instance_lock() -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(std::env::temp_dir);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("astrea-nightshift.lock"))
+        .ok()?;
+    // SAFETY: the descriptor is owned by `file`, which outlives the call.
+    (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(file)
+}
+
 fn main() {
+    let Some(_instance_lock) = acquire_instance_lock() else {
+        return;
+    };
     // SAFETY: the handler only stores to an atomic.
     unsafe {
         libc::signal(libc::SIGTERM, request_stop as extern "C" fn(libc::c_int) as usize);
