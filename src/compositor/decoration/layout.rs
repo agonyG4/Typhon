@@ -33,7 +33,7 @@ mod tests {
             ]
         );
         assert_eq!(layout.buttons[0].visual.width, 16);
-        assert_eq!(layout.buttons[1].visual.x - layout.buttons[0].visual.x, 25);
+        assert_eq!(layout.buttons[1].visual.x - layout.buttons[0].visual.x, 24);
         assert_eq!(
             layout.outer.width as i32 - layout.buttons[2].visual.right(),
             12

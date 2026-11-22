@@ -155,7 +155,7 @@ impl DecorationMetrics {
         Self {
             titlebar_height: 26,
             button_visual_size: 16,
-            button_spacing: 9,
+            button_spacing: 8,
             right_padding: 12,
             horizontal_padding: 12,
             border_width: 0,
