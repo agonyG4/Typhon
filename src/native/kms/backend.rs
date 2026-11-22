@@ -994,6 +994,60 @@ impl DrmAtomicBackend {
         )
     }
 
+    /// TEST_ONLY the initial modeset with the first overlay plane showing
+    /// `overlay_framebuffer` at `overlay_geometry`, on top of the primary
+    /// plane. Never commits; used to learn whether the hardware accepts a
+    /// primary + overlay (+ cursor) combination. Errors with
+    /// `MissingObject` when the pipeline has no overlay plane.
+    #[allow(clippy::too_many_arguments)]
+    pub fn test_initial_with_overlay_from_discovery(
+        fd: BorrowedFd<'_>,
+        discovery: &AtomicDiscovery,
+        mode: drm_sys::drm_mode_modeinfo,
+        width: u32,
+        height: u32,
+        framebuffer: FramebufferId,
+        cursor: Option<&AtomicCursorVisualState>,
+        overlay_framebuffer: FramebufferId,
+        overlay_geometry: AtomicPlaneGeometry,
+    ) -> Result<(), AtomicKmsError> {
+        let overlay = discovery.pipeline.overlay_planes.first().ok_or_else(|| {
+            AtomicKmsError::new(
+                AtomicKmsErrorKind::MissingObject,
+                "pipeline has no overlay plane",
+            )
+        })?;
+        let mut pipeline = discovery.pipeline.clone();
+        pipeline.primary_scaling = primary_scaling_for_mode(width, height, &mode);
+        let mode_blob = ModeBlob::create(DrmModeBlobIo::new(fd.as_raw_fd()), &mode)?;
+        let geometry = AtomicPlaneGeometry::for_mode(width, height, &mode)?;
+        let mut request = AtomicRequest::initial_modeset_for_pipeline(
+            &pipeline,
+            mode_blob.id(),
+            framebuffer,
+            geometry,
+            cursor,
+        )?;
+        request.set_test_input_fence_none(&discovery.pipeline)?;
+        request.append_overlay_plane(
+            pipeline.crtc,
+            overlay,
+            overlay_framebuffer,
+            overlay_geometry,
+            None,
+        )?;
+        submit_atomic(
+            fd,
+            &AtomicSubmission {
+                request,
+                flags: AtomicCommitFlags::initial_test(),
+                user_data: 0,
+            },
+            AtomicKmsErrorKind::TestOnlyRejected,
+            "overlay plane atomic TEST_ONLY commit",
+        )
+    }
+
     pub fn initialize_from_discovery(
         fd: BorrowedFd<'_>,
         discovery: AtomicDiscovery,
@@ -1680,6 +1734,31 @@ impl KmsBackendSelection {
             height,
             framebuffer,
             cursor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn test_atomic_modeset_with_overlay_from_discovery(
+        fd: BorrowedFd<'_>,
+        discovery: &AtomicDiscovery,
+        mode: drm_sys::drm_mode_modeinfo,
+        width: u32,
+        height: u32,
+        framebuffer: FramebufferId,
+        cursor: Option<&AtomicCursorVisualState>,
+        overlay_framebuffer: FramebufferId,
+        overlay_geometry: AtomicPlaneGeometry,
+    ) -> Result<(), AtomicKmsError> {
+        DrmAtomicBackend::test_initial_with_overlay_from_discovery(
+            fd,
+            discovery,
+            mode,
+            width,
+            height,
+            framebuffer,
+            cursor,
+            overlay_framebuffer,
+            overlay_geometry,
         )
     }
 

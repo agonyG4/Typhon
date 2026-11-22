@@ -1461,6 +1461,18 @@ impl NativeRuntime {
                 framebuffer,
                 initial_cursor_state.as_ref(),
             )?;
+            // Diagnostic only: does the device accept primary + overlay?
+            // Never fatal and never committed.
+            if let Some(discovery) = atomic_discovery.as_ref() {
+                let outcome = super::overlay_probe::probe_overlay_plane(
+                    kms.file(),
+                    discovery,
+                    &target,
+                    framebuffer,
+                    initial_cursor_state.as_ref(),
+                );
+                println!("native overlay planes: {}", outcome.describe());
+            }
             let initial_surface_ids = initial_resolved_scene
                 .as_ref()
                 .expect("initial resolved scene is present before Atomic rendering")
