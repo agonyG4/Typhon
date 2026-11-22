@@ -79,7 +79,7 @@ apply immediately:
   "schedule": "sunset_sunrise",
   "latitude": -23.55,
   "longitude": -46.63,
-  "kelvin": 3400,
+  "kelvin": 5500,
   "transition_minutes": 30
 }
 ```

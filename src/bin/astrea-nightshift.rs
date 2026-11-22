@@ -54,7 +54,7 @@ impl Default for Config {
             longitude: None,
             from: "22:00".to_string(),
             to: "07:00".to_string(),
-            kelvin: 3400.0,
+            kelvin: 5500.0,
             transition_minutes: 30.0,
         }
     }
@@ -492,6 +492,6 @@ mod tests {
         let bad = Config { enabled: true, kelvin: 800.0, ..Config::default() };
         assert!(target(&bad, &time).is_err());
         let always = Config { enabled: true, schedule: Schedule::Always, ..Config::default() };
-        assert_eq!(target(&always, &time), Ok(Some(3400.0)));
+        assert_eq!(target(&always, &time), Ok(Some(5500.0)));
     }
 }
