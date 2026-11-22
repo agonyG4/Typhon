@@ -1578,6 +1578,73 @@ fn tiled_resize_coalesces_pointer_updates_and_flushes_latest_value_once() {
 }
 
 #[test]
+fn tiled_resize_skips_resolving_an_unchanged_clamp_until_constraints_change() {
+    let (mut state, window_id, location, handle) = tiled_resize_fixture();
+    let axis = handle.horizontal().expect("horizontal split");
+    let extent = axis.parent_rect().width();
+    let edges = ResizeEdges::new(false, false, false, true);
+    let interaction = WindowInteraction {
+        window_id,
+        root_surface_id: 700,
+        tiled_resize: true,
+        ..test_window_interaction(43, WindowInteractionKind::Resize(edges), Some(0x111))
+    };
+    state.window_interaction = Some(interaction);
+    state
+        .window_mut(window_id)
+        .expect("window")
+        .constraints
+        .min_width = Some(extent / 3);
+    let preparation = state
+        .prepare_tiled_resize(window_id, edges)
+        .expect("prepare resize");
+    state.install_tiled_resize_session(
+        interaction.id,
+        ResizeInteractionId::new(43),
+        window_id,
+        &preparation,
+    );
+
+    let pointer_for_width = |width| {
+        interaction.start_pointer_x + f64::from(axis.parent_rect().x()) + f64::from(width)
+            - f64::from(axis.start_boundary())
+    };
+    assert!(state.update_pending_tiled_resize(interaction, pointer_for_width(extent / 8), 100.0));
+    assert!(state.flush_pending_tiled_resize());
+    assert!(state.resize_flow_metrics.tiled_resize_frame_node_visits > 0);
+
+    let pointer_x = pointer_for_width(extent / 6);
+    assert!(state.update_pending_tiled_resize(interaction, pointer_x, 100.0));
+    assert!(!state.flush_pending_tiled_resize());
+    assert_eq!(state.resize_flow_metrics.tiled_resize_frame_node_visits, 0);
+
+    state
+        .window_mut(window_id)
+        .expect("window")
+        .constraints
+        .min_width = Some(extent / 4);
+    assert!(state.update_pending_tiled_resize(interaction, pointer_x, 100.0));
+    assert!(state.flush_pending_tiled_resize());
+    assert!(state.resize_flow_metrics.tiled_resize_frame_node_visits > 0);
+    let solution = state
+        .tiled_layout
+        .calculate(
+            location,
+            state.layout_root_rect_for(location),
+            &state.layout_snapshots(location),
+        )
+        .expect("resized layout");
+    assert_eq!(
+        solution
+            .target_for_window(window_id)
+            .expect("tile")
+            .tile()
+            .width(),
+        extent / 4
+    );
+}
+
+#[test]
 fn tiled_resize_cancellation_discards_pending_pointer_value() {
     let (mut state, window_id, location, handle) = tiled_resize_fixture();
     let interaction_id = WindowInteractionId::new(42);

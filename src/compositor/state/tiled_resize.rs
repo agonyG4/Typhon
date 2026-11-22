@@ -2,11 +2,11 @@ use super::*;
 
 use crate::wm::LayoutMembership;
 use crate::wm::layout::{
-    LayoutRect, RatioOverride, ResizeEdges as LayoutResizeEdges, SplitRatio, TiledLayoutSolution,
-    TiledResizeHandle,
+    LayoutRect, LayoutWindowSnapshot, RatioOverride, ResizeEdges as LayoutResizeEdges,
+    ResolvedSplit, SplitRatio, TiledLayoutSolution, TiledResizeHandle,
 };
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(in crate::compositor) struct TiledResizeSession {
     pub(in crate::compositor) interaction_id: WindowInteractionId,
     pub(in crate::compositor) resize_interaction_id: ResizeInteractionId,
@@ -17,6 +17,15 @@ pub(in crate::compositor) struct TiledResizeSession {
     pub(in crate::compositor) topology_generation: u64,
     pub(in crate::compositor) last_horizontal: Option<SplitRatio>,
     pub(in crate::compositor) last_vertical: Option<SplitRatio>,
+    last_solve: Option<TiledResizeSolveCache>,
+}
+
+#[derive(Debug)]
+struct TiledResizeSolveCache {
+    root: LayoutRect,
+    snapshots: Vec<LayoutWindowSnapshot>,
+    horizontal: Option<ResolvedSplit>,
+    vertical: Option<ResolvedSplit>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -113,6 +122,7 @@ impl CompositorState {
             topology_generation,
             last_horizontal,
             last_vertical,
+            last_solve: None,
         });
         self.resize_flow_metrics.tiled_resize_interactions_started = self
             .resize_flow_metrics
@@ -152,7 +162,7 @@ impl CompositorState {
         x: f64,
         y: f64,
     ) -> bool {
-        let Some(session) = self.tiled_resize_session else {
+        let Some(session) = self.tiled_resize_session.as_ref() else {
             return false;
         };
         if session.interaction_id != interaction.id {
@@ -191,7 +201,7 @@ impl CompositorState {
         let Some(pending) = self.pending_tiled_resize.take() else {
             return false;
         };
-        let Some(session) = self.tiled_resize_session else {
+        let Some(session) = self.tiled_resize_session.as_ref() else {
             return false;
         };
         if session.interaction_id != pending.interaction_id
@@ -200,100 +210,117 @@ impl CompositorState {
         {
             return false;
         }
-        let Some(tree) = self.tiled_layout.tree(session.location) else {
-            self.cancel_tiled_resize_after_invalid_pending(session.interaction_id);
+        let location = session.location;
+        let interaction_id = session.interaction_id;
+        let handle = session.handle;
+        let Some(tree) = self.tiled_layout.tree(location) else {
+            self.cancel_tiled_resize_after_invalid_pending(interaction_id);
             return false;
         };
         if tree.topology_generation() != session.topology_generation {
-            self.cancel_tiled_resize_after_invalid_pending(session.interaction_id);
+            self.cancel_tiled_resize_after_invalid_pending(interaction_id);
+            return false;
+        }
+        let root = self.layout_root_rect_for(location);
+        // Unchanged effective ratios preserve each descendant split's parent rect,
+        // so its cached feasible range remains valid even for a two-axis drag.
+        if let Some(cache) = &session.last_solve
+            && cache.root == root
+            && keeps_resize_ratio(cache.horizontal, pending.horizontal_requested_ratio)
+            && keeps_resize_ratio(cache.vertical, pending.vertical_requested_ratio)
+            && self
+                .layout_snapshots_iter(location)
+                .eq(cache.snapshots.iter().copied())
+        {
+            self.resize_flow_metrics.tiled_resize_frame_node_visits = 0;
+            self.record_unchanged_tiled_resize();
             return false;
         }
         let mut overrides = Vec::with_capacity(2);
         if let Some(ratio) = pending.horizontal_requested_ratio {
-            let Some(axis) = session.handle.horizontal() else {
+            let Some(axis) = handle.horizontal() else {
                 return false;
             };
-            let Some(ratio) = SplitRatio::new(ratio.clamp(SplitRatio::MIN, SplitRatio::MAX)) else {
-                self.cancel_tiled_resize_after_invalid_pending(session.interaction_id);
+            let Some(ratio) = resize_ratio(ratio) else {
+                self.cancel_tiled_resize_after_invalid_pending(interaction_id);
                 return false;
             };
             overrides.push(RatioOverride::new(axis.split(), ratio));
         }
         if let Some(ratio) = pending.vertical_requested_ratio {
-            let Some(axis) = session.handle.vertical() else {
+            let Some(axis) = handle.vertical() else {
                 return false;
             };
-            let Some(ratio) = SplitRatio::new(ratio.clamp(SplitRatio::MIN, SplitRatio::MAX)) else {
-                self.cancel_tiled_resize_after_invalid_pending(session.interaction_id);
+            let Some(ratio) = resize_ratio(ratio) else {
+                self.cancel_tiled_resize_after_invalid_pending(interaction_id);
                 return false;
             };
             overrides.push(RatioOverride::new(axis.split(), ratio));
         }
-        let snapshots = self.layout_snapshots(session.location);
+        let mut snapshots = self
+            .tiled_resize_session
+            .as_mut()
+            .and_then(|session| session.last_solve.take())
+            .map(|cache| cache.snapshots)
+            .unwrap_or_default();
+        snapshots.clear();
+        snapshots.extend(self.layout_snapshots_iter(location));
         self.resize_flow_metrics.tiled_resize_frame_snapshot_windows = snapshots.len() as u64;
         let Ok(solution) =
             crate::wm::layout::TiledLayoutManager::calculate_tree_with_ratio_overrides(
-                tree,
-                session.location,
-                self.layout_root_rect_for(session.location),
-                &snapshots,
-                &overrides,
+                tree, location, root, &snapshots, &overrides,
             )
         else {
-            self.cancel_tiled_resize_after_invalid_pending(session.interaction_id);
+            self.cancel_tiled_resize_after_invalid_pending(interaction_id);
             return false;
         };
-        let horizontal = session
-            .handle
-            .horizontal()
-            .and_then(|axis| {
-                solution
-                    .splits()
-                    .iter()
-                    .find(|split| split.node() == axis.split())
-            })
-            .map(|split| split.effective_ratio());
+        let [horizontal_split, vertical_split] =
+            [handle.horizontal(), handle.vertical()].map(|axis| {
+                axis.and_then(|axis| {
+                    solution
+                        .splits()
+                        .iter()
+                        .find(|split| split.node() == axis.split())
+                        .copied()
+                })
+            });
+        let horizontal = horizontal_split.map(ResolvedSplit::effective_ratio);
+        let vertical = vertical_split.map(ResolvedSplit::effective_ratio);
         self.resize_flow_metrics.tiled_resize_frame_node_visits = solution.node_visits() as u64;
-        let vertical = session
-            .handle
-            .vertical()
-            .and_then(|axis| {
-                solution
-                    .splits()
-                    .iter()
-                    .find(|split| split.node() == axis.split())
-            })
-            .map(|split| split.effective_ratio());
-        let unchanged = horizontal == session.last_horizontal && vertical == session.last_vertical;
-        let effective_changed =
-            horizontal != session.last_horizontal || vertical != session.last_vertical;
-        if unchanged || !effective_changed {
-            self.resize_flow_metrics.tiled_resize_unchanged_flushes = self
-                .resize_flow_metrics
-                .tiled_resize_unchanged_flushes
-                .saturating_add(1);
+        let session = self
+            .tiled_resize_session
+            .as_mut()
+            .expect("active tiled resize");
+        session.last_solve = Some(TiledResizeSolveCache {
+            root,
+            snapshots,
+            horizontal: horizontal_split,
+            vertical: vertical_split,
+        });
+        if horizontal == session.last_horizontal && vertical == session.last_vertical {
+            self.record_unchanged_tiled_resize();
             return false;
         }
-        if let Some(axis) = session.handle.horizontal()
+        if let Some(axis) = handle.horizontal()
             && let Some(ratio) = horizontal
             && self
                 .tiled_layout
-                .tree_mut(session.location)
+                .tree_mut(location)
                 .set_split_ratio(axis.split(), ratio.value())
                 .is_err()
         {
-            self.cancel_tiled_resize_after_invalid_pending(session.interaction_id);
+            self.cancel_tiled_resize_after_invalid_pending(interaction_id);
             return false;
         }
-        if let Some(axis) = session.handle.vertical()
+        if let Some(axis) = handle.vertical()
             && let Some(ratio) = vertical
             && self
                 .tiled_layout
-                .tree_mut(session.location)
+                .tree_mut(location)
                 .set_split_ratio(axis.split(), ratio.value())
                 .is_err()
         {
-            self.cancel_tiled_resize_after_invalid_pending(session.interaction_id);
+            self.cancel_tiled_resize_after_invalid_pending(interaction_id);
             return false;
         }
         if horizontal != pending.horizontal_requested_ratio.and_then(SplitRatio::new) {
@@ -308,15 +335,20 @@ impl CompositorState {
                 .tiled_resize_ratio_clamps
                 .saturating_add(1);
         }
-        if let Some(session) = self.tiled_resize_session.as_mut() {
-            session.last_horizontal = horizontal;
-            session.last_vertical = vertical;
-        }
+        session.last_horizontal = horizontal;
+        session.last_vertical = vertical;
         self.resize_flow_metrics.tiled_resize_frame_flushes = self
             .resize_flow_metrics
             .tiled_resize_frame_flushes
             .saturating_add(1);
         self.apply_tiled_layout_plan(solution, None)
+    }
+
+    fn record_unchanged_tiled_resize(&mut self) {
+        self.resize_flow_metrics.tiled_resize_unchanged_flushes = self
+            .resize_flow_metrics
+            .tiled_resize_unchanged_flushes
+            .saturating_add(1);
     }
 
     fn cancel_tiled_resize_after_invalid_pending(&mut self, interaction_id: WindowInteractionId) {
@@ -345,6 +377,7 @@ impl CompositorState {
     ) {
         if self
             .tiled_resize_session
+            .as_ref()
             .is_none_or(|session| session.location != location)
         {
             return;
@@ -377,8 +410,22 @@ impl CompositorState {
         window_id: WindowId,
     ) -> Option<(ResizeEdges, ResizeInteractionId)> {
         self.tiled_resize_session
+            .as_ref()
             .filter(|session| session.window_id == window_id)
             .map(|session| (session.edges, session.resize_interaction_id))
+    }
+}
+
+fn resize_ratio(ratio: f64) -> Option<SplitRatio> {
+    SplitRatio::new(ratio.clamp(SplitRatio::MIN, SplitRatio::MAX))
+}
+
+fn keeps_resize_ratio(split: Option<ResolvedSplit>, request: Option<f64>) -> bool {
+    match (split, request) {
+        (Some(split), Some(ratio)) => resize_ratio(ratio)
+            .is_some_and(|ratio| split.feasible_range().clamp(ratio) == split.effective_ratio()),
+        (None, None) => true,
+        _ => false,
     }
 }
 

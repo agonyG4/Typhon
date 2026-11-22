@@ -595,7 +595,7 @@ impl CompositorState {
 
     pub(in crate::compositor) fn reflow_usable_output_geometry(&mut self) -> bool {
         self.begin_layout_reflow_batch();
-        if let Some(session) = self.tiled_resize_session {
+        if let Some(session) = self.tiled_resize_session.as_ref() {
             self.cancel_tiled_resize_for_location(
                 session.location,
                 WindowInteractionEndReason::WorkAreaChange,
@@ -777,11 +777,18 @@ impl CompositorState {
         &self,
         location: WorkspaceLocation,
     ) -> Vec<LayoutWindowSnapshot> {
+        self.layout_snapshots_iter(location).collect()
+    }
+
+    pub(super) fn layout_snapshots_iter(
+        &self,
+        location: WorkspaceLocation,
+    ) -> impl Iterator<Item = LayoutWindowSnapshot> + '_ {
         self.tiled_layout
             .tree(location)
             .into_iter()
             .flat_map(|tree| tree.windows())
-            .filter_map(|window_id| {
+            .filter_map(move |window_id| {
                 let window = self.window(window_id)?;
                 debug_assert!(window.management.is_some_and(|management| {
                     management.location() == location
@@ -789,7 +796,6 @@ impl CompositorState {
                 }));
                 Some(snapshot_for_window(window))
             })
-            .collect()
     }
 
     fn layout_insert_hint(&self, location: WorkspaceLocation, root: LayoutRect) -> InsertHint {
