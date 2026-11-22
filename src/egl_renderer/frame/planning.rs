@@ -5,9 +5,9 @@ use khronos_egl as egl;
 use oblivion_one::{
     compositor::{self, RenderableSurface},
     effects::{
-        CompiledPrecomputedBackdropPlan, EffectExecutionDemand, FrameExecutionCompileOptions,
-        FrameExecutionPlan, compile_frame_execution_variants_with_options,
-        configured_effect_demand_planner_policy,
+        CompiledFrameExecutionVariants, CompiledPrecomputedBackdropPlan, EffectExecutionDemand,
+        FrameExecutionCompileOptions, FrameExecutionPlan, RenderPassKind,
+        compile_frame_execution_variants_with_options, configured_effect_demand_planner_policy,
     },
 };
 
@@ -148,6 +148,81 @@ fn shell_backdrop_validated_scene<'a>(
         }
     }
     std::borrow::Cow::Owned(validated)
+}
+
+/// The shared prefix can omit plain draw commands as well as other effects.
+/// Validate against the renderer's actual order and the exact capture domain,
+/// including the filter reach and grid alignment outside the visible window.
+pub(in crate::egl_renderer) fn demote_window_backdrops_with_intervening_draws(
+    scene: &compositor::ResolvedEffectScene,
+    variants: &CompiledFrameExecutionVariants,
+    state: &super::super::scene_state::SceneRenderState,
+) -> Option<compositor::ResolvedEffectScene> {
+    let plan = variants.precomputed_backdrop.as_ref()?;
+    let FrameExecutionPlan::EffectGraph(exact) = &variants.exact else {
+        return None;
+    };
+    let anchor_start = |anchor, group, scope| {
+        super::super::effects::composition_range_with_metadata(
+            &state.commands,
+            &state.capture_layers,
+            &state.capture_visual_groups,
+            anchor,
+            group,
+            scope,
+        )
+        .0
+    };
+    let shared_start = anchor_start(
+        plan.baseline_anchor,
+        plan.baseline_visual_group,
+        plan.baseline_anchor_scope,
+    );
+    let mut validated = None;
+    for (index, instance) in scene.instances.iter().enumerate() {
+        if instance.backdrop_reuse != compositor::EffectBackdropReuse::PrecomputedWindowCandidate
+            || !plan
+                .consumers
+                .iter()
+                .any(|consumer| consumer.instance == instance.id)
+        {
+            continue;
+        }
+        let exact_start = anchor_start(
+            instance.anchor,
+            instance.visual_group,
+            instance.anchor_scope,
+        );
+        if exact_start == shared_start && exact_start < state.commands.len() {
+            continue;
+        }
+        let intervening = state.commands.get(shared_start..exact_start);
+        let domain = exact
+            .passes
+            .iter()
+            .find(|pass| pass.instance == instance.id && pass.kind == RenderPassKind::SceneCapture)
+            .and_then(|pass| pass.output)
+            .and_then(|id| exact.textures.iter().find(|texture| texture.id == id))
+            .map(|texture| texture.domain);
+        if let (Some(commands), Some(domain)) = (intervening, domain)
+            && exact_start < state.commands.len()
+            && !commands.iter().any(|command| {
+                command
+                    .bounds
+                    .intersects_output_rect(super::super::OutputRect::new(
+                        domain.x,
+                        domain.y,
+                        domain.width,
+                        domain.height,
+                    ))
+            })
+        {
+            continue;
+        }
+        validated.get_or_insert_with(|| scene.clone()).instances[index].backdrop_reuse =
+            compositor::EffectBackdropReuse::Exact;
+    }
+    validated
 }
 
 /// Records, on a sample of demotions, which commands between the shared
@@ -781,7 +856,7 @@ impl FramePipeline<'_> {
                 );
             }
             let shell_consumers = shell_backdrop_consumers(&effect_scene);
-            let shell_backdrop_static = !shell_consumers.is_empty()
+            let mut shell_backdrop_static = !shell_consumers.is_empty()
                 && shell_consumers == self.effects.shell_backdrop_consumers
                 && shared_backdrop_prefix_cached(
                     &effect_scene,
@@ -789,9 +864,10 @@ impl FramePipeline<'_> {
                     &self.effects.effect_resources,
                     (width, height),
                 );
-            let compile = |shell_backdrop_static| {
+            let compile = |effect_scene: &compositor::ResolvedEffectScene,
+                           shell_backdrop_static| {
                 compile_frame_execution_variants_with_options(
-                    &effect_scene,
+                    effect_scene,
                     &effect_source_damage,
                     output_bounds,
                     &self.effects.effect_registry,
@@ -807,7 +883,7 @@ impl FramePipeline<'_> {
                     },
                 )
             };
-            let mut compiled = compile(shell_backdrop_static);
+            let mut compiled = compile(&effect_scene, shell_backdrop_static);
             // The cached texture must also have been blurred the same way.
             if shell_backdrop_static
                 && let Ok(variants) = &compiled
@@ -818,7 +894,17 @@ impl FramePipeline<'_> {
                         .is_some_and(|key| key.matches_blur(plan.blur, plan.working_space))
                 })
             {
-                compiled = compile(false);
+                shell_backdrop_static = false;
+                compiled = compile(&effect_scene, shell_backdrop_static);
+            }
+            if let Ok(variants) = &compiled
+                && let Some(validated) = demote_window_backdrops_with_intervening_draws(
+                    &effect_scene,
+                    variants,
+                    self.scene,
+                )
+            {
+                compiled = compile(&validated, shell_backdrop_static);
             }
             self.effects.shell_backdrop_consumers = match &compiled {
                 Ok(variants) => variants

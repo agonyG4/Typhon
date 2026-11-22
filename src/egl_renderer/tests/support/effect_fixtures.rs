@@ -412,6 +412,7 @@ pub(in crate::egl_renderer::tests) fn install_native_stacked_diagnostic_scene(
 ) {
     let width = harness.renderer.scene_state.current_size.0;
     let height = harness.renderer.scene_state.current_size.1;
+    let framebuffer_origin = harness.renderer.scene_state.current_framebuffer_origin;
     let mut background = Vec::with_capacity(width as usize * height as usize * 4);
     for y in 0..height {
         for x in 0..width {
@@ -462,7 +463,7 @@ pub(in crate::egl_renderer::tests) fn install_native_stacked_diagnostic_scene(
         EglRect::new(0.0, 0.0, width as f32, height as f32),
         width,
         height,
-        OutputFramebufferOrigin::BottomLeft,
+        framebuffer_origin,
     );
     let a_command = harness.renderer.scene_state.commands.len();
     push_draw_command(
@@ -477,7 +478,7 @@ pub(in crate::egl_renderer::tests) fn install_native_stacked_diagnostic_scene(
         ),
         width,
         height,
-        OutputFramebufferOrigin::BottomLeft,
+        framebuffer_origin,
     );
     harness.renderer.scene_state.commands[a_command].visual_group = Some(spec.a_visual_group);
     let b_command = harness.renderer.scene_state.commands.len();
@@ -493,7 +494,7 @@ pub(in crate::egl_renderer::tests) fn install_native_stacked_diagnostic_scene(
         ),
         width,
         height,
-        OutputFramebufferOrigin::BottomLeft,
+        framebuffer_origin,
     );
     harness.renderer.scene_state.commands[b_command].visual_group = Some(spec.b_visual_group);
     harness.renderer.scene_state.scene_geometry_dirty = true;

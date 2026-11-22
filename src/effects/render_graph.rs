@@ -2705,19 +2705,15 @@ fn compile_frame_execution_variants_unpruned(
         });
     }
 
-    let (baseline, blur) = eligible[0];
-    let exact_baseline_capture_is_independent = uses_shell_point
-        || match &exact {
-            FrameExecutionPlan::EffectGraph(graph) => graph
-                .passes
-                .iter()
-                .find(|pass| {
-                    pass.instance == baseline.id && pass.kind == RenderPassKind::SceneCapture
-                })
-                .is_some_and(|pass| pass.checkpoint_dependencies.is_empty()),
-            FrameExecutionPlan::LegacyScene => false,
-        };
-    if !exact_baseline_capture_is_independent {
+    let has_independent_capture = |instance| match &exact {
+        FrameExecutionPlan::EffectGraph(graph) => graph
+            .passes
+            .iter()
+            .find(|pass| pass.instance == instance && pass.kind == RenderPassKind::SceneCapture)
+            .is_some_and(|pass| pass.checkpoint_dependencies.is_empty()),
+        FrameExecutionPlan::LegacyScene => false,
+    };
+    if !uses_shell_point && !has_independent_capture(eligible[0].0.id) {
         return Ok(CompiledFrameExecutionVariants {
             exact,
             precomputed_graph: None,
@@ -2726,6 +2722,14 @@ fn compile_frame_execution_variants_unpruned(
             checkpoint_dependency_pruning: EffectCheckpointDependencyPruningPlan::default(),
         });
     }
+    // The shared capture replays scene commands only. A window whose exact
+    // capture samples an earlier effect must keep its own checkpoint capture.
+    eligible.retain(|(instance, _)| {
+        (uses_shell_point && precomputed_shell_blur_instance(instance))
+            || has_independent_capture(instance.id)
+    });
+    let (baseline, blur) = eligible[0];
+    let eligible_instances = eligible.len();
     let candidates = eligible
         .iter()
         .map(|(instance, _)| instance.id)
@@ -2834,7 +2838,7 @@ fn precomputed_window_blur_instance(instance: &ResolvedEffectInstance) -> bool {
         && matches!(instance.anchor, EffectAnchor::BeforeSurface(_))
         && instance.anchor_scope == EffectAnchorScope::VisualGroup
         && instance.visual_group.is_some()
-        && instance.coverage.is_none()
+        && instance.stable_backdrop_signature.is_none()
         && instance.frame_demand == EffectFrameDemand::OnDamage
 }
 
@@ -4166,8 +4170,14 @@ mod tests {
 
     #[test]
     fn precomputed_candidates_share_earliest_baseline_and_keep_local_material_domains() {
-        let (scene, registry) = synthesized_builtin_blur_scene(15);
-        let bounds = EffectRect::new(0, 0, 2_400, 600).unwrap();
+        let (mut scene, registry) = synthesized_builtin_blur_scene(15);
+        // Keep each backdrop beyond the sampling reach of the earlier blurs.
+        for (index, instance) in scene.instances.iter_mut().enumerate() {
+            let rect = EffectRect::new(30 + index as i32 * 400, 40, 80, 60).unwrap();
+            instance.region = EffectRegion::from_rect(rect);
+            instance.target_bounds = rect;
+        }
+        let bounds = EffectRect::new(0, 0, 6_000, 600).unwrap();
         let variants = compile_frame_execution_variants(
             &scene,
             &full_test_damage(bounds),
@@ -4192,32 +4202,32 @@ mod tests {
                 PrecomputedBackdropBuildStage::SceneCaptureReplay,
                 PrecomputedBackdropBuildStage::KawaseDownsample {
                     level: 1,
-                    width: 1_200,
+                    width: 3_000,
                     height: 300,
                 },
                 PrecomputedBackdropBuildStage::KawaseDownsample {
                     level: 2,
-                    width: 600,
+                    width: 1_500,
                     height: 150,
                 },
                 PrecomputedBackdropBuildStage::KawaseDownsample {
                     level: 3,
-                    width: 300,
+                    width: 750,
                     height: 75,
                 },
                 PrecomputedBackdropBuildStage::KawaseUpsample {
                     level: 1,
-                    width: 600,
+                    width: 1_500,
                     height: 150,
                 },
                 PrecomputedBackdropBuildStage::KawaseUpsample {
                     level: 2,
-                    width: 1_200,
+                    width: 3_000,
                     height: 300,
                 },
                 PrecomputedBackdropBuildStage::KawaseUpsample {
                     level: 3,
-                    width: 2_400,
+                    width: 6_000,
                     height: 600,
                 },
             ]
@@ -4472,7 +4482,11 @@ mod tests {
 
         let mut covered = candidate.clone();
         covered.coverage = Some(EffectCoverage::default());
-        assert!(!precomputed_window_blur_instance(&covered));
+        assert!(precomputed_window_blur_instance(&covered));
+
+        let mut resize_stable = candidate.clone();
+        resize_stable.stable_backdrop_signature = Some(1);
+        assert!(!precomputed_window_blur_instance(&resize_stable));
 
         let mut output_post_process = candidate.clone();
         output_post_process.anchor = EffectAnchor::OutputPostProcess;
@@ -4495,6 +4509,9 @@ mod tests {
     fn mixed_client_blur_keeps_its_causal_capture_between_shared_consumers() {
         let (mut scene, registry) = synthesized_builtin_blur_scene(3);
         scene.instances[1].backdrop_reuse = crate::compositor::EffectBackdropReuse::Exact;
+        let independent = EffectRect::new(650, 40, 80, 60).unwrap();
+        scene.instances[2].region = EffectRegion::from_rect(independent);
+        scene.instances[2].target_bounds = independent;
         let bounds = EffectRect::new(0, 0, 800, 600).unwrap();
         let variants = compile_frame_execution_variants(
             &scene,

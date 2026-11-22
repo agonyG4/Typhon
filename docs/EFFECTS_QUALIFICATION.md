@@ -36,12 +36,9 @@ legacy planner. Demand trace records include
 causal edge considered/propagated/pruned counters. These diagnostics establish
 which planner ran; they do not establish a performance result.
 
-This planner is separate from the rejected global precomputed-window-blur
-architecture described below. That experiment can omit intervening windows
-from a later window's backdrop and is not exact for overlapping causal effects.
-Keep `TYPHON_EFFECT_PRECOMPUTED_WINDOW_BLUR=off` for qualification. No
-performance claim is valid until deterministic correctness is followed by a
-comparable native A/B workload.
+Set `TYPHON_EFFECT_PRECOMPUTED_WINDOW_BLUR=off` to isolate exact-graph demand
+planning in qualification runs. A comparable native A/B workload is still
+required to establish performance.
 
 ## Terminal Kawase Composite Fusion (Milestone 2A)
 
@@ -117,10 +114,10 @@ and Q2 RGBA16F round-toward-zero boundaries in ALU. Full-Kawase diagnostics
 still suppress terminal fusion. This milestone establishes deterministic
 headless correctness; it makes no native performance claim or qualification.
 
-## Precomputed synthesized-window blur experiment
+## Precomputed synthesized-window blur
 
-The diagnostic environment variable is
-`TYPHON_EFFECT_PRECOMPUTED_WINDOW_BLUR=off|on`; `off` is the default. Keep EGL
+The A/B control is
+`TYPHON_EFFECT_PRECOMPUTED_WINDOW_BLUR=off|on`; `on` is the default. Keep EGL
 context priority fixed at `medium` for both runs. Compare the same stacked
 15-Kitty workload with Effects timing settings, blur configuration, refresh and
 queue policies unchanged. Save exact and precomputed runs separately, and use
@@ -140,11 +137,10 @@ maximum-pass median/p95/p99/max, rates of passes at least 3 ms and frames at
 least 8 ms, render-fence signal latency percentiles, host GL/query stalls,
 checkpoint-cache hit and zero-copy counts, and the pass kinds responsible for
 GPU spikes above 3 ms. Keep client backdrop effects exact during this test.
-The experiment intentionally lets later eligible synthesized windows reuse
-the scene prefix before the earliest eligible window, so intervening windows
-are absent from those later blur sources. Do not describe it as semantically
-equivalent to exact backdrop blur, and do not change the default policy without
-native qualification.
+The shared plan excludes windows whose capture depends on an earlier effect or
+whose sampled area intersects an intervening draw. Include overlapping windows
+in correctness runs to check the exact fallback. For performance, include a
+workload with independent, non-overlapping windows so the shared path is used.
 
 ## Deterministic gates
 

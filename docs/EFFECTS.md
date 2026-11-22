@@ -104,7 +104,7 @@ when the variable is unset.
 | `TYPHON_EFFECT_DEMAND_PLANNER` | `legacy`, `regional` | `legacy` | Unrecognized values fall back to `legacy`. `astreactl effects planner legacy\|regional` switches it at runtime. |
 | `TYPHON_EFFECT_RETAINED_TRACE` | `1` | unset | Logs retained blur output hits every 300 executed graphs. A blur whose backdrop is causally unchanged composites from its last pre-composite texture and skips capture and Kawase passes. Unchanged means no command below it changed, or only surface pixels changed with unchanged geometry and the frame's scene damage misses the blur's sampled region (a window scrolling next to the shell bar or dock); `astreactl effects retained [on\|off]` toggles the cache and reports cumulative hits/candidates, plus pass counters: executed passes by kind for blurs on their own versus the shared shell backdrop, shared backdrop builds/hits, scene captures per instance id, retained outcomes and stability miss reasons, and a sampled snapshot of the last effect scene with any shell blur demoted off the shared backdrop and the command that caused it. Diff two snapshots over a known number of frames to get passes per frame. |
 | `material.json` | `astreactl effects passes [1..6\|default]` (or `overrides.blurPasses` in `material.json`) | 3 | Maximum Kawase depth of the builtin background material, persisted as a material override. The blur slider spans a log scale from a light two-level blur to the full size this depth reaches (≈0.71·2^depth·4 px sigma); light settings use fewer levels. Capture domains snap to the `2^passes` output lattice so the blur grid never moves with the region. |
-| `TYPHON_EFFECT_PRECOMPUTED_WINDOW_BLUR` | `off`, `on` | `off` | See [Shared window blur](#shared-window-blur). |
+| `TYPHON_EFFECT_PRECOMPUTED_WINDOW_BLUR` | `off`, `on` | `on` | See [Shared window blur](#shared-window-blur). |
 | `TYPHON_EFFECT_RESOURCE_BUDGET_MIB`, `TYPHON_EFFECT_CHECKPOINT_CACHE_BUDGET_MIB` | positive integer MiB | built-in budgets | See [Resource limits and diagnostics](#resource-limits-and-diagnostics). |
 
 Diagnostic switches, all off unless set: `TYPHON_EFFECT_EXEC_TRACE=1`,
@@ -120,25 +120,21 @@ repaint.
 
 ## Shared window blur
 
-`TYPHON_EFFECT_PRECOMPUTED_WINDOW_BLUR=off|on` selects whether compatible
-window blurs share one precomputed backdrop. The default is `off` until the
-shared path is verified on native top-left scanout, where windows have shown
-the unblurred wallpaper; `off` retains the exact per-instance backdrop graph.
+Compatible window blurs share a precomputed backdrop by default.
+Set `TYPHON_EFFECT_PRECOMPUTED_WINDOW_BLUR=off` to use the exact per-window
+path. The shell's shared backdrop has its own eligibility checks.
 
-With `on`, Typhon may precompute one shared backdrop blur for compatible
-compositor-synthesized window blur when at least one eligible consumer is
-present. The blurred backdrop is cached across frames while the scene below the
-earliest shared blur is unchanged, so a window moving over a static wallpaper
-reuses it instead of recapturing a window-local domain on every move. Client-requested `ext-background-effect-v1` blur remains exact.
-Layer-rule blur and custom or trusted effects also remain exact.
+Typhon builds the shared backdrop when an eligible window needs it. It caches
+the result while the captured scene prefix is unchanged, so a window moving
+over a static wallpaper can reuse it across frames. The final composite still
+applies each window's corner coverage. Client-requested window blur, custom
+material programs, and the resize-stable path keep their own backdrops.
 
-The shared source is the scene prefix immediately before the earliest eligible
-window blur. A window keeps the shared backdrop only when no other desktop
-window below it overlaps its blur region, so the prefix equals its exact
-backdrop there. A window stacked over another window falls back to exact blur
-and still blurs the windows (and blurs) beneath it. This mirrors Hyprland's
-`new_optimizations`, which reserves the precomputed blur for windows with only
-the wallpaper and bottom layers beneath them.
+The shared source comes from the scene prefix before the first eligible blur,
+or from below the desktop windows when the shell can share it too. A window
+uses its exact backdrop when an intervening draw crosses its sampled region
+or when its capture depends on an earlier effect. If the shared path exceeds
+the Effects resource budget, the renderer can fall back to the exact graph.
 
 ## Resize-stable window blur
 
