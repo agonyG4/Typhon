@@ -1207,6 +1207,7 @@ fn activate_window_exit(
             visual_root_surface_ids: vec![root_surface_id],
             presentation_owner_root_surface_ids: vec![root_surface_id],
             canonical_rect: rect,
+            committed_window_extent: None,
             close_geometry_target: rect,
             close_curve: AnimationCurve::easing(Duration::from_millis(1), EasingCurve::EaseInCubic),
             close_opacity_curve: AnimationCurve::easing(
@@ -1646,6 +1647,68 @@ fn close_focused_xdg_window_reserves_the_presented_frame() {
     state.focused_surface = state.surface_resource_by_id(root);
     state.send_keyboard_key_after_state_update(30, true, false);
     assert!(!state.window_exit_payloads.is_pending_close(root));
+}
+
+#[test]
+fn csd_close_keeps_buffer_projection_after_xdg_role_teardown() {
+    use crate::presentation_animation::{
+        PresentationGroupTransform, PresentationRevisionId, PresentationSceneSample,
+        PresentationTransactionId,
+    };
+    use std::{borrow::Cow, num::NonZeroU64};
+
+    let (mut state, root, node, _) = admission_window(
+        super::super::window_state::ToplevelMode::Normal,
+        (1553, 944),
+    );
+    let (_display, _client) =
+        super::window_decoration_tests::install_test_toplevel_role(&mut state, root);
+    state.set_test_effective_xdg_window_geometry(
+        root,
+        crate::compositor::XdgWindowGeometry::new(45, 33, 1463, 878),
+    );
+    state.rebuild_active_scene_view();
+    publish_admission_evidence(&mut state, root, node, 1);
+    state.reserve_pending_close(root);
+    assert!(state.window_exit_payloads.is_pending_close(root));
+    let content = state.pending_window_close_contents().pop().unwrap();
+    let mut sample = PresentationSceneSample::empty_for_output(
+        state.native_output_id().unwrap(),
+        AnimationTime::from_nanos(2),
+        PresentationSampleTimeSource::ScheduledTarget,
+    );
+    let id = NonZeroU64::new(1).unwrap();
+    let rect = content.canonical_rect;
+    sample
+        .transforms
+        .push(PresentationGroupTransform::with_scene_node(
+            node,
+            root,
+            PresentationTransactionId::new(id),
+            PresentationRevisionId::new(id),
+            rect,
+            rect,
+            false,
+        ));
+    let before = state
+        .apply_presentation_to_native_frame_surfaces(
+            Cow::Borrowed(&content.surfaces),
+            &[root],
+            &sample,
+        )
+        .into_owned();
+    // GTK destroys xdg_toplevel and xdg_surface before its null-buffer commit.
+    state.unregister_xdg_surface_role(root);
+    assert_eq!(state.active_window_exit_render_groups().len(), 1);
+    let after = state
+        .apply_presentation_to_native_frame_surfaces(
+            Cow::Borrowed(&content.surfaces),
+            &[root],
+            &sample,
+        )
+        .into_owned();
+    assert_eq!(after[0].render_target_size, before[0].render_target_size);
+    assert_eq!(after[0].render_placement, before[0].render_placement);
 }
 
 #[test]

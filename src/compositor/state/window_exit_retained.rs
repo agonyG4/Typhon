@@ -51,6 +51,8 @@ pub struct WindowExitFrozenContent {
     pub visual_root_surface_ids: Vec<u32>,
     pub presentation_owner_root_surface_ids: Vec<u32>,
     pub canonical_rect: PresentationRect,
+    /// Semantic content extent before XDG teardown discards the CSD geometry.
+    pub committed_window_extent: Option<(u32, u32)>,
     pub close_geometry_target: PresentationRect,
     pub close_curve: AnimationCurve,
     pub close_opacity_curve: AnimationCurve,
@@ -182,6 +184,18 @@ pub(crate) struct WindowExitPayloadStore {
 }
 
 impl WindowExitPayloadStore {
+    pub(crate) fn committed_window_extent(&self, root: u32) -> Option<(u32, u32)> {
+        self.prepared
+            .get(&root)
+            .map(|prepared| prepared.content.as_ref())
+            .or_else(|| {
+                self.entries.values().find_map(|payload| {
+                    (payload.content.root_surface_id == root).then_some(payload.content.as_ref())
+                })
+            })
+            .and_then(|content| content.committed_window_extent)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries.len() + self.prepared.len()
     }
@@ -636,6 +650,7 @@ mod tests {
                 visual_root_surface_ids: vec![root_surface_id],
                 presentation_owner_root_surface_ids: vec![root_surface_id],
                 canonical_rect: rect,
+                committed_window_extent: None,
                 close_geometry_target: rect,
                 close_curve: AnimationCurve::easing(
                     std::time::Duration::from_millis(180),

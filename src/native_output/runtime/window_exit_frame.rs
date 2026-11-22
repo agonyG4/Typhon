@@ -241,7 +241,7 @@ mod pending_tests {
         let content = Arc::new(WindowExitFrozenContent {
             window_id: WindowId::from_raw(1).unwrap(), root_surface_id: 4, scene_node_id: node,
             surfaces: vec![], surface_scene_node_ids: vec![], visual_root_surface_ids: vec![], presentation_owner_root_surface_ids: vec![],
-            canonical_rect: canonical, close_geometry_target: physical, close_curve: curve, close_opacity_curve: curve,
+            canonical_rect: canonical, committed_window_extent: None, close_geometry_target: physical, close_curve: curve, close_opacity_curve: curve,
             source_presented_rect: physical, source_presented_opacity: opacity, source_presented_clip: clip,
             frozen_decoration: None, frozen_corner_mask: None, effect_scene: Arc::new(Default::default()),
             painter_order: WindowExitPainterOrder { scene_band: 0, layer_rank: 0, stack_position: 0 }, render_generation: 1, effect_identity_signature: 1, workspace: None,

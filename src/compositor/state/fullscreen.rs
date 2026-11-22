@@ -1169,9 +1169,16 @@ impl CompositorState {
                 window_rect,
                 presented_window_rect,
             );
+            // Retained buffers belong to the pre-close XDG geometry. GTK can
+            // destroy that role before unmapping; live state then reports the
+            // full buffer (including CSD shadows) and would shrink/shift it.
             let committed_window_extent = self
-                .current_root_window_geometry(root_surface_id)
-                .map(|geometry| (geometry.width, geometry.height))
+                .window_exit_payloads
+                .committed_window_extent(root_surface_id)
+                .or_else(|| {
+                    self.current_root_window_geometry(root_surface_id)
+                        .map(|geometry| (geometry.width, geometry.height))
+                })
                 .or_else(|| {
                     surfaces
                         .iter()

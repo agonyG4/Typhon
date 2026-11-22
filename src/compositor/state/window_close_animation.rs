@@ -463,6 +463,9 @@ impl CompositorState {
             visual_root_surface_ids,
             presentation_owner_root_surface_ids: vec![root_surface_id; evidence_by_surface.len()],
             canonical_rect,
+            committed_window_extent: self
+                .current_root_window_geometry(root_surface_id)
+                .map(|geometry| (geometry.width, geometry.height)),
             close_geometry_target: close_plan.geometry_target,
             close_curve: close_plan.geometry_curve,
             close_opacity_curve: close_plan.opacity_curve,
