@@ -69,9 +69,9 @@ rearm it. Corners shared with another monitor are skipped.
 ## Night Shift
 
 Night Shift warms the display with the CRTC color matrix, layered on top of any
-True Tone white point. Run `astrea-nightshift` in the session; it reads
-`${XDG_CONFIG_HOME:-$HOME/.config}/AstreaOS/typhon/night-shift.json` every 15 s,
-so edits apply live:
+True Tone white point. Run `astrea-nightshift` in the session. It watches
+`${XDG_CONFIG_HOME:-$HOME/.config}/AstreaOS/typhon/night-shift.json`, so edits
+apply immediately:
 
 ```json
 {
@@ -87,7 +87,9 @@ so edits apply live:
 `schedule` is `sunset_sunrise` (needs `latitude` and `longitude`), `custom`
 (`"from": "22:00"`, `"to": "07:00"`) or `always`. `kelvin` is the warmest
 temperature (1900-6500). The display fades in after the start and out after the
-end over `transition_minutes`. The daemon turns Night Shift off when it exits.
+end over `transition_minutes`. The daemon does not poll: it sleeps until the
+next start, end or fade step (a fade updates every 20 s), a config edit, or a
+compositor restart, and it turns Night Shift off when it exits.
 
 Drive it by hand with `astreactl nightshift get|off|set kelvin=K`; the daemon
 overrides manual values at its next change.

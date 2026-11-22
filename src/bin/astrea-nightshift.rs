@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use oblivion_one::astreactl::{client, discovery};
 
-const TICK: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const NEUTRAL_KELVIN: f64 = 6500.0;
 /// Kelvin steps smaller than this are not worth a frame.
@@ -164,22 +163,16 @@ fn kelvin_for(strength: f64, warmest: f64) -> f64 {
     (kelvin / KELVIN_STEP).round() * KELVIN_STEP
 }
 
-/// Target kelvin for the current instant, or `None` when Night Shift is off.
-fn target(config: &Config, time: &LocalTime) -> Result<Option<f64>, String> {
-    if !config.enabled {
-        return Ok(None);
-    }
-    if !(1900.0..=6500.0).contains(&config.kelvin) {
-        return Err("kelvin must be between 1900 and 6500".to_string());
-    }
-    let level = match config.schedule {
-        Schedule::Always => 1.0,
+/// The nightly window as local `(start, end)` minutes; `None` means always on.
+fn window(config: &Config, time: &LocalTime) -> Result<Option<(f64, f64)>, String> {
+    match config.schedule {
+        Schedule::Always => Ok(None),
         Schedule::Custom => {
             let (Some(from), Some(to)) = (parse_clock(&config.from), parse_clock(&config.to))
             else {
                 return Err("from/to must be HH:MM".to_string());
             };
-            strength(time.minute_of_day, from, to, config.transition_minutes)
+            Ok(Some((from, to)))
         }
         Schedule::SunsetSunrise => {
             let (Some(latitude), Some(longitude)) = (config.latitude, config.longitude) else {
@@ -193,10 +186,52 @@ fn target(config: &Config, time: &LocalTime) -> Result<Option<f64>, String> {
             ) else {
                 return Err("no sunrise or sunset today at this latitude".to_string());
             };
-            strength(time.minute_of_day, sunset, sunrise, config.transition_minutes)
+            Ok(Some((sunset, sunrise)))
         }
+    }
+}
+
+/// Target kelvin for the current instant, or `None` when Night Shift is off.
+fn target(config: &Config, time: &LocalTime) -> Result<Option<f64>, String> {
+    if !config.enabled {
+        return Ok(None);
+    }
+    if !(1900.0..=6500.0).contains(&config.kelvin) {
+        return Err("kelvin must be between 1900 and 6500".to_string());
+    }
+    let level = match window(config, time)? {
+        None => 1.0,
+        Some((start, end)) => strength(time.minute_of_day, start, end, config.transition_minutes),
     };
     Ok((level > 0.0).then(|| kelvin_for(level, config.kelvin)))
+}
+
+/// Step between updates while fading; the target only moves in `KELVIN_STEP`
+/// increments, so most steps send nothing.
+const RAMP_STEP: Duration = Duration::from_secs(20);
+
+/// How long until the target can next change, or `None` when only a config
+/// change can alter it (disabled, always on, or an unusable schedule).
+fn next_change(config: &Config, time: &LocalTime) -> Option<Duration> {
+    if !config.enabled {
+        return None;
+    }
+    let (start, end) = window(config, time).ok()??;
+    let transition = config.transition_minutes.max(1.0);
+    let since_start = (time.minute_of_day - start).rem_euclid(1440.0);
+    let night = (end - start).rem_euclid(1440.0);
+    let minutes = if since_start < night {
+        if since_start < transition {
+            return Some(RAMP_STEP);
+        }
+        night - since_start
+    } else if since_start - night < transition {
+        return Some(RAMP_STEP);
+    } else {
+        1440.0 - since_start
+    };
+    // A second of margin so the wake lands inside the new interval.
+    Some(Duration::from_secs_f64(minutes * 60.0 + 1.0))
 }
 
 fn send(socket: &std::path::Path, target: Option<f64>) -> Result<(), String> {
@@ -213,18 +248,93 @@ extern "C" fn request_stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
-fn sleep_until_stopped(duration: Duration) {
-    let step = Duration::from_millis(250);
-    let mut remaining = duration;
-    while !STOP.load(Ordering::Relaxed) && !remaining.is_zero() {
-        let slice = remaining.min(step);
-        std::thread::sleep(slice);
-        remaining -= slice;
+/// Sleeps until a deadline or a file event; never wakes otherwise.
+struct Waiter {
+    inotify: libc::c_int,
+    timer: libc::c_int,
+}
+
+impl Waiter {
+    fn new() -> Option<Self> {
+        // SAFETY: plain syscalls; the descriptors are checked and owned by the
+        // process for its whole lifetime.
+        unsafe {
+            let inotify = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
+            let timer = libc::timerfd_create(
+                libc::CLOCK_REALTIME,
+                libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
+            );
+            (inotify >= 0 && timer >= 0).then_some(Self { inotify, timer })
+        }
+    }
+
+    /// Watch a directory; returns the watch descriptor.
+    fn watch(&self, directory: &std::path::Path, mask: u32) -> Option<i32> {
+        let path = std::ffi::CString::new(
+            std::os::unix::ffi::OsStrExt::as_bytes(directory.as_os_str()).to_vec(),
+        )
+        .ok()?;
+        // SAFETY: `path` is a valid NUL-terminated string for the call.
+        let wd = unsafe { libc::inotify_add_watch(self.inotify, path.as_ptr(), mask) };
+        (wd >= 0).then_some(wd)
+    }
+
+    fn arm(&self, after: Option<Duration>) {
+        // An absolute realtime deadline survives suspend (it fires on resume)
+        // and TFD_TIMER_CANCEL_ON_SET wakes us when the clock or zone changes.
+        // SAFETY: `spec` and `now` are valid for the calls.
+        unsafe {
+            let mut spec: libc::itimerspec = std::mem::zeroed();
+            if let Some(after) = after {
+                let mut now: libc::timespec = std::mem::zeroed();
+                libc::clock_gettime(libc::CLOCK_REALTIME, &mut now);
+                let total_ns = now.tv_nsec as u128 + u128::from(after.subsec_nanos());
+                spec.it_value.tv_sec = now.tv_sec
+                    + after.as_secs() as libc::time_t
+                    + (total_ns / 1_000_000_000) as libc::time_t;
+                spec.it_value.tv_nsec = (total_ns % 1_000_000_000) as _;
+            }
+            libc::timerfd_settime(
+                self.timer,
+                libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET,
+                &spec,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    /// Block until the timer fires or a watched directory changes. Returns the
+    /// watch descriptors that saw events.
+    fn wait(&self) -> Vec<i32> {
+        let mut fds = [
+            libc::pollfd { fd: self.inotify, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: self.timer, events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: `fds` is a valid array of two pollfd for the call.
+        unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        let mut buffer = [0u8; 4096];
+        // SAFETY: reads into a local buffer of the stated length.
+        unsafe { libc::read(self.timer, buffer.as_mut_ptr().cast(), 8) };
+        let mut seen = Vec::new();
+        loop {
+            // SAFETY: as above.
+            let read = unsafe { libc::read(self.inotify, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if read <= 0 {
+                return seen;
+            }
+            let (mut offset, read) = (0usize, read as usize);
+            while offset + 16 <= read {
+                let wd = i32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap());
+                let len = u32::from_ne_bytes(buffer[offset + 12..offset + 16].try_into().unwrap());
+                seen.push(wd);
+                offset += 16 + len as usize;
+            }
+        }
     }
 }
 
-/// Hold an exclusive lock for the process lifetime so Settings can start the
-/// daemon whenever Night Shift is enabled without ever running two.
+/// Acquire an exclusive lock for the process lifetime so Settings can start
+/// the daemon whenever Night Shift is enabled without ever running two.
 fn acquire_instance_lock() -> Option<std::fs::File> {
     use std::os::fd::AsRawFd;
     let dir = std::env::var_os("XDG_RUNTIME_DIR")
@@ -241,40 +351,71 @@ fn acquire_instance_lock() -> Option<std::fs::File> {
     (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(file)
 }
 
+/// Retry delay while the compositor or the config is unusable.
+const RETRY: Duration = Duration::from_secs(30);
+
 fn main() {
     let Some(_instance_lock) = acquire_instance_lock() else {
         return;
     };
-    // SAFETY: the handler only stores to an atomic.
+    let Some(waiter) = Waiter::new() else {
+        eprintln!("astrea-nightshift: inotify/timerfd unavailable");
+        return;
+    };
+    // SAFETY: the handler only stores to an atomic; without SA_RESTART it
+    // interrupts `poll` so shutdown is prompt.
     unsafe {
-        libc::signal(libc::SIGTERM, request_stop as extern "C" fn(libc::c_int) as usize);
-        libc::signal(libc::SIGINT, request_stop as extern "C" fn(libc::c_int) as usize);
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = request_stop as extern "C" fn(libc::c_int) as usize;
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
     }
-    // What the compositor was last told; `None` forces the first send.
+    let watch_flags = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE;
+    // Config edits wake us; the directory is watched because the file is
+    // replaced atomically.
+    if let Some(dir) = config_path().and_then(|path| path.parent().map(std::path::Path::to_path_buf)) {
+        let _ = std::fs::create_dir_all(&dir);
+        waiter.watch(&dir, watch_flags);
+    }
+    // What the compositor was last told; `None` forces the next send.
     let mut sent: Option<Option<f64>> = None;
+    let mut socket_wd: Option<i32> = None;
     let mut last_error = String::new();
     while !STOP.load(Ordering::Relaxed) {
-        let outcome = load_config()
-            .and_then(|config| target(&config, &local_time()))
+        let config = load_config();
+        let time = local_time();
+        let mut wait = config.as_ref().ok().and_then(|config| next_change(config, &time));
+        let outcome = config
+            .and_then(|config| target(&config, &time))
             .and_then(|wanted| {
-                if sent == Some(wanted) {
-                    return Ok(());
-                }
                 let socket = discovery::discover_socket(None, None)
                     .map_err(|error| error.to_string())?;
-                send(&socket, wanted)?;
-                sent = Some(wanted);
+                // A restarted compositor recreates its socket: watch for that.
+                if socket_wd.is_none() {
+                    socket_wd = socket
+                        .parent()
+                        .and_then(|dir| waiter.watch(dir, libc::IN_CREATE | libc::IN_MOVED_TO));
+                }
+                if sent != Some(wanted) {
+                    send(&socket, wanted)?;
+                    sent = Some(wanted);
+                }
                 Ok(())
             });
         match outcome {
             Ok(()) => last_error.clear(),
-            Err(error) if error != last_error => {
-                eprintln!("astrea-nightshift: {error}");
-                last_error = error;
+            Err(error) => {
+                wait = Some(RETRY);
+                if error != last_error {
+                    eprintln!("astrea-nightshift: {error}");
+                    last_error = error;
+                }
             }
-            Err(_) => {}
         }
-        sleep_until_stopped(TICK);
+        waiter.arm(wait);
+        if waiter.wait().contains(&socket_wd.unwrap_or(-1)) {
+            sent = None;
+        }
     }
     if let Ok(socket) = discovery::discover_socket(None, None) {
         let _ = send(&socket, None);
@@ -295,6 +436,32 @@ mod tests {
         assert_eq!(strength(3.0 * 60.0, start, end, 30.0), 1.0);
         assert!((strength(7.0 * 60.0 + 15.0, start, end, 30.0) - 0.5).abs() < 1e-9);
         assert_eq!(strength(12.0 * 60.0, start, end, 30.0), 0.0);
+    }
+
+    #[test]
+    fn sleeps_until_the_next_boundary_and_steps_only_while_fading() {
+        let config = Config {
+            enabled: true,
+            schedule: Schedule::Custom,
+            from: "22:00".to_string(),
+            to: "07:00".to_string(),
+            ..Config::default()
+        };
+        let at = |hour: f64| LocalTime { minute_of_day: hour * 60.0, day_of_year: 1, utc_offset_minutes: 0.0 };
+        // Midday: sleep until 22:00 (10 h), not a polling interval.
+        let day = next_change(&config, &at(12.0)).unwrap();
+        assert!((day.as_secs_f64() - 10.0 * 3600.0 - 1.0).abs() < 1.0);
+        // Mid fade-in: step.
+        assert_eq!(next_change(&config, &at(22.25)), Some(RAMP_STEP));
+        // Deep night: sleep until 07:00.
+        let night = next_change(&config, &at(1.0)).unwrap();
+        assert!((night.as_secs_f64() - 6.0 * 3600.0 - 1.0).abs() < 1.0);
+        // Fade-out after 07:00.
+        assert_eq!(next_change(&config, &at(7.1)), Some(RAMP_STEP));
+        // Disabled or always on: only a config change matters.
+        assert_eq!(next_change(&Config::default(), &at(12.0)), None);
+        let always = Config { enabled: true, schedule: Schedule::Always, ..Config::default() };
+        assert_eq!(next_change(&always, &at(12.0)), None);
     }
 
     #[test]
