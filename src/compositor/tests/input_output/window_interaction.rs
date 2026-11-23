@@ -361,6 +361,18 @@ fn overlapping_server_decoration_does_not_focus_window_underneath() {
     let _ = decoration_b;
 }
 
+/// Lets the WindowOpen geometry and fade finish, so a later maximize is
+/// judged on its own instead of as part of the open.
+fn settle_window_open_presentation(commands: &Sender<ServerCommand>) {
+    commands
+        .send(ServerCommand::PublishFocusedPresentationAfter {
+            frame_id: 1,
+            elapsed_nanos: 2_000_000_000,
+        })
+        .unwrap();
+    wait_for_server_commands(commands);
+}
+
 #[test]
 fn titlebar_drag_interrupts_scaled_presentation_without_baking_scaled_size() {
     let socket_name = unique_socket_name();
@@ -383,6 +395,7 @@ fn titlebar_drag_interrupts_scaled_presentation_without_baking_scaled_size() {
         .expect("decorated root should be renderable")
         .surface_id;
 
+    settle_window_open_presentation(&commands);
     commands.send(ServerCommand::ToggleMaximizeFocused).unwrap();
     wait_for_server_commands(&commands);
     commands
@@ -543,6 +556,7 @@ fn maximized_titlebar_move_restores_normal_window_under_pointer() {
         300,
         200,
     );
+    settle_window_open_presentation(&commands);
     commands.send(ServerCommand::ToggleMaximizeFocused).unwrap();
     wait_for_server_commands(&commands);
     assert_eq!(
@@ -661,6 +675,7 @@ fn implicit_size_maximized_titlebar_move_keeps_a_stable_pointer_anchor() {
         300,
         200,
     );
+    settle_window_open_presentation(&commands);
     commands.send(ServerCommand::ToggleMaximizeFocused).unwrap();
     wait_for_server_commands(&commands);
     queue.roundtrip(&mut client_state).unwrap();

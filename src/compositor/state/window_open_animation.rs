@@ -7,8 +7,14 @@ use crate::presentation_animation::{
 };
 use std::time::Duration;
 
-const WINDOW_OPEN_SCALE_FACTOR: f64 = 0.94;
-const WINDOW_OPEN_BASE_DURATION: Duration = Duration::from_millis(180);
+/// KWin's Scale starts at 0.8; 0.86 keeps the same sense of the window
+/// arriving from depth without the exaggerated bounce of a big jump.
+const WINDOW_OPEN_SCALE_FACTOR: f64 = 0.86;
+/// Geometry settles on a long exponential tail (KWin: 200 ms OutCubic).
+const WINDOW_OPEN_BASE_DURATION: Duration = Duration::from_millis(240);
+/// The fade finishes well before the growth does, so the window is already
+/// solid while it eases into place instead of reading as a translucent ghost.
+const WINDOW_OPEN_FADE_DURATION: Duration = Duration::from_millis(150);
 /// KWin Glide's default duration.
 pub(super) const GLIDE_DURATION: Duration = Duration::from_millis(160);
 /// KWin Glide's InOpacity: windows start at 40% of their opacity.
@@ -208,7 +214,7 @@ pub(super) fn window_open_animation_plan(
     }
     let curve = || {
         scale_curve(
-            AnimationCurve::easing(WINDOW_OPEN_BASE_DURATION, EasingCurve::EaseOutCubic),
+            AnimationCurve::easing(WINDOW_OPEN_BASE_DURATION, EasingCurve::EaseOutExpo),
             speed,
         )
     };
@@ -230,7 +236,14 @@ pub(super) fn window_open_animation_plan(
         });
     }
     let opacity = match effect {
-        AnimationEffect::WindowScale => None,
+        AnimationEffect::WindowScale => Some(WindowOpenOpacityAnimationPlan {
+            start: PresentationOpacity::TRANSPARENT,
+            target: canonical_opacity,
+            curve: scale_curve(
+                AnimationCurve::easing(WINDOW_OPEN_FADE_DURATION, EasingCurve::EaseOutCubic),
+                speed,
+            ),
+        }),
         _ => return None,
     };
 
@@ -358,11 +371,23 @@ impl CompositorState {
     ) {
         if presentation != ModeTransitionPresentation::Unpresented
             || !window_open_was_active
-            || self.window_open_presentation_active(root_surface_id)
+            || self
+                .window_open_presentation_activity(root_surface_id)
+                .geometry_exact
         {
             return;
         }
 
+        // The mode transition took over Geometry. The fade it left behind
+        // would collide with the restarted open, so restart both together.
+        if let Some(member) = self
+            .window_open_presentation_ownership
+            .get(&root_surface_id)
+            .and_then(|ownership| ownership.opacity)
+        {
+            self.presentation_animator
+                .cancel_presentation_member_exact(member);
+        }
         self.begin_window_open_animation_after_surface_tree_publication(root_surface_id);
     }
 
@@ -382,10 +407,17 @@ impl CompositorState {
             return;
         }
 
-        if let Some(member) = self
+        // Restart the whole open: the fade is still at its first frame while
+        // the window is unpresented, so replacing it alongside the geometry
+        // avoids a mixed commit that collides with the surviving fade track.
+        let ownership = self
             .window_open_presentation_ownership
             .get(&root_surface_id)
-            .and_then(|ownership| ownership.geometry)
+            .copied();
+        for member in ownership
+            .into_iter()
+            .flat_map(|ownership| [ownership.geometry, ownership.opacity])
+            .flatten()
         {
             self.presentation_animator
                 .cancel_presentation_member_exact(member);

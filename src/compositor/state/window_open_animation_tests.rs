@@ -79,15 +79,32 @@ pub(super) fn set_window_open_preset_with_maximized_policy(
 }
 
 #[test]
-fn scale_plan_is_centered_at_ninety_four_percent_without_an_opacity_transition() {
+fn scale_plan_is_centered_at_eighty_six_percent_and_fades_in_ahead_of_the_growth() {
     let target = rect(100.0, 200.0, 500.0, 400.0);
     let opacity = PresentationOpacity::new(0.37).expect("canonical opacity");
     let plan = window_open_animation_plan(AnimationEffect::WindowScale, target, opacity, 1.0, None)
         .expect("scale plan");
 
-    assert_eq!(plan.geometry_start, rect(115.0, 212.0, 470.0, 376.0));
+    assert_eq!(plan.geometry_start, rect(135.0, 228.0, 430.0, 344.0));
     assert_eq!(plan.geometry_target, target);
-    assert!(plan.opacity.is_none());
+    let fade = plan.opacity.expect("scale fades in");
+    assert_eq!(fade.start, PresentationOpacity::TRANSPARENT);
+    assert_eq!(fade.target, opacity);
+    // The fade finishes before the growth does.
+    let (
+        AnimationCurve::Easing {
+            duration: fade_duration,
+            ..
+        },
+        AnimationCurve::Easing {
+            duration: growth_duration,
+            ..
+        },
+    ) = (fade.curve, plan.geometry_curve)
+    else {
+        panic!("scale uses easing curves");
+    };
+    assert!(fade_duration < growth_duration);
 }
 
 #[test]
@@ -115,7 +132,7 @@ fn glide_plan_tilts_in_from_the_top_edge_like_kwin() {
 fn open_plan_uses_ease_out_cubic_and_existing_speed_scaling() {
     let target = rect(10.0, 20.0, 100.0, 80.0);
     let opacity = PresentationOpacity::new(0.6).expect("canonical opacity");
-    for (speed, expected_duration) in [(1.0, 180), (2.0, 90), (0.5, 360)] {
+    for (speed, expected_duration) in [(1.0, 240), (2.0, 120), (0.5, 480)] {
         let scale_plan =
             window_open_animation_plan(AnimationEffect::WindowScale, target, opacity, speed, None)
                 .expect("scale plan");
@@ -123,7 +140,7 @@ fn open_plan_uses_ease_out_cubic_and_existing_speed_scaling() {
             scale_plan.geometry_curve,
             AnimationCurve::Easing {
                 duration,
-                curve: EasingCurve::EaseOutCubic,
+                curve: EasingCurve::EaseOutExpo,
             } if duration == Duration::from_millis(expected_duration)
         ));
 
@@ -152,7 +169,7 @@ fn open_plan_uses_ease_out_cubic_and_existing_speed_scaling() {
 }
 
 #[test]
-fn window_scale_commits_geometry_only_and_preserves_canonical_translucency() {
+fn window_scale_fades_up_to_the_canonical_translucency() {
     let (mut state, window_id, root_surface_id) = mapped_test_window();
     set_window_open_preset_with_maximized_policy(&mut state, AnimationPreset::Astrea, false);
     let target_opacity = PresentationOpacity::new(0.42).expect("canonical opacity");
@@ -182,12 +199,12 @@ fn window_scale_commits_geometry_only_and_preserves_canonical_translucency() {
             .presentation_animator
             .has_geometry_track(scene_node_id)
     );
-    assert!(!state.presentation_animator.has_opacity_track(scene_node_id));
+    assert!(state.presentation_animator.has_opacity_track(scene_node_id));
     assert_eq!(
         state
             .presentation_animator
             .opacity_track_transaction(scene_node_id),
-        None
+        state.presentation_animator.track_transaction(scene_node_id)
     );
     let started_at = state
         .presentation_animator
@@ -197,7 +214,7 @@ fn window_scale_commits_geometry_only_and_preserves_canonical_translucency() {
         state
             .presentation_scene_sample_at(started_at)
             .opacity_for_scene_node(scene_node_id),
-        target_opacity
+        PresentationOpacity::TRANSPARENT
     );
     assert_eq!(
         state
@@ -220,7 +237,7 @@ fn window_scale_commits_geometry_only_and_preserves_canonical_translucency() {
 }
 
 #[test]
-fn window_scale_preserves_existing_geometry_owner_without_adding_a_transaction() {
+fn window_scale_with_existing_geometry_owner_adds_only_its_opacity_track() {
     let (mut state, window_id, root_surface_id) = mapped_test_window();
     set_window_open_preset(&mut state, AnimationPreset::Astrea);
     let scene_node_id = state
@@ -255,20 +272,20 @@ fn window_scale_preserves_existing_geometry_owner_without_adding_a_transaction()
         .track_transaction(scene_node_id)
         .expect("geometry transaction");
 
-    assert!(!state.maybe_begin_window_open_animation(root_surface_id));
+    assert!(state.maybe_begin_window_open_animation(root_surface_id));
 
     assert_eq!(
         state.presentation_animator.track_transaction(scene_node_id),
         Some(geometry_transaction)
     );
-    assert!(!state.presentation_animator.has_opacity_track(scene_node_id));
-    assert_eq!(
+    assert!(state.presentation_animator.has_opacity_track(scene_node_id));
+    assert_ne!(
         state
             .presentation_animator
             .opacity_track_transaction(scene_node_id),
-        None
+        Some(geometry_transaction)
     );
-    assert_eq!(state.presentation_animator.transaction_count(), 1);
+    assert_eq!(state.presentation_animator.transaction_count(), 2);
     assert_eq!(
         state
             .presentation_animator
@@ -440,13 +457,7 @@ fn removing_a_window_during_window_scale_cancels_geometry_ownership() {
             .presentation_animator
             .has_geometry_track(scene_node_id)
     );
-    assert!(!state.presentation_animator.has_opacity_track(scene_node_id));
-    assert_eq!(
-        state
-            .presentation_animator
-            .opacity_track_transaction(scene_node_id),
-        None
-    );
+    assert!(state.presentation_animator.has_opacity_track(scene_node_id));
 
     state
         .remove_desktop_window(window_id)

@@ -2688,7 +2688,7 @@ fn successful_minimize_lamp_cancels_window_scale_geometry_track() {
             .presentation_animator
             .has_geometry_track(scene_node_id)
     );
-    assert!(!state.presentation_animator.has_opacity_track(scene_node_id));
+    assert!(state.presentation_animator.has_opacity_track(scene_node_id));
 
     state.begin_lifecycle_minimize(
         window_id,
@@ -3001,7 +3001,7 @@ fn failed_minimize_lamp_install_leaves_window_scale_geometry_active() {
         state
             .presentation_animator
             .opacity_track_transaction(scene_node_id),
-        None
+        Some(geometry_transaction)
     );
     state.window_lifecycle_animator.fail_next_start_for_test();
 
@@ -3024,7 +3024,7 @@ fn failed_minimize_lamp_install_leaves_window_scale_geometry_active() {
             .presentation_animator
             .has_geometry_track(scene_node_id)
     );
-    assert!(!state.presentation_animator.has_opacity_track(scene_node_id));
+    assert!(state.presentation_animator.has_opacity_track(scene_node_id));
     assert_eq!(state.presentation_animator.transaction_count(), 1);
     assert_eq!(state.window_lifecycle_animator.active_count(), 0);
     assert_eq!(

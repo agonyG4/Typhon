@@ -689,12 +689,17 @@ fn assert_unpresented_xdg_mode_admission_uses_window_open(
             .has_geometry_track(scene_node_id),
         should_animate
     );
-    assert!(!state.presentation_animator.has_opacity_track(scene_node_id));
+    assert_eq!(
+        state.presentation_animator.has_opacity_track(scene_node_id),
+        should_animate
+    );
     assert_eq!(
         state
             .presentation_animator
             .opacity_track_transaction(scene_node_id),
-        None
+        should_animate
+            .then(|| state.presentation_animator.track_transaction(scene_node_id))
+            .flatten()
     );
     assert_eq!(
         state.presentation_animator.transaction_count(),
@@ -782,7 +787,7 @@ fn unpresented_xdg_mode_change_retargets_active_window_open_geometry() {
         state
             .presentation_animator
             .opacity_track_transaction(scene_node_id),
-        None
+        Some(open_transaction)
     );
     assert!(state.presented_window_geometry(surface_id).is_none());
 
@@ -793,17 +798,18 @@ fn unpresented_xdg_mode_change_retargets_active_window_open_geometry() {
             .presentation_animator
             .has_geometry_track(scene_node_id)
     );
-    assert!(!state.presentation_animator.has_opacity_track(scene_node_id));
+    assert!(state.presentation_animator.has_opacity_track(scene_node_id));
     let retargeted_transaction = state
         .presentation_animator
         .track_transaction(scene_node_id)
         .expect("retargeted WindowOpen geometry transaction");
     assert_ne!(retargeted_transaction, open_transaction);
+    // The open restarts as a whole, fade included.
     assert_eq!(
         state
             .presentation_animator
             .opacity_track_transaction(scene_node_id),
-        None
+        Some(retargeted_transaction)
     );
     assert_eq!(
         state
@@ -1299,6 +1305,42 @@ fn maximized_window_open_policy_on_keeps_presented_late_maximize_animation() {
     );
 }
 
+/// Acknowledges the WindowOpen opacity member as presented at its settled
+/// value, the way the renderer does once the fade has finished.
+fn ack_settled_window_open_opacity(fixture: &mut XdgWindowOpenFixture) {
+    let property = crate::presentation_animation::PresentationPropertyKind::Opacity;
+    let member = fixture
+        .state
+        .presentation_animator
+        .active_transaction_member(fixture.scene_node_id, property)
+        .expect("WindowOpen Opacity member");
+    let (settled, _, _) = fixture
+        .state
+        .presentation_animator
+        .sample_opacity_for_scene_node(fixture.scene_node_id, AnimationTime::from_nanos(u64::MAX))
+        .expect("settled WindowOpen opacity");
+    let output_id = fixture
+        .state
+        .ensure_native_output_id()
+        .expect("test output identity");
+    assert!(
+        fixture
+            .state
+            .presentation_animator
+            .acknowledge_presented_opacity(
+                output_id,
+                crate::presentation_animation::PresentedOpacityAck {
+                    output_id,
+                    scene_node_id: fixture.scene_node_id,
+                    property,
+                    transaction_id: member.transaction_id(),
+                    revision_id: member.revision_id(),
+                    presented_opacity: settled,
+                },
+            )
+    );
+}
+
 #[test]
 fn physically_acked_window_scale_is_settled_before_later_maximize() {
     let mut fixture = XdgWindowOpenFixture::new(3_505, AnimationPreset::Astrea, false, None);
@@ -1379,6 +1421,13 @@ fn physically_acked_window_scale_is_settled_before_later_maximize() {
             ),
         None
     );
+    assert!(
+        fixture
+            .state
+            .window_open_presentation_active(fixture.surface_id),
+        "the fade is still owned until its own presentation is acknowledged"
+    );
+    ack_settled_window_open_opacity(&mut fixture);
     assert!(
         !fixture
             .state
@@ -1562,6 +1611,7 @@ fn unrelated_geometry_track_is_not_window_open_ownership() {
 fn stale_superseded_window_scale_member_does_not_suppress_late_maximize() {
     let mut fixture = XdgWindowOpenFixture::new(3_508, AnimationPreset::Astrea, false, None);
     let (open_geometry, _) = fixture.start_and_physically_present_intermediate_geometry();
+    ack_settled_window_open_opacity(&mut fixture);
     let target = fixture
         .state
         .current_presentation_rect_for_root(fixture.surface_id)
@@ -1843,13 +1893,7 @@ fn unpresented_xdg_maximized_then_fullscreen_opens_on_fullscreen_geometry() {
             .presentation_animator
             .has_geometry_track(scene_node_id)
     );
-    assert!(!state.presentation_animator.has_opacity_track(scene_node_id));
-    assert_eq!(
-        state
-            .presentation_animator
-            .opacity_track_transaction(scene_node_id),
-        None
-    );
+    assert!(state.presentation_animator.has_opacity_track(scene_node_id));
     assert_eq!(
         state
             .presentation_animator
@@ -5957,10 +6001,10 @@ fn window_scale_above_maximized_xdg_window_starts_at_canonical_opacity() {
         .presentation_rect_for_geometry(FLOATING_ROOT, floating_geometry)
         .expect("floating presentation target");
     let floating_start = PresentationRect::new(
-        floating_target.x() + floating_target.width() * 0.03,
-        floating_target.y() + floating_target.height() * 0.03,
-        floating_target.width() * 0.94,
-        floating_target.height() * 0.94,
+        floating_target.x() + floating_target.width() * 0.07,
+        floating_target.y() + floating_target.height() * 0.07,
+        floating_target.width() * 0.86,
+        floating_target.height() * 0.86,
     )
     .expect("centered WindowScale start rectangle");
     let assert_rect_near = |actual: PresentationRect, expected: PresentationRect| {
@@ -5995,23 +6039,23 @@ fn window_scale_above_maximized_xdg_window_starts_at_canonical_opacity() {
     );
     assert_eq!(
         first_presentation.opacity_for_scene_node(floating_scene_node),
-        PresentationOpacity::OPAQUE
+        PresentationOpacity::TRANSPARENT
     );
     assert_eq!(
         first_presentation.opacity_for_scene_node(maximized_scene_node),
         PresentationOpacity::OPAQUE
     );
     assert!(
-        !state
-            .presentation_animator
-            .has_opacity_track(floating_scene_node),
-        "WindowScale must not install an opacity transition"
-    );
-    assert!(
         state
             .presentation_animator
-            .sample_opacity_for_scene_node(floating_scene_node, AnimationTime::from_nanos(0),)
-            .is_none()
+            .has_opacity_track(floating_scene_node),
+        "WindowScale fades the window in"
+    );
+    assert!(
+        !state
+            .presentation_animator
+            .has_opacity_track(maximized_scene_node),
+        "the maximized window stays out of the open animation"
     );
     assert_eq!(
         state

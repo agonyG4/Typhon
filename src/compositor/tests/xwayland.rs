@@ -52,18 +52,11 @@ fn assert_window_open_ownership(
     let opacity_transaction = state
         .presentation_animator
         .opacity_track_transaction(scene_node_id);
-    match effect {
-        crate::animation_control::AnimationEffect::WindowScale => assert!(
-            opacity_transaction.is_none(),
-            "WindowScale owns Geometry only"
-        ),
-        crate::animation_control::AnimationEffect::WindowGlide => assert_eq!(
-            opacity_transaction,
-            Some(geometry_transaction),
-            "WindowGlide Geometry and Opacity belong to one open transaction"
-        ),
-        _ => unreachable!("effect was checked above"),
-    }
+    assert_eq!(
+        opacity_transaction,
+        Some(geometry_transaction),
+        "{effect:?} Geometry and Opacity belong to one open transaction"
+    );
 
     let activity = state.window_open_presentation_activity(root_surface_id);
     assert!(
@@ -83,10 +76,9 @@ fn assert_window_open_ownership(
             crate::presentation_animation::PresentationPropertyKind::Geometry,
         )
     );
-    assert_eq!(
+    assert!(
         activity.opacity_exact,
-        effect == crate::animation_control::AnimationEffect::WindowGlide,
-        "WindowOpen Opacity ownership follows the effective effect"
+        "WindowOpen owns the exact Opacity member"
     );
     effect
 }
@@ -1930,9 +1922,8 @@ fn xwayland_attachment_replacement_preserves_frame_and_keyboard_focus() {
     );
     assert_eq!(
         open_opacity_transaction,
-        (open_effect == crate::animation_control::AnimationEffect::WindowGlide)
-            .then_some(open_geometry_transaction),
-        "initial opacity ownership follows the effective WindowOpen effect"
+        Some(open_geometry_transaction),
+        "{open_effect:?} fades in on the open transaction"
     );
     assert_eq!(
         fixture
@@ -3279,10 +3270,10 @@ fn x11_window_ready_initial_focus_activates_normal_toplevel() {
     let expected_start = match open_effect {
         crate::animation_control::AnimationEffect::WindowScale => {
             crate::presentation_animation::PresentationRect::new(
-                target.x() + target.width() * 0.03,
-                target.y() + target.height() * 0.03,
-                target.width() * 0.94,
-                target.height() * 0.94,
+                target.x() + target.width() * 0.07,
+                target.y() + target.height() * 0.07,
+                target.width() * 0.86,
+                target.height() * 0.86,
             )
             .expect("scale start rect from post-admission canonical geometry")
         }

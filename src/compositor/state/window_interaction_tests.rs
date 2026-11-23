@@ -406,7 +406,7 @@ fn unknown_restore_finalizes_only_after_the_surface_tree_publication_boundary() 
         state
             .presentation_animator
             .opacity_track_transaction(scene_node_id),
-        None
+        Some(open_transaction)
     );
     state
         .toplevel_visual_geometries
@@ -490,7 +490,7 @@ fn unknown_restore_finalizes_only_after_the_surface_tree_publication_boundary() 
             .presentation_animator
             .has_geometry_track(scene_node_id)
     );
-    assert!(!state.presentation_animator.has_opacity_track(scene_node_id));
+    assert!(state.presentation_animator.has_opacity_track(scene_node_id));
     let final_open_transaction = state
         .presentation_animator
         .track_transaction(scene_node_id)
@@ -500,7 +500,7 @@ fn unknown_restore_finalizes_only_after_the_surface_tree_publication_boundary() 
         state
             .presentation_animator
             .opacity_track_transaction(scene_node_id),
-        None
+        Some(final_open_transaction)
     );
     assert_eq!(
         state

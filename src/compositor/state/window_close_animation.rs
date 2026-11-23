@@ -14,8 +14,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-const WINDOW_CLOSE_BASE_DURATION: Duration = Duration::from_millis(200);
-const WINDOW_CLOSE_SCALE_FACTOR: f64 = 0.94;
+const WINDOW_CLOSE_BASE_DURATION: Duration = Duration::from_millis(180);
+/// The mirror of the open: a shallower shrink than the entrance, since a
+/// closing window should leave quickly instead of retreating dramatically.
+const WINDOW_CLOSE_SCALE_FACTOR: f64 = 0.9;
 /// Hyprland's popin with no percentage shrinks to its 5x5 minimum, centered.
 const WINDOW_CLOSE_POPIN_MIN_EXTENT: f64 = 5.0;
 

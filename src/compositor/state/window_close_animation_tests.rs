@@ -10,7 +10,7 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> PresentationRect {
 }
 
 #[test]
-fn scale_close_uses_physical_source_and_centered_ninety_four_percent_target() {
+fn scale_close_uses_physical_source_and_centered_ninety_percent_target() {
     let source = rect(100.0, 200.0, 500.0, 400.0);
     let source_opacity = PresentationOpacity::new(0.37).expect("presented opacity");
     let plan = window_close_animation_plan(
@@ -23,7 +23,7 @@ fn scale_close_uses_physical_source_and_centered_ninety_four_percent_target() {
     .expect("scale close plan");
 
     assert_eq!(plan.geometry_start, source);
-    assert_eq!(plan.geometry_target, rect(115.0, 212.0, 470.0, 376.0));
+    assert_eq!(plan.geometry_target, rect(125.0, 220.0, 450.0, 360.0));
     assert_eq!(plan.opacity_start, source_opacity);
     assert_eq!(plan.opacity_target, PresentationOpacity::TRANSPARENT);
 }
@@ -65,7 +65,7 @@ fn scale_close_separates_motion_from_fade_and_respects_speed_scaling() {
     let source = rect(10.0, 20.0, 100.0, 80.0);
     let opacity = PresentationOpacity::new(0.6).expect("presented opacity");
 
-    for (speed, expected_duration) in [(1.0, 200), (2.0, 100), (0.5, 400)] {
+    for (speed, expected_duration) in [(1.0, 180), (2.0, 90), (0.5, 360)] {
         let plan =
             window_close_animation_plan(AnimationEffect::WindowScale, source, opacity, speed, None)
                 .expect("scale close plan");

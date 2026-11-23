@@ -166,6 +166,17 @@ fn restored_replacement_xwayland_root_moves_and_keeps_current_render_origin() {
         .server
         .state
         .cancel_presentation_geometry_for_root(fixture.popup_surface_id);
+    // The open's fade is a separate track; this test only cares about geometry.
+    let scene_node_id = fixture
+        .server
+        .state
+        .scene_node_id_for_window_group(window_id)
+        .expect("window group node");
+    fixture
+        .server
+        .state
+        .presentation_animator
+        .cancel_opacity(scene_node_id);
 
     let state = &fixture.server.state;
     let window = state
