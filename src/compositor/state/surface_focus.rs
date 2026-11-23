@@ -42,6 +42,20 @@ pub(crate) enum WindowActivationOutcome {
 }
 
 impl CompositorState {
+    pub(in crate::compositor) fn window_id_for_focus_surface(
+        &self,
+        surface_id: u32,
+    ) -> Option<WindowId> {
+        // A popup can take its grab before its first configure installs a
+        // placement. Its role already identifies the owning desktop window.
+        let root = self.root_surface_id_for_surface(surface_id);
+        let owner = self
+            .popup_nodes
+            .get(&root)
+            .map_or(root, |popup| popup.owner_root_id);
+        self.window_id_for_surface(owner)
+    }
+
     pub(in crate::compositor) fn focus_surface(&mut self, surface: wl_surface::WlSurface) {
         self.set_desktop_focus(surface, "focus");
     }
@@ -57,8 +71,7 @@ impl CompositorState {
         if !self.session_lock_allows_input(new_surface_id) {
             return;
         }
-        let new_window_id =
-            self.window_id_for_surface(self.root_surface_id_for_surface(new_surface_id));
+        let new_window_id = self.window_id_for_focus_surface(new_surface_id);
         if new_window_id.is_some_and(|window_id| !self.window_is_visible_in_active_scene(window_id))
         {
             return;
