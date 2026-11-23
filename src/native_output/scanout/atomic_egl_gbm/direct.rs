@@ -385,15 +385,21 @@ impl AtomicEglGbmScanout {
             return detach(&mut self.direct);
         }
         let promoted = candidate.promoted;
-        let (Ok(x), Ok(y), Ok(src_x), Ok(src_y)) = (
-            u32::try_from(promoted.x()),
-            u32::try_from(promoted.y()),
+        let (Ok(src_x), Ok(src_y)) = (
             u32::try_from(promoted.x().saturating_sub(candidate.target.x())),
             u32::try_from(promoted.y().saturating_sub(candidate.target.y())),
         ) else {
             return detach(&mut self.direct);
         };
-        let (width, height) = (promoted.width(), promoted.height());
+        let (x, y, src_x, src_y, width, height) = match align_overlay_crop(
+            overlay_crop_alignment(),
+            (candidate.target.x(), candidate.target.y()),
+            (src_x, src_y),
+            (promoted.width(), promoted.height()),
+        ) {
+            Some(aligned) => aligned,
+            None => return detach(&mut self.direct),
+        };
         let seen = (candidate.surface_id, x, y, width, height);
         if !self.direct.overlay_offer_is_stable(seen) {
             // Still settling at this place: promote once it has held still.
@@ -2062,5 +2068,74 @@ mod tests {
         assert_eq!(counters.first_blocker, Some("import_failed"));
         assert_eq!(counters.last_blocker, Some("test_only_rejected"));
         assert_eq!(counters.blocker_set, (1 << 6) | (1 << 8));
+    }
+}
+
+
+/// Granularity, in pixels, the promoted crop is aligned to. The overlay shows
+/// the window's interior; the primary keeps drawing everything the crop gives
+/// up, so shrinking it is free. `TYPHON_OVERLAY_ALIGN=1` disables alignment.
+fn overlay_crop_alignment() -> u32 {
+    static ALIGN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ALIGN.get_or_init(|| {
+        std::env::var("TYPHON_OVERLAY_ALIGN")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|value| *value >= 1)
+            .unwrap_or(16)
+    })
+}
+
+/// Aligns the buffer-space crop `(src_x, src_y, width, height)` inward to
+/// multiples of `align` and returns it with its output-space origin:
+/// `(x, y, src_x, src_y, width, height)`. `None` when nothing is left.
+fn align_overlay_crop(
+    align: u32,
+    target_origin: (i32, i32),
+    (src_x, src_y): (u32, u32),
+    (width, height): (u32, u32),
+) -> Option<(u32, u32, u32, u32, u32, u32)> {
+    let align = align.max(1);
+    let up = |value: u32| value.div_ceil(align) * align;
+    let down = |value: u32| value / align * align;
+    let left = up(src_x);
+    let top = up(src_y);
+    let right = down(src_x.checked_add(width)?);
+    let bottom = down(src_y.checked_add(height)?);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let x = u32::try_from(i64::from(target_origin.0) + i64::from(left)).ok()?;
+    let y = u32::try_from(i64::from(target_origin.1) + i64::from(top)).ok()?;
+    Some((x, y, left, top, right - left, bottom - top))
+}
+
+#[cfg(test)]
+mod overlay_crop_alignment_tests {
+    use super::align_overlay_crop;
+
+    #[test]
+    fn the_crop_shrinks_inward_to_the_alignment() {
+        // 773x685 buffer at 1041,158, interior inset 12 px: src 12,12 size 749x661.
+        let (x, y, sx, sy, w, h) =
+            align_overlay_crop(16, (1041, 158), (12, 12), (749, 661)).unwrap();
+        assert_eq!((sx, sy), (16, 16));
+        assert_eq!((x, y), (1057, 174));
+        assert_eq!((w % 16, h % 16), (0, 0));
+        // Stays inside the original crop.
+        assert!(sx >= 12 && sy >= 12 && sx + w <= 12 + 749 && sy + h <= 12 + 661);
+    }
+
+    #[test]
+    fn an_alignment_of_one_changes_nothing() {
+        assert_eq!(
+            align_overlay_crop(1, (10, 20), (3, 5), (7, 9)),
+            Some((13, 25, 3, 5, 7, 9))
+        );
+    }
+
+    #[test]
+    fn a_crop_smaller_than_the_alignment_is_dropped() {
+        assert_eq!(align_overlay_crop(16, (0, 0), (1, 1), (20, 20)), None);
     }
 }
