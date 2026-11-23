@@ -751,10 +751,16 @@ fn gles_lamp_fallback_does_not_mark_the_higher_squash_owner() {
 fn lamp_window_frame_covers_ssd_titlebar_and_csd_geometry() {
     let rect = |x, y, w, h| PresentationRect::new(x, y, w, h).expect("rect");
     // SSD: titlebar of 30 px above a full-width client.
-    let ssd = lamp_window_frame_uv(rect(100.0, 70.0, 800.0, 630.0), rect(100.0, 100.0, 800.0, 600.0));
+    let ssd = lamp_window_frame_uv(
+        rect(100.0, 70.0, 800.0, 630.0),
+        rect(100.0, 100.0, 800.0, 600.0),
+    );
     assert_eq!(ssd, [0.0, 0.0, 1.0, 1.0]);
     // CSD: 20 px shadow margins around the window geometry.
-    let csd = lamp_window_frame_uv(rect(80.0, 80.0, 840.0, 640.0), rect(100.0, 100.0, 800.0, 600.0));
+    let csd = lamp_window_frame_uv(
+        rect(80.0, 80.0, 840.0, 640.0),
+        rect(100.0, 100.0, 800.0, 600.0),
+    );
     assert!((csd[0] - 20.0 / 840.0).abs() < 1e-12);
     assert!((csd[1] - 20.0 / 640.0).abs() < 1e-12);
     assert!((csd[2] - 820.0 / 840.0).abs() < 1e-12);

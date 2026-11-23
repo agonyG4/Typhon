@@ -22,7 +22,10 @@ pub fn managed_crtc_ctm() -> Option<u64> {
 
 /// Publish the CTM blob for every following presentation (`None` = identity).
 pub fn set_managed_crtc_ctm(blob: Option<BlobId>) {
-    MANAGED_CRTC_CTM.store(blob.map_or(0, |blob| u64::from(blob.get())), Ordering::Release);
+    MANAGED_CRTC_CTM.store(
+        blob.map_or(0, |blob| u64::from(blob.get())),
+        Ordering::Release,
+    );
 }
 
 /// CIE 1931 xy of D65, the white point an sRGB panel shows with no transform.
@@ -100,7 +103,11 @@ pub fn ctm_from_gains(gains: [f64; 3]) -> [u64; 9] {
 
 fn s31_32(value: f64) -> u64 {
     let magnitude = (value.abs() * 4_294_967_296.0).round() as u64 & !(1 << 63);
-    if value < 0.0 { magnitude | (1 << 63) } else { magnitude }
+    if value < 0.0 {
+        magnitude | (1 << 63)
+    } else {
+        magnitude
+    }
 }
 
 /// True when the gains are close enough to 1 that no transform is needed.
@@ -149,7 +156,12 @@ mod tests {
         assert_eq!(matrix[0], 1 << 32);
         assert!(matrix[4].abs_diff(1 << 31) <= 1, "{}", matrix[4]);
         assert!(matrix[8].abs_diff(1 << 30) <= 1, "{}", matrix[8]);
-        assert!(matrix.iter().enumerate().all(|(i, v)| i % 4 == 0 || *v == 0));
+        assert!(
+            matrix
+                .iter()
+                .enumerate()
+                .all(|(i, v)| i % 4 == 0 || *v == 0)
+        );
     }
 
     #[test]

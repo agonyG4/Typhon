@@ -1034,7 +1034,9 @@ mod frame_consumption_tests {
     #[test]
     fn superseded_dmabuf_without_in_flight_render_is_released_at_once() {
         let mut state = CompositorState::default();
-        state.pending_dmabuf_buffer_releases.push(test_dmabuf_release(500));
+        state
+            .pending_dmabuf_buffer_releases
+            .push(test_dmabuf_release(500));
 
         assert_eq!(state.release_superseded_dmabufs_at_last_use(|_| false), 1);
 
@@ -1048,14 +1050,22 @@ mod frame_consumption_tests {
         let mut state = CompositorState::default();
         let older = state.take_frame_batch_for_render(510);
         let newest = state.take_frame_batch_for_render(511);
-        state.pending_dmabuf_buffer_releases.push(test_dmabuf_release(512));
+        state
+            .pending_dmabuf_buffer_releases
+            .push(test_dmabuf_release(512));
 
         assert_eq!(state.release_superseded_dmabufs_at_last_use(|_| false), 1);
 
         assert!(state.pending_dmabuf_buffer_releases.is_empty());
-        assert!(state.frame_batches[&older].dmabuf_releases_to_complete_on_present.is_empty());
+        assert!(
+            state.frame_batches[&older]
+                .dmabuf_releases_to_complete_on_present
+                .is_empty()
+        );
         assert_eq!(
-            test_dmabuf_points(&state.frame_batches[&newest].dmabuf_releases_to_complete_on_present),
+            test_dmabuf_points(
+                &state.frame_batches[&newest].dmabuf_releases_to_complete_on_present
+            ),
             vec![512]
         );
         assert_eq!(state.buffer_release_metrics.buffer_releases_completed, 0);
@@ -1072,7 +1082,10 @@ mod frame_consumption_tests {
         let moved = state.release_superseded_dmabufs_at_last_use(|id| id.get() == 77);
 
         assert_eq!(moved, 1);
-        assert_eq!(test_dmabuf_points(&state.pending_dmabuf_buffer_releases), vec![520]);
+        assert_eq!(
+            test_dmabuf_points(&state.pending_dmabuf_buffer_releases),
+            vec![520]
+        );
         assert_eq!(state.buffer_release_metrics.buffer_releases_completed, 1);
     }
 
@@ -1085,7 +1098,10 @@ mod frame_consumption_tests {
 
         assert_eq!(state.release_superseded_dmabufs_at_last_use(|_| false), 0);
 
-        assert_eq!(test_dmabuf_points(&state.pending_dmabuf_buffer_releases), vec![530]);
+        assert_eq!(
+            test_dmabuf_points(&state.pending_dmabuf_buffer_releases),
+            vec![530]
+        );
         assert_eq!(state.buffer_release_metrics.buffer_releases_completed, 0);
     }
 
@@ -1100,11 +1116,16 @@ mod frame_consumption_tests {
                 obligations: Vec::new(),
             },
         );
-        state.pending_dmabuf_buffer_releases.push(test_dmabuf_release(540));
+        state
+            .pending_dmabuf_buffer_releases
+            .push(test_dmabuf_release(540));
 
         assert_eq!(state.release_superseded_dmabufs_at_last_use(|_| false), 0);
 
-        assert_eq!(test_dmabuf_points(&state.pending_dmabuf_buffer_releases), vec![540]);
+        assert_eq!(
+            test_dmabuf_points(&state.pending_dmabuf_buffer_releases),
+            vec![540]
+        );
     }
 
     #[test]

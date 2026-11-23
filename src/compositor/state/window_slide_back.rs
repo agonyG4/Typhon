@@ -142,7 +142,8 @@ impl CompositorState {
                 continue;
             };
             if covering.location != raised.location
-                || !rects_intersect(raised.outer, covering.outer) {
+                || !rects_intersect(raised.outer, covering.outer)
+            {
                 continue;
             }
             let Some(scene_node_id) =

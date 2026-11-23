@@ -58,9 +58,13 @@ fn default_ctrl_arrows_toggle_workspace_overview_and_application_expose() {
     for (code, application) in [(KEY_UP, false), (KEY_DOWN, true)] {
         let mut input = NativeInputState::new(1280, 800);
         let device = KeyboardDeviceId::from_raw(1).unwrap();
-        let key = |code| NativeHardwareInputEvent::Keyboard(NativeKeyboardInputEvent::Key {
-            device, code, pressed: true,
-        });
+        let key = |code| {
+            NativeHardwareInputEvent::Keyboard(NativeKeyboardInputEvent::Key {
+                device,
+                code,
+                pressed: true,
+            })
+        };
         input.handle_hardware_input_event_at_with_symbolic(key(KEY_LEFTCTRL), None, 1);
         let effect = input.handle_hardware_input_event_at_with_symbolic(key(code), None, 2);
         assert!(matches!(effect.window_actions.as_slice(),

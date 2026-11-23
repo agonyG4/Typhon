@@ -148,7 +148,6 @@ pub(in crate::compositor) fn place_input_popup(
     }
 }
 
-
 #[derive(Debug, Default)]
 pub(super) struct TextInputRuntime {
     text_inputs: Vec<TextInputRecord>,
@@ -185,15 +184,15 @@ pub(super) struct VirtualKeyboardData {
 }
 
 pub(super) fn register_text_input_globals(display: &DisplayHandle) {
-    display
-        .create_global::<CompositorState, zwp_text_input_manager_v3::ZwpTextInputManagerV3, _>(
-            protocols::versions::ZWP_TEXT_INPUT_MANAGER_V3,
-            (),
-        );
-    display.create_global::<CompositorState, zwp_input_method_manager_v2::ZwpInputMethodManagerV2, _>(
-        protocols::versions::ZWP_INPUT_METHOD_MANAGER_V2,
+    display.create_global::<CompositorState, zwp_text_input_manager_v3::ZwpTextInputManagerV3, _>(
+        protocols::versions::ZWP_TEXT_INPUT_MANAGER_V3,
         (),
     );
+    display
+        .create_global::<CompositorState, zwp_input_method_manager_v2::ZwpInputMethodManagerV2, _>(
+            protocols::versions::ZWP_INPUT_METHOD_MANAGER_V2,
+            (),
+        );
     display.create_global::<
         CompositorState,
         zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
@@ -529,8 +528,13 @@ impl CompositorState {
 
     fn input_method_grab_send_modifiers(&self, grab: &KeyboardGrab, serial: u32) {
         let state = self.keyboard_serialized_state();
-        grab.resource
-            .modifiers(serial, state.depressed, state.latched, state.locked, state.group);
+        grab.resource.modifiers(
+            serial,
+            state.depressed,
+            state.latched,
+            state.locked,
+            state.group,
+        );
     }
 
     /// Deliver a key to the input method keyboard grab instead of the
@@ -712,7 +716,9 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for CompositorState {
             zwp_text_input_v3::Request::SetContentType { hint, purpose } => {
                 let hint = match hint {
                     WEnum::Value(hint) => hint,
-                    WEnum::Unknown(bits) => zwp_text_input_v3::ContentHint::from_bits_truncate(bits),
+                    WEnum::Unknown(bits) => {
+                        zwp_text_input_v3::ContentHint::from_bits_truncate(bits)
+                    }
                 };
                 let purpose = match purpose {
                     WEnum::Value(purpose) => purpose,
@@ -744,9 +750,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for CompositorState {
 
 // --- zwp_input_method_manager_v2 / zwp_input_method_v2 ---------------------
 
-impl GlobalDispatch<zwp_input_method_manager_v2::ZwpInputMethodManagerV2, ()>
-    for CompositorState
-{
+impl GlobalDispatch<zwp_input_method_manager_v2::ZwpInputMethodManagerV2, ()> for CompositorState {
     fn bind(
         _state: &mut Self,
         _handle: &DisplayHandle,
@@ -773,8 +777,10 @@ impl Dispatch<zwp_input_method_manager_v2::ZwpInputMethodManagerV2, ()> for Comp
         _handle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        let zwp_input_method_manager_v2::Request::GetInputMethod { seat: _, input_method } =
-            request
+        let zwp_input_method_manager_v2::Request::GetInputMethod {
+            seat: _,
+            input_method,
+        } = request
         else {
             return;
         };
@@ -877,7 +883,8 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for CompositorState {
                         before_length,
                         after_length,
                     } => {
-                        input_method.pending.delete_surrounding = Some((before_length, after_length));
+                        input_method.pending.delete_surrounding =
+                            Some((before_length, after_length));
                     }
                     zwp_input_method_v2::Request::Commit { serial: _ } => {
                         state.input_method_commit();
@@ -1038,7 +1045,11 @@ impl Dispatch<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1, VirtualKeyboardData
             zwp_virtual_keyboard_v1::Request::Keymap { .. } => {
                 data.keymap_set.store(true, Ordering::Relaxed);
             }
-            zwp_virtual_keyboard_v1::Request::Key { key, state: key_state, .. } => {
+            zwp_virtual_keyboard_v1::Request::Key {
+                key,
+                state: key_state,
+                ..
+            } => {
                 if !data.keymap_set.load(Ordering::Relaxed) {
                     resource.post_error(
                         zwp_virtual_keyboard_v1::Error::NoKeymap,

@@ -498,9 +498,14 @@ fn translate_and_clip_effect_region(
 #[cfg(test)]
 mod natural_scale_effect_tests {
     use super::*;
-    use crate::presentation_animation::{PresentationGroupTransform, PresentationRect, TransitionId};
+    use crate::presentation_animation::{
+        PresentationGroupTransform, PresentationRect, TransitionId,
+    };
 
-    fn transform(canonical: PresentationRect, presented: PresentationRect) -> PresentationGroupTransform {
+    fn transform(
+        canonical: PresentationRect,
+        presented: PresentationRect,
+    ) -> PresentationGroupTransform {
         PresentationGroupTransform::new(
             7,
             TransitionId::new(std::num::NonZeroU64::new(5).expect("non-zero")),
@@ -525,7 +530,10 @@ mod natural_scale_effect_tests {
         let region = EffectRegion::from_rect(EffectRect::new(0, 0, 800, 600).unwrap());
         let mapped = translate_and_clip_effect_region(&region, dx, dy, clip);
         // The blur stays the content's size instead of filling the box.
-        assert_eq!(mapped.rects(), &[EffectRect::new(100, 50, 800, 600).unwrap()]);
+        assert_eq!(
+            mapped.rects(),
+            &[EffectRect::new(100, 50, 800, 600).unwrap()]
+        );
     }
 
     #[test]
@@ -544,7 +552,13 @@ mod natural_scale_effect_tests {
             .and_then(|coverage| coverage.rounded_rect)
             .unwrap();
         assert_eq!(
-            (clipped.x, clipped.y, clipped.width, clipped.height, clipped.radius),
+            (
+                clipped.x,
+                clipped.y,
+                clipped.width,
+                clipped.height,
+                clipped.radius
+            ),
             (100.0, 50.0, 1200.0, 900.0, 12.0)
         );
     }

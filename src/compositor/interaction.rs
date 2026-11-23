@@ -367,8 +367,7 @@ const RESIZE_LEAD_MISS_STEP_NS: u64 = 250_000;
 const RESIZE_LEAD_HIT_DECAY_SHIFT: u32 = 3;
 
 /// 0 = environment not read yet, 1 = lead, 2 = admission.
-static RESIZE_CONFIGURE_TIMING: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(0);
+static RESIZE_CONFIGURE_TIMING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Whether interactive resize configures are timed against the client's
 /// response time instead of being sent at render admission
@@ -377,8 +376,8 @@ pub fn resize_configure_lead_enabled() -> bool {
     use std::sync::atomic::Ordering;
     match RESIZE_CONFIGURE_TIMING.load(Ordering::Relaxed) {
         0 => {
-            let lead = std::env::var("TYPHON_RESIZE_CONFIGURE")
-                .map_or(true, |value| value != "admission");
+            let lead =
+                std::env::var("TYPHON_RESIZE_CONFIGURE").map_or(true, |value| value != "admission");
             set_resize_configure_lead_enabled(lead);
             lead
         }

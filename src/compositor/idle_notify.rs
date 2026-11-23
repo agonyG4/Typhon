@@ -175,9 +175,11 @@ impl Dispatch<ext_idle_notifier_v1::ExtIdleNotifierV1, ()> for CompositorState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         let (id, timeout, respects_inhibitors) = match request {
-            ext_idle_notifier_v1::Request::GetIdleNotification { id, timeout, seat: _ } => {
-                (id, timeout, true)
-            }
+            ext_idle_notifier_v1::Request::GetIdleNotification {
+                id,
+                timeout,
+                seat: _,
+            } => (id, timeout, true),
             ext_idle_notifier_v1::Request::GetInputIdleNotification {
                 id,
                 timeout,

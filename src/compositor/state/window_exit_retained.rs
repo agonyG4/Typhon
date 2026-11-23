@@ -221,11 +221,21 @@ impl WindowExitPayloadStore {
     }
 
     pub(crate) fn expired_pending_closes(&self, now_ns: u64) -> Vec<u32> {
-        self.pending_close_deadlines.iter().filter_map(|(&root, &deadline)| (deadline <= now_ns).then_some(root)).collect()
+        self.pending_close_deadlines
+            .iter()
+            .filter_map(|(&root, &deadline)| (deadline <= now_ns).then_some(root))
+            .collect()
     }
 
     pub(crate) fn pending_close_contents(&self) -> Vec<Arc<WindowExitFrozenContent>> {
-        self.pending_close_deadlines.keys().filter_map(|root| self.prepared.get(root).map(|prepared| Arc::clone(&prepared.content))).collect()
+        self.pending_close_deadlines
+            .keys()
+            .filter_map(|root| {
+                self.prepared
+                    .get(root)
+                    .map(|prepared| Arc::clone(&prepared.content))
+            })
+            .collect()
     }
 
     pub(crate) fn can_prepare_root(&self, root_surface_id: u32) -> bool {
@@ -373,7 +383,9 @@ impl WindowExitPayloadStore {
 }
 
 impl CompositorState {
-    pub(in crate::compositor) fn pending_window_close_contents(&self) -> Vec<Arc<WindowExitFrozenContent>> {
+    pub(in crate::compositor) fn pending_window_close_contents(
+        &self,
+    ) -> Vec<Arc<WindowExitFrozenContent>> {
         self.window_exit_payloads.pending_close_contents()
     }
 
@@ -432,8 +444,10 @@ impl CompositorState {
                     &instance.region,
                     instance.target_bounds,
                 );
-                instance.coverage =
-                    crate::compositor::effects::map_effect_coverage(transform, instance.coverage.as_ref());
+                instance.coverage = crate::compositor::effects::map_effect_coverage(
+                    transform,
+                    instance.coverage.as_ref(),
+                );
                 if let Some(target_bounds) =
                     crate::compositor::effects::map_effect_rect(transform, instance.target_bounds)
                 {
@@ -485,7 +499,10 @@ impl CompositorState {
             }
         }
         for (stable_order, root_surface_id) in canonical_roots.iter().copied().enumerate() {
-            if pending.iter().any(|content| content.root_surface_id == root_surface_id) {
+            if pending
+                .iter()
+                .any(|content| content.root_surface_id == root_surface_id)
+            {
                 continue;
             }
             let (scene_band, layer_rank, stack_position, _) =

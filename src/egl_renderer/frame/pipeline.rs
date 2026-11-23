@@ -114,7 +114,8 @@ impl<'a> FramePipeline<'a> {
         };
         let mut pixels = vec![0_u8; w as usize * h as usize * 4];
         unsafe {
-            self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, self.scene.active_output_framebuffer);
+            self.gl
+                .bind_framebuffer(glow::READ_FRAMEBUFFER, self.scene.active_output_framebuffer);
             self.gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
             self.gl.read_pixels(
                 x as i32,
@@ -127,7 +128,10 @@ impl<'a> FramePipeline<'a> {
             );
         }
         // Rows in top-down output order.
-        let flip = matches!(framebuffer_origin, super::super::OutputFramebufferOrigin::BottomLeft);
+        let flip = matches!(
+            framebuffer_origin,
+            super::super::OutputFramebufferOrigin::BottomLeft
+        );
         let row_at = |r: u32| {
             let src = if flip { h - 1 - r } else { r } as usize;
             &pixels[src * w as usize * 4..(src + 1) * w as usize * 4]

@@ -1411,7 +1411,9 @@ impl OwnCompositorServer {
     }
 
     #[doc(hidden)]
-    pub fn pending_window_close_contents(&self) -> Vec<std::sync::Arc<crate::compositor::WindowExitFrozenContent>> {
+    pub fn pending_window_close_contents(
+        &self,
+    ) -> Vec<std::sync::Arc<crate::compositor::WindowExitFrozenContent>> {
         self.state.pending_window_close_contents()
     }
 
@@ -2055,7 +2057,8 @@ impl OwnCompositorServer {
         targets: &NativeFramePresentationTargets,
         at: AnimationTime,
     ) {
-        self.state.project_workspace_overview(presentation, targets, at);
+        self.state
+            .project_workspace_overview(presentation, targets, at);
     }
 
     /// Advances the overview animation; true while it needs repaints.
@@ -2445,9 +2448,6 @@ impl OwnCompositorServer {
             .direct_scanout_scene_decision(include_scaled_probe_candidate)
     }
 
-    pub fn direct_scanout_layer_shell_doctor_details(
-        &self,
-        visible_content: &[PresentationCoverageContent],
     /// The window, if any, whose client buffer can be scanned out on a hardware
     /// overlay plane for the current scene, or the first reason it cannot.
     pub fn overlay_promotion_scene_decision(
@@ -2457,6 +2457,9 @@ impl OwnCompositorServer {
         self.state.overlay_promotion_scene_decision()
     }
 
+    pub fn direct_scanout_layer_shell_doctor_details(
+        &self,
+        visible_content: &[PresentationCoverageContent],
     ) -> (Vec<String>, bool) {
         const MAX_VISIBLE_CONTENT: usize = 32;
         let details = visible_content

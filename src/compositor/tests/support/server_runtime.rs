@@ -788,9 +788,7 @@ pub(in crate::compositor::tests) fn spawn_controllable_test_server(
                                 .map(|pending| {
                                     (
                                         pending.output_id,
-                                        server.screen_capture_output_is_current(
-                                            pending.output_id,
-                                        ),
+                                        server.screen_capture_output_is_current(pending.output_id),
                                     )
                                 });
                         let _ = reply.send(output);

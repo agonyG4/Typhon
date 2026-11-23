@@ -1128,7 +1128,8 @@ impl NativeRuntime {
             return Err("quiescence proof belongs to a stale output epoch".into());
         }
         let commit_started = Instant::now();
-        self.head.kms_backend
+        self.head
+            .kms_backend
             .commit_runtime_modeset_candidate(modeset)
             .map_err(|error| error.to_string())?;
         Ok(commit_started_at_ns
@@ -2307,7 +2308,8 @@ impl NativeRuntime {
                 return Ok(OutputConfigurationAdvance::Waiting);
             }
         };
-        self.head.kms_backend
+        self.head
+            .kms_backend
             .adopt_committed_runtime_modeset_candidate(modeset);
         pending.prepared_transaction = prepared_transaction;
         pending.candidate = Some(CandidateScanoutState::WorkerPromotionQueued {
@@ -3220,7 +3222,8 @@ impl OutputConfigurationRuntime for NativeRuntime {
             | OutputConfigurationTransitionCandidate::ReadyReuse { modeset, .. } => modeset,
             _ => return Err("output candidate is not ready for TEST_ONLY".to_string()),
         };
-        self.head.kms_backend
+        self.head
+            .kms_backend
             .test_runtime_modeset_candidate(modeset)
             .map_err(|error| format!("TEST_ONLY: {error}"))
     }
@@ -3347,12 +3350,14 @@ impl OutputConfigurationRuntime for NativeRuntime {
                 modeset,
                 cursor,
             } => {
-                self.head.kms_backend
+                self.head
+                    .kms_backend
                     .adopt_committed_runtime_modeset_candidate(modeset);
                 OutputConfigurationTransitionCandidate::AdoptedReplacement { scanout, cursor }
             }
             OutputConfigurationTransitionCandidate::ReadyReuse { modeset, cursor } => {
-                self.head.kms_backend
+                self.head
+                    .kms_backend
                     .adopt_committed_runtime_modeset_candidate(modeset);
                 OutputConfigurationTransitionCandidate::AdoptedReuse { cursor }
             }

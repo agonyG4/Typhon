@@ -490,12 +490,10 @@ fn back_off_after_direct_render_deferral(
     match requirement {
         NativeSchedulerWakeRequirement::ImmediatePresentation {
             action: SchedulerDecision::Render | SchedulerDecision::RenderAhead,
-        } if direct_render_deferred => {
-            NativeSchedulerWakeRequirement::Deadline(NativeDeadline {
-                owner: NativeDeadlineOwner::FrameScheduler,
-                at_ns: now_ns.saturating_add(direct_deferral_backoff_ns(refresh_interval_ns)),
-            })
-        }
+        } if direct_render_deferred => NativeSchedulerWakeRequirement::Deadline(NativeDeadline {
+            owner: NativeDeadlineOwner::FrameScheduler,
+            at_ns: now_ns.saturating_add(direct_deferral_backoff_ns(refresh_interval_ns)),
+        }),
         requirement => requirement,
     }
 }
@@ -503,7 +501,11 @@ fn back_off_after_direct_render_deferral(
 /// One refresh: an idle direct buffer can wait for its client indefinitely
 /// (a paused game), so the fallback poll stays at refresh rate, not faster.
 const fn direct_deferral_backoff_ns(refresh_interval_ns: u64) -> u64 {
-    if refresh_interval_ns < 1_000_000 { 1_000_000 } else { refresh_interval_ns }
+    if refresh_interval_ns < 1_000_000 {
+        1_000_000
+    } else {
+        refresh_interval_ns
+    }
 }
 
 #[cfg(test)]
@@ -1242,7 +1244,8 @@ impl NativeRuntime {
             fields.extend([
                 NativePerfField::bool(
                     "atomic_cursor_plane_available",
-                    self.head.kms_backend
+                    self.head
+                        .kms_backend
                         .atomic()
                         .is_some_and(|atomic| atomic.discovery().cursor_plane.is_some()),
                 ),

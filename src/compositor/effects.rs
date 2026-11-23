@@ -517,12 +517,7 @@ impl super::CompositorState {
                     index,
                     *origin,
                 ) {
-                    super::state::translate_and_clip_effect_instance(
-                        &mut instance,
-                        dx,
-                        dy,
-                        clip,
-                    );
+                    super::state::translate_and_clip_effect_instance(&mut instance, dx, dy, clip);
                 }
                 instances.push(instance);
             }
@@ -658,18 +653,10 @@ impl super::CompositorState {
                         surface.surface_id,
                     )),
                 };
-                if let Some((dx, dy, clip)) = visual_aperture_effect_placement(
-                    surfaces,
-                    &mut elements,
-                    index,
-                    *origin,
-                ) {
-                    super::state::translate_and_clip_effect_instance(
-                        &mut instance,
-                        dx,
-                        dy,
-                        clip,
-                    );
+                if let Some((dx, dy, clip)) =
+                    visual_aperture_effect_placement(surfaces, &mut elements, index, *origin)
+                {
+                    super::state::translate_and_clip_effect_instance(&mut instance, dx, dy, clip);
                 }
                 instances.push(instance);
             }
@@ -1782,7 +1769,13 @@ mod tests {
             .and_then(|coverage| coverage.rounded_rect)
             .expect("mapped rounded coverage");
         assert_eq!(
-            (mapped.x, mapped.y, mapped.width, mapped.height, mapped.radius),
+            (
+                mapped.x,
+                mapped.y,
+                mapped.width,
+                mapped.height,
+                mapped.radius
+            ),
             (15.0, 30.0, 200.0, 160.0, 12.0)
         );
         assert!(map_effect_coverage(transform, None).is_none());
@@ -2043,7 +2036,10 @@ mod tests {
             sliding.instances[0].target_bounds,
             translate_effect_rect(resting.instances[0].target_bounds, (960, -65)).unwrap()
         );
-        assert_ne!(resting.instances[0].signature, sliding.instances[0].signature);
+        assert_ne!(
+            resting.instances[0].signature,
+            sliding.instances[0].signature
+        );
     }
 
     #[test]
@@ -2266,7 +2262,12 @@ mod tests {
         let mut elements = None;
         // Without a preview box the blur keeps its committed placement.
         assert_eq!(
-            visual_aperture_effect_placement(std::slice::from_ref(&surface), &mut elements, 0, origin),
+            visual_aperture_effect_placement(
+                std::slice::from_ref(&surface),
+                &mut elements,
+                0,
+                origin
+            ),
             None
         );
         // Shrinking: the 80x40 committed buffer is cropped to a 50x30 box.
@@ -2275,9 +2276,13 @@ mod tests {
             10, 20, 50, 30,
         )));
         let mut elements = None;
-        let (dx, dy, clip) =
-            visual_aperture_effect_placement(std::slice::from_ref(&surface), &mut elements, 0, origin)
-                .expect("preview placement");
+        let (dx, dy, clip) = visual_aperture_effect_placement(
+            std::slice::from_ref(&surface),
+            &mut elements,
+            0,
+            origin,
+        )
+        .expect("preview placement");
         assert_eq!((dx, dy), (0, 0));
         assert_eq!(clip, EffectRect::new(10, 20, 50, 30).unwrap());
         let region = EffectRegion::from_rect(EffectRect::new(10, 20, 80, 40).unwrap());

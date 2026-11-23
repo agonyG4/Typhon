@@ -410,11 +410,8 @@ impl CompositorState {
         window_id: WindowId,
         button: u32,
     ) -> WindowActivationOutcome {
-        let outcome = self.activate_desktop_window_with(
-            window_id,
-            WindowFocusReason::PointerPress,
-            true,
-        );
+        let outcome =
+            self.activate_desktop_window_with(window_id, WindowFocusReason::PointerPress, true);
         if outcome != WindowActivationOutcome::Unavailable {
             self.deferred_press_raise = Some(DeferredPressRaise { window_id, button });
         }
@@ -656,10 +653,12 @@ impl CompositorState {
         };
         // Bound to the geometry track, so a client that never answers the
         // configure cannot pin focus past the animation.
-        self.mode_transition_raise_roots.iter().any(|&root_surface_id| {
-            self.window_id_for_surface(root_surface_id) == Some(focused_window_id)
-                && self.mode_transition_raise_active(root_surface_id)
-        })
+        self.mode_transition_raise_roots
+            .iter()
+            .any(|&root_surface_id| {
+                self.window_id_for_surface(root_surface_id) == Some(focused_window_id)
+                    && self.mode_transition_raise_active(root_surface_id)
+            })
     }
 
     pub(in crate::compositor) fn x11_focus_request_allowed(&self, handle: X11WindowHandle) -> bool {

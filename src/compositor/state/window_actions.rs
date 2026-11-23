@@ -43,13 +43,17 @@ impl CompositorState {
                 WindowActionOutcome::Changed
             }
             WindowBackend::Xdg(_) => {
-                if self.toplevel_surfaces.get(&window.root_surface_id)
-                    .and_then(|role| role.toplevel.send_event(xdg_toplevel::Event::Close).ok()).is_none() {
+                if self
+                    .toplevel_surfaces
+                    .get(&window.root_surface_id)
+                    .and_then(|role| role.toplevel.send_event(xdg_toplevel::Event::Close).ok())
+                    .is_none()
+                {
                     return WindowActionOutcome::Unavailable;
                 }
                 self.reserve_pending_close(window.root_surface_id);
                 WindowActionOutcome::Changed
-            },
+            }
         }
     }
 

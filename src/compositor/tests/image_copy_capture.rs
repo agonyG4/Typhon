@@ -172,7 +172,10 @@ impl CaptureClient {
     fn session(
         &mut self,
         paint_cursors: bool,
-    ) -> (client_session::ExtImageCopyCaptureSessionV1, Shared<SessionLog>) {
+    ) -> (
+        client_session::ExtImageCopyCaptureSessionV1,
+        Shared<SessionLog>,
+    ) {
         let log = Shared::<SessionLog>::default();
         let options = if paint_cursors {
             client_manager::Options::PaintCursors
@@ -239,7 +242,11 @@ fn settle_gpu_screencopies(commands: &Sender<ServerCommand>, deliver: bool) -> u
     receiver.recv_timeout(Duration::from_secs(1)).unwrap()
 }
 
-fn spawn_gpu_server() -> (Sender<ServerCommand>, JoinHandle<OwnCompositorServer>, PathBuf) {
+fn spawn_gpu_server() -> (
+    Sender<ServerCommand>,
+    JoinHandle<OwnCompositorServer>,
+    PathBuf,
+) {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind(&socket_name).unwrap();
     let socket_path = runtime_socket_path(&socket_name);
@@ -256,7 +263,10 @@ fn session_advertises_buffer_constraints_then_done() {
     let log = log.lock().unwrap();
     let (width, height) = log.buffer_size.expect("buffer_size is mandatory");
     assert!(width > 0 && height > 0);
-    assert!(log.shm_formats.contains(&(client_wl_shm::Format::Xrgb8888 as u32)));
+    assert!(
+        log.shm_formats
+            .contains(&(client_wl_shm::Format::Xrgb8888 as u32))
+    );
     assert_eq!(log.done, 1);
     assert!(!log.stopped);
 

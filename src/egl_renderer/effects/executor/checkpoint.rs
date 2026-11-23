@@ -165,7 +165,11 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
         {
             plan.backdrop_damage.insert(
                 instance.id,
-                damage.expand_clamped_xy(instance.sample_radius.0, instance.sample_radius.1, bounds),
+                damage.expand_clamped_xy(
+                    instance.sample_radius.0,
+                    instance.sample_radius.1,
+                    bounds,
+                ),
             );
         }
         let mut miss_reasons = 0;

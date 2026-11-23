@@ -1077,7 +1077,9 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelData> for CompositorState {
                     .map(|toplevel| toplevel.window_id);
                 if window_id.is_some() && window_id != state.focused_window_id {
                     focus_debug_log(|| {
-                        format!("minimize_ignored surface={surface_id} reason=unfocused_self_minimize")
+                        format!(
+                            "minimize_ignored surface={surface_id} reason=unfocused_self_minimize"
+                        )
                     });
                     return;
                 }

@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1 as client_handle, ext_foreign_toplevel_list_v1 as client_list,
 };
-use wayland_protocols::ext::image_capture_source::v1::client::{
-    ext_foreign_toplevel_image_capture_source_manager_v1 as client_toplevel_sources,
-};
+use wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1 as client_toplevel_sources;
 use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_frame_v1 as client_frame,
     ext_image_copy_capture_manager_v1 as client_manager,
@@ -77,9 +75,10 @@ impl Dispatch<client_handle::ExtForeignToplevelHandleV1, Shared<HandleLog>> for 
             .iter()
             .any(|(id, _)| *id == handle.id())
         {
-            state
-                .ext_toplevel_handles
-                .push((handle.id(), log.clone() as Arc<dyn std::any::Any + Send + Sync>));
+            state.ext_toplevel_handles.push((
+                handle.id(),
+                log.clone() as Arc<dyn std::any::Any + Send + Sync>,
+            ));
         }
         let mut log = log.lock().unwrap();
         match event {
@@ -221,7 +220,11 @@ impl Window {
     }
 }
 
-fn spawn_server() -> (Sender<ServerCommand>, JoinHandle<OwnCompositorServer>, PathBuf) {
+fn spawn_server() -> (
+    Sender<ServerCommand>,
+    JoinHandle<OwnCompositorServer>,
+    PathBuf,
+) {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind(&socket_name).unwrap();
     let socket_path = runtime_socket_path(&socket_name);
@@ -255,7 +258,10 @@ fn handle_logs(
         .collect()
 }
 
-fn titled(client: &Client, title: &str) -> (client_handle::ExtForeignToplevelHandleV1, Shared<HandleLog>) {
+fn titled(
+    client: &Client,
+    title: &str,
+) -> (client_handle::ExtForeignToplevelHandleV1, Shared<HandleLog>) {
     handle_logs(client)
         .into_iter()
         .find(|(_, log)| log.lock().unwrap().title.as_deref() == Some(title))
@@ -388,8 +394,7 @@ fn toplevel_capture_session_advertises_the_window_size_and_shm_only() {
     // A wl_shm buffer of the window size is queued for the re-render path.
     frame.destroy();
     let shm: client_wl_shm::WlShm = client.globals.bind(&client.qh, 1..=1, ()).unwrap();
-    let shm_buffer =
-        TestShmBuffer::new(&shm, &client.qh, width as usize, height as usize).unwrap();
+    let shm_buffer = TestShmBuffer::new(&shm, &client.qh, width as usize, height as usize).unwrap();
     let shm_log = Shared::<FrameLog>::default();
     let shm_frame = session.create_frame(&client.qh, shm_log.clone());
     shm_frame.attach_buffer(shm_buffer.wl_buffer());

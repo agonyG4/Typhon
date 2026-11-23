@@ -2189,10 +2189,7 @@ fn qt_wayland_screenshot_clipboard_reaches_focused_destination() {
     std::fs::create_dir_all(&xdg_config_path).unwrap();
     std::fs::write(
         xdg_config_path.join("user-dirs.dirs"),
-        format!(
-            "XDG_PICTURES_DIR=\"{}\"\n",
-            pictures_path.to_string_lossy()
-        ),
+        format!("XDG_PICTURES_DIR=\"{}\"\n", pictures_path.to_string_lossy()),
     )
     .unwrap();
     let wayland_display = socket_path
@@ -2254,10 +2251,12 @@ fn qt_wayland_screenshot_clipboard_reaches_focused_destination() {
         .data_device_selection_offer
         .clone()
         .expect("focused Wayland destination must receive the Qt screenshot clipboard");
-    assert!(target_state
-        .data_offer_mime_types
-        .iter()
-        .any(|mime_type| mime_type == "image/png"));
+    assert!(
+        target_state
+            .data_offer_mime_types
+            .iter()
+            .any(|mime_type| mime_type == "image/png")
+    );
     let after_publication = capture_clipboard_state(&commands);
 
     let (read_fd, write_fd) = owned_pipe().unwrap();
@@ -2281,8 +2280,7 @@ fn qt_wayland_screenshot_clipboard_reaches_focused_destination() {
         3
     );
     std::io::Write::write_all(&mut control, b"V").unwrap();
-    std::io::Write::write_all(&mut control, &(transferred_png.len() as u32).to_ne_bytes())
-        .unwrap();
+    std::io::Write::write_all(&mut control, &(transferred_png.len() as u32).to_ne_bytes()).unwrap();
     std::io::Write::write_all(&mut control, &transferred_png).unwrap();
     std::io::Read::read_exact(&mut control, &mut message).unwrap();
     assert_eq!(message, [b'K']);
@@ -2290,7 +2288,11 @@ fn qt_wayland_screenshot_clipboard_reaches_focused_destination() {
     wait_for_server_commands(&commands);
 
     let _server = stop_controllable_test_server(commands, server_thread);
-    assert!(child_output.status.success(), "Qt helper failed: {}", String::from_utf8_lossy(&child_output.stderr));
+    assert!(
+        child_output.status.success(),
+        "Qt helper failed: {}",
+        String::from_utf8_lossy(&child_output.stderr)
+    );
     assert!(after_publication.generation > before.generation);
     assert!(after_publication.active_source);
 }
@@ -5228,7 +5230,10 @@ fn drag_cursor_follows_target_acceptance_and_negotiated_action() {
 
     // Leaving every window: nothing can take the drop.
     commands
-        .send(ServerCommand::PointerMotion { x: 1200.0, y: 700.0 })
+        .send(ServerCommand::PointerMotion {
+            x: 1200.0,
+            y: 700.0,
+        })
         .unwrap();
     wait_for_server_commands(&commands);
     assert_eq!(capture_dnd_cursor_shape(&commands), Some(NO_DROP));
@@ -5245,4 +5250,3 @@ fn drag_cursor_follows_target_acceptance_and_negotiated_action() {
     drop((offer, target_device, source_device, source_pointer, source));
     let _ = stop_controllable_test_server(commands, server_thread);
 }
-

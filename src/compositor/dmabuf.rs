@@ -681,9 +681,7 @@ impl DmabufParamsData {
             return false;
         };
         if params.version() >= DMABUF_UNIFORM_MODIFIER_SINCE
-            && planes
-                .iter()
-                .any(|other| other.modifier != plane.modifier)
+            && planes.iter().any(|other| other.modifier != plane.modifier)
         {
             post_dmabuf_protocol_error(
                 metrics,

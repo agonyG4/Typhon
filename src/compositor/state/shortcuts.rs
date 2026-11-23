@@ -71,9 +71,9 @@ impl AstreaShortcutRegistry {
                 name: name.clone(),
             })
         } else {
-            self.other_registrations
-                .iter()
-                .any(|registration| registration.namespace == namespace && registration.name == name)
+            self.other_registrations.iter().any(|registration| {
+                registration.namespace == namespace && registration.name == name
+            })
         };
         if occupied {
             return false;

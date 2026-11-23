@@ -76,7 +76,8 @@ pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) presentation_visual_group_opacities: HashMap<VisualGroupId, f32>,
     pub(in crate::egl_renderer) presentation_visual_group_clips: HashMap<VisualGroupId, EglRect>,
     /// Rounded-corner masks for the scene commands being rebuilt.
-    pub(in crate::egl_renderer) window_corner_masks: Vec<oblivion_one::window_corners::WindowCornerMask>,
+    pub(in crate::egl_renderer) window_corner_masks:
+        Vec<oblivion_one::window_corners::WindowCornerMask>,
     pub(in crate::egl_renderer) window_shadow_style: Option<WindowShadowStyle>,
     pub(in crate::egl_renderer) presentation_visual_group_owners: HashMap<VisualGroupId, u32>,
     pub(in crate::egl_renderer) scene_visibility_plan: Vec<EglVisibilityDecision>,
@@ -95,7 +96,8 @@ pub(crate) struct SceneRenderState {
     /// Per-surface part of `current_scene_damage`, in output pixels: where
     /// each surface's committed content may differ from the last presented
     /// frame. `None` when the frame has no damage authority.
-    pub(in crate::egl_renderer) current_surface_damage: Option<rustc_hash::FxHashMap<u32, oblivion_one::effects::EffectRegion>>,
+    pub(in crate::egl_renderer) current_surface_damage:
+        Option<rustc_hash::FxHashMap<u32, oblivion_one::effects::EffectRegion>>,
     pub(in crate::egl_renderer) damage_tracker: EglOutputDamageTracker,
     pub(in crate::egl_renderer) repaint_planner: PartialRepaintPlanner,
     pub(in crate::egl_renderer) active_output_framebuffer: Option<glow::Framebuffer>,
@@ -603,7 +605,9 @@ impl SceneRenderState {
                                 .get(index)
                                 .is_some_and(|surface| surface.surface_id == mask.root_surface_id)
                         })
-                        .and_then(|index| Some((surfaces.get(index)?, render_assignments.get(index)?)))
+                        .and_then(|index| {
+                            Some((surfaces.get(index)?, render_assignments.get(index)?))
+                        })
                         .and_then(|(surface, assignment)| {
                             csd_window_frame(
                                 assignment.target,
@@ -631,11 +635,7 @@ impl SceneRenderState {
                 {
                     for command in &mut self.commands[command_start..] {
                         command.corner_mask = Some(corner);
-                        subtract_corner_squares(
-                            &mut command.opaque_regions,
-                            frame,
-                            corner.radius,
-                        );
+                        subtract_corner_squares(&mut command.opaque_regions, frame, corner.radius);
                     }
                     if let Some(style) = self.window_shadow_style {
                         self.insert_window_shadow_command(WindowShadowPlacement {

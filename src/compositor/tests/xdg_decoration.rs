@@ -468,9 +468,11 @@ fn decoration_change_on_a_maximized_window_keeps_it_maximized_and_resizes_it() {
     client.pump(&commands).unwrap();
 
     assert_eq!(client.state.decoration_configure_modes.last(), Some(&2));
-    assert!(client
-        .state
-        .toplevel_has_state(client_xdg_toplevel::State::Maximized));
+    assert!(
+        client
+            .state
+            .toplevel_has_state(client_xdg_toplevel::State::Maximized)
+    );
     assert_eq!(client.state.toplevel_height, usable.height as i32 - 26);
 
     client
@@ -480,9 +482,11 @@ fn decoration_change_on_a_maximized_window_keeps_it_maximized_and_resizes_it() {
     client.pump(&commands).unwrap();
 
     assert_eq!(client.state.decoration_configure_modes.last(), Some(&1));
-    assert!(client
-        .state
-        .toplevel_has_state(client_xdg_toplevel::State::Maximized));
+    assert!(
+        client
+            .state
+            .toplevel_has_state(client_xdg_toplevel::State::Maximized)
+    );
     assert_eq!(client.state.toplevel_height, usable.height as i32);
 
     drop(client);
@@ -1969,9 +1973,11 @@ fn fullscreen_keeps_a_client_side_window_on_client_side_mode_on_the_wire() {
     client.toplevel.set_fullscreen(None);
     client.connection.flush().unwrap();
     client.pump(&commands).unwrap();
-    assert!(client
-        .state
-        .toplevel_has_state(client_xdg_toplevel::State::Fullscreen));
+    assert!(
+        client
+            .state
+            .toplevel_has_state(client_xdg_toplevel::State::Fullscreen)
+    );
     assert!(
         !client.state.decoration_configure_modes.contains(&2),
         "fullscreen must not switch a client-side window to server_side: {:?}",

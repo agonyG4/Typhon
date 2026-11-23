@@ -457,9 +457,7 @@ fn pointer_hit_does_not_move_focus_off_a_window_in_a_mode_transition() {
     state.pointer_surface = state.surface_resource_by_id(first_surface_id);
     assert!(state.pointer_surface.is_some());
     assert!(state.pointer_held_by_mode_transition(&behind_hit));
-    assert!(
-        state.pointer_held_by_mode_transition(&crate::compositor::PointerSceneHit::None)
-    );
+    assert!(state.pointer_held_by_mode_transition(&crate::compositor::PointerSceneHit::None));
     let own_hit = crate::compositor::PointerSceneHit::Decoration {
         window_id: first_id,
         root_surface_id: first_surface_id,

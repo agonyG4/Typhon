@@ -125,12 +125,7 @@ impl CompositorState {
         Some(target.surface)
     }
 
-    fn begin_pointer_gesture(
-        &mut self,
-        kind: GestureKind,
-        timestamp_usec: u64,
-        fingers: u32,
-    ) {
+    fn begin_pointer_gesture(&mut self, kind: GestureKind, timestamp_usec: u64, fingers: u32) {
         self.pointer_gestures
             .bindings
             .retain(|binding| binding.resource.is_alive() && binding.pointer.is_alive());

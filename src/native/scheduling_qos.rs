@@ -72,7 +72,10 @@ mod scheduling_qos_policy_tests {
 
     #[test]
     fn policy_defaults_to_auto_and_preserves_explicit_rollback_modes() {
-        assert_eq!(SchedulingQosPolicy::parse(None), Ok(SchedulingQosPolicy::Auto));
+        assert_eq!(
+            SchedulingQosPolicy::parse(None),
+            Ok(SchedulingQosPolicy::Auto)
+        );
         assert_eq!(
             SchedulingQosPolicy::parse(Some("off")),
             Ok(SchedulingQosPolicy::Off)

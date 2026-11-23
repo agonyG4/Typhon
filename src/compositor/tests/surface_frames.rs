@@ -1230,7 +1230,11 @@ fn assert_partial_frame_in_fresh_dmabuf_waits_for_its_replacement(fifo_barriers:
     let [after_partial, after_full, after_deadline] = widths.unwrap();
     assert_eq!(after_partial, Some(20), "the partial frame is held");
     assert_eq!(after_full, Some(30), "its full replacement publishes");
-    assert_eq!(after_deadline, Some(40), "a lone partial frame publishes after the hold");
+    assert_eq!(
+        after_deadline,
+        Some(40),
+        "a lone partial frame publishes after the hold"
+    );
 }
 
 #[test]

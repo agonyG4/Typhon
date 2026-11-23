@@ -81,7 +81,8 @@ fn tiled_dwindle_reflow_uses_the_kde_layout_policy_curve() {
                 .expect("group node")
         ),
         Some(
-            PresentationAnimationPolicy::eased().curve_for(PresentationAnimationKind::LayoutReflow,)
+            PresentationAnimationPolicy::eased()
+                .curve_for(PresentationAnimationKind::LayoutReflow,)
         )
     );
 }

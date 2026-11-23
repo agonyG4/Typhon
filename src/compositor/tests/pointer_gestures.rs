@@ -131,8 +131,7 @@ impl GestureClient {
         let wm_base: client_xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ()).unwrap();
         let shm: client_wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
         let seat: client_wl_seat::WlSeat = globals.bind(&qh, 1..=7, ()).unwrap();
-        let gestures: client_gestures::ZwpPointerGesturesV1 =
-            globals.bind(&qh, 3..=3, ()).unwrap();
+        let gestures: client_gestures::ZwpPointerGesturesV1 = globals.bind(&qh, 3..=3, ()).unwrap();
         let pointer = seat.get_pointer(&qh, ());
         let (swipe, pinch, hold) = (Log::default(), Log::default(), Log::default());
         let swipe_object = gestures.get_swipe_gesture(&pointer, &qh, swipe.clone());
@@ -181,7 +180,9 @@ impl GestureClient {
 
     fn send(&mut self, commands: &Sender<ServerCommand>, events: &[PointerGestureEvent]) {
         for event in events {
-            commands.send(ServerCommand::PointerGesture(*event)).unwrap();
+            commands
+                .send(ServerCommand::PointerGesture(*event))
+                .unwrap();
         }
         wait_for_server_commands(commands);
         self.connection.flush().unwrap();
@@ -189,7 +190,11 @@ impl GestureClient {
     }
 }
 
-fn spawn_server() -> (Sender<ServerCommand>, JoinHandle<OwnCompositorServer>, PathBuf) {
+fn spawn_server() -> (
+    Sender<ServerCommand>,
+    JoinHandle<OwnCompositorServer>,
+    PathBuf,
+) {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind(&socket_name).unwrap();
     let socket_path = runtime_socket_path(&socket_name);
@@ -291,7 +296,10 @@ fn a_gesture_without_a_begin_target_is_dropped() {
     let mut client = GestureClient::connect(&socket_path, &commands);
     // Move the pointer off every surface before the gesture starts.
     commands
-        .send(ServerCommand::PointerMotion { x: 5000.0, y: 5000.0 })
+        .send(ServerCommand::PointerMotion {
+            x: 5000.0,
+            y: 5000.0,
+        })
         .unwrap();
     client.send(
         &commands,

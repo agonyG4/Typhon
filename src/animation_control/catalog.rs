@@ -356,9 +356,10 @@ impl AnimationPreset {
 
     pub const fn requested_effect(self, slot: AnimationSlot) -> AnimationEffect {
         match (self, slot) {
-            (Self::Astrea | Self::Classic, AnimationSlot::WindowOpen | AnimationSlot::WindowClose) => {
-                AnimationEffect::WindowScale
-            }
+            (
+                Self::Astrea | Self::Classic,
+                AnimationSlot::WindowOpen | AnimationSlot::WindowClose,
+            ) => AnimationEffect::WindowScale,
             (Self::Fluid, AnimationSlot::WindowOpen | AnimationSlot::WindowClose) => {
                 AnimationEffect::WindowGlide
             }
@@ -368,9 +369,7 @@ impl AnimationPreset {
             (_, AnimationSlot::WorkspaceSwitch) => AnimationEffect::WorkspaceSlide,
             (_, AnimationSlot::WorkspaceWindowMove) => AnimationEffect::WorkspaceCarry,
             (_, AnimationSlot::WorkspaceOverview) => AnimationEffect::OverviewMotion,
-            (Self::Snappy, AnimationSlot::SpecialWorkspace) => {
-                AnimationEffect::SpecialSwipe
-            }
+            (Self::Snappy, AnimationSlot::SpecialWorkspace) => AnimationEffect::SpecialSwipe,
             (_, AnimationSlot::SpecialWorkspace) => AnimationEffect::SpecialDrop,
             (
                 Self::Astrea | Self::Classic,
@@ -512,10 +511,7 @@ mod tests {
     #[test]
     fn special_slides_belong_only_to_the_special_workspace_slot() {
         let capabilities = super::super::AnimationRuntimeCapabilities::default();
-        for effect in [
-            AnimationEffect::SpecialDrop,
-            AnimationEffect::SpecialSwipe,
-        ] {
+        for effect in [AnimationEffect::SpecialDrop, AnimationEffect::SpecialSwipe] {
             assert!(effect.is_executable_for(AnimationSlot::SpecialWorkspace, capabilities));
             assert!(effect.compatible_with(AnimationSlot::SpecialWorkspace));
             assert!(!effect.compatible_with(AnimationSlot::WorkspaceSwitch));

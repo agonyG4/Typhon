@@ -318,7 +318,11 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             let radius = positionals[1].parse::<f32>().map_err(|_| {
                 AstreactlError::Usage("corners set requires a numeric radius".to_string())
             })?;
-            ("corners", "corners.set", serde_json::json!({ "radius": radius }))
+            (
+                "corners",
+                "corners.set",
+                serde_json::json!({ "radius": radius }),
+            )
         } else {
             return Err(AstreactlError::Usage(
                 "corners command requires get or set RADIUS".to_string(),
@@ -939,7 +943,9 @@ fn parse_effects_command(
         ));
     }
     if positionals.first().map(String::as_str) == Some("retained")
-        && let Some(release) = positionals.get(1).and_then(|arg| arg.strip_prefix("release="))
+        && let Some(release) = positionals
+            .get(1)
+            .and_then(|arg| arg.strip_prefix("release="))
     {
         let early = match release {
             "early" => true,
@@ -960,7 +966,10 @@ fn parse_effects_command(
         && let Some((name, value)) = positionals.get(1).and_then(|arg| {
             ["checkpoint", "fusion", "coverage"]
                 .into_iter()
-                .find_map(|name| arg.strip_prefix(&format!("{name}=")).map(|v| (name, v.to_string())))
+                .find_map(|name| {
+                    arg.strip_prefix(&format!("{name}="))
+                        .map(|v| (name, v.to_string()))
+                })
         })
     {
         let enabled = match value.as_str() {
@@ -979,12 +988,18 @@ fn parse_effects_command(
         ));
     }
     if positionals.first().map(String::as_str) == Some("retained")
-        && let Some(shared) = positionals.get(1).and_then(|arg| arg.strip_prefix("shared="))
+        && let Some(shared) = positionals
+            .get(1)
+            .and_then(|arg| arg.strip_prefix("shared="))
     {
         let shared = match shared {
             "on" => true,
             "off" => false,
-            _ => return Err(AstreactlError::Usage("effects retained shared=on|off".to_string())),
+            _ => {
+                return Err(AstreactlError::Usage(
+                    "effects retained shared=on|off".to_string(),
+                ));
+            }
         };
         return Ok((
             "effects",
@@ -998,7 +1013,11 @@ fn parse_effects_command(
         let full = match full {
             "on" => true,
             "off" => false,
-            _ => return Err(AstreactlError::Usage("effects retained full=on|off".to_string())),
+            _ => {
+                return Err(AstreactlError::Usage(
+                    "effects retained full=on|off".to_string(),
+                ));
+            }
         };
         return Ok((
             "effects",
@@ -1007,7 +1026,9 @@ fn parse_effects_command(
         ));
     }
     if positionals.first().map(String::as_str) == Some("retained")
-        && let Some(frames) = positionals.get(1).and_then(|arg| arg.strip_prefix("trace="))
+        && let Some(frames) = positionals
+            .get(1)
+            .and_then(|arg| arg.strip_prefix("trace="))
     {
         let usage =
             || AstreactlError::Usage("effects retained trace=FRAMES[@X,Y[,W,H]]".to_string());
@@ -1023,11 +1044,7 @@ fn parse_effects_command(
                     .collect::<Result<Vec<_>, _>>()?;
                 match parts.as_slice() {
                     [x, y] => (frames, serde_json::json!([x, y]), serde_json::Value::Null),
-                    [x, y, w, h] => (
-                        frames,
-                        serde_json::json!([x, y]),
-                        serde_json::json!([w, h]),
-                    ),
+                    [x, y, w, h] => (frames, serde_json::json!([x, y]), serde_json::json!([w, h])),
                     _ => return Err(usage()),
                 }
             }

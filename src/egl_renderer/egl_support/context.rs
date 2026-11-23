@@ -371,8 +371,7 @@ pub(crate) fn create_gles_context(
     display: egl::Display,
     config: egl::Config,
 ) -> RendererResult<egl::Context> {
-    egl
-        .create_context(display, config, None, gles_context_attributes())
+    egl.create_context(display, config, None, gles_context_attributes())
         .map_err(|error| io::Error::other(format_gles3_context_error(&error)).into())
 }
 

@@ -686,10 +686,7 @@ pub(crate) const ALL_GLOBALS: &[GlobalAdvertisement] = &[
     ),
     GlobalAdvertisement::new("wl_seat", WL_SEAT),
     GlobalAdvertisement::new("ext_workspace_manager_v1", EXT_WORKSPACE_MANAGER_V1),
-    GlobalAdvertisement::new(
-        "ext_session_lock_manager_v1",
-        EXT_SESSION_LOCK_MANAGER_V1,
-    ),
+    GlobalAdvertisement::new("ext_session_lock_manager_v1", EXT_SESSION_LOCK_MANAGER_V1),
     GlobalAdvertisement::new("ext_idle_notifier_v1", EXT_IDLE_NOTIFIER_V1),
     GlobalAdvertisement::new(
         "ext_output_image_capture_source_manager_v1",
@@ -715,10 +712,7 @@ pub(crate) const ALL_GLOBALS: &[GlobalAdvertisement] = &[
     GlobalAdvertisement::new("zxdg_importer_v2", ZXDG_IMPORTER_V2),
     GlobalAdvertisement::new("zxdg_exporter_v1", ZXDG_EXPORTER_V1),
     GlobalAdvertisement::new("zxdg_importer_v1", ZXDG_IMPORTER_V1),
-    GlobalAdvertisement::new(
-        "xdg_toplevel_drag_manager_v1",
-        XDG_TOPLEVEL_DRAG_MANAGER_V1,
-    ),
+    GlobalAdvertisement::new("xdg_toplevel_drag_manager_v1", XDG_TOPLEVEL_DRAG_MANAGER_V1),
     GlobalAdvertisement::new(
         "wp_security_context_manager_v1",
         WP_SECURITY_CONTEXT_MANAGER_V1,

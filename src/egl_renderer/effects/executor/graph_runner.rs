@@ -550,7 +550,12 @@ pub(super) fn execute_graph_passes_inner(
         } else {
             None
         };
-    stage_probe(renderer, targets.composition_draw.framebuffer, framebuffer_origin, || "start".into());
+    stage_probe(
+        renderer,
+        targets.composition_draw.framebuffer,
+        framebuffer_origin,
+        || "start".into(),
+    );
     let execution_result = (|| -> RendererResult<EffectExecutionStats> {
         if reconstruct_internal_scene_work {
             renderer.clear_effect_scene_work(
@@ -1877,7 +1882,12 @@ pub(super) fn execute_graph_passes_inner(
                 targets.composition_draw,
             )?;
         }
-        stage_probe(renderer, targets.composition_draw.framebuffer, framebuffer_origin, || "final".into());
+        stage_probe(
+            renderer,
+            targets.composition_draw.framebuffer,
+            framebuffer_origin,
+            || "final".into(),
+        );
         if !skip_final_scene_replay && renderer.runtime.effect_trace.enabled() {
             let metrics = scene_work_state.work_trace_metrics();
             renderer.runtime.effect_trace.final_scene_replay_boundary(
@@ -1899,7 +1909,12 @@ pub(super) fn execute_graph_passes_inner(
                 .release(preservation.texture);
             restore_result?;
             release_result?;
-            stage_probe(renderer, targets.composition_draw.framebuffer, framebuffer_origin, || "restored".into());
+            stage_probe(
+                renderer,
+                targets.composition_draw.framebuffer,
+                framebuffer_origin,
+                || "restored".into(),
+            );
         }
         stats.instances = selection.executed_instances.len();
         stats.scene_replay_work_overflow_fallbacks =

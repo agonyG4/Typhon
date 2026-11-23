@@ -198,9 +198,7 @@ fn scene_domain_for_surface(
             PermanentSurfaceRole::Cursor
             | PermanentSurfaceRole::DragIcon
             | PermanentSurfaceRole::InputPopup,
-        ) => {
-            SceneDomainAssignment::Explicit(SceneDomain::Input)
-        }
+        ) => SceneDomainAssignment::Explicit(SceneDomain::Input),
         Some(PermanentSurfaceRole::LayerSurface) => {
             let domain = state
                 .layer_surfaces

@@ -212,7 +212,8 @@ impl NativeInputState {
         let inhibited_before = self.keyboard_shortcuts_inhibited;
         self.keyboard_shortcut_inhibition_generation = snapshot.generation;
         if snapshot.session_locked != self.binding_manager.session_locked() {
-            self.binding_manager.set_session_locked(snapshot.session_locked);
+            self.binding_manager
+                .set_session_locked(snapshot.session_locked);
             if snapshot.session_locked {
                 self.keyboard_repeat.cancel();
                 self.hot_corners.cancel();
@@ -1412,9 +1413,11 @@ impl NativeInputState {
                 effect.request_visual_redraw();
             }
             BindingActionDefinition::ToggleWorkspaceOverview { application } => {
-                effect.window_actions.push(NativeWindowAction::ToggleWorkspaceOverview {
-                    application: *application,
-                });
+                effect
+                    .window_actions
+                    .push(NativeWindowAction::ToggleWorkspaceOverview {
+                        application: *application,
+                    });
                 effect.request_visual_redraw();
             }
             BindingActionDefinition::SwitchWorkspace(workspace) => {

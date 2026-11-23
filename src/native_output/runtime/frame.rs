@@ -742,7 +742,10 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         let special_translations_by_owner_root = special_presence_by_owner_root
             .iter()
             .map(|(&owner_root, &presence)| {
-                (owner_root, server.special_workspace_slide_translation(presence))
+                (
+                    owner_root,
+                    server.special_workspace_slide_translation(presence),
+                )
             })
             .collect::<HashMap<_, _>>();
         workspace_translations_by_owner_root.extend(
@@ -888,23 +891,36 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         );
         let exits = exit_parts.exits;
         let pending_closes = exit_parts.pending;
-        let retained_popup_roots = pending_closes.iter().map(|content| content.as_ref())
+        let retained_popup_roots = pending_closes
+            .iter()
+            .map(|content| content.as_ref())
             .chain(exits.iter().map(|exit| exit.content.as_ref()))
-            .flat_map(|content| content.visual_root_surface_ids.iter().copied()
-                .filter(move |root| *root != content.root_surface_id))
+            .flat_map(|content| {
+                content
+                    .visual_root_surface_ids
+                    .iter()
+                    .copied()
+                    .filter(move |root| *root != content.root_surface_id)
+            })
             .collect::<HashSet<_>>();
         let frame_popup_surface_ids = if retained_popup_roots.is_empty() {
             frame_popup_surface_ids
         } else {
             let mut ids = frame_popup_surface_ids.into_owned();
-            for root in retained_popup_roots { if !ids.contains(&root) { ids.push(root); } }
+            for root in retained_popup_roots {
+                if !ids.contains(&root) {
+                    ids.push(root);
+                }
+            }
             ids.sort_unstable();
             Cow::Owned(ids)
         };
         // A closing window slides with the workspace it closed on.
         if let Some(sample) = workspace_presentation_sample.as_ref() {
             for exit in &exits {
-                let Some(workspace) = exit.content.workspace else { continue };
+                let Some(workspace) = exit.content.workspace else {
+                    continue;
+                };
                 let Some(participant) = sample
                     .participants
                     .iter()
@@ -921,8 +937,7 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                     participant.logical_cell_clip.width,
                     participant.logical_cell_clip.height,
                 ) {
-                    workspace_clips_by_owner_root
-                        .insert(root, (exit.content.scene_node_id, clip));
+                    workspace_clips_by_owner_root.insert(root, (exit.content.scene_node_id, clip));
                 }
             }
         }
@@ -969,9 +984,12 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             .into_iter()
             .filter(|surface_id| {
                 semantic_canonical_surface_ids.contains(surface_id)
-                    || (overview && presentation
-                        .transform_for_root(server.presentation_owner_root_for_surface(*surface_id))
-                        .is_some())
+                    || (overview
+                        && presentation
+                            .transform_for_root(
+                                server.presentation_owner_root_for_surface(*surface_id),
+                            )
+                            .is_some())
             })
             .collect::<HashSet<_>>();
         let canonical_key_by_surface = exit_parts.canonical_key_by_surface;
@@ -1108,7 +1126,11 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                     .iter()
                     .map(|surface| surface.surface_id)
             })
-            .chain(pending_closes.iter().flat_map(|content| content.surfaces.iter().map(|surface| surface.surface_id)))
+            .chain(
+                pending_closes
+                    .iter()
+                    .flat_map(|content| content.surfaces.iter().map(|surface| surface.surface_id)),
+            )
             .collect::<HashSet<_>>();
         let mut effect_instances = canonical_effects.instances.clone();
         effect_instances.retain(|instance| {
@@ -1123,7 +1145,11 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             surface_id.is_none_or(|surface_id| !exit_surface_ids.contains(&surface_id))
         });
         effect_instances.extend(server.window_exit_effects_for_presentation(&presentation, &exits));
-        effect_instances.extend(pending_closes.iter().flat_map(|content| content.effect_scene.instances.iter().cloned()));
+        effect_instances.extend(
+            pending_closes
+                .iter()
+                .flat_map(|content| content.effect_scene.instances.iter().cloned()),
+        );
         let presented_windows = match head_viewport {
             Some(viewport) => {
                 effect_instances = effect_instances
@@ -1200,8 +1226,16 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             );
         }
         let mut window_corners = server.window_corner_masks(surfaces.as_ref());
-        window_corners.retain(|mask| !pending_closes.iter().any(|content| content.root_surface_id == mask.root_surface_id));
-        window_corners.extend(pending_closes.iter().filter_map(|content| content.frozen_corner_mask));
+        window_corners.retain(|mask| {
+            !pending_closes
+                .iter()
+                .any(|content| content.root_surface_id == mask.root_surface_id)
+        });
+        window_corners.extend(
+            pending_closes
+                .iter()
+                .filter_map(|content| content.frozen_corner_mask),
+        );
         window_corners.sort_by_key(|mask| mask.root_surface_id);
         let window_shadow_style = oblivion_one::window_shadows::window_shadow_style();
         snapshot.shadows = snapshot.shadow_footprints(&window_corners, window_shadow_style);

@@ -834,7 +834,8 @@ impl CompositorState {
         let winner_group = &groups[winner_group_index];
         let root_surface_id = winner_group.root_surface_id();
         let presentation_owner_root_id = self.presentation_owner_root_for_surface(root_surface_id);
-        if !self.fullscreen_plan_allows_interaction_root(fullscreen_plan, presentation_owner_root_id)
+        if !self
+            .fullscreen_plan_allows_interaction_root(fullscreen_plan, presentation_owner_root_id)
         {
             return Err(PointerCertificateRejection::Unprovable);
         }
@@ -1476,7 +1477,10 @@ impl CompositorState {
         &self,
         scene_hit: &PointerSceneHit,
     ) -> bool {
-        let Some(current) = self.pointer_surface.as_ref().filter(|surface| surface.is_alive())
+        let Some(current) = self
+            .pointer_surface
+            .as_ref()
+            .filter(|surface| surface.is_alive())
         else {
             return false;
         };

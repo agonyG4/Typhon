@@ -242,9 +242,19 @@ pub fn lifecycle_window_frame_uv(visual: PresentationRect, client: PresentationR
         && near(client.width(), visual.width())
         && client.y() >= visual.y();
     let (x0, y0, x1, y1) = if ssd {
-        (visual.x(), visual.y(), visual.x() + visual.width(), client.y() + client.height())
+        (
+            visual.x(),
+            visual.y(),
+            visual.x() + visual.width(),
+            client.y() + client.height(),
+        )
     } else {
-        (client.x(), client.y(), client.x() + client.width(), client.y() + client.height())
+        (
+            client.x(),
+            client.y(),
+            client.x() + client.width(),
+            client.y() + client.height(),
+        )
     };
     let u = |x: f64| ((x - visual.x()) / visual.width()).clamp(0.0, 1.0);
     let v = |y: f64| ((y - visual.y()) / visual.height()).clamp(0.0, 1.0);

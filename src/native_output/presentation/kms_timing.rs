@@ -414,8 +414,8 @@ impl KmsPresentationTimingModel {
 
     fn render_latch_extra_at(self, now_ns: u64) -> u64 {
         let elapsed = now_ns.saturating_sub(self.render_latch_raised_at_ns) as f64;
-        (self.render_latch_extra_ns as f64 * 0.5_f64.powf(elapsed / RENDER_LATCH_HALF_LIFE_NS as f64))
-            as u64
+        (self.render_latch_extra_ns as f64
+            * 0.5_f64.powf(elapsed / RENDER_LATCH_HALF_LIFE_NS as f64)) as u64
     }
 
     /// How far beyond its predicted cost a late-latched render starts. Like
@@ -693,7 +693,10 @@ mod tests {
         let timing = KmsModeTiming::from_mode(&mode(325_000, 2200, 1125), 6_060_606);
         let mut model = KmsPresentationTimingModel::new(timing, 7);
         let start = 10_000_000_000;
-        assert_eq!(model.render_latch_margin_ns(start), RENDER_LATCH_BASE_MARGIN_NS);
+        assert_eq!(
+            model.render_latch_margin_ns(start),
+            RENDER_LATCH_BASE_MARGIN_NS
+        );
 
         model.note_render_readiness_lateness(start, 600_000);
         let raised = 600_000 + RENDER_LATCH_BASE_MARGIN_NS;

@@ -29,9 +29,7 @@ use wayland_server::{
     protocol::{wl_buffer, wl_shm},
 };
 
-use super::screencopy::{
-    ScreencopyFrame, ScreencopySource, capture_target_for_buffer,
-};
+use super::screencopy::{ScreencopyFrame, ScreencopySource, capture_target_for_buffer};
 use super::window_preview::MAX_WINDOW_PREVIEW_EDGE;
 use super::*;
 
@@ -283,7 +281,8 @@ impl CompositorState {
         let size = self.output_size;
         let x = (self.last_pointer_x * scale).floor();
         let y = (self.last_pointer_y * scale).floor();
-        let inside = x >= 0.0 && y >= 0.0 && x < f64::from(size.width) && y < f64::from(size.height);
+        let inside =
+            x >= 0.0 && y >= 0.0 && x < f64::from(size.width) && y < f64::from(size.height);
         let position = (x as i32, y as i32);
         let current: Vec<OutputId> = self.logical_output_ids.iter().copied().collect();
         for cursor in self.image_copy_capture.cursor_sessions.values_mut() {
@@ -456,8 +455,10 @@ impl Dispatch<ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureS
         _handle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
-        if let ext_output_image_capture_source_manager_v1::Request::CreateSource { source, output } =
-            request
+        if let ext_output_image_capture_source_manager_v1::Request::CreateSource {
+            source,
+            output,
+        } = request
         {
             let output_id = state.output_id_for_binding(&output);
             data_init.init(source, ImageCaptureSourceData::Output(output_id));
@@ -499,7 +500,9 @@ impl GlobalDispatch<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManage
     }
 }
 
-fn source_target(source: &ext_image_capture_source_v1::ExtImageCaptureSourceV1) -> ImageCaptureSourceData {
+fn source_target(
+    source: &ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+) -> ImageCaptureSourceData {
     source
         .data::<ImageCaptureSourceData>()
         .copied()
@@ -786,11 +789,8 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, Captu
     }
 }
 
-impl
-    Dispatch<
-        ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1,
-        (),
-    > for CompositorState
+impl Dispatch<ext_image_copy_capture_cursor_session_v1::ExtImageCopyCaptureCursorSessionV1, ()>
+    for CompositorState
 {
     fn request(
         state: &mut Self,
@@ -803,7 +803,10 @@ impl
     ) {
         match request {
             ext_image_copy_capture_cursor_session_v1::Request::GetCaptureSession { session } => {
-                let Some(cursor) = state.image_copy_capture.cursor_sessions.get_mut(&resource.id())
+                let Some(cursor) = state
+                    .image_copy_capture
+                    .cursor_sessions
+                    .get_mut(&resource.id())
                 else {
                     data_init.init(session, ());
                     return;

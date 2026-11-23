@@ -449,7 +449,9 @@ mod tests {
         assert!(LAMP_VERTEX_SHADER.contains("t * t * (3.0 - 2.0 * t)"));
         assert!(LAMP_VERTEX_SHADER.contains("mix(far_edge, near_edge, movement_normalized)"));
         assert!(LAMP_VERTEX_SHADER.contains("axis_position(u_portal_rect, movement_normalized)"));
-        assert!(LAMP_VERTEX_SHADER.contains("mix(far_edge, fill_edge, movement_normalized / fill)"));
+        assert!(
+            LAMP_VERTEX_SHADER.contains("mix(far_edge, fill_edge, movement_normalized / fill)")
+        );
         assert!(LAMP_VERTEX_SHADER.contains("axis_sign * (axis - far_source) / span"));
         for uniform in [
             "uniform float u_progress;",

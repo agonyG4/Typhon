@@ -208,9 +208,7 @@ pub(crate) fn select_output_format_modifier_for_presentation(
                     && renderable.modifier.0 == candidate.modifier
             })
         })
-        .filter_map(|candidate| {
-            preference_key(candidate, color_depth).map(|key| (key, candidate))
-        })
+        .filter_map(|candidate| preference_key(candidate, color_depth).map(|key| (key, candidate)))
         .collect::<Vec<_>>();
     candidates.sort_unstable_by_key(|(key, _)| *key);
     candidates.dedup_by_key(|(_, candidate)| *candidate);

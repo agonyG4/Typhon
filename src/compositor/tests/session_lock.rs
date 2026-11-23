@@ -141,7 +141,11 @@ fn wait_for_locked(
     false
 }
 
-fn spawn_server() -> (Sender<ServerCommand>, JoinHandle<OwnCompositorServer>, PathBuf) {
+fn spawn_server() -> (
+    Sender<ServerCommand>,
+    JoinHandle<OwnCompositorServer>,
+    PathBuf,
+) {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind_cpu_composition(&socket_name).unwrap();
     let socket_path = runtime_socket_path(&socket_name);
@@ -168,7 +172,8 @@ fn map_lock_surface(
         .expect("a lock surface is configured on creation");
     assert!(width > 0 && height > 0, "lock surfaces cover the output");
     lock_surface.ack_configure(serial);
-    let buffer = TestShmBuffer::new(&client.shm, &client.qh, width as usize, height as usize).unwrap();
+    let buffer =
+        TestShmBuffer::new(&client.shm, &client.qh, width as usize, height as usize).unwrap();
     buffer.attach(&surface, width as usize, height as usize);
     surface.commit();
     client.roundtrip();
@@ -195,7 +200,10 @@ fn lock_sends_locked_after_a_presented_frame_and_unlocks() {
 
     drop(buffer);
     let server = stop_controllable_test_server(commands, server_thread);
-    assert_eq!(server.state.session_lock.phase(), SessionLockPhase::Unlocked);
+    assert_eq!(
+        server.state.session_lock.phase(),
+        SessionLockPhase::Unlocked
+    );
     assert!(!server.state.session_lock.hides_content());
     assert_eq!(server.state.compliance_metrics.protocol_errors_total, 0);
 }
@@ -339,7 +347,10 @@ fn a_dead_lock_client_keeps_the_session_locked_until_a_new_client_unlocks() {
 
     drop(buffer);
     let server = stop_controllable_test_server(commands, server_thread);
-    assert_eq!(server.state.session_lock.phase(), SessionLockPhase::Unlocked);
+    assert_eq!(
+        server.state.session_lock.phase(),
+        SessionLockPhase::Unlocked
+    );
 }
 
 #[test]
@@ -358,6 +369,9 @@ fn a_dead_lock_client_leaves_the_session_abandoned() {
         observer.roundtrip();
     }
     let server = stop_controllable_test_server(commands, server_thread);
-    assert_eq!(server.state.session_lock.phase(), SessionLockPhase::Abandoned);
+    assert_eq!(
+        server.state.session_lock.phase(),
+        SessionLockPhase::Abandoned
+    );
     assert!(server.state.session_lock.hides_content());
 }

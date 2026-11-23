@@ -29,7 +29,9 @@ impl SurfaceFrameClockState {
 impl CompositorState {
     fn surface_is_visible_for_frame_work(&self, surface_id: u32) -> bool {
         if self.surface_is_visible_in_active_scene(surface_id)
-            || self.workspace_overview_live_preview_workspace(surface_id).is_some()
+            || self
+                .workspace_overview_live_preview_workspace(surface_id)
+                .is_some()
         {
             return true;
         }

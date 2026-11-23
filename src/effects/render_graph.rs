@@ -2932,11 +2932,9 @@ fn compile_frame_execution_graph(
             source_damage,
             output_bounds,
         );
-        let stable_backdrop_signature = instance
-            .stable_backdrop_signature
-            .filter(|_| {
-                program.lowering.uses_backdrop && !precomputed_consumers.contains(&instance.id)
-            });
+        let stable_backdrop_signature = instance.stable_backdrop_signature.filter(|_| {
+            program.lowering.uses_backdrop && !precomputed_consumers.contains(&instance.id)
+        });
         if stable_backdrop_signature.is_some() {
             // Capture and blur the whole output: the blurred texture then
             // depends only on the backdrop, not on this window's size.

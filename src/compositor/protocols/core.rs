@@ -180,7 +180,8 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompositorState {
                             .viewport_for_change(viewport_change)
                             .destination
                             .or_else(|| {
-                                let scale = data.buffer_scale_for_change(buffer_scale_change).max(1);
+                                let scale =
+                                    data.buffer_scale_for_change(buffer_scale_change).max(1);
                                 let size = buffer_size?;
                                 let (width, height) = match data
                                     .buffer_transform_for_change(buffer_transform_change)

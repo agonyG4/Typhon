@@ -1768,7 +1768,11 @@ fn real_gles_window_shadow_falls_off_outside_and_is_cut_inside_the_window() {
     let alpha = |x: u32, y: u32| pixels[((y * 32 + x) * 4 + 3) as usize];
     // Just outside the left and right edges the falloff is still strong.
     assert!((200..=250).contains(&alpha(9, 16)), "left {}", alpha(9, 16));
-    assert!((200..=250).contains(&alpha(22, 16)), "right {}", alpha(22, 16));
+    assert!(
+        (200..=250).contains(&alpha(22, 16)),
+        "right {}",
+        alpha(22, 16)
+    );
     // The window body is cut out of the shadow, and the far field is empty.
     assert_eq!(alpha(15, 16), 0);
     assert_eq!(alpha(11, 16), 0);
@@ -1786,10 +1790,8 @@ fn real_gles_screenshot_scene_draw_keeps_windows_next_to_their_shadow() {
     let mut harness = GlesEffectTestHarness::new(32, 32);
     let shadow_key = rgba_to_pixel([0, 0, 0, 128]);
     let window_key = rgba_to_pixel([255, 0, 0, 255]);
-    let shadow_texture =
-        create_effect_test_texture(&harness.gl, 1, 1, &[0, 0, 0, 128]);
-    let window_texture =
-        create_effect_test_texture(&harness.gl, 1, 1, &[255, 0, 0, 255]);
+    let shadow_texture = create_effect_test_texture(&harness.gl, 1, 1, &[0, 0, 0, 128]);
+    let window_texture = create_effect_test_texture(&harness.gl, 1, 1, &[255, 0, 0, 255]);
     harness
         .renderer
         .resources

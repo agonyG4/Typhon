@@ -120,7 +120,9 @@ fn exclusive_body_hit_point(
         }
     }
 
-    panic!("target surface {target_surface_id} has no exclusive body point below the current stack");
+    panic!(
+        "target surface {target_surface_id} has no exclusive body point below the current stack"
+    );
 }
 
 fn rectangles_overlap(left: Geometry, right: Geometry) -> bool {

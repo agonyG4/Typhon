@@ -6726,11 +6726,23 @@ fn menu_blur_over_repainting_window_blur_matches_full_render() {
     let cases: [(&str, Vec<OutputRect>, Vec<OutputRect>); 4] = [
         ("window", vec![a_rect], vec![a_rect]),
         ("window+title", vec![a_with_title], vec![a_with_title]),
-        ("window, repaint with age history", vec![a_rect], vec![a_with_title]),
-        ("compile full, repaint window", vec![OutputRect::new(0, 0, 640, 400)], vec![a_rect]),
+        (
+            "window, repaint with age history",
+            vec![a_rect],
+            vec![a_with_title],
+        ),
+        (
+            "compile full, repaint window",
+            vec![OutputRect::new(0, 0, 640, 400)],
+            vec![a_rect],
+        ),
     ];
-    for kawase in [effects::EffectDebugKawaseMode::Partial, effects::EffectDebugKawaseMode::Full] {
-        let config = effects::EffectDebugConfig::new(effects::EffectDebugCaptureMode::Replay, kawase);
+    for kawase in [
+        effects::EffectDebugKawaseMode::Partial,
+        effects::EffectDebugKawaseMode::Full,
+    ] {
+        let config =
+            effects::EffectDebugConfig::new(effects::EffectDebugCaptureMode::Replay, kawase);
         for (label, compile_damage, repaint) in &cases {
             let mut harness = GlesEffectTestHarness::new(output_size.0, output_size.1);
             harness.install_texture_backed_output();
@@ -6771,9 +6783,28 @@ fn menu_blur_over_repainting_window_blur_matches_full_render() {
                 let mut worst = (0_u8, 0_u32, 0_u32);
                 for y in 0..output_size.1 {
                     for x in 0..output_size.0 {
-                        let a = diagnostic_pixel_for_origin(&candidate, output_size.0, output_size.1, x, y, origin);
-                        let r = diagnostic_pixel_for_origin(&reference, output_size.0, output_size.1, x, y, origin);
-                        let d = a.iter().zip(r.iter()).map(|(a, r)| a.abs_diff(*r)).max().unwrap_or(0);
+                        let a = diagnostic_pixel_for_origin(
+                            &candidate,
+                            output_size.0,
+                            output_size.1,
+                            x,
+                            y,
+                            origin,
+                        );
+                        let r = diagnostic_pixel_for_origin(
+                            &reference,
+                            output_size.0,
+                            output_size.1,
+                            x,
+                            y,
+                            origin,
+                        );
+                        let d = a
+                            .iter()
+                            .zip(r.iter())
+                            .map(|(a, r)| a.abs_diff(*r))
+                            .max()
+                            .unwrap_or(0);
                         if d > 2 {
                             count += 1;
                         }

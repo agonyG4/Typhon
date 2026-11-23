@@ -99,17 +99,20 @@ fn shell_backdrop_validated_scene<'a>(
         return std::borrow::Cow::Borrowed(scene);
     }
     let shared_enabled = super::super::effects::shared_backdrops_enabled();
-    let point_start = scene.shared_backdrop_point.filter(|_| shared_enabled).and_then(|point| {
-        let (start, _) = super::super::effects::composition_range_with_metadata(
-            commands,
-            layers,
-            visual_groups,
-            point.anchor,
-            Some(point.visual_group),
-            compositor::EffectAnchorScope::VisualGroup,
-        );
-        (start < commands.len()).then_some(start)
-    });
+    let point_start = scene
+        .shared_backdrop_point
+        .filter(|_| shared_enabled)
+        .and_then(|point| {
+            let (start, _) = super::super::effects::composition_range_with_metadata(
+                commands,
+                layers,
+                visual_groups,
+                point.anchor,
+                Some(point.visual_group),
+                compositor::EffectAnchorScope::VisualGroup,
+            );
+            (start < commands.len()).then_some(start)
+        });
     let keeps_shared_backdrop = |instance: &compositor::ResolvedEffectInstance| {
         let Some(point_start) = point_start else {
             return false;
@@ -664,9 +667,15 @@ impl FramePipeline<'_> {
         if crate::egl_renderer::effects::take_scene_trace_frame() {
             trace_scene_frame(request);
         }
-        self.scene.current_surface_damage = (damage_authority_available
-            && !request.effects.is_empty())
-        .then(|| surface_output_damage(request.surfaces, request.output_scale, frame.width, frame.height));
+        self.scene.current_surface_damage =
+            (damage_authority_available && !request.effects.is_empty()).then(|| {
+                surface_output_damage(
+                    request.surfaces,
+                    request.output_scale,
+                    frame.width,
+                    frame.height,
+                )
+            });
         let output_damage = self.scene.damage_tracker.damage_for_frame(
             frame.width,
             frame.height,
@@ -831,10 +840,10 @@ impl FramePipeline<'_> {
             let debug_config = *super::super::effects::effect_debug_config();
             let terminal_kawase_fusion = super::super::effects::terminal_fusion_allowed()
                 && super::super::effects::terminal_fusion_enabled(
-                self.effects.terminal_blur_fusion_policy,
-                self.effects.canonical_blur_semantics_policy,
-                debug_config.kawase_mode(),
-            );
+                    self.effects.terminal_blur_fusion_policy,
+                    self.effects.canonical_blur_semantics_policy,
+                    debug_config.kawase_mode(),
+                );
             let uncovered_scene;
             let scene_effects = if super::super::effects::effect_coverage_enabled() {
                 request.effects
@@ -1529,7 +1538,10 @@ mod tests {
 fn trace_scene_frame(request: &EglSceneDrawRequest<'_>) {
     use std::fmt::Write as _;
     let mono_ns = {
-        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
         // SAFETY: valid out pointer for clock_gettime.
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
         ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
@@ -1576,7 +1588,11 @@ fn trace_scene_frame(request: &EglSceneDrawRequest<'_>) {
         );
     }
     for opacity in request.presentation_opacities {
-        let _ = write!(line, " opacity={}:{:?}", opacity.root_surface_id, opacity.opacity);
+        let _ = write!(
+            line,
+            " opacity={}:{:?}",
+            opacity.root_surface_id, opacity.opacity
+        );
     }
     for clip in request.presentation_clips {
         let _ = write!(line, " clip={}:{:?}", clip.root_surface_id, clip.clip);

@@ -3025,12 +3025,7 @@ pub fn surface_render_plan_with_clip(
                 );
             }
             let max_extent = if extent.edge_extend { max_extent } else { 1.0 };
-            content_uv.sub_quad(
-                0.0,
-                0.0,
-                width.min(max_extent),
-                height.min(max_extent),
-            )
+            content_uv.sub_quad(0.0, 0.0, width.min(max_extent), height.min(max_extent))
         }
         _ => content_uv,
     };

@@ -847,12 +847,11 @@ impl LampRenderState {
                     .find(|mask| mask.root_surface_id == sample.root_surface_id)
                     .map(|mask| mask.radius);
                 let source = sample.visual_group.presented_source_visual_rect;
-                let frame = lamp_window_frame_uv(
-                    source,
-                    sample.visual_group.presented_source_client_rect,
-                );
+                let frame =
+                    lamp_window_frame_uv(source, sample.visual_group.presented_source_client_rect);
                 if let Some(location) = &uniforms.window_radius {
-                    let radius = window_corner.map_or(0.0, |radius| f64::from(radius) * output_scale);
+                    let radius =
+                        window_corner.map_or(0.0, |radius| f64::from(radius) * output_scale);
                     context.gl.uniform_1_f32(Some(location), radius as f32);
                 }
                 if let Some(location) = &uniforms.window_frame {

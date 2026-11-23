@@ -98,9 +98,7 @@ fn egl_context_priority_extension_matching_requires_an_exact_whitespace_token() 
 #[test]
 fn egl_context_priority_candidate_plans_follow_policy_and_extension_state() {
     use EglContextCreationCandidate::{Default, High, Realtime};
-    use EglPriorityExtensionSupport::{
-        Available, AvailableWithRealtime, QueryFailed, Unsupported,
-    };
+    use EglPriorityExtensionSupport::{Available, AvailableWithRealtime, QueryFailed, Unsupported};
 
     for (policy, extension, expected) in [
         (

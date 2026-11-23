@@ -41,11 +41,13 @@ impl CompositorState {
     /// True when `root_surface_id` is the bare desktop: the wallpaper or
     /// Eclipse's desktop input surface.
     fn is_desktop_surface(&self, root_surface_id: u32) -> bool {
-        self.layer_surfaces.get(&root_surface_id).is_some_and(|role| {
-            role.committed.layer == Layer::Background
-                || (role.committed.layer == Layer::Bottom
-                    && role.namespace == DESKTOP_INTERACTION_NAMESPACE)
-        })
+        self.layer_surfaces
+            .get(&root_surface_id)
+            .is_some_and(|role| {
+                role.committed.layer == Layer::Background
+                    || (role.committed.layer == Layer::Bottom
+                        && role.namespace == DESKTOP_INTERACTION_NAMESPACE)
+            })
     }
 
     /// Handles a pointer press before it is delivered. `root_surface_id` is
@@ -224,11 +226,8 @@ impl CompositorState {
         if !moved {
             return false;
         }
-        let animated_target = WindowGeometry::new(
-            placement,
-            previous_visual.width,
-            previous_visual.height,
-        );
+        let animated_target =
+            WindowGeometry::new(placement, previous_visual.width, previous_visual.height);
         self.animate_toplevel_visual_geometry(
             root_surface_id,
             previous_visual,

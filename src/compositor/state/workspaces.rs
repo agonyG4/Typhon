@@ -620,7 +620,9 @@ impl CompositorState {
         &mut self,
         desired: &HashMap<WindowId, WorkspaceLocation>,
     ) -> bool {
-        self.apply_workspace_membership_transition(self.plan_workspace_membership_transition(desired))
+        self.apply_workspace_membership_transition(
+            self.plan_workspace_membership_transition(desired),
+        )
     }
 
     fn move_window_family_to_location(

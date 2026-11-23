@@ -211,9 +211,7 @@ impl NativeRuntime {
                     NativeDeadlineOwner::ScratchMaintenance => "deadline:scratch_maintenance",
                     NativeDeadlineOwner::CursorAnimation => "deadline:cursor_animation",
                     NativeDeadlineOwner::SecondaryHold => "deadline:secondary_hold",
-                    NativeDeadlineOwner::ResizeConfigureLead => {
-                        "deadline:resize_configure_lead"
-                    }
+                    NativeDeadlineOwner::ResizeConfigureLead => "deadline:resize_configure_lead",
                     NativeDeadlineOwner::IdleNotification => "deadline:idle_notification",
                     NativeDeadlineOwner::HotCorner => "deadline:hot_corner",
                 }

@@ -750,7 +750,8 @@ fn window_maximize_entry_uses_the_kde_policy_curve_through_real_state() {
     assert_eq!(
         curve,
         Some(
-            PresentationAnimationPolicy::eased().curve_for(PresentationAnimationKind::MaximizeEnter,)
+            PresentationAnimationPolicy::eased()
+                .curve_for(PresentationAnimationKind::MaximizeEnter,)
         )
     );
 }
@@ -787,7 +788,8 @@ fn window_maximize_exit_uses_the_kde_policy_curve_through_real_state() {
     assert_eq!(
         curve,
         Some(
-            PresentationAnimationPolicy::eased().curve_for(PresentationAnimationKind::MaximizeExit,)
+            PresentationAnimationPolicy::eased()
+                .curve_for(PresentationAnimationKind::MaximizeExit,)
         )
     );
 }
@@ -2499,10 +2501,7 @@ fn client_led_left_edge_resize_keeps_committed_visual_before_client_commit() {
     // ...but frame and content stay at the committed geometry.
     assert_eq!(server.renderable_surfaces()[0].width, 300);
     assert_eq!(logical_visual_clip(&server.renderable_surfaces()[0]), None);
-    assert_eq!(
-        origins.first().copied(),
-        Some(render::FIRST_SURFACE_OFFSET)
-    );
+    assert_eq!(origins.first().copied(), Some(render::FIRST_SURFACE_OFFSET));
 }
 
 #[test]
@@ -2513,11 +2512,9 @@ fn client_led_left_edge_resize_moves_with_the_client_commit() {
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
-    let state = create_buffered_toplevel_then_left_edge_shrink_and_commit_mid_drag(
-        &socket_path,
-        &commands,
-    )
-    .unwrap();
+    let state =
+        create_buffered_toplevel_then_left_edge_shrink_and_commit_mid_drag(&socket_path, &commands)
+            .unwrap();
     let server = stop_controllable_test_server(commands, server_thread);
     let origins = render::surface_origins(server.renderable_surfaces());
 

@@ -2411,7 +2411,9 @@ mod genie_motion {
     #[test]
     #[ignore = "dumps genie outlines as JSON to $GENIE_DUMP"]
     fn dump_genie_outlines() {
-        let Ok(path) = std::env::var("GENIE_DUMP") else { return };
+        let Ok(path) = std::env::var("GENIE_DUMP") else {
+            return;
+        };
         let source = rect(330.0, 30.0, 1130.0, 760.0);
         let anchor = rect(1190.0, 1015.0, 54.0, 54.0);
         let mut frames = Vec::new();
@@ -2425,20 +2427,37 @@ mod genie_motion {
                     0.5,
                     0.0,
                     lamp_motion_channels(p, 0.0),
-                    [source.x() + source.width() * u, source.y() + source.height() * v],
+                    [
+                        source.x() + source.width() * u,
+                        source.y() + source.height() * v,
+                    ],
                 )
             };
             let mut outline = Vec::new();
-            for i in 0..=40 { outline.push(warp(0.0, f64::from(i) / 40.0)); }
-            for i in 0..=40 { outline.push(warp(f64::from(i) / 40.0, 1.0)); }
-            for i in (0..=40).rev() { outline.push(warp(1.0, f64::from(i) / 40.0)); }
-            for i in (0..=40).rev() { outline.push(warp(f64::from(i) / 40.0, 0.0)); }
+            for i in 0..=40 {
+                outline.push(warp(0.0, f64::from(i) / 40.0));
+            }
+            for i in 0..=40 {
+                outline.push(warp(f64::from(i) / 40.0, 1.0));
+            }
+            for i in (0..=40).rev() {
+                outline.push(warp(1.0, f64::from(i) / 40.0));
+            }
+            for i in (0..=40).rev() {
+                outline.push(warp(f64::from(i) / 40.0, 0.0));
+            }
             let rows: Vec<Vec<[f64; 2]>> = (0..=16)
-                .map(|r| (0..=20).map(|c| warp(f64::from(c) / 20.0, f64::from(r) / 16.0)).collect())
+                .map(|r| {
+                    (0..=20)
+                        .map(|c| warp(f64::from(c) / 20.0, f64::from(r) / 16.0))
+                        .collect()
+                })
                 .collect();
             frames.push(format!(
                 "{{\"p\":{p},\"opacity\":{},\"outline\":{:?},\"rows\":{:?}}}",
-                lamp_opacity(p), outline, rows
+                lamp_opacity(p),
+                outline,
+                rows
             ));
         }
         std::fs::write(path, format!("[{}]", frames.join(","))).unwrap();

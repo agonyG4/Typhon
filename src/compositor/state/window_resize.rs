@@ -239,8 +239,7 @@ impl CompositorState {
     /// previewed.
     pub(in crate::compositor) fn interactive_resize_root(&self) -> Option<u32> {
         let interaction = self.window_interaction?;
-        (matches!(interaction.kind, WindowInteractionKind::Resize(_))
-            && !interaction.tiled_resize)
+        (matches!(interaction.kind, WindowInteractionKind::Resize(_)) && !interaction.tiled_resize)
             .then_some(interaction.root_surface_id)
     }
 

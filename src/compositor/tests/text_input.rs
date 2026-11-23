@@ -272,7 +272,11 @@ impl InputMethod {
     }
 }
 
-fn spawn_server() -> (Sender<ServerCommand>, JoinHandle<OwnCompositorServer>, PathBuf) {
+fn spawn_server() -> (
+    Sender<ServerCommand>,
+    JoinHandle<OwnCompositorServer>,
+    PathBuf,
+) {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind(&socket_name).unwrap();
     let socket_path = runtime_socket_path(&socket_name);
@@ -324,8 +328,7 @@ fn input_method_strings_reach_the_enabled_text_input_of_the_focused_surface() {
         ]
     );
 
-    im.input_method
-        .set_preedit_string("ç".to_owned(), 0, 2);
+    im.input_method.set_preedit_string("ç".to_owned(), 0, 2);
     im.input_method.commit(1);
     im.input_method.commit_string("é".to_owned());
     im.input_method.delete_surrounding_text(1, 0);
@@ -387,7 +390,9 @@ fn keyboard_grab_takes_keys_only_while_a_text_input_is_active() {
     // The input method forwards a key back through a virtual keyboard; it
     // reaches the client, not the grab.
     let qh = im.peer.queue.handle();
-    let virtual_keyboard = im.virtual_keyboards.create_virtual_keyboard(&im.seat, &qh, ());
+    let virtual_keyboard = im
+        .virtual_keyboards
+        .create_virtual_keyboard(&im.seat, &qh, ());
     let keymap = File::open("/dev/null").unwrap();
     virtual_keyboard.keymap(1, keymap.as_fd(), 0);
     virtual_keyboard.key(0, 32, 1);
@@ -422,7 +427,9 @@ fn virtual_keyboard_key_before_keymap_is_a_protocol_error() {
     let (commands, server_thread, socket_path) = spawn_server();
     let mut im = InputMethod::connect(&socket_path);
     let qh = im.peer.queue.handle();
-    let virtual_keyboard = im.virtual_keyboards.create_virtual_keyboard(&im.seat, &qh, ());
+    let virtual_keyboard = im
+        .virtual_keyboards
+        .create_virtual_keyboard(&im.seat, &qh, ());
     virtual_keyboard.key(0, 30, 1);
     im.peer.connection.flush().unwrap();
     assert!(im.peer.queue.roundtrip(&mut im.peer.state).is_err());
@@ -470,8 +477,7 @@ fn input_popup_is_drawn_below_the_text_cursor_only_while_active() {
     let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
     let shm: client_wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
     let seat: client_wl_seat::WlSeat = globals.bind(&qh, 1..=7, ()).unwrap();
-    let manager: client_im_manager::ZwpInputMethodManagerV2 =
-        globals.bind(&qh, 1..=1, ()).unwrap();
+    let manager: client_im_manager::ZwpInputMethodManagerV2 = globals.bind(&qh, 1..=1, ()).unwrap();
     let input_method = manager.get_input_method(&seat, &qh, Log::default());
     let popup_log = Log::default();
     let surface = compositor.create_surface(&qh, ());

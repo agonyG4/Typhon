@@ -13,9 +13,14 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> PresentationRect {
 fn scale_close_uses_physical_source_and_centered_ninety_four_percent_target() {
     let source = rect(100.0, 200.0, 500.0, 400.0);
     let source_opacity = PresentationOpacity::new(0.37).expect("presented opacity");
-    let plan =
-        window_close_animation_plan(AnimationEffect::WindowScale, source, source_opacity, 1.0, None)
-            .expect("scale close plan");
+    let plan = window_close_animation_plan(
+        AnimationEffect::WindowScale,
+        source,
+        source_opacity,
+        1.0,
+        None,
+    )
+    .expect("scale close plan");
 
     assert_eq!(plan.geometry_start, source);
     assert_eq!(plan.geometry_target, rect(115.0, 212.0, 470.0, 376.0));
@@ -27,9 +32,14 @@ fn scale_close_uses_physical_source_and_centered_ninety_four_percent_target() {
 fn glide_close_recedes_about_the_bottom_edge_like_kwin() {
     let source = rect(33.0, 71.0, 511.0, 297.0);
     let source_opacity = PresentationOpacity::new(0.63).expect("presented opacity");
-    let plan =
-        window_close_animation_plan(AnimationEffect::WindowGlide, source, source_opacity, 1.0, None)
-            .expect("glide close plan");
+    let plan = window_close_animation_plan(
+        AnimationEffect::WindowGlide,
+        source,
+        source_opacity,
+        1.0,
+        None,
+    )
+    .expect("glide close plan");
 
     assert_eq!(plan.geometry_start, source);
     let target = plan.geometry_target;
@@ -102,9 +112,14 @@ fn close_planner_rejects_non_window_effects_and_invalid_speed() {
 fn popin_close_shrinks_to_the_five_pixel_minimum_and_fades_quickly() {
     let source = rect(100.0, 200.0, 500.0, 400.0);
     let source_opacity = PresentationOpacity::new(0.8).expect("presented opacity");
-    let plan =
-        window_close_animation_plan(AnimationEffect::WindowPopin, source, source_opacity, 1.0, None)
-            .expect("popin close plan");
+    let plan = window_close_animation_plan(
+        AnimationEffect::WindowPopin,
+        source,
+        source_opacity,
+        1.0,
+        None,
+    )
+    .expect("popin close plan");
 
     assert_eq!(plan.geometry_start, source);
     assert_eq!(plan.geometry_target, rect(347.5, 397.5, 5.0, 5.0));
@@ -126,8 +141,9 @@ fn slide_close_leaves_through_the_nearest_output_edge() {
     let opaque = PresentationOpacity::OPAQUE;
     // Nearest to the right edge.
     let right = rect(1500.0, 300.0, 400.0, 300.0);
-    let plan = window_close_animation_plan(AnimationEffect::WindowSlide, right, opaque, 1.0, output)
-        .expect("slide close plan");
+    let plan =
+        window_close_animation_plan(AnimationEffect::WindowSlide, right, opaque, 1.0, output)
+            .expect("slide close plan");
     assert_eq!(plan.geometry_target, rect(1920.0, 300.0, 400.0, 300.0));
     assert_eq!(plan.opacity_target, PresentationOpacity::TRANSPARENT);
     // Nearest to the top edge.

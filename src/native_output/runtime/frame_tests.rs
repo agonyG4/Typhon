@@ -753,9 +753,10 @@ fn workspace_overview_frame_has_no_compositor_chrome_and_blocks_scanout() {
     assert!(!frame.special_workspace_dim.is_active());
     assert!(frame.presentation_snapshot.presented_windows.is_empty());
     assert!(
-        server.direct_scanout_scene_blockers().reasons().contains(
-            &oblivion_one::compositor::DirectScanoutSceneRejection::WorkspaceOverview,
-        )
+        server
+            .direct_scanout_scene_blockers()
+            .reasons()
+            .contains(&oblivion_one::compositor::DirectScanoutSceneRejection::WorkspaceOverview,)
     );
     drop(frame);
 

@@ -4030,9 +4030,11 @@ fn rounded_window_corners_apply_only_in_normal_mode() {
     assert_eq!(masks[0].radius, 12.0);
     assert_eq!(masks[0].root_surface_id, snapshot.surface_id);
     assert_eq!(masks[0].insets, [0.0; 4]);
-    assert!(state
-        .window_corner_coverage(&surfaces[0], (10, 20))
-        .is_some());
+    assert!(
+        state
+            .window_corner_coverage(&surfaces[0], (10, 20))
+            .is_some()
+    );
 
     for mode in [ToplevelMode::Maximized, ToplevelMode::Fullscreen] {
         state.window_mut(id).expect("window").state.set_mode(mode);

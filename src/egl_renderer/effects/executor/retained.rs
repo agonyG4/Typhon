@@ -479,7 +479,11 @@ pub(crate) fn scene_trace_stage_probe(
     }
     let w = w.min(output_size.0 - x);
     let h = h.min(output_size.1 - y);
-    let row = if bottom_left_origin { output_size.1 - y - h } else { y };
+    let row = if bottom_left_origin {
+        output_size.1 - y - h
+    } else {
+        y
+    };
     let mut pixels = vec![0_u8; w as usize * h as usize * 4];
     unsafe {
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, framebuffer);

@@ -588,7 +588,11 @@ fn active_workspace_slide_coexists_with_new_window_exit_preparation() {
 
     // The slide keeps running; the exit records the workspace it closed on.
     assert!(state.workspace_presentation.transition().is_some());
-    assert!(state.window_exit_payloads.has_prepared_root(root_surface_id));
+    assert!(
+        state
+            .window_exit_payloads
+            .has_prepared_root(root_surface_id)
+    );
 }
 
 #[test]
@@ -1561,11 +1565,21 @@ fn evidence_surface_id() -> u32 {
 
 #[test]
 fn pending_close_renders_the_presented_buffer_after_client_replaces_it() {
-    let (mut state, root, node, _) = admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
+    let (mut state, root, node, _) =
+        admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
     publish_admission_evidence(&mut state, root, node, 1);
-    let presented = state.renderable_surfaces.iter().find(|surface| surface.surface_id == root).unwrap().commit_sequence;
+    let presented = state
+        .renderable_surfaces
+        .iter()
+        .find(|surface| surface.surface_id == root)
+        .unwrap()
+        .commit_sequence;
     assert!(state.prepare_window_exit(root));
-    assert!(state.window_exit_payloads.mark_pending_close(root, u64::MAX));
+    assert!(
+        state
+            .window_exit_payloads
+            .mark_pending_close(root, u64::MAX)
+    );
     let mut replacement = shm_surface(root);
     replacement.commit_sequence = SurfaceCommitSequence(2);
     assert_ne!(replacement.commit_sequence, presented);
@@ -1582,7 +1596,8 @@ fn pending_close_renders_the_presented_buffer_after_client_replaces_it() {
 
 #[test]
 fn ignored_pending_close_expires_and_restores_live_rendering() {
-    let (mut state, root, node, _) = admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
+    let (mut state, root, node, _) =
+        admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
     publish_admission_evidence(&mut state, root, node, 1);
     assert!(state.prepare_window_exit(root));
     assert!(state.window_exit_payloads.mark_pending_close(root, 100));
@@ -1594,14 +1609,20 @@ fn ignored_pending_close_expires_and_restores_live_rendering() {
     assert!(state.window_exit_payloads.is_pending_close(root));
     state.progress_surface_pacing(100);
     assert!(!state.window_exit_payloads.has_prepared_root(root));
-    let (surfaces, _, _) = state.merge_window_exit_surfaces(std::borrow::Cow::Owned(state.renderable_surfaces.clone()), std::borrow::Cow::Owned(vec![node]), std::borrow::Cow::Owned(vec![root]), &[]);
+    let (surfaces, _, _) = state.merge_window_exit_surfaces(
+        std::borrow::Cow::Owned(state.renderable_surfaces.clone()),
+        std::borrow::Cow::Owned(vec![node]),
+        std::borrow::Cow::Owned(vec![root]),
+        &[],
+    );
     assert_eq!(surfaces[0].commit_sequence, SurfaceCommitSequence(2));
     assert_eq!(state.next_surface_pacing_deadline_ns(), None);
 }
 
 #[test]
 fn cancel_pending_close_is_idempotent_and_removes_reservation() {
-    let (mut state, root, node, _) = admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
+    let (mut state, root, node, _) =
+        admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
     publish_admission_evidence(&mut state, root, node, 1);
     assert!(state.prepare_window_exit(root));
     assert!(state.window_exit_payloads.mark_pending_close(root, 100));
@@ -1614,7 +1635,11 @@ fn cancel_pending_close_is_idempotent_and_removes_reservation() {
 fn pending_close_consumes_the_same_held_buffer_on_unmap() {
     let (mut state, root, _, _, candidate, _) = direct_fullscreen_xdg_window();
     promote_direct_candidate(&mut state, &candidate, 12, 12_000);
-    let sync_point = ExplicitSyncPoint::for_tests_with_signal_script(91, candidate.buffer_identity.id().get(), [true]);
+    let sync_point = ExplicitSyncPoint::for_tests_with_signal_script(
+        91,
+        candidate.buffer_identity.id().get(),
+        [true],
+    );
     let release = crate::compositor::state_data::DmabufReleaseObligation {
         buffer_id: candidate.buffer_identity.id(),
         release: crate::compositor::state_data::SurfaceBufferRelease::ExplicitSync(sync_point),
@@ -1623,14 +1648,34 @@ fn pending_close_consumes_the_same_held_buffer_on_unmap() {
     state.reserve_pending_close(root);
     assert!(state.window_exit_payloads.is_pending_close(root));
     state.reserve_pending_close(root);
-    assert_eq!(state.window_exit_payloads.held_release_obligations().count(), 1);
+    assert_eq!(
+        state
+            .window_exit_payloads
+            .held_release_obligations()
+            .count(),
+        1
+    );
     state.begin_xdg_empty_or_unmap_commit(root);
-    assert!(state.commit_surface_remove_content(root, SurfaceCommitSequence(2), Vec::new(), super::surface_transactions::SurfacePublicationSource::RemoveContent));
+    assert!(state.commit_surface_remove_content(
+        root,
+        SurfaceCommitSequence(2),
+        Vec::new(),
+        super::surface_transactions::SurfacePublicationSource::RemoveContent
+    ));
     assert!(!state.window_exit_payloads.is_pending_close(root));
     let exits = state.active_window_exit_render_groups();
     assert_eq!(exits.len(), 1);
-    assert_eq!(exits[0].content.surfaces[0].buffer_id(), candidate.buffer_identity.id());
-    assert_eq!(state.window_exit_payloads.held_release_obligations().count(), 1);
+    assert_eq!(
+        exits[0].content.surfaces[0].buffer_id(),
+        candidate.buffer_identity.id()
+    );
+    assert_eq!(
+        state
+            .window_exit_payloads
+            .held_release_obligations()
+            .count(),
+        1
+    );
     assert!(state.pending_dmabuf_buffer_releases.is_empty());
     assert!(state.retire_window_exit_for_root(root));
     assert_eq!(state.pending_dmabuf_buffer_releases.len(), 1);
@@ -1638,8 +1683,10 @@ fn pending_close_consumes_the_same_held_buffer_on_unmap() {
 
 #[test]
 fn close_focused_xdg_window_reserves_the_presented_frame() {
-    let (mut state, root, node, window_id) = admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
-    let (_display, _client) = super::window_decoration_tests::install_test_toplevel_role(&mut state, root);
+    let (mut state, root, node, window_id) =
+        admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
+    let (_display, _client) =
+        super::window_decoration_tests::install_test_toplevel_role(&mut state, root);
     state.focused_window_id = Some(window_id);
     publish_admission_evidence(&mut state, root, node, 1);
     assert!(state.close_focused_window());
@@ -1729,7 +1776,10 @@ fn fade_slide_and_unfold_closes_are_admitted_and_activate() {
             .expect("select Window Close effect");
         publish_admission_evidence(&mut state, root_surface_id, scene_node_id, 1);
 
-        assert!(state.prepare_window_exit(root_surface_id), "{effect:?} prepares");
+        assert!(
+            state.prepare_window_exit(root_surface_id),
+            "{effect:?} prepares"
+        );
         assert!(
             state.activate_prepared_window_exit(root_surface_id),
             "{effect:?} activates"

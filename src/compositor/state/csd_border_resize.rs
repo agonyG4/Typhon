@@ -239,9 +239,9 @@ impl CompositorState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::hit_testing::PointerSceneHit;
     use super::csd_border_resize_edges;
     use crate::compositor::interaction::{InteractionCursorOverride, InteractionCursorShape};
-    use super::super::hit_testing::PointerSceneHit;
     use crate::compositor::{CompositorState, ResizeEdges};
 
     #[test]

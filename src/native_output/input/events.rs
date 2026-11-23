@@ -267,7 +267,9 @@ pub(crate) enum NativeWindowAction {
     ToggleFullscreen,
     ToggleFocusedWindowLayout,
     ToggleDesktopReveal,
-    ToggleWorkspaceOverview { application: bool },
+    ToggleWorkspaceOverview {
+        application: bool,
+    },
     SwitchWorkspace(WorkspaceId),
     MoveFocusedWindowToWorkspace(WorkspaceId),
     ToggleSpecialWorkspace(SpecialWorkspaceId),

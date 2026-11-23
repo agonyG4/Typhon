@@ -1990,8 +1990,7 @@ impl CompositorState {
                 );
             }
             true
-        } else if !terminal && self.resize_configure_lead_defers_admission(pending.surface_id)
-        {
+        } else if !terminal && self.resize_configure_lead_defers_admission(pending.surface_id) {
             // The lead timer sends the configure; admission only moves the
             // preview. Count it so an absent timer hands the configure back.
             if self.resize_configure_lead.target.is_some() {

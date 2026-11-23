@@ -6072,7 +6072,9 @@ fn pending_frame_callback_does_not_make_an_animating_frame_protocol_only() {
     state.set_surface_placement(surface_id, SurfacePlacement::absolute_root_at(360, 250));
     state.rebuild_active_scene_view();
     state.presentation_animator.set_enabled(true);
-    let source = state.current_presentation_rect_for_root(surface_id).unwrap();
+    let source = state
+        .current_presentation_rect_for_root(surface_id)
+        .unwrap();
     state.publish_presented_window_geometry(1, PresentedWindowGeometry::new(surface_id, source));
     // The client is idle, waiting on its frame callback.
     state.visible_pending_frame_callback_count = 1;
@@ -6085,7 +6087,6 @@ fn pending_frame_callback_does_not_make_an_animating_frame_protocol_only() {
         "the fullscreen animation must keep the output repainting"
     );
 }
-
 
 #[test]
 fn animated_decoration_keeps_titlebar_and_border_thickness() {
@@ -6153,7 +6154,9 @@ fn fullscreen_transitions_ignore_the_titlebar_without_waiting_for_the_client() {
     state.rebuild_active_scene_view();
     state.presentation_animator.set_enabled(true);
     let titlebar = f64::from(state.decoration_theme.metrics().titlebar_height);
-    let source = state.current_presentation_rect_for_root(surface_id).unwrap();
+    let source = state
+        .current_presentation_rect_for_root(surface_id)
+        .unwrap();
     state.publish_presented_window_geometry(1, PresentedWindowGeometry::new(surface_id, source));
     let decorations = |state: &CompositorState| {
         state
@@ -6164,8 +6167,14 @@ fn fullscreen_transitions_ignore_the_titlebar_without_waiting_for_the_client() {
 
     // Entering: the client has not acknowledged dropping SSD yet.
     assert!(state.set_root_window_mode(surface_id, ToplevelMode::Fullscreen));
-    assert_eq!(decorations(&state), 0, "fullscreen never draws the titlebar");
-    let scene_node = state.presentation_scene_node_id_for_root(surface_id).unwrap();
+    assert_eq!(
+        decorations(&state),
+        0,
+        "fullscreen never draws the titlebar"
+    );
+    let scene_node = state
+        .presentation_scene_node_id_for_root(surface_id)
+        .unwrap();
     let start = state
         .presentation_animator
         .sample_at_transition_start_for_scene_node(scene_node)
@@ -6213,7 +6222,9 @@ fn fullscreen_entry_mid_frame_root(
     state.xdg_surface_lifecycles.entry(surface_id).or_default();
     let (_display, _client) = install_test_toplevel_role(&mut state, surface_id);
     state.presentation_animator.set_enabled(true);
-    let window_id = state.window_id_for_surface(surface_id).expect("test window");
+    let window_id = state
+        .window_id_for_surface(surface_id)
+        .expect("test window");
     let scene_node_id = state
         .scene_node_id_for_window_group(window_id)
         .expect("window group node");

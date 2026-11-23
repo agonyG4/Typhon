@@ -55,7 +55,9 @@ impl SessionLockState {
     }
 
     fn is_owner(&self, lock: &ext_session_lock_v1::ExtSessionLockV1) -> bool {
-        self.owner.as_ref().is_some_and(|owner| owner.id() == lock.id())
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.id() == lock.id())
     }
 }
 
@@ -67,10 +69,11 @@ pub(super) struct SessionLockSurfaceData {
 }
 
 pub(super) fn register_session_lock_global(display: &DisplayHandle) {
-    display.create_global::<CompositorState, ext_session_lock_manager_v1::ExtSessionLockManagerV1, _>(
-        protocols::versions::EXT_SESSION_LOCK_MANAGER_V1,
-        (),
-    );
+    display
+        .create_global::<CompositorState, ext_session_lock_manager_v1::ExtSessionLockManagerV1, _>(
+            protocols::versions::EXT_SESSION_LOCK_MANAGER_V1,
+            (),
+        );
 }
 
 impl GlobalDispatch<ext_session_lock_manager_v1::ExtSessionLockManagerV1, ()> for CompositorState {
@@ -287,10 +290,9 @@ impl CompositorState {
         self.rebuild_active_scene_view();
         self.recompute_layer_keyboard_focus();
         if self.session_lock.hides_content() {
-            let keyboard_allowed = self
-                .keyboard_surface
-                .as_ref()
-                .is_none_or(|surface| self.session_lock_allows_input(compositor_surface_id(surface)));
+            let keyboard_allowed = self.keyboard_surface.as_ref().is_none_or(|surface| {
+                self.session_lock_allows_input(compositor_surface_id(surface))
+            });
             if !keyboard_allowed {
                 self.clear_keyboard_focus();
             }
@@ -309,7 +311,12 @@ impl CompositorState {
         if self.session_lock.phase != SessionLockPhase::Locked || self.session_lock.locked_sent {
             return;
         }
-        if let Some(owner) = self.session_lock.owner.as_ref().filter(|owner| owner.is_alive()) {
+        if let Some(owner) = self
+            .session_lock
+            .owner
+            .as_ref()
+            .filter(|owner| owner.is_alive())
+        {
             owner.locked();
             self.session_lock.locked_sent = true;
             self.session_lock.blank_after_batch = None;
@@ -376,9 +383,10 @@ impl CompositorState {
             .find(|binding| binding.resource.id() == output.id())
             .map(|binding| binding.output_id);
         if output_id.is_some()
-            && self.layer_surfaces.values().any(|role| {
-                role.resource.is_session_lock() && role.output == output_id
-            })
+            && self
+                .layer_surfaces
+                .values()
+                .any(|role| role.resource.is_session_lock() && role.output == output_id)
         {
             self.post_protocol_error(
                 client,
@@ -401,7 +409,12 @@ impl CompositorState {
             return;
         }
         if let Err(error) = self.assign_surface_role(surface_id, SurfaceRole::LayerSurface) {
-            self.post_protocol_error(client, lock, ext_session_lock_v1::Error::Role, error.message());
+            self.post_protocol_error(
+                client,
+                lock,
+                ext_session_lock_v1::Error::Role,
+                error.message(),
+            );
             return;
         }
         if self.current_surface_buffers.contains_key(&surface_id)
@@ -526,8 +539,7 @@ impl super::layer_shell::LayerSurfaceCommitState {
 }
 
 fn session_lock_debug_log(message: impl FnOnce() -> String) {
-    if std::env::var_os("TYPHON_SESSION_LOCK_DEBUG").as_deref() == Some(std::ffi::OsStr::new("1"))
-    {
+    if std::env::var_os("TYPHON_SESSION_LOCK_DEBUG").as_deref() == Some(std::ffi::OsStr::new("1")) {
         eprintln!("typhon session-lock: {}", message());
     }
 }

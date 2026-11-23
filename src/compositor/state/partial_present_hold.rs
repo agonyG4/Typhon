@@ -12,8 +12,8 @@
 //! the same root is ready to publish right behind it (so the partial frame
 //! is never sampled) or a short forward-progress deadline passes.
 
-use super::*;
 use super::surface_pacing::fifo_forward_progress_deadline;
+use super::*;
 
 /// Dmabufs remembered per surface. Swapchains rotate three or four buffers;
 /// a buffer outside this window counts as fresh.
@@ -87,7 +87,8 @@ impl CompositorState {
                 client_pacing_now_ns(),
                 self.output_refresh.presentation_refresh_nsec(),
             );
-            self.partial_present_holds.insert(commit.commit_id, deadline);
+            self.partial_present_holds
+                .insert(commit.commit_id, deadline);
             self.invalidate_surface_pacing_deadline_cache();
             eprintln!(
                 "typhon.partial_present event=hold surface={surface_id} buffer={}x{} damage={:?} t_ns={}",
@@ -129,9 +130,7 @@ impl CompositorState {
         self.partial_present_holds.retain(|commit_id, deadline| {
             let live = now < *deadline;
             if !live {
-                eprintln!(
-                    "typhon.partial_present event=expired commit={commit_id:?} t_ns={now}"
-                );
+                eprintln!("typhon.partial_present event=expired commit={commit_id:?} t_ns={now}");
             }
             live
         });
@@ -203,7 +202,11 @@ mod tests {
     fn near_full_damage_during_resize_is_not_partial_present() {
         let damage = partial(&[(0, 0, 1343, 776)]);
         assert!(!damage_is_partial_present(Some(&damage), 1351, 779));
-        assert!(!damage_is_partial_present(Some(&RenderableSurfaceDamage::Full), 1351, 779));
+        assert!(!damage_is_partial_present(
+            Some(&RenderableSurfaceDamage::Full),
+            1351,
+            779
+        ));
         assert!(!damage_is_partial_present(None, 1351, 779));
     }
 }

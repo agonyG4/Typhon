@@ -78,10 +78,7 @@ pub(crate) fn record_stability_miss(instance: EffectInstanceId, reasons: u8) {
     let Ok(mut by_instance) = STABILITY_MISSES_BY_INSTANCE.lock() else {
         return;
     };
-    let index = match by_instance
-        .iter()
-        .position(|(id, _)| *id == instance.get())
-    {
+    let index = match by_instance.iter().position(|(id, _)| *id == instance.get()) {
         Some(index) => index,
         None if by_instance.len() < 64 => {
             by_instance.push((instance.get(), [0; 8]));

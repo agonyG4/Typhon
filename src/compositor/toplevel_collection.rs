@@ -68,7 +68,11 @@ impl CompositorState {
                 window.last_focus_serial,
             );
             if let WindowBackend::Xdg(handle) = window.backend {
-                snapshot.icon = self.toplevel_icons.current.get(&handle.root_surface_id()).cloned();
+                snapshot.icon = self
+                    .toplevel_icons
+                    .current
+                    .get(&handle.root_surface_id())
+                    .cloned();
             }
             snapshot
         })

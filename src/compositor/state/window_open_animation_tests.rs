@@ -514,8 +514,9 @@ fn fade_slide_and_unfold_open_plans() {
     let output = Some(rect(0.0, 0.0, 1920.0, 1080.0));
     let opacity = PresentationOpacity::OPAQUE;
 
-    let fade = window_open_animation_plan(AnimationEffect::WindowFade, target, opacity, 1.0, output)
-        .expect("fade");
+    let fade =
+        window_open_animation_plan(AnimationEffect::WindowFade, target, opacity, 1.0, output)
+            .expect("fade");
     assert_eq!(fade.geometry_start, target);
     assert_eq!(
         fade.opacity.expect("fade opacity").start,

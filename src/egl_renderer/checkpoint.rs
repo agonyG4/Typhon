@@ -295,7 +295,9 @@ impl EglCheckpointSceneCausalSnapshot {
                 (
                     EglCheckpointPixelSourceIdentity::Surface(previous),
                     EglCheckpointPixelSourceIdentity::Surface(current),
-                ) => previous.same_placement_as(&current).then_some(current.surface_id),
+                ) => previous
+                    .same_placement_as(&current)
+                    .then_some(current.surface_id),
                 _ => None,
             };
             if same_drawing && let Some(surface_id) = same_placement {
@@ -392,7 +394,13 @@ mod prefix_change_damage_tests {
     use super::*;
     use oblivion_one::effects::EffectRect;
 
-    fn command(layer: EglDrawLayer, x: f32, y: f32, w: f32, h: f32) -> EglCheckpointCommandCausalSnapshot {
+    fn command(
+        layer: EglDrawLayer,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) -> EglCheckpointCommandCausalSnapshot {
         EglCheckpointCommandCausalSnapshot {
             layer,
             visual_group: None,
@@ -411,7 +419,9 @@ mod prefix_change_damage_tests {
         }
     }
 
-    fn scene(commands: Vec<EglCheckpointCommandCausalSnapshot>) -> EglCheckpointSceneCausalSnapshot {
+    fn scene(
+        commands: Vec<EglCheckpointCommandCausalSnapshot>,
+    ) -> EglCheckpointSceneCausalSnapshot {
         EglCheckpointSceneCausalSnapshot {
             output_size: (1920, 1080),
             commands,

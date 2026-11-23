@@ -106,6 +106,9 @@ mod tests {
         let json = br#"{"version":1,"radius":8.0}"#;
         let config: WindowCornerConfig = serde_json::from_slice(json).unwrap();
         assert_eq!(config.radius, 8.0);
-        assert!(serde_json::from_slice::<WindowCornerConfig>(br#"{"version":1,"radius":1,"x":2}"#).is_err());
+        assert!(
+            serde_json::from_slice::<WindowCornerConfig>(br#"{"version":1,"radius":1,"x":2}"#)
+                .is_err()
+        );
     }
 }

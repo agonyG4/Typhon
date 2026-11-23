@@ -16,9 +16,6 @@ pub use clipboard_bridge::{
 };
 use gpu_protocol_capabilities::GpuProtocolCapabilities;
 pub use screen_capture::{AstreaScreenCapturePending, ScreenCaptureRequest};
-pub use window_preview::{
-    FULL_FRAME_UV, WindowPreviewImage, WindowPreviewSource, WindowPreviewTarget,
-};
 pub use screencopy::ScreencopyPending;
 use std::{
     cell::Cell,
@@ -33,6 +30,7 @@ use wayland_protocols::ext::data_control::v1::server::{
     ext_data_control_device_v1, ext_data_control_manager_v1, ext_data_control_offer_v1,
     ext_data_control_source_v1,
 };
+use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v1;
 use wayland_protocols::wp::linux_dmabuf::zv1::server::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
@@ -65,7 +63,6 @@ use wayland_protocols::xdg::{
     decoration::zv1::server::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
     shell::server::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
 };
-use wayland_protocols::ext::session_lock::v1::server::ext_session_lock_surface_v1;
 use wayland_protocols_wlr::layer_shell::v1::server::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
@@ -75,6 +72,9 @@ use wayland_server::{
         wl_data_offer, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_region, wl_seat,
         wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
+};
+pub use window_preview::{
+    FULL_FRAME_UV, WindowPreviewImage, WindowPreviewSource, WindowPreviewTarget,
 };
 mod astrea_shell_capability;
 pub mod blur_assignment;
@@ -100,8 +100,8 @@ pub(crate) mod keyboard;
 mod layer_shell;
 mod lifecycle_compatibility;
 mod output;
-pub use output::OutputRefreshRate;
 pub(crate) use output::OUTPUT_NAME;
+pub use output::OutputRefreshRate;
 mod overlay_promotion;
 pub(crate) mod pacing;
 mod plan;
@@ -114,24 +114,17 @@ mod protocol_error_trace;
 mod protocols;
 mod surface_pipeline_trace;
 pub(crate) use protocols::cursor_shape::ProtocolCursorShape;
+mod ext_foreign_toplevel;
+mod idle_notify;
+mod image_copy_capture;
+mod pointer_gestures;
 mod render;
 mod runtime_files;
 mod scene;
 mod screen_capture;
-mod window_preview;
 mod screencopy;
-mod wlr_foreign_toplevel;
-mod selection;
-mod session_lock;
-mod idle_notify;
-mod image_copy_capture;
-mod ext_foreign_toplevel;
-mod pointer_gestures;
-pub(in crate::compositor) mod text_input;
-mod single_pixel_buffer;
-mod xdg_foreign;
-mod xdg_toplevel_drag;
 pub(in crate::compositor) mod security_context;
+mod selection;
 mod server;
 mod server_backend;
 mod server_error;
@@ -139,19 +132,26 @@ mod server_frames;
 mod server_interaction;
 mod server_toplevel;
 mod server_xwayland_events;
+mod session_lock;
 mod shm;
+mod single_pixel_buffer;
 mod state_data;
 mod state_data_presentation;
 mod subsurface;
 mod surface;
 mod surface_pacing_data;
+pub(in crate::compositor) mod text_input;
 mod toplevel_actions;
 mod toplevel_collection;
 mod toplevel_icon;
 mod toplevel_publication;
 mod toplevel_publication_state;
 mod window_backend;
+mod window_preview;
+mod wlr_foreign_toplevel;
 mod x11_geometry_policy;
+mod xdg_foreign;
+mod xdg_toplevel_drag;
 pub use effect_backdrop_reuse::EffectBackdropReuse;
 mod window_state;
 mod workspace_protocol;
@@ -277,29 +277,24 @@ pub use fullscreen::{
 pub use idle::{IdleManager, IdleState};
 pub use input::{
     CursorRevealAuthority, OutputPosition, OutputRect, OutputRegion, PointerAxisComponent,
-    PointerAxisFrame, PointerAxisSource, PointerConstraintBackendId, PointerGestureEvent,
+    PointerAxisFrame, PointerAxisSource, PointerConstraintBackendId,
     PointerConstraintBackendRequest, PointerConstraintMode,
     PointerConstraintRegionResolutionTiming, PointerConstraintTransitionSnapshot,
-    PointerMotionSample, PointerRestoreDecision, PointerWarpOrigin, RelativePointerMotion,
-    ResolvedPointerConstraintBackendRequest,
+    PointerGestureEvent, PointerMotionSample, PointerRestoreDecision, PointerWarpOrigin,
+    RelativePointerMotion, ResolvedPointerConstraintBackendRequest,
 };
 use input::{
     InputSerial, InputSerialKind, PointerConstraintLifetime, send_pointer_frame_if_supported,
     wayland_event_time, wayland_event_time_from_usec,
 };
 pub use interaction::X11MoveResizeBeginResult;
-pub use interaction::{
-    resize_configure_lead_enabled, resize_visual_client_led, set_resize_configure_lead_enabled,
-    set_resize_visual_client_led,
-};
 use interaction::{
     InteractionCursorOverride, InteractionCursorShape, PendingFloatingResize, PendingNormalRestore,
     PendingNormalRestorePolicy, PendingResizeConfigure, PointerPress, PointerTarget,
     ResizeAckDecision, ResizeCommitSnapshot, ResizeConfigureFlow, ResizeConfigureLead, ResizeEdges,
-    RootSurfaceHit,
-    WindowFrameHit, WindowInteraction, WindowInteractionEndReason, WindowInteractionSource,
-    interactive_resize_geometry, resize_drag_threshold_reached, resize_edges_for_window_point,
-    resize_edges_from_xdg, window_frame_action_for_local_point,
+    RootSurfaceHit, WindowFrameHit, WindowInteraction, WindowInteractionEndReason,
+    WindowInteractionSource, interactive_resize_geometry, resize_drag_threshold_reached,
+    resize_edges_for_window_point, resize_edges_from_xdg, window_frame_action_for_local_point,
 };
 pub use interaction::{
     InteractionUpdateOutcome, ResizeInteractionId, TriggerReleaseDelivery,
@@ -307,12 +302,16 @@ pub use interaction::{
     WindowInteractionKind, WindowInteractionReleaseContext, WindowInteractionReleaseDebugRecord,
     WindowInteractionReleaseMetrics,
 };
+pub use interaction::{
+    resize_configure_lead_enabled, resize_visual_client_led, set_resize_configure_lead_enabled,
+    set_resize_visual_client_led,
+};
 pub use keyboard::{
     KeyboardBindingModifierMask, KeyboardBindingSymbol, KeyboardBindingTranslation, KeyboardConfig,
     KeyboardConfigurationPreparation,
 };
-pub use overlay_promotion::{OverlayPromotionCandidate, OverlayPromotionRejection};
 use keyboard::{KeyboardSerializedState, KeyboardStateHandle};
+pub use overlay_promotion::{OverlayPromotionCandidate, OverlayPromotionRejection};
 pub use presentation_coverage::{
     PresentationCoverageAnalysis, PresentationCoverageApplicationGroup,
     PresentationCoverageContent, PresentationCoverageContentKind, PresentationCoverageOpacity,
@@ -367,8 +366,8 @@ use lifecycle_compatibility::{
     LifecycleCompatibilityAction, LifecycleCompatibilityTrace, LifecycleCompatibilityViolation,
 };
 use output::{
-    LogicalOutput, OutputScale, OutputSize, send_output_description,
-    send_output_done_if_supported, send_output_mode, send_output_scale,
+    LogicalOutput, OutputScale, OutputSize, send_output_description, send_output_done_if_supported,
+    send_output_mode, send_output_scale,
 };
 use pacing::*;
 pub use plan::*;
@@ -1368,12 +1367,12 @@ pub use presented_frame::{
     PresentedCanonicalSceneSnapshot, PresentedSurfaceContentEvidence, WindowExitFrameEvidence,
 };
 pub use presented_frame::{PresentedFramePublication, PresentedLifecycleScene};
+#[doc(hidden)]
+pub use state::scene_order::lifecycle_marker_scene_band;
 pub use state::special_workspace_presentation::{
     SPECIAL_WORKSPACE_SLIDE_OFFSET_FRACTION, SpecialWorkspaceMotionKind,
     SpecialWorkspacePresentationSample, SpecialWorkspaceTrackSample,
 };
-#[doc(hidden)]
-pub use state::scene_order::lifecycle_marker_scene_band;
 #[doc(hidden)]
 pub use state::window_exit_retained::{
     WindowExitFrozenContent, WindowExitPainterOrder, WindowExitRenderGroup, WindowExitSurfaceMerge,

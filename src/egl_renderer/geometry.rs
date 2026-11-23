@@ -1444,8 +1444,17 @@ mod tests {
         assert!(shadow_for_frame(frame, 0.0, 8.0, 28.0, 3.0, 128, 128, origin).is_none());
         assert!(shadow_for_frame(frame, 12.0, 8.0, 0.0, 3.0, 128, 128, origin).is_none());
         assert!(
-            shadow_for_frame(EglRect::new(0.0, 0.0, 0.0, 64.0), 12.0, 8.0, 28.0, 3.0, 128, 128, origin)
-                .is_none()
+            shadow_for_frame(
+                EglRect::new(0.0, 0.0, 0.0, 64.0),
+                12.0,
+                8.0,
+                28.0,
+                3.0,
+                128,
+                128,
+                origin
+            )
+            .is_none()
         );
         assert!(shadow_for_frame(frame, 12.0, 8.0, 28.0, 3.0, 0, 128, origin).is_none());
     }

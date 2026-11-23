@@ -38,7 +38,11 @@ impl ColorLayers {
             gains[channel] = self.gains[channel] * self.night_gains[channel];
         }
         let peak = gains.iter().copied().fold(0.0_f64, f64::max);
-        if peak > 0.0 { gains.map(|gain| gain / peak) } else { [1.0; 3] }
+        if peak > 0.0 {
+            gains.map(|gain| gain / peak)
+        } else {
+            [1.0; 3]
+        }
     }
 }
 
@@ -222,11 +226,8 @@ impl NativeRuntime {
             }) {
                 return ControlResponse::failure(
                     request.id,
-                    ControlError::new(
-                        ControlErrorCode::Internal,
-                        "night shift was not applied",
-                    )
-                    .with_detail(detail),
+                    ControlError::new(ControlErrorCode::Internal, "night shift was not applied")
+                        .with_detail(detail),
                 );
             }
         } else if args.off || args.kelvin.is_some() {
@@ -295,8 +296,12 @@ impl NativeRuntime {
         let worker_idle = self.head.kms_commit_worker.as_ref().is_none_or(|worker| {
             worker.queue_depth() == 0 && !worker.submission_active() && !worker.inflight()
         });
-        let kms_idle =
-            worker_idle && self.head.atomic_commit_arbiter.pending_atomic_token().is_none();
+        let kms_idle = worker_idle
+            && self
+                .head
+                .atomic_commit_arbiter
+                .pending_atomic_token()
+                .is_none();
         if kms_idle {
             if let Err(error) = atomic.commit_managed_crtc_ctm() {
                 eprintln!("typhon whitepoint: idle CTM commit failed: {error}");
@@ -327,9 +332,21 @@ mod tests {
             night(serde_json::json!({"kelvin": 3400.0})).target(),
             Some(Some(3400.0))
         );
-        assert!(night(serde_json::json!({"kelvin": 7000.0})).target().is_none());
-        assert!(night(serde_json::json!({"kelvin": 1000.0})).target().is_none());
-        assert!(night(serde_json::json!({"kelvin": 3400.0, "off": true})).target().is_none());
+        assert!(
+            night(serde_json::json!({"kelvin": 7000.0}))
+                .target()
+                .is_none()
+        );
+        assert!(
+            night(serde_json::json!({"kelvin": 1000.0}))
+                .target()
+                .is_none()
+        );
+        assert!(
+            night(serde_json::json!({"kelvin": 3400.0, "off": true}))
+                .target()
+                .is_none()
+        );
         assert!(night(serde_json::json!({})).target().is_none());
     }
 
@@ -344,24 +361,51 @@ mod tests {
             night_gains: [1.0; 3],
         };
         assert!(color::gains_are_identity(identity.combined_gains()));
-        let tinted = ColorLayers { night_kelvin: Some(3400.0), night_gains: warm, ..identity };
+        let tinted = ColorLayers {
+            night_kelvin: Some(3400.0),
+            night_gains: warm,
+            ..identity
+        };
         let combined = tinted.combined_gains();
         assert!((combined.iter().copied().fold(0.0_f64, f64::max) - 1.0).abs() < 1e-9);
         assert!(combined[2] < combined[0]);
         // A cool white point under Night Shift never exceeds full scale.
         let (cx, cy) = color::kelvin_to_xy(9000.0);
-        let both = ColorLayers { gains: color::whitepoint_gains(cx, cy).unwrap(), ..tinted };
-        assert!(both.combined_gains().iter().all(|gain| *gain <= 1.0 + 1e-12));
+        let both = ColorLayers {
+            gains: color::whitepoint_gains(cx, cy).unwrap(),
+            ..tinted
+        };
+        assert!(
+            both.combined_gains()
+                .iter()
+                .all(|gain| *gain <= 1.0 + 1e-12)
+        );
     }
 
     #[test]
     fn set_accepts_exactly_one_target_form() {
-        assert!(args(serde_json::json!({"x": 0.32, "y": 0.33})).target().is_some());
-        assert!(args(serde_json::json!({"kelvin": 5000.0})).target().is_some());
+        assert!(
+            args(serde_json::json!({"x": 0.32, "y": 0.33}))
+                .target()
+                .is_some()
+        );
+        assert!(
+            args(serde_json::json!({"kelvin": 5000.0}))
+                .target()
+                .is_some()
+        );
         assert!(args(serde_json::json!({"reset": true})).target().is_some());
         assert!(args(serde_json::json!({"x": 0.32})).target().is_none());
-        assert!(args(serde_json::json!({"kelvin": 5000.0, "x": 0.3, "y": 0.3})).target().is_none());
-        assert!(args(serde_json::json!({"kelvin": 100.0})).target().is_none());
+        assert!(
+            args(serde_json::json!({"kelvin": 5000.0, "x": 0.3, "y": 0.3}))
+                .target()
+                .is_none()
+        );
+        assert!(
+            args(serde_json::json!({"kelvin": 100.0}))
+                .target()
+                .is_none()
+        );
         assert!(args(serde_json::json!({})).target().is_none());
     }
 }

@@ -58,7 +58,12 @@ pub(super) fn slide_offscreen_rect(
     output: Option<PresentationRect>,
 ) -> Option<PresentationRect> {
     let Some(output) = output else {
-        return PresentationRect::new(rect.x(), rect.y() + rect.height(), rect.width(), rect.height());
+        return PresentationRect::new(
+            rect.x(),
+            rect.y() + rect.height(),
+            rect.width(),
+            rect.height(),
+        );
     };
     let left = rect.x() - output.x();
     let right = output.x() + output.width() - (rect.x() + rect.width());
@@ -146,7 +151,10 @@ pub(super) fn window_open_animation_plan(
         }
         AnimationEffect::WindowUnfold => {
             let curve = |easing| {
-                scale_curve(AnimationCurve::easing(WINDOW_UNFOLD_DURATION, easing), speed)
+                scale_curve(
+                    AnimationCurve::easing(WINDOW_UNFOLD_DURATION, easing),
+                    speed,
+                )
             };
             return Some(WindowOpenAnimationPlan {
                 geometry_start: unfold_line_rect(target)?,

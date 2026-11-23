@@ -59,8 +59,8 @@ fn astrea_shortcuts_conditional_registration_does_not_replace_an_owner() {
         .unwrap();
     wait_for_server_commands(&commands);
 
-    let first_connection = Connection::from_socket(UnixStream::connect(&socket_path).unwrap())
-        .unwrap();
+    let first_connection =
+        Connection::from_socket(UnixStream::connect(&socket_path).unwrap()).unwrap();
     let (first_globals, mut first_queue) =
         registry_queue_init::<RegistryTestState>(&first_connection).unwrap();
     let first_qh = first_queue.handle();
@@ -78,8 +78,8 @@ fn astrea_shortcuts_conditional_registration_does_not_replace_an_owner() {
         .roundtrip(&mut RegistryTestState::default())
         .unwrap();
 
-    let second_connection = Connection::from_socket(UnixStream::connect(&socket_path).unwrap())
-        .unwrap();
+    let second_connection =
+        Connection::from_socket(UnixStream::connect(&socket_path).unwrap()).unwrap();
     let (second_globals, mut second_queue) =
         registry_queue_init::<RegistryTestState>(&second_connection).unwrap();
     let second_qh = second_queue.handle();
@@ -128,8 +128,8 @@ fn astrea_shortcuts_conditional_registration_claims_a_vacant_owner_slot() {
         .unwrap();
     wait_for_server_commands(&commands);
 
-    let first_connection = Connection::from_socket(UnixStream::connect(&socket_path).unwrap())
-        .unwrap();
+    let first_connection =
+        Connection::from_socket(UnixStream::connect(&socket_path).unwrap()).unwrap();
     let (first_globals, mut first_queue) =
         registry_queue_init::<RegistryTestState>(&first_connection).unwrap();
     let first_qh = first_queue.handle();
@@ -152,8 +152,8 @@ fn astrea_shortcuts_conditional_registration_claims_a_vacant_owner_slot() {
         .roundtrip(&mut RegistryTestState::default())
         .unwrap();
 
-    let second_connection = Connection::from_socket(UnixStream::connect(&socket_path).unwrap())
-        .unwrap();
+    let second_connection =
+        Connection::from_socket(UnixStream::connect(&socket_path).unwrap()).unwrap();
     let (second_globals, mut second_queue) =
         registry_queue_init::<RegistryTestState>(&second_connection).unwrap();
     let second_qh = second_queue.handle();
@@ -169,7 +169,10 @@ fn astrea_shortcuts_conditional_registration_claims_a_vacant_owner_slot() {
     second_connection.flush().unwrap();
     let mut registration_state = RegistryTestState::default();
     second_queue.roundtrip(&mut registration_state).unwrap();
-    assert_eq!(registration_state.astrea_shortcut_registered_serials.len(), 1);
+    assert_eq!(
+        registration_state.astrea_shortcut_registered_serials.len(),
+        1
+    );
 
     let (reply, receiver) = mpsc::channel();
     commands

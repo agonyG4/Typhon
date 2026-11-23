@@ -160,7 +160,10 @@ impl CompositorState {
         let retained = window
             .state
             .is_minimized()
-            .then(|| self.retained_lifecycle_payloads.latest_for_window(window_id))
+            .then(|| {
+                self.retained_lifecycle_payloads
+                    .latest_for_window(window_id)
+            })
             .flatten();
         if let Some(payload) = retained {
             // The in-flight visual is cropped to the window frame like the
@@ -171,17 +174,19 @@ impl CompositorState {
                 group.presented_source_client_rect,
             );
             let frame_width = group.presented_source_visual_rect.width() * (frame[2] - frame[0]);
-            let frame_height =
-                group.presented_source_visual_rect.height() * (frame[3] - frame[1]);
+            let frame_height = group.presented_source_visual_rect.height() * (frame[3] - frame[1]);
             if frame_width >= 1.0 && frame_height >= 1.0 {
                 let scale = 1.0_f64
                     .min(f64::from(max_width) / frame_width)
                     .min(f64::from(max_height) / frame_height);
                 return Ok(WindowPreviewSource {
                     root_surface_id,
-                    width: (frame_width * scale).round().clamp(1.0, f64::from(max_width)) as u32,
-                    height: (frame_height * scale).round().clamp(1.0, f64::from(max_height))
-                        as u32,
+                    width: (frame_width * scale)
+                        .round()
+                        .clamp(1.0, f64::from(max_width)) as u32,
+                    height: (frame_height * scale)
+                        .round()
+                        .clamp(1.0, f64::from(max_height)) as u32,
                     window_width: frame_width.round().max(1.0) as u32,
                     window_height: frame_height.round().max(1.0) as u32,
                     surfaces,

@@ -380,13 +380,15 @@ impl CompositorState {
     ) -> bool {
         let dependencies_ready = match predecessor {
             None => self.content_update_dependencies_ready(transaction),
-            Some(predecessor) => transaction
-                .external_content_update_dependencies
-                .iter()
-                .all(|dependency| {
-                    transaction_covers_content_update_ref(predecessor, *dependency)
-                        || self.content_update_dependency_ready(transaction, *dependency)
-                }),
+            Some(predecessor) => {
+                transaction
+                    .external_content_update_dependencies
+                    .iter()
+                    .all(|dependency| {
+                        transaction_covers_content_update_ref(predecessor, *dependency)
+                            || self.content_update_dependency_ready(transaction, *dependency)
+                    })
+            }
         };
         if !dependencies_ready {
             return false;

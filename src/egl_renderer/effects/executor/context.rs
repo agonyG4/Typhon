@@ -321,9 +321,7 @@ impl<'a> EffectExecutionContext<'a> {
 
     /// Uniform locations for the window drop shadow in whichever program the
     /// scene draw is currently using: shadow box, shadow window, parameters.
-    fn shadow_uniform_locations(
-        &mut self,
-    ) -> [Option<glow::UniformLocation>; 3] {
+    fn shadow_uniform_locations(&mut self) -> [Option<glow::UniformLocation>; 3] {
         if self.capture_program_bound() {
             [
                 self.capture_uniform_location("u_shadow_box"),
@@ -367,9 +365,8 @@ impl<'a> EffectExecutionContext<'a> {
                 );
             }
             if let Some(location) = params_location.as_ref() {
-                let (radius, range, power, enabled) = shadow.map_or((0.0, 0.0, 0.0, 0.0), |s| {
-                    (s.radius, s.range, s.power, 1.0)
-                });
+                let (radius, range, power, enabled) =
+                    shadow.map_or((0.0, 0.0, 0.0, 0.0), |s| (s.radius, s.range, s.power, 1.0));
                 self.gl
                     .uniform_4_f32(Some(location), radius, range, power, enabled);
             }

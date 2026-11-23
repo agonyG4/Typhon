@@ -1,10 +1,10 @@
+use oblivion_one::compositor::OwnCompositorServer;
 use oblivion_one::native::kms::{AtomicKmsError, AtomicKmsErrorKind, KmsPolicy};
 use oblivion_one::native::presentation_deadline::{
     MonotonicTimestampNs, PresentationDeadlinePlanner, PresentationTarget,
     PresentationTargetAuthority, PresentationTargetReason,
 };
 use oblivion_one::native::scheduler::NativeOutputPacingMode;
-use oblivion_one::compositor::OwnCompositorServer;
 use std::io;
 use std::time::Duration;
 
@@ -407,8 +407,8 @@ pub(crate) fn render_start_late_latch() -> bool {
     use std::sync::atomic::Ordering;
     match RENDER_START_POLICY.load(Ordering::Relaxed) {
         0 => {
-            let late = std::env::var("OBLIVION_ONE_RENDER_START")
-                .is_ok_and(|value| value == "late");
+            let late =
+                std::env::var("OBLIVION_ONE_RENDER_START").is_ok_and(|value| value == "late");
             set_render_start_late_latch(late);
             late
         }

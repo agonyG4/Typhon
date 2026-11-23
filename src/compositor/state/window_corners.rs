@@ -58,7 +58,9 @@ impl CompositorState {
         if radius <= 0.0 {
             return None;
         }
-        let window = self.desktop_windows.get(&self.window_id_for_surface(root.surface_id)?)?;
+        let window = self
+            .desktop_windows
+            .get(&self.window_id_for_surface(root.surface_id)?)?;
         if window.root_surface_id != root.surface_id
             || !window.is_workspace_managed()
             || window.state.mode() != ToplevelMode::Normal
@@ -107,8 +109,10 @@ impl CompositorState {
             return false;
         };
         let geometry = effective.geometry;
-        let (Ok(width), Ok(height)) = (u32::try_from(geometry.width), u32::try_from(geometry.height))
-        else {
+        let (Ok(width), Ok(height)) = (
+            u32::try_from(geometry.width),
+            u32::try_from(geometry.height),
+        ) else {
             return false;
         };
         let Some(rect) = EffectRect::new(geometry.x, geometry.y, width, height) else {

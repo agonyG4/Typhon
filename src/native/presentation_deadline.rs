@@ -268,10 +268,9 @@ impl PreparedPhysicalPresentation {
             return None;
         }
         let sequence = self.claim.sequence.max(previous.sequence.checked_add(1)?);
-        let presentation_time = self
-            .claim
-            .presentation_time
-            .max(MonotonicTimestampNs::new(previous.presentation_time.get().checked_add(1)?));
+        let presentation_time = self.claim.presentation_time.max(MonotonicTimestampNs::new(
+            previous.presentation_time.get().checked_add(1)?,
+        ));
         if sequence == self.claim.sequence && presentation_time == self.claim.presentation_time {
             return None;
         }

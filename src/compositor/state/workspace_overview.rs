@@ -167,7 +167,8 @@ impl OverviewMotion {
         let mut elapsed_ms = 0u32;
         while elapsed_ms < 3_000 {
             let sampled = AnimationTime::from_nanos(
-                at.as_nanos().saturating_add(u64::from(elapsed_ms) * 1_000_000),
+                at.as_nanos()
+                    .saturating_add(u64::from(elapsed_ms) * 1_000_000),
             );
             if self.sample(curve, sampled).2 {
                 break;
@@ -309,7 +310,11 @@ impl OverviewGeometry {
     }
 
     /// Maps a rectangle on the output into the given card.
-    fn thumbnail(&self, card: PresentationRect, rect: PresentationRect) -> Option<PresentationRect> {
+    fn thumbnail(
+        &self,
+        card: PresentationRect,
+        rect: PresentationRect,
+    ) -> Option<PresentationRect> {
         let scale = card.width() / self.output.width.max(1.0);
         PresentationRect::new(
             card.x() + (rect.x() - self.output.x) * scale,
@@ -418,10 +423,15 @@ impl CompositorState {
         };
 
         let now = Self::workspace_overview_now();
-        if let Some(open) = self.workspace_overview.as_ref().map(|overview| overview.exit.is_none()) {
-            let same_mode = self.workspace_overview.as_ref().is_some_and(|overview| {
-                overview.mode.is_application() == mode.is_application()
-            });
+        if let Some(open) = self
+            .workspace_overview
+            .as_ref()
+            .map(|overview| overview.exit.is_none())
+        {
+            let same_mode = self
+                .workspace_overview
+                .as_ref()
+                .is_some_and(|overview| overview.mode.is_application() == mode.is_application());
             if open && same_mode {
                 return self.dismiss_workspace_overview();
             }
@@ -434,7 +444,10 @@ impl CompositorState {
             let windows = self.workspace_overview_visuals_at(now);
             let mut progress = OverviewMotion::at_rest(0.0, now);
             progress.retarget(1.0, curve, now);
-            let overview = self.workspace_overview.as_mut().expect("overview checked above");
+            let overview = self
+                .workspace_overview
+                .as_mut()
+                .expect("overview checked above");
             overview.bar.retarget(bar_target, curve, now);
             overview.mode_transition = Some(OverviewModeTransition { progress, windows });
             overview.mode = mode;
@@ -670,7 +683,9 @@ impl CompositorState {
             .iter()
             .filter_map(|&id| self.window(id))
             .filter(|window| window.is_workspace_managed())
-            .filter_map(|window| self.regular_workspace_for_presentation_owner(window.root_surface_id))
+            .filter_map(|window| {
+                self.regular_workspace_for_presentation_owner(window.root_surface_id)
+            })
             .collect()
     }
 
@@ -694,9 +709,8 @@ impl CompositorState {
         let occupied = self.occupied_regular_workspaces();
         let visible = self.workspace_manager.visible_workspaces();
         let kept = &self.kept_workspaces;
-        self.workspace_names.retain(|id, _| {
-            occupied.contains(id) || kept.contains(id) || visible.contains(*id)
-        });
+        self.workspace_names
+            .retain(|id, _| occupied.contains(id) || kept.contains(id) || visible.contains(*id));
     }
 
     pub(in crate::compositor) fn workspace_name(&self, workspace: WorkspaceId) -> Option<&str> {
@@ -789,7 +803,10 @@ impl CompositorState {
         self.kept_workspaces.extend(kept);
 
         // The shown desktop keeps being the shown one wherever it moved.
-        let shown = self.workspace_overview.as_ref().map(|overview| overview.workspace);
+        let shown = self
+            .workspace_overview
+            .as_ref()
+            .map(|overview| overview.workspace);
         if let Some(shown) = shown
             && let Some(target) = destination.get(&shown).copied()
             && let Some(mut overview) = self.workspace_overview.take()
@@ -818,7 +835,11 @@ impl CompositorState {
         )
     }
 
-    fn workspace_overview_role(&self, overview: &WorkspaceOverview, root: u32) -> Option<OverviewRole> {
+    fn workspace_overview_role(
+        &self,
+        overview: &WorkspaceOverview,
+        root: u32,
+    ) -> Option<OverviewRole> {
         let window = self
             .window_id_for_surface(root)
             .and_then(|id| self.window(id))?;
@@ -935,9 +956,11 @@ impl CompositorState {
             .windows()
             .iter()
             .copied()
-            .filter_map(|target| match self.workspace_overview_role(overview, target.root_surface_id()) {
-                Some(OverviewRole::Layout { fade }) => Some((target, fade)),
-                _ => None,
+            .filter_map(|target| {
+                match self.workspace_overview_role(overview, target.root_surface_id()) {
+                    Some(OverviewRole::Layout { fade }) => Some((target, fade)),
+                    _ => None,
+                }
             })
             .collect::<Vec<_>>();
         windows.sort_by_key(|(target, _)| target.root_surface_id());
@@ -1050,7 +1073,8 @@ impl CompositorState {
         let mut transforms = Vec::new();
         let mut opacities = Vec::new();
         let mut clips = Vec::new();
-        for (target, fade, rect) in self.workspace_overview_layout(overview, &geometry, targets, bar)
+        for (target, fade, rect) in
+            self.workspace_overview_layout(overview, &geometry, targets, bar)
         {
             let mut presented = lerp_rect(target.canonical_rect(), rect, open);
             if let Some((root, dx, dy)) = drag
@@ -1096,7 +1120,8 @@ impl CompositorState {
                 Some(OverviewRole::Zoom(index)) => {
                     let card = geometry.card(index);
                     if let Some(rect) = geometry.thumbnail(card, canonical) {
-                        transforms.push(overview_transform(target, lerp_rect(canonical, rect, open)));
+                        transforms
+                            .push(overview_transform(target, lerp_rect(canonical, rect, open)));
                         if let Some(output) = geometry.output_rect() {
                             clips.push((target, lerp_rect(output, card, open)));
                         }
@@ -1237,13 +1262,15 @@ impl CompositorState {
                     );
                 }
             } else {
-                presentation.clips.push(PresentationGroupClip::with_scene_node(
-                    target.scene_node_id(),
-                    target.root_surface_id(),
-                    canonical.map_or(PresentationClip::Unbounded, PresentationClip::Rect),
-                    Some(presented),
-                    None,
-                ));
+                presentation
+                    .clips
+                    .push(PresentationGroupClip::with_scene_node(
+                        target.scene_node_id(),
+                        target.root_surface_id(),
+                        canonical.map_or(PresentationClip::Unbounded, PresentationClip::Rect),
+                        Some(presented),
+                        None,
+                    ));
             }
         }
         presentation
@@ -1282,7 +1309,9 @@ impl CompositorState {
         let bar = overview
             .bar
             .value(overview.curve, Self::workspace_overview_now());
-        let dragged_card = self.workspace_overview_card_drag().map(|(workspace, _)| workspace);
+        let dragged_card = self
+            .workspace_overview_card_drag()
+            .map(|(workspace, _)| workspace);
         for (index, space) in overview.spaces.iter().enumerate() {
             if dragged_card == Some(space.workspace) {
                 continue;
@@ -1438,7 +1467,9 @@ impl CompositorState {
         let card_dragging = self.workspace_overview_card_drag().is_some();
         let target = self.workspace_overview_target_at(x, y);
         let expand = !overview.mode.is_application();
-        let dragged_card = self.workspace_overview_card_drag().map(|(workspace, _)| workspace);
+        let dragged_card = self
+            .workspace_overview_card_drag()
+            .map(|(workspace, _)| workspace);
         let highlight = match target {
             // The dragged card stays highlighted while the others slide.
             _ if dragged_card.is_some() => dragged_card.map(OverviewTarget::Workspace),
@@ -1447,9 +1478,14 @@ impl CompositorState {
             target => Some(target),
         };
         let now = Self::workspace_overview_now();
-        let overview = self.workspace_overview.as_mut().expect("overview checked above");
+        let overview = self
+            .workspace_overview
+            .as_mut()
+            .expect("overview checked above");
         let curve = overview.curve;
-        let bar_changed = overview.bar.retarget(if expand { 1.0 } else { 0.0 }, curve, now);
+        let bar_changed = overview
+            .bar
+            .retarget(if expand { 1.0 } else { 0.0 }, curve, now);
         if bar_changed {
             overview.settle_frame_pending = true;
         }
@@ -1499,7 +1535,9 @@ impl CompositorState {
                     .and_then(|overview| overview.highlight)
                 {
                     Some(OverviewTarget::Window(root)) => OverviewExit::Window(root),
-                    Some(OverviewTarget::Workspace(workspace)) => OverviewExit::Workspace(workspace),
+                    Some(OverviewTarget::Workspace(workspace)) => {
+                        OverviewExit::Workspace(workspace)
+                    }
                     _ => OverviewExit::Restore,
                 };
                 self.begin_workspace_overview_exit(exit);
@@ -1639,9 +1677,12 @@ impl CompositorState {
                 self.workspace_overview_changed();
             }
             (Some((OverviewTarget::Workspace(workspace), _)), OverviewTarget::Workspace(end))
-                if workspace == end && !dragged && overview.spaces.iter().any(|space| {
-                    space.workspace == workspace && space.new
-                }) =>
+                if workspace == end
+                    && !dragged
+                    && overview
+                        .spaces
+                        .iter()
+                        .any(|space| space.workspace == workspace && space.new) =>
             {
                 // "+" adds a desktop and stays in Mission Control.
                 self.kept_workspaces.insert(workspace);
@@ -1791,8 +1832,18 @@ impl CompositorState {
             geometry.output.width.round() as i32,
             geometry.output.height.round() as i32,
         );
-        send_overview_track(observer, astrea_overview_v1::Track::Open, overview.open, overview.curve);
-        send_overview_track(observer, astrea_overview_v1::Track::Bar, overview.bar, overview.curve);
+        send_overview_track(
+            observer,
+            astrea_overview_v1::Track::Open,
+            overview.open,
+            overview.curve,
+        );
+        send_overview_track(
+            observer,
+            astrea_overview_v1::Track::Bar,
+            overview.bar,
+            overview.curve,
+        );
         let expanded = overview.bar.target > 0.5;
         observer.bar(
             u32::from(expanded),
@@ -1814,7 +1865,9 @@ impl CompositorState {
                 local(self.overview_card_rect(overview, &geometry, index, now));
             observer.space(
                 space.workspace.get(),
-                self.workspace_name(space.workspace).unwrap_or_default().to_string(),
+                self.workspace_name(space.workspace)
+                    .unwrap_or_default()
+                    .to_string(),
                 x,
                 y,
                 width,
@@ -1863,7 +1916,11 @@ fn send_overview_track(
     motion: OverviewMotion,
     curve: AnimationCurve,
 ) {
-    let micro = |value: f64| (value * 1e6).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+    let micro = |value: f64| {
+        (value * 1e6)
+            .round()
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32
+    };
     let milli = |value: f64| (value * 1e3).round().clamp(0.0, u32::MAX as f64) as u32;
     let unsigned_micro = |value: f64| (value * 1e6).round().clamp(0.0, u32::MAX as f64) as u32;
     let (stiffness, damping, displacement_epsilon, velocity_epsilon) = match curve {
@@ -1937,7 +1994,10 @@ fn inverse_map_rect(
     )
 }
 
-fn intersect_clip(left: PresentationClipRect, right: PresentationClipRect) -> Option<PresentationClipRect> {
+fn intersect_clip(
+    left: PresentationClipRect,
+    right: PresentationClipRect,
+) -> Option<PresentationClipRect> {
     let x1 = left.x().max(right.x());
     let y1 = left.y().max(right.y());
     let x2 = (left.x() + left.width()).min(right.x() + right.width());
@@ -2010,8 +2070,7 @@ fn spatial_layout(area: PresentationRect, windows: &[PresentationRect]) -> Vec<P
                 .fold(0.0, f64::max)
         })
         .collect::<Vec<_>>();
-    let content_height =
-        row_heights.iter().sum::<f64>() + gap * (rows.len() as f64 - 1.0);
+    let content_height = row_heights.iter().sum::<f64>() + gap * (rows.len() as f64 - 1.0);
     let mut y = area.y() + (area.height() - content_height) / 2.0;
     for (row, row_height) in rows.iter().zip(&row_heights) {
         let row_width = row
@@ -2023,7 +2082,8 @@ fn spatial_layout(area: PresentationRect, windows: &[PresentationRect]) -> Vec<P
         for &index in row {
             let width = windows[index].width() * scale;
             let height = windows[index].height() * scale;
-            placed[index] = PresentationRect::new(x, y + (row_height - height) / 2.0, width, height);
+            placed[index] =
+                PresentationRect::new(x, y + (row_height - height) / 2.0, width, height);
             x += width + gap;
         }
         y += row_height + gap;
@@ -2486,7 +2546,10 @@ mod tests {
         let plus = center(card(&state, 1));
         click(&mut state, plus);
         let overview = state.workspace_overview.as_ref().unwrap();
-        assert_eq!(overview.exit, None, "adding a desktop stays in Mission Control");
+        assert_eq!(
+            overview.exit, None,
+            "adding a desktop stays in Mission Control"
+        );
         assert_eq!(state.active_workspace(), workspace(1));
         assert_eq!(listed(&state), [(1, false), (2, false), (3, true)]);
 
@@ -2561,7 +2624,10 @@ mod tests {
         assert_eq!(state.workspace_name(workspace(1)), Some("Work"));
         assert!(!state.rename_workspace(1, "Work"));
         assert!(state.rename_workspace(1, &"x".repeat(200)));
-        assert_eq!(state.workspace_name(workspace(1)).unwrap().chars().count(), 64);
+        assert_eq!(
+            state.workspace_name(workspace(1)).unwrap().chars().count(),
+            64
+        );
         assert!(state.rename_workspace(1, "   "));
         assert_eq!(state.workspace_name(workspace(1)), None);
         assert!(!state.rename_workspace(999, "Nope"));
@@ -2642,7 +2708,11 @@ mod tests {
         finish_animation(&mut state);
         let left = window_rect(&state, 301);
         let right = window_rect(&state, 302);
-        let (first, second) = if left.x() < right.x() { (301, 302) } else { (302, 301) };
+        let (first, second) = if left.x() < right.x() {
+            (301, 302)
+        } else {
+            (302, 301)
+        };
         state.workspace_overview_key(KEY_RIGHT, true);
         state.workspace_overview_key(KEY_RIGHT, false);
         assert_eq!(
@@ -2728,7 +2798,9 @@ mod tests {
         assert!(placed[0].y() + placed[0].height() <= placed[2].y());
         for (placed, window) in placed.iter().zip([right, left, below]) {
             assert!(placed.width() <= window.width() + 1e-6);
-            assert!((placed.width() / placed.height() - window.width() / window.height()).abs() < 1e-6);
+            assert!(
+                (placed.width() / placed.height() - window.width() / window.height()).abs() < 1e-6
+            );
             assert!(placed.x() >= area.x() - 1e-6);
             assert!(placed.x() + placed.width() <= area.x() + area.width() + 1e-6);
             assert!(placed.y() >= area.y() - 1e-6);
@@ -2743,7 +2815,8 @@ mod tests {
         let placed = spatial_layout(area, &[maximized; 4]);
         for (index, rect) in placed.iter().enumerate() {
             for other in &placed[index + 1..] {
-                let overlap_x = rect.x() < other.x() + other.width() && other.x() < rect.x() + rect.width();
+                let overlap_x =
+                    rect.x() < other.x() + other.width() && other.x() < rect.x() + rect.width();
                 let overlap_y =
                     rect.y() < other.y() + other.height() && other.y() < rect.y() + rect.height();
                 assert!(!(overlap_x && overlap_y));

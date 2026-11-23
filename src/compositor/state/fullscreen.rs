@@ -958,7 +958,9 @@ impl CompositorState {
         format!(
             "owner={} rejection={} covers={} geometry={} present={} visible={} animation_pending={} workspace_transition={} dominant={} occludes_underlays={} solitary={} cadence_owner={} popups={} owner_family={} allowed_apps={} allowed_layers={} underlays={} above_reason={}",
             label(&owner_id),
-            eligibility.rejection.map_or("none", |rejection| rejection.as_str()),
+            eligibility
+                .rejection
+                .map_or("none", |rejection| rejection.as_str()),
             eligibility.exactly_covers_output,
             geometry.map_or_else(
                 || "none".to_owned(),

@@ -662,7 +662,10 @@ impl super::CompositorState {
     }
 }
 
-pub(in crate::compositor) fn opaque_effect_region(region: &SurfaceOpaqueRegion, origin: (i32, i32)) -> EffectRegion {
+pub(in crate::compositor) fn opaque_effect_region(
+    region: &SurfaceOpaqueRegion,
+    origin: (i32, i32),
+) -> EffectRegion {
     let SurfaceOpaqueRegion::Partial(rects) = region else {
         return EffectRegion::empty();
     };
@@ -976,14 +979,23 @@ mod tests {
 
         // Only a region that leaves the corners out is a self-rounded client.
         assert!(opaque_region_leaves_rounded_corners(&window, &rounded));
-        assert!(!opaque_region_leaves_rounded_corners(&window, &whole_surface));
-        assert!(!opaque_region_leaves_rounded_corners(&window, &EffectRegion::empty()));
+        assert!(!opaque_region_leaves_rounded_corners(
+            &window,
+            &whole_surface
+        ));
+        assert!(!opaque_region_leaves_rounded_corners(
+            &window,
+            &EffectRegion::empty()
+        ));
     }
 
     #[test]
     fn translucent_window_areas_keep_automatic_blur() {
         let window = EffectRegion::from_rect(EffectRect::new(0, 0, 200, 150).unwrap());
-        assert!(!opaque_region_covers_window(&window, &EffectRegion::empty()));
+        assert!(!opaque_region_covers_window(
+            &window,
+            &EffectRegion::empty()
+        ));
 
         // Opaque content with a translucent sidebar.
         let content = EffectRegion::from_rect(EffectRect::new(60, 0, 140, 150).unwrap());

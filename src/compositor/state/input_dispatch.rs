@@ -2,7 +2,10 @@ use super::*;
 
 impl CompositorState {
     /// Returns whether an ext-idle-notify `resumed` event was sent.
-    pub(in crate::compositor) fn notify_user_activity_at(&mut self, now: std::time::Instant) -> bool {
+    pub(in crate::compositor) fn notify_user_activity_at(
+        &mut self,
+        now: std::time::Instant,
+    ) -> bool {
         self.idle_manager.notify_activity_at(now);
         self.idle_notify.note_activity(now)
     }
@@ -1057,9 +1060,7 @@ impl CompositorState {
 
             if pressed {
                 let pressed_root = target.as_ref().map(|target| {
-                    self.presentation_owner_root_for_surface(compositor_surface_id(
-                        &target.surface,
-                    ))
+                    self.presentation_owner_root_for_surface(compositor_surface_id(&target.surface))
                 });
                 self.desktop_reveal_on_pointer_press(button, pressed_root);
             }

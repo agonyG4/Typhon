@@ -55,7 +55,10 @@ pub(in crate::egl_renderer) use checkpoint::{
 #[cfg(test)]
 pub(crate) use effects::replay_capture_region_layout;
 pub(crate) use effects::{
-    effect_pass_counters_json, retained_effect_output_counters, set_retained_effect_outputs_enabled, set_shared_backdrops_enabled, set_checkpoint_cache_enabled, set_effect_coverage_enabled, set_terminal_fusion_allowed, set_scene_trace_frames, set_scene_trace_probe, set_scene_trace_probe_size, set_exec_trace_requested,
+    effect_pass_counters_json, retained_effect_output_counters, set_checkpoint_cache_enabled,
+    set_effect_coverage_enabled, set_exec_trace_requested, set_retained_effect_outputs_enabled,
+    set_scene_trace_frames, set_scene_trace_probe, set_scene_trace_probe_size,
+    set_shared_backdrops_enabled, set_terminal_fusion_allowed,
 };
 pub(crate) use egl_support::{
     CreatedGlesContext, EglContextPriorityPolicy, EglSwapBuffersWithDamage,
@@ -67,13 +70,13 @@ pub(crate) use egl_support::{
 #[cfg(test)]
 pub(in crate::egl_renderer) use egl_support::{
     EGL_CONTEXT_PRIORITY_HIGH_IMG, EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_LOW_IMG,
-    EGL_CONTEXT_PRIORITY_MEDIUM_IMG, EGL_CONTEXT_PRIORITY_REALTIME_NV, EglContextCreationCandidate, EglContextPriorityLevel,
-    EglPriorityExtensionSupport, NativeEglConfigCandidate, create_context_from_candidates, egl_priority_extension_support,
-    create_gles_context, format_gles3_context_error, gles_context_attributes,
-    has_egl_img_context_priority, native_egl_config_candidate_matches,
-    native_egl_config_candidate_matches_common, plan_gles_context_candidates,
-    retain_context_when_priority_query_fails, select_native_egl_config_candidate,
-    select_native_egl_visual_format,
+    EGL_CONTEXT_PRIORITY_MEDIUM_IMG, EGL_CONTEXT_PRIORITY_REALTIME_NV, EglContextCreationCandidate,
+    EglContextPriorityLevel, EglPriorityExtensionSupport, NativeEglConfigCandidate,
+    create_context_from_candidates, create_gles_context, egl_priority_extension_support,
+    format_gles3_context_error, gles_context_attributes, has_egl_img_context_priority,
+    native_egl_config_candidate_matches, native_egl_config_candidate_matches_common,
+    plan_gles_context_candidates, retain_context_when_priority_query_fails,
+    select_native_egl_config_candidate, select_native_egl_visual_format,
 };
 pub(in crate::egl_renderer) use egl_support::{native_egl_debug_enabled, query_egl_buffer_age};
 #[cfg(test)]
@@ -385,13 +388,10 @@ impl GlesSceneRenderer {
         let presentation_opacity_location =
             unsafe { gl.get_uniform_location(program, "u_opacity") };
         let corner_rect_location = unsafe { gl.get_uniform_location(program, "u_corner_rect") };
-        let corner_radius_location =
-            unsafe { gl.get_uniform_location(program, "u_corner_radius") };
+        let corner_radius_location = unsafe { gl.get_uniform_location(program, "u_corner_radius") };
         let shadow_box_location = unsafe { gl.get_uniform_location(program, "u_shadow_box") };
-        let shadow_window_location =
-            unsafe { gl.get_uniform_location(program, "u_shadow_window") };
-        let shadow_params_location =
-            unsafe { gl.get_uniform_location(program, "u_shadow_params") };
+        let shadow_window_location = unsafe { gl.get_uniform_location(program, "u_shadow_window") };
+        let shadow_params_location = unsafe { gl.get_uniform_location(program, "u_shadow_params") };
         Ok(Self {
             gl,
             effect_runtime,
@@ -1050,7 +1050,11 @@ impl GlesSceneRenderer {
                     read_x = 0;
                     read_width = next_width;
                     read_height = next_height;
-                    (y0, y1) = if y0 <= y1 { (0, next_height) } else { (next_height, 0) };
+                    (y0, y1) = if y0 <= y1 {
+                        (0, next_height)
+                    } else {
+                        (next_height, 0)
+                    };
                 }
                 self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
                 self.gl

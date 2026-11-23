@@ -1090,7 +1090,12 @@ mod tests {
         metadata_changed.type_ = drm_sys::DRM_MODE_TYPE_PREFERRED;
         metadata_changed.name[0] = b'r' as _;
 
-        let saved = PersistedOutputConfiguration::from_native_mode("DP-1", None, &mode, OutputColorDepth::Bits8);
+        let saved = PersistedOutputConfiguration::from_native_mode(
+            "DP-1",
+            None,
+            &mode,
+            OutputColorDepth::Bits8,
+        );
 
         assert!(saved.matches_native_mode(&metadata_changed));
     }
@@ -1103,7 +1108,12 @@ mod tests {
         let mut porch_changed = mode;
         porch_changed.hsync_start += 1;
 
-        let saved = PersistedOutputConfiguration::from_native_mode("DP-1", None, &mode, OutputColorDepth::Bits8);
+        let saved = PersistedOutputConfiguration::from_native_mode(
+            "DP-1",
+            None,
+            &mode,
+            OutputColorDepth::Bits8,
+        );
 
         assert!(!saved.matches_native_mode(&clock_changed));
         assert!(!saved.matches_native_mode(&porch_changed));
@@ -1151,13 +1161,12 @@ mod tests {
 
     #[test]
     fn persisted_output_schema_rejects_unknown_fields_and_invalid_versions() {
-        let mut saved =
-            PersistedOutputConfiguration::from_native_mode(
-                "DP-1",
-                None,
-                &native_mode(),
-                OutputColorDepth::Bits10,
-            );
+        let mut saved = PersistedOutputConfiguration::from_native_mode(
+            "DP-1",
+            None,
+            &native_mode(),
+            OutputColorDepth::Bits10,
+        );
         let valid = serde_json::to_vec(&saved).expect("schema serializes");
         assert!(PersistedOutputConfiguration::parse(&valid).is_ok());
 

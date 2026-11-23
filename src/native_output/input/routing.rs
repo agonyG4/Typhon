@@ -1073,8 +1073,9 @@ fn hardware_input_event_from_libinput(
                 vertical: continuous_axis_component(event.has_axis(Axis::Vertical), vertical),
             }))
         }
-        ::input::Event::Gesture(event) => libinput_gesture_event(event)
-            .map(NativeHardwareInputEvent::PointerGesture),
+        ::input::Event::Gesture(event) => {
+            libinput_gesture_event(event).map(NativeHardwareInputEvent::PointerGesture)
+        }
         ::input::Event::Pointer(PointerEvent::ScrollContinuous(event)) => {
             debug_assert!(should_forward_libinput_scroll_event(
                 LibinputScrollEventKind::Continuous
@@ -1110,13 +1111,11 @@ fn libinput_gesture_event(
             timestamp_usec: event.time_usec(),
             fingers: fingers(event.finger_count()),
         },
-        GestureEvent::Swipe(GestureSwipeEvent::Update(event)) => {
-            PointerGestureEvent::SwipeUpdate {
-                timestamp_usec: event.time_usec(),
-                dx: event.dx(),
-                dy: event.dy(),
-            }
-        }
+        GestureEvent::Swipe(GestureSwipeEvent::Update(event)) => PointerGestureEvent::SwipeUpdate {
+            timestamp_usec: event.time_usec(),
+            dx: event.dx(),
+            dy: event.dy(),
+        },
         GestureEvent::Swipe(GestureSwipeEvent::End(event)) => PointerGestureEvent::SwipeEnd {
             timestamp_usec: event.time_usec(),
             cancelled: event.cancelled(),
@@ -1125,15 +1124,13 @@ fn libinput_gesture_event(
             timestamp_usec: event.time_usec(),
             fingers: fingers(event.finger_count()),
         },
-        GestureEvent::Pinch(GesturePinchEvent::Update(event)) => {
-            PointerGestureEvent::PinchUpdate {
-                timestamp_usec: event.time_usec(),
-                dx: event.dx(),
-                dy: event.dy(),
-                scale: event.scale(),
-                rotation: event.angle_delta(),
-            }
-        }
+        GestureEvent::Pinch(GesturePinchEvent::Update(event)) => PointerGestureEvent::PinchUpdate {
+            timestamp_usec: event.time_usec(),
+            dx: event.dx(),
+            dy: event.dy(),
+            scale: event.scale(),
+            rotation: event.angle_delta(),
+        },
         GestureEvent::Pinch(GesturePinchEvent::End(event)) => PointerGestureEvent::PinchEnd {
             timestamp_usec: event.time_usec(),
             cancelled: event.cancelled(),
@@ -1524,7 +1521,10 @@ pub(crate) fn input_event_is_keyboard_or_pointer(path: &Path, udev_data_root: &P
     let Ok(udev_data) = fs::read_to_string(udev_data_root.join(format!("c13:{minor}"))) else {
         return false;
     };
-    if udev_data.lines().any(|line| line == "E:LIBINPUT_IGNORE_DEVICE=1") {
+    if udev_data
+        .lines()
+        .any(|line| line == "E:LIBINPUT_IGNORE_DEVICE=1")
+    {
         return false;
     }
     udev_data.lines().any(|line| {

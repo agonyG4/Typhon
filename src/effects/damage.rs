@@ -920,7 +920,11 @@ mod tests {
     #[test]
     fn coarsened_keeps_distant_rects_apart_and_covers_the_input() {
         let mut region = rounded_test_region(0, 0, 300, 200, 10, 10);
-        region.extend_rects(rounded_test_region(900, 600, 300, 200, 10, 10).rects().to_vec());
+        region.extend_rects(
+            rounded_test_region(900, 600, 300, 200, 10, 10)
+                .rects()
+                .to_vec(),
+        );
 
         let coarse = region.coarsened();
 
@@ -938,8 +942,8 @@ mod tests {
 
     #[test]
     fn coarsened_preserves_conservative_full() {
-        let full = EffectRegion::from_rect(EffectRect::new(0, 0, 10, 10).unwrap())
-            .union(&EffectRegion {
+        let full =
+            EffectRegion::from_rect(EffectRect::new(0, 0, 10, 10).unwrap()).union(&EffectRegion {
                 rects: Vec::new(),
                 conservative_full: true,
             });

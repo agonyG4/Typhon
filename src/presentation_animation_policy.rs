@@ -119,7 +119,9 @@ impl Default for PresentationAnimationPolicy {
 
 pub fn presentation_animation_style_from_env(value: Option<&str>) -> PresentationAnimationStyle {
     match value {
-        None | Some("") | Some("default") | Some("eased") | Some("classic") | Some("kde") => PresentationAnimationStyle::Eased,
+        None | Some("") | Some("default") | Some("eased") | Some("classic") | Some("kde") => {
+            PresentationAnimationStyle::Eased
+        }
         Some("spring") | Some("fluid") | Some("macos") => PresentationAnimationStyle::Spring,
         Some(value) => {
             eprintln!(
@@ -194,7 +196,8 @@ mod tests {
         ];
 
         for kind in kinds {
-            let AnimationCurve::Spring(spec) = PresentationAnimationPolicy::spring().curve_for(kind)
+            let AnimationCurve::Spring(spec) =
+                PresentationAnimationPolicy::spring().curve_for(kind)
             else {
                 panic!("macOS policy should use spring curves for {kind:?}");
             };

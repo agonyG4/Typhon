@@ -200,7 +200,9 @@ impl CompositorState {
                 let revisions = payload.property_revisions?;
                 let scene_node_id = payload.content.scene_node_id;
                 let animator = &self.presentation_animator;
-                (animator.transaction_record(revisions.transaction_id).is_none()
+                (animator
+                    .transaction_record(revisions.transaction_id)
+                    .is_none()
                     && !animator.has_geometry_track(scene_node_id)
                     && !animator.has_opacity_track(scene_node_id)
                     && !animator.has_clip_track(scene_node_id))

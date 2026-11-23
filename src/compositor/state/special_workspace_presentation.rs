@@ -654,7 +654,10 @@ mod tests {
         assert!(presence(presentation, id, 6) < 0.02);
         // Still visibly travelling past the midpoint of its settle time.
         let middle = presence(presentation, id, 150);
-        assert!((0.5..0.95).contains(&middle), "presence at 150 ms: {middle}");
+        assert!(
+            (0.5..0.95).contains(&middle),
+            "presence at 150 ms: {middle}"
+        );
         assert!(presence(presentation, id, 300) > 0.9);
     }
 

@@ -420,7 +420,8 @@ impl NativeSessionIo for NativeRuntime {
     fn recover_kms_pipeline(&mut self) -> NativeResult<()> {
         self.abandon_direct_fallback();
         if self.head.kms_backend.effective_kind() == KmsBackendKind::Atomic {
-            self.head.kms_backend
+            self.head
+                .kms_backend
                 .rediscover_atomic_pipeline_for_recovery(self.kms.file().as_fd())?;
         }
         let drm_session_generation = allocate_native_drm_session_generation();
@@ -474,7 +475,8 @@ impl NativeSessionIo for NativeRuntime {
             .kms_state()
             .cloned()
         });
-        self.head.kms_backend
+        self.head
+            .kms_backend
             .recover_with_cursor(framebuffer, cursor_kms_state.as_ref())?;
         if let Some(cursor) = self.head.atomic_cursor.as_mut() {
             cursor.mark_synchronous_modeset_submitted(cursor_kms_state.as_ref());
@@ -497,7 +499,10 @@ impl NativeSessionIo for NativeRuntime {
         self.perf.log("native.session_recovery", || {
             vec![
                 NativePerfField::str("completion", "synchronous_modeset"),
-                NativePerfField::str("kms_backend", self.head.kms_backend.effective_kind().as_str()),
+                NativePerfField::str(
+                    "kms_backend",
+                    self.head.kms_backend.effective_kind().as_str(),
+                ),
                 NativePerfField::u64("framebuffer", u64::from(framebuffer.get())),
                 NativePerfField::u64("output_id", self.head.output_id.get()),
                 NativePerfField::u64("prepared_session_generation", drm_session_generation.get()),

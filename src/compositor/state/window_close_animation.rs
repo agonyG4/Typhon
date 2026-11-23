@@ -40,9 +40,8 @@ pub(super) fn window_close_animation_plan(
         return None;
     }
 
-    let opacity_out = |duration, easing| {
-        scale_curve(AnimationCurve::easing(duration, easing), speed)
-    };
+    let opacity_out =
+        |duration, easing| scale_curve(AnimationCurve::easing(duration, easing), speed);
     match effect {
         AnimationEffect::WindowFade => {
             // A retained exit needs a geometry revision; a 1.5% settle is
@@ -136,10 +135,7 @@ pub(super) fn window_close_animation_plan(
             geometry_target,
             opacity_start: source_presented_opacity,
             opacity_target: PresentationOpacity::TRANSPARENT,
-            geometry_curve: scale_curve(
-                crate::animation_control::SNAPPY_WINDOWS_OUT_CURVE,
-                speed,
-            ),
+            geometry_curve: scale_curve(crate::animation_control::SNAPPY_WINDOWS_OUT_CURVE, speed),
             opacity_curve: scale_curve(crate::animation_control::SNAPPY_FADE_OUT_CURVE, speed),
         });
     }
@@ -564,7 +560,9 @@ impl CompositorState {
         if self.window_exit_payloads.is_pending_close(root) {
             return;
         }
-        let Some(now) = AnimationTime::monotonic_now() else { return; };
+        let Some(now) = AnimationTime::monotonic_now() else {
+            return;
+        };
         if self.prepare_window_exit(root) {
             let deadline = now.as_nanos().saturating_add(1_000_000_000);
             if self.window_exit_payloads.mark_pending_close(root, deadline) {
@@ -576,11 +574,15 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn cancel_pending_close(&mut self, root: u32) -> bool {
-        if !self.window_exit_payloads.is_pending_close(root) { return false; }
+        if !self.window_exit_payloads.is_pending_close(root) {
+            return false;
+        }
         if self.discard_prepared_window_exit(root) {
             self.advance_scene_render_generation_for_window_exit();
             true
-        } else { false }
+        } else {
+            false
+        }
     }
 
     /// Closes are rare, so every declined exit names the guard that refused

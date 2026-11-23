@@ -1,9 +1,4 @@
-#![allow(
-    dead_code,
-    missing_docs,
-    unused_imports,
-    clippy::all
-)]
+#![allow(dead_code, missing_docs, unused_imports, clippy::all)]
 
 //! Session-side executor for Typhon system actions (media keys, volume,
 //! brightness). Typhon is the socket server; this service connects, advertises
@@ -17,8 +12,8 @@ mod system_action_protocol;
 
 use std::{
     env, fs, io,
-    os::{fd::AsRawFd, unix::ffi::OsStrExt},
     io::BufRead,
+    os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Mutex,
@@ -119,15 +114,24 @@ fn serve(fd: libc::c_int) -> io::Result<()> {
             // Typhon closes a second peer right after its best-effort Reject,
             // so a reset before Welcome means the slot is taken.
             if !welcomed {
-                return Err(io::Error::new(io::ErrorKind::ResourceBusy, error.to_string()));
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    error.to_string(),
+                ));
             }
             return Err(error);
         }
         if read == 0 && !welcomed {
-            return Err(io::Error::new(io::ErrorKind::ResourceBusy, "closed before Welcome"));
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "closed before Welcome",
+            ));
         }
         if read == 0 {
-            return Err(io::Error::new(io::ErrorKind::ConnectionReset, "Typhon closed the connection"));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "Typhon closed the connection",
+            ));
         }
         match decode(&buffer[..read as usize]) {
             Ok(SystemActionMessage::Welcome { .. }) => welcomed = true,
@@ -143,9 +147,14 @@ fn serve(fd: libc::c_int) -> io::Result<()> {
             }
             Ok(SystemActionMessage::Reject { reason }) => {
                 if reason == REJECT_BUSY {
-                    return Err(io::Error::new(io::ErrorKind::ResourceBusy, "executor slot busy"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        "executor slot busy",
+                    ));
                 }
-                return Err(io::Error::other(format!("rejected by Typhon (reason {reason})")));
+                return Err(io::Error::other(format!(
+                    "rejected by Typhon (reason {reason})"
+                )));
             }
             Ok(_) => {}
             Err(error) => return Err(io::Error::other(format!("protocol error: {error:?}"))),
@@ -163,7 +172,10 @@ fn connect(path: &Path) -> io::Result<libc::c_int> {
     let bytes = path.as_os_str().as_bytes();
     if bytes.len() >= address.sun_path.len() {
         unsafe { libc::close(fd) };
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "socket path too long"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socket path too long",
+        ));
     }
     for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
         *slot = *byte as libc::c_char;
@@ -185,9 +197,7 @@ fn connect(path: &Path) -> io::Result<libc::c_int> {
 
 fn send(fd: libc::c_int, message: SystemActionMessage) -> io::Result<()> {
     let packet = encode(message);
-    let sent = unsafe {
-        libc::send(fd, packet.as_ptr().cast(), packet.len(), libc::MSG_NOSIGNAL)
-    };
+    let sent = unsafe { libc::send(fd, packet.as_ptr().cast(), packet.len(), libc::MSG_NOSIGNAL) };
     if sent < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -214,9 +224,8 @@ fn discover_socket() -> io::Result<PathBuf> {
 }
 
 fn have(program: &str) -> bool {
-    env::var_os("PATH").is_some_and(|paths| {
-        env::split_paths(&paths).any(|dir| dir.join(program).is_file())
-    })
+    env::var_os("PATH")
+        .is_some_and(|paths| env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
 }
 
 fn detect_capabilities() -> AstreaSystemActionCapabilities {
@@ -349,11 +358,21 @@ fn execute(action: AstreaSystemAction, occurrences: u32) {
         A::MediaFastForward => media(&["position", &format!("{SEEK_SECONDS}+")]),
         A::OutputVolumeUp => run(
             "wpctl",
-            &["set-volume", "-l", "1.0", sink, &format!("{}%+", step(VOLUME_STEP, occurrences))],
+            &[
+                "set-volume",
+                "-l",
+                "1.0",
+                sink,
+                &format!("{}%+", step(VOLUME_STEP, occurrences)),
+            ],
         ),
         A::OutputVolumeDown => run(
             "wpctl",
-            &["set-volume", sink, &format!("{}%-", step(VOLUME_STEP, occurrences))],
+            &[
+                "set-volume",
+                sink,
+                &format!("{}%-", step(VOLUME_STEP, occurrences)),
+            ],
         ),
         A::ToggleOutputMute => run("wpctl", &["set-mute", sink, "toggle"]),
         A::ToggleMicrophoneMute => run("wpctl", &["set-mute", source, "toggle"]),

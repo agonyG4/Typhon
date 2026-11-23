@@ -105,7 +105,11 @@ fn events(log: &EventLog) -> Vec<IdleEvent> {
     log.lock().unwrap().clone()
 }
 
-fn spawn_server() -> (Sender<ServerCommand>, JoinHandle<OwnCompositorServer>, PathBuf) {
+fn spawn_server() -> (
+    Sender<ServerCommand>,
+    JoinHandle<OwnCompositorServer>,
+    PathBuf,
+) {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind_cpu_composition(&socket_name).unwrap();
     let socket_path = runtime_socket_path(&socket_name);
@@ -139,7 +143,10 @@ fn timeout_waits_for_the_requested_duration() {
     let (_long, long_log) = client.notification(60_000, false);
     let (_short, short_log) = client.notification(80, true);
     client.roundtrips(2);
-    assert!(events(&short_log).is_empty(), "the timer starts at creation");
+    assert!(
+        events(&short_log).is_empty(),
+        "the timer starts at creation"
+    );
 
     thread::sleep(Duration::from_millis(120));
     client.roundtrips(3);

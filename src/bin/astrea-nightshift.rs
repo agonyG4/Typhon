@@ -73,8 +73,9 @@ fn load_config() -> Result<Config, String> {
         return Ok(Config::default());
     };
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|error| format!("{}: {error}", path.display())),
+        Ok(text) => {
+            serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(error) => Err(format!("{}: {error}", path.display())),
     }
@@ -152,7 +153,11 @@ fn strength(now: f64, start: f64, end: f64, transition: f64) -> f64 {
         (since_start / transition).min(1.0)
     } else {
         let since_end = since_start - night;
-        if since_end < transition { 1.0 - since_end / transition } else { 0.0 }
+        if since_end < transition {
+            1.0 - since_end / transition
+        } else {
+            0.0
+        }
     }
 }
 
@@ -260,10 +265,8 @@ impl Waiter {
         // process for its whole lifetime.
         unsafe {
             let inotify = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
-            let timer = libc::timerfd_create(
-                libc::CLOCK_REALTIME,
-                libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
-            );
+            let timer =
+                libc::timerfd_create(libc::CLOCK_REALTIME, libc::TFD_CLOEXEC | libc::TFD_NONBLOCK);
             (inotify >= 0 && timer >= 0).then_some(Self { inotify, timer })
         }
     }
@@ -307,8 +310,16 @@ impl Waiter {
     /// watch descriptors that saw events.
     fn wait(&self) -> Vec<i32> {
         let mut fds = [
-            libc::pollfd { fd: self.inotify, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: self.timer, events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: self.inotify,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.timer,
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         // SAFETY: `fds` is a valid array of two pollfd for the call.
         unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
@@ -318,7 +329,8 @@ impl Waiter {
         let mut seen = Vec::new();
         loop {
             // SAFETY: as above.
-            let read = unsafe { libc::read(self.inotify, buffer.as_mut_ptr().cast(), buffer.len()) };
+            let read =
+                unsafe { libc::read(self.inotify, buffer.as_mut_ptr().cast(), buffer.len()) };
             if read <= 0 {
                 return seen;
             }
@@ -373,7 +385,9 @@ fn main() {
     let watch_flags = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE;
     // Config edits wake us; the directory is watched because the file is
     // replaced atomically.
-    if let Some(dir) = config_path().and_then(|path| path.parent().map(std::path::Path::to_path_buf)) {
+    if let Some(dir) =
+        config_path().and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+    {
         let _ = std::fs::create_dir_all(&dir);
         waiter.watch(&dir, watch_flags);
     }
@@ -384,12 +398,15 @@ fn main() {
     while !STOP.load(Ordering::Relaxed) {
         let config = load_config();
         let time = local_time();
-        let mut wait = config.as_ref().ok().and_then(|config| next_change(config, &time));
+        let mut wait = config
+            .as_ref()
+            .ok()
+            .and_then(|config| next_change(config, &time));
         let outcome = config
             .and_then(|config| target(&config, &time))
             .and_then(|wanted| {
-                let socket = discovery::discover_socket(None, None)
-                    .map_err(|error| error.to_string())?;
+                let socket =
+                    discovery::discover_socket(None, None).map_err(|error| error.to_string())?;
                 // A restarted compositor recreates its socket: watch for that.
                 if socket_wd.is_none() {
                     socket_wd = socket
@@ -447,7 +464,11 @@ mod tests {
             to: "07:00".to_string(),
             ..Config::default()
         };
-        let at = |hour: f64| LocalTime { minute_of_day: hour * 60.0, day_of_year: 1, utc_offset_minutes: 0.0 };
+        let at = |hour: f64| LocalTime {
+            minute_of_day: hour * 60.0,
+            day_of_year: 1,
+            utc_offset_minutes: 0.0,
+        };
         // Midday: sleep until 22:00 (10 h), not a polling interval.
         let day = next_change(&config, &at(12.0)).unwrap();
         assert!((day.as_secs_f64() - 10.0 * 3600.0 - 1.0).abs() < 1.0);
@@ -460,7 +481,11 @@ mod tests {
         assert_eq!(next_change(&config, &at(7.1)), Some(RAMP_STEP));
         // Disabled or always on: only a config change matters.
         assert_eq!(next_change(&Config::default(), &at(12.0)), None);
-        let always = Config { enabled: true, schedule: Schedule::Always, ..Config::default() };
+        let always = Config {
+            enabled: true,
+            schedule: Schedule::Always,
+            ..Config::default()
+        };
         assert_eq!(next_change(&always, &at(12.0)), None);
     }
 
@@ -476,8 +501,14 @@ mod tests {
     fn sao_paulo_sunset_is_in_the_early_evening() {
         // Mid-November, UTC-3.
         let (sunrise, sunset) = sun_times(320, -23.55, -46.63, -180.0).unwrap();
-        assert!((5.0 * 60.0..6.5 * 60.0).contains(&sunrise), "sunrise {sunrise}");
-        assert!((18.0 * 60.0..19.5 * 60.0).contains(&sunset), "sunset {sunset}");
+        assert!(
+            (5.0 * 60.0..6.5 * 60.0).contains(&sunrise),
+            "sunrise {sunrise}"
+        );
+        assert!(
+            (18.0 * 60.0..19.5 * 60.0).contains(&sunset),
+            "sunset {sunset}"
+        );
     }
 
     #[test]
@@ -487,11 +518,23 @@ mod tests {
 
     #[test]
     fn disabled_config_targets_nothing_and_bad_kelvin_is_an_error() {
-        let time = LocalTime { minute_of_day: 0.0, day_of_year: 1, utc_offset_minutes: 0.0 };
+        let time = LocalTime {
+            minute_of_day: 0.0,
+            day_of_year: 1,
+            utc_offset_minutes: 0.0,
+        };
         assert_eq!(target(&Config::default(), &time), Ok(None));
-        let bad = Config { enabled: true, kelvin: 800.0, ..Config::default() };
+        let bad = Config {
+            enabled: true,
+            kelvin: 800.0,
+            ..Config::default()
+        };
         assert!(target(&bad, &time).is_err());
-        let always = Config { enabled: true, schedule: Schedule::Always, ..Config::default() };
+        let always = Config {
+            enabled: true,
+            schedule: Schedule::Always,
+            ..Config::default()
+        };
         assert_eq!(target(&always, &time), Ok(Some(5500.0)));
     }
 }

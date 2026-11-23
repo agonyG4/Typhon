@@ -72,8 +72,11 @@ pub(crate) use executor::{
 };
 pub(crate) use executor::{EffectExecutionSelection, EffectExecutionStats, disjoint_scissor_rects};
 pub(crate) use executor::{
-    RetainedOutputPlan, plan_retained_effect_outputs, retained_effect_output_counters,
-    set_retained_effect_outputs_enabled, set_scene_trace_frames, set_scene_trace_probe, set_scene_trace_probe_size, scene_trace_probe_size, scene_trace_frame_pending, exec_trace_requested, set_exec_trace_requested, take_scene_trace_frame, take_scene_trace_probe,
+    RetainedOutputPlan, exec_trace_requested, plan_retained_effect_outputs,
+    retained_effect_output_counters, scene_trace_frame_pending, scene_trace_probe_size,
+    set_exec_trace_requested, set_retained_effect_outputs_enabled, set_scene_trace_frames,
+    set_scene_trace_probe, set_scene_trace_probe_size, take_scene_trace_frame,
+    take_scene_trace_probe,
 };
 #[cfg(test)]
 pub(crate) use executor::{

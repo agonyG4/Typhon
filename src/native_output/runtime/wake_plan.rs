@@ -870,7 +870,8 @@ mod tests {
         let mut metrics = NativeWakeAuthorityMetrics::default();
         metrics.observe_plan(plan, 80, None, None);
         assert_eq!(
-            metrics.past_deadline_arms_by_owner[deadline_owner_index(NativeDeadlineOwner::HotCorner)],
+            metrics.past_deadline_arms_by_owner
+                [deadline_owner_index(NativeDeadlineOwner::HotCorner)],
             1
         );
     }
