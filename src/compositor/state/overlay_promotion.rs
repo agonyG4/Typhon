@@ -167,6 +167,35 @@ impl CompositorState {
         {
             true
         } else {
+            // Diagnostic: say why the format was refused, a few times.
+            static REPORTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if std::env::var("TYPHON_DIRECT_SCANOUT_DEBUG").is_ok_and(|value| value == "1")
+                && REPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6
+            {
+                let opaque = source.opaque_region();
+                let opaque_kind = match &opaque {
+                    crate::compositor::SurfaceOpaqueRegion::None => "none".to_string(),
+                    crate::compositor::SurfaceOpaqueRegion::Full => "full".to_string(),
+                    crate::compositor::SurfaceOpaqueRegion::Partial(rects) => {
+                        format!("partial({} rects)", rects.len())
+                    }
+                };
+                eprintln!(
+                    "overlay promotion: format refused surface={} format={:?} opaque_region={} \
+                     target={}x{}+{}+{} promoted={}x{}+{}+{}",
+                    source.surface_id,
+                    buffer.format(),
+                    opaque_kind,
+                    selection.target.width(),
+                    selection.target.height(),
+                    selection.target.x(),
+                    selection.target.y(),
+                    promoted.width(),
+                    promoted.height(),
+                    promoted.x(),
+                    promoted.y(),
+                );
+            }
             return Err(Reject::FormatNotProvenOpaque);
         };
         let target_size = BufferSize::new(selection.target.width(), selection.target.height())
