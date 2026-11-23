@@ -294,7 +294,7 @@ pub(crate) struct DirectScanoutControl {
     /// The last window the scene offered for promotion. A window is promoted
     /// only once it has been offered twice in a row at the same place, so a
     /// window being dragged never is.
-    pub(crate) overlay_promotion_last: Option<(u32, u32, u32, u32, u32)>,
+    pub(crate) overlay_promotion_last: Option<((u32, u32, u32, u32, u32), u32)>,
     /// The overlay plane an attach was queued for, until a detach is queued.
     pub(crate) overlay_attached_plane: Option<u32>,
     pub(crate) live_lease_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -316,6 +316,9 @@ pub(super) fn direct_candidate_key(
         0,
     )
 }
+
+/// Consecutive identical offers before a window is promoted to an overlay.
+pub(crate) const OVERLAY_STABLE_OFFERS: u32 = 4;
 
 pub(super) fn direct_scanout_debug(message: impl std::fmt::Display) {
     // Called on every direct-scanout evaluation; read the environment once.
@@ -769,13 +772,40 @@ impl DirectScanoutControl {
         }
     }
 
+    /// The detach to carry with the next commit when an overlay may still be
+    /// attached; `Unchanged` otherwise. Leaves the settling count alone, since
+    /// a window that is still settling keeps counting.
+    pub(crate) fn take_overlay_detach(
+        &mut self,
+        reason: &str,
+    ) -> crate::native_output::kms_worker::KmsOverlayUpdate {
+        use crate::native_output::kms_worker::KmsOverlayUpdate;
+        self.overlay_attached_plane
+            .take()
+            .map_or(KmsOverlayUpdate::Unchanged, |plane_id| {
+                direct_scanout_debug(format_args!(
+                    "overlay promotion: detach plane={plane_id} ({reason})"
+                ));
+                KmsOverlayUpdate::Detach { plane_id }
+            })
+    }
+
     /// Record that the scene offered `offer` (surface and promoted rectangle)
-    /// for overlay promotion and report whether the previous offer was the
-    /// same, i.e. the window has held still for two consecutive frames.
+    /// for overlay promotion and report whether the window has now held still
+    /// for `OVERLAY_STABLE_OFFERS` consecutive offers.
+    ///
+    /// The overlay decision is taken when a frame is queued, after that frame
+    /// was rendered. A window that moved in between would show an overlay at a
+    /// place the primary plane of the same commit does not, so promotion waits
+    /// until the render of the frame being committed must have seen the window
+    /// where the overlay will put it.
     pub(crate) fn overlay_offer_is_stable(&mut self, offer: (u32, u32, u32, u32, u32)) -> bool {
-        let stable = self.overlay_promotion_last == Some(offer);
-        self.overlay_promotion_last = Some(offer);
-        stable
+        let seen = match self.overlay_promotion_last {
+            Some((previous, count)) if previous == offer => count.saturating_add(1),
+            _ => 1,
+        };
+        self.overlay_promotion_last = Some((offer, seen));
+        seen >= OVERLAY_STABLE_OFFERS
     }
 
     pub(crate) fn pending_token(&self) -> Option<PageFlipToken> {

@@ -1100,7 +1100,7 @@ fn overlay_promotion_is_off_unless_requested_and_suspend_forgets_it() {
     assert!(!control.overlay_promotion_enabled || std::env::var("TYPHON_OVERLAY_PROMOTION").is_ok());
 
     control.overlay_attached_plane = Some(8);
-    control.overlay_promotion_last = Some((1, 0, 0, 640, 480));
+    control.overlay_promotion_last = Some(((1, 0, 0, 640, 480), 2));
     control.suspend().expect("suspend an idle control");
     assert_eq!(control.overlay_attached_plane, None);
     assert_eq!(control.overlay_promotion_last, None);
@@ -1108,15 +1108,46 @@ fn overlay_promotion_is_off_unless_requested_and_suspend_forgets_it() {
 }
 
 #[test]
-fn a_window_is_stable_only_after_two_identical_offers() {
+fn a_window_is_stable_only_after_enough_identical_offers() {
     let mut control = direct_control_for_transition_test();
     let offer = (7, 100, 60, 612, 452);
-    assert!(!control.overlay_offer_is_stable(offer), "first sighting");
-    assert!(control.overlay_offer_is_stable(offer), "second identical offer");
+    for _ in 1..OVERLAY_STABLE_OFFERS {
+        assert!(!control.overlay_offer_is_stable(offer), "still settling");
+    }
+    assert!(control.overlay_offer_is_stable(offer), "settled");
     assert!(control.overlay_offer_is_stable(offer));
-    // Moving or resizing resets it: a dragged window is never promoted.
-    assert!(!control.overlay_offer_is_stable((7, 101, 60, 612, 452)));
-    assert!(control.overlay_offer_is_stable((7, 101, 60, 612, 452)));
+    // Moving or resizing restarts the count: a dragged window is never promoted,
+    // even when it jitters back to where it was.
+    let moved = (7, 101, 60, 612, 452);
+    assert!(!control.overlay_offer_is_stable(moved));
+    assert!(!control.overlay_offer_is_stable(offer));
+    for _ in 2..OVERLAY_STABLE_OFFERS {
+        assert!(!control.overlay_offer_is_stable(offer));
+    }
+    assert!(control.overlay_offer_is_stable(offer));
     // Another surface also restarts the count.
-    assert!(!control.overlay_offer_is_stable((8, 101, 60, 612, 452)));
+    assert!(!control.overlay_offer_is_stable((8, 100, 60, 612, 452)));
+}
+
+#[test]
+fn a_settling_window_keeps_counting_while_a_stale_overlay_is_detached() {
+    use crate::native_output::kms_worker::KmsOverlayUpdate;
+    let mut control = direct_control_for_transition_test();
+    control.overlay_attached_plane = Some(8);
+    let offer = (7, 100, 60, 612, 452);
+    assert!(!control.overlay_offer_is_stable(offer));
+    // The first settling commit detaches the stale overlay...
+    assert!(matches!(
+        control.take_overlay_detach("moved"),
+        KmsOverlayUpdate::Detach { plane_id: 8 }
+    ));
+    // ...without losing the count, and later ones have nothing to detach.
+    assert!(matches!(
+        control.take_overlay_detach("moved"),
+        KmsOverlayUpdate::Unchanged
+    ));
+    for _ in 2..OVERLAY_STABLE_OFFERS {
+        assert!(!control.overlay_offer_is_stable(offer));
+    }
+    assert!(control.overlay_offer_is_stable(offer));
 }

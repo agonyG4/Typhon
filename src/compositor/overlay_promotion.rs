@@ -47,6 +47,8 @@ pub enum OverlayPromotionRejection {
     DragIcon,
     InputPopupVisible,
     FullscreenUnderlay,
+    /// A window is being moved or resized, or its geometry is pending.
+    WindowInteraction,
     OwnerMissing,
     PendingOrUnpublishedWork,
 }
@@ -78,6 +80,7 @@ impl OverlayPromotionRejection {
             Self::DragIcon => "drag_icon",
             Self::InputPopupVisible => "input_popup_visible",
             Self::FullscreenUnderlay => "fullscreen_underlay",
+            Self::WindowInteraction => "window_interaction",
             Self::OwnerMissing => "owner_missing",
             Self::PendingOrUnpublishedWork => "pending_or_unpublished_work",
         }

@@ -20,6 +20,11 @@ impl CompositorState {
         use OverlayPromotionRejection as Reject;
         let output_size = BufferSize::new(self.output_size.width, self.output_size.height)
             .expect("configured output size is nonzero");
+        // Dragging or resizing a window changes its place every frame; the
+        // overlay must be gone from the first commit of the gesture.
+        if self.window_interaction_active() || self.has_pending_interactive_visual_work() {
+            return Err(Reject::WindowInteraction);
+        }
         if self.workspace_overview_on_presenting_output() {
             return Err(Reject::WorkspaceOverview);
         }

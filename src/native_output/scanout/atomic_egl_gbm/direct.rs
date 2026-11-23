@@ -313,14 +313,10 @@ impl AtomicEglGbmScanout {
             return KmsOverlayUpdate::Unchanged;
         };
         let plane_id = overlay.plane_id.get();
+        // Not promotable at all: also forget any settling count.
         let detach = |direct: &mut DirectScanoutControl| {
             direct.overlay_promotion_last = None;
-            direct
-                .overlay_attached_plane
-                .take()
-                .map_or(KmsOverlayUpdate::Unchanged, |plane_id| {
-                    KmsOverlayUpdate::Detach { plane_id }
-                })
+            direct.take_overlay_detach("not promotable")
         };
         // Display scaling (virtual resolution) scales the primary, so the
         // overlay's 1:1 placement would no longer line up with it.
@@ -365,14 +361,8 @@ impl AtomicEglGbmScanout {
         let (width, height) = (promoted.width(), promoted.height());
         let seen = (candidate.surface_id, x, y, width, height);
         if !self.direct.overlay_offer_is_stable(seen) {
-            // First offer at this place: promote on the next one.
-            return self
-                .direct
-                .overlay_attached_plane
-                .take()
-                .map_or(KmsOverlayUpdate::Unchanged, |plane_id| {
-                    KmsOverlayUpdate::Detach { plane_id }
-                });
+            // Still settling at this place: promote once it has held still.
+            return self.direct.take_overlay_detach("moved");
         }
         let Some(modifier) = candidate
             .buffer
@@ -443,6 +433,12 @@ impl AtomicEglGbmScanout {
             ));
             return detach(&mut self.direct);
         }
+        if self.direct.overlay_attached_plane != Some(plane_id) {
+            direct_scanout_debug(format_args!(
+                "overlay promotion: attach plane={plane_id} surface={} {width}x{height}+{x}+{y}",
+                candidate.surface_id
+            ));
+        }
         self.direct.overlay_attached_plane = Some(plane_id);
         KmsOverlayUpdate::Attach {
             framebuffer: framebuffer_id,
@@ -463,14 +459,8 @@ impl AtomicEglGbmScanout {
     pub(crate) fn overlay_detach_for_direct(
         &mut self,
     ) -> crate::native_output::kms_worker::KmsOverlayUpdate {
-        use crate::native_output::kms_worker::KmsOverlayUpdate;
         self.direct.overlay_promotion_last = None;
-        self.direct
-            .overlay_attached_plane
-            .take()
-            .map_or(KmsOverlayUpdate::Unchanged, |plane_id| {
-                KmsOverlayUpdate::Detach { plane_id }
-            })
+        self.direct.take_overlay_detach("direct scanout")
     }
 
     /// A flip that changed an overlay plane completed; see
