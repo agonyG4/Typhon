@@ -243,9 +243,10 @@ impl CompositorState {
             }
         }
 
-        if self.has_pending_frame_prepare_work() {
-            return Err(Reject::PendingOrUnpublishedWork);
-        }
+        // Unlike a direct scanout, the candidate is the buffer the primary
+        // plane composes too (published state), so a client commit that is
+        // still waiting to be published does not make it inconsistent. A
+        // continuously rendering client always has one pending.
         let surface_presentation_generation = *self
             .surface_presentation_generations
             .get(&source.surface_id)
