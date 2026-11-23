@@ -728,11 +728,13 @@ impl ResizeConfigureFlow {
 
     pub(super) fn queue(&mut self, desired: PendingResizeConfigure) -> bool {
         self.begin_interaction(desired.interaction_id);
-        if self.final_pending.is_some()
-            || self.queued_latest == Some(desired)
-            || self.sent_or_acked_matches(desired)
-        {
+        if self.final_pending.is_some() || self.queued_latest == Some(desired) {
             return false;
+        }
+        if self.latest_sent_or_acked_matches(desired) {
+            // Reversing the pointer can return to the latest sent target.
+            // Discard an obsolete queued size so release cannot resurrect it.
+            return self.queued_latest.take().is_some();
         }
         self.queued_latest = Some(desired);
         true
@@ -991,7 +993,7 @@ impl ResizeConfigureFlow {
         }
     }
 
-    fn sent_or_acked_matches(&self, desired: PendingResizeConfigure) -> bool {
+    fn latest_sent_or_acked_matches(&self, desired: PendingResizeConfigure) -> bool {
         let matches = |sent: &SentResizeConfigure| {
             sent.resize == desired.resize_commit(sent.resize.serial)
                 && sent.resizing == desired.resizing
@@ -1002,9 +1004,13 @@ impl ResizeConfigureFlow {
                 && snapshot.resizing == desired.resizing
                 && snapshot.interaction_id == desired.interaction_id
         };
-        self.outstanding.iter().any(matches)
-            || self.acked_uncaptured.as_ref().is_some_and(matches)
-            || self.captured.iter().any(captured_matches)
+        // An older matching size does not cancel a newer one already sent.
+        // Only the newest target in protocol order can satisfy this request.
+        if let Some(sent) = self.outstanding.back().or(self.acked_uncaptured.as_ref()) {
+            matches(sent)
+        } else {
+            self.captured.back().is_some_and(captured_matches)
+        }
     }
 }
 
@@ -1364,6 +1370,54 @@ mod tests {
 
         assert!(!flow.queue(desired));
         assert_eq!(flow.retained_configure_count(), 1);
+    }
+
+    #[test]
+    fn returning_to_the_latest_sent_size_discards_an_obsolete_queued_target() {
+        let mut flow = ResizeConfigureFlow::default();
+        let desired = desired_resize(1000, true);
+        flow.queue(desired);
+        let first = flow.take_sendable().unwrap();
+        flow.mark_sent(first, 308, 1);
+        flow.queue(desired_resize(1100, true));
+
+        flow.queue(desired);
+
+        assert!(flow.latest_desired().is_none());
+        assert!(flow.take_sendable().is_none());
+        assert_eq!(flow.latest_sent_target().unwrap().0.width, 1000);
+    }
+
+    #[test]
+    fn returning_to_an_older_sent_size_queues_it_after_the_newer_target() {
+        let mut flow = ResizeConfigureFlow::default();
+        let desired = desired_resize(1000, true);
+        flow.queue(desired);
+        let first = flow.take_sendable().unwrap();
+        flow.mark_sent(first, 308, 1);
+        flow.queue(desired_resize(1100, true));
+        let second = flow.take_sendable().unwrap();
+        flow.mark_sent(second, 309, 2);
+
+        assert!(flow.queue(desired));
+        assert_eq!(flow.latest_desired(), Some(desired));
+    }
+
+    #[test]
+    fn returning_to_an_old_captured_size_does_not_drop_the_pointer_target() {
+        let mut flow = ResizeConfigureFlow::default();
+        let desired = desired_resize(1000, true);
+        flow.queue(desired);
+        let first = flow.take_sendable().unwrap();
+        flow.mark_sent(first, 308, 1);
+        flow.ack(308);
+        flow.capture(50).unwrap();
+        flow.queue(desired_resize(1100, true));
+        let second = flow.take_sendable().unwrap();
+        flow.mark_sent(second, 309, 2);
+
+        assert!(flow.queue(desired));
+        assert_eq!(flow.latest_desired(), Some(desired));
     }
 
     #[test]
