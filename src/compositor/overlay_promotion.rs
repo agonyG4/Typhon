@@ -37,10 +37,16 @@ pub enum OverlayPromotionRejection {
     PresentationClip,
     /// An effect draws above the window or over the whole output.
     EffectAboveWindow,
-    /// Workspace overview, workspace/special-workspace transition, special
-    /// dim, fullscreen underlay, drag icon, input popup or a lifecycle/exit
-    /// animation changes how the whole scene is drawn.
-    SceneTransition,
+    WorkspaceOverview,
+    WorkspaceTransition,
+    SpecialWorkspace,
+    /// The special workspace dim is drawn over every regular window.
+    SpecialWorkspaceDim,
+    LifecycleAnimation,
+    WindowExitAnimation,
+    DragIcon,
+    InputPopupVisible,
+    FullscreenUnderlay,
     OwnerMissing,
     PendingOrUnpublishedWork,
 }
@@ -63,7 +69,15 @@ impl OverlayPromotionRejection {
             Self::PresentationOpacity => "presentation_opacity",
             Self::PresentationClip => "presentation_clip",
             Self::EffectAboveWindow => "effect_above_window",
-            Self::SceneTransition => "scene_transition",
+            Self::WorkspaceOverview => "workspace_overview",
+            Self::WorkspaceTransition => "workspace_transition",
+            Self::SpecialWorkspace => "special_workspace",
+            Self::SpecialWorkspaceDim => "special_workspace_dim",
+            Self::LifecycleAnimation => "lifecycle_animation",
+            Self::WindowExitAnimation => "window_exit_animation",
+            Self::DragIcon => "drag_icon",
+            Self::InputPopupVisible => "input_popup_visible",
+            Self::FullscreenUnderlay => "fullscreen_underlay",
             Self::OwnerMissing => "owner_missing",
             Self::PendingOrUnpublishedWork => "pending_or_unpublished_work",
         }

@@ -20,16 +20,29 @@ impl CompositorState {
         use OverlayPromotionRejection as Reject;
         let output_size = BufferSize::new(self.output_size.width, self.output_size.height)
             .expect("configured output size is nonzero");
-        if self.workspace_overview_on_presenting_output()
-            || self.workspace_presentation.transition().is_some()
-            || self.special_workspace_presentation_active()
-            || self.special_workspace_dim_active()
-            || self.lifecycle_animation_has_pending_visible()
-            || self.window_exit_payloads.active_payloads().next().is_some()
-            || self.active_drag_icon_surface_id().is_some()
-            || !self.visible_input_popup_surface_ids().is_empty()
-        {
-            return Err(Reject::SceneTransition);
+        if self.workspace_overview_on_presenting_output() {
+            return Err(Reject::WorkspaceOverview);
+        }
+        if self.workspace_presentation.transition().is_some() {
+            return Err(Reject::WorkspaceTransition);
+        }
+        if self.special_workspace_presentation_active() {
+            return Err(Reject::SpecialWorkspace);
+        }
+        if self.special_workspace_dim_active() {
+            return Err(Reject::SpecialWorkspaceDim);
+        }
+        if self.lifecycle_animation_has_pending_visible() {
+            return Err(Reject::LifecycleAnimation);
+        }
+        if self.window_exit_payloads.active_payloads().next().is_some() {
+            return Err(Reject::WindowExitAnimation);
+        }
+        if self.active_drag_icon_surface_id().is_some() {
+            return Err(Reject::DragIcon);
+        }
+        if !self.visible_input_popup_surface_ids().is_empty() {
+            return Err(Reject::InputPopupVisible);
         }
         let scene = self.canonical_presentation_scene();
         if !scene
@@ -37,7 +50,7 @@ impl CompositorState {
             .composition_underlay_roots
             .is_empty()
         {
-            return Err(Reject::SceneTransition);
+            return Err(Reject::FullscreenUnderlay);
         }
         let surfaces = scene.surfaces.as_ref();
         let render_targets = crate::compositor::render::surface_render_space_targets(
