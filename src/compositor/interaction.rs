@@ -455,8 +455,6 @@ pub(super) struct ResizeConfigureLead {
     response_surface_id: u32,
     response_samples_ns: [u64; RESIZE_RESPONSE_SAMPLES],
     response_sample_count: usize,
-    /// When the last configure went out straight from pointer motion.
-    pub(super) motion_sent_ns: u64,
 }
 
 impl ResizeConfigureLead {
@@ -472,37 +470,6 @@ impl ResizeConfigureLead {
         let index = self.response_sample_count % RESIZE_RESPONSE_SAMPLES;
         self.response_samples_ns[index] = u64::try_from(response.as_nanos()).unwrap_or(u64::MAX);
         self.response_sample_count = self.response_sample_count.saturating_add(1);
-    }
-
-    /// Whether `surface_id` answers resize configures slower than a refresh
-    /// (median of the recent responses). Such a client keeps several
-    /// configures in flight and draws the newest one it holds whenever it
-    /// starts a frame, so the compositor's pacing only decides how stale
-    /// that newest configure is.
-    pub(super) fn pipelined(&self, surface_id: u32) -> bool {
-        if self.response_surface_id != surface_id || self.response_sample_count < 2 {
-            return false;
-        }
-        let known = self.response_sample_count.min(RESIZE_RESPONSE_SAMPLES);
-        let mut samples = self.response_samples_ns;
-        let samples = &mut samples[..known];
-        samples.sort_unstable();
-        samples[known / 2] > self.refresh_or_default_ns()
-    }
-
-    /// Minimum spacing of motion-driven configures for a pipelined client:
-    /// half a refresh keeps its newest configure at most that old without
-    /// forwarding every pointer event.
-    pub(super) fn motion_configure_interval_ns(&self) -> u64 {
-        self.refresh_or_default_ns() / 2
-    }
-
-    fn refresh_or_default_ns(&self) -> u64 {
-        if self.refresh_ns == 0 {
-            16_666_667
-        } else {
-            self.refresh_ns
-        }
     }
 
     /// How long before the next refresh a configure for `surface_id` has to
@@ -710,14 +677,9 @@ pub(super) struct ResizeConfigureFlow {
     retired_serials: VecDeque<u32>,
     queued_latest: Option<PendingResizeConfigure>,
     final_pending: Option<PendingResizeConfigure>,
-    pipelined: bool,
 }
 
 pub(super) const MAX_IN_FLIGHT_RESIZE_CONFIGURES: usize = 3;
-/// In-flight limit for a client that answers slower than a refresh and gets
-/// configures on pointer motion: at half-refresh spacing (3 ms at 165 Hz) a
-/// 30 ms response keeps about ten outstanding.
-pub(super) const MAX_IN_FLIGHT_PIPELINED_RESIZE_CONFIGURES: usize = 12;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct ResizeInteractionBeginResult {
@@ -795,7 +757,7 @@ impl ResizeConfigureFlow {
     }
 
     pub(super) fn take_sendable(&mut self) -> Option<PendingResizeConfigure> {
-        if self.in_flight_configure_count() >= self.in_flight_limit() {
+        if self.in_flight_configure_count() >= MAX_IN_FLIGHT_RESIZE_CONFIGURES {
             return None;
         }
         self.final_pending
@@ -809,7 +771,7 @@ impl ResizeConfigureFlow {
         serial: u32,
         sequence: u64,
     ) -> bool {
-        if self.in_flight_configure_count() >= self.in_flight_limit() {
+        if self.in_flight_configure_count() >= MAX_IN_FLIGHT_RESIZE_CONFIGURES {
             return false;
         }
         self.outstanding.push_back(SentResizeConfigure {
@@ -987,25 +949,12 @@ impl ResizeConfigureFlow {
             })
     }
 
-    /// See `MAX_IN_FLIGHT_PIPELINED_RESIZE_CONFIGURES`.
-    pub(super) fn set_pipelined(&mut self, pipelined: bool) {
-        self.pipelined = pipelined;
-    }
-
-    pub(super) fn in_flight_limit(&self) -> usize {
-        if self.pipelined {
-            MAX_IN_FLIGHT_PIPELINED_RESIZE_CONFIGURES
-        } else {
-            MAX_IN_FLIGHT_RESIZE_CONFIGURES
-        }
-    }
-
     pub(super) fn has_in_flight(&self) -> bool {
         self.in_flight_configure_count() > 0
     }
 
     pub(super) fn has_sendable(&self) -> bool {
-        self.in_flight_configure_count() < self.in_flight_limit()
+        self.in_flight_configure_count() < MAX_IN_FLIGHT_RESIZE_CONFIGURES
             && (self.final_pending.is_some() || self.queued_latest.is_some())
     }
 
@@ -1242,18 +1191,6 @@ mod tests {
             lead.note_response(7, std::time::Duration::from_nanos(response_ns));
         }
         lead
-    }
-
-    #[test]
-    fn a_client_slower_than_a_refresh_is_pipelined() {
-        assert!(measured_lead(26_000_000).pipelined(7));
-        assert!(!measured_lead(26_000_000).pipelined(8));
-        assert!(!measured_lead(700_000).pipelined(7));
-        // The median decides: one slow outlier keeps a fast client fast.
-        let mut lead = measured_lead(700_000);
-        lead.note_response(7, std::time::Duration::from_nanos(40_000_000));
-        assert!(!lead.pipelined(7));
-        assert_eq!(lead.motion_configure_interval_ns(), 3_000_000);
     }
 
     #[test]
@@ -1577,25 +1514,6 @@ mod tests {
         let snapshot = flow.capture(77).expect("ACKed configure");
         assert!(flow.complete_applied(snapshot.sequence));
         assert_eq!(flow.in_flight_serial(), Some(301));
-    }
-
-    #[test]
-    fn a_pipelined_flow_keeps_more_configures_in_flight() {
-        let mut flow = ResizeConfigureFlow::default();
-        for serial in 0..3 {
-            flow.queue(desired_resize(1000 + serial, true));
-            let next = flow.take_sendable().expect("below the default limit");
-            assert!(flow.mark_sent(next, 300 + serial, u64::from(serial)));
-        }
-        flow.queue(desired_resize(2000, true));
-        assert!(flow.take_sendable().is_none());
-        flow.set_pipelined(true);
-        let next = flow.take_sendable().expect("pipelined limit is higher");
-        assert!(flow.mark_sent(next, 303, 3));
-        assert_eq!(flow.in_flight_configure_count(), 4);
-        // Acking the newest retires every older configure.
-        assert_eq!(flow.ack(303), ResizeAckDecision::Matched);
-        assert_eq!(flow.in_flight_configure_count(), 1);
     }
 
     #[test]

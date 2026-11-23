@@ -157,7 +157,8 @@ impl CompositorState {
             .saturating_add(1);
         let flow = self.resize_configure_flows.entry(surface_id).or_default();
         let queued_before = flow.queued_latest();
-        let capacity_blocked = flow.in_flight_configure_count() >= flow.in_flight_limit();
+        let capacity_blocked = flow.in_flight_configure_count()
+            >= crate::compositor::interaction::MAX_IN_FLIGHT_RESIZE_CONFIGURES;
         let queued = flow.queue(pending);
         self.update_resize_retained_configure_peak(surface_id);
         if !queued {

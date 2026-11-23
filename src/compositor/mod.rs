@@ -515,8 +515,6 @@ pub struct ResizeFlowMetrics {
     pub resize_updates_applied: u64,
     pub resize_updates_skipped_unchanged: u64,
     pub floating_geometry_frame_flushes: u64,
-    /// Resize configures sent from pointer motion to a pipelined client.
-    pub motion_configures_sent: u64,
     pub floating_geometry_terminal_flushes: u64,
     pub floating_geometry_stale_drops: u64,
     pub duplicate_configure_sizes_skipped: u64,
