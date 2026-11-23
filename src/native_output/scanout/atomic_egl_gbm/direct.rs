@@ -299,7 +299,7 @@ impl AtomicEglGbmScanout {
     pub(crate) fn plan_overlay_update(
         &mut self,
         kms: &KmsBackendSelection,
-        server: &OwnCompositorServer,
+        server: &mut OwnCompositorServer,
         primary_framebuffer: FramebufferId,
     ) -> crate::native_output::kms_worker::KmsOverlayUpdate {
         use crate::native_output::kms_worker::KmsOverlayUpdate;
@@ -343,6 +343,14 @@ impl AtomicEglGbmScanout {
             candidate.surface_id,
             candidate.buffer_identity.id().get(),
         ) {
+            // Offer the client a scanout tranche so it reallocates, as the
+            // direct path does for its candidate.
+            server.activate_surface_scanout_hint(candidate.surface_id);
+            direct_scanout_debug(format_args!(
+                "overlay promotion deferred: surface={} buffer={} predates its scanout feedback",
+                candidate.surface_id,
+                candidate.buffer_identity.id().get(),
+            ));
             return detach(&mut self.direct);
         }
         let promoted = candidate.promoted;
@@ -377,6 +385,7 @@ impl AtomicEglGbmScanout {
         let Ok(geometry) = oblivion_one::native::kms::AtomicPlaneGeometry::window_region(
             src_x, src_y, x, y, width, height,
         ) else {
+            direct_scanout_debug("overlay promotion: invalid window geometry");
             return detach(&mut self.direct);
         };
         // An ARGB buffer the client declared opaque is scanned out as XRGB.
@@ -390,6 +399,7 @@ impl AtomicEglGbmScanout {
             &candidate.buffer,
             candidate.opaque_alias.then_some(scanout_fourcc),
         ) else {
+            direct_scanout_debug("overlay promotion: framebuffer import failed");
             return detach(&mut self.direct);
         };
         let Some(framebuffer_id) = FramebufferId::new(framebuffer.framebuffer.get()) else {
@@ -427,6 +437,10 @@ impl AtomicEglGbmScanout {
             );
         }
         if !matches!(verdict, OverlayClientProbeResult::Accepted) {
+            direct_scanout_debug(format_args!(
+                "overlay promotion refused by TEST_ONLY: {}",
+                verdict.describe()
+            ));
             return detach(&mut self.direct);
         }
         self.direct.overlay_attached_plane = Some(plane_id);
