@@ -1367,6 +1367,7 @@ pub(super) fn queue_explicit_ready_for_presentation(
     test_policy: KmsCommitTestPolicy,
     ready_submit: bool,
     validation_base: KmsValidationBase,
+    rendered_scene: Option<&NativeSceneSnapshot>,
 ) -> NativeResult<WorkerQueueOutcome> {
     let outcome = queue_explicit_composited_frame(
         worker,
@@ -1386,6 +1387,7 @@ pub(super) fn queue_explicit_ready_for_presentation(
         test_policy,
         ready_submit,
         validation_base,
+        rendered_scene,
     )?;
     match outcome {
         WorkerQueueOutcome::Queued { .. } | WorkerQueueOutcome::Unavailable(_) => Ok(outcome),
@@ -1504,6 +1506,7 @@ pub(super) fn submit_explicit_ready_for_presentation(
             },
             ready_submit,
             context.validation_base,
+            context.scene_history.ready_scene(),
         ) {
             Ok(WorkerQueueOutcome::Queued {
                 transaction_id,

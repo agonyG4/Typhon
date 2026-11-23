@@ -301,6 +301,7 @@ impl AtomicEglGbmScanout {
         kms: &KmsBackendSelection,
         server: &mut OwnCompositorServer,
         primary_framebuffer: FramebufferId,
+        rendered_scene: Option<&crate::native_output::output::NativeSceneSnapshot>,
     ) -> crate::native_output::kms_worker::KmsOverlayUpdate {
         use crate::native_output::kms_worker::KmsOverlayUpdate;
         if !self.direct.overlay_promotion_enabled {
@@ -337,6 +338,36 @@ impl AtomicEglGbmScanout {
                 return detach(&mut self.direct);
             }
         };
+        // The primary frame being queued was drawn from an earlier scene. The
+        // overlay must sit exactly where that frame drew the window, or the
+        // window shows twice (KWin decides layers and renders the primary in
+        // one pass, so it cannot drift).
+        let drawn_at = rendered_scene
+            .and_then(|scene| {
+                scene
+                    .surfaces
+                    .iter()
+                    .find(|surface| surface.surface_id == candidate.surface_id)
+            })
+            .and_then(|surface| surface.bounds);
+        let target = candidate.target;
+        if drawn_at
+            != Some(crate::native_output::output::NativeDamageRect {
+                x: target.x(),
+                y: target.y(),
+                width: target.width(),
+                height: target.height(),
+            })
+        {
+            direct_scanout_debug(format_args!(
+                "overlay promotion rejected=drawn_elsewhere drawn={drawn_at:?} now={}x{}+{}+{}",
+                target.width(),
+                target.height(),
+                target.x(),
+                target.y()
+            ));
+            return detach(&mut self.direct);
+        }
         // NVIDIA accepts TEST_ONLY for render-only buffers and then scans them
         // out corrupted, so only buffers the client allocated for scanout.
         if !server.surface_buffer_allocated_for_scanout(

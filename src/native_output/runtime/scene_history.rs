@@ -139,6 +139,11 @@ impl NativeSceneHistory {
         self.ready.as_ref()
     }
 
+    /// The scene the READY (rendered, not yet submitted) frame was drawn from.
+    pub(crate) fn ready_scene(&self) -> Option<&NativeSceneSnapshot> {
+        self.ready.as_ref().map(|snapshot| &snapshot.scene)
+    }
+
     pub(crate) fn has_ready_frame(&self) -> bool {
         self.ready.is_some()
     }

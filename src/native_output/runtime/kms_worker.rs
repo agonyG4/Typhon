@@ -258,6 +258,7 @@ pub(super) fn queue_explicit_composited_frame(
     test_policy: KmsCommitTestPolicy,
     ready_submit: bool,
     validation_base: KmsValidationBase,
+    rendered_scene: Option<&NativeSceneSnapshot>,
 ) -> NativeResult<WorkerQueueOutcome> {
     let slot = explicit
         .swapchain()?
@@ -409,7 +410,7 @@ pub(super) fn queue_explicit_composited_frame(
         primary_cursor_presentation,
         cursor_pin: frozen_cursor_owner.and_then(|owner| owner.pin),
         direct_primary_lease: None,
-        overlay: explicit.plan_overlay_update(kms_backend, server, framebuffer),
+        overlay: explicit.plan_overlay_update(kms_backend, server, framebuffer, rendered_scene),
         test_only_duration_ns: None,
         pacing_ticket,
         test_policy,
