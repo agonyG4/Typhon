@@ -1698,6 +1698,9 @@ impl CompositorState {
             geometry: target,
             edges,
         });
+        if self.send_pipelined_resize_configure_on_motion(interaction.root_surface_id) {
+            return InteractionUpdateOutcome::NoChange;
+        }
         resize_debug_log(|| {
             let timestamp_ns = crate::native::event_loop::monotonic_now_ns().unwrap_or_default();
             format!(
@@ -1929,6 +1932,42 @@ impl CompositorState {
                 .saturating_add(1);
         }
         applied
+    }
+
+    /// A client-led resize of a client that answers configures slower than a
+    /// refresh (Electron/Chromium apps keep several in flight) gets the
+    /// pointer's target on motion, at most every half refresh, as KWin
+    /// does. Waiting for render admission instead leaves the newest
+    /// configure the client holds up to a composite old when it starts its
+    /// next frame. Fast clients keep admission timing: they answer within
+    /// the refresh, so extra configures would only make them draw twice.
+    fn send_pipelined_resize_configure_on_motion(&mut self, surface_id: u32) -> bool {
+        let pipelined = self.client_led_resize_surface(surface_id)
+            && self.resize_configure_lead.pipelined(surface_id);
+        if let Some(flow) = self.resize_configure_flows.get_mut(&surface_id) {
+            flow.set_pipelined(pipelined);
+        }
+        if !pipelined {
+            return false;
+        }
+        let now_ns = crate::native::event_loop::monotonic_now_ns().unwrap_or_default();
+        if now_ns.saturating_sub(self.resize_configure_lead.motion_sent_ns)
+            < self.resize_configure_lead.motion_configure_interval_ns()
+        {
+            return false;
+        }
+        if !self.flush_pending_floating_resize(false) {
+            return false;
+        }
+        if !self.flush_pending_resize_configure() {
+            return false;
+        }
+        self.resize_configure_lead.motion_sent_ns = now_ns;
+        self.resize_flow_metrics.motion_configures_sent = self
+            .resize_flow_metrics
+            .motion_configures_sent
+            .saturating_add(1);
+        true
     }
 
     pub(in crate::compositor) fn has_pending_floating_interaction_geometry(&self) -> bool {
