@@ -16,11 +16,19 @@ pub(crate) struct MinimizedVisualSnapshot {
 pub(crate) struct WindowState {
     mode: ToplevelMode,
     fullscreen_restore_mode: Option<ToplevelMode>,
+    client_fullscreen: ClientFullscreenRequest,
     normal_restore_target: Option<NormalRestoreTarget>,
     minimized_surfaces: Vec<RenderableSurface>,
     minimized: bool,
     minimized_lifecycle_target: Option<ResolvedLifecycleTarget>,
     minimized_visual_snapshot: Option<MinimizedVisualSnapshot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientFullscreenRequest {
+    None,
+    Requested,
+    Overridden,
 }
 
 impl WindowState {
@@ -31,10 +39,31 @@ impl WindowState {
     pub(super) fn set_mode(&mut self, mode: ToplevelMode) {
         if self.mode != ToplevelMode::Fullscreen && mode == ToplevelMode::Fullscreen {
             self.fullscreen_restore_mode = Some(self.mode);
+            if self.client_fullscreen == ClientFullscreenRequest::Overridden {
+                self.client_fullscreen = ClientFullscreenRequest::Requested;
+            }
         } else if mode != ToplevelMode::Fullscreen {
             self.fullscreen_restore_mode = None;
         }
         self.mode = mode;
+    }
+
+    pub(super) fn request_client_fullscreen(&mut self) -> bool {
+        if self.client_fullscreen == ClientFullscreenRequest::Overridden {
+            return false;
+        }
+        self.client_fullscreen = ClientFullscreenRequest::Requested;
+        true
+    }
+
+    pub(super) fn clear_client_fullscreen_request(&mut self) {
+        self.client_fullscreen = ClientFullscreenRequest::None;
+    }
+
+    pub(super) fn override_client_fullscreen_request(&mut self) {
+        if self.client_fullscreen == ClientFullscreenRequest::Requested {
+            self.client_fullscreen = ClientFullscreenRequest::Overridden;
+        }
     }
 
     pub(super) fn fullscreen_restore_mode(&self) -> ToplevelMode {
@@ -182,6 +211,7 @@ impl Default for WindowState {
         Self {
             mode: ToplevelMode::Normal,
             fullscreen_restore_mode: None,
+            client_fullscreen: ClientFullscreenRequest::None,
             normal_restore_target: None,
             minimized_surfaces: Vec::new(),
             minimized: false,

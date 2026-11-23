@@ -1025,6 +1025,12 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelData> for CompositorState {
             }
             xdg_toplevel::Request::SetFullscreen { output } => {
                 let surface_id = compositor_surface_id(&data.surface);
+                if let Some(window) = state.toplevel_window_state_mut(surface_id)
+                    && !window.request_client_fullscreen()
+                {
+                    state.configure_current_toplevel_mode(surface_id);
+                    return;
+                }
                 let old_mode = state
                     .window_id_for_surface(surface_id)
                     .and_then(|window_id| state.window(window_id))
@@ -1055,6 +1061,9 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelData> for CompositorState {
             }
             xdg_toplevel::Request::UnsetFullscreen => {
                 let surface_id = compositor_surface_id(&data.surface);
+                if let Some(window) = state.toplevel_window_state_mut(surface_id) {
+                    window.clear_client_fullscreen_request();
+                }
                 if crate::compositor::fullscreen::fullscreen_trace_enabled() {
                     eprintln!(
                         "oblivion-one fullscreen: event=xdg_unset_fullscreen_request surface_id={surface_id} root_surface_id={surface_id} client_id={:?}",

@@ -1901,6 +1901,12 @@ impl CompositorState {
         let Some(surface_id) = self.focused_root_surface_id() else {
             return false;
         };
+        if let Some(window) = self.toplevel_window_state_mut(surface_id)
+            && window.mode() == ToplevelMode::Fullscreen
+        {
+            // Clients can reassert their fullscreen request when focus returns.
+            window.override_client_fullscreen_request();
+        }
         self.toggle_root_window_mode(
             surface_id,
             ToplevelMode::Fullscreen,
@@ -3335,27 +3341,7 @@ impl CompositorState {
             return false;
         };
         if window.mode() != ToplevelMode::Fullscreen {
-            let mode = window.mode();
-            // `window_geometry_for_mode(Normal)` is the whole output, not this
-            // window's size. GTK sends unset_fullscreen right before a titlebar
-            // move, so answering it with the output size made the window grow
-            // the moment a drag began. A Normal window keeps its current size.
-            let geometry = if mode == ToplevelMode::Normal {
-                self.current_root_window_geometry(surface_id)
-                    .unwrap_or_else(|| self.window_geometry_for_surface_mode(surface_id, mode))
-            } else {
-                self.window_geometry_for_surface_mode(surface_id, mode)
-            };
-            return self
-                .send_configure_root_window_to(
-                    surface_id,
-                    ToplevelConfigureSize::Suggested {
-                        width: geometry.width,
-                        height: geometry.height,
-                    },
-                    mode.xdg_states(),
-                )
-                .is_some();
+            return self.configure_current_toplevel_mode(surface_id);
         }
         match window.fullscreen_restore_mode() {
             ToplevelMode::Maximized => {
@@ -3365,6 +3351,32 @@ impl CompositorState {
                 self.restore_normal_root_window_from(surface_id, source)
             }
         }
+    }
+
+    pub(in crate::compositor) fn configure_current_toplevel_mode(
+        &mut self,
+        surface_id: u32,
+    ) -> bool {
+        let Some(window) = self.toplevel_window_state(surface_id) else {
+            return false;
+        };
+        let mode = window.mode();
+        // A normal window keeps its size when a fullscreen request leaves its mode unchanged.
+        let geometry = if mode == ToplevelMode::Normal {
+            self.current_root_window_geometry(surface_id)
+                .unwrap_or_else(|| self.window_geometry_for_surface_mode(surface_id, mode))
+        } else {
+            self.window_geometry_for_surface_mode(surface_id, mode)
+        };
+        self.send_configure_root_window_to(
+            surface_id,
+            ToplevelConfigureSize::Suggested {
+                width: geometry.width,
+                height: geometry.height,
+            },
+            mode.xdg_states(),
+        )
+        .is_some()
     }
 
     pub(in crate::compositor) fn restore_normal_root_window_from(

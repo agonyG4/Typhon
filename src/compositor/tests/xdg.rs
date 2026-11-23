@@ -96,6 +96,64 @@ fn pre_map_set_fullscreen_advertises_state_without_mode_animation() {
 }
 
 #[test]
+fn shortcut_exit_blocks_a_repeated_client_fullscreen_request_after_workspace_switch() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let connection = Connection::from_socket(UnixStream::connect(&socket_path).unwrap()).unwrap();
+    let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection).unwrap();
+    let qh = queue.handle();
+    let compositor = globals.bind(&qh, 1..=6, ()).unwrap();
+    let wm_base = globals.bind(&qh, 1..=6, ()).unwrap();
+    let shm = globals.bind(&qh, 1..=1, ()).unwrap();
+    let (surface, _, toplevel) =
+        create_test_buffered_toplevel(&compositor, &wm_base, &shm, &qh, 300, 200).unwrap();
+    surface.commit();
+    toplevel.set_fullscreen(None);
+    let mut state = RegistryTestState::default();
+    queue.roundtrip(&mut state).unwrap();
+    assert!(state.toplevel_has_state(client_xdg_toplevel::State::Fullscreen));
+
+    commands
+        .send(ServerCommand::ToggleFullscreenFocused)
+        .unwrap();
+    wait_for_server_commands(&commands);
+    queue.roundtrip(&mut state).unwrap();
+    assert!(!state.toplevel_has_state(client_xdg_toplevel::State::Fullscreen));
+    for workspace in [2, 1] {
+        commands
+            .send(ServerCommand::ActivateWorkspace { workspace })
+            .unwrap();
+        wait_for_server_commands(&commands);
+        queue.roundtrip(&mut state).unwrap();
+    }
+
+    state.toplevel_configured = false;
+    toplevel.set_fullscreen(None);
+    queue.roundtrip(&mut state).unwrap();
+    assert!(state.toplevel_configured);
+    assert!(!state.toplevel_has_state(client_xdg_toplevel::State::Fullscreen));
+
+    toplevel.unset_fullscreen();
+    toplevel.set_fullscreen(None);
+    queue.roundtrip(&mut state).unwrap();
+    assert!(state.toplevel_has_state(client_xdg_toplevel::State::Fullscreen));
+
+    commands
+        .send(ServerCommand::ToggleFullscreenFocused)
+        .unwrap();
+    commands
+        .send(ServerCommand::ToggleFullscreenFocused)
+        .unwrap();
+    wait_for_server_commands(&commands);
+    queue.roundtrip(&mut state).unwrap();
+    assert!(state.toplevel_has_state(client_xdg_toplevel::State::Fullscreen));
+    stop_controllable_test_server(commands, server_thread);
+}
+
+#[test]
 fn pre_map_set_maximized_advertises_state_without_mode_animation() {
     assert_pre_map_xdg_mode_configure(crate::compositor::ToplevelMode::Maximized);
 }
