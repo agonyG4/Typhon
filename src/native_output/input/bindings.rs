@@ -109,6 +109,9 @@ pub(crate) struct BindingSpec {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ActiveBindingState {
     pub(crate) alt_tab_active: bool,
+    /// Super went down on its own and nothing else happened yet: releasing
+    /// it toggles the Start menu, like the Windows key.
+    pub(crate) super_tap_armed: bool,
 }
 
 #[cfg(test)]

@@ -4814,3 +4814,76 @@ fn native_touchpad_gestures_are_forwarded_in_order_and_count_as_activity() {
     assert_eq!(effect.pointer_gestures, vec![begin, update]);
     assert!(!effect.requires_frame_repaint(NativeCursorRenderMode::Hardware));
 }
+
+#[test]
+fn super_tap_alone_toggles_the_start_menu_on_release() {
+    let mut input = NativeInputState::new(320, 200);
+    let press = input.handle_key_event(KEY_LEFTMETA, 1);
+    assert!(resolved_shortcut_events(&input, &press).is_empty());
+    let release = input.handle_key_event(KEY_LEFTMETA, 0);
+    assert_eq!(
+        resolved_shortcut_events(&input, &release),
+        vec![AstreaShortcutEvent::pressed("astrea-shell", "start_menu_toggle")]
+    );
+    // Nothing reached the focused client.
+    assert!(client_keyboard_events(&press).is_empty());
+    assert!(client_keyboard_events(&release).is_empty());
+}
+
+#[test]
+fn super_chords_never_toggle_the_start_menu() {
+    // Super+Space (Spotlight), Super+drag, Super+scroll, Shift+Super.
+    let mut input = NativeInputState::new(320, 200);
+    input.handle_key_event(KEY_LEFTMETA, 1);
+    input.handle_key_event(KEY_SPACE, 1);
+    input.handle_key_event(KEY_SPACE, 0);
+    let release = input.handle_key_event(KEY_LEFTMETA, 0);
+    assert!(resolved_shortcut_events(&input, &release).is_empty());
+
+    input.handle_key_event(KEY_LEFTMETA, 1);
+    input.handle_pointer_button(u32::from(BTN_LEFT), true);
+    input.handle_pointer_button(u32::from(BTN_LEFT), false);
+    let release = input.handle_key_event(KEY_LEFTMETA, 0);
+    assert!(resolved_shortcut_events(&input, &release).is_empty());
+
+    input.handle_key_event(KEY_LEFTSHIFT, 1);
+    input.handle_key_event(KEY_LEFTMETA, 1);
+    let release = input.handle_key_event(KEY_LEFTMETA, 0);
+    input.handle_key_event(KEY_LEFTSHIFT, 0);
+    assert!(resolved_shortcut_events(&input, &release).is_empty());
+
+    input.handle_key_event(KEY_LEFTMETA, 1);
+    input.handle_key_event(KEY_LEFTSHIFT, 1);
+    input.handle_key_event(KEY_LEFTSHIFT, 0);
+    let release = input.handle_key_event(KEY_LEFTMETA, 0);
+    assert!(resolved_shortcut_events(&input, &release).is_empty());
+
+    // A plain tap still works afterwards.
+    input.handle_key_event(KEY_LEFTMETA, 1);
+    let release = input.handle_key_event(KEY_LEFTMETA, 0);
+    assert_eq!(
+        resolved_shortcut_events(&input, &release),
+        vec![AstreaShortcutEvent::pressed("astrea-shell", "start_menu_toggle")]
+    );
+}
+
+fn client_keyboard_events(effect: &NativeInputEffect) -> Vec<NativeKeyboardEvent> {
+    effect
+        .keyboard_actions
+        .iter()
+        .filter_map(|action| match action {
+            NativeKeyboardAction::ClientOnly(event)
+            | NativeKeyboardAction::PhysicalAndClient(event) => Some(event.clone()),
+            NativeKeyboardAction::PhysicalOnly(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn unplugging_a_keyboard_with_super_held_does_not_open_the_start_menu() {
+    let mut input = NativeInputState::new(320, 200);
+    let device = k1_keyboard_id(91);
+    input.handle_key_event_from(device, KEY_LEFTMETA, 1);
+    let removed = input.handle_hardware_input_event(remove_k1_keyboard(device));
+    assert!(resolved_shortcut_events(&input, &removed).is_empty());
+}

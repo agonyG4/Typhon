@@ -288,6 +288,7 @@ pub(crate) struct CompiledBindingTable {
     candidates: Vec<BindingId>,
     action_catalog: BindingActionCatalog,
     alt_tab_commit_action: BindingActionId,
+    super_tap_action: BindingActionId,
 }
 
 impl CompiledBindingTable {
@@ -332,6 +333,12 @@ impl CompiledBindingTable {
             namespace: "astrea-shell".to_string(),
             name: "alt_tab_commit".to_string(),
         });
+        let super_tap_action = BindingActionId::from_index(actions.len())
+            .ok_or(BindingTableCompileError::TooManyActions)?;
+        actions.push(BindingActionDefinition::EmitShortcut {
+            namespace: "astrea-shell".to_string(),
+            name: "start_menu_toggle".to_string(),
+        });
 
         let mut definition_indices: Vec<usize> = (0..bindings.len()).collect();
         definition_indices.sort_by(|left, right| {
@@ -366,6 +373,7 @@ impl CompiledBindingTable {
             candidates,
             action_catalog: BindingActionCatalog { actions },
             alt_tab_commit_action,
+            super_tap_action,
         })
     }
 
@@ -608,6 +616,16 @@ impl AstreaBindingManager {
             self.modifier_release_call_counts[index] += 1;
         }
 
+        if released == ModifierMask::SUPER && self.active_sequences.super_tap_armed {
+            self.active_sequences.super_tap_armed = false;
+            return AstreaBindingMatch::Consumed {
+                binding: None,
+                action: self.table.super_tap_action,
+                phase: AstreaShortcutPhase::Pressed,
+                repeat: RepeatPolicy::Disabled,
+                inhibition: InhibitionPolicy::Respect,
+            };
+        }
         if released == ModifierMask::ALT && self.active_sequences.alt_tab_active {
             self.active_sequences.alt_tab_active = false;
             return AstreaBindingMatch::Consumed {
@@ -634,6 +652,24 @@ impl AstreaBindingManager {
 
     pub(crate) fn cancel_shortcut_sequences_for_inhibition(&mut self) {
         self.active_sequences.alt_tab_active = false;
+        self.active_sequences.super_tap_armed = false;
+    }
+
+    /// Super pressed with no other modifier held: a release before any other
+    /// input toggles the Start menu.
+    pub(crate) fn arm_super_tap(&mut self, other_modifier_held: bool, inhibited: bool) {
+        self.active_sequences.super_tap_armed =
+            !self.session_locked && !inhibited && !other_modifier_held;
+    }
+
+    /// Any other key, button or scroll while Super is down makes it a chord.
+    pub(crate) fn cancel_super_tap(&mut self) {
+        self.active_sequences.super_tap_armed = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn super_tap_armed(&self) -> bool {
+        self.active_sequences.super_tap_armed
     }
 
     pub(crate) fn match_repeat_binding(

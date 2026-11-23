@@ -527,6 +527,8 @@ impl NativeInputState {
         device: KeyboardDeviceId,
         now_ns: u64,
     ) -> NativeInputEffect {
+        // Keys lifted by an unplug are not a Super tap.
+        self.binding_manager.cancel_super_tap();
         let modifiers_before = self.active_modifier_mask();
         let trace_enabled = input_trace_enabled();
         let (left_meta_owners_before, right_meta_owners_before) = if trace_enabled {
@@ -631,6 +633,11 @@ impl NativeInputState {
             return effect;
         }
 
+        // Any other key while Super is down turns the tap into a chord.
+        if pressed && !is_super_key(code) {
+            self.binding_manager.cancel_super_tap();
+        }
+
         if is_shift_key(code) {
             if modifier_family_released
                 && let AstreaBindingMatch::Consumed { action, phase, .. } = self
@@ -666,6 +673,13 @@ impl NativeInputState {
         }
 
         if is_super_key(code) {
+            if pressed {
+                let other_modifier_held = [ModifierMask::ALT, ModifierMask::SHIFT, ModifierMask::CTRL]
+                    .into_iter()
+                    .any(|family| modifiers.contains(family));
+                self.binding_manager
+                    .arm_super_tap(other_modifier_held, self.keyboard_shortcuts_inhibited);
+            }
             self.set_deferred_modifier_pressed(code, pressed);
             let reconciled_release = self.reconcile_forwarded_deferred_modifier_key(
                 code,
@@ -951,6 +965,7 @@ impl NativeInputState {
         let mut effect = NativeInputEffect::default();
         if pressed {
             self.hot_corners.cancel();
+            self.binding_manager.cancel_super_tap();
         }
         let sequence_owner_before = self.pointer_button_delivery(button);
         self.set_pointer_button_pressed(button, pressed);
@@ -1204,6 +1219,7 @@ impl NativeInputState {
         &mut self,
         frame: PointerAxisFrame,
     ) -> NativeInputEffect {
+        self.binding_manager.cancel_super_tap();
         let mut effect = NativeInputEffect {
             pointer_axis: Some(frame),
             ..Default::default()
