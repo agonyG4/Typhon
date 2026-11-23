@@ -295,6 +295,11 @@ pub(crate) struct DirectScanoutControl {
     /// only once it has been offered twice in a row at the same place, so a
     /// window being dragged never is.
     pub(crate) overlay_promotion_last: Option<((u32, u32, u32, u32, u32), u32)>,
+    /// A/B switch: while the file named by `overlay_promotion_off_path()`
+    /// exists promotion is off and any attached overlay is detached. Checked
+    /// at most every `OVERLAY_SWITCH_POLL`.
+    pub(crate) overlay_switch_checked_at: Option<std::time::Instant>,
+    pub(crate) overlay_switched_off: bool,
     /// The overlay plane an attach was queued for, until a detach is queued.
     pub(crate) overlay_attached_plane: Option<u32>,
     pub(crate) live_lease_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -315,6 +320,16 @@ pub(super) fn direct_candidate_key(
         direct_cursor_content_key(cursor, true),
         0,
     )
+}
+
+/// How often the A/B switch file is looked for.
+pub(crate) const OVERLAY_SWITCH_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// `$XDG_RUNTIME_DIR/typhon-overlay-promotion-off`: create it to turn overlay
+/// promotion off at runtime, remove it to turn it back on.
+pub(crate) fn overlay_promotion_off_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|dir| std::path::PathBuf::from(dir).join("typhon-overlay-promotion-off"))
 }
 
 /// Consecutive identical offers before a window is promoted to an overlay.
@@ -766,10 +781,32 @@ impl DirectScanoutControl {
                 .is_ok_and(|value| value == "1"),
             overlay_promotion_last: None,
             overlay_attached_plane: None,
+            overlay_switch_checked_at: None,
+            overlay_switched_off: false,
             live_lease_count: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             identity_viewport_metadata_logged: false,
             last_debug_candidate: None,
         }
+    }
+
+    /// Whether the A/B switch file currently turns overlay promotion off.
+    pub(crate) fn overlay_promotion_switched_off(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if self
+            .overlay_switch_checked_at
+            .is_none_or(|at| now.duration_since(at) >= OVERLAY_SWITCH_POLL)
+        {
+            self.overlay_switch_checked_at = Some(now);
+            let off = overlay_promotion_off_path().is_some_and(|path| path.exists());
+            if off != self.overlay_switched_off {
+                direct_scanout_debug(format_args!(
+                    "overlay promotion: switch {}",
+                    if off { "OFF" } else { "ON" }
+                ));
+            }
+            self.overlay_switched_off = off;
+        }
+        self.overlay_switched_off
     }
 
     /// The detach to carry with the next commit when an overlay may still be

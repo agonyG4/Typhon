@@ -1151,3 +1151,31 @@ fn a_settling_window_keeps_counting_while_a_stale_overlay_is_detached() {
     }
     assert!(control.overlay_offer_is_stable(offer));
 }
+
+#[test]
+fn the_ab_switch_file_turns_promotion_off_and_on_again() {
+    let dir = std::env::temp_dir().join(format!("typhon-overlay-switch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("typhon-overlay-promotion-off");
+    // SAFETY: tests in this module that touch XDG_RUNTIME_DIR run serially via
+    // this single test; the value is restored below.
+    let previous = std::env::var_os("XDG_RUNTIME_DIR");
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+
+    let mut control = direct_control_for_transition_test();
+    assert!(!control.overlay_promotion_switched_off());
+
+    std::fs::write(&file, b"").unwrap();
+    control.overlay_switch_checked_at = None; // skip the poll interval
+    assert!(control.overlay_promotion_switched_off());
+
+    std::fs::remove_file(&file).unwrap();
+    control.overlay_switch_checked_at = None;
+    assert!(!control.overlay_promotion_switched_off());
+
+    match previous {
+        Some(value) => unsafe { std::env::set_var("XDG_RUNTIME_DIR", value) },
+        None => unsafe { std::env::remove_var("XDG_RUNTIME_DIR") },
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

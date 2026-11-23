@@ -313,6 +313,10 @@ impl AtomicEglGbmScanout {
             return KmsOverlayUpdate::Unchanged;
         };
         let plane_id = overlay.plane_id.get();
+        if self.direct.overlay_promotion_switched_off() {
+            self.direct.overlay_promotion_last = None;
+            return self.direct.take_overlay_detach("switched off");
+        }
         // Not promotable at all: also forget any settling count.
         let detach = |direct: &mut DirectScanoutControl| {
             direct.overlay_promotion_last = None;
