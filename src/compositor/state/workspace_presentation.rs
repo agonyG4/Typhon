@@ -686,6 +686,12 @@ impl crate::compositor::CompositorState {
                 if window.state.is_minimized() {
                     return false;
                 }
+                // A carried window rides above the slide for its whole length,
+                // even while its destination cell is still off screen (a move
+                // across an intermediate workspace).
+                if regular.is_some() && self.workspace_presentation.carries(presentation_owner) {
+                    return true;
+                }
                 match window.management.map(|management| management.location()) {
                     Some(WorkspaceLocation::Regular(workspace)) => {
                         if let Some(sample) = regular {

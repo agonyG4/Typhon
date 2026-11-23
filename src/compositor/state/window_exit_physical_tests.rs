@@ -1837,3 +1837,61 @@ fn a_followed_window_move_carries_the_window_over_the_sliding_workspaces() {
     state.activate_workspace(crate::wm::WorkspaceId::new(1).expect("workspace 1"));
     assert!(!state.workspace_presentation.carries(root_surface_id));
 }
+
+#[test]
+fn a_carried_window_stays_in_the_frame_while_the_slide_crosses_other_workspaces() {
+    let (mut state, root_surface_id, scene_node_id, window_id) =
+        admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));
+    let mut configuration = crate::animation_control::AnimationConfiguration {
+        enabled: true,
+        follow_moved_window: true,
+        ..crate::animation_control::AnimationConfiguration::default()
+    };
+    configuration.overrides.insert(
+        crate::animation_control::AnimationSlot::WorkspaceSwitch,
+        crate::animation_control::AnimationEffect::WorkspaceSlide,
+    );
+    state
+        .set_animation_configuration(configuration)
+        .expect("enable slide and carry");
+    publish_admission_evidence(&mut state, root_surface_id, scene_node_id, 1);
+    state.focused_window_id = Some(window_id);
+    let target = crate::wm::WorkspaceId::new(3).expect("target workspace");
+
+    assert!(state.move_focused_window_to_workspace(target));
+    let transition = *state
+        .workspace_presentation
+        .transition()
+        .expect("the followed move slides");
+    let target_cell = state
+        .workspace_manager
+        .workspace_axis_position(target)
+        .expect("target cell");
+    // Sample every 5 ms; early frames show workspaces 1 and 2 only.
+    let mut crossed_without_target = false;
+    for step in 1..200_u64 {
+        let sampled_at = crate::presentation_animation::AnimationTime::from_nanos(
+            transition.started_at.as_nanos().saturating_add(step * 5_000_000),
+        );
+        let Some(scene) = state.workspace_frame_presentation_scene_at(sampled_at) else {
+            break;
+        };
+        if let Some(sample) = scene.workspace_sample.as_ref() {
+            crossed_without_target |= !sample.participants.iter().any(|participant| {
+                state.workspace_manager.workspace_axis_position(participant.workspace)
+                    == Some(target_cell)
+            });
+        }
+        assert!(
+            scene
+                .surfaces
+                .iter()
+                .any(|surface| surface.surface_id == root_surface_id),
+            "the carried window stays in frame {step}"
+        );
+    }
+    assert!(
+        crossed_without_target,
+        "the slide showed a frame without the destination cell"
+    );
+}
