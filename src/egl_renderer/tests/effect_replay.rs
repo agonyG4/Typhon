@@ -6824,3 +6824,136 @@ fn menu_blur_over_repainting_window_blur_matches_full_render() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A shell layer with its own full-output blur (the Start menu) and a second
+/// shell layer above it (its right-click menu) that overlaps the first
+/// layer's content: the second blur must sample that content.
+#[test]
+fn layer_blur_over_layer_blur_samples_the_lower_layer_content() {
+    fn b_region_pixels(
+        a_content_bounds: EffectRect,
+        options: oblivion_one::effects::FrameExecutionCompileOptions,
+    ) -> Vec<u8> {
+        let mut harness = GlesEffectTestHarness::new(320, 240);
+        harness.install_texture_backed_output();
+        let output_bounds = EffectRect::new(0, 0, 320, 240).expect("output bounds");
+        let full_damage = EffectRegion::from_rect(output_bounds);
+        let a_group = oblivion_one::compositor::VisualGroupId::new(1).expect("A group");
+        let b_group = oblivion_one::compositor::VisualGroupId::new(2).expect("B group");
+        let b_bounds = EffectRect::new(140, 90, 60, 40).expect("B bounds");
+        install_native_stacked_diagnostic_scene(
+            &mut harness,
+            NativeStackedBackdropSceneSpec {
+                background_surface: 7,
+                a_surface: 42,
+                b_surface: 43,
+                a_content_bounds,
+                b_content_bounds: b_bounds,
+                a_visual_group: a_group,
+                b_visual_group: b_group,
+            },
+        );
+        // B's own pixels would hide its backdrop: make the layer transparent.
+        harness
+            .renderer
+            .resources
+            .test_create_surface_texture(&harness.gl, 43, 2, 2, Some(&[0_u8; 16]))
+            .expect("transparent B texture creates");
+        let program = oblivion_one::effects::builtin_background_material_program_with_passes(
+            oblivion_one::material::MaterialConfiguration::default()
+                .effective()
+                .expect("default material validates"),
+            2,
+        );
+        let program_id = program.program.id;
+        let mut registry = oblivion_one::effects::EffectRegistry::empty();
+        registry.insert(program).expect("built-in blur registry");
+        harness.renderer.set_effect_registry(registry.clone());
+        let instance = |id: u64, surface: u32, bounds: EffectRect, group| {
+            let anchor = oblivion_one::compositor::EffectAnchor::BeforeSurface(surface);
+            oblivion_one::compositor::ResolvedEffectInstance {
+                stable_backdrop_signature: None,
+                composite_opacity: None,
+                id: oblivion_one::effects::EffectInstanceId::new(id).expect("non-zero id"),
+                program: program_id,
+                anchor,
+                target_bounds: bounds,
+                region: EffectRegion::from_rect(bounds),
+                parameter_block: oblivion_one::effects::EffectParameterBlock::default(),
+                coverage: None,
+                signature: id,
+                frame_demand: EffectFrameDemand::OnDamage,
+                visual_group: Some(group),
+                anchor_scope: oblivion_one::compositor::EffectAnchorScope::Surface,
+                backdrop_reuse: oblivion_one::compositor::EffectBackdropReuse::Exact,
+                scene_order: oblivion_one::compositor::EffectSceneOrder::for_anchor(anchor),
+            }
+        };
+        let scene = ResolvedEffectScene::new(
+            1,
+            vec![
+                instance(1, 42, output_bounds, a_group),
+                instance(2, 43, b_bounds, b_group),
+            ],
+        );
+        let variants = oblivion_one::effects::compile_frame_execution_variants_with_options(
+            &scene,
+            &full_damage,
+            output_bounds,
+            &registry,
+            options,
+        )
+        .expect("graph compiles");
+        let oblivion_one::effects::FrameExecutionPlan::EffectGraph(graph) = &variants.exact else {
+            panic!("scene compiles to an effect graph");
+        };
+        let repaint = diagnostic_repaint_plan_for_repairs_in_size(&[], true, (320, 240));
+        let demand = plan_effect_execution_demand(graph, &full_damage, true);
+        let selection = effects::select_effect_execution(graph, &demand);
+        effects::execute_effect_graph(
+            &mut harness.renderer,
+            graph,
+            OutputFramebufferOrigin::BottomLeft,
+            &repaint,
+            &demand,
+            &selection,
+        )
+        .expect("graph executes in real GLES");
+        let pixels = read_diagnostic_pixels(&harness);
+        let mut region = Vec::new();
+        for y in b_bounds.y..b_bounds.y + b_bounds.height as i32 {
+            for x in b_bounds.x..b_bounds.x + b_bounds.width as i32 {
+                let offset = ((239 - y as usize) * 320 + x as usize) * 4;
+                region.extend_from_slice(&pixels[offset..offset + 4]);
+            }
+        }
+        region
+    }
+
+    // A's content under B, versus A's content far away from B.
+    for fusion in [false, true] {
+        for pruning in [false, true] {
+            let options = oblivion_one::effects::FrameExecutionCompileOptions {
+                precomputed_window_blur: true,
+                terminal_kawase_fusion: fusion,
+                checkpoint_dependency_pruning: pruning,
+                shell_backdrop_static: false,
+            };
+            let under =
+                b_region_pixels(EffectRect::new(100, 60, 120, 100).expect("A under B"), options);
+            let away =
+                b_region_pixels(EffectRect::new(10, 10, 60, 40).expect("A away from B"), options);
+            let mean_difference = under
+                .iter()
+                .zip(&away)
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum::<u64>() as f64
+                / under.len() as f64;
+            assert!(
+                mean_difference > 6.0,
+                "B's blur ignores the content of the layer below it \
+                 (fusion {fusion}, pruning {pruning}, mean diff {mean_difference:.2})"
+            );
+        }
+    }
+}
