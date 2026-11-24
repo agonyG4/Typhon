@@ -1349,19 +1349,26 @@ impl NativeRuntime {
             scheduler_decision,
             SchedulerDecision::SubmitReady | SchedulerDecision::SubmitReadyLate
         ) {
-            let compatibility_target = (*scheduled_presentation_target)
-                .or_else(|| {
-                    pending_target.and_then(|pending_target| {
-                        presentation_deadline.reactive_target_after(
-                            scheduler_now,
-                            predicted_total_cost,
-                            pending_target,
-                        )
+            // Explicit Atomic submission already owns its target. Planning a
+            // compatibility window here can count a rejection for a window
+            // that submit_ready_frame will never use.
+            let compatibility_target = if explicit_output {
+                None
+            } else {
+                (*scheduled_presentation_target)
+                    .or_else(|| {
+                        pending_target.and_then(|pending_target| {
+                            presentation_deadline.reactive_target_after(
+                                scheduler_now,
+                                predicted_total_cost,
+                                pending_target,
+                            )
+                        })
                     })
-                })
-                .or_else(|| {
-                    presentation_deadline.reactive_target(scheduler_now, predicted_total_cost)
-                });
+                    .or_else(|| {
+                        presentation_deadline.reactive_target(scheduler_now, predicted_total_cost)
+                    })
+            };
             let compatibility_submit_window = compatibility_target.and_then(|target| {
                 match presentation_timing.submit_window(
                     target.presentation_time.get(),
