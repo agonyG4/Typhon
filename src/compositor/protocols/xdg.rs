@@ -1248,14 +1248,12 @@ impl Dispatch<xdg_popup::XdgPopup, XdgPopupData> for CompositorState {
                 );
             }
             xdg_popup::Request::Grab { seat, serial } => {
-                if !state.grab_popup_surface(&data.surface, &seat, serial) {
-                    state.post_protocol_error(
-                        client,
-                        resource,
-                        xdg_popup::Error::InvalidGrab,
-                        "xdg_popup grab is not valid for this parent, seat, or serial".to_string(),
-                    );
-                }
+                // "If the compositor denies the grab, the popup will be
+                // immediately dismissed": a stale serial or foreign seat is
+                // answered with popup_done (sent by grab_popup_surface), not
+                // a protocol error. Killing the client here crashed Prism
+                // Launcher on right click.
+                let _ = state.grab_popup_surface(&data.surface, &seat, serial);
             }
             other => {
                 let _ = other;

@@ -292,6 +292,15 @@ pub(in crate::compositor::tests) fn create_client_toplevel_with_configured_popup
 pub(in crate::compositor::tests) fn create_client_popup_with_constrained_positioner(
     socket_path: &PathBuf,
 ) -> Result<RegistryTestState, Box<dyn std::error::Error>> {
+    create_client_popup_with_constrained_positioner_at(socket_path, (110, 80))
+}
+
+/// Parent 120x90, popup 80x50 anchored bottom-right of a 10x10 anchor rect
+/// at `anchor`, with slide constraint adjustment on both axes.
+pub(in crate::compositor::tests) fn create_client_popup_with_constrained_positioner_at(
+    socket_path: &PathBuf,
+    anchor: (i32, i32),
+) -> Result<RegistryTestState, Box<dyn std::error::Error>> {
     let stream = UnixStream::connect(socket_path)?;
     let connection = Connection::from_socket(stream)?;
     let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection)?;
@@ -325,7 +334,7 @@ pub(in crate::compositor::tests) fn create_client_popup_with_constrained_positio
     let positioner = wm_base.create_positioner(&qh, ());
     positioner.set_size(80, 50);
     positioner.set_parent_size(120, 90);
-    positioner.set_anchor_rect(110, 80, 10, 10);
+    positioner.set_anchor_rect(anchor.0, anchor.1, 10, 10);
     positioner.set_anchor(client_xdg_positioner::Anchor::BottomRight);
     positioner.set_gravity(client_xdg_positioner::Gravity::BottomRight);
     positioner.set_constraint_adjustment(

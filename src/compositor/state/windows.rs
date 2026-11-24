@@ -1805,6 +1805,15 @@ impl CompositorState {
         popup_surface: &PopupSurface,
         positioner: XdgPositionerState,
     ) -> PopupRect {
+        // xdg_positioner constrains the popup to the output (KWin, wlroots):
+        // the output rectangle, expressed relative to the parent's window
+        // geometry origin. Constraining to the parent window instead flipped
+        // context menus opened near a window edge (Prism menus opened above
+        // the pointer instead of below-right of it).
+        if let Some(target) = self.popup_output_constraint_target(popup_surface, positioner) {
+            return target;
+        }
+
         if let Some((width, height)) = positioner.parent_size {
             return PopupRect::new(0, 0, width, height);
         }
@@ -1821,6 +1830,43 @@ impl CompositorState {
             self.output_size.width as i32,
             self.output_size.height as i32,
         )
+    }
+
+    /// Output rectangle around the popup's anchor point, relative to the
+    /// parent's window geometry origin. `None` while the parent has no
+    /// position in the active scene.
+    fn popup_output_constraint_target(
+        &self,
+        popup_surface: &PopupSurface,
+        positioner: XdgPositionerState,
+    ) -> Option<PopupRect> {
+        let parent_surface_id = popup_surface.parent_surface_id?;
+        let index = self
+            .active_scene_surfaces()
+            .iter()
+            .position(|surface| surface.surface_id == parent_surface_id)?;
+        let (surface_x, surface_y) = *self.active_scene_surface_origins().get(index)?;
+        let (geometry_x, geometry_y) = self
+            .effective_xdg_window_geometry(parent_surface_id)
+            .map(|geometry| (geometry.geometry.x, geometry.geometry.y))
+            .unwrap_or_default();
+        let origin_x = surface_x.saturating_add(geometry_x);
+        let origin_y = surface_y.saturating_add(geometry_y);
+        let anchor = positioner.anchor_rect;
+        let (out_x, out_y, width, height) = self.output_layout_rect_containing(
+            origin_x
+                .saturating_add(anchor.x)
+                .saturating_add(anchor.width / 2),
+            origin_y
+                .saturating_add(anchor.y)
+                .saturating_add(anchor.height / 2),
+        );
+        Some(PopupRect::new(
+            out_x.saturating_sub(origin_x),
+            out_y.saturating_sub(origin_y),
+            width,
+            height,
+        ))
     }
 
     pub(in crate::compositor) fn resize_focused_window_to(

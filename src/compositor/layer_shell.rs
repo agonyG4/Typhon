@@ -1235,6 +1235,34 @@ impl CompositorState {
             })
     }
 
+    /// Full layout rectangle of the output that contains the global point,
+    /// or of the native output when no output does. Popups are constrained
+    /// to this area, like KWin and wlroots do.
+    pub(in crate::compositor) fn output_layout_rect_containing(
+        &self,
+        x: i32,
+        y: i32,
+    ) -> (i32, i32, i32, i32) {
+        let rect_tuple = |rect: LayerLayoutRect| {
+            (
+                rect.x,
+                rect.y,
+                i32::try_from(rect.width).unwrap_or(i32::MAX),
+                i32::try_from(rect.height).unwrap_or(i32::MAX),
+            )
+        };
+        self.layout_output_ids()
+            .into_iter()
+            .map(|output_id| rect_tuple(self.output_layout_rect(Some(output_id))))
+            .find(|&(out_x, out_y, width, height)| {
+                x >= out_x
+                    && y >= out_y
+                    && x < out_x.saturating_add(width)
+                    && y < out_y.saturating_add(height)
+            })
+            .unwrap_or_else(|| rect_tuple(self.output_layout_rect(self.native_output_id())))
+    }
+
     /// Output that lays out windows of `location`: a regular workspace's
     /// owner, or the focused output for special workspaces.
     pub(in crate::compositor) fn output_for_location(

@@ -1794,7 +1794,10 @@ fn xdg_popup_configure_waits_for_initial_empty_commit() {
 }
 
 #[test]
-fn wayland_client_xdg_popup_constraint_adjustment_slides_inside_parent() {
+fn wayland_client_xdg_popup_may_extend_past_its_parent_inside_the_output() {
+    // xdg_positioner constrains to the output, not the parent window: a
+    // context menu opened near the parent's bottom-right edge must keep the
+    // requested below-right placement (Prism menus flipped above the cursor).
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind(&socket_name).unwrap();
     let socket_path = runtime_socket_path(&socket_name);
@@ -1805,15 +1808,48 @@ fn wayland_client_xdg_popup_constraint_adjustment_slides_inside_parent() {
 
     let state = state.unwrap();
     assert!(state.popup_configured);
-    assert_eq!((state.popup_x, state.popup_y), (40, 40));
+    assert_eq!((state.popup_x, state.popup_y), (120, 90));
     assert_eq!((state.popup_width, state.popup_height), (80, 50));
     let popup = server
         .renderable_surfaces()
         .iter()
         .find(|surface| surface.placement.parent_surface_id.is_some())
         .expect("popup should be rendered as child surface");
-    assert_eq!(popup.placement.local_x, 40);
-    assert_eq!(popup.placement.local_y, 40);
+    assert_eq!(popup.placement.local_x, 120);
+    assert_eq!(popup.placement.local_y, 90);
+}
+
+#[test]
+fn wayland_client_xdg_popup_constraint_adjustment_slides_inside_output() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (running, server_thread) = spawn_test_server(server);
+
+    let state = create_client_popup_with_constrained_positioner_at(&socket_path, (20_000, 20_000));
+    let server = stop_test_server(running, server_thread);
+
+    let state = state.unwrap();
+    assert!(state.popup_configured);
+    assert_eq!((state.popup_width, state.popup_height), (80, 50));
+    let parent = server
+        .renderable_surfaces()
+        .iter()
+        .find(|surface| surface.placement.parent_surface_id.is_none())
+        .expect("parent toplevel");
+    let parent_index = server
+        .state
+        .active_scene_surfaces()
+        .iter()
+        .position(|surface| surface.surface_id == parent.surface_id)
+        .expect("parent in active scene");
+    let (parent_x, parent_y) = server.state.active_scene_surface_origins()[parent_index];
+    let output = server.state.output_size;
+    assert_eq!(
+        (parent_x + state.popup_x + 80, parent_y + state.popup_y + 50),
+        (output.width as i32, output.height as i32),
+        "the popup slides back to the output's bottom-right edge"
+    );
 }
 
 #[test]
@@ -2911,8 +2947,8 @@ fn non_reactive_popup_origin_translation_does_not_rerun_constraints() {
         .into_iter()
         .find(|surface| surface.surface_id == popup.surface_id)
         .expect("popup remains mapped");
-    assert_eq!((popup.local_x, popup.local_y), (68, 59));
-    assert_eq!((rebased_popup.local_x, rebased_popup.local_y), (90, 90));
+    assert_eq!((popup.local_x, popup.local_y), (98, 79));
+    assert_eq!((rebased_popup.local_x, rebased_popup.local_y), (120, 110));
     assert_eq!(
         (rebased_popup.origin_x, rebased_popup.origin_y),
         (popup.origin_x, popup.origin_y),

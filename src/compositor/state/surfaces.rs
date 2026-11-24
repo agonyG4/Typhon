@@ -9,6 +9,7 @@ fn popup_grab_input_kind_is_legal(kind: InputSerialKind) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
 struct PopupGrabSerialMetadata<'a> {
     input_serial: u32,
     serial: u32,
@@ -24,8 +25,14 @@ struct PopupGrabSerialMetadata<'a> {
 fn popup_grab_serial_metadata_matches(metadata: PopupGrabSerialMetadata<'_>) -> bool {
     metadata.input_serial == metadata.serial
         && popup_grab_input_kind_is_legal(metadata.kind)
-        && metadata.input_root_surface_id == metadata.expected_root_surface_id
         && metadata.input_client_id == metadata.expected_client_id
+}
+
+/// Drag starts keep the stricter checks: the press must belong to the same
+/// window and focus generation as the drag origin.
+fn start_drag_serial_metadata_matches(metadata: PopupGrabSerialMetadata<'_>) -> bool {
+    popup_grab_serial_metadata_matches(metadata)
+        && metadata.input_root_surface_id == metadata.expected_root_surface_id
         && metadata.input_focus_generation == metadata.focus_generation
 }
 use crate::xwayland::trace::{self, TraceFields};
@@ -1363,7 +1370,7 @@ impl CompositorState {
                 InputSerialKind::PointerButtonPress { .. } => input.kind,
                 _ => InputSerialKind::PointerEnter,
             };
-            popup_grab_serial_metadata_matches(PopupGrabSerialMetadata {
+            start_drag_serial_metadata_matches(PopupGrabSerialMetadata {
                 input_serial: input.serial,
                 serial,
                 kind,
@@ -1724,80 +1731,66 @@ mod ordered_publication_tests {
     }
 
     #[test]
-    fn popup_grab_serial_validation_preserves_ownership_and_focus_checks() {
+    fn popup_grab_serial_validation_checks_client_and_kind_only() {
         let client_a = test_client_id();
         let client_b = test_client_id();
         let expected_client = Some(client_a.clone());
-        let matching = |serial, kind, root, client, focus| {
-            popup_grab_serial_metadata_matches(PopupGrabSerialMetadata {
-                input_serial: serial,
-                serial: 77,
-                kind,
-                input_root_surface_id: root,
-                expected_root_surface_id: 11,
-                input_client_id: &client,
-                expected_client_id: &expected_client,
-                input_focus_generation: focus,
-                focus_generation: 9,
-            })
+        let same = Some(client_a.clone());
+        let other = Some(client_b);
+        let metadata = |serial, kind, root, same_client: bool, focus| PopupGrabSerialMetadata {
+            input_serial: serial,
+            serial: 77,
+            kind,
+            input_root_surface_id: root,
+            expected_root_surface_id: 11,
+            input_client_id: if same_client { &same } else { &other },
+            expected_client_id: &expected_client,
+            input_focus_generation: focus,
+            focus_generation: 9,
         };
+        let press = InputSerialKind::PointerButtonPress { button: 3 };
 
-        assert!(matching(
-            77,
-            InputSerialKind::PointerButtonPress { button: 1 },
-            11,
-            Some(client_a.clone()),
-            9
-        ));
-        assert!(matching(
-            77,
+        for kind in [
+            press,
             InputSerialKind::KeyboardKeyPress { key: 30 },
-            11,
-            Some(client_a.clone()),
-            9
-        ));
-        assert!(matching(
-            77,
             InputSerialKind::TouchDown { touch_id: 0 },
-            11,
-            Some(client_a.clone()),
-            9
-        ));
-        assert!(!matching(
+        ] {
+            assert!(popup_grab_serial_metadata_matches(metadata(
+                77, kind, 11, true, 9
+            )));
+        }
+        assert!(!popup_grab_serial_metadata_matches(metadata(
             77,
             InputSerialKind::PointerEnter,
             11,
-            Some(client_a.clone()),
+            true,
             9
-        ));
-        assert!(!matching(
-            77,
-            InputSerialKind::PointerButtonPress { button: 1 },
-            11,
-            Some(client_b),
-            9
-        ));
-        assert!(!matching(
-            77,
-            InputSerialKind::PointerButtonPress { button: 1 },
-            12,
-            Some(client_a.clone()),
-            9
-        ));
-        assert!(!matching(
-            77,
-            InputSerialKind::PointerButtonPress { button: 1 },
-            11,
-            Some(client_a.clone()),
-            8
-        ));
-        assert!(!matching(
-            78,
-            InputSerialKind::PointerButtonPress { button: 1 },
-            11,
-            Some(client_a),
-            9
-        ));
+        )));
+        assert!(!popup_grab_serial_metadata_matches(metadata(
+            77, press, 11, false, 9
+        )));
+        assert!(!popup_grab_serial_metadata_matches(metadata(
+            78, press, 11, true, 9
+        )));
+        // A press on another window of the same client, or one that changed
+        // focus before the menu opened, still grants the grab (Qt context
+        // menus); KWin and wlroots do not check either.
+        assert!(popup_grab_serial_metadata_matches(metadata(
+            77, press, 12, true, 9
+        )));
+        assert!(popup_grab_serial_metadata_matches(metadata(
+            77, press, 11, true, 8
+        )));
+        // Drag starts keep the window and focus checks.
+        assert!(start_drag_serial_metadata_matches(metadata(
+            77, press, 11, true, 9
+        )));
+        assert!(!start_drag_serial_metadata_matches(metadata(
+            77, press, 12, true, 9
+        )));
+        assert!(!start_drag_serial_metadata_matches(metadata(
+            77, press, 11, true, 8
+        )));
     }
 
     fn test_cursor_surface(
