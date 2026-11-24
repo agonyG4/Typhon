@@ -1190,8 +1190,17 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         }
         // The shared backdrop point travels with the rebuilt scene; without it
         // shell layer blurs silently fall back to exact captures.
+        let mut shared_backdrop_point = canonical_effects.shared_backdrop_point;
+        remap_effect_visual_groups_to_scene(
+            &mut effect_instances,
+            &mut shared_backdrop_point,
+            surfaces.as_ref(),
+            &decorations,
+            popup_surface_ids.as_ref(),
+            &external_overlay_surface_ids,
+        );
         let effects = ResolvedEffectScene::new(canonical_effects.generation, effect_instances)
-            .with_shared_backdrop_point(canonical_effects.shared_backdrop_point);
+            .with_shared_backdrop_point(shared_backdrop_point);
         let mut snapshot =
             NativeSceneSnapshot::from_surfaces_with_scene_nodes_and_presentation_owners(
                 surfaces.as_ref(),
@@ -3062,6 +3071,78 @@ impl FrozenNativeRenderFrame {
 fn assert_frozen_native_render_frame_is_send() {
     fn assert_send<T: Send>() {}
     assert_send::<FrozenNativeRenderFrame>();
+}
+
+/// Effect visual groups are numbered by the compositor over every frame
+/// surface, but the renderer numbers its groups over the scene without the
+/// external overlays. While a surface is external (Overlay layers, or the
+/// Dock during a lifecycle animation) the two numberings diverge, and an
+/// effect would take the presentation opacity and clip of an unrelated group:
+/// the taskbar blur faded out with a closing window. Renumber them against
+/// the renderer's scene; effects anchored on external surfaces get no group.
+fn remap_effect_visual_groups_to_scene(
+    instances: &mut [oblivion_one::compositor::ResolvedEffectInstance],
+    shared_backdrop_point: &mut Option<oblivion_one::compositor::SharedBackdropPoint>,
+    surfaces: &[RenderableSurface],
+    decorations: &[DecorationRenderInstance],
+    popup_surface_ids: &[u32],
+    external_overlay_surface_ids: &[u32],
+) {
+    if external_overlay_surface_ids.is_empty() {
+        return;
+    }
+    let base_surfaces = surfaces
+        .iter()
+        .filter(|surface| !external_overlay_surface_ids.contains(&surface.surface_id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let groups = oblivion_one::compositor::WindowVisualGroup::stack_order_with_popups(
+        &base_surfaces,
+        decorations,
+        popup_surface_ids,
+    );
+    let mut group_by_surface = HashMap::new();
+    for (index, group) in groups.iter().enumerate() {
+        let id = oblivion_one::compositor::VisualGroupId::new(
+            u32::try_from(index).unwrap_or(u32::MAX - 1).saturating_add(1),
+        );
+        for &surface_index in group.surface_indices() {
+            if let Some(surface) = base_surfaces.get(surface_index) {
+                group_by_surface.insert(surface.surface_id, id);
+            }
+        }
+    }
+    let scene_group = |surface_id: u32| {
+        if external_overlay_surface_ids.contains(&surface_id) {
+            Some(None)
+        } else {
+            group_by_surface.get(&surface_id).copied()
+        }
+    };
+    for instance in instances {
+        let surface_id = match instance.anchor {
+            oblivion_one::compositor::EffectAnchor::BeforeSurface(surface_id)
+            | oblivion_one::compositor::EffectAnchor::ReplaceSurface(surface_id)
+            | oblivion_one::compositor::EffectAnchor::AfterSurface(surface_id) => surface_id,
+            oblivion_one::compositor::EffectAnchor::OutputPostProcess => continue,
+        };
+        if let Some(group) = scene_group(surface_id) {
+            instance.visual_group = group;
+        }
+    }
+    if let Some(point) = shared_backdrop_point.as_mut() {
+        let surface_id = match point.anchor {
+            oblivion_one::compositor::EffectAnchor::BeforeSurface(surface_id)
+            | oblivion_one::compositor::EffectAnchor::ReplaceSurface(surface_id)
+            | oblivion_one::compositor::EffectAnchor::AfterSurface(surface_id) => Some(surface_id),
+            oblivion_one::compositor::EffectAnchor::OutputPostProcess => None,
+        };
+        match surface_id.and_then(scene_group) {
+            Some(Some(group)) => point.visual_group = group,
+            Some(None) => *shared_backdrop_point = None,
+            None => {}
+        }
+    }
 }
 
 fn lifecycle_marker_insertions(

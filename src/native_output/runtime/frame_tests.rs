@@ -1784,3 +1784,54 @@ fn culled_windows_do_not_shift_the_visual_group_of_shown_effects() {
         oblivion_one::compositor::VisualStackGroup::id_for_order(0),
     );
 }
+
+#[test]
+fn effect_visual_groups_follow_the_scene_without_external_overlays() {
+    let surfaces = [
+        test_surface(801, 1920, 1080, SurfacePlacement::root_at(0, 0)),
+        test_surface(802, 1920, 48, SurfacePlacement::root_at(0, 1032)),
+        test_surface(803, 800, 600, SurfacePlacement::root_at(100, 100)),
+        test_surface(804, 400, 300, SurfacePlacement::root_at(200, 200)),
+    ];
+    let instance = |id: u64, surface_id: u32, group: u32| {
+        let region = EffectRegion::from_rect(EffectRect::new(0, 0, 10, 10).unwrap());
+        ResolvedEffectInstance {
+            stable_backdrop_signature: None,
+            composite_opacity: None,
+            id: EffectInstanceId::new(id).unwrap(),
+            program: oblivion_one::effects::builtin_background_blur_program_id(),
+            anchor: EffectAnchor::BeforeSurface(surface_id),
+            region: region.clone(),
+            target_bounds: region.bounding_rect().unwrap(),
+            parameter_block: EffectParameterBlock::default(),
+            coverage: None,
+            signature: id,
+            frame_demand: EffectFrameDemand::OnDamage,
+            visual_group: oblivion_one::compositor::VisualGroupId::new(group),
+            anchor_scope: EffectAnchorScope::Surface,
+            backdrop_reuse: oblivion_one::compositor::EffectBackdropReuse::Exact,
+            scene_order: EffectSceneOrder::for_anchor(EffectAnchor::BeforeSurface(surface_id)),
+        }
+    };
+    // Compositor numbering over every surface: 801=1, 802=2, 803=3, 804=4.
+    let mut instances = vec![instance(1, 802, 2), instance(2, 803, 3), instance(3, 804, 4)];
+    let mut point = None;
+    super::remap_effect_visual_groups_to_scene(
+        &mut instances,
+        &mut point,
+        &surfaces,
+        &[],
+        &[],
+        &[802],
+    );
+    // 802 is external: the renderer scene is 801=1, 803=2, 804=3.
+    let groups = instances
+        .iter()
+        .map(|instance| instance.visual_group.map(|group| group.get()))
+        .collect::<Vec<_>>();
+    assert_eq!(groups, [None, Some(2), Some(3)]);
+
+    let mut unchanged = vec![instance(1, 802, 2)];
+    super::remap_effect_visual_groups_to_scene(&mut unchanged, &mut point, &surfaces, &[], &[], &[]);
+    assert_eq!(unchanged[0].visual_group.map(|group| group.get()), Some(2));
+}
