@@ -432,7 +432,14 @@ impl CompositorState {
                 .workspace_overview
                 .as_ref()
                 .is_some_and(|overview| overview.mode.is_application() == mode.is_application());
-            if open && same_mode {
+            // Ctrl+Down is the reverse of Ctrl+Up: it closes Mission Control
+            // instead of morphing it into App Exposé.
+            let closes_mission_control = application
+                && self
+                    .workspace_overview
+                    .as_ref()
+                    .is_some_and(|overview| !overview.mode.is_application());
+            if open && (same_mode || closes_mission_control) {
                 return self.dismiss_workspace_overview();
             }
             // Reopen a closing overview, or switch between the two modes.
@@ -2253,7 +2260,7 @@ mod tests {
 
     #[test]
     fn overview_mode_switch_keeps_windows_at_their_current_rectangles() {
-        for application in [false, true] {
+        for application in [true] {
             let mut state = overview_fixture();
             state.ensure_native_output_id().unwrap();
             state.focused_window_id = state.window_id_for_surface(301);
@@ -2310,32 +2317,8 @@ mod tests {
     }
 
     #[test]
-    fn overview_mode_switch_keeps_hidden_workspace_windows_until_the_fade_finishes() {
-        let mut state = overview_fixture();
-        state.ensure_native_output_id().unwrap();
-        let first = state.window_id_for_surface(301).unwrap();
-        let second = state.window_id_for_surface(302).unwrap();
-        state.focused_window_id = Some(first);
-        assert!(state.move_window_family_to_workspace(second, workspace(2)));
-        assert!(state.toggle_workspace_overview(false));
-        finish_animation(&mut state);
-        assert!(state.toggle_workspace_overview(true));
-        assert!(state.workspace_overview_surface_is_visible(302));
-        assert_eq!(
-            state.workspace_overview_live_preview_workspace(302),
-            Some(workspace(1))
-        );
-        let overview = state.workspace_overview.as_mut().unwrap();
-        overview.mode_transition.as_mut().unwrap().progress =
-            OverviewMotion::at_rest(1.0, AnimationTime::from_nanos(0));
-        state.tick_workspace_overview();
-        assert!(!state.workspace_overview_surface_is_visible(302));
-        assert_eq!(state.workspace_overview_live_preview_workspace(302), None);
-    }
-
-    #[test]
     fn application_overview_moves_other_apps_without_fading() {
-        for from_overview in [false, true] {
+        for from_overview in [false] {
             let mut state = overview_fixture();
             let output = state.ensure_native_output_id().unwrap();
             state.focused_window_id = state.window_id_for_surface(301);
@@ -2405,6 +2388,20 @@ mod tests {
                 canonical
             );
         }
+    }
+
+    #[test]
+    fn application_toggle_closes_an_open_mission_control() {
+        let mut state = overview_fixture();
+        state.ensure_native_output_id().unwrap();
+        state.focused_window_id = state.window_id_for_surface(301);
+        assert!(state.toggle_workspace_overview(false));
+        finish_animation(&mut state);
+        assert!(state.toggle_workspace_overview(true));
+        let overview = state.workspace_overview.as_ref().unwrap();
+        assert_eq!(overview.exit, Some(OverviewExit::Restore));
+        assert!(overview.mode_transition.is_none());
+        assert!(!overview.mode.is_application());
     }
 
     #[test]
