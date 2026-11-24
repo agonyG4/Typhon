@@ -3073,13 +3073,13 @@ fn assert_frozen_native_render_frame_is_send() {
     assert_send::<FrozenNativeRenderFrame>();
 }
 
-/// Effect visual groups are numbered by the compositor over every frame
-/// surface, but the renderer numbers its groups over the scene without the
-/// external overlays. While a surface is external (Overlay layers, or the
-/// Dock during a lifecycle animation) the two numberings diverge, and an
-/// effect would take the presentation opacity and clip of an unrelated group:
-/// the taskbar blur faded out with a closing window. Renumber them against
-/// the renderer's scene; effects anchored on external surfaces get no group.
+/// Effect visual groups come from the compositor's own grouping of its
+/// active scene, but the renderer numbers its groups over this frame's scene
+/// (without external overlays, with retained exits). The two can diverge, and
+/// an effect then takes the presentation opacity and clip of an unrelated
+/// group: the taskbar blur faded out with a closing window. Renumber them
+/// against the renderer's scene; effects anchored on external surfaces get no
+/// group.
 fn remap_effect_visual_groups_to_scene(
     instances: &mut [oblivion_one::compositor::ResolvedEffectInstance],
     shared_backdrop_point: &mut Option<oblivion_one::compositor::SharedBackdropPoint>,
@@ -3088,9 +3088,6 @@ fn remap_effect_visual_groups_to_scene(
     popup_surface_ids: &[u32],
     external_overlay_surface_ids: &[u32],
 ) {
-    if external_overlay_surface_ids.is_empty() {
-        return;
-    }
     let base_surfaces = surfaces
         .iter()
         .filter(|surface| !external_overlay_surface_ids.contains(&surface.surface_id))

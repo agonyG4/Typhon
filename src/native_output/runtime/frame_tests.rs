@@ -1831,7 +1831,12 @@ fn effect_visual_groups_follow_the_scene_without_external_overlays() {
         .collect::<Vec<_>>();
     assert_eq!(groups, [None, Some(2), Some(3)]);
 
-    let mut unchanged = vec![instance(1, 802, 2)];
-    super::remap_effect_visual_groups_to_scene(&mut unchanged, &mut point, &surfaces, &[], &[], &[]);
-    assert_eq!(unchanged[0].visual_group.map(|group| group.get()), Some(2));
+    // Without external surfaces a stale compositor group is still corrected.
+    let mut stale = vec![instance(1, 802, 3), instance(2, 803, 3)];
+    super::remap_effect_visual_groups_to_scene(&mut stale, &mut point, &surfaces, &[], &[], &[]);
+    let groups = stale
+        .iter()
+        .map(|instance| instance.visual_group.map(|group| group.get()))
+        .collect::<Vec<_>>();
+    assert_eq!(groups, [Some(2), Some(3)]);
 }
