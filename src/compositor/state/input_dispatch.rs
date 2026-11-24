@@ -974,6 +974,8 @@ impl CompositorState {
                     .is_some_and(|popup_id| self.surface_is_descendant_of(surface_id, popup_id))
                 {
                     self.focus_surface(surface.clone());
+                } else if self.topmost_popup_grab_surface_id().is_some() {
+                    // Owner-events press: the grabbing popup keeps the keyboard.
                 } else if let Some(root_surface) = self.surface_resource_by_id(root_surface_id) {
                     self.focus_surface(root_surface);
                 }
@@ -1115,6 +1117,10 @@ impl CompositorState {
                 .is_some_and(|popup_id| self.surface_is_descendant_of(surface_id, popup_id))
             {
                 self.focus_surface(surface.clone());
+            } else if self.topmost_popup_grab_surface_id().is_some() {
+                // Owner-events press outside the topmost popup (its parent
+                // menu or window): the topmost grabbing popup keeps keyboard
+                // focus until the client dismisses it.
             } else if self.layer_surfaces.contains_key(&root_surface_id) {
                 let _ = self.activate_ondemand_layer_surface(root_surface_id);
             } else if let Some(window_id) = captured_window_id {

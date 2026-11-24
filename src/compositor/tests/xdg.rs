@@ -3041,7 +3041,9 @@ fn xdg_popup_grab_sends_popup_done_on_outside_click() {
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
-    let state = create_grabbed_popup_then_click_outside(&socket_path, &commands).unwrap();
+    // Empty desktop: no surface of the grabbing client.
+    let state =
+        create_grabbed_popup_then_click_outside(&socket_path, &commands, (5.0, 5.0)).unwrap();
     let server = stop_controllable_test_server(commands, server_thread);
 
     assert!(state.popup_done);
@@ -3060,11 +3062,56 @@ fn xdg_popup_grab_suppresses_pointer_axis_outside_popup() {
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
-    let state = create_grabbed_popup_then_axis_outside(&socket_path, &commands).unwrap();
+    let state =
+        create_grabbed_popup_then_axis_outside(&socket_path, &commands, (5.0, 5.0)).unwrap();
     let _server = stop_controllable_test_server(commands, server_thread);
 
     assert!(!state.pointer_axis);
     assert_eq!(state.pointer_vertical_axis, None);
+}
+
+/// Global point inside the grabbing client's parent window, outside its popup.
+fn popup_grab_parent_point() -> (f64, f64) {
+    (
+        f64::from(render::FIRST_SURFACE_OFFSET.0 + 5),
+        f64::from(render::FIRST_SURFACE_OFFSET.1 + 5),
+    )
+}
+
+#[test]
+fn xdg_popup_grab_delivers_owner_click_without_dismissing() {
+    // xdg_popup.grab is an owner-events grab (KWin, wlroots): a press on
+    // another surface of the grabbing client reaches it and the client
+    // decides whether to close its menu.
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let state =
+        create_grabbed_popup_then_click_outside(&socket_path, &commands, popup_grab_parent_point())
+            .unwrap();
+    let _server = stop_controllable_test_server(commands, server_thread);
+
+    assert!(!state.popup_done);
+}
+
+#[test]
+fn xdg_popup_grab_delivers_owner_pointer_events_outside_popup() {
+    // Qt closes a submenu when the pointer moves back over its parent menu;
+    // that needs pointer events on the owner's other surfaces during a grab.
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let state =
+        create_grabbed_popup_then_axis_outside(&socket_path, &commands, popup_grab_parent_point())
+            .unwrap();
+    let _server = stop_controllable_test_server(commands, server_thread);
+
+    assert!(state.pointer_axis);
+    assert!(state.pointer_vertical_axis.is_some());
 }
 
 #[test]

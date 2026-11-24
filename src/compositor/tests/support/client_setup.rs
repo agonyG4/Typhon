@@ -689,9 +689,12 @@ pub(in crate::compositor::tests) fn create_grabbed_popup_under_cursor(
     Ok((state, popup_surface_id))
 }
 
+/// Opens a grabbed popup on a 120x90 parent, then acts on the pointer at
+/// `outside` (global coordinates, outside the popup).
 pub(in crate::compositor::tests) fn create_grabbed_popup_then_click_outside(
     socket_path: &PathBuf,
     commands: &Sender<ServerCommand>,
+    outside: (f64, f64),
 ) -> Result<RegistryTestState, Box<dyn std::error::Error>> {
     let stream = UnixStream::connect(socket_path)?;
     let connection = Connection::from_socket(stream)?;
@@ -761,8 +764,8 @@ pub(in crate::compositor::tests) fn create_grabbed_popup_then_click_outside(
 
     state.popup_done = false;
     commands.send(ServerCommand::PointerMotion {
-        x: f64::from(render::FIRST_SURFACE_OFFSET.0 + 5),
-        y: f64::from(render::FIRST_SURFACE_OFFSET.1 + 5),
+        x: outside.0,
+        y: outside.1,
     })?;
     wait_for_server_commands(commands);
     queue.roundtrip(&mut state)?;
@@ -776,9 +779,12 @@ pub(in crate::compositor::tests) fn create_grabbed_popup_then_click_outside(
     Ok(state)
 }
 
+/// Opens a grabbed popup on a 120x90 parent, then acts on the pointer at
+/// `outside` (global coordinates, outside the popup).
 pub(in crate::compositor::tests) fn create_grabbed_popup_then_axis_outside(
     socket_path: &PathBuf,
     commands: &Sender<ServerCommand>,
+    outside: (f64, f64),
 ) -> Result<RegistryTestState, Box<dyn std::error::Error>> {
     let stream = UnixStream::connect(socket_path)?;
     let connection = Connection::from_socket(stream)?;
@@ -846,8 +852,8 @@ pub(in crate::compositor::tests) fn create_grabbed_popup_then_axis_outside(
         pressed: false,
     })?;
     commands.send(ServerCommand::PointerMotion {
-        x: f64::from(render::FIRST_SURFACE_OFFSET.0 + 5),
-        y: f64::from(render::FIRST_SURFACE_OFFSET.1 + 5),
+        x: outside.0,
+        y: outside.1,
     })?;
     commands.send(ServerCommand::PointerAxis {
         horizontal: 0.0,

@@ -1125,14 +1125,43 @@ impl CompositorState {
         target: Option<&PointerTarget>,
     ) -> Option<u32> {
         let popup_surface_id = self.topmost_popup_grab_surface_id()?;
-        if let Some(target) = target {
-            let target_surface_id = compositor_surface_id(&target.surface);
-            if self.surface_is_descendant_of(target_surface_id, popup_surface_id) {
-                return None;
-            }
+        // Owner-events grab: a press on any surface of the grabbing client
+        // is delivered to it and the client decides (Qt closes a submenu when
+        // its parent menu is clicked). Only a press elsewhere breaks the grab,
+        // and that dismisses every popup of it, like KWin and wlroots.
+        if target.is_some_and(|target| {
+            self.surface_belongs_to_popup_grab_owner(&target.surface, popup_surface_id)
+        }) {
+            return None;
         }
 
-        Some(popup_surface_id)
+        Some(
+            self.popup_grab
+                .as_ref()
+                .map(|grab| grab.tree_root_popup_id)
+                .filter(|tree_root| self.popup_node_is_alive(*tree_root))
+                .unwrap_or_else(|| self.popup_tree_root(popup_surface_id)),
+        )
+    }
+
+    /// Whether `surface` belongs to the client that owns the popup grab
+    /// whose topmost popup is `popup_surface_id`.
+    fn surface_belongs_to_popup_grab_owner(
+        &self,
+        surface: &wl_surface::WlSurface,
+        popup_surface_id: u32,
+    ) -> bool {
+        let owner = self
+            .popup_grab
+            .as_ref()
+            .map(|grab| grab.owner_client.clone())
+            .or_else(|| {
+                self.popup_surfaces
+                    .get(&popup_surface_id)
+                    .and_then(|popup| popup.popup.client())
+                    .map(|client| client.id())
+            });
+        owner.is_some_and(|owner| surface.client().is_some_and(|client| client.id() == owner))
     }
 
     pub(in crate::compositor) fn pointer_target_allowed_by_popup_grab(
@@ -1142,8 +1171,11 @@ impl CompositorState {
         let Some(popup_surface_id) = self.topmost_popup_grab_surface_id() else {
             return true;
         };
-        let target_surface_id = compositor_surface_id(&target.surface);
-        self.surface_is_descendant_of(target_surface_id, popup_surface_id)
+        // xdg_popup.grab is an owner-events grab: the grabbing client gets
+        // pointer events on all of its surfaces as normal. Restricting them to
+        // the topmost popup hid the pointer from the parent menu, so Qt never
+        // closed a submenu when the pointer moved back out of it (KDE does).
+        self.surface_belongs_to_popup_grab_owner(&target.surface, popup_surface_id)
     }
 
     pub(in crate::compositor) fn pointer_scene_hit_allowed_by_popup_grab(
