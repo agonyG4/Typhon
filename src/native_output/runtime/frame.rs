@@ -1046,7 +1046,6 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         };
         let lifecycle_snapshot = LifecycleFrameSnapshot::from_sample(&lifecycle);
         let popup_surface_ids = frame_popup_surface_ids;
-        let external_overlay_surface_ids = server.external_overlay_surface_ids(&lifecycle);
         let special_workspace_dim = if overview {
             SpecialWorkspaceDim::default()
         } else {
@@ -1055,6 +1054,21 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                 surfaces.as_ref(),
                 all_canonical_ordered_owners.as_ref(),
             )
+        };
+        // Overlay layers are drawn after the effect graph only so they stay
+        // above lifecycle animations, window exits and the special-workspace
+        // dim. Without those they already end the scene in stack order, and
+        // drawing them inline lets a blur on an upper Overlay surface (a
+        // context menu over the Launchpad) capture the Overlay surfaces below
+        // it instead of compositing before them.
+        let external_overlay_surface_ids = if overview
+            || !lifecycle.samples.is_empty()
+            || !exits.is_empty()
+            || special_workspace_dim.is_active()
+        {
+            server.external_overlay_surface_ids(&lifecycle)
+        } else {
+            Vec::new()
         };
         let lifecycle_marker_insertions = lifecycle_marker_insertions(
             server,
