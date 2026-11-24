@@ -14,6 +14,9 @@ use oblivion_one::native::{
 use crate::egl_renderer::native_fence::NativeRenderFence;
 use crate::native_output::kms_worker::KmsCommitWorkerHandle;
 use crate::native_output::pacing::BoundedSamples;
+use crate::native_output::presentation::trace::{
+    PresentationTransactionEvent, PresentationTransactionTraceRing,
+};
 use crate::native_output::scanout::AtomicEglGbmScanout;
 use crate::native_output::{NativePerfField, TimingSummary};
 use crate::native_output::{
@@ -767,10 +770,12 @@ impl DmabufGpuReleaseRegistry {
         tokens: &[ReactorToken],
         event_loop: &mut NativeEventLoop,
         server: &mut OwnCompositorServer,
+        trace: &mut PresentationTransactionTraceRing,
     ) -> io::Result<usize> {
         self.service_ready_with_timestamp(
             tokens,
             event_loop,
+            Some(trace),
             |watch| {
                 query_sync_file_info(watch.completion_fd.as_fd())
                     .map(|info| Some(info.signal_timestamp_ns))
@@ -790,6 +795,7 @@ impl DmabufGpuReleaseRegistry {
         self.service_ready_with_timestamp(
             tokens,
             event_loop,
+            None,
             |_| Ok(None),
             complete,
             oblivion_one::native::event_loop::monotonic_now_ns,
@@ -800,6 +806,7 @@ impl DmabufGpuReleaseRegistry {
         &mut self,
         tokens: &[ReactorToken],
         event_loop: &mut NativeEventLoop,
+        mut trace: Option<&mut PresentationTransactionTraceRing>,
         mut timestamp: impl FnMut(&DmabufGpuReleaseWatch) -> io::Result<Option<u64>>,
         mut complete: impl FnMut(DmabufGpuReleaseLeaseId) -> usize,
         mut now_ns: impl FnMut() -> io::Result<u64>,
@@ -838,6 +845,17 @@ impl DmabufGpuReleaseRegistry {
             if watch_completed > 0
                 && let Ok(completed_at_ns) = now_ns()
             {
+                if let Some(trace) = trace.as_deref_mut()
+                    && trace.enabled()
+                    && let DmabufGpuReleaseOrigin::Composited { transaction_id } = watch.origin
+                {
+                    trace.push(PresentationTransactionEvent::GpuBufferRelease {
+                        transaction_id,
+                        timestamp_ns: completed_at_ns,
+                        fence_signal_ns: signal_ns.filter(|ns| *ns > 0 && *ns <= completed_at_ns),
+                        obligations_completed: watch_completed,
+                    });
+                }
                 if let Some(signal_ns) = signal_ns.filter(|ns| *ns > 0)
                     && let Some(delay_ns) = completed_at_ns.checked_sub(signal_ns)
                 {
@@ -1155,6 +1173,7 @@ impl super::NativeRuntime {
             tokens,
             &mut self.event_loop,
             &mut self.server,
+            &mut self.presentation_trace,
         )?;
         self.perf.log("native.dmabuf_gpu_release", || {
             vec![
@@ -1204,6 +1223,7 @@ mod tests {
                 .service_ready_with_timestamp(
                     &wakeup.dmabuf_gpu_release_tokens,
                     event_loop,
+                    None,
                     |_| Ok(Some(2_000_000)),
                     |id| {
                         if id == completed_id {
@@ -1248,6 +1268,7 @@ mod tests {
                 .service_ready_with_timestamp(
                     &wakeup.dmabuf_gpu_release_tokens,
                     &mut event_loop,
+                    None,
                     |_| Ok(signal),
                     |_| 1,
                     || completion.ok_or_else(|| io::Error::other("clock unavailable")),
@@ -1750,6 +1771,7 @@ mod tests {
             .service_ready_with_timestamp(
                 &wakeup.dmabuf_gpu_release_tokens,
                 &mut event_loop,
+                None,
                 |_| Err(io::Error::other("timestamp unavailable")),
                 |lease_id| {
                     completed.push(lease_id);
@@ -2084,10 +2106,12 @@ mod tests {
         unsafe { libc::write(write.as_raw_fd(), [1_u8].as_ptr().cast(), 1) };
         let wakeup = event_loop.wait().unwrap();
         let mut completions = 0;
+        let mut trace = PresentationTransactionTraceRing::new(4);
         registry
             .service_ready_with_timestamp(
                 &wakeup.dmabuf_gpu_release_tokens,
                 &mut event_loop,
+                Some(&mut trace),
                 |_| Ok(Some(2_000)),
                 |_| {
                     completions += 1;
@@ -2098,6 +2122,12 @@ mod tests {
             .unwrap();
         registry.note_composited_pageflip(transaction_id, 3_000);
 
+        let event: serde_json::Value = serde_json::from_str(trace.export_jsonl().trim()).unwrap();
+        assert_eq!(event["event"], "gpu_buffer_release");
+        assert_eq!(event["transaction_id"], transaction_id.get());
+        assert_eq!(event["timestamp_ns"], 4_000);
+        assert_eq!(event["fence_signal_ns"], 2_000);
+        assert_eq!(event["obligations_completed"], 3);
         assert_eq!(completions, 1);
         assert_eq!(registry.metrics().leases_completed, 1);
         assert_eq!(
@@ -2137,6 +2167,7 @@ mod tests {
             .service_ready_with_timestamp(
                 &wakeup.dmabuf_gpu_release_tokens,
                 &mut event_loop,
+                None,
                 |_| Ok(Some(2_000)),
                 |_| {
                     completions += 1;

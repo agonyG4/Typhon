@@ -1,5 +1,7 @@
+use super::kms_timing::KmsSubmitWindowError;
 use super::transaction::{DirectScanoutCandidateKey, OutputTransactionId};
 use oblivion_one::core::OutputId;
+use oblivion_one::native::presentation_deadline::PresentationTarget;
 use std::{
     collections::{HashMap, VecDeque},
     fmt::Write as _,
@@ -25,6 +27,28 @@ const HISTOGRAM_BUCKETS_NS: [u64; 8] = [
     25_000_000,
     u64::MAX,
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PresentationTargetRejection {
+    SupersededByPendingFrame,
+    ReadySubmitWindow(KmsSubmitWindowError),
+    RenderSubmitWindow(KmsSubmitWindowError),
+}
+
+impl PresentationTargetRejection {
+    fn fields(self) -> (&'static str, Option<u64>, Option<u64>) {
+        let (reason, error) = match self {
+            Self::SupersededByPendingFrame => ("superseded_by_pending_frame", None),
+            Self::ReadySubmitWindow(error) => ("ready_submit_window", Some(error)),
+            Self::RenderSubmitWindow(error) => ("render_submit_window", Some(error)),
+        };
+        (
+            reason,
+            error.map(KmsSubmitWindowError::earliest_submit_ns),
+            error.map(KmsSubmitWindowError::commit_complete_deadline_ns),
+        )
+    }
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,17 +158,35 @@ pub(crate) enum PresentationTransactionEvent {
         transaction_id: OutputTransactionId,
         timestamp_ns: u64,
     },
+    TargetRejected {
+        output_id: OutputId,
+        timestamp_ns: u64,
+        target_sequence: u64,
+        target_clock_generation: u64,
+        target_presentation_ns: u64,
+        earliest_feasible_sequence: u64,
+        rejection: PresentationTargetRejection,
+    },
+    GpuBufferRelease {
+        transaction_id: OutputTransactionId,
+        timestamp_ns: u64,
+        fence_signal_ns: Option<u64>,
+        obligations_completed: usize,
+    },
     /// One composited primary's scheduling evidence, recorded at its pageflip.
     /// `timestamp_ns` is the presentation time.
     FrameTiming {
+        output_id: OutputId,
         transaction_id: OutputTransactionId,
         timestamp_ns: u64,
         frame_id: u64,
         composite_started_ns: u64,
+        rendered_at_ns: u64,
         fence_signal_ns: Option<u64>,
         fence_exact: bool,
         worker_queued_ns: Option<u64>,
         target_sequence: u64,
+        target_clock_generation: u64,
         actual_sequence: u64,
         target_presentation_ns: u64,
         render_start_deadline_ns: u64,
@@ -190,13 +232,16 @@ impl PresentationTransactionEvent {
             Self::Rejected { .. } => "rejected",
             Self::FeedbackCompleted { .. } => "feedback_completed",
             Self::BufferReleased { .. } => "buffer_released",
+            Self::TargetRejected { .. } => "target_rejected",
+            Self::GpuBufferRelease { .. } => "gpu_buffer_release",
             Self::FrameTiming { .. } => "frame_timing",
         }
     }
 
     #[allow(dead_code)]
-    pub(crate) const fn transaction_id(self) -> OutputTransactionId {
+    pub(crate) const fn transaction_id(self) -> Option<OutputTransactionId> {
         match self {
+            Self::TargetRejected { .. } => None,
             Self::ContentObserved { transaction_id, .. }
             | Self::AcquireReady { transaction_id, .. }
             | Self::TransactionBuilt { transaction_id, .. }
@@ -218,7 +263,8 @@ impl PresentationTransactionEvent {
             | Self::Rejected { transaction_id, .. }
             | Self::FeedbackCompleted { transaction_id, .. }
             | Self::BufferReleased { transaction_id, .. }
-            | Self::FrameTiming { transaction_id, .. } => transaction_id,
+            | Self::GpuBufferRelease { transaction_id, .. }
+            | Self::FrameTiming { transaction_id, .. } => Some(transaction_id),
         }
     }
 
@@ -246,6 +292,8 @@ impl PresentationTransactionEvent {
             | Self::Rejected { timestamp_ns, .. }
             | Self::FeedbackCompleted { timestamp_ns, .. }
             | Self::BufferReleased { timestamp_ns, .. }
+            | Self::GpuBufferRelease { timestamp_ns, .. }
+            | Self::TargetRejected { timestamp_ns, .. }
             | Self::FrameTiming { timestamp_ns, .. } => timestamp_ns,
         }
     }
@@ -385,6 +433,24 @@ impl PresentationTransactionTraceRing {
             self.dropped = self.dropped.saturating_add(1);
         }
         self.events.push_back(record);
+    }
+
+    pub(crate) fn record_target_rejected(
+        &mut self,
+        output_id: OutputId,
+        timestamp_ns: u64,
+        target: PresentationTarget,
+        rejection: PresentationTargetRejection,
+    ) {
+        self.push(PresentationTransactionEvent::TargetRejected {
+            output_id,
+            timestamp_ns,
+            target_sequence: target.sequence,
+            target_clock_generation: target.clock_generation,
+            target_presentation_ns: target.presentation_time.get(),
+            earliest_feasible_sequence: target.selection_evidence().earliest_feasible_sequence,
+            rejection,
+        });
     }
 
     pub(crate) const fn enabled(&self) -> bool {
@@ -530,7 +596,7 @@ impl PresentationTransactionTraceRing {
         let mut presented = None;
         for record in self.events.iter().copied() {
             let event = record.event;
-            if event.transaction_id() != transaction_id {
+            if event.transaction_id() != Some(transaction_id) {
                 continue;
             }
             match event {
@@ -684,6 +750,7 @@ pub(crate) fn append_trace_record_jsonl(output: &mut String, record: TraceExport
 
 fn append_event_jsonl(output: &mut String, record: PresentationTransactionTraceRecord) {
     let event = record.event;
+    let optional = |value: Option<u64>| value.map_or("null".to_owned(), |v| v.to_string());
     match event {
         PresentationTransactionEvent::CursorEpochTransactionBuilt {
             output_id,
@@ -704,37 +771,89 @@ fn append_event_jsonl(output: &mut String, record: PresentationTransactionTraceR
                 timestamp_ns,
             );
         }
-        PresentationTransactionEvent::FrameTiming {
-            transaction_id,
+        PresentationTransactionEvent::TargetRejected {
+            output_id,
             timestamp_ns,
-            frame_id,
-            composite_started_ns,
-            fence_signal_ns,
-            fence_exact,
-            worker_queued_ns,
             target_sequence,
-            actual_sequence,
+            target_clock_generation,
             target_presentation_ns,
-            render_start_deadline_ns,
-            future_primary_credit,
-            selected_total_ns,
+            earliest_feasible_sequence,
+            rejection,
         } => {
-            let optional = |value: Option<u64>| value.map_or("null".to_owned(), |v| v.to_string());
+            let (reason, earliest_submit, deadline) = rejection.fields();
             let _ = writeln!(
                 output,
-                "{{\"schema_version\":1,\"record\":\"event\",\"source\":\"native_reactor\",\"process_id\":{},\"source_id\":{},\"sequence\":{},\"event\":\"{}\",\"transaction_id\":{},\"timestamp_clock\":\"CLOCK_MONOTONIC\",\"timestamp_ns\":{},\"frame_id\":{},\"composite_started_ns\":{},\"fence_signal_ns\":{},\"fence_exact\":{},\"worker_queued_ns\":{},\"target_sequence\":{},\"actual_sequence\":{},\"target_presentation_ns\":{},\"render_start_deadline_ns\":{},\"future_primary_credit\":{},\"selected_total_ns\":{}}}",
+                "{{\"schema_version\":1,\"record\":\"event\",\"source\":\"native_reactor\",\"process_id\":{},\"source_id\":{},\"sequence\":{},\"event\":\"{}\",\"output_id\":{},\"timestamp_clock\":\"CLOCK_MONOTONIC\",\"timestamp_ns\":{},\"target_sequence\":{},\"target_clock_generation\":{},\"target_presentation_ns\":{},\"earliest_feasible_sequence\":{},\"reason\":\"{}\",\"earliest_submit_ns\":{},\"commit_complete_deadline_ns\":{}}}",
+                record.process_id,
+                record.source_id,
+                record.sequence,
+                event.name(),
+                output_id.get(),
+                timestamp_ns,
+                target_sequence,
+                target_clock_generation,
+                target_presentation_ns,
+                earliest_feasible_sequence,
+                reason,
+                optional(earliest_submit),
+                optional(deadline),
+            );
+        }
+        PresentationTransactionEvent::GpuBufferRelease {
+            transaction_id,
+            timestamp_ns,
+            fence_signal_ns,
+            obligations_completed,
+        } => {
+            let _ = writeln!(
+                output,
+                "{{\"schema_version\":1,\"record\":\"event\",\"source\":\"native_reactor\",\"process_id\":{},\"source_id\":{},\"sequence\":{},\"event\":\"{}\",\"transaction_id\":{},\"timestamp_clock\":\"CLOCK_MONOTONIC\",\"timestamp_ns\":{},\"fence_signal_ns\":{},\"obligations_completed\":{}}}",
                 record.process_id,
                 record.source_id,
                 record.sequence,
                 event.name(),
                 transaction_id.get(),
                 timestamp_ns,
+                optional(fence_signal_ns),
+                obligations_completed,
+            );
+        }
+        PresentationTransactionEvent::FrameTiming {
+            output_id,
+            transaction_id,
+            timestamp_ns,
+            frame_id,
+            composite_started_ns,
+            rendered_at_ns,
+            fence_signal_ns,
+            fence_exact,
+            worker_queued_ns,
+            target_sequence,
+            target_clock_generation,
+            actual_sequence,
+            target_presentation_ns,
+            render_start_deadline_ns,
+            future_primary_credit,
+            selected_total_ns,
+        } => {
+            let _ = writeln!(
+                output,
+                "{{\"schema_version\":1,\"record\":\"event\",\"source\":\"native_reactor\",\"process_id\":{},\"source_id\":{},\"sequence\":{},\"event\":\"{}\",\"output_id\":{},\"transaction_id\":{},\"timestamp_clock\":\"CLOCK_MONOTONIC\",\"timestamp_ns\":{},\"frame_id\":{},\"composite_started_ns\":{},\"rendered_at_ns\":{},\"fence_signal_ns\":{},\"fence_exact\":{},\"worker_queued_ns\":{},\"target_sequence\":{},\"target_clock_generation\":{},\"actual_sequence\":{},\"target_presentation_ns\":{},\"render_start_deadline_ns\":{},\"future_primary_credit\":{},\"selected_total_ns\":{}}}",
+                record.process_id,
+                record.source_id,
+                record.sequence,
+                event.name(),
+                output_id.get(),
+                transaction_id.get(),
+                timestamp_ns,
                 frame_id,
                 composite_started_ns,
+                rendered_at_ns,
                 optional(fence_signal_ns),
                 fence_exact,
                 optional(worker_queued_ns),
                 target_sequence,
+                target_clock_generation,
                 actual_sequence,
                 target_presentation_ns,
                 render_start_deadline_ns,
@@ -750,7 +869,7 @@ fn append_event_jsonl(output: &mut String, record: PresentationTransactionTraceR
                 record.source_id,
                 record.sequence,
                 event.name(),
-                event.transaction_id().get(),
+                event.transaction_id().expect("transaction event").get(),
                 event.timestamp_ns(),
             );
         }
@@ -826,6 +945,7 @@ impl TimingSummary {
 mod tests {
     use super::*;
     use oblivion_one::core::OutputId;
+    use oblivion_one::native::presentation_deadline::PresentationTarget;
     use std::num::NonZeroU64;
 
     fn event(timestamp_ns: u64) -> PresentationTransactionEvent {
@@ -915,18 +1035,90 @@ mod tests {
     }
 
     #[test]
+    fn target_rejection_exports_without_fabricating_a_transaction_id() {
+        use crate::native_output::presentation::kms_timing::KmsSubmitWindow;
+        use oblivion_one::native::presentation_deadline::{
+            MonotonicTimestampNs, PresentationDeadlinePlanner,
+        };
+        use std::time::Duration;
+
+        let mut ring = PresentationTransactionTraceRing::new(4);
+        let cursor = ring.export_cursor();
+        let planner = PresentationDeadlinePlanner::new(Duration::from_millis(6));
+        let target = planner
+            .reactive_target(
+                MonotonicTimestampNs::new(1_000_000),
+                Duration::from_millis(2),
+            )
+            .unwrap();
+        ring.record_target_rejected(
+            OutputId::from_raw(5).unwrap(),
+            1_000_000,
+            target,
+            PresentationTargetRejection::RenderSubmitWindow(
+                KmsSubmitWindow::try_new(6_000_000, 5_900_000, 100_000, 200_000).unwrap_err(),
+            ),
+        );
+        let TraceExport::Append(delta) = ring.export_delta(cursor) else {
+            panic!("expected append-only export");
+        };
+        let mut serialized = String::new();
+        append_trace_record_jsonl(&mut serialized, delta[0]);
+        let value: serde_json::Value = serde_json::from_str(serialized.trim()).unwrap();
+        assert_eq!(value["event"], "target_rejected");
+        assert_eq!(value["reason"], "render_submit_window");
+        assert_eq!(value["earliest_submit_ns"], 5_900_000);
+        assert_eq!(value["commit_complete_deadline_ns"], 5_800_000);
+        assert_eq!(value["output_id"], 5);
+        assert_eq!(value["target_sequence"], target.sequence);
+        assert_eq!(value["target_clock_generation"], target.clock_generation);
+        assert_eq!(
+            value["target_presentation_ns"],
+            target.presentation_time.get()
+        );
+        assert!(value.get("transaction_id").is_none());
+    }
+
+    #[test]
+    fn gpu_buffer_release_is_joinable_to_the_presentation_transaction() {
+        let transaction_id = OutputTransactionId::new(NonZeroU64::new(7).unwrap());
+        let mut ring = PresentationTransactionTraceRing::new(4);
+        let cursor = ring.export_cursor();
+        ring.push(PresentationTransactionEvent::GpuBufferRelease {
+            transaction_id,
+            timestamp_ns: 10_000,
+            fence_signal_ns: Some(9_000),
+            obligations_completed: 2,
+        });
+        let TraceExport::Append(delta) = ring.export_delta(cursor) else {
+            panic!("expected append-only export");
+        };
+        let mut serialized = String::new();
+        append_trace_record_jsonl(&mut serialized, delta[0]);
+        let value: serde_json::Value = serde_json::from_str(serialized.trim()).unwrap();
+        assert_eq!(value["event"], "gpu_buffer_release");
+        assert_eq!(value["transaction_id"], transaction_id.get());
+        assert_eq!(value["timestamp_ns"], 10_000);
+        assert_eq!(value["fence_signal_ns"], 9_000);
+        assert_eq!(value["obligations_completed"], 2);
+    }
+
+    #[test]
     fn frame_timing_exports_scheduling_fields() {
         let mut ring = PresentationTransactionTraceRing::new(4);
         let cursor = ring.export_cursor();
         ring.push(PresentationTransactionEvent::FrameTiming {
+            output_id: OutputId::from_raw(5).unwrap(),
             transaction_id: OutputTransactionId::new(NonZeroU64::new(7).unwrap()),
             timestamp_ns: 9_000,
             frame_id: 3,
             composite_started_ns: 1_000,
+            rendered_at_ns: 3_500,
             fence_signal_ns: Some(4_000),
             fence_exact: true,
             worker_queued_ns: None,
             target_sequence: 11,
+            target_clock_generation: 6,
             actual_sequence: 12,
             target_presentation_ns: 8_000,
             render_start_deadline_ns: 900,
@@ -943,9 +1135,11 @@ mod tests {
         assert_eq!(value["transaction_id"], 7);
         assert_eq!(value["timestamp_ns"], 9_000);
         assert_eq!(value["fence_signal_ns"], 4_000);
+        assert_eq!(value["rendered_at_ns"], 3_500);
         assert_eq!(value["fence_exact"], true);
         assert!(value["worker_queued_ns"].is_null());
         assert_eq!(value["target_sequence"], 11);
+        assert_eq!(value["target_clock_generation"], 6);
         assert_eq!(value["actual_sequence"], 12);
         assert_eq!(value["render_start_deadline_ns"], 900);
         assert_eq!(value["future_primary_credit"], 2);

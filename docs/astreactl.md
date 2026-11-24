@@ -12,6 +12,8 @@ astreactl version
 astreactl status
 astreactl doctor
 astreactl performance
+astreactl presentation trace start ABSOLUTE_PATH
+astreactl presentation trace stop
 astreactl outputs
 astreactl windows
 astreactl activewindow
@@ -44,6 +46,17 @@ astreactl wallpaper get|list|reset|default
 
 `astreactl --version` reports the client build. `astreactl version` queries the
 running compositor.
+
+`presentation trace start` records presentation events as JSONL with monotonic
+timestamps. `presentation trace stop` flushes the capture. Use
+`output_id`, `target_clock_generation`, and `target_sequence` to compare a
+`target_rejected` event with later presentation decisions. Rejected targets can
+precede transaction creation. Use `transaction_id` to join
+`render_started`, `render_completed`, `frame_timing`, and
+`gpu_buffer_release`. Render completion marks when the compositor observes
+the rendered frame. Fence timestamps record GPU completion where available.
+`gpu_buffer_release` records completion of a composited DMA-BUF lease in the
+reactor. Client receipt is outside the capture.
 
 `window decoration-policy` changes the explicit compositor policy for one
 window ID returned by `astreactl windows`. Use `server` to force server-side

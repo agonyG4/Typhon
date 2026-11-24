@@ -3905,10 +3905,12 @@ impl NativeRuntime {
                     let post_record_prediction = render_journal.prediction(target.refresh_interval);
                     self.presentation_trace
                         .push(PresentationTransactionEvent::FrameTiming {
+                            output_id: self.head.output_id,
                             transaction_id: frame.transaction_id,
                             timestamp_ns: presented_at_ns,
                             frame_id: frame.frame_id,
                             composite_started_ns: frame.composite_started_at.get(),
+                            rendered_at_ns: frame.rendered_at.get(),
                             fence_signal_ns: frame.fence_signal.map(|(at, _)| at.get()),
                             fence_exact: matches!(
                                 frame.fence_signal,
@@ -3916,6 +3918,7 @@ impl NativeRuntime {
                             ),
                             worker_queued_ns: frame.worker_queued_at.map(|at| at.get()),
                             target_sequence: target.sequence,
+                            target_clock_generation: target.clock_generation,
                             actual_sequence: actual_logical_sequence,
                             target_presentation_ns: target.presentation_time.get(),
                             render_start_deadline_ns: target.render_start_deadline.get(),

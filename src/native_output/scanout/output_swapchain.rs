@@ -1927,6 +1927,14 @@ impl AtomicOutputSwapchain {
         self.ready.as_ref().map(Into::into)
     }
 
+    pub(crate) fn ready_render_timestamps(
+        &self,
+    ) -> Option<(MonotonicTimestampNs, MonotonicTimestampNs)> {
+        self.ready
+            .as_ref()
+            .map(|frame| (frame.composite_started_at, frame.rendered_at))
+    }
+
     pub(crate) fn ready_presentation_timing(&self) -> Option<KmsPresentationTiming> {
         self.ready.as_ref().map(|frame| frame.presentation_timing)
     }

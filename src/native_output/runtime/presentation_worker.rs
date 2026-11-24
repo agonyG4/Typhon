@@ -253,6 +253,23 @@ pub(super) fn settle_atomic_rendered_outcome(
         .into());
     }
     context.frame_pacing.note_render_ready();
+    if context.presentation_trace.enabled()
+        && let Ok(swapchain) = context.explicit.swapchain()
+        && let Some((started_at, rendered_at)) = swapchain.ready_render_timestamps()
+    {
+        context
+            .presentation_trace
+            .push(PresentationTransactionEvent::RenderStarted {
+                transaction_id,
+                timestamp_ns: started_at.get(),
+            });
+        context
+            .presentation_trace
+            .push(PresentationTransactionEvent::RenderCompleted {
+                transaction_id,
+                timestamp_ns: rendered_at.get(),
+            });
+    }
     if let Some(advanced_intervals) = deferred_o1_binding_advanced_intervals {
         context
             .frame_pacing

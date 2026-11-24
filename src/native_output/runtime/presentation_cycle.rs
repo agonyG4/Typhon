@@ -42,6 +42,7 @@ use super::presentation_transactions::{
 use super::presentation_worker::*;
 use super::*;
 use crate::native_output::kms_worker::{KmsCommitWorkerTransport, KmsTestOnlyPolicy};
+use crate::native_output::presentation::trace::PresentationTargetRejection;
 use oblivion_one::compositor::FrameCallbackAdmission;
 use oblivion_one::native::buffering::O1AdmissionObservation;
 use oblivion_one::native::kms::KmsBackendKind;
@@ -773,6 +774,8 @@ impl NativeRuntime {
             prepare_presentation_target(*scheduled_presentation_target);
         #[rustfmt::skip] let (render_generation, _scene_generation, scene_changed, pending_frame_work) = refreshed_published_state(server, *last_rendered_scene_generation);
         let pending_interactive_visual_work = server.has_pending_interactive_visual_work();
+        let previously_scheduled = *scheduled_presentation_target;
+        let abandoned_before = presentation_deadline.pre_render_abandoned();
         *scheduled_presentation_target = plan_visual_target_for_budget(
             presentation_deadline,
             render_ahead_allowed,
@@ -784,6 +787,17 @@ impl NativeRuntime {
             *triple_buffer_policy == AdaptiveTripleBufferPolicy::Force,
             *scheduled_presentation_target,
         );
+        if presentation_trace.enabled()
+            && presentation_deadline.pre_render_abandoned() != abandoned_before
+            && let Some(target) = previously_scheduled
+        {
+            presentation_trace.record_target_rejected(
+                *output_id,
+                scheduler_now.get(),
+                target,
+                PresentationTargetRejection::SupersededByPendingFrame,
+            );
+        }
         // A client-led resize commit lands by the last start that makes the
         // refresh; the lead timer aims its configures there.
         let render_latch_margin_ns =
@@ -1355,7 +1369,15 @@ impl NativeRuntime {
                     prediction.kms_dispatch_budget_ns,
                 ) {
                     Ok(window) => Some(window),
-                    Err(_) => {
+                    Err(error) => {
+                        if presentation_trace.enabled() {
+                            presentation_trace.record_target_rejected(
+                                *output_id,
+                                scheduler_now.get(),
+                                target,
+                                PresentationTargetRejection::ReadySubmitWindow(error),
+                            );
+                        }
                         presentation_timing.record_unreachable_target();
                         None
                     }
@@ -1497,7 +1519,15 @@ impl NativeRuntime {
                     prediction.kms_dispatch_budget_ns,
                 ) {
                     Ok(window) => window,
-                    Err(_) => {
+                    Err(error) => {
+                        if presentation_trace.enabled() {
+                            presentation_trace.record_target_rejected(
+                                *output_id,
+                                scheduler_now.get(),
+                                frame_target,
+                                PresentationTargetRejection::RenderSubmitWindow(error),
+                            );
+                        }
                         presentation_timing.record_unreachable_target();
                         presentation_deadline.clear_scheduled_target();
                         frame_pacing.cancel_unsubmitted_render();
@@ -1972,7 +2002,17 @@ impl NativeRuntime {
                                         prediction.kms_dispatch_budget_ns,
                                     ) {
                                         Ok(window) => window,
-                                        Err(_) => {
+                                        Err(error) => {
+                                            if presentation_trace.enabled() {
+                                                presentation_trace.record_target_rejected(
+                                                    *output_id,
+                                                    scheduler_now.get(),
+                                                    frame_target,
+                                                    PresentationTargetRejection::RenderSubmitWindow(
+                                                        error,
+                                                    ),
+                                                );
+                                            }
                                             presentation_timing.record_unreachable_target();
                                             presentation_deadline.clear_scheduled_target();
                                             frame_pacing.cancel_unsubmitted_render();
