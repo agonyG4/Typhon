@@ -96,6 +96,7 @@ fn render_retained_test_frame(
             graph,
             &demand,
             &mut selection,
+            false,
         );
         hits = harness
             .renderer
@@ -556,14 +557,21 @@ fn window_blur_stays_retained_beside_a_shared_shell_backdrop() {
         panic!("the exact fallback is an effect graph");
     };
 
-    let candidates = effects::retained_output_candidates(&shared)
-        .into_iter()
-        .map(|candidate| candidate.instance.get())
-        .collect::<Vec<_>>();
+    let candidates = |shared_backdrop_unchanged| {
+        effects::retained_output_candidates(&shared, shared_backdrop_unchanged)
+            .into_iter()
+            .map(|candidate| (candidate.instance.get(), candidate.shared_consumer))
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        candidates,
-        vec![1],
-        "only the window blur is a retained candidate"
+        candidates(false),
+        vec![(1, false)],
+        "only the window blur is a retained candidate while the shared backdrop may change"
+    );
+    assert_eq!(
+        candidates(true),
+        vec![(1, false), (2, true)],
+        "an unchanged shared backdrop makes its consumer a retained candidate"
     );
 
     let plan = effects::RetainedOutputPlan::empty_for_graph(&shared);

@@ -681,35 +681,7 @@ impl FramePipeline<'_> {
         framebuffer_origin: super::super::OutputFramebufferOrigin,
     ) -> RendererResult<PrecomputedBackdropPreparation> {
         let size = self.scene.current_size;
-        let (prefix_end, _) = composition_range_with_metadata(
-            &self.scene.commands,
-            &self.scene.capture_layers,
-            &self.scene.capture_visual_groups,
-            plan.baseline_anchor,
-            plan.baseline_visual_group,
-            plan.baseline_anchor_scope,
-        );
-        // The shared backdrop is reusable only when every replayed command is comparable
-        // through the causal snapshot and the snapshot matches the current output.
-        let cache_key = self
-            .scene
-            .current_checkpoint_scene_causal_snapshot
-            .as_ref()
-            .and_then(|snapshot| {
-                (snapshot.output_size == size
-                    && prefix_end <= snapshot.commands.len()
-                    && snapshot.commands[..prefix_end]
-                        .iter()
-                        .all(|command| command.pixel_source.is_some()))
-                .then(|| {
-                    PrecomputedBackdropCacheKey::new(
-                        size,
-                        plan.blur,
-                        plan.working_space,
-                        snapshot.commands[..prefix_end].to_vec(),
-                    )
-                })
-            });
+        let cache_key = precomputed_backdrop_cache_key(self.scene, plan);
         let cached = match &cache_key {
             Some(key) => self.effects.effect_resources.take_precomputed_backdrop(key),
             None => {
@@ -1147,6 +1119,70 @@ impl FramePipeline<'_> {
 enum SharedPreparationOutcome<T> {
     Ready(T),
     Failed,
+}
+
+/// The cache key of the shared backdrop `plan` replays this frame. The
+/// shared backdrop is reusable only when every replayed command is comparable
+/// through the causal snapshot and the snapshot matches the current output.
+pub(in crate::egl_renderer) fn precomputed_backdrop_cache_key(
+    scene: &super::super::scene_state::SceneRenderState,
+    plan: &CompiledPrecomputedBackdropPlan,
+) -> Option<PrecomputedBackdropCacheKey> {
+    let size = scene.current_size;
+    let (prefix_end, _) = composition_range_with_metadata(
+        &scene.commands,
+        &scene.capture_layers,
+        &scene.capture_visual_groups,
+        plan.baseline_anchor,
+        plan.baseline_visual_group,
+        plan.baseline_anchor_scope,
+    );
+    scene
+        .current_checkpoint_scene_causal_snapshot
+        .as_ref()
+        .and_then(|snapshot| {
+            (snapshot.output_size == size
+                && prefix_end <= snapshot.commands.len()
+                && snapshot.commands[..prefix_end]
+                    .iter()
+                    .all(|command| command.pixel_source.is_some()))
+            .then(|| {
+                PrecomputedBackdropCacheKey::new(
+                    size,
+                    plan.blur,
+                    plan.working_space,
+                    snapshot.commands[..prefix_end].to_vec(),
+                )
+            })
+        })
+}
+
+/// Whether the stored shared backdrop holds exactly what `plan` would replay
+/// this frame: the execution will take it as a cache hit, so its pixels are
+/// those of the frame that stored it. Compares without building the key.
+pub(in crate::egl_renderer) fn stored_precomputed_backdrop_current(
+    scene: &super::super::scene_state::SceneRenderState,
+    resources: &super::super::effects::EffectGlResourceCache,
+    plan: &CompiledPrecomputedBackdropPlan,
+) -> bool {
+    let (Some(stored), Some(snapshot)) = (
+        resources.stored_precomputed_backdrop_key(),
+        scene.current_checkpoint_scene_causal_snapshot.as_ref(),
+    ) else {
+        return false;
+    };
+    let (prefix_end, _) = composition_range_with_metadata(
+        &scene.commands,
+        &scene.capture_layers,
+        &scene.capture_visual_groups,
+        plan.baseline_anchor,
+        plan.baseline_visual_group,
+        plan.baseline_anchor_scope,
+    );
+    snapshot.output_size == scene.current_size
+        && prefix_end <= snapshot.commands.len()
+        && stored.matches_blur(plan.blur, plan.working_space)
+        && stored.matches_prefix(scene.current_size, &snapshot.commands[..prefix_end])
 }
 
 fn dispatch_shared_preparation<T, R>(

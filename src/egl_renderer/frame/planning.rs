@@ -1275,14 +1275,25 @@ impl FramePipeline<'_> {
         let effect_selection = match (&planned.execution_plan, &planned.effect_execution_demand) {
             (FrameExecutionPlan::EffectGraph(graph), Some(demand)) => {
                 let mut selection = super::super::effects::select_effect_execution(graph, demand);
-                // Consumers of a shared backdrop sample it, so they are never
-                // retained candidates; every other blur of the graph still is.
+                // Consumers of a shared backdrop sample it, so they are
+                // retained candidates only while it is the cached texture of
+                // the previous frame (their pre-composite pixels are then
+                // unchanged too).
+                let shared_backdrop_unchanged =
+                    planned.precomputed_backdrop.as_ref().is_some_and(|plan| {
+                        super::execute::stored_precomputed_backdrop_current(
+                            self.scene,
+                            &self.effects.effect_resources,
+                            plan,
+                        )
+                    });
                 super::super::effects::plan_retained_effect_outputs(
                     self.scene,
                     self.effects,
                     graph,
                     demand,
                     &mut selection,
+                    shared_backdrop_unchanged,
                 );
                 debug_assert_eq!(
                     self.scene.capture_metadata_generation,

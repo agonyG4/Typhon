@@ -29,6 +29,8 @@ pub(crate) struct RetainedOutputCandidate {
     pub(crate) hit: bool,
     /// A current retained texture exists; misses render into it.
     pub(crate) reuse_texture: bool,
+    /// Samples the shared backdrop; unchanged while that texture is.
+    pub(crate) shared_consumer: bool,
 }
 
 /// Retained output decisions for one frame graph, made while planning and
@@ -70,8 +72,15 @@ impl RetainedOutputPlan {
 
 /// Instances whose output is a closed chain from one scene capture to one
 /// Composite that samples a single intermediate texture of the instance.
+///
+/// With `shared_backdrop_unchanged`, consumers of the shared backdrop are
+/// candidates too: their chain starts from the precomputed backdrop instead
+/// of a capture, and while that texture is the cached one of the previous
+/// frame their intermediate pixels depend only on the instance itself, which
+/// the retained identity (semantic signature and texture domain) covers.
 pub(crate) fn retained_output_candidates(
     graph: &CompiledFrameGraph,
+    shared_backdrop_unchanged: bool,
 ) -> Vec<RetainedOutputCandidate> {
     let mut candidates = Vec::new();
     for instance in &graph.instances {
@@ -84,7 +93,21 @@ pub(crate) fn retained_output_candidates(
             .filter(|pass| pass.instance == instance.id)
             .collect::<Vec<_>>();
         let count = |kind| passes.iter().filter(|pass| pass.kind == kind).count();
-        if count(RenderPassKind::SceneCapture) != 1
+        let reads_source = |source: GraphTextureSource| {
+            passes.iter().any(|pass| {
+                pass.inputs.iter().any(|input| {
+                    graph
+                        .textures
+                        .iter()
+                        .find(|texture| texture.id == *input)
+                        .is_some_and(|texture| texture.source == source)
+                })
+            })
+        };
+        let shared_consumer = shared_backdrop_unchanged
+            && count(RenderPassKind::SceneCapture) == 0
+            && reads_source(GraphTextureSource::PrecomputedBackdrop);
+        if (count(RenderPassKind::SceneCapture) != 1 && !shared_consumer)
             || count(RenderPassKind::SurfaceCapture) != 0
             || count(RenderPassKind::Composite) != 1
             || count(RenderPassKind::OutputPostProcess) != 0
@@ -97,13 +120,10 @@ pub(crate) fn retained_output_candidates(
                     .textures
                     .iter()
                     .find(|texture| texture.id == *input)
-                    .is_none_or(|texture| {
-                        matches!(
-                            texture.source,
-                            GraphTextureSource::Output
-                                | GraphTextureSource::PrecomputedBackdrop
-                                | GraphTextureSource::CapturedTarget
-                        )
+                    .is_none_or(|texture| match texture.source {
+                        GraphTextureSource::PrecomputedBackdrop => !shared_consumer,
+                        GraphTextureSource::Output | GraphTextureSource::CapturedTarget => true,
+                        _ => false,
                     })
             })
         });
@@ -136,6 +156,7 @@ pub(crate) fn retained_output_candidates(
             identity: RetainedEffectOutputIdentity::new(instance.semantic_signature, input_plan),
             hit: false,
             reuse_texture: false,
+            shared_consumer,
         });
     }
     candidates
@@ -174,6 +195,7 @@ pub(crate) fn plan_retained_effect_outputs(
     graph: &CompiledFrameGraph,
     demand: &EffectExecutionDemand,
     selection: &mut EffectExecutionSelection,
+    shared_backdrop_unchanged: bool,
 ) {
     runtime.retained_output_plan = None;
     if RETAINED_DISABLED.load(Relaxed) {
@@ -184,12 +206,18 @@ pub(crate) fn plan_retained_effect_outputs(
         return;
     }
     let stability = checkpoint_causal_stability_plan_for_owners(scene, runtime, graph);
-    let mut candidates = retained_output_candidates(graph);
+    let mut candidates = retained_output_candidates(graph, shared_backdrop_unchanged);
+    let shared_consumers = candidates
+        .iter()
+        .filter(|candidate| candidate.shared_consumer)
+        .map(|candidate| candidate.instance)
+        .collect::<Vec<_>>();
     let unchanged = |instance: EffectInstanceId| {
-        stability
-            .instances
-            .get(&instance)
-            .is_some_and(|stability| stability.output_unchanged)
+        shared_consumers.contains(&instance)
+            || stability
+                .instances
+                .get(&instance)
+                .is_some_and(|stability| stability.output_unchanged)
     };
     let damaged = |instance: EffectInstanceId| stability.backdrop_damage.contains_key(&instance);
     runtime
