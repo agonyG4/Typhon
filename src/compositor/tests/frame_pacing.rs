@@ -270,6 +270,47 @@ fn fifo_wait_is_ordered_and_hidden_surface_forward_progress_is_finite() {
 }
 
 #[test]
+fn fifo_client_queue_deeper_than_eight_commits_is_not_resource_exhaustion() {
+    // NVIDIA's Vulkan WSI emits two FIFO commits per frame (buffer +
+    // set_barrier, then an empty wait_barrier). After a swapchain recreate the
+    // old swapchain's frames are still queued when the new ones arrive, so a
+    // legitimate client exceeds eight pending trees for one root. FIFO
+    // commits cannot be coalesced; the client must not be disconnected.
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind_native_base(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+    let (connection, _globals, queue, compositor, fifo_manager, _timing_manager) =
+        qualified_connection(&socket_path).unwrap();
+    let qh = queue.handle();
+    let surface = compositor.create_surface(&qh, ());
+    let fifo = fifo_manager.get_fifo(&surface, &qh, ());
+    connection.roundtrip().unwrap();
+
+    fifo.set_barrier();
+    surface.commit();
+    for _ in 0..12 {
+        fifo.set_barrier();
+        fifo.wait_barrier();
+        surface.commit();
+        fifo.wait_barrier();
+        surface.commit();
+    }
+    connection
+        .roundtrip()
+        .expect("a deep FIFO queue must not disconnect the client");
+
+    let server = stop_controllable_test_server(commands, server_thread);
+    assert_eq!(
+        server
+            .surface_pacing_metrics()
+            .queue_admission_resource_exhaustion,
+        0
+    );
+    assert!(server.state.surface_transactions.pending_tree_count() > 8);
+}
+
+#[test]
 fn timestamp_is_one_shot_surface_state() {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind_native_base(&socket_name).unwrap();

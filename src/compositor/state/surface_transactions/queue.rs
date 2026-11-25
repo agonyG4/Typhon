@@ -3,7 +3,14 @@ use super::*;
 use crate::compositor::explicit_sync::{AcquireCommitId, PendingAcquireState};
 use crate::compositor::subsurface::{ContentUpdateRef, PointerConstraintHintCommit};
 
-pub(in crate::compositor) const MAX_SURFACE_TREE_TRANSACTIONS_PER_ROOT: usize = 8;
+/// Upper bound on pending surface-tree transactions for one root before the
+/// client is treated as exhausting resources. FIFO-paced commits cannot be
+/// coalesced, and NVIDIA's Vulkan WSI emits two per frame (buffer +
+/// set_barrier, then an empty wait_barrier); across a swapchain recreate the
+/// old and new swapchains' frames are queued together. Eight killed vkcube on
+/// its first configure. Buffer-bearing commits stay bounded by the client's
+/// own buffer pool; this only caps runaway empty commits.
+pub(in crate::compositor) const MAX_SURFACE_TREE_TRANSACTIONS_PER_ROOT: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::compositor) struct SurfaceTreeProgressAcquireReplacement {

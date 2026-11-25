@@ -1324,7 +1324,7 @@ mod tests {
             0,
         )
         .unwrap();
-        for index in 0..8 {
+        for index in 0..MAX_SURFACE_TREE_TRANSACTIONS_PER_ROOT as u32 {
             let mut commit = empty_cached_subsurface_commit();
             commit.pacing.commit_timing = Some(requested);
             state
@@ -1347,7 +1347,10 @@ mod tests {
             Vec::new(),
         );
 
-        assert_eq!(state.surface_transactions.pending_tree_count(), 8);
+        assert_eq!(
+            state.surface_transactions.pending_tree_count(),
+            MAX_SURFACE_TREE_TRANSACTIONS_PER_ROOT
+        );
         assert_eq!(state.take_client_resource_exhaustions().len(), 1);
         assert_eq!(
             state
@@ -1370,7 +1373,7 @@ mod tests {
             state.test_create_unmapped_surface_resource_at_version(&client, &display_handle, 1);
         let surface_id = crate::compositor::compositor_surface_id(&surface);
         state.surface_presentation_generations.insert(surface_id, 1);
-        for index in 0..8 {
+        for index in 0..MAX_SURFACE_TREE_TRANSACTIONS_PER_ROOT as u32 {
             state
                 .surface_transactions
                 .push_pending_tree(PendingSurfaceTreeTransaction {
