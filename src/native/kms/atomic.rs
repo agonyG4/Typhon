@@ -536,6 +536,22 @@ impl AtomicRequest {
         )
     }
 
+    /// Clears `FB_DAMAGE_CLIPS` on a plane whose whole state this request
+    /// sets. The kernel keeps the blob across commits, so one left by the
+    /// previous DRM master (another compositor before a VT switch) would
+    /// otherwise limit what the driver updates. KWin does the same
+    /// (`d04cc48dd`).
+    pub fn clear_plane_damage_clips(
+        &mut self,
+        plane: PlaneId,
+        plane_props: &AtomicPlaneProperties,
+    ) -> Result<(), AtomicKmsError> {
+        match plane_props.damage_clips {
+            Some(property) => self.set_plane(plane, property, 0),
+            None => Ok(()),
+        }
+    }
+
     pub fn set_cursor_plane(
         &mut self,
         object: PlaneId,
@@ -584,6 +600,9 @@ impl AtomicRequest {
         self.set_overlay_plane(plane, props.crtc_y, geometry.crtc_y)?;
         self.set_overlay_plane(plane, props.crtc_w, geometry.crtc_w)?;
         self.set_overlay_plane(plane, props.crtc_h, geometry.crtc_h)?;
+        if let Some(damage_clips) = props.damage_clips {
+            self.set_overlay_plane(plane, damage_clips, 0)?;
+        }
         if let Some(rotation) = props.rotation {
             self.set_overlay_plane(plane, rotation, u64::from(drm_sys::DRM_MODE_ROTATE_0))?;
         }
@@ -692,6 +711,7 @@ impl AtomicRequest {
         request.set_plane(plane, plane_props.crtc_y, geometry.crtc_y)?;
         request.set_plane(plane, plane_props.crtc_w, geometry.crtc_w)?;
         request.set_plane(plane, plane_props.crtc_h, geometry.crtc_h)?;
+        request.clear_plane_damage_clips(plane, plane_props)?;
         Ok(request)
     }
 
@@ -782,6 +802,7 @@ impl AtomicRequest {
         request.set_plane(pipeline.plane, pipeline.plane_props.crtc_y, geometry.crtc_y)?;
         request.set_plane(pipeline.plane, pipeline.plane_props.crtc_w, geometry.crtc_w)?;
         request.set_plane(pipeline.plane, pipeline.plane_props.crtc_h, geometry.crtc_h)?;
+        request.clear_plane_damage_clips(pipeline.plane, &pipeline.plane_props)?;
         if let Some(rotation) = pipeline.plane_props.rotation {
             request.set_plane(
                 pipeline.plane,

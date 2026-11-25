@@ -1320,6 +1320,33 @@ fn initial_request_contains_exact_connector_crtc_and_primary_plane_state() {
 }
 
 #[test]
+fn full_plane_requests_clear_a_damage_clips_blob_left_by_a_previous_master() {
+    let (connector, crtc, plane, connector_props, crtc_props, mut plane_props) = ids();
+    plane_props.damage_clips = Some(PlanePropertyId(PropertyId::new(77).unwrap()));
+    let request = AtomicRequest::initial_modeset(
+        connector,
+        crtc,
+        plane,
+        &connector_props,
+        &crtc_props,
+        &plane_props,
+        BlobId::new(90).unwrap(),
+        FramebufferId::new(80).unwrap(),
+        AtomicPlaneGeometry::fullscreen(1920, 1080).unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(request.assignment_count(), 15);
+    let serialized = request.serialize();
+    let index = serialized
+        .properties
+        .iter()
+        .position(|property| *property == 77)
+        .expect("FB_DAMAGE_CLIPS is written");
+    assert_eq!(serialized.values[index], 0);
+}
+
+#[test]
 fn flip_request_changes_only_primary_fb_and_preserves_token_and_flags() {
     let (_, _, plane, _, _, plane_props) = ids();
     let request =
