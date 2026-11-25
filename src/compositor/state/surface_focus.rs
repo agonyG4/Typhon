@@ -77,12 +77,10 @@ impl CompositorState {
             return;
         }
         let desktop_window_changed = old_window_id != new_window_id;
-        let fullscreen_owner = self
-            .fullscreen_presentation
+        let old_foreground_app = old_surface_id
             .filter(|_| desktop_window_changed)
-            .map(|owner| owner.owner_root_surface_id);
-        let old_foreground_app =
-            fullscreen_owner.and_then(|owner| self.focused_application_over_fullscreen(owner));
+            .and_then(|root| self.fullscreen_owner_for_scene_root(root))
+            .and_then(|owner| self.focused_application_over_fullscreen(owner));
         let changed = !self
             .focused_surface
             .as_ref()
@@ -129,9 +127,12 @@ impl CompositorState {
                 self.mark_astrea_toplevel_dirty(window_id);
             }
         }
-        if fullscreen_owner.is_some_and(|owner| {
-            self.focused_application_over_fullscreen(owner) != old_foreground_app
-        }) {
+        if desktop_window_changed
+            && self
+                .fullscreen_owner_for_scene_root(new_surface_id)
+                .and_then(|owner| self.focused_application_over_fullscreen(owner))
+                != old_foreground_app
+        {
             self.restack_for_window_raise_change();
         }
         self.ensure_keyboard_focus(&surface);

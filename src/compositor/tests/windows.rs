@@ -1040,6 +1040,63 @@ fn special_workspace_visibility_controls_fullscreen_composition() {
 }
 
 #[test]
+fn fullscreen_hides_top_shell_in_each_workspace() {
+    let socket_name = unique_socket_name();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let mut animations = server.state.animation_control.configuration().clone();
+    animations.overrides.insert(
+        crate::animation_control::AnimationSlot::WorkspaceSwitch,
+        crate::animation_control::AnimationEffect::None,
+    );
+    server
+        .state
+        .set_animation_configuration(animations)
+        .unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+    let (_panel_connection, _panel_queue, _panel_surface, _panel) =
+        map_exclusive_top_panel(&socket_path);
+    let panel = capture_renderable_surface_snapshot(&commands)[0].surface_id;
+    let enter_fullscreen = || {
+        create_buffered_toplevel_then_shortcut_fullscreen_with_committed_geometry(
+            &socket_path,
+            &commands,
+        )
+        .unwrap();
+        let focused = capture_focused_surface_id(&commands).unwrap();
+        assert_ne!(focused, panel);
+        focused
+    };
+    let switch = |workspace| {
+        commands
+            .send(ServerCommand::ActivateWorkspace { workspace })
+            .unwrap();
+        commands
+            .send(ServerCommand::PublishTestPresentationAt {
+                frame_id: 1,
+                at: AnimationTime::from_nanos(u64::MAX),
+            })
+            .unwrap();
+        wait_for_server_commands(&commands);
+    };
+    let first_workspace = 1;
+    let second_workspace = 2;
+    let first = enter_fullscreen();
+    switch(second_workspace);
+    let second = enter_fullscreen();
+    for (workspace, owner) in [(first_workspace, first), (second_workspace, second)] {
+        switch(workspace);
+        let metrics = capture_fullscreen_render_plan_metrics(&commands);
+        assert_eq!(metrics.owner_root_surface_id, Some(owner));
+        assert!(metrics.fullscreen_composition_active, "{metrics:?}");
+        let visible = capture_native_frame_surface_ids(&commands);
+        assert!(visible.contains(&owner));
+        assert!(!visible.contains(&panel));
+    }
+    let _server = stop_controllable_test_server(commands, server_thread);
+}
+
+#[test]
 fn fullscreen_presentation_ignores_restacked_application_and_top_shell() {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind(&socket_name).unwrap();

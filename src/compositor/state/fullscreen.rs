@@ -77,13 +77,53 @@ impl CanonicalPresentationScene<'_> {
 }
 
 impl CompositorState {
+    /// The most recent fullscreen window in the scene being presented.
+    pub(in crate::compositor) fn fullscreen_presentation_owner(&self) -> Option<u32> {
+        let workspace = self
+            .presenting_output
+            .or(self.native_output_id)
+            .and_then(|output| self.workspace_manager.output_workspace(output))
+            .unwrap_or_else(|| self.active_workspace());
+        self.fullscreen_owner_for_workspace(workspace, true)
+    }
+
+    pub(in crate::compositor) fn fullscreen_owner_for_scene_root(&self, root: u32) -> Option<u32> {
+        if let Some(workspace) = self.regular_workspace_for_presentation_owner(root) {
+            return self.fullscreen_owner_for_workspace(workspace, false);
+        }
+        self.fullscreen_presentation_owner()
+    }
+
+    fn fullscreen_owner_for_workspace(
+        &self,
+        workspace: crate::wm::WorkspaceId,
+        include_special: bool,
+    ) -> Option<u32> {
+        self.fullscreen_presentation_roots
+            .iter()
+            .rev()
+            .copied()
+            .find(|&root| {
+                self.surface_is_visible_in_active_scene(root)
+                    && match self.regular_workspace_for_presentation_owner(root) {
+                        Some(location) => location == workspace,
+                        None => {
+                            include_special
+                                || self
+                                    .special_workspace_for_presentation_owner(root)
+                                    .is_none()
+                        }
+                    }
+            })
+    }
+
     pub(in crate::compositor) fn fullscreen_tree_presentation_metadata(
         &self,
     ) -> Option<SurfacePresentationMetadata> {
-        let owner = self.fullscreen_presentation?;
+        let owner = self.fullscreen_presentation_owner()?;
         let mut metadata = SurfacePresentationMetadata::default();
         for surface in self.active_scene_surfaces() {
-            if self.root_surface_id_for_surface(surface.surface_id) != owner.owner_root_surface_id {
+            if self.root_surface_id_for_surface(surface.surface_id) != owner {
                 continue;
             }
             let Some(surface_metadata) = self
@@ -98,7 +138,7 @@ impl CompositorState {
                 metadata.hint = surface_metadata.hint;
             }
             metadata.content_type = select_fullscreen_root_content_type(
-                owner.owner_root_surface_id,
+                owner,
                 surface.surface_id,
                 surface_metadata.content_type,
                 metadata.content_type,
@@ -218,26 +258,22 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn set_fullscreen_presentation_owner(&mut self, surface_id: u32) {
-        let event = if self
-            .fullscreen_presentation
-            .is_some_and(|owner| owner.owner_root_surface_id == surface_id)
-        {
-            "fullscreen_owner_refreshed"
-        } else {
-            "fullscreen_owner_set"
-        };
-        let next_owner = FullscreenPresentationState {
-            owner_root_surface_id: surface_id,
-            output_width: self.output_size.width,
-            output_height: self.output_size.height,
-        };
-        let changed = self.fullscreen_presentation != Some(next_owner);
-        self.fullscreen_presentation = Some(next_owner);
+        let changed = self.fullscreen_presentation_roots.last().copied() != Some(surface_id);
+        if changed {
+            self.fullscreen_presentation_roots
+                .retain(|&root| root != surface_id);
+            self.fullscreen_presentation_roots.push(surface_id);
+        }
         self.refresh_presentation_feedback_eligibility();
         if changed && self.surface_tree_generation.is_none() {
             self.refresh_effect_scene_summary();
         }
         if crate::compositor::fullscreen::fullscreen_trace_enabled() {
+            let event = if changed {
+                "fullscreen_owner_set"
+            } else {
+                "fullscreen_owner_refreshed"
+            };
             eprintln!(
                 "oblivion-one fullscreen: event={event} root_surface_id={surface_id} reason=authoritative_mode_state"
             );
@@ -245,11 +281,10 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn clear_fullscreen_presentation_owner(&mut self, surface_id: u32) {
-        if self
-            .fullscreen_presentation
-            .is_some_and(|owner| owner.owner_root_surface_id == surface_id)
-        {
-            self.fullscreen_presentation = None;
+        let previous_len = self.fullscreen_presentation_roots.len();
+        self.fullscreen_presentation_roots
+            .retain(|&root| root != surface_id);
+        if self.fullscreen_presentation_roots.len() != previous_len {
             self.refresh_presentation_feedback_eligibility();
             if self.surface_tree_generation.is_none() {
                 self.refresh_effect_scene_summary();
@@ -263,18 +298,15 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn refresh_fullscreen_presentation_owner(&mut self, surface_id: u32) {
-        if self
-            .fullscreen_presentation
-            .is_some_and(|owner| owner.owner_root_surface_id == surface_id)
-        {
-            self.set_fullscreen_presentation_owner(surface_id);
+        if self.fullscreen_presentation_roots.contains(&surface_id) {
+            self.refresh_presentation_feedback_eligibility();
         }
     }
 
     pub(in crate::compositor) fn fullscreen_presentation_eligibility(
         &self,
     ) -> FullscreenPresentationEligibility {
-        let Some(owner) = self.fullscreen_presentation else {
+        let Some(owner_root_surface_id) = self.fullscreen_presentation_owner() else {
             return FullscreenPresentationEligibility {
                 owner: None,
                 eligible: false,
@@ -284,6 +316,13 @@ impl CompositorState {
                 overlays_visible: false,
                 software_cursor_visible: false,
             };
+        };
+        let bounds =
+            self.window_geometry_for_surface_mode(owner_root_surface_id, ToplevelMode::Fullscreen);
+        let owner = FullscreenPresentationState {
+            owner_root_surface_id,
+            output_width: bounds.width,
+            output_height: bounds.height,
         };
         let owner_has_toplevel = self
             .toplevel_surfaces
@@ -330,11 +369,9 @@ impl CompositorState {
         let geometry = self
             .current_visual_root_window_geometry(owner.owner_root_surface_id)
             .unwrap_or_else(|| self.fullscreen_window_geometry());
-        let exactly_covers_output = geometry.width == self.output_size.width
-            && geometry.height == self.output_size.height
-            && geometry.placement.root_mode == RootPlacementMode::Absolute
-            && geometry.placement.local_x == 0
-            && geometry.placement.local_y == 0;
+        let exactly_covers_output = geometry.width == bounds.width
+            && geometry.height == bounds.height
+            && geometry.placement == bounds.placement;
         let overlays_visible = self.visible_fullscreen_overlay_count() > 0
             || self
                 .focused_application_over_fullscreen(owner.owner_root_surface_id)

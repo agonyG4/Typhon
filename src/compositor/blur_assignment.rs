@@ -464,8 +464,8 @@ impl super::CompositorState {
         let opaque = surface.opaque_region();
         let full_opaque = matches!(opaque, SurfaceOpaqueRegion::Full);
         let fullscreen = self
-            .fullscreen_presentation
-            .is_some_and(|state| state.owner_root_surface_id == root_surface_id);
+            .fullscreen_presentation_roots
+            .contains(&root_surface_id);
         let client_request_committed = !surface_data.committed_background_effect().ops().is_empty();
         let raw_surface_candidate =
             EffectRect::new(origin.0, origin.1, surface.width, surface.height)

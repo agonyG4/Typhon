@@ -422,18 +422,18 @@ impl CompositorState {
         if self.mode_transition_raise_active(root_id) {
             return true;
         }
-        self.fullscreen_presentation.is_some_and(|owner| {
-            self.root_belongs_to_fullscreen_owner_family(owner.owner_root_surface_id, root_id)
-        })
+        self.fullscreen_owner_for_scene_root(root_id)
+            .is_some_and(|owner| self.root_belongs_to_fullscreen_owner_family(owner, root_id))
     }
 
     fn window_allowed_above_fullscreen_owner(&self, root_id: u32) -> bool {
-        self.fullscreen_presentation.is_some_and(|owner| {
-            matches!(
-                self.fullscreen_root_classification(owner.owner_root_surface_id, root_id),
-                FullscreenRootClassification::AllowedAboveFullscreen(_)
-            )
-        })
+        self.fullscreen_owner_for_scene_root(root_id)
+            .is_some_and(|owner| {
+                matches!(
+                    self.fullscreen_root_classification(owner, root_id),
+                    FullscreenRootClassification::AllowedAboveFullscreen(_)
+                )
+            })
     }
 
     /// A raise marker only counts while its root still has the geometry track

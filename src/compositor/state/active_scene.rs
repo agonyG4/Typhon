@@ -532,12 +532,7 @@ impl CompositorState {
             self.ensure_window_scene_nodes(window_id, root_surface_id);
             self.window_stacking.push(window_id);
         }
-        self.fullscreen_presentation =
-            fullscreen_owner.map(|owner_root_surface_id| FullscreenPresentationState {
-                owner_root_surface_id,
-                output_width: self.output_size.width,
-                output_height: self.output_size.height,
-            });
+        self.fullscreen_presentation_roots = fullscreen_owner.into_iter().collect();
         self.rebuild_active_scene_view();
     }
 

@@ -2828,10 +2828,9 @@ fn pre_map_fullscreen_snapshot_enters_fullscreen_on_admission() {
     );
 
     assert!(state.apply_initial_x11_state(snapshot.handle, snapshot.state, snapshot.geometry));
-    assert!(
-        state
-            .fullscreen_presentation
-            .is_some_and(|owner| owner.owner_root_surface_id == snapshot.surface_id)
+    assert_eq!(
+        state.fullscreen_presentation_owner(),
+        Some(snapshot.surface_id)
     );
     assert!(
         !state

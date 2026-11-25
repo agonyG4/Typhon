@@ -394,6 +394,7 @@ impl CompositorState {
         if self.window_by_root_surface.get(&window.root_surface_id) == Some(&id) {
             self.window_by_root_surface.remove(&window.root_surface_id);
         }
+        self.clear_fullscreen_presentation_owner(window.root_surface_id);
         if let WindowBackend::X11(handle) = window.backend {
             self.window_by_x11_handle.remove(&handle);
         }
@@ -418,6 +419,7 @@ impl CompositorState {
         self.cancel_window_open_presentation_ownership(surface_id);
         self.detach_surface_from_window_scene(surface_id);
         self.window_by_root_surface.remove(&surface_id);
+        self.clear_fullscreen_presentation_owner(surface_id);
         if let Some(window) = self.window_mut(window_id) {
             window.x11_surface_id = None;
         }
@@ -468,7 +470,16 @@ impl CompositorState {
             .ok_or(X11SurfaceAttachmentError::UnknownWindow)?;
         window.root_surface_id = surface_id;
         window.x11_surface_id = Some(surface_id);
+        let fullscreen =
+            window.state.mode() == ToplevelMode::Fullscreen && !window.state.is_minimized();
         self.attach_surface_to_window_scene(surface_id, window_id);
+        if fullscreen {
+            if let Some(old_surface_id) = old_surface_id {
+                self.clear_fullscreen_presentation_owner(old_surface_id);
+            }
+            self.set_fullscreen_presentation_owner(surface_id);
+            self.restack_for_window_raise_change();
+        }
         self.mark_astrea_toplevel_structure_dirty();
         if let Some(placement) = replacement_placement {
             let active_visual_placement = self

@@ -653,7 +653,7 @@ impl crate::compositor::CompositorState {
         }
     }
 
-    fn special_workspace_for_presentation_owner(
+    pub(super) fn special_workspace_for_presentation_owner(
         &self,
         owner_root: u32,
     ) -> Option<SpecialWorkspaceId> {
