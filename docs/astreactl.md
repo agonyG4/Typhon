@@ -58,6 +58,13 @@ the rendered frame. Fence timestamps record GPU completion where available.
 `gpu_buffer_release` records completion of a composited DMA-BUF lease in the
 reactor. Client receipt is outside the capture.
 
+The same start also writes the surface pipeline trace to `PATH.surface.log`:
+one line per surface event (commit capture, acquire, FIFO barrier, commit
+timing, publication, buffer release) with `monotonic_ns`, so it joins the
+presentation JSONL by time. Stop ends both. This is the runtime form of
+`TYPHON_SURFACE_PIPELINE_TRACE=stream`, without a restart or session-log
+growth.
+
 `window decoration-policy` changes the explicit compositor policy for one
 window ID returned by `astreactl windows`. Use `server` to force server-side
 decoration or `client-preference` to restore the window's normal preference.

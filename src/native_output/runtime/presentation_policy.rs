@@ -401,6 +401,20 @@ impl NativeRuntime {
                     Ok(writer) => {
                         self.presentation_trace = trace;
                         self.presentation_trace_writer = Some(writer);
+                        // Surface-level records (commit, acquire, FIFO, commit
+                        // timing, release) go next to it, joinable by
+                        // monotonic_ns. A failure here keeps the presentation
+                        // capture and is reported in the session log.
+                        let mut surface_path = path.clone().into_os_string();
+                        surface_path.push(".surface.log");
+                        if let Err(error) = self
+                            .server
+                            .start_surface_pipeline_capture(std::path::Path::new(&surface_path))
+                        {
+                            eprintln!(
+                                "typhon: surface pipeline capture did not start: {error}"
+                            );
+                        }
                         Some(path)
                     }
                     Err(error) => {
@@ -419,6 +433,7 @@ impl NativeRuntime {
                 if let Some(mut writer) = self.presentation_trace_writer.take() {
                     writer.shutdown(&self.presentation_trace);
                 }
+                self.server.stop_surface_pipeline_capture();
                 self.presentation_trace = PresentationTransactionTraceRing::disabled(65_536);
                 None
             }

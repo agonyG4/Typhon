@@ -31,6 +31,34 @@ mod tests {
     }
 
     #[test]
+    fn runtime_capture_writes_lines_only_while_running_and_restores_disabled_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "typhon-surface-capture-{}-{}",
+            std::process::id(),
+            crate::native::event_loop::monotonic_now_ns().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("capture.surface.log");
+        let mut trace = SurfacePipelineTrace::new(false, 4);
+        assert!(!trace.enabled());
+        trace.start_capture(&path).unwrap();
+        assert!(trace.enabled());
+        assert!(trace.start_capture(&path).is_err(), "one capture at a time");
+        trace.record(SurfacePipelineRecord::commit_captured(7, SurfaceCommitSequence(11)));
+        trace.record(SurfacePipelineRecord::commit_captured(7, SurfaceCommitSequence(12)));
+        trace.stop_capture();
+        assert!(!trace.enabled(), "capture must not leave recording on");
+        assert_eq!(trace.len(), 0, "runtime capture keeps no ring");
+        trace.record(SurfacePipelineRecord::commit_captured(7, SurfaceCommitSequence(13)));
+        let written = std::fs::read_to_string(&path).unwrap();
+        let lines = written.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|line| line.contains(" monotonic_ns=")));
+        assert!(lines[1].contains("commit_sequence=12"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn enabled_trace_retains_the_first_event_before_the_ring_has_entries() {
         let mut trace = SurfacePipelineTrace::new(true, 4);
         assert!(trace.enabled());
@@ -445,6 +473,12 @@ pub(crate) struct SurfacePipelineTrace {
     /// live captures can be joined with client and KMS timelines. The bounded
     /// ring is still kept for the shutdown dump.
     stream: bool,
+    /// Whether the environment enabled the ring at startup. A runtime capture
+    /// enables recording only while it runs and restores this afterwards.
+    env_enabled: bool,
+    /// Live capture file started from the control socket together with the
+    /// presentation trace. Lines carry CLOCK_MONOTONIC like the stream mode.
+    capture: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 impl SurfacePipelineTrace {
@@ -453,6 +487,38 @@ impl SurfacePipelineTrace {
             records: enabled.then(|| VecDeque::with_capacity(capacity)),
             capacity,
             stream: false,
+            env_enabled: enabled,
+            capture: None,
+        }
+    }
+
+    /// Start writing every record to `path` until `stop_capture`. Recording
+    /// is enabled for the duration even when the environment left it off.
+    pub(crate) fn start_capture(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        if self.capture.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "surface pipeline capture already running",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        self.capture = Some(std::io::BufWriter::with_capacity(1 << 20, file));
+        if self.records.is_none() {
+            // The ring stays empty: runtime captures go to the file only.
+            self.records = Some(VecDeque::new());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stop_capture(&mut self) {
+        if let Some(mut capture) = self.capture.take() {
+            let _ = std::io::Write::flush(&mut capture);
+        }
+        if !self.env_enabled {
+            self.records = None;
         }
     }
 
@@ -465,16 +531,29 @@ impl SurfacePipelineTrace {
     }
 
     pub(crate) fn record(&mut self, record: SurfacePipelineRecord) {
+        if self.records.is_none() {
+            return;
+        }
+        if self.stream || self.capture.is_some() {
+            let monotonic_ns = crate::native::event_loop::monotonic_now_ns().ok();
+            let line = format_record(&record, monotonic_ns);
+            if self.stream {
+                eprintln!("{line}");
+            }
+            if let Some(capture) = self.capture.as_mut()
+                && std::io::Write::write_all(capture, line.as_bytes())
+                    .and_then(|()| std::io::Write::write_all(capture, b"\n"))
+                    .is_err()
+            {
+                self.capture = None;
+            }
+        }
+        if !self.env_enabled || self.capacity == 0 {
+            return;
+        }
         let Some(records) = self.records.as_mut() else {
             return;
         };
-        if self.stream {
-            let monotonic_ns = crate::native::event_loop::monotonic_now_ns().ok();
-            eprintln!("{}", format_record(&record, monotonic_ns));
-        }
-        if self.capacity == 0 {
-            return;
-        }
         if records.len() == self.capacity {
             records.pop_front();
         }

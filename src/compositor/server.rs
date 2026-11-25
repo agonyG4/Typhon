@@ -412,6 +412,16 @@ impl OwnCompositorServer {
         self.state.surface_pipeline_trace.dump();
     }
 
+    /// Write surface pipeline records to `path` until stopped, without the
+    /// TYPHON_SURFACE_PIPELINE_TRACE restart.
+    pub fn start_surface_pipeline_capture(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        self.state.surface_pipeline_trace.start_capture(path)
+    }
+
+    pub fn stop_surface_pipeline_capture(&mut self) {
+        self.state.surface_pipeline_trace.stop_capture();
+    }
+
     pub fn disarm_shutdown_releases(&mut self) {
         self.shutdown_releases_armed = false;
     }
