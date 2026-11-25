@@ -455,7 +455,13 @@ impl super::CompositorState {
                 if !self.is_effective_blur_assignment(&assignment) {
                     continue;
                 }
-                let backdrop_reuse = self.backdrop_reuse_for_assignment(&assignment);
+                let (program, parameters, frame_demand, backdrop_reuse) = self
+                    .background_blur_for_assignment(
+                        &assignment,
+                        selected_program,
+                        &selected_parameter_block,
+                        selected_frame_demand,
+                    );
                 let Some(target_bounds) = assignment.region.bounding_rect() else {
                     continue;
                 };
@@ -476,21 +482,21 @@ impl super::CompositorState {
                     stable_backdrop_signature: self.resize_stable_backdrop_signature(
                         root_surface_id,
                         surface.surface_id,
-                        selected_program,
-                        &selected_parameter_block,
+                        program,
+                        &parameters,
                     ),
                     id: background_effect_instance_id(surface.surface_id),
-                    program: selected_program,
+                    program,
                     anchor: EffectAnchor::BeforeSurface(surface.surface_id),
                     signature: internal_effect_signature(
                         surface.surface_id,
                         EffectAnchor::BeforeSurface(surface.surface_id),
-                        selected_program,
+                        program,
                         &assignment.region,
-                        &selected_parameter_block,
+                        &parameters,
                         coverage.as_ref(),
                     ),
-                    frame_demand: selected_frame_demand,
+                    frame_demand,
                     visual_group: Self::visual_group_for_surface_in_groups(
                         self.active_scene_surfaces(),
                         groups.get_or_insert_with(|| {
@@ -503,7 +509,7 @@ impl super::CompositorState {
                     ),
                     region: assignment.region,
                     target_bounds,
-                    parameter_block: selected_parameter_block.clone(),
+                    parameter_block: parameters,
                     coverage,
                     anchor_scope: assignment.anchor_scope,
                     backdrop_reuse,
@@ -534,18 +540,41 @@ impl super::CompositorState {
         ResolvedEffectScene::new(self.scene_render_generation, instances)
     }
 
-    /// Synthesized window blurs may use the precomputed window backdrop;
-    /// blurs on shell layer surfaces may use the shared below-windows one.
-    fn backdrop_reuse_for_assignment(
+    fn background_blur_for_assignment(
         &self,
         assignment: &crate::compositor::blur_assignment::ResolvedBlurAssignment,
-    ) -> super::EffectBackdropReuse {
+        program: EffectProgramId,
+        parameters: &EffectParameterBlock,
+        frame_demand: EffectFrameDemand,
+    ) -> (
+        EffectProgramId,
+        EffectParameterBlock,
+        EffectFrameDemand,
+        super::EffectBackdropReuse,
+    ) {
+        use super::blur_assignment::BlurAssignmentSource;
         let root_surface_id = self.root_surface_id_for_surface(assignment.target_surface_id);
-        if self.layer_surfaces.contains_key(&root_surface_id) {
+        let layer = self.layer_surfaces.get(&root_surface_id);
+        if assignment.source == BlurAssignmentSource::Client
+            && let Some(level) = layer
+                .and_then(|layer| layer.namespace.strip_prefix("astrea-launchpad-blur-"))
+                .and_then(|level| level.parse().ok())
+            && let Some(program) = crate::effects::render_graph::launchpad_blur_program_id(level)
+        {
+            return (
+                program,
+                EffectParameterBlock::default(),
+                EffectFrameDemand::OnDamage,
+                super::EffectBackdropReuse::Exact,
+            );
+        }
+
+        let backdrop_reuse = if layer.is_some() {
             super::EffectBackdropReuse::PrecomputedShellCandidate
         } else {
             assignment.source.into()
-        }
+        };
+        (program, parameters.clone(), frame_demand, backdrop_reuse)
     }
 
     pub(in crate::compositor) fn resolved_effect_scene_for_frame_surfaces(
@@ -602,7 +631,13 @@ impl super::CompositorState {
                 if !self.is_effective_blur_assignment(&assignment) {
                     continue;
                 }
-                let backdrop_reuse = self.backdrop_reuse_for_assignment(&assignment);
+                let (program, parameters, frame_demand, backdrop_reuse) = self
+                    .background_blur_for_assignment(
+                        &assignment,
+                        selected_program,
+                        &selected_parameter_block,
+                        selected_frame_demand,
+                    );
                 let Some(target_bounds) = assignment.region.bounding_rect() else {
                     continue;
                 };
@@ -622,22 +657,22 @@ impl super::CompositorState {
                     stable_backdrop_signature: self.resize_stable_backdrop_signature(
                         root_surface_id,
                         surface.surface_id,
-                        selected_program,
-                        &selected_parameter_block,
+                        program,
+                        &parameters,
                     ),
                     composite_opacity: None,
                     id: background_effect_instance_id(surface.surface_id),
-                    program: selected_program,
+                    program,
                     anchor: EffectAnchor::BeforeSurface(surface.surface_id),
                     signature: internal_effect_signature(
                         surface.surface_id,
                         EffectAnchor::BeforeSurface(surface.surface_id),
-                        selected_program,
+                        program,
                         &assignment.region,
-                        &selected_parameter_block,
+                        &parameters,
                         coverage.as_ref(),
                     ),
-                    frame_demand: selected_frame_demand,
+                    frame_demand,
                     visual_group: Self::visual_group_for_surface_in_groups(
                         surfaces,
                         &groups,
@@ -645,7 +680,7 @@ impl super::CompositorState {
                     ),
                     region: assignment.region,
                     target_bounds,
-                    parameter_block: selected_parameter_block.clone(),
+                    parameter_block: parameters,
                     coverage,
                     anchor_scope: assignment.anchor_scope,
                     backdrop_reuse,

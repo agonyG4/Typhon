@@ -341,6 +341,8 @@ impl EffectRegistryGeneration {
                 parameters: BTreeMap::new(),
             },
         );
+        register_launchpad_blurs(&mut registry, &mut effects)
+            .expect("builtin effect registry has capacity");
         Self {
             generation: 1,
             registry,
@@ -620,6 +622,26 @@ impl From<EffectRegistryError> for RegistryReloadError {
     }
 }
 
+fn register_launchpad_blurs(
+    registry: &mut EffectRegistry,
+    effects: &mut BTreeMap<String, RegisteredEffect>,
+) -> Result<(), EffectRegistryError> {
+    for level in super::render_graph::LAUNCHPAD_BLUR_LEVELS {
+        let program = super::render_graph::launchpad_blur_program(level);
+        let name = format!("system.launchpad_blur_{level}");
+        registry.insert(program.clone())?;
+        effects.insert(
+            name.clone(),
+            RegisteredEffect {
+                name,
+                program,
+                parameters: BTreeMap::new(),
+            },
+        );
+    }
+    Ok(())
+}
+
 pub fn build_generation(
     manifest: EffectManifest,
     generation: u64,
@@ -637,6 +659,7 @@ pub fn build_generation(
             parameters: BTreeMap::new(),
         },
     );
+    register_launchpad_blurs(&mut registry, &mut effects)?;
     let mut shaders = BTreeMap::new();
     for (name, definition) in manifest.effects {
         let EffectDefinition {
@@ -782,6 +805,19 @@ mod tests {
             )]
             .into_iter()
             .collect(),
+        }
+    }
+
+    #[test]
+    fn launchpad_blur_levels_survive_registry_reload() {
+        let registry = TrustedEffectRegistry::new();
+        let prepared = registry.prepare_reload(manifest()).unwrap();
+        let generation = prepared.generation();
+        for level in super::super::render_graph::LAUNCHPAD_BLUR_LEVELS {
+            let id = super::super::render_graph::launchpad_blur_program_id(level).unwrap();
+            let blur = generation.effect_for_program(id).unwrap();
+            assert_eq!(blur.name, format!("system.launchpad_blur_{level}"));
+            assert!(blur.program.lowering.uses_backdrop);
         }
     }
 

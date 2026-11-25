@@ -149,6 +149,27 @@ pub fn builtin_background_blur_program() -> ValidatedEffectProgram {
     )
 }
 
+pub(crate) const LAUNCHPAD_BLUR_LEVELS: std::ops::RangeInclusive<u8> = 1..=6;
+
+pub(crate) fn launchpad_blur_program_id(level: u8) -> Option<EffectProgramId> {
+    if !LAUNCHPAD_BLUR_LEVELS.contains(&level) {
+        return None;
+    }
+    EffectProgramId::new(u64::MAX - u64::from(level))
+}
+
+pub(crate) fn launchpad_blur_program(level: u8) -> ValidatedEffectProgram {
+    let mut program = builtin_background_material_program(crate::material::EffectiveMaterial {
+        blur: 0.8,
+        blur_passes: level,
+        saturation: 1.0,
+        noise: 0.0,
+    })
+    .program;
+    program.id = launchpad_blur_program_id(level).expect("valid Launchpad blur level");
+    validate_effect_program(program).expect("built-in Launchpad blur must validate")
+}
+
 /// Dual Kawase depth of the builtin background material when the material
 /// configuration does not override it.
 pub const BUILTIN_MATERIAL_BLUR_PASSES: u8 = crate::material::DEFAULT_MATERIAL_BLUR_PASSES;
