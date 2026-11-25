@@ -17,6 +17,17 @@ impl CompositorState {
             scene.surface_origins.as_ref(),
             1.0,
         );
+        // A covering application group needs one surface whose target spans
+        // the whole output. Windowed desktops have none, and the decoration
+        // instances and visual grouping below cost ~5% of the main thread
+        // when built every cycle only to find that out.
+        let output_rect = SurfaceTargetRect::new(0, 0, output_size.width, output_size.height);
+        if !render_targets
+            .iter()
+            .any(|target| target.intersection(output_rect) == Some(output_rect))
+        {
+            return PresentationCoverageAnalysis::default();
+        }
         let decorations = self.native_decoration_render_instances_for_scale_with_origins(
             scene.surfaces.as_ref(),
             scene.surface_origins.as_ref(),
