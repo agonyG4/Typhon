@@ -17,15 +17,25 @@ impl CompositorState {
             scene.surface_origins.as_ref(),
             1.0,
         );
-        // A covering application group needs one surface whose target spans
-        // the whole output. Windowed desktops have none, and the decoration
-        // instances and visual grouping below cost ~5% of the main thread
-        // when built every cycle only to find that out.
+        // A covering application group needs one application surface whose
+        // target spans the whole output. Windowed desktops have none (the
+        // wallpaper layer spans it but is never an application group), and
+        // the decoration instances and visual grouping below cost ~5% of the
+        // main thread when built every cycle only to find that out. Popups
+        // may join their parent's group, so they stay candidates.
         let output_rect = SurfaceTargetRect::new(0, 0, output_size.width, output_size.height);
-        if !render_targets
+        let may_cover = scene
+            .surfaces
             .iter()
-            .any(|target| target.intersection(output_rect) == Some(output_rect))
-        {
+            .zip(render_targets.iter())
+            .any(|(surface, target)| {
+                target.intersection(output_rect) == Some(output_rect)
+                    && (self
+                        .window_id_for_surface(self.root_surface_id_for_surface(surface.surface_id))
+                        .is_some()
+                        || scene.popup_surface_ids.contains(&surface.surface_id))
+            });
+        if !may_cover {
             return PresentationCoverageAnalysis::default();
         }
         let decorations = self.native_decoration_render_instances_for_scale_with_origins(
