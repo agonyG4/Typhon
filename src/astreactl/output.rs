@@ -214,10 +214,6 @@ pub fn human(result: &AstreactlResult) -> String {
             }
             text
         }
-        AstreactlResult::FullscreenWorkspace(settings) => {
-            let state = if settings.enabled { "on" } else { "off" };
-            format!("Dedicated fullscreen workspace is {state}")
-        }
         AstreactlResult::Corners(snapshot) => format!(
             "Window corner radius: {} px (max {})",
             snapshot.radius, snapshot.max_radius
@@ -348,6 +344,7 @@ fn format_animation(snapshot: &crate::animation_control::AnimationControlSnapsho
             config.animate_maximized_window_open
         ),
         format!("Window slide back: {}", config.window_slide_back),
+        format!("Fullscreen workspace: {}", config.fullscreen_workspace),
         format!("Preset: {}", sanitize_terminal_text(&config.preset)),
         format!("Speed: {:.2}x", config.speed),
         format!("Generation: {}", snapshot.generation),

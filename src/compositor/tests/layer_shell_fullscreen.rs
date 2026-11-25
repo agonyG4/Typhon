@@ -624,7 +624,8 @@ fn fullscreen_preserved_background_feedback_is_sampled_with_its_frame() {
 fn notification_overlay_survives_workspace_switch_and_stays_above_fullscreen() {
     let socket_name = unique_socket_name();
     let socket_path = runtime_socket_path(&socket_name);
-    let server = OwnCompositorServer::bind_cpu_composition(socket_name).unwrap();
+    let mut server = OwnCompositorServer::bind_cpu_composition(socket_name).unwrap();
+    keep_fullscreen_in_workspace(&mut server);
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
     create_buffered_toplevel_then_toggle_fullscreen(&socket_path, &commands).unwrap();

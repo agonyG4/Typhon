@@ -32,6 +32,9 @@ pub struct AnimationConfiguration {
     /// Raising a window pushes the windows that covered it out of the way and
     /// lets them settle back beneath it, like KWin's Slide Back.
     pub window_slide_back: bool,
+    /// A window entering fullscreen moves to its own workspace and returns to
+    /// its original one when fullscreen ends, like macOS Spaces.
+    pub fullscreen_workspace: bool,
     pub preset: AnimationPreset,
     pub speed: f64,
     pub overrides: BTreeMap<AnimationSlot, AnimationEffect>,
@@ -47,6 +50,7 @@ impl Default for AnimationConfiguration {
             click_wallpaper_reveals_desktop: true,
             follow_moved_window: true,
             window_slide_back: true,
+            fullscreen_workspace: true,
             preset: AnimationPreset::Astrea,
             speed: 1.0,
             overrides: BTreeMap::new(),
@@ -125,6 +129,7 @@ impl AnimationConfiguration {
             click_wallpaper_reveals_desktop: self.click_wallpaper_reveals_desktop,
             follow_moved_window: self.follow_moved_window,
             window_slide_back: self.window_slide_back,
+            fullscreen_workspace: self.fullscreen_workspace,
             preset: self.preset.id().to_string(),
             speed: self.speed,
             overrides: self
@@ -176,6 +181,7 @@ impl AnimationConfiguration {
             click_wallpaper_reveals_desktop: document.click_wallpaper_reveals_desktop,
             follow_moved_window: document.follow_moved_window,
             window_slide_back: document.window_slide_back,
+            fullscreen_workspace: document.fullscreen_workspace,
             preset,
             speed: document.speed,
             overrides,
@@ -201,6 +207,8 @@ pub struct AnimationConfigurationDocument {
     pub follow_moved_window: bool,
     #[serde(default = "default_true")]
     pub window_slide_back: bool,
+    #[serde(default = "default_true")]
+    pub fullscreen_workspace: bool,
     pub preset: String,
     pub speed: f64,
     #[serde(default)]
@@ -413,6 +421,20 @@ mod tests {
         );
         assert!(configuration.animate_maximized_window_open);
         assert!(configuration.window_slide_back);
+        assert!(configuration.fullscreen_workspace);
+    }
+
+    #[test]
+    fn fullscreen_workspace_round_trips_when_off() {
+        let mut config = AnimationConfiguration::default();
+        config.fullscreen_workspace = false;
+        let document = config.to_document();
+        assert!(!document.fullscreen_workspace);
+        assert!(
+            !AnimationConfiguration::from_document(document)
+                .unwrap()
+                .fullscreen_workspace
+        );
     }
 
     #[test]

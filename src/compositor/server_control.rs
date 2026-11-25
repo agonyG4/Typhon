@@ -1,11 +1,9 @@
 use super::OwnCompositorServer;
 use crate::compositor::window_state::ToplevelMode;
 use crate::compositor::{WindowBackend, WindowId};
-use crate::control::{
-    ControlCommand, ControlError, ControlErrorCode, ControlRequest, ControlResponse,
-};
+use crate::control::{ControlError, ControlErrorCode, ControlResponse};
 use crate::control_snapshots::{
-    ControlWindowId, FullscreenWorkspaceSettings, GeometrySnapshot, WindowDecorationPolicySnapshot,
+    ControlWindowId, GeometrySnapshot, WindowDecorationPolicySnapshot,
     WindowKindSnapshot, WindowListSnapshot, WindowSnapshot, bounded_window_list,
 };
 use crate::wm::WindowManagementState;
@@ -271,58 +269,6 @@ fn map_material_program_mutation_error(
 }
 
 impl OwnCompositorServer {
-    pub fn dispatch_fullscreen_workspace_control(
-        &mut self,
-        command: ControlCommand,
-        request: ControlRequest,
-    ) -> ControlResponse {
-        match command {
-            ControlCommand::FullscreenWorkspaceGet
-                if request
-                    .args
-                    .as_object()
-                    .is_some_and(serde_json::Map::is_empty) => {}
-            ControlCommand::FullscreenWorkspaceSet => {
-                let Ok(settings) =
-                    serde_json::from_value::<FullscreenWorkspaceSettings>(request.args)
-                else {
-                    return ControlResponse::failure(
-                        request.id,
-                        ControlError::new(
-                            ControlErrorCode::InvalidArgument,
-                            "expected an enabled boolean",
-                        ),
-                    );
-                };
-                if let Err(error) = self.state.set_fullscreen_workspace_settings(settings) {
-                    return ControlResponse::failure(
-                        request.id,
-                        ControlError::new(
-                            ControlErrorCode::Internal,
-                            "fullscreen workspace setting could not be saved",
-                        )
-                        .with_detail(format!("{error:?}")),
-                    );
-                }
-            }
-            _ => {
-                return ControlResponse::failure(
-                    request.id,
-                    ControlError::new(
-                        ControlErrorCode::InvalidArgument,
-                        "fullscreen workspace get takes no arguments",
-                    ),
-                );
-            }
-        }
-        ControlResponse::success(
-            request.id,
-            serde_json::json!({
-                "enabled": self.state.fullscreen_workspace_enabled,
-            }),
-        )
-    }
-
     pub fn material_snapshot(&self) -> crate::material::MaterialSnapshot {
         self.state.material_snapshot()
     }

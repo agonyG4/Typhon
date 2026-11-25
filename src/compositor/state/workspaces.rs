@@ -10,8 +10,6 @@ use crate::{
 use super::pointer_constraints::PointerConstraintDeactivationReason;
 use super::workspace_presentation::workspace_slide_curve;
 use super::*;
-use crate::control_snapshots::FullscreenWorkspaceSettings;
-use crate::private_config::{PrivateConfigError, PrivateConfigFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WindowWorkspaceChange {
@@ -38,40 +36,9 @@ pub(in crate::compositor) struct FullscreenWorkspace {
     borrowed_from: Option<OutputId>,
 }
 
-const FULLSCREEN_CONFIG_FILE: &str = "fullscreen.json";
-const FULLSCREEN_CONFIG_LIMIT: usize = 1024;
-
 impl CompositorState {
-    pub(super) fn load_fullscreen_workspace_enabled() -> bool {
-        let config = PrivateConfigFile::from_environment(FULLSCREEN_CONFIG_FILE)
-            .and_then(|file| file.read_bytes(FULLSCREEN_CONFIG_LIMIT))
-            .and_then(|bytes| {
-                serde_json::from_slice::<FullscreenWorkspaceSettings>(&bytes)
-                    .map_err(|_| PrivateConfigError::Invalid)
-            });
-        match config {
-            Ok(config) => config.enabled,
-            Err(PrivateConfigError::Missing) => false,
-            Err(error) => {
-                eprintln!("oblivion-one: ignoring {FULLSCREEN_CONFIG_FILE}: {error:?}");
-                false
-            }
-        }
-    }
-
-    pub(in crate::compositor) fn set_fullscreen_workspace_settings(
-        &mut self,
-        settings: FullscreenWorkspaceSettings,
-    ) -> Result<(), PrivateConfigError> {
-        let bytes = serde_json::to_vec(&settings).map_err(|_| PrivateConfigError::Invalid)?;
-        PrivateConfigFile::from_environment(FULLSCREEN_CONFIG_FILE)?
-            .write_bytes(&bytes, FULLSCREEN_CONFIG_LIMIT)?;
-        self.fullscreen_workspace_enabled = settings.enabled;
-        Ok(())
-    }
-
     pub(super) fn enter_fullscreen_workspace(&mut self, window_id: WindowId) {
-        if !self.fullscreen_workspace_enabled
+        if !self.animation_control.configuration().fullscreen_workspace
             || self.fullscreen_workspaces.contains_key(&window_id)
             || self.workspace_family_root(window_id) != window_id
         {
@@ -449,12 +416,10 @@ impl CompositorState {
     pub(in crate::compositor) fn initial_window_location(&self) -> WorkspaceLocation {
         match self.workspace_manager.visible_special_workspace() {
             Some(special) => WorkspaceLocation::Special(special),
-            None => {
-                let active = self.active_workspace();
-                WorkspaceLocation::Regular(
-                    self.fullscreen_workspace_origin(active).unwrap_or(active),
-                )
-            }
+            // A window opened inside a dedicated fullscreen Space stays there,
+            // visible above the fullscreen window, and returns to the origin
+            // with it when fullscreen ends.
+            None => WorkspaceLocation::Regular(self.active_workspace()),
         }
     }
 

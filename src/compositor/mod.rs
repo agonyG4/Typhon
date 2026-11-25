@@ -949,7 +949,6 @@ pub struct CompositorState {
     // Cursor shape last shown for the live Wayland drag (its negotiated action).
     dnd_cursor_shape: Option<u32>,
     fullscreen_presentation_roots: Vec<u32>,
-    fullscreen_workspace_enabled: bool,
     fullscreen_workspaces: HashMap<WindowId, state::FullscreenWorkspace>,
     resize_configure_flows: HashMap<u32, ResizeConfigureFlow>,
     toplevel_visual_geometries: HashMap<u32, ToplevelVisualGeometry>,

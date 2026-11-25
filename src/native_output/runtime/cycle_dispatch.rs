@@ -407,6 +407,8 @@ struct AnimationConfigurationSetArgs {
     follow_moved_window: bool,
     #[serde(default = "default_true")]
     window_slide_back: bool,
+    #[serde(default = "default_true")]
+    fullscreen_workspace: bool,
     preset: String,
     speed: f64,
     #[serde(default)]
@@ -972,15 +974,6 @@ impl NativeRuntime {
             }
             return Some(response);
         }
-        if matches!(
-            command,
-            ControlCommand::FullscreenWorkspaceGet | ControlCommand::FullscreenWorkspaceSet
-        ) {
-            return Some(
-                self.server
-                    .dispatch_fullscreen_workspace_control(command, request),
-            );
-        }
         if command == ControlCommand::WindowDecorationPolicySet {
             let (response, visual_changed, window_is_x11) = self
                 .server
@@ -1112,6 +1105,7 @@ impl NativeRuntime {
                 click_wallpaper_reveals_desktop: args.click_wallpaper_reveals_desktop,
                 follow_moved_window: args.follow_moved_window,
                 window_slide_back: args.window_slide_back,
+                fullscreen_workspace: args.fullscreen_workspace,
                 preset: args.preset,
                 speed: args.speed,
                 overrides: args.overrides,
@@ -3352,6 +3346,7 @@ mod tests {
             click_wallpaper_reveals_desktop: args.click_wallpaper_reveals_desktop,
             follow_moved_window: args.follow_moved_window,
             window_slide_back: args.window_slide_back,
+                fullscreen_workspace: args.fullscreen_workspace,
             preset: args.preset,
             speed: args.speed,
             overrides: args.overrides,

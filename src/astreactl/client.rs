@@ -157,10 +157,6 @@ fn decode_command_result(
             serde_json::from_value::<crate::control_snapshots::WindowCornersSnapshot>(value)
                 .map(AstreactlResult::Corners)
         }
-        "workspace.fullscreen.get" | "workspace.fullscreen.set" => {
-            serde_json::from_value::<crate::control_snapshots::FullscreenWorkspaceSettings>(value)
-                .map(AstreactlResult::FullscreenWorkspace)
-        }
         "blur.status" | "blur.reload" => {
             serde_json::from_value::<crate::blur_policy::BlurPolicySnapshot>(value)
                 .map(AstreactlResult::Blur)

@@ -77,22 +77,15 @@ the existing `invalid_argument` error category. For an XDG window with a live
 decoration object, the reported effective mode continues to follow that
 object's configure, acknowledgement, and commit publication.
 
-`astreactl fullscreen-workspace` shows whether dedicated fullscreen Spaces
-are enabled. Use `astreactl fullscreen-workspace on` to enable the setting and
-`astreactl fullscreen-workspace off` to disable it. The setting defaults to
-off. Typhon applies changes immediately to subsequent fullscreen entries and
-saves them in `$XDG_CONFIG_HOME/AstreaOS/typhon/fullscreen.json` (under
-`~/.config` when `XDG_CONFIG_HOME` is unset).
-
-With the setting enabled, a fullscreen window from a regular workspace gets
-an unused Space on the same output. Exiting fullscreen moves the window and
-its dialogs back to their original Space. Closing the window also releases
-the temporary Space. When every Space is in use, fullscreen
-stays in the original workspace.
-
-The native control requests are `workspace.fullscreen.get` with empty
-arguments and `workspace.fullscreen.set` with a boolean `enabled`. Both
-return the current `enabled` value.
+Dedicated fullscreen Spaces are the animation configuration's
+`fullscreenWorkspace` field (default on), set through `animation.config.set`
+like `followMovedWindow`; Eclipse Settings shows it in Dock > Menu Bar &
+Desktop. With it on, a fullscreen window from a regular workspace gets an
+unused Space on the same output. Exiting fullscreen moves the window and its
+dialogs back to their original Space, and closing the window also releases
+the temporary Space. When every Space is in use, fullscreen stays in the
+original workspace. Turning the setting off affects later fullscreen
+entries; windows already in a dedicated Space still return on exit.
 
 Cursor mutation validation and final publication are dispatched on the native
 runtime thread. The transport only decodes bounded arguments and queues a

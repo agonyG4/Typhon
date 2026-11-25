@@ -930,7 +930,8 @@ fn fullscreen_origin_is_independent_of_raise_and_focus_order() {
 #[test]
 fn special_workspace_visibility_controls_fullscreen_composition() {
     let socket_name = unique_socket_name();
-    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    keep_fullscreen_in_workspace(&mut server);
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
@@ -1043,6 +1044,7 @@ fn special_workspace_visibility_controls_fullscreen_composition() {
 fn fullscreen_hides_top_shell_in_each_workspace() {
     let socket_name = unique_socket_name();
     let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    keep_fullscreen_in_workspace(&mut server);
     let mut animations = server.state.animation_control.configuration().clone();
     animations.overrides.insert(
         crate::animation_control::AnimationSlot::WorkspaceSwitch,
@@ -1098,30 +1100,26 @@ fn fullscreen_hides_top_shell_in_each_workspace() {
 
 #[test]
 fn dedicated_fullscreen_workspace_returns_window_to_its_origin() {
-    use crate::control::{ControlCommand, ControlRequest};
     use crate::wm::WorkspaceId;
 
     let socket_name = unique_socket_name();
     let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
-    let settings = |server: &mut OwnCompositorServer, enabled: Option<bool>| {
-        let (command, args) = if let Some(enabled) = enabled {
-            (
-                ControlCommand::FullscreenWorkspaceSet,
-                serde_json::json!({ "enabled": enabled }),
-            )
-        } else {
-            (
-                ControlCommand::FullscreenWorkspaceGet,
-                serde_json::json!({}),
-            )
-        };
-        let request = ControlRequest::new(1, command.as_str(), args).unwrap();
-        let response = server.dispatch_fullscreen_workspace_control(command, request);
-        assert!(response.ok, "{response:?}");
-        response.result.unwrap()["enabled"].as_bool().unwrap()
+    let set_enabled = |server: &mut OwnCompositorServer, enabled: bool| {
+        let mut configuration = server.state.animation_control.configuration().clone();
+        configuration.fullscreen_workspace = enabled;
+        server
+            .state
+            .animation_control
+            .apply_configuration(configuration);
     };
-    assert!(!settings(&mut server, None));
-    assert!(settings(&mut server, Some(true)));
+    assert!(
+        server
+            .state
+            .animation_control
+            .configuration()
+            .fullscreen_workspace,
+        "dedicated fullscreen workspaces are on by default"
+    );
     let primary = server.state.native_output_id().unwrap();
     let secondary = server
         .add_logical_output("SECONDARY", (1280, 0), (1280, 720), 1.0, 60)
@@ -1175,7 +1173,7 @@ fn dedicated_fullscreen_workspace_returns_window_to_its_origin() {
     let listed = server.state.workspace_protocol_snapshot();
     assert!(!listed.workspaces[1].hidden, "the origin stays in Spaces");
 
-    assert!(!settings(&mut server, Some(false)));
+    set_enabled(&mut server, false);
     assert!(server.toggle_fullscreen_focused_window());
     assert_eq!(server.state.active_workspace(), origin);
     assert_eq!(
@@ -1214,7 +1212,8 @@ fn dedicated_fullscreen_workspace_returns_window_to_its_origin() {
 #[test]
 fn fullscreen_presentation_ignores_restacked_application_and_top_shell() {
     let socket_name = unique_socket_name();
-    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    keep_fullscreen_in_workspace(&mut server);
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
@@ -1295,7 +1294,8 @@ fn fullscreen_presentation_ignores_restacked_application_and_top_shell() {
 #[test]
 fn focused_application_is_presented_above_existing_fullscreen_owner() {
     let socket_name = unique_socket_name();
-    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    keep_fullscreen_in_workspace(&mut server);
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
     let (_, surfaces) = create_three_buffered_toplevels_then_toggle_mode(

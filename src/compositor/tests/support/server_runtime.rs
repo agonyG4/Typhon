@@ -60,6 +60,16 @@ pub(in crate::compositor::tests) fn open_fd_count() -> usize {
         .count()
 }
 
+/// Fullscreen stays in its own workspace instead of a dedicated Space.
+pub(in crate::compositor::tests) fn keep_fullscreen_in_workspace(server: &mut OwnCompositorServer) {
+    let mut configuration = server.state.animation_control.configuration().clone();
+    configuration.fullscreen_workspace = false;
+    server
+        .state
+        .animation_control
+        .apply_configuration(configuration);
+}
+
 pub(in crate::compositor::tests) fn spawn_test_server(
     mut server: OwnCompositorServer,
 ) -> (Arc<AtomicBool>, JoinHandle<OwnCompositorServer>) {
