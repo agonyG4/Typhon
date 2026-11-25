@@ -213,6 +213,21 @@ impl WorkspaceManager {
         self.workspace_outputs.get(&workspace).copied()
     }
 
+    pub(crate) fn assign_hidden_workspace(
+        &mut self,
+        workspace: WorkspaceId,
+        output: OutputId,
+    ) -> bool {
+        if !self.contains(workspace)
+            || self.is_visible(workspace)
+            || !self.output_workspaces.contains_key(&output)
+        {
+            return false;
+        }
+        self.workspace_outputs.insert(workspace, output);
+        true
+    }
+
     pub fn output_workspace(&self, output: OutputId) -> Option<WorkspaceId> {
         self.output_workspaces.get(&output).copied()
     }

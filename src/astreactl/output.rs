@@ -214,6 +214,10 @@ pub fn human(result: &AstreactlResult) -> String {
             }
             text
         }
+        AstreactlResult::FullscreenWorkspace(settings) => {
+            let state = if settings.enabled { "on" } else { "off" };
+            format!("Dedicated fullscreen workspace is {state}")
+        }
         AstreactlResult::Corners(snapshot) => format!(
             "Window corner radius: {} px (max {})",
             snapshot.radius, snapshot.max_radius

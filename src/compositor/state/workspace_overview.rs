@@ -663,9 +663,7 @@ impl CompositorState {
         let mut spaces = candidates
             .iter()
             .copied()
-            .filter(|id| {
-                *id == workspace || occupied.contains(id) || self.kept_workspaces.contains(id)
-            })
+            .filter(|id| *id == workspace || occupied.contains(id) || self.workspace_is_kept(*id))
             .map(|workspace| OverviewSpace {
                 workspace,
                 new: false,
@@ -698,7 +696,12 @@ impl CompositorState {
 
     /// A desktop the user left empty goes away, with its name.
     pub(in crate::compositor) fn note_workspace_left(&mut self, workspace: WorkspaceId) {
-        if self.occupied_regular_workspaces().contains(&workspace) {
+        if self.occupied_regular_workspaces().contains(&workspace)
+            || self
+                .fullscreen_workspaces
+                .values()
+                .any(|space| space.origin == workspace)
+        {
             return;
         }
         let kept = self.kept_workspaces.remove(&workspace);
@@ -716,8 +719,13 @@ impl CompositorState {
         let occupied = self.occupied_regular_workspaces();
         let visible = self.workspace_manager.visible_workspaces();
         let kept = &self.kept_workspaces;
-        self.workspace_names
-            .retain(|id, _| occupied.contains(id) || kept.contains(id) || visible.contains(*id));
+        let fullscreen = &self.fullscreen_workspaces;
+        self.workspace_names.retain(|id, _| {
+            occupied.contains(id)
+                || kept.contains(id)
+                || visible.contains(*id)
+                || fullscreen.values().any(|space| space.origin == *id)
+        });
     }
 
     pub(in crate::compositor) fn workspace_name(&self, workspace: WorkspaceId) -> Option<&str> {
@@ -726,6 +734,10 @@ impl CompositorState {
 
     pub(in crate::compositor) fn workspace_is_kept(&self, workspace: WorkspaceId) -> bool {
         self.kept_workspaces.contains(&workspace)
+            || self
+                .fullscreen_workspaces
+                .values()
+                .any(|space| space.origin == workspace)
     }
 
     /// Names a desktop; an empty name restores the default one.
@@ -783,6 +795,11 @@ impl CompositorState {
             .filter(|(source, target)| source != target)
             .map(|(source, target)| (*source, *target))
             .collect::<HashMap<_, _>>();
+        if self.fullscreen_workspaces.values().any(|space| {
+            destination.contains_key(&space.origin) || destination.contains_key(&space.dedicated)
+        }) {
+            return false;
+        }
 
         let desired = self
             .desktop_windows

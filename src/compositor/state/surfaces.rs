@@ -920,6 +920,7 @@ impl CompositorState {
             material_program_control,
             material_program_parameter_control,
             trusted_effect_registry,
+            fullscreen_workspace_enabled: Self::load_fullscreen_workspace_enabled(),
             pointer_hit_instrumentation_enabled:
                 super::support_types::pointer_hit_instrumentation_enabled(),
             interaction_topology_generation: 1,

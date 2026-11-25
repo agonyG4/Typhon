@@ -972,6 +972,15 @@ impl NativeRuntime {
             }
             return Some(response);
         }
+        if matches!(
+            command,
+            ControlCommand::FullscreenWorkspaceGet | ControlCommand::FullscreenWorkspaceSet
+        ) {
+            return Some(
+                self.server
+                    .dispatch_fullscreen_workspace_control(command, request),
+            );
+        }
         if command == ControlCommand::WindowDecorationPolicySet {
             let (response, visual_changed, window_is_x11) = self
                 .server

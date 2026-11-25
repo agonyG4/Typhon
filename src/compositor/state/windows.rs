@@ -3261,7 +3261,6 @@ impl CompositorState {
         if mode == ToplevelMode::Normal {
             return self.restore_normal_root_window_from(surface_id, source);
         }
-        let target_geometry = self.window_geometry_for_surface_mode(surface_id, mode);
         self.cancel_pending_normal_restore(surface_id, "conflicting_mode_transition");
         if let Some(window_id) = self.window_id_for_surface(surface_id)
             && mode != ToplevelMode::Normal
@@ -3287,12 +3286,19 @@ impl CompositorState {
         if !self.toplevel_surfaces.contains_key(&surface_id) {
             return false;
         }
-        self.trace_window_mode_request(surface_id, mode, source, Some(target_geometry));
         let previous_mode = self
             .window_id_for_surface(surface_id)
             .and_then(|window_id| self.window(window_id))
             .map(|window| window.state.mode())
             .unwrap_or(ToplevelMode::Normal);
+        if previous_mode == ToplevelMode::Fullscreen
+            && mode != ToplevelMode::Fullscreen
+            && let Some(window_id) = self.window_id_for_surface(surface_id)
+        {
+            self.leave_fullscreen_workspace(window_id);
+        }
+        let target_geometry = self.window_geometry_for_surface_mode(surface_id, mode);
+        self.trace_window_mode_request(surface_id, mode, source, Some(target_geometry));
         if mode == ToplevelMode::Fullscreen && previous_mode != ToplevelMode::Fullscreen {
             self.settle_workspace_presentation_for_incompatible_transition(
                 crate::compositor::state::workspace_presentation::WorkspacePresentationFallbackReason::FullscreenTransition,
@@ -3329,6 +3335,9 @@ impl CompositorState {
         }
         if let Some(window_id) = self.window_id_for_surface(surface_id) {
             self.mark_astrea_toplevel_dirty(window_id);
+            if mode == ToplevelMode::Fullscreen && previous_mode != ToplevelMode::Fullscreen {
+                self.enter_fullscreen_workspace(window_id);
+            }
         }
 
         let geometry = target_geometry;
@@ -3502,6 +3511,9 @@ impl CompositorState {
         surface_id: u32,
         interaction_geometry: Option<WindowGeometry>,
     ) -> bool {
+        if let Some(window_id) = self.window_id_for_surface(surface_id) {
+            self.leave_fullscreen_workspace(window_id);
+        }
         let tiled_location = self
             .window_id_for_surface(surface_id)
             .and_then(|window_id| self.window(window_id))

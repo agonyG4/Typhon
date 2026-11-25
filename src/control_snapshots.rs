@@ -1207,6 +1207,12 @@ pub struct WindowCornersSnapshot {
     pub max_radius: f32,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FullscreenWorkspaceSettings {
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum AstreactlResult {
@@ -1230,6 +1236,7 @@ pub enum AstreactlResult {
     EffectsPasses(EffectsPassesSnapshot),
     Blur(crate::blur_policy::BlurPolicySnapshot),
     Corners(WindowCornersSnapshot),
+    FullscreenWorkspace(FullscreenWorkspaceSettings),
     Animation(crate::animation_control::AnimationControlSnapshot),
     PresentationPolicy(PresentationPolicySnapshot),
     PresentationTrace(PresentationTraceSnapshot),

@@ -59,6 +59,9 @@ impl CompositorState {
                 crate::compositor::state::workspace_presentation::WorkspacePresentationFallbackReason::FullscreenTransition,
             );
         }
+        if mode_changed && current_mode == ToplevelMode::Fullscreen {
+            self.leave_fullscreen_workspace(window_id);
+        }
         if !mode_changed && minimized_changed && interaction_target.is_none() {
             if minimized {
                 if !self.minimize_desktop_window(window_id) {
@@ -146,6 +149,9 @@ impl CompositorState {
         }
         if let Some(window) = self.window_mut(window_id) {
             window.state.set_mode(mode);
+        }
+        if mode_changed && mode == ToplevelMode::Fullscreen && !minimized {
+            self.enter_fullscreen_workspace(window_id);
         }
 
         let geometry_changed = current_geometry != Some(target_geometry);

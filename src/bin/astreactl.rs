@@ -125,7 +125,7 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|wallpaper ...|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
+                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|fullscreen-workspace [on|off]|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|wallpaper ...|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
                 );
                 return Ok(0);
             }
@@ -340,6 +340,33 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             ));
         }
         parse_blur_command(&positionals[1..])?
+    } else if command == "fullscreen-workspace" {
+        if keyboard_configure.has_any()
+            || cursor_theme.is_some()
+            || cursor_size.is_some()
+            || wallpaper_fit.is_some()
+        {
+            return Err(AstreactlError::Usage(
+                "fullscreen-workspace does not accept options".to_string(),
+            ));
+        }
+        match positionals[1..] {
+            [] => (
+                "fullscreen-workspace",
+                "workspace.fullscreen.get",
+                serde_json::json!({}),
+            ),
+            [ref state] if state == "on" || state == "off" => (
+                "fullscreen-workspace",
+                "workspace.fullscreen.set",
+                serde_json::json!({ "enabled": state == "on" }),
+            ),
+            _ => {
+                return Err(AstreactlError::Usage(
+                    "fullscreen-workspace takes on or off".to_string(),
+                ));
+            }
+        }
     } else if command == "presentation" {
         if keyboard_configure.has_any()
             || cursor_theme.is_some()

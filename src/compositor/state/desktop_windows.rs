@@ -402,6 +402,7 @@ impl CompositorState {
         self.mark_astrea_toplevel_removed(id);
         self.rebuild_x11_transient_relationships();
         self.reconcile_workspace_inheritance();
+        self.leave_fullscreen_workspace(id);
         Some(window)
     }
 

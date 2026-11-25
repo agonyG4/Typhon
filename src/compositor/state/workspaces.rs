@@ -10,6 +10,8 @@ use crate::{
 use super::pointer_constraints::PointerConstraintDeactivationReason;
 use super::workspace_presentation::workspace_slide_curve;
 use super::*;
+use crate::control_snapshots::FullscreenWorkspaceSettings;
+use crate::private_config::{PrivateConfigError, PrivateConfigFile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WindowWorkspaceChange {
@@ -29,7 +31,172 @@ struct WorkspaceMembershipTransition {
     active_scene_changed: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(in crate::compositor) struct FullscreenWorkspace {
+    pub(super) origin: WorkspaceId,
+    pub(super) dedicated: WorkspaceId,
+    borrowed_from: Option<OutputId>,
+}
+
+const FULLSCREEN_CONFIG_FILE: &str = "fullscreen.json";
+const FULLSCREEN_CONFIG_LIMIT: usize = 1024;
+
 impl CompositorState {
+    pub(super) fn load_fullscreen_workspace_enabled() -> bool {
+        let config = PrivateConfigFile::from_environment(FULLSCREEN_CONFIG_FILE)
+            .and_then(|file| file.read_bytes(FULLSCREEN_CONFIG_LIMIT))
+            .and_then(|bytes| {
+                serde_json::from_slice::<FullscreenWorkspaceSettings>(&bytes)
+                    .map_err(|_| PrivateConfigError::Invalid)
+            });
+        match config {
+            Ok(config) => config.enabled,
+            Err(PrivateConfigError::Missing) => false,
+            Err(error) => {
+                eprintln!("oblivion-one: ignoring {FULLSCREEN_CONFIG_FILE}: {error:?}");
+                false
+            }
+        }
+    }
+
+    pub(in crate::compositor) fn set_fullscreen_workspace_settings(
+        &mut self,
+        settings: FullscreenWorkspaceSettings,
+    ) -> Result<(), PrivateConfigError> {
+        let bytes = serde_json::to_vec(&settings).map_err(|_| PrivateConfigError::Invalid)?;
+        PrivateConfigFile::from_environment(FULLSCREEN_CONFIG_FILE)?
+            .write_bytes(&bytes, FULLSCREEN_CONFIG_LIMIT)?;
+        self.fullscreen_workspace_enabled = settings.enabled;
+        Ok(())
+    }
+
+    pub(super) fn enter_fullscreen_workspace(&mut self, window_id: WindowId) {
+        if !self.fullscreen_workspace_enabled
+            || self.fullscreen_workspaces.contains_key(&window_id)
+            || self.workspace_family_root(window_id) != window_id
+        {
+            return;
+        }
+        let Some(origin) = self
+            .window(window_id)
+            .and_then(|window| window.management)
+            .and_then(|management| management.regular_workspace())
+        else {
+            return;
+        };
+        if self.fullscreen_workspace_origin(origin).is_some() {
+            return;
+        }
+        let occupied = self
+            .desktop_windows
+            .values()
+            .filter_map(|window| window.management?.regular_workspace())
+            .collect::<HashSet<_>>();
+        let output = self.workspace_manager.workspace_output(origin);
+        let dedicated = self
+            .workspace_manager
+            .workspaces()
+            .filter(|&workspace| {
+                workspace != origin
+                    && !self.workspace_manager.is_visible(workspace)
+                    && !occupied.contains(&workspace)
+                    && !self.workspace_is_kept(workspace)
+                    && self.fullscreen_workspace_origin(workspace).is_none()
+            })
+            .min_by_key(|&workspace| {
+                (
+                    self.workspace_manager.workspace_output(workspace) != output,
+                    workspace < origin,
+                    workspace,
+                )
+            });
+        let Some(dedicated) = dedicated else {
+            return;
+        };
+        let borrowed_from = self
+            .workspace_manager
+            .workspace_output(dedicated)
+            .filter(|&owner| Some(owner) != output);
+        if let Some(output) = output.filter(|_| borrowed_from.is_some())
+            && !self
+                .workspace_manager
+                .assign_hidden_workspace(dedicated, output)
+        {
+            return;
+        }
+        if !self.move_window_family_to_workspace(window_id, dedicated) {
+            if let Some(owner) = borrowed_from {
+                self.workspace_manager
+                    .assign_hidden_workspace(dedicated, owner);
+            }
+            return;
+        }
+        self.fullscreen_workspaces.insert(
+            window_id,
+            FullscreenWorkspace {
+                origin,
+                dedicated,
+                borrowed_from,
+            },
+        );
+        if self.workspace_manager.is_visible(origin) {
+            self.activate_fullscreen_workspace(dedicated);
+        }
+    }
+
+    /// On destruction the owner is already gone, but its dialogs may survive.
+    pub(super) fn leave_fullscreen_workspace(&mut self, window_id: WindowId) {
+        let Some(space) = self.fullscreen_workspaces.remove(&window_id) else {
+            return;
+        };
+        let desired = self
+            .desktop_windows
+            .iter()
+            .filter(|(_, window)| {
+                window
+                    .management
+                    .and_then(|state| state.regular_workspace())
+                    == Some(space.dedicated)
+            })
+            .map(|(&id, _)| (id, WorkspaceLocation::Regular(space.origin)))
+            .collect::<HashMap<_, _>>();
+        if !desired.is_empty() && !self.move_windows_to_locations(&desired) {
+            if self.window(window_id).is_some() {
+                self.fullscreen_workspaces.insert(window_id, space);
+            }
+            return;
+        }
+        if self.workspace_manager.is_visible(space.dedicated) {
+            self.raise_window_id(window_id);
+            self.activate_fullscreen_workspace(space.origin);
+        } else {
+            self.note_workspace_left(space.dedicated);
+        }
+        if let Some(output) = space.borrowed_from {
+            self.workspace_manager
+                .assign_hidden_workspace(space.dedicated, output);
+        }
+        self.publish_workspace_state();
+    }
+
+    fn activate_fullscreen_workspace(&mut self, workspace: WorkspaceId) {
+        self.close_workspace_overview();
+        self.activate_workspace(workspace);
+        self.settle_workspace_presentation_for_incompatible_transition(
+            super::workspace_presentation::WorkspacePresentationFallbackReason::FullscreenTransition,
+        );
+    }
+
+    pub(super) fn fullscreen_workspace_origin(
+        &self,
+        dedicated: WorkspaceId,
+    ) -> Option<WorkspaceId> {
+        self.fullscreen_workspaces
+            .values()
+            .find(|space| space.dedicated == dedicated)
+            .map(|space| space.origin)
+    }
+
     pub(in crate::compositor) fn active_workspace(&self) -> WorkspaceId {
         self.workspace_manager.active_workspace()
     }
@@ -282,7 +449,12 @@ impl CompositorState {
     pub(in crate::compositor) fn initial_window_location(&self) -> WorkspaceLocation {
         match self.workspace_manager.visible_special_workspace() {
             Some(special) => WorkspaceLocation::Special(special),
-            None => WorkspaceLocation::Regular(self.active_workspace()),
+            None => {
+                let active = self.active_workspace();
+                WorkspaceLocation::Regular(
+                    self.fullscreen_workspace_origin(active).unwrap_or(active),
+                )
+            }
         }
     }
 
@@ -638,6 +810,13 @@ impl CompositorState {
         let Some(window) = self.window(window_id) else {
             return false;
         };
+        if window.management.is_some_and(|management| {
+            [management.location(), destination].into_iter().any(|location| {
+                matches!(location, WorkspaceLocation::Regular(workspace) if self.fullscreen_workspace_origin(workspace).is_some())
+            })
+        }) {
+            return false;
+        }
         if !window.is_workspace_managed() {
             return false;
         }

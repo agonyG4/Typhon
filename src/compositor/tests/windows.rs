@@ -1097,6 +1097,121 @@ fn fullscreen_hides_top_shell_in_each_workspace() {
 }
 
 #[test]
+fn dedicated_fullscreen_workspace_returns_window_to_its_origin() {
+    use crate::control::{ControlCommand, ControlRequest};
+    use crate::wm::WorkspaceId;
+
+    let socket_name = unique_socket_name();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let settings = |server: &mut OwnCompositorServer, enabled: Option<bool>| {
+        let (command, args) = if let Some(enabled) = enabled {
+            (
+                ControlCommand::FullscreenWorkspaceSet,
+                serde_json::json!({ "enabled": enabled }),
+            )
+        } else {
+            (
+                ControlCommand::FullscreenWorkspaceGet,
+                serde_json::json!({}),
+            )
+        };
+        let request = ControlRequest::new(1, command.as_str(), args).unwrap();
+        let response = server.dispatch_fullscreen_workspace_control(command, request);
+        assert!(response.ok, "{response:?}");
+        response.result.unwrap()["enabled"].as_bool().unwrap()
+    };
+    assert!(!settings(&mut server, None));
+    assert!(settings(&mut server, Some(true)));
+    let primary = server.state.native_output_id().unwrap();
+    let secondary = server
+        .add_logical_output("SECONDARY", (1280, 0), (1280, 720), 1.0, 60)
+        .unwrap();
+    let origin = WorkspaceId::new(2).unwrap();
+    server.activate_workspace(origin);
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+    let enter_fullscreen = || {
+        create_buffered_toplevel_then_shortcut_fullscreen_with_committed_geometry(
+            &socket_path,
+            &commands,
+        )
+        .unwrap();
+        capture_focused_surface_id(&commands).unwrap()
+    };
+    let first = enter_fullscreen();
+    commands
+        .send(ServerCommand::ActivateWorkspace {
+            workspace: origin.get(),
+        })
+        .unwrap();
+    wait_for_server_commands(&commands);
+    let second = enter_fullscreen();
+    let mut server = stop_controllable_test_server(commands, server_thread);
+    let first_space = server
+        .state
+        .regular_workspace_for_presentation_owner(first)
+        .unwrap();
+    let second_space = server.state.active_workspace();
+    assert_ne!(first_space, origin);
+    assert_ne!(second_space, origin);
+    assert_ne!(first_space, second_space);
+    assert_eq!(
+        server.state.workspace_manager.workspace_output(first_space),
+        Some(secondary)
+    );
+    assert_eq!(
+        server
+            .state
+            .workspace_manager
+            .workspace_output(second_space),
+        Some(secondary)
+    );
+    assert_eq!(
+        server
+            .state
+            .regular_workspace_for_presentation_owner(second),
+        Some(second_space)
+    );
+    let listed = server.state.workspace_protocol_snapshot();
+    assert!(!listed.workspaces[1].hidden, "the origin stays in Spaces");
+
+    assert!(!settings(&mut server, Some(false)));
+    assert!(server.toggle_fullscreen_focused_window());
+    assert_eq!(server.state.active_workspace(), origin);
+    assert_eq!(
+        server
+            .state
+            .regular_workspace_for_presentation_owner(second),
+        Some(origin)
+    );
+    let listed = server.state.workspace_protocol_snapshot();
+    assert!(
+        listed
+            .workspaces
+            .iter()
+            .any(|item| { item.id == format!("typhon.workspace.{second_space}") && item.hidden })
+    );
+
+    assert!(server.toggle_fullscreen_focused_window());
+    assert_eq!(server.state.active_workspace(), origin);
+    assert!(server.activate_workspace(first_space).is_changed());
+    server.state.unregister_toplevel_surface(first);
+    assert_eq!(server.state.active_workspace(), origin);
+    assert!(server.state.fullscreen_workspaces.is_empty());
+    assert_eq!(
+        server.state.workspace_manager.workspace_output(first_space),
+        Some(primary)
+    );
+    assert_eq!(
+        server
+            .state
+            .workspace_manager
+            .workspace_output(second_space),
+        Some(primary)
+    );
+}
+
+#[test]
 fn fullscreen_presentation_ignores_restacked_application_and_top_shell() {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind(&socket_name).unwrap();
