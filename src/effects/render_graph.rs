@@ -2510,7 +2510,20 @@ pub fn compile_frame_execution_variants_with_options(
         memo.borrow()
             .lookup(scene, source_damage, output_bounds, registry, options)
     }) {
+        compile_memo_trace::note_hit();
         return Ok(variants);
+    }
+    if compile_memo_trace::enabled() {
+        FRAME_COMPILE_MEMO.with(|memo| {
+            compile_memo_trace::note_miss(
+                memo.borrow().entries.front(),
+                scene,
+                source_damage,
+                output_bounds,
+                registry,
+                options,
+            )
+        });
     }
     let variants = compile_frame_execution_variants_with_options_uncached(
         scene,
@@ -2552,6 +2565,109 @@ struct FrameCompileMemoEntry {
 }
 
 const FRAME_COMPILE_MEMO_ENTRIES: usize = 2;
+
+/// `TYPHON_COMPILE_MEMO_TRACE=1` logs, every 600 lookups, how many hit the
+/// memo and which input first differed from the newest entry on each miss.
+mod compile_memo_trace {
+    use super::*;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const REASONS: [&str; 18] = [
+        "empty", "options", "output_bounds", "source_damage", "summary",
+        "shared_backdrop_point", "instance_count", "registry", "inst.id",
+        "inst.program", "inst.anchor", "inst.region", "inst.target_bounds",
+        "inst.parameter_block", "inst.coverage", "inst.signature",
+        "inst.frame_demand", "inst.other",
+    ];
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    static MISSES: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+
+    pub(super) fn enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var_os("TYPHON_COMPILE_MEMO_TRACE").is_some_and(|value| value == "1")
+        })
+    }
+
+    pub(super) fn note_hit() {
+        if enabled() {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            maybe_report();
+        }
+    }
+
+    pub(super) fn note_miss(
+        newest: Option<&FrameCompileMemoEntry>,
+        scene: &ResolvedEffectScene,
+        source_damage: &EffectRegion,
+        output_bounds: EffectRect,
+        registry: &EffectRegistry,
+        options: FrameExecutionCompileOptions,
+    ) {
+        let reason = match newest {
+            None => 0,
+            Some(entry) if entry.options != options => 1,
+            Some(entry) if entry.output_bounds != output_bounds => 2,
+            Some(entry) if entry.source_damage != *source_damage => 3,
+            Some(entry) if entry.scene.summary != scene.summary => 4,
+            Some(entry) if entry.scene.shared_backdrop_point != scene.shared_backdrop_point => 5,
+            Some(entry) if entry.scene.instances.len() != scene.instances.len() => 6,
+            Some(entry) if entry.registry != *registry => 7,
+            Some(entry) => entry
+                .scene
+                .instances
+                .iter()
+                .zip(&scene.instances)
+                .find_map(|(old, new)| {
+                    Some(if old.id != new.id {
+                        8
+                    } else if old.program != new.program {
+                        9
+                    } else if old.anchor != new.anchor {
+                        10
+                    } else if old.region != new.region {
+                        11
+                    } else if old.target_bounds != new.target_bounds {
+                        12
+                    } else if old.parameter_block != new.parameter_block {
+                        13
+                    } else if old.coverage != new.coverage {
+                        14
+                    } else if old.signature != new.signature {
+                        15
+                    } else if old.frame_demand != new.frame_demand {
+                        16
+                    } else if old != new {
+                        17
+                    } else {
+                        return None;
+                    })
+                })
+                .unwrap_or(17),
+        };
+        MISSES[reason].fetch_add(1, Ordering::Relaxed);
+        maybe_report();
+    }
+
+    fn maybe_report() {
+        let hits = HITS.load(Ordering::Relaxed);
+        let misses: u64 = MISSES.iter().map(|value| value.load(Ordering::Relaxed)).sum();
+        if (hits + misses) % 600 != 0 {
+            return;
+        }
+        let reasons = REASONS
+            .iter()
+            .zip(&MISSES)
+            .filter_map(|(name, count)| {
+                let count = count.load(Ordering::Relaxed);
+                (count > 0).then(|| format!("{name}={count}"))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!("typhon.compile_memo hits={hits} misses={misses} {reasons}");
+    }
+}
 
 /// The compiler never reads the scene's generation or its generation-salted
 /// signature, which change every frame; compare only what it consumes.
