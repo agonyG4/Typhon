@@ -640,16 +640,16 @@ fn resolved_native_frame_scene_carries_workspace_presentation_sample() {
     let socket_name = format!("typhon-workspace-frame-sample-{}", process::id());
     let mut server = OwnCompositorServer::bind_cpu_composition(&socket_name)
         .expect("bind compositor for workspace-frame sample regression");
-    server
-        .set_animation_configuration(oblivion_one::animation_control::AnimationConfiguration {
+    server.set_animation_configuration_for_test(
+        oblivion_one::animation_control::AnimationConfiguration {
             enabled: true,
             overrides: std::collections::BTreeMap::from([(
                 oblivion_one::animation_control::AnimationSlot::WorkspaceSwitch,
                 oblivion_one::animation_control::AnimationEffect::WorkspaceSlide,
             )]),
             ..oblivion_one::animation_control::AnimationConfiguration::default()
-        })
-        .expect("enable workspace slide for frame-scene regression");
+        },
+    );
     server.install_native_frame_test_scene(
         vec![test_surface(
             691,

@@ -207,9 +207,14 @@ impl crate::compositor::CompositorState {
         crate::animation_control::AnimationControlSnapshot,
         crate::animation_control::AnimationPersistenceError,
     > {
-        let enabled = configuration.enabled;
         self.animation_control
             .set_configuration(configuration, self.animation_runtime_capabilities())?;
+        self.sync_animation_policy();
+        Ok(self.animation_control_snapshot())
+    }
+
+    fn sync_animation_policy(&mut self) {
+        let enabled = self.animation_control.enabled();
         self.presentation_animator.set_enabled(enabled);
         self.set_lifecycle_animation_enabled(enabled);
         self.reconcile_lifecycle_animation_policy();
@@ -229,7 +234,6 @@ impl crate::compositor::CompositorState {
                 crate::compositor::RenderGenerationCause::WorkspaceSwitch,
             );
         }
-        Ok(self.animation_control_snapshot())
     }
 }
 
@@ -347,6 +351,18 @@ impl OwnCompositorServer {
 
     pub fn animation_control_snapshot(&self) -> crate::animation_control::AnimationControlSnapshot {
         self.state.animation_control_snapshot()
+    }
+
+    /// Applies an animation fixture in memory for tests of the compositor binary.
+    #[doc(hidden)]
+    pub fn set_animation_configuration_for_test(
+        &mut self,
+        configuration: crate::animation_control::AnimationConfiguration,
+    ) {
+        self.state
+            .animation_control
+            .apply_configuration(configuration);
+        self.state.sync_animation_policy();
     }
 
     pub fn set_animation_configuration(

@@ -222,12 +222,16 @@ impl AnimationControlState {
             .validate_runtime_mutation(&self.configuration, runtime_capabilities)
             .map_err(|_| AnimationPersistenceError::Invalid)?;
         self.store.write(&candidate)?;
+        self.apply_configuration(candidate);
+        Ok(self.snapshot(runtime_capabilities))
+    }
+
+    pub(crate) fn apply_configuration(&mut self, candidate: AnimationConfiguration) {
         self.configuration = candidate;
         self.source = "runtime".to_string();
         self.startup_override = false;
         self.legacy_style = None;
         self.generation = self.generation.saturating_add(1);
-        Ok(self.snapshot(runtime_capabilities))
     }
 }
 
