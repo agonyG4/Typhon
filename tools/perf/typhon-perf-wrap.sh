@@ -11,7 +11,15 @@
 # Sampling stays off (-D -1) until typhon-perf-scene.sh writes "enable".
 set -euo pipefail
 
-real_binary="${TYPHON_PERF_REAL_BINARY:-/home/agony/GitHub/Typhon/target/release/oblivion-one}"
+# Prefer the frame-pointer build (see below); fall back to the repo release.
+fp_binary=/mnt/Aether/Desktop/GitHub/Typhon-target/release/oblivion-one
+if [[ -z "${TYPHON_PERF_REAL_BINARY:-}" && -x "$fp_binary" ]]; then
+    real_binary="$fp_binary"
+    default_call_graph=fp
+else
+    real_binary="${TYPHON_PERF_REAL_BINARY:-/home/agony/GitHub/Typhon/target/release/oblivion-one}"
+    default_call_graph="dwarf,${TYPHON_PERF_STACK:-16384}"
+fi
 out_dir="${TYPHON_PERF_DIR:-/mnt/Aether/Desktop/GitHub/Typhon-target/diagnostics/perf}"
 mkdir -p -- "$out_dir"
 ctl="$out_dir/perf.ctl"
@@ -22,13 +30,17 @@ stamp="$(date +%Y%m%d-%H%M%S)"
 printf '%s\n' "$real_binary" >"$out_dir/session-$stamp.binary"
 sha256sum -- "$real_binary" >>"$out_dir/session-$stamp.binary"
 
-# DWARF unwinding works with the release profile (line tables + unwind
-# tables); no frame-pointer build is needed. 499 Hz keeps overhead small.
+# DWARF unwinding does NOT work on this binary (2026-11-24: most samples
+# had no frames, the rest stopped at the first Typhon frame). Build the
+# frame-pointer binary first:
+#   RUSTFLAGS="-C force-frame-pointers=yes" \
+#   CARGO_TARGET_DIR=/mnt/Aether/Desktop/GitHub/Typhon-target cargo build --release
+# 499 Hz keeps overhead small.
 # --user-callchains is required: with perf_event_paranoid=2 any callchain
 # request that does not exclude kernel frames fails to open the event.
 exec perf record \
     -F "${TYPHON_PERF_FREQ:-499}" \
-    --call-graph "dwarf,${TYPHON_PERF_STACK:-16384}" \
+    --call-graph "${TYPHON_PERF_CALL_GRAPH:-$default_call_graph}" \
     -e cycles:u \
     --user-callchains \
     --clockid CLOCK_MONOTONIC \
