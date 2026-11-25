@@ -796,7 +796,7 @@ impl CompositorState {
         if !desired.is_empty() {
             self.move_windows_to_locations(&desired);
         }
-        let mut names = HashMap::new();
+        let mut names = HashMap::default();
         let mut kept = Vec::new();
         for (source, target) in &destination {
             if let Some(name) = self.workspace_names.remove(source) {

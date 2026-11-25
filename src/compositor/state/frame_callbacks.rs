@@ -1258,7 +1258,7 @@ mod tests {
 
     #[test]
     fn callback_reaction_is_scoped_to_the_committing_surface() {
-        let mut clocks = HashMap::new();
+        let mut clocks = HashMap::default();
         CompositorState::surface_callback_admission(&mut clocks, 1, 100);
 
         let surface_b_commit = CompositorState::surface_callback_commit_timing(&mut clocks, 2, 110);
@@ -1272,7 +1272,7 @@ mod tests {
 
     #[test]
     fn callback_reaction_inverse_order_remains_surface_local() {
-        let mut clocks = HashMap::new();
+        let mut clocks = HashMap::default();
         CompositorState::surface_callback_admission(&mut clocks, 2, 100);
 
         let surface_a_commit = CompositorState::surface_callback_commit_timing(&mut clocks, 1, 110);
@@ -1284,7 +1284,7 @@ mod tests {
 
     #[test]
     fn callback_admission_is_consumed_by_the_next_commit_only() {
-        let mut clocks = HashMap::new();
+        let mut clocks = HashMap::default();
         CompositorState::surface_callback_admission(&mut clocks, 1, 100);
 
         let first = CompositorState::surface_callback_commit_timing(&mut clocks, 1, 150);

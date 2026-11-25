@@ -560,7 +560,7 @@ impl CompositorState {
 
     pub(in crate::compositor) fn note_lifecycle_precapture_source_withdrawal(
         &mut self,
-        surface_ids: &HashSet<u32>,
+        surface_ids: &rustc_hash::FxHashSet<u32>,
     ) {
         let leases = self
             .retained_lifecycle_payloads

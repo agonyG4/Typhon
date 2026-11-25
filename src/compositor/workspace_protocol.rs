@@ -218,7 +218,7 @@ impl WorkspaceProtocolState {
 
         let mut group_binding = WorkspaceGroupBinding {
             resource: group,
-            entered_outputs: HashSet::new(),
+            entered_outputs: HashSet::default(),
         };
         for output in outputs
             .iter()

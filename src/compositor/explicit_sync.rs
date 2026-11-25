@@ -297,7 +297,7 @@ impl SyncobjSurfaceState {
         &self,
         metrics: &mut CoreComplianceMetrics,
         trace: &mut ProtocolErrorTrace,
-        terminal_client_ids: &mut std::collections::HashSet<ClientId>,
+        terminal_client_ids: &mut rustc_hash::FxHashSet<ClientId>,
         code: u32,
         message: &str,
     ) {

@@ -65,8 +65,8 @@ impl CompositorState {
         xdg_surface_id: u32,
     ) -> Option<XdgWindowGeometry> {
         let mut stack = vec![(xdg_surface_id, 0_i64, 0_i64)];
-        let mut visited = HashSet::new();
-        let mut children_by_parent = HashMap::<u32, Vec<u32>>::new();
+        let mut visited = HashSet::default();
+        let mut children_by_parent = HashMap::<u32, Vec<u32>>::default();
         for (surface_id, lifecycle) in &self.surface_role_lifecycles {
             if let Some(LiveRoleInstance::Subsurface { parent_id }) = lifecycle.live_instance {
                 children_by_parent
@@ -172,7 +172,7 @@ impl CompositorState {
 
     fn xdg_surface_tree_root_for_surface(&self, surface_id: u32) -> Option<u32> {
         let mut root_surface_id = surface_id;
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         while visited.insert(root_surface_id) {
             match self
                 .surface_role_lifecycles

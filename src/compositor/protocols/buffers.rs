@@ -282,7 +282,7 @@ fn wl_drm_prime_buffer_data(
     allowed_formats: &[u32],
     metrics: &mut CoreComplianceMetrics,
     trace: &mut ProtocolErrorTrace,
-    terminal_client_ids: &mut std::collections::HashSet<wayland_server::backend::ClientId>,
+    terminal_client_ids: &mut rustc_hash::FxHashSet<wayland_server::backend::ClientId>,
     identity: BufferIdentity,
 ) -> Option<DmabufBufferData> {
     if request.width <= 0 || request.height <= 0 || request.offset0 < 0 || request.stride0 <= 0 {
@@ -359,7 +359,7 @@ fn wl_drm_prime_buffer_data(
 fn post_wl_drm_protocol_error(
     metrics: &mut CoreComplianceMetrics,
     trace: &mut ProtocolErrorTrace,
-    terminal_client_ids: &mut std::collections::HashSet<wayland_server::backend::ClientId>,
+    terminal_client_ids: &mut rustc_hash::FxHashSet<wayland_server::backend::ClientId>,
     resource: &wl_drm::WlDrm,
     code: wl_drm::Error,
     message: &str,

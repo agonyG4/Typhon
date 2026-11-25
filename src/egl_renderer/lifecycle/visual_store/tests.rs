@@ -146,7 +146,7 @@ fn retained_cascaded_source_commands_keep_admission_origin_and_clip_after_isolat
 
     let full_scene = vec![first, second, target.clone(), child.clone()];
     let retained = vec![target.clone(), child.clone()];
-    let presentation_generations = [(8, 1), (9, 1), (1, 1), (2, 1)].into();
+    let presentation_generations = [(8, 1), (9, 1), (1, 1), (2, 1)].into_iter().collect();
     let layout = std::sync::Arc::new(
         compositor::FrozenLifecycleRenderLayout::capture(
             &full_scene,

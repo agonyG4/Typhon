@@ -144,8 +144,8 @@ impl CompositorState {
             state: self,
             nodes: Vec::new(),
             external_content_update_dependencies: Vec::new(),
-            seen: HashSet::new(),
-            visiting: HashSet::new(),
+            seen: HashSet::default(),
+            visiting: HashSet::default(),
         };
         extractor.visit_commit(root_surface_id, root_commit);
         PreparedContentUpdateCandidate {
@@ -1109,7 +1109,7 @@ impl CompositorState {
     pub(in crate::compositor) fn debug_assert_surface_tree_invariants(&self) {
         #[cfg(debug_assertions)]
         {
-            let mut renderable_ids = HashSet::new();
+            let mut renderable_ids = HashSet::default();
             for surface in &self.renderable_surfaces {
                 debug_assert!(renderable_ids.insert(surface.surface_id));
                 if let Some(parent_id) = surface.placement.parent_surface_id {

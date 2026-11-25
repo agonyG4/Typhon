@@ -259,7 +259,7 @@ impl CompositorState {
             .collect::<HashMap<_, _>>();
         let visible_ids = by_id.keys().copied().collect::<HashSet<_>>();
         let mut roots_with_trees = Vec::new();
-        let mut seen_ids = HashSet::new();
+        let mut seen_ids = HashSet::default();
         let root_ids = original_order
             .iter()
             .copied()

@@ -2027,7 +2027,7 @@ fn kitty_like_resize_swapchain_never_selects_destroyed_buffer_identity() {
     let keys = [buffer_b, buffer_c, buffer_d].map(|identity| {
         crate::render_backend::buffer::DmabufImageKey::from_handle(identity.id(), &handle)
     });
-    let mut fake_renderer_cache = HashMap::from([(old_key.clone(), 'A')]);
+    let mut fake_renderer_cache = HashMap::from_iter([(old_key.clone(), 'A')]);
     let mut selected = Vec::new();
 
     fake_renderer_cache.remove(&old_key);

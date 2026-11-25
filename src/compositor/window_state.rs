@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 
 use wayland_protocols::xdg::shell::server::xdg_toplevel;
 
@@ -173,7 +172,7 @@ impl WindowState {
         self.minimized_surfaces.push(surface);
     }
 
-    pub(super) fn remove_minimized_surface_ids(&mut self, surface_ids: &HashSet<u32>) {
+    pub(super) fn remove_minimized_surface_ids(&mut self, surface_ids: &rustc_hash::FxHashSet<u32>) {
         self.minimized_surfaces
             .retain(|surface| !surface_ids.contains(&surface.surface_id));
     }

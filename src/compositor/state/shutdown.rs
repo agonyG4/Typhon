@@ -130,8 +130,8 @@ pub(in crate::compositor) fn remove_surface_tree_dependency(
 pub(in crate::compositor) fn ordered_surface_tree_prefix_end_indices(
     commits: impl IntoIterator<Item = (usize, u32, bool, bool)>,
 ) -> HashMap<u32, usize> {
-    let mut prefix_end = HashMap::new();
-    let mut blocked = HashMap::<u32, bool>::new();
+    let mut prefix_end = HashMap::default();
+    let mut blocked = HashMap::<u32, bool>::default();
     for (index, surface_id, ready, pacing_protected) in commits {
         if blocked.get(&surface_id).copied().unwrap_or(false) {
             continue;

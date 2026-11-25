@@ -586,7 +586,7 @@ impl CompositorState {
 
     pub(in crate::compositor) fn check_output_binding_invariants(&self) -> bool {
         #[allow(clippy::mutable_key_type)]
-        let mut object_ids = HashSet::new();
+        let mut object_ids = HashSet::default();
         self.output_resources.iter().all(|binding| {
             binding.resource.is_alive()
                 && self.logical_output_ids.contains(&binding.output_id)
@@ -608,7 +608,7 @@ impl CompositorState {
 
     /// Logical outputs whose layout rectangle the mapped surface overlaps.
     fn surface_overlapping_outputs(&mut self, surface_id: u32) -> HashSet<OutputId> {
-        let mut outputs = HashSet::new();
+        let mut outputs = HashSet::default();
         let Some((left, top, right, bottom)) = self.surface_layout_rect(surface_id) else {
             return outputs;
         };
@@ -660,7 +660,7 @@ impl CompositorState {
 
     fn surface_is_effectively_mapped_for_output(&self, surface_id: u32) -> bool {
         let mut current = Some(surface_id);
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         while let Some(id) = current {
             if !visited.insert(id)
                 || !self

@@ -8,7 +8,7 @@ use crate::presentation_animation::{
     PresentationRetainedVisualIdentity, PresentationRetainedVisualKind, PresentationRevisionId,
 };
 use crate::window_lifecycle_animation::{LifecycleVisualGroup, valid_lifecycle_visual_group};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const MAX_RETAINED_LIFECYCLE_ENTRIES: usize = 256;
@@ -213,7 +213,7 @@ impl RetainedLifecyclePayloadStore {
 
     pub(crate) fn entries_for_source_withdrawal(
         &self,
-        surface_ids: &HashSet<u32>,
+        surface_ids: &rustc_hash::FxHashSet<u32>,
     ) -> Vec<(
         PresentationRetainedVisualIdentity,
         Arc<RetainedLifecyclePayload>,

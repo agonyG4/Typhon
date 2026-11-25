@@ -588,7 +588,7 @@ impl DmabufParamsData {
         plane: PendingDmabufPlane,
         metrics: &mut CoreComplianceMetrics,
         trace: &mut ProtocolErrorTrace,
-        terminal_client_ids: &mut std::collections::HashSet<wayland_server::backend::ClientId>,
+        terminal_client_ids: &mut rustc_hash::FxHashSet<wayland_server::backend::ClientId>,
     ) {
         if self.is_used() {
             post_dmabuf_protocol_error(
@@ -652,7 +652,7 @@ impl DmabufParamsData {
         allowed_formats: &[GpuFormat],
         metrics: &mut CoreComplianceMetrics,
         trace: &mut ProtocolErrorTrace,
-        terminal_client_ids: &mut std::collections::HashSet<wayland_server::backend::ClientId>,
+        terminal_client_ids: &mut rustc_hash::FxHashSet<wayland_server::backend::ClientId>,
     ) -> bool {
         if !self.mark_used(params, metrics, trace, terminal_client_ids) {
             return false;
@@ -737,7 +737,7 @@ impl DmabufParamsData {
         allowed_formats: &[GpuFormat],
         metrics: &mut CoreComplianceMetrics,
         trace: &mut ProtocolErrorTrace,
-        terminal_client_ids: &mut std::collections::HashSet<wayland_server::backend::ClientId>,
+        terminal_client_ids: &mut rustc_hash::FxHashSet<wayland_server::backend::ClientId>,
         identity: BufferIdentity,
     ) -> Option<DmabufBufferData> {
         if !self.validate_for_create(
@@ -792,7 +792,7 @@ impl DmabufParamsData {
         device: &[u8],
         metrics: &mut CoreComplianceMetrics,
         trace: &mut ProtocolErrorTrace,
-        terminal_client_ids: &mut std::collections::HashSet<wayland_server::backend::ClientId>,
+        terminal_client_ids: &mut rustc_hash::FxHashSet<wayland_server::backend::ClientId>,
     ) {
         // Imports always target the single importer device, so a valid
         // sampling device is only a hint and needs no storage.
@@ -820,7 +820,7 @@ impl DmabufParamsData {
         params: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
         metrics: &mut CoreComplianceMetrics,
         trace: &mut ProtocolErrorTrace,
-        terminal_client_ids: &mut std::collections::HashSet<wayland_server::backend::ClientId>,
+        terminal_client_ids: &mut rustc_hash::FxHashSet<wayland_server::backend::ClientId>,
     ) -> bool {
         let mut used = self.used.lock().unwrap();
         if *used {
@@ -847,7 +847,7 @@ impl DmabufParamsData {
 fn post_dmabuf_protocol_error(
     metrics: &mut CoreComplianceMetrics,
     trace: &mut ProtocolErrorTrace,
-    terminal_client_ids: &mut std::collections::HashSet<wayland_server::backend::ClientId>,
+    terminal_client_ids: &mut rustc_hash::FxHashSet<wayland_server::backend::ClientId>,
     resource: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
     code: zwp_linux_buffer_params_v1::Error,
     message: &str,

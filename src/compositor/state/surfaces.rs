@@ -621,7 +621,7 @@ impl CompositorState {
         &self,
         surface_ids: impl IntoIterator<Item = u32>,
     ) -> SurfaceDamagePresentation {
-        let mut sampled = HashSet::new();
+        let mut sampled = HashSet::default();
         let mut sampled_commits = Vec::new();
         for surface_id in surface_ids {
             self.append_surface_damage_sample(surface_id, None, &mut sampled, &mut sampled_commits);
@@ -634,7 +634,7 @@ impl CompositorState {
         surface_ids: impl IntoIterator<Item = u32>,
         exact_surface_commit: Option<(u32, SurfaceCommitSequence)>,
     ) -> SurfaceDamagePresentation {
-        let mut sampled = HashSet::new();
+        let mut sampled = HashSet::default();
         let mut sampled_commits = Vec::new();
         // An exact commit is a frozen render-time identity. Give it precedence
         // over the current journal entry if a caller includes the same surface

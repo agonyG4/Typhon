@@ -821,7 +821,7 @@ impl CompositorState {
             let mut surface_ids = self
                 .surface_topology
                 .placement_surface_ids_for_root(root_surface_id)
-                .collect::<std::collections::HashSet<_>>();
+                .collect::<rustc_hash::FxHashSet<_>>();
             surface_ids.insert(surface_id);
             if let Some(window) = self.window_mut(window_id) {
                 window.state.remove_minimized_surface_ids(&surface_ids);
@@ -858,7 +858,7 @@ impl CompositorState {
     }
 
     fn subsurface_role_would_cycle(&self, surface_id: u32, mut parent_id: u32) -> bool {
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         while visited.insert(parent_id) {
             if parent_id == surface_id {
                 return true;

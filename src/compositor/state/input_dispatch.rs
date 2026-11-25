@@ -427,7 +427,7 @@ impl CompositorState {
         let utime_hi = (timestamp_usec >> 32) as u32;
         let utime_lo = (timestamp_usec & 0xffff_ffff) as u32;
         let relative_pointers = self.relative_pointer_resources.clone();
-        let mut dispatched_resource_ids = HashSet::new();
+        let mut dispatched_resource_ids = HashSet::default();
         for relative_pointer in relative_pointers {
             if !relative_pointer.resource.is_alive() || !relative_pointer.source_pointer.is_alive()
             {

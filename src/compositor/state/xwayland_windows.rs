@@ -113,7 +113,7 @@ impl CompositorState {
         let mut surface_ids = self
             .surface_topology
             .placement_surface_ids_for_root(root_surface_id)
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<rustc_hash::FxHashSet<_>>();
         surface_ids.insert(root_surface_id);
 
         let withdrawn_ids = self

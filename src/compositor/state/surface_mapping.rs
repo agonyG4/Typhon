@@ -192,7 +192,7 @@ impl CompositorState {
         Vec<Option<SurfaceContentMapping>>,
         (u32, SurfaceMappingError, Option<wp_viewport::WpViewport>),
     > {
-        let mut effective_states = HashMap::new();
+        let mut effective_states = HashMap::default();
         let mut references = external_content_update_dependencies.to_vec();
         for (surface_id, commit) in nodes {
             if !effective_states.contains_key(surface_id) {

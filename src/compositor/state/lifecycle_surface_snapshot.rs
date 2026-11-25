@@ -2,7 +2,7 @@ use crate::compositor::{
     RenderableSurface, SurfacePlacement, SurfacePresentationKey, SurfaceVisualAperture,
 };
 use crate::render_backend::buffer::BufferSize;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 /// Presentation-only topology captured for one immutable lifecycle payload.
 /// Its retained lifecycle entry owns the exact admission-time surfaces until
@@ -64,9 +64,9 @@ impl RetainedSurfacePresentationSnapshot {
     pub(crate) fn capture(
         root_surface_id: u32,
         surfaces: &[RenderableSurface],
-        presentation_generations: &HashMap<u32, u64>,
+        presentation_generations: &rustc_hash::FxHashMap<u32, u64>,
     ) -> Result<Self, LifecycleSurfaceCaptureFailure> {
-        let mut by_surface_id = HashMap::with_capacity(surfaces.len());
+        let mut by_surface_id = HashMap::with_capacity_and_hasher(surfaces.len(), Default::default());
         for (index, surface) in surfaces.iter().enumerate() {
             if by_surface_id.insert(surface.surface_id, index).is_some() {
                 return Err(LifecycleSurfaceCaptureFailure::InvalidSurfaceTopology);
@@ -129,14 +129,14 @@ impl RetainedSurfacePresentationSnapshot {
             result
         }
 
-        let mut ancestry = HashMap::from([(root_surface_id, true)]);
+        let mut ancestry = HashMap::from_iter([(root_surface_id, true)]);
         for surface in surfaces {
             if !reaches_root(
                 surface.surface_id,
                 root_surface_id,
                 surfaces,
                 &by_surface_id,
-                &mut HashSet::new(),
+                &mut HashSet::default(),
                 &mut ancestry,
             ) {
                 continue;
@@ -164,8 +164,8 @@ impl RetainedSurfacePresentationSnapshot {
             })
             .collect::<HashMap<_, _>>();
 
-        let mut nodes_by_key = HashMap::new();
-        let mut invalid_render_parent = HashSet::new();
+        let mut nodes_by_key = HashMap::default();
+        let mut invalid_render_parent = HashSet::default();
         for surface in surfaces {
             if !ancestry.get(&surface.surface_id).copied().unwrap_or(false) {
                 continue;
@@ -254,7 +254,7 @@ impl RetainedSurfacePresentationSnapshot {
         if !nodes_by_key.contains_key(&root_key) {
             return Err(LifecycleSurfaceCaptureFailure::InvalidSurfaceTopology);
         }
-        let mut valid_ancestry = HashMap::new();
+        let mut valid_ancestry = HashMap::default();
         let nodes = surfaces
             .iter()
             .filter_map(|surface| {
@@ -264,7 +264,7 @@ impl RetainedSurfacePresentationSnapshot {
                     root_key,
                     &nodes_by_key,
                     &invalid_render_parent,
-                    &mut HashSet::new(),
+                    &mut HashSet::default(),
                     &mut valid_ancestry,
                 ) {
                     nodes_by_key.get(&key).cloned()
@@ -290,7 +290,7 @@ impl RetainedSurfacePresentationSnapshot {
     pub(crate) fn project(
         &self,
         live_surfaces: &[RenderableSurface],
-        presentation_generations: &HashMap<u32, u64>,
+        presentation_generations: &rustc_hash::FxHashMap<u32, u64>,
     ) -> Vec<RenderableSurface> {
         let live_by_key = live_surfaces
             .iter()
@@ -359,7 +359,7 @@ impl RetainedSurfacePresentationSnapshot {
             result
         }
 
-        let mut available = HashMap::new();
+        let mut available = HashMap::default();
         self.nodes
             .iter()
             .filter_map(|node| {
@@ -368,7 +368,7 @@ impl RetainedSurfacePresentationSnapshot {
                     self.root_key,
                     &live_by_key,
                     &nodes_by_key,
-                    &mut HashSet::new(),
+                    &mut HashSet::default(),
                     &mut available,
                 )
                 .then(|| {
@@ -398,7 +398,7 @@ impl RetainedSurfacePresentationSnapshot {
         if captured_surfaces.len() != self.nodes.len() {
             return None;
         }
-        let mut by_surface_id = HashMap::with_capacity(captured_surfaces.len());
+        let mut by_surface_id = HashMap::with_capacity_and_hasher(captured_surfaces.len(), Default::default());
         for surface in captured_surfaces {
             if by_surface_id.insert(surface.surface_id, surface).is_some() {
                 return None;
@@ -511,7 +511,7 @@ mod tests {
         ));
         captured_child.render_target_size = Some(BufferSize::new(60, 61).expect("target size"));
 
-        let generations = HashMap::from([(42, 7), (43, 9)]);
+        let generations = HashMap::from_iter([(42, 7), (43, 9)]);
         let snapshot = RetainedSurfacePresentationSnapshot::capture(
             42,
             &[root.clone(), captured_child.clone()],
@@ -602,7 +602,7 @@ mod tests {
         let root = test_surface(42, SurfacePlacement::root());
         let child = test_surface(43, SurfacePlacement::subsurface(42, 1, 2));
         let grandchild = test_surface(44, SurfacePlacement::subsurface(43, 3, 4));
-        let generations = HashMap::from([(42, 1), (43, 1), (44, 1), (45, 1)]);
+        let generations = HashMap::from_iter([(42, 1), (43, 1), (44, 1), (45, 1)]);
         let snapshot = RetainedSurfacePresentationSnapshot::capture(
             42,
             &[root.clone(), child.clone(), grandchild.clone()],
@@ -644,7 +644,7 @@ mod tests {
         let reincarnated_parent = test_surface(43, SurfacePlacement::subsurface(42, -48, 72));
         let reincarnated = snapshot.project(
             &[root, reincarnated_parent.clone(), grandchild],
-            &HashMap::from([(42, 1), (43, 2), (44, 1)]),
+            &HashMap::from_iter([(42, 1), (43, 2), (44, 1)]),
         );
         assert_eq!(
             reincarnated
@@ -663,7 +663,7 @@ mod tests {
         let snapshot = RetainedSurfacePresentationSnapshot::capture(
             42,
             &[root.clone(), child.clone()],
-            &HashMap::from([(42, 7), (43, 9)]),
+            &HashMap::from_iter([(42, 7), (43, 9)]),
         )
         .expect("captured source topology");
 
@@ -699,7 +699,7 @@ mod tests {
             RetainedSurfacePresentationSnapshot::capture(
                 42,
                 &[root.clone(), child.clone()],
-                &HashMap::from([(43, 1)]),
+                &HashMap::from_iter([(43, 1)]),
             )
             .expect_err("root generation is required"),
             LifecycleSurfaceCaptureFailure::MissingPresentationGeneration
@@ -708,7 +708,7 @@ mod tests {
             RetainedSurfacePresentationSnapshot::capture(
                 42,
                 &[root, child],
-                &HashMap::from([(42, 1)]),
+                &HashMap::from_iter([(42, 1)]),
             )
             .expect_err("retained descendant generation is required"),
             LifecycleSurfaceCaptureFailure::MissingPresentationGeneration
@@ -719,7 +719,7 @@ mod tests {
     fn capture_reports_missing_root_and_invalid_root_topology() {
         let root = test_surface(42, SurfacePlacement::root());
         assert_eq!(
-            RetainedSurfacePresentationSnapshot::capture(42, &[], &HashMap::new())
+            RetainedSurfacePresentationSnapshot::capture(42, &[], &HashMap::default())
                 .expect_err("missing renderable root"),
             LifecycleSurfaceCaptureFailure::NoRenderableRoot
         );
@@ -728,13 +728,13 @@ mod tests {
             RetainedSurfacePresentationSnapshot::capture(
                 42,
                 &[invalid_root],
-                &HashMap::from([(42, 1)]),
+                &HashMap::from_iter([(42, 1)]),
             )
             .expect_err("root must be a topology root"),
             LifecycleSurfaceCaptureFailure::InvalidSurfaceTopology
         );
         assert!(
-            RetainedSurfacePresentationSnapshot::capture(42, &[root], &HashMap::from([(42, 1)]),)
+            RetainedSurfacePresentationSnapshot::capture(42, &[root], &HashMap::from_iter([(42, 1)]),)
                 .is_ok()
         );
     }

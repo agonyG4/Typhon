@@ -1,7 +1,7 @@
 use crate::astrea_screen_capture::server::{
     astrea_screen_capture_manager_v1, astrea_screen_capture_v1,
 };
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 use super::screencopy::ScreencopyPending;
 use super::window_preview::{LEGACY_MAX_WINDOW_PREVIEW_EDGE, MAX_WINDOW_PREVIEW_EDGE};
@@ -275,7 +275,7 @@ impl CompositorState {
         // ClientId is the compositor's exact authenticated identity key; it is
         // intentionally retained as the pending-capture map key.
         #[allow(clippy::mutable_key_type)]
-        let mut failed = HashMap::new();
+        let mut failed = HashMap::default();
         std::mem::swap(&mut failed, &mut self.astrea_screen_captures);
         for (client_id, pending) in failed {
             if pending.output_id == output_id {

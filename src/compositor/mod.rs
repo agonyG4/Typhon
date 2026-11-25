@@ -15,11 +15,14 @@ pub use clipboard_bridge::{
     NoopClipboardBridge,
 };
 use gpu_protocol_capabilities::GpuProtocolCapabilities;
+// Compositor state maps are keyed by compositor-allocated ids; SipHash's
+// HashDoS resistance buys nothing and showed up at ~10% of main-thread time.
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 pub use screen_capture::{AstreaScreenCapturePending, ScreenCaptureRequest};
 pub use screencopy::ScreencopyPending;
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     fs::File,
     io,
     os::fd::{AsFd, OwnedFd},

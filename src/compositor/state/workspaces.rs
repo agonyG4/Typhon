@@ -1040,8 +1040,8 @@ impl CompositorState {
 
     pub(in crate::compositor) fn reconcile_workspace_inheritance(&mut self) {
         let window_ids = self.desktop_windows.keys().copied().collect::<Vec<_>>();
-        let mut desired = HashMap::with_capacity(window_ids.len());
-        let mut resolving = HashSet::new();
+        let mut desired = HashMap::with_capacity_and_hasher(window_ids.len(), Default::default());
+        let mut resolving = HashSet::default();
         for window_id in window_ids {
             let _ = self.resolve_inherited_workspace(window_id, &mut desired, &mut resolving);
         }

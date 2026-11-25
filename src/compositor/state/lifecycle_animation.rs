@@ -1412,7 +1412,7 @@ impl CompositorState {
             .map(|lamp| lamp.root_surface_id)
             .collect::<HashSet<_>>();
         let mut frozen = Vec::new();
-        let mut frozen_roots = HashSet::new();
+        let mut frozen_roots = HashSet::default();
         for lifecycle_sample in &sample.samples {
             if self.presentation_animator.active_retained_visual(
                 lifecycle_sample.presentation_identity.scene_node_id(),

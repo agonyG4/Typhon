@@ -450,7 +450,7 @@ impl CompositorState {
         }
 
         let mut competing_content_above = false;
-        let mut seen_roots = HashSet::new();
+        let mut seen_roots = HashSet::default();
         for surface in self.active_scene_surfaces() {
             let root_surface_id = self.presentation_owner_root_for_surface(surface.surface_id);
             if !seen_roots.insert(root_surface_id) {
@@ -482,7 +482,7 @@ impl CompositorState {
                 .iter()
                 .position(|surface| surface.surface_id == owner_root_surface_id)
                 .expect("dominant fullscreen owner is present in the active scene");
-            let mut seen_underlay_roots = HashSet::new();
+            let mut seen_underlay_roots = HashSet::default();
             for surface in self
                 .active_scene_surfaces()
                 .iter()
@@ -506,7 +506,7 @@ impl CompositorState {
             }
         }
 
-        let mut counted_roots = HashSet::new();
+        let mut counted_roots = HashSet::default();
         for surface in self.active_scene_surfaces() {
             let root_surface_id = self.presentation_owner_root_for_surface(surface.surface_id);
             if !counted_roots.insert(root_surface_id)
@@ -1148,8 +1148,8 @@ impl CompositorState {
 
         let mut transformed = surfaces.to_vec();
         let canonical_origins = render::surface_origins(surfaces.as_ref());
-        let mut presented_origins = HashMap::new();
-        let mut natural_scale_surfaces = HashMap::new();
+        let mut presented_origins = HashMap::default();
+        let mut natural_scale_surfaces = HashMap::default();
         for (root_surface_id, window_rect, presented_window_rect) in window_transforms {
             // Like Hyprland, a maximize/fullscreen box animates around client
             // content kept at its natural scale: cropped while the box is

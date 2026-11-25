@@ -1362,7 +1362,7 @@ impl CompositorState {
         if outputs.is_empty() {
             return self.arranged_layer_geometries_on(None, include_unmapped_surface_id);
         }
-        let mut geometries = HashMap::new();
+        let mut geometries = HashMap::default();
         for output_id in outputs {
             geometries.extend(
                 self.arranged_layer_geometries_on(Some(output_id), include_unmapped_surface_id),
@@ -1399,7 +1399,7 @@ impl CompositorState {
             .collect::<Vec<_>>();
         exclusive.sort_by_key(|(_, state, _, order)| (state.layer, *order));
 
-        let mut geometries = HashMap::new();
+        let mut geometries = HashMap::default();
         for (surface_id, state, edge, _) in exclusive {
             let geometry = self.calculate_layer_geometry_in_rect(state, usable);
             geometries.insert(surface_id, geometry);

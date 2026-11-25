@@ -798,7 +798,7 @@ fn astrea_shell_pid_restart_transfer_authorizes_only_the_replacement() {
 
 #[test]
 fn astrea_shell_shortcuts_allow_authorized_shell_descendant_pid() {
-    let mut authorized = HashSet::new();
+    let mut authorized = HashSet::default();
     authorized.insert(10);
 
     assert!(astrea_shell_pid_is_authorized_with_lookup(
@@ -830,7 +830,7 @@ fn astrea_shell_shortcuts_allow_authorized_shell_descendant_pid() {
 
 #[test]
 fn astrea_shell_shortcuts_do_not_authorize_a_reparented_process_by_uid() {
-    let authorized_pids = HashSet::new();
+    let authorized_pids = HashSet::default();
     assert!(!astrea_shell_pid_is_authorized_with_lookup(
         30,
         &authorized_pids,

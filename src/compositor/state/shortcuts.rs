@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn clipboard_shell_authorization_requires_exact_live_process_identity() {
-        let mut registered_start_times = HashMap::from([(100_u32, 900_u64)]);
+        let mut registered_start_times = HashMap::from_iter([(100_u32, 900_u64)]);
 
         assert!(astrea_shell_pid_has_registered_identity_with_lookup(
             100,

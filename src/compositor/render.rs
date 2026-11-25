@@ -2317,7 +2317,7 @@ impl FrozenLifecycleRenderLayout {
     pub fn capture(
         scene_surfaces: &[RenderableSurface],
         retained_surfaces: &[RenderableSurface],
-        presentation_generations: &HashMap<u32, u64>,
+        presentation_generations: &rustc_hash::FxHashMap<u32, u64>,
     ) -> Option<Self> {
         let mut scene_index_by_id = HashMap::with_capacity(scene_surfaces.len());
         for (index, surface) in scene_surfaces.iter().enumerate() {
@@ -5169,7 +5169,7 @@ mod tests {
         assert_eq!(active_visible[0], SurfaceTargetRect::new(136, 136, 80, 70));
         assert_eq!(active_visible[1], SurfaceTargetRect::new(201, 193, 25, 13));
 
-        let presentation_generations = HashMap::from([(3, 11), (4, 12)]);
+        let presentation_generations = HashMap::from_iter([(3, 11), (4, 12)]);
         let frozen = FrozenLifecycleRenderLayout::capture(
             &scene,
             &[target.clone(), child.clone()],

@@ -318,7 +318,7 @@ impl SurfaceTopologyState {
 
     #[cfg(debug_assertions)]
     fn debug_assert_stack_invariant(parent_id: u32, stack: &[u32]) {
-        let mut stack_ids = HashSet::new();
+        let mut stack_ids = HashSet::default();
         debug_assert!(stack.iter().all(|surface_id| stack_ids.insert(*surface_id)));
         debug_assert_eq!(stack.iter().filter(|id| **id == parent_id).count(), 1);
     }
@@ -407,7 +407,7 @@ mod tests {
         topology.set_placement(2, SurfacePlacement::subsurface(1, 0, 0));
         topology.set_placement(3, SurfacePlacement::subsurface(1, 0, 0));
         topology.commit_subsurface_stack(1, vec![1, 2]);
-        let visible = HashSet::from([1, 2, 3]);
+        let visible = HashSet::from_iter([1, 2, 3]);
         let mut order = Vec::new();
 
         topology.append_surface_tree_order(1, &visible, &mut order);
