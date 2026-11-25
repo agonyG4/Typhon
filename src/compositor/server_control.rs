@@ -430,6 +430,64 @@ impl OwnCompositorServer {
         ))
     }
 
+    /// `window.move`: places a Wayland window's root surface at a logical
+    /// output position, the same placement update an interactive move makes.
+    /// Benches use it to put a client at a fixed spot (blur overlap changes
+    /// render cost, and new windows cascade by window count). X11 windows are
+    /// refused: their frame geometry has a separate authority.
+    pub fn dispatch_window_move_control(
+        &mut self,
+        request_id: u64,
+        args: serde_json::Value,
+    ) -> (ControlResponse, bool) {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Args {
+            id: u64,
+            x: i32,
+            y: i32,
+        }
+        let failure = |message: &'static str| {
+            (
+                ControlResponse::failure(
+                    request_id,
+                    ControlError::new(ControlErrorCode::InvalidArgument, message),
+                ),
+                false,
+            )
+        };
+        let Ok(args) = serde_json::from_value::<Args>(args) else {
+            return failure("window.move requires id, x and y");
+        };
+        let Some(window_id) = std::num::NonZeroU64::new(args.id).map(WindowId::new) else {
+            return failure("unknown window id");
+        };
+        let Some(window) = self.state.window(window_id) else {
+            return failure("unknown window id");
+        };
+        if matches!(window.backend, WindowBackend::X11(_)) {
+            return failure("window.move does not support X11 windows");
+        }
+        let root_surface_id = window.root_surface_id;
+        let placement = crate::compositor::surface::SurfacePlacement {
+            local_x: args.x,
+            local_y: args.y,
+            ..self.state.surface_placement(root_surface_id)
+        };
+        let moved = self.state.set_surface_placement_with_cause(
+            root_surface_id,
+            placement,
+            crate::compositor::RenderGenerationCause::WindowMove,
+        );
+        (
+            ControlResponse::success(
+                request_id,
+                serde_json::json!({"id": args.id, "x": args.x, "y": args.y, "moved": moved}),
+            ),
+            moved,
+        )
+    }
+
     pub fn dispatch_window_decoration_policy_control(
         &mut self,
         request_id: u64,

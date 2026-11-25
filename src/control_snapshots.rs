@@ -616,6 +616,17 @@ pub struct WindowSnapshot {
     pub focus_serial: Option<u64>,
 }
 
+/// Result of `window.move`: the requested root position and whether the
+/// placement changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowMoveSnapshot {
+    pub id: u64,
+    pub x: i32,
+    pub y: i32,
+    pub moved: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
@@ -1205,6 +1216,7 @@ pub enum AstreactlResult {
     Outputs(OutputListSnapshot),
     Windows(WindowListSnapshot),
     WindowDecorationPolicy(WindowDecorationPolicySnapshot),
+    WindowMove(WindowMoveSnapshot),
     ActiveWindow(ActiveWindowSnapshot),
     KeyboardLayout(KeyboardLayoutSnapshot),
     KeyboardConfiguration(KeyboardConfigurationSnapshot),

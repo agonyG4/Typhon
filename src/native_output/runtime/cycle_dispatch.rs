@@ -963,6 +963,15 @@ impl NativeRuntime {
                 ControlError::new(ControlErrorCode::InvalidCommand, "unknown control command"),
             ));
         };
+        if command == ControlCommand::WindowMove {
+            let (response, moved) = self
+                .server
+                .dispatch_window_move_control(request.id, request.args);
+            if moved {
+                self.queued_redraw_requested = true;
+            }
+            return Some(response);
+        }
         if command == ControlCommand::WindowDecorationPolicySet {
             let (response, visual_changed, window_is_x11) = self
                 .server

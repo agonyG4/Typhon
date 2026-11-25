@@ -99,6 +99,7 @@ pub enum ControlCommand {
     WindowRestore,
     WindowClose,
     WindowDecorationPolicySet,
+    WindowMove,
 }
 
 impl ControlCommand {
@@ -162,6 +163,7 @@ impl ControlCommand {
             Self::WindowRestore => "window.restore",
             Self::WindowClose => "window.close",
             Self::WindowDecorationPolicySet => "window.decoration-policy.set",
+            Self::WindowMove => "window.move",
         }
     }
 
@@ -225,6 +227,7 @@ impl ControlCommand {
             "window.restore" => Self::WindowRestore,
             "window.close" => Self::WindowClose,
             "window.decoration-policy.set" => Self::WindowDecorationPolicySet,
+            "window.move" => Self::WindowMove,
             _ => return None,
         })
     }

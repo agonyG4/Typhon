@@ -11,6 +11,9 @@
 #   vesktop   Vesktop scroll through the CDP script, only when a diagnostic
 #             Vesktop listens on 127.0.0.1:19422
 # Keep the desktop as it is between runs; compare runs in the same boot.
+# New windows cascade by window count, and a client under a blurred bar or
+# Dock makes that blur rerun every frame, so on Typhon the cube is moved to
+# a fixed spot clear of the shell (CUBE_X/CUBE_Y, default output centre).
 set -euo pipefail
 
 run="${1:?run label}"
@@ -27,7 +30,20 @@ scene idle 10
 echo "== cube"
 vkcube --wsi wayland >/dev/null 2>&1 &
 gears=$!  # client pid
-sleep 3
+sleep 2
+astreactl="$here/../../target/release/astreactl"
+if pgrep -x oblivion-one >/dev/null && [[ -x "$astreactl" ]]; then
+    cube_id="$("$astreactl" --instance "${TYPHON_INSTANCE:-oblivion-one-tty}" --json windows 2>/dev/null | python3 -c '
+import json, sys
+ids = [w["id"] for w in json.load(sys.stdin)["windows"] if w.get("pid") == int(sys.argv[1])]
+print(ids[0] if ids else "")' "$gears")"
+    if [[ -n "$cube_id" ]]; then
+        "$astreactl" --instance "${TYPHON_INSTANCE:-oblivion-one-tty}" window move "$cube_id" "${CUBE_X:-710}" "${CUBE_Y:-290}" || true
+    else
+        echo "cube window not found; placement not fixed" >&2
+    fi
+fi
+sleep 1
 EXTRA_PIDS="$gears" scene cube 10
 kill "$gears" 2>/dev/null || true
 wait "$gears" 2>/dev/null || true

@@ -19,6 +19,7 @@ astreactl windows
 astreactl activewindow
 astreactl window decoration-policy WINDOW_ID server
 astreactl window decoration-policy WINDOW_ID client-preference
+astreactl window move WINDOW_ID X Y
 astreactl keyboard config
 astreactl keyboard layout
 astreactl keyboard next
@@ -71,6 +72,12 @@ decoration or `client-preference` to restore the window's normal preference.
 The result names the window ID, requested policy, and effective decoration
 mode. The `windows` listing retains the strict protocol version-one snapshot
 shape and does not include decoration-policy fields.
+
+`window move` places a Wayland window's root surface at logical output
+position X,Y, the placement an interactive move would set. Benches use it to
+pin a client to a fixed spot (new windows cascade by window count, and a
+client under a blurred bar or Dock reruns that blur every frame). X11
+windows are refused.
 
 `animation set` takes one JSON object as a single argument and rejects anything
 else. `wallpaper` commands do not talk to the Typhon control socket: they use

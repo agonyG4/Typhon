@@ -89,6 +89,10 @@ fn decode_command_result(
             serde_json::from_value::<WindowDecorationPolicySnapshot>(value)
                 .map(AstreactlResult::WindowDecorationPolicy)
         }
+        "window.move" => {
+            serde_json::from_value::<crate::control_snapshots::WindowMoveSnapshot>(value)
+                .map(AstreactlResult::WindowMove)
+        }
         "active-window" => {
             serde_json::from_value::<ActiveWindowSnapshot>(value).map(AstreactlResult::ActiveWindow)
         }

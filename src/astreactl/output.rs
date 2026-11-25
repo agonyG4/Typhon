@@ -148,6 +148,13 @@ pub fn human(result: &AstreactlResult) -> String {
             sanitize_terminal_text(&snapshot.policy),
             sanitize_terminal_text(&snapshot.effective_mode)
         ),
+        AstreactlResult::WindowMove(snapshot) => format!(
+            "Window {} moved to {},{}{}",
+            snapshot.id,
+            snapshot.x,
+            snapshot.y,
+            if snapshot.moved { "" } else { " (unchanged)" }
+        ),
         AstreactlResult::ActiveWindow(snapshot) => snapshot
             .window
             .as_ref()

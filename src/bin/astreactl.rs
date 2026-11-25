@@ -897,9 +897,27 @@ fn parse_decoration_command(
 fn parse_window_command(
     positionals: &[String],
 ) -> Result<(&'static str, &'static str, serde_json::Value), AstreactlError> {
+    if positionals.len() == 4 && positionals[0] == "move" {
+        let id = positionals[1]
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id != 0)
+            .ok_or_else(|| AstreactlError::Usage("invalid window ID".to_string()))?;
+        let coordinate = |value: &String| {
+            value
+                .parse::<i32>()
+                .map_err(|_| AstreactlError::Usage("window move requires integer X Y".to_string()))
+        };
+        return Ok((
+            "window.move",
+            "window.move",
+            serde_json::json!({"id": id, "x": coordinate(&positionals[2])?, "y": coordinate(&positionals[3])?}),
+        ));
+    }
     if positionals.len() != 3 || positionals[0] != "decoration-policy" {
         return Err(AstreactlError::Usage(
-            "window command requires decoration-policy ID server|client-preference".to_string(),
+            "window command requires decoration-policy ID server|client-preference or move ID X Y"
+                .to_string(),
         ));
     }
     let id = positionals[1]
