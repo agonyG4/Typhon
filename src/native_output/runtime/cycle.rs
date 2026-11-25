@@ -539,6 +539,10 @@ impl NativeRuntime {
                 metrics.record_input_ready();
             }
             metrics.record_work_decision(work_decision);
+            super::resource_efficiency::note_wake_reasons(
+                cycle.wakeup.reasons.bits(),
+                work_decision.work_class == NativeWorkClass::NoOutputWork,
+            );
             if operation_plan.service_input && !operation_plan.dispatch_wayland_read_side {
                 metrics.record_input_only_cycle();
             }

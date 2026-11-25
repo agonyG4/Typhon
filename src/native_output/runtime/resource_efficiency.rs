@@ -1,4 +1,36 @@
 use oblivion_one::control_snapshots::ResourceEfficiencyPerformanceSnapshot;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Counted where the primary scene is resolved, which has no access to the
+/// runtime's metrics; read into every snapshot.
+static SCENE_RESOLVES: AtomicU64 = AtomicU64::new(0);
+static SCENE_RESOLVES_WITHOUT_PRIMARY_WORK: AtomicU64 = AtomicU64::new(0);
+
+static WAKE_REASON_CYCLES: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+static IDLE_WAKE_REASON_CYCLES: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+
+pub(super) fn note_wake_reasons(bits: u32, no_output_work: bool) {
+    for (index, counter) in WAKE_REASON_CYCLES.iter().enumerate() {
+        if bits & (1 << index) != 0 {
+            counter.fetch_add(1, Ordering::Relaxed);
+            if no_output_work {
+                IDLE_WAKE_REASON_CYCLES[index].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn load_counters(counters: &[AtomicU64; 24]) -> [u64; 24] {
+    std::array::from_fn(|index| counters[index].load(Ordering::Relaxed))
+}
+
+pub(super) fn note_scene_resolve() {
+    SCENE_RESOLVES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn note_scene_resolve_without_primary_work() {
+    SCENE_RESOLVES_WITHOUT_PRIMARY_WORK.fetch_add(1, Ordering::Relaxed);
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ResourceEfficiencyMetrics {
@@ -36,7 +68,7 @@ pub(crate) struct ResourceEfficiencyMetrics {
 }
 
 impl ResourceEfficiencyMetrics {
-    pub(super) const fn snapshot(&self) -> ResourceEfficiencyPerformanceSnapshot {
+    pub(super) fn snapshot(&self) -> ResourceEfficiencyPerformanceSnapshot {
         ResourceEfficiencyPerformanceSnapshot {
             native_cycles: self.native_cycles,
             input_ready: self.input_ready,
@@ -69,6 +101,11 @@ impl ResourceEfficiencyMetrics {
             commit_timing_planning_replans: self.commit_timing_planning_replans,
             presentation_planning_runs: self.presentation_planning_runs,
             presentation_planning_skips: self.presentation_planning_skips,
+            scene_resolves: SCENE_RESOLVES.load(Ordering::Relaxed),
+            scene_resolves_without_primary_work: SCENE_RESOLVES_WITHOUT_PRIMARY_WORK
+                .load(Ordering::Relaxed),
+            wake_reason_cycles: load_counters(&WAKE_REASON_CYCLES),
+            idle_wake_reason_cycles: load_counters(&IDLE_WAKE_REASON_CYCLES),
         }
     }
 
@@ -382,9 +419,15 @@ mod tests {
         metrics.record_presentation_planning_run();
         metrics.record_presentation_planning_skip();
 
+        let snapshot = metrics.snapshot();
         assert_eq!(
-            metrics.snapshot(),
+            snapshot,
             ResourceEfficiencyPerformanceSnapshot {
+                // Process-wide counters other tests may also bump.
+                scene_resolves: snapshot.scene_resolves,
+                scene_resolves_without_primary_work: snapshot.scene_resolves_without_primary_work,
+                wake_reason_cycles: snapshot.wake_reason_cycles,
+                idle_wake_reason_cycles: snapshot.idle_wake_reason_cycles,
                 native_cycles: 1,
                 input_ready: 1,
                 raw_input_events: 1,

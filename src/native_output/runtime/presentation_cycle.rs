@@ -1776,6 +1776,7 @@ impl NativeRuntime {
                 );
                 let scene_resolve_started_at_ns =
                     slow_cycle_enabled.then(monotonic_now_ns).transpose()?;
+                super::resource_efficiency::note_scene_resolve();
                 let (resolved_scene, output_damage) = resolve_scene_and_damage(
                     presented_planes
                         .primary
@@ -1855,6 +1856,7 @@ impl NativeRuntime {
                     physical_state_may_change,
                 );
                 if primary_admission == CompositedPrimaryAdmission::NoPrimaryWork {
+                    super::resource_efficiency::note_scene_resolve_without_primary_work();
                     let surface_damage = scene_changed.then(|| {
                         let sampled_surface_ids = resolved_scene.surface_ids().collect::<Vec<_>>();
                         let exact_cursor_commit = cursor_render_mode

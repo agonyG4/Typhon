@@ -1060,6 +1060,14 @@ pub struct ResourceEfficiencyPerformanceSnapshot {
     pub commit_timing_planning_replans: u64,
     pub presentation_planning_runs: u64,
     pub presentation_planning_skips: u64,
+    /// Primary scenes resolved for composition, and how many of those found
+    /// no primary work (empty damage) and were dropped unrendered.
+    pub scene_resolves: u64,
+    pub scene_resolves_without_primary_work: u64,
+    /// Native cycles per reactor wake-reason bit (`WakeReasons` bit index),
+    /// all cycles and cycles that ended with no output work.
+    pub wake_reason_cycles: [u64; 24],
+    pub idle_wake_reason_cycles: [u64; 24],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1576,6 +1584,10 @@ mod tests {
                 "commitTimingPlanningReplans": 0,
                 "presentationPlanningRuns": 0,
                 "presentationPlanningSkips": 0,
+                "sceneResolves": 0,
+                "sceneResolvesWithoutPrimaryWork": 0,
+                "wakeReasonCycles": (vec![0u64; 24]),
+                "idleWakeReasonCycles": (vec![0u64; 24]),
             },
             "gpuResidency": crate::gpu_residency::GpuResidencySnapshot::default(),
             "timingScopes": {},
