@@ -18,7 +18,7 @@ python3 "$(dirname -- "$0")/perf_live_snapshot.py" "$data" "$snapshot"
 # perf follows every child of the compositor (shell, apps); keep only the
 # compositor's own threads.
 pid="${COMPOSITOR_PID:-$(pgrep -x oblivion-one | head -1)}"
-common=(-i "$snapshot" --time "$window" --pid "$pid" --stdio --percent-limit 0.7)
+common=(-i "$snapshot" --time "$window" --pid "$pid" --stdio --percentage relative --percent-limit 0.7)
 
 echo "### threads ($label)"
 perf report "${common[@]}" --no-children --sort comm -g none 2>/dev/null | grep -E '^ +[0-9]'
