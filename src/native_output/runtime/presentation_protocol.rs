@@ -89,13 +89,16 @@ pub(super) fn log_wait_for_presentation(
     scheduler_decision: SchedulerDecision,
     metrics: ProtocolCycleMetrics,
 ) -> NativeResult<()> {
-    let snapshot = scanout.buffer_snapshot();
     let event = if scheduler_decision == SchedulerDecision::WaitForBuffer {
         frame_pacing.wait_for_buffer_count += 1;
         "wait_for_buffer"
     } else {
         "wait_for_pageflip"
     };
+    if !frame_pacing.trace_active() && !perf.enabled() {
+        return Ok(());
+    }
+    let snapshot = scanout.buffer_snapshot();
     let now_ns = monotonic_now_ns()?;
     let mut fields = vec![
         frame_id_field(frame_pacing.active),

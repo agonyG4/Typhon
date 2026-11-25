@@ -3355,6 +3355,11 @@ impl NativeFramePacing {
             ],
         );
     }
+    /// Whether `log` records anything; callers skip building fields when not.
+    pub(crate) const fn trace_active(&self) -> bool {
+        self.trace.is_some()
+    }
+
     pub(crate) fn log(&self, event: &str, fields: Vec<PacingField>) {
         if let Some(trace) = &self.trace {
             trace.send(pacing_line(event, &fields));

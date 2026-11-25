@@ -48,10 +48,15 @@ pub(crate) struct NativePerfLogger {
 }
 
 impl NativePerfLogger {
+    /// Read once per process: this is called on every frame path (42
+    /// sites), and each `env::var` takes the environment lock and allocates.
     pub(crate) fn from_env() -> Self {
-        let enabled = std::env::var("OBLIVION_ONE_PERF_LOG")
-            .ok()
-            .is_some_and(|value| native_perf_log_value_enabled(&value));
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            std::env::var("OBLIVION_ONE_PERF_LOG")
+                .ok()
+                .is_some_and(|value| native_perf_log_value_enabled(&value))
+        });
         Self { enabled }
     }
 
