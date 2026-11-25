@@ -942,6 +942,15 @@ impl PresentationEngine {
         self.clip_tracks.contains_key(&scene_node_id)
     }
 
+    /// True while any geometry, opacity or clip track exists. Callers that
+    /// would build the visible scene-node set only to test it against the
+    /// tracks check this first: it is false on almost every frame.
+    pub fn has_any_track(&self) -> bool {
+        !self.geometry_tracks.is_empty()
+            || !self.opacity_tracks.is_empty()
+            || !self.clip_tracks.is_empty()
+    }
+
     pub fn has_pending_visible(&self, visible_scene_nodes: &[SceneNodeId]) -> bool {
         visible_scene_nodes.iter().any(|scene_node_id| {
             self.geometry_tracks.contains_key(scene_node_id)

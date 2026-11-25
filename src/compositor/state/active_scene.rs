@@ -633,6 +633,11 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn presentation_animation_has_pending_visible(&self) -> bool {
+        // Building the presentation targets cost ~4% of main-thread time on
+        // every cycle, almost always to answer "no track exists".
+        if !self.presentation_animator.has_any_track() {
+            return false;
+        }
         let surfaces = self.native_frame_renderable_surfaces();
         let targets = self.native_frame_presentation_targets(surfaces.as_ref());
         let mut visible_keys = targets.scene_node_ids().collect::<Vec<_>>();
