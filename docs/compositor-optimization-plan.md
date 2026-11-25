@@ -36,6 +36,49 @@ Conclusions:
 So the order is: measure where the CPU goes per scene, then cut per-frame
 work, then the throughput items.
 
+## Results so far (2026-11-25)
+
+Benches pin vkcube at 710,290 (`astreactl window move`, `fc389441`):
+before that, cascade placement put it under a different blur each session
+and the render thread varied by 50% between runs. A window layout change
+between restarts still moves the numbers, so a change that can be toggled
+at runtime is compared in one session (`astreactl effects retained on|off`).
+
+| Change | Commit | Measured |
+|---|---|---|
+| Per-root transaction cap 8 → 64 (NVIDIA WSI sends two FIFO commits per frame; vkcube was disconnected) | `92cf7963` | vkcube runs at 165 Hz |
+| FxHash for compositor state maps | `37cf4631` | cube main 9.9 → 9.4 % (with the next two) |
+| Animation check returns at once without tracks | `27419db9` | |
+| Coverage fast-reject, application surfaces only | `3c12bef2`, `2ec039f2` | analysis gone from the profile (was 3.2 % of main), cube main −0.3 pt |
+| Perf-log switch read once, skipped frame-skip fields | `8215b2aa` | small |
+| Shared-backdrop consumers keep retained outputs | `5b499541` | cube over a blurred kitty: render 5.7-6.0 → 4.6-4.8 % |
+
+Reference with the cube pinned, same boot: main 8.4-8.5 %, render 4.6-4.8 %,
+KMS 2.0 %.
+
+Findings that changed the plan:
+
+- **1.1 cycles.** ~8.8 reactor cycles per presented frame (vkcube), a third
+  with no output work. They are the frame's own stage handoffs (render
+  done, fence, KMS commit, continuation, ~127/s each), and the main-thread
+  cost follows frames, not cycles. Scene resolve runs once per frame with
+  none dropped (`455e2d13` counters). Low value; parked.
+- **1.2 incremental scene.** Over 1 960 samples the scene build is 7.5 % of
+  the main thread (≤0.7 pt CPU at 165 fps) in a 730-line function.
+  Deprioritized. The main-thread profile is flat: Wayland dispatch 11 %,
+  pageflip settle 7 %, commit transactions 7 %, allocation and copies most of
+  the rest. Kernel time is 1.4 pt (`/proc` utime/stime).
+- **1.4 GL.** About 65 % of the render thread is NVIDIA driver time. GL
+  calls per frame (`TYPHON_GL_CALL_COUNT`): cube 9.9 FBO binds, 22.7 draws,
+  3.3 program switches; Vesktop scroll 14.3 FBO binds. Blur reruns during
+  scroll are now rare (shell blurs recapture in 7-13 % of frames, the shared
+  consumer hits every frame). Remaining GL-call cost is about 1-1.5 pt at
+  165 fps.
+
+Tooling added: frame-pointer build for callchains (the wrapper prefers it),
+`perf_live_snapshot.py` to read a perf.data still being written, relative
+percentages per pid in the report.
+
 ## Phase 0: measurement harness (done)
 
 `tools/perf/` makes CPU profiling reproducible on the live session without
