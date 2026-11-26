@@ -217,6 +217,21 @@ impl
                     }
                 });
             }
+            astrea_background_effect_coverage_v1::Request::SetOpacity { opacity } => {
+                if !opacity.is_finite() {
+                    state.post_protocol_error_deferred(
+                        client,
+                        resource,
+                        astrea_background_effect_coverage_v1::Error::InvalidGeometry,
+                        "opacity is not finite",
+                    );
+                    return;
+                }
+                let opacity = opacity.clamp(0.0, 1.0);
+                surface.update_pending_background_effect_coverage(|coverage| {
+                    coverage.get_or_insert_with(EffectCoverage::default).opacity = opacity;
+                });
+            }
             astrea_background_effect_coverage_v1::Request::Clear => {
                 surface.set_pending_background_effect_coverage(None);
             }

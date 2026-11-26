@@ -59,7 +59,7 @@ Core/XDG request matrix, but they must remain synchronized with
 | `ext_foreign_toplevel_image_capture_source_manager_v1` | 1 | Implemented |
 | `wp_color_manager_v1` | 3 | Partial |
 | `astrea_effects_manager_v1` | 1 | Implemented (qualified native background-effect profile only) |
-| `astrea_background_effect_coverage_manager_v1` | 1 | Implemented (qualified native background-effect profile only; authenticated private refinement) |
+| `astrea_background_effect_coverage_manager_v1` | 2 | Implemented (qualified native background-effect profile only; authenticated private refinement) |
 | `zwp_relative_pointer_manager_v1` | 1 | Partial |
 | `zwp_pointer_constraints_v1` | 1 | Partial |
 | `wp_pointer_warp_v1` | 1 | Partial |

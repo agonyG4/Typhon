@@ -145,6 +145,7 @@ impl CompositorState {
         // corners, so the client/titlebar join must not get a second cutout.
         let frame = self.server_decoration_outer_rect(root.surface_id, client);
         Some(crate::effects::EffectCoverage {
+            opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: frame.x(),
                 y: frame.y(),

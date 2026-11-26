@@ -28,6 +28,20 @@ mod tests {
     }
 
     #[test]
+    fn coverage_opacity_defaults_opaque_and_clamps() {
+        assert_eq!(EffectCoverage::default().composite_opacity(), 1.0);
+        let fade = |opacity| EffectCoverage {
+            opacity,
+            ..EffectCoverage::default()
+        };
+        assert_eq!(fade(0.25).composite_opacity(), 0.25);
+        assert_eq!(fade(1.5).composite_opacity(), 1.0);
+        assert_eq!(fade(-1.0).composite_opacity(), 0.0);
+        assert_eq!(fade(f64::NAN).composite_opacity(), 1.0);
+        assert!(!fade(0.5).is_enabled());
+    }
+
+    #[test]
     fn analytic_coverage_cpu_reference_handles_shapes_union_and_translation() {
         let rounded_rect = EffectCoverageRoundedRect {
             x: 10.25,
@@ -42,6 +56,7 @@ mod tests {
             c: [48.0, 64.0],
         };
         let rect_only = EffectCoverage {
+            opacity: 1.0,
             rounded_rect: Some(rounded_rect),
             triangle: None,
         };
@@ -52,6 +67,7 @@ mod tests {
         assert!((0.0..1.0).contains(&fractional));
 
         let union = EffectCoverage {
+            opacity: 1.0,
             rounded_rect: Some(rounded_rect),
             triangle: Some(triangle),
         };
@@ -274,10 +290,23 @@ pub enum EffectAlphaMode {
 
 /// A bounded analytic refinement applied at the final effect composite.
 /// Coordinates use output-local logical units and retain subpixel precision.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// `opacity` scales the final composite (a client-driven blur fade); it only
+/// applies while a shape is set, like the rest of the refinement.
+#[derive(Clone, Debug, PartialEq)]
 pub struct EffectCoverage {
     pub rounded_rect: Option<EffectCoverageRoundedRect>,
     pub triangle: Option<EffectCoverageTriangle>,
+    pub opacity: f64,
+}
+
+impl Default for EffectCoverage {
+    fn default() -> Self {
+        Self {
+            rounded_rect: None,
+            triangle: None,
+            opacity: 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -299,6 +328,15 @@ pub struct EffectCoverageTriangle {
 impl EffectCoverage {
     pub fn is_enabled(&self) -> bool {
         self.rounded_rect.is_some() || self.triangle.is_some()
+    }
+
+    /// Multiplier for the final composite: the client's fade, clamped.
+    pub fn composite_opacity(&self) -> f32 {
+        if self.opacity.is_finite() {
+            self.opacity.clamp(0.0, 1.0) as f32
+        } else {
+            1.0
+        }
     }
 
     pub fn translated(&self, dx: f64, dy: f64) -> Option<Self> {

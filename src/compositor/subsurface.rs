@@ -1264,6 +1264,7 @@ mod window_geometry_tests {
     #[test]
     fn cached_coverage_merge_replaces_only_with_explicit_newer_change() {
         let shape = EffectCoverage {
+            opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 1.25,
                 y: 2.5,

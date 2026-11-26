@@ -25,7 +25,7 @@ fn advertised_global_versions_are_centralized() {
     assert_eq!(versions::ZWLR_SCREENCOPY_MANAGER_V1, 3);
     assert_eq!(versions::ZWLR_FOREIGN_TOPLEVEL_MANAGER_V1, 3);
     assert_eq!(versions::EXT_BACKGROUND_EFFECT_MANAGER_V1, 1);
-    assert_eq!(versions::ASTREA_BACKGROUND_EFFECT_COVERAGE_MANAGER_V1, 1);
+    assert_eq!(versions::ASTREA_BACKGROUND_EFFECT_COVERAGE_MANAGER_V1, 2);
 
     let globals = versions::all_globals();
     assert!(globals.contains(&GlobalAdvertisement::new("wl_compositor", 7)));
@@ -49,7 +49,7 @@ fn advertised_global_versions_are_centralized() {
     )));
     assert!(globals.contains(&GlobalAdvertisement::new(
         "astrea_background_effect_coverage_manager_v1",
-        1
+        2
     )));
 
     let mut sorted = globals.to_vec();

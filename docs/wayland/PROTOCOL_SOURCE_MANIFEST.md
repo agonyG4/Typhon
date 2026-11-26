@@ -175,7 +175,7 @@ The target contract is:
 | `astrea_overview_manager_v1` | 1 | always |
 | `astrea_screen_capture_manager_v1` | 3 | authenticated native screenshot and window preview capability |
 | `astrea_effects_manager_v1` | 1 | qualified native background-effect capability |
-| `astrea_background_effect_coverage_manager_v1` | 1 | qualified native background-effect capability; authenticated Astrea refinement |
+| `astrea_background_effect_coverage_manager_v1` | 2 | qualified native background-effect capability; authenticated Astrea refinement |
 | `astrea_toplevel_manager_v1` | 5 | always |
 | `ext_workspace_manager_v1` | 1 | always |
 | `xdg_wm_base` | 7 | always |

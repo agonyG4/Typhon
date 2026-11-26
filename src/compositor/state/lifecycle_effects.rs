@@ -539,6 +539,7 @@ mod natural_scale_effect_tests {
     #[test]
     fn rounded_coverage_is_clipped_to_the_box_and_keeps_its_radius() {
         let coverage = crate::effects::EffectCoverage {
+            opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 100.0,
                 y: 50.0,

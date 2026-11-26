@@ -2375,6 +2375,7 @@ mod surface_region_tests {
     fn analytic_background_coverage_distinguishes_unchanged_clear_and_value() {
         let surface = SurfaceData::new(1);
         let coverage = EffectCoverage {
+            opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 0.25,
                 y: 0.5,

@@ -4845,6 +4845,7 @@ mod tests {
         let (scene, registry) = blur_scene();
         let mut instance = scene.instances[0].clone();
         instance.coverage = Some(EffectCoverage {
+            opacity: 1.0,
             rounded_rect: Some(EffectCoverageRoundedRect {
                 x: 100.25,
                 y: 80.5,
@@ -10021,6 +10022,7 @@ mod tests {
         let mut coverage_builder = candidate_builder();
         let (upsample, fragment, composite) = indices(&coverage_builder);
         coverage_builder.passes[composite].coverage = Some(EffectCoverage {
+            opacity: 1.0,
             rounded_rect: Some(EffectCoverageRoundedRect {
                 x: 2.0,
                 y: 3.0,

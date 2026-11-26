@@ -2,7 +2,7 @@
 <protocol name="astrea_background_effect_coverage_v1">
   <copyright>Copyright 2026 AstreaOS contributors</copyright>
 
-  <interface name="astrea_background_effect_coverage_manager_v1" version="1">
+  <interface name="astrea_background_effect_coverage_manager_v1" version="2">
     <description summary="authenticated analytic refinement for client background blur">
       This private Astrea protocol adds bounded, commit-bound analytic coverage to
       an ext-background-effect-v1 request. The public blur region remains the
@@ -22,7 +22,7 @@
     <request name="destroy" type="destructor"/>
   </interface>
 
-  <interface name="astrea_background_effect_coverage_v1" version="1">
+  <interface name="astrea_background_effect_coverage_v1" version="2">
     <description summary="commit-bound rounded rectangle and triangle coverage">
       At most one rounded rectangle and one triangle are stored. Their union is
       evaluated only during final effect composition. Requests are pending until
@@ -50,6 +50,15 @@
       <arg name="cy" type="fixed"/>
     </request>
     <request name="unset_triangle"/>
+    <request name="set_opacity" since="2">
+      <description summary="fade the composited blur">
+        Scales the final effect composite by opacity, clamped to 0..1, so the
+        blur can fade instead of popping. It applies only while a rounded
+        rectangle or triangle is set. Pending until the wl_surface commits;
+        clear resets it to 1.
+      </description>
+      <arg name="opacity" type="fixed"/>
+    </request>
     <request name="clear"/>
     <request name="destroy" type="destructor"/>
   </interface>

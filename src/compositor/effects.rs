@@ -1647,6 +1647,7 @@ fn hash_effect_coverage(signature: &mut u64, coverage: Option<&EffectCoverage>) 
         return;
     };
     hash(1);
+    hash(coverage.opacity.to_bits());
     if let Some(rect) = coverage.rounded_rect {
         hash(1);
         for value in [rect.x, rect.y, rect.width, rect.height, rect.radius] {
@@ -1791,6 +1792,7 @@ mod tests {
             false,
         );
         let coverage = EffectCoverage {
+            opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 10.0,
                 y: 20.0,
@@ -2651,6 +2653,7 @@ mod tests {
         let region = EffectRegion::from_rect(EffectRect::new(10, 20, 80, 40).unwrap());
         let parameters = EffectParameterBlock::default();
         let base_coverage = EffectCoverage {
+            opacity: 1.0,
             rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                 x: 10.25,
                 y: 20.5,
@@ -2666,6 +2669,7 @@ mod tests {
         };
         let variants = [
             EffectCoverage {
+                opacity: 1.0,
                 rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                     radius: 16.0,
                     ..base_coverage.rounded_rect.unwrap()
@@ -2673,6 +2677,7 @@ mod tests {
                 ..base_coverage.clone()
             },
             EffectCoverage {
+                opacity: 1.0,
                 rounded_rect: Some(crate::effects::EffectCoverageRoundedRect {
                     x: 10.5,
                     ..base_coverage.rounded_rect.unwrap()
@@ -2680,6 +2685,7 @@ mod tests {
                 ..base_coverage.clone()
             },
             EffectCoverage {
+                opacity: 1.0,
                 triangle: Some(crate::effects::EffectCoverageTriangle {
                     c: [44.0, 59.0],
                     ..base_coverage.triangle.unwrap()
@@ -2687,6 +2693,7 @@ mod tests {
                 ..base_coverage.clone()
             },
             EffectCoverage {
+                opacity: 1.0,
                 triangle: None,
                 ..base_coverage.clone()
             },

@@ -1615,7 +1615,11 @@ fn execute_fullscreen_pass_impl(
         ) {
         composite_presentation_opacity(pass.composite_opacity, || {
             renderer.presentation_opacity_for_visual_group(pass.visual_group)
-        })
+        }) * pass
+            .coverage
+            .as_ref()
+            .filter(|coverage| coverage.is_enabled())
+            .map_or(1.0, oblivion_one::effects::EffectCoverage::composite_opacity)
     } else {
         1.0
     };
