@@ -50,16 +50,16 @@
       <arg name="cy" type="fixed"/>
     </request>
     <request name="unset_triangle"/>
+    <request name="clear"/>
+    <request name="destroy" type="destructor"/>
     <request name="set_opacity" since="2">
       <description summary="fade the composited blur">
         Scales the final effect composite by opacity, clamped to 0..1, so the
         blur can fade instead of popping. It applies only while a rounded
         rectangle or triangle is set. Pending until the wl_surface commits;
-        clear resets it to 1.
+        clear resets it to 1. It follows destroy so the v1 opcodes stay put.
       </description>
       <arg name="opacity" type="fixed"/>
     </request>
-    <request name="clear"/>
-    <request name="destroy" type="destructor"/>
   </interface>
 </protocol>

@@ -334,6 +334,20 @@ mod tests {
     use std::{os::unix::net::UnixStream, sync::Arc};
 
     #[test]
+    fn v2_keeps_v1_request_opcodes() {
+        // A v1 client and server must agree on every v1 opcode: set_opacity
+        // (v2) is appended after destroy. Inserting it earlier shifted clear
+        // onto v1's destroy and the shell died on "invalid object".
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_ROUNDED_RECT_OPCODE, 0);
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_UNSET_ROUNDED_RECT_OPCODE, 1);
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_TRIANGLE_OPCODE, 2);
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_UNSET_TRIANGLE_OPCODE, 3);
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_CLEAR_OPCODE, 4);
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_DESTROY_OPCODE, 5);
+        assert_eq!(astrea_background_effect_coverage_v1::REQ_SET_OPACITY_OPCODE, 6);
+    }
+
+    #[test]
     fn geometry_validation_is_bounded_and_rejects_degenerate_values() {
         assert!(validated_rounded_rect(0.25, 0.5, 72.0, 34.0, 17.0).is_some());
         assert_eq!(
