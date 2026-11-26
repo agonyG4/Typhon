@@ -2477,6 +2477,7 @@ impl NativeRuntime {
             render_telemetry,
             pointer_timing,
             cursor_responsiveness,
+            cursor_manager,
             #[cfg(test)]
             native_io_recorder,
             shutdown: _,
@@ -2818,6 +2819,17 @@ impl NativeRuntime {
                         input_state
                             .handle_hardware_input_event_at_with_symbolic(event, symbolic, now_ns),
                     );
+                    if let Some((x, y)) = effect.pointer_motion {
+                        // Shaking while dragging or inside a confined game is
+                        // not a request to find the cursor.
+                        if input_state.pointer_buttons_held()
+                            || input_state.pointer_constraint != NativePointerConstraintState::None
+                        {
+                            cursor_manager.interrupt_cursor_shake();
+                        } else if cursor_manager.note_pointer_motion(x, y, Instant::now()) {
+                            *queued_redraw_requested = true;
+                        }
+                    }
                     let observe_hot_corner =
                         effect.pointer_motion.is_some() && input_state.hot_corners.enabled();
                     if effect.pointer_motion.is_some() || effect.relative_motion.is_some() {

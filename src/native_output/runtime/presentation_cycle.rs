@@ -412,7 +412,9 @@ impl NativeRuntime {
         let slow_cycle_enabled = slow_cycle_trace.enabled();
         let cursor_planning_started_at_ns =
             slow_cycle_enabled.then(monotonic_now_ns).transpose()?;
-        #[rustfmt::skip] synchronize_active_cursor_image(server, cursor_manager, cursor_image, frame_renderer, scanout, queued_redraw_requested);
+        let max_cursor_extent =
+            hardware_cursor_extent(atomic_cursor.as_ref(), legacy_cursor.is_some());
+        #[rustfmt::skip] synchronize_active_cursor_image(server, cursor_manager, cursor_image, frame_renderer, scanout, queued_redraw_requested, max_cursor_extent);
         let (client_cursor, client_surface_content_active, cursor_visible) =
             resolve_native_cursor_visibility(server, input_state);
         #[rustfmt::skip] prepare_legacy_cursor_for_frame(legacy_cursor, kms, target.crtc_id, cursor_image, cursor_render_mode, cursor_manager, server.client_cursor_surface_active(), perf)?;

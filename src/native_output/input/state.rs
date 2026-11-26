@@ -1065,6 +1065,10 @@ impl NativeInputState {
         effect
     }
 
+    pub(crate) fn pointer_buttons_held(&self) -> bool {
+        !self.pressed_pointer_buttons.is_empty()
+    }
+
     fn set_pointer_button_pressed(&mut self, button: u32, pressed: bool) {
         if pressed {
             if !self

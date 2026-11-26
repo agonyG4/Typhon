@@ -746,6 +746,16 @@ impl NativeAtomicCursor {
         self.replace_image_with_source(file, self.theme_image.clone(), NativeCursorSourceKey::Theme)
     }
 
+    /// Pixel size of the cursor plane buffers; images must fit inside it.
+    pub(crate) fn buffer_extent(&self) -> (u32, u32) {
+        self.resources
+            .current
+            .as_ref()
+            .map_or((self.image.width, self.image.height), |buffer| {
+                (buffer.width, buffer.height)
+            })
+    }
+
     pub(crate) fn theme_image_matches(&self, image: &Arc<CompositorCursorImage>) -> bool {
         Arc::ptr_eq(&self.theme_image, image)
     }

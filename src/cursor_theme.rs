@@ -841,6 +841,30 @@ fn select_nearest_frame(frames: &[Image], requested_size: u32) -> Result<Image, 
         .ok_or_else(|| "cursor file has no image frames".to_string())
 }
 
+/// Loads the frame of `path` best suited to drawing `base` at `wanted` px:
+/// the smallest nominal size at least `wanted`, else the largest one. Used by
+/// the shake magnifier so a grown cursor keeps its detail. Returns `None`
+/// when the file holds nothing larger than `base`.
+pub(crate) fn load_largest_static_frame(
+    path: &std::path::Path,
+    base: &CompositorCursorImage,
+    wanted: u32,
+) -> Option<CompositorCursorImage> {
+    let content = read_cursor_file(path).ok()?;
+    validate_xcursor_bounds(&content).ok()?;
+    let frames = xcursor::parser::parse_xcursor(&content)?;
+    let frame = frames
+        .iter()
+        .filter(|frame| frame.size >= wanted)
+        .min_by_key(|frame| frame.size)
+        .or_else(|| frames.iter().max_by_key(|frame| frame.size))?
+        .clone();
+    if frame.width <= base.width {
+        return None;
+    }
+    compositor_image_from_frame(frame, &base.theme, base.requested_size, path.to_path_buf()).ok()
+}
+
 /// Builds the displayed image from the selected frame and, when the file holds
 /// more than one frame at that nominal size, attaches the full frame sequence.
 fn animated_image_from_frames(

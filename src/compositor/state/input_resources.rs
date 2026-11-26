@@ -563,6 +563,14 @@ impl CompositorState {
         self.sync_cursor_visibility_request();
     }
 
+    pub(in crate::compositor) fn set_cursor_magnifier_active(&mut self, active: bool) {
+        if self.cursor_magnifier_active == active {
+            return;
+        }
+        self.cursor_magnifier_active = active;
+        self.advance_render_generation(RenderGenerationCause::CursorState);
+    }
+
     pub(in crate::compositor) fn is_cursor_surface(&self, surface_id: u32) -> bool {
         self.cursor_surface_ids.contains(&surface_id)
     }
@@ -570,7 +578,7 @@ impl CompositorState {
     pub(in crate::compositor) fn client_cursor_render_state(
         &self,
     ) -> Option<ClientCursorRenderState<'_>> {
-        if self.compositor_cursor_override_shape().is_some() {
+        if self.compositor_cursor_override_shape().is_some() || self.cursor_magnifier_active {
             return None;
         }
         if self.cursor_visibility.client_hidden_pointer.is_some() {
@@ -592,10 +600,12 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn client_cursor_surface_active(&self) -> bool {
-        self.focused_client_cursor
-            .as_ref()
-            .and_then(ClientCursorChoice::surface)
-            .is_some()
+        !self.cursor_magnifier_active
+            && self
+                .focused_client_cursor
+                .as_ref()
+                .and_then(ClientCursorChoice::surface)
+                .is_some()
     }
 
     pub(in crate::compositor) fn client_cursor_explicitly_hidden(&self) -> bool {

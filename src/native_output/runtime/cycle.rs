@@ -799,6 +799,10 @@ impl NativeRuntime {
         cycle.redraw_requested |= self
             .cursor_manager
             .animation_frame_due(std::time::Instant::now());
+        if let Some(engaged) = self.cursor_manager.sync_cursor_magnifier_engagement() {
+            self.server.set_cursor_magnifier_active(engaged);
+            cycle.redraw_requested = true;
+        }
         let post_service_state = self.native_runtime_state(&cycle, monotonic_now_ns()?);
         cycle.work_class =
             NativeWorkDomains::from_wakeup(&cycle.wakeup, &post_service_state).work_class;

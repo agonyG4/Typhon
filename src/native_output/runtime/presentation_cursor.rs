@@ -34,16 +34,33 @@ pub(super) fn synchronize_active_cursor_image(
     frame_renderer: &mut NativeFrameRenderer,
     scanout: &mut NativeScanoutBackend,
     queued_redraw_requested: &mut bool,
+    max_cursor_extent: u32,
 ) {
     cursor_manager.collect_retired_generations();
     let base = active_cursor_image(server, cursor_manager);
-    let image = cursor_manager.animated_frame(base, std::time::Instant::now());
+    let image = cursor_manager.presented_frame(base, std::time::Instant::now(), max_cursor_extent);
     if !std::sync::Arc::ptr_eq(cursor_image, &image) {
         *cursor_image = image.clone();
         frame_renderer.set_cursor_image(image.clone());
         scanout.set_cursor_image(image.clone());
         oblivion_one::cursor_theme::install_shared_compositor_cursor(image);
         *queued_redraw_requested = true;
+    }
+}
+
+/// Largest cursor image (px per side) the active cursor path can show; the
+/// shake magnifier never grows the cursor past it.
+pub(super) fn hardware_cursor_extent(
+    atomic_cursor: Option<&NativeAtomicCursor>,
+    legacy_cursor_active: bool,
+) -> u32 {
+    if let Some(cursor) = atomic_cursor {
+        let (width, height) = cursor.buffer_extent();
+        width.min(height)
+    } else if legacy_cursor_active {
+        crate::native_output::NATIVE_HARDWARE_CURSOR_SIZE
+    } else {
+        oblivion_one::cursor_theme::MAX_CURSOR_SIZE
     }
 }
 

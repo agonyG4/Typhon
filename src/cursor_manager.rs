@@ -5,6 +5,7 @@ use crate::control_snapshots::{
     CursorAssetSource, CursorBackendSnapshot, CursorConfigSource, CursorPersistenceSnapshot,
     CursorSnapshot,
 };
+use crate::cursor_magnifier::{CursorMagnifier, MagnifiedCursorCache};
 use crate::cursor_persistence::{CursorConfigurationStore, CursorPersistenceError};
 use crate::cursor_theme::{
     CompositorCursorImage, CompositorCursorShape, CursorAnimationClock, CursorConfiguration,
@@ -163,6 +164,10 @@ pub struct CursorThemeManager {
     protocol_shape_cache: HashMap<ProtocolCursorShape, Arc<CompositorCursorImage>>,
     protocol_shape_fallbacks: HashSet<ProtocolCursorShape>,
     animation: CursorAnimationClock,
+    magnifier: CursorMagnifier,
+    magnified: MagnifiedCursorCache,
+    /// Magnifier engagement last handed to the compositor state.
+    reported_magnifier_engaged: bool,
     diagnostics: CursorDiagnostics,
 }
 
@@ -187,6 +192,9 @@ impl CursorThemeManager {
             protocol_shape_cache: HashMap::new(),
             protocol_shape_fallbacks: HashSet::new(),
             animation: CursorAnimationClock::default(),
+            magnifier: CursorMagnifier::default(),
+            magnified: MagnifiedCursorCache::default(),
+            reported_magnifier_engaged: false,
             diagnostics: CursorDiagnostics::default(),
         }
     }
@@ -388,12 +396,67 @@ impl CursorThemeManager {
         self.animation.frame(base, now)
     }
 
+    /// [`Self::animated_frame`] grown by the shake magnifier, at most
+    /// `max_extent` px on a side (the hardware cursor buffer).
+    pub fn presented_frame(
+        &mut self,
+        base: Arc<CompositorCursorImage>,
+        now: std::time::Instant,
+        max_extent: u32,
+    ) -> Arc<CompositorCursorImage> {
+        let frame = self.animation.frame(base, now);
+        let scale = self.magnifier.advance(now);
+        self.magnified.magnified(frame, scale, max_extent)
+    }
+
+    /// Feeds pointer motion to the shake detector; true when a shake grows
+    /// (or keeps) the cursor magnified.
+    pub fn note_pointer_motion(&mut self, x: f64, y: f64, now: std::time::Instant) -> bool {
+        self.magnifier.note_motion(x, y, now)
+    }
+
+    pub fn interrupt_cursor_shake(&mut self) {
+        self.magnifier.interrupt();
+    }
+
+    pub fn set_cursor_shake_enabled(&mut self, enabled: bool) {
+        self.magnifier.set_enabled(enabled);
+    }
+
+    /// Whether the magnifier owns the cursor image (growing, held or shrinking).
+    pub fn cursor_magnifier_engaged(&self) -> bool {
+        self.magnifier.engaged()
+    }
+
+    /// The new engagement when it changed since the last call; the caller
+    /// hands it to the compositor so client cursor surfaces yield to the
+    /// magnified theme cursor.
+    pub fn sync_cursor_magnifier_engagement(&mut self) -> Option<bool> {
+        let engaged = self.magnifier.engaged();
+        (engaged != self.reported_magnifier_engaged).then(|| {
+            self.reported_magnifier_engaged = engaged;
+            engaged
+        })
+    }
+
     pub fn next_animation_deadline(&self) -> Option<std::time::Instant> {
-        self.animation.next_deadline()
+        let now = std::time::Instant::now();
+        if self.magnifier.engaged() != self.reported_magnifier_engaged {
+            return Some(now);
+        }
+        match (
+            self.animation.next_deadline(),
+            self.magnifier.next_deadline(now),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub fn animation_frame_due(&self, now: std::time::Instant) -> bool {
         self.animation.is_due(now)
+            || self.magnifier.is_due(now)
+            || self.magnifier.engaged() != self.reported_magnifier_engaged
     }
 
     #[cfg(test)]

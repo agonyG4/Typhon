@@ -2224,6 +2224,11 @@ impl OwnCompositorServer {
         self.state.client_cursor_surface_active()
     }
 
+    /// Hands cursor presentation to the shake magnifier (or back).
+    pub fn set_cursor_magnifier_active(&mut self, active: bool) {
+        self.state.set_cursor_magnifier_active(active);
+    }
+
     pub fn interaction_cursor_override_active(&self) -> bool {
         self.state.interaction_cursor_override_active()
     }
