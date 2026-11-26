@@ -398,11 +398,13 @@ impl CompositorState {
             && self.window_interaction.is_none()
     }
 
-    /// Opens the overview, switches its mode, or closes it when that mode is
-    /// already shown.
+    /// Opens the requested overview, or dismisses the one already open.
     pub(in crate::compositor) fn toggle_workspace_overview(&mut self, application: bool) -> bool {
         if !self.pointer_allows_desktop_action() {
             return false;
+        }
+        if self.dismiss_workspace_overview() {
+            return true;
         }
         let mode = if application {
             let Some(root) = self.focused_root_surface_id() else {
@@ -423,26 +425,8 @@ impl CompositorState {
         };
 
         let now = Self::workspace_overview_now();
-        if let Some(open) = self
-            .workspace_overview
-            .as_ref()
-            .map(|overview| overview.exit.is_none())
-        {
-            let same_mode = self
-                .workspace_overview
-                .as_ref()
-                .is_some_and(|overview| overview.mode.is_application() == mode.is_application());
-            // Ctrl+Down is the reverse of Ctrl+Up: it closes Mission Control
-            // instead of morphing it into App Exposé.
-            let closes_mission_control = application
-                && self
-                    .workspace_overview
-                    .as_ref()
-                    .is_some_and(|overview| !overview.mode.is_application());
-            if open && (same_mode || closes_mission_control) {
-                return self.dismiss_workspace_overview();
-            }
-            // Reopen a closing overview, or switch between the two modes.
+        if self.workspace_overview.is_some() {
+            // Reopen from the current presentation of the closing overview.
             let workspace = self.active_workspace();
             let spaces = self.workspace_overview_spaces(workspace, &mode);
             let curve = self.workspace_overview_curve();
@@ -2276,61 +2260,62 @@ mod tests {
     }
 
     #[test]
-    fn overview_mode_switch_keeps_windows_at_their_current_rectangles() {
-        for application in [true] {
-            let mut state = overview_fixture();
-            state.ensure_native_output_id().unwrap();
-            state.focused_window_id = state.window_id_for_surface(301);
-            assert!(state.toggle_workspace_overview(application));
-            finish_animation(&mut state);
-            let targets = state.workspace_overview_targets();
-            let sample = |state: &CompositorState, at| {
-                let mut sample = PresentationSceneSample::empty_for_output(
-                    OutputId::from_raw(1).unwrap(),
-                    at,
-                    crate::presentation_animation::PresentationSampleTimeSource::MonotonicFallback,
-                );
-                state.project_workspace_overview(&mut sample, &targets, at);
-                sample
-            };
-            let before = sample(&state, AnimationTime::from_nanos(0));
-            assert!(state.toggle_workspace_overview(!application));
-            let overview = state.workspace_overview.as_ref().unwrap();
-            assert!(matches!(overview.curve, AnimationCurve::Spring(_)));
-            let started = overview.bar.started_at;
-            let after = sample(&state, started);
-            assert_eq!(
-                after.transform_for_root(301).unwrap().presented_rect,
-                before.transform_for_root(301).unwrap().presented_rect,
-                "switching to App Exposé must start at the visible overview rectangle",
+    fn reopening_into_mission_control_keeps_windows_at_their_current_rectangles() {
+        let mut state = overview_fixture();
+        state.ensure_native_output_id().unwrap();
+        state.focused_window_id = state.window_id_for_surface(301);
+        assert!(state.toggle_workspace_overview(true));
+        finish_animation(&mut state);
+        assert!(state.dismiss_workspace_overview());
+        state.workspace_overview.as_mut().unwrap().open =
+            OverviewMotion::at_rest(0.5, AnimationTime::from_nanos(0));
+        let targets = state.workspace_overview_targets();
+        let sample = |state: &CompositorState, at| {
+            let mut sample = PresentationSceneSample::empty_for_output(
+                OutputId::from_raw(1).unwrap(),
+                at,
+                crate::presentation_animation::PresentationSampleTimeSource::MonotonicFallback,
             );
-            let later = sample(
-                &state,
-                AnimationTime::from_nanos(started.as_nanos() + 100_000_000),
-            );
-            let settled = sample(
-                &state,
-                AnimationTime::from_nanos(started.as_nanos() + 3_000_000_000),
-            );
-            assert_ne!(
-                later.transform_for_root(301).unwrap().presented_rect,
-                after.transform_for_root(301).unwrap().presented_rect
-            );
-            assert_ne!(
-                later.transform_for_root(301).unwrap().presented_rect,
-                settled.transform_for_root(301).unwrap().presented_rect
-            );
-            let opacity = |sample: &PresentationSceneSample| {
-                sample
-                    .opacities
-                    .iter()
-                    .find(|opacity| opacity.root_surface_id == 302)
-                    .map_or(1.0, |opacity| opacity.opacity.get())
-            };
-            assert_eq!(opacity(&after), opacity(&before));
-            assert_eq!(opacity(&later), 1.0);
-            assert_eq!(opacity(&settled), 1.0);
-        }
+            state.project_workspace_overview(&mut sample, &targets, at);
+            sample
+        };
+        let before = sample(&state, AnimationTime::from_nanos(0));
+        assert!(state.toggle_workspace_overview(false));
+        let overview = state.workspace_overview.as_ref().unwrap();
+        assert!(matches!(overview.curve, AnimationCurve::Spring(_)));
+        let started = overview.bar.started_at;
+        let after = sample(&state, started);
+        assert_eq!(
+            after.transform_for_root(301).unwrap().presented_rect,
+            before.transform_for_root(301).unwrap().presented_rect,
+            "reopening into Mission Control must start at the visible overview rectangle",
+        );
+        let later = sample(
+            &state,
+            AnimationTime::from_nanos(started.as_nanos() + 100_000_000),
+        );
+        let settled = sample(
+            &state,
+            AnimationTime::from_nanos(started.as_nanos() + 3_000_000_000),
+        );
+        assert_ne!(
+            later.transform_for_root(301).unwrap().presented_rect,
+            after.transform_for_root(301).unwrap().presented_rect
+        );
+        assert_ne!(
+            later.transform_for_root(301).unwrap().presented_rect,
+            settled.transform_for_root(301).unwrap().presented_rect
+        );
+        let opacity = |sample: &PresentationSceneSample| {
+            sample
+                .opacities
+                .iter()
+                .find(|opacity| opacity.root_surface_id == 302)
+                .map_or(1.0, |opacity| opacity.opacity.get())
+        };
+        assert_eq!(opacity(&after), opacity(&before));
+        assert_eq!(opacity(&later), 1.0);
+        assert_eq!(opacity(&settled), 1.0);
     }
 
     #[test]
@@ -2419,6 +2404,35 @@ mod tests {
         assert_eq!(overview.exit, Some(OverviewExit::Restore));
         assert!(overview.mode_transition.is_none());
         assert!(!overview.mode.is_application());
+    }
+
+    #[test]
+    fn workspace_toggle_closes_app_expose_without_showing_other_workspaces() {
+        let mut state = overview_fixture();
+        state.ensure_native_output_id().unwrap();
+        state.focused_window_id = state.window_id_for_surface(301);
+        let other = state.window_id_for_surface(302).unwrap();
+        assert!(state.move_window_family_to_workspace(other, workspace(2)));
+
+        assert!(state.toggle_workspace_overview(true));
+        finish_animation(&mut state);
+        assert!(state.workspace_overview_surface_is_visible(301));
+        assert!(!state.workspace_overview_surface_is_visible(302));
+
+        assert!(state.toggle_workspace_overview(false));
+        assert!(!state.workspace_overview_surface_is_visible(302));
+        let overview = state.workspace_overview.as_ref().unwrap();
+        assert_eq!(overview.exit, Some(OverviewExit::Restore));
+        assert!(overview.mode.is_application());
+        assert_eq!(state.active_workspace(), workspace(1));
+        assert_eq!(
+            state.regular_workspace_for_presentation_owner(302),
+            Some(workspace(2))
+        );
+
+        finish_animation(&mut state);
+        state.tick_workspace_overview();
+        assert!(!state.workspace_overview_active());
     }
 
     #[test]
