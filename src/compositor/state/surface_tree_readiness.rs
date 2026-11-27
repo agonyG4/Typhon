@@ -68,24 +68,11 @@ impl CompositorState {
         let mut pacing_deadline_changed = false;
         loop {
             self.release_partial_present_holds(&transactions);
-            let root_heads = transactions
-                .iter()
-                .enumerate()
-                .filter_map(|(index, transaction)| {
-                    (!transactions[..index]
-                        .iter()
-                        .any(|previous| previous.root_surface_id == transaction.root_surface_id))
-                    .then_some(index)
-                })
-                .collect::<Vec<_>>();
-            let mut selected = None;
-            for index in root_heads {
-                let transaction = &transactions[index];
-                if self.transaction_is_ready(transaction) {
-                    selected = Some(index);
-                    break;
-                }
-            }
+            let mut seen_roots = HashSet::default();
+            let selected = transactions.iter().position(|transaction| {
+                seen_roots.insert(transaction.root_surface_id)
+                    && self.transaction_is_ready(transaction)
+            });
             let Some(index) = selected else {
                 break;
             };

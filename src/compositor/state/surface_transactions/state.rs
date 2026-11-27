@@ -54,8 +54,8 @@ pub(in crate::compositor) struct SurfaceTransactionState {
     acquire_commit_ids: AcquireCommitIdAllocator,
     pub(in crate::compositor) metrics: SubsurfaceTransactionMetrics,
     /// Parents whose subsurfaces are treated as synchronized until the
-    /// parent's next commit, with the time the hold began.
-    held_parents: HashMap<u32, std::time::Instant>,
+    /// parent's next commit, with its monotonic expiry deadline in nanoseconds.
+    held_parents: HashMap<u32, u64>,
 }
 
 impl SurfaceTransactionState {
@@ -409,12 +409,11 @@ impl SurfaceTransactionState {
 
     /// Makes every subsurface below `parent_id` behave as synchronized until
     /// [`Self::release_parent_hold`]. Returns false when it was already held.
-    pub(in crate::compositor) fn hold_parent(&mut self, parent_id: u32) -> bool {
+    pub(in crate::compositor) fn hold_parent(&mut self, parent_id: u32, deadline_ns: u64) -> bool {
         if self.held_parents.contains_key(&parent_id) {
             return false;
         }
-        self.held_parents
-            .insert(parent_id, std::time::Instant::now());
+        self.held_parents.insert(parent_id, deadline_ns);
         true
     }
 
@@ -422,11 +421,19 @@ impl SurfaceTransactionState {
         self.held_parents.remove(&parent_id).is_some()
     }
 
-    pub(in crate::compositor) fn parent_hold_started_at(
-        &self,
-        parent_id: u32,
-    ) -> Option<std::time::Instant> {
+    pub(in crate::compositor) fn parent_hold_deadline_ns(&self, parent_id: u32) -> Option<u64> {
         self.held_parents.get(&parent_id).copied()
+    }
+
+    pub(in crate::compositor) fn next_parent_hold_deadline_ns(&self) -> Option<u64> {
+        self.held_parents.values().copied().min()
+    }
+
+    pub(in crate::compositor) fn expired_parent_holds(&self, now_ns: u64) -> Vec<u32> {
+        self.held_parents
+            .iter()
+            .filter_map(|(&id, &deadline)| (deadline <= now_ns).then_some(id))
+            .collect()
     }
 
     pub(in crate::compositor) fn cache_commit(
@@ -1056,15 +1063,10 @@ impl SurfaceTransactionState {
     pub(in crate::compositor) fn pending_root_heads(
         &self,
     ) -> impl Iterator<Item = &PendingSurfaceTreeTransaction> {
+        let mut seen = rustc_hash::FxHashSet::default();
         self.pending_surface_tree_transactions
             .iter()
-            .enumerate()
-            .filter_map(|(index, transaction)| {
-                (!self.pending_surface_tree_transactions[..index]
-                    .iter()
-                    .any(|previous| previous.root_surface_id == transaction.root_surface_id))
-                .then_some(transaction)
-            })
+            .filter(move |transaction| seen.insert(transaction.root_surface_id))
     }
 
     pub(in crate::compositor) fn transaction_by_id(

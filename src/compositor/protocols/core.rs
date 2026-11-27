@@ -83,6 +83,8 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompositorState {
             }
             wl_surface::Request::Commit => {
                 let surface_id = data.surface_id();
+                // Expire before capturing lineage and effective synchronization.
+                state.expire_stale_subsurface_holds(crate::compositor::pacing::client_pacing_now_ns());
                 if matches!(
                     state.commit_xwayland_surface_serial(surface_id),
                     Ok(XwaylandSurfaceCommit::AlreadyAssociated) | Err(_)

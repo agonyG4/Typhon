@@ -1,10 +1,13 @@
 #![allow(clippy::question_mark)]
 
 use super::*;
+use crate::compositor::pacing::client_pacing_now_ns;
 use crate::compositor::subsurface::{
     CapturedContentUpdateLineage, CapturedSubsurfaceParentState, CapturedSubsurfaceStackEntry,
     CapturedSurfaceCommitContext, ContentUpdateRef,
 };
+
+const SUBSURFACE_HOLD_LIMIT_NS: u64 = 200_000_000;
 
 #[derive(Debug)]
 pub(super) struct PreparedContentUpdateCandidate {
@@ -328,7 +331,8 @@ impl CompositorState {
         {
             return;
         }
-        if self.surface_transactions.hold_parent(root_surface_id)
+        let deadline_ns = client_pacing_now_ns().saturating_add(SUBSURFACE_HOLD_LIMIT_NS);
+        if self.surface_transactions.hold_parent(root_surface_id, deadline_ns)
             && crate::compositor::fullscreen::fullscreen_trace_enabled()
         {
             eprintln!(
@@ -344,9 +348,9 @@ impl CompositorState {
         root_surface_id: u32,
         reason: &str,
     ) {
-        let Some(started_at) = self
+        let Some(deadline_ns) = self
             .surface_transactions
-            .parent_hold_started_at(root_surface_id)
+            .parent_hold_deadline_ns(root_surface_id)
         else {
             return;
         };
@@ -367,7 +371,7 @@ impl CompositorState {
         if crate::compositor::fullscreen::fullscreen_trace_enabled() {
             eprintln!(
                 "oblivion-one fullscreen: event=subsurface_hold_end root_surface_id={root_surface_id} reason={reason} held_us={}",
-                started_at.elapsed().as_micros()
+                client_pacing_now_ns().saturating_sub(deadline_ns.saturating_sub(SUBSURFACE_HOLD_LIMIT_NS)) / 1_000
             );
         }
         self.reclassify_unreachable_synchronized_commits(
@@ -377,22 +381,9 @@ impl CompositorState {
         );
     }
 
-    /// A client that acks without committing its root must not freeze its
-    /// subsurfaces: the hold expires on the next child commit after the limit.
-    fn expire_stale_subsurface_hold(&mut self, surface_id: u32) {
-        const SUBSURFACE_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_millis(200);
-        let mut root_surface_id = surface_id;
-        while let Some(parent_id) = self.surface_transactions.parent(root_surface_id) {
-            root_surface_id = parent_id;
-        }
-        if root_surface_id == surface_id {
-            return;
-        }
-        if self
-            .surface_transactions
-            .parent_hold_started_at(root_surface_id)
-            .is_some_and(|started_at| started_at.elapsed() >= SUBSURFACE_HOLD_LIMIT)
-        {
+    /// Release expired transition holds even when the client stops committing.
+    pub(in crate::compositor) fn expire_stale_subsurface_holds(&mut self, now_ns: u64) {
+        for root_surface_id in self.surface_transactions.expired_parent_holds(now_ns) {
             self.release_subsurface_hold(root_surface_id, "expired");
         }
     }
@@ -602,7 +593,6 @@ impl CompositorState {
                 _ => {}
             }
         }
-        self.expire_stale_subsurface_hold(surface_id);
         let synchronized = self.is_effectively_synchronized_subsurface(surface_id);
         let direct_mapping = if synchronized {
             None
@@ -697,10 +687,14 @@ impl CompositorState {
             if self.partial_present_hold_enabled {
                 self.note_partial_present_candidate(&nodes);
             }
-            external_content_update_dependencies.extend(
-                self.surface_transactions
-                    .freeze_pending_descendant_content_updates(surface_id),
-            );
+            // Desynchronized children are independent unless this root is
+            // responding to a configure covered by the transition workaround.
+            if self.surface_transactions.parent_hold_deadline_ns(surface_id).is_some() {
+                external_content_update_dependencies.extend(
+                    self.surface_transactions
+                        .freeze_pending_descendant_content_updates(surface_id),
+                );
+            }
         }
         normalize_external_content_dependencies_for_nodes(
             &nodes,

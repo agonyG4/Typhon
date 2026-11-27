@@ -1743,6 +1743,15 @@ fn v1_destroy_recreate_keeps_baseline_until_new_configure_commit() {
 // in the old frame for a refresh (KDE shows it too).
 #[test]
 fn desynchronized_child_waits_for_root_commit_after_resize_ack() {
+    assert_desynchronized_child_resize_hold(false);
+}
+
+#[test]
+fn desynchronized_child_resize_hold_expires_without_another_commit() {
+    assert_desynchronized_child_resize_hold(true);
+}
+
+fn assert_desynchronized_child_resize_hold(expire: bool) {
     let (socket_path, commands, server_thread) = start_server();
     let mut client = MappedDecorationClient::connect(&socket_path, &commands, 2)
         .expect("connect decoration client");
@@ -1798,11 +1807,16 @@ fn desynchronized_child_waits_for_root_commit_after_resize_ack() {
         "the child frame waits for the root commit that applies the acked size"
     );
 
-    client.commit_surface(&commands).unwrap();
+    if expire {
+        std::thread::sleep(std::time::Duration::from_millis(230));
+        wait_for_server_commands(&commands);
+    } else {
+        client.commit_surface(&commands).unwrap();
+    }
     assert_eq!(
         child_width(&commands),
         Some(320),
-        "the root commit applies the held child frame with it"
+        "the held child frame publishes on root commit or scheduler expiry"
     );
 
     commands.send(ServerCommand::EndInteraction).unwrap();

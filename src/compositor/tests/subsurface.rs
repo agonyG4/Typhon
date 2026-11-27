@@ -1714,12 +1714,10 @@ fn destroying_subsurface_preserves_child_acquire_constraint() {
     let _server = stop_controllable_test_server(commands, server_thread);
 }
 
-// Firefox 160 (Zen 1.24.2b) commits its desynchronized page subsurface with
-// an explicit-sync acquire point and then the toplevel's resized frame. The
-// frame must not publish ahead of the earlier page commit, or the resized
-// window shows the old page, or none, for a refresh.
+// An ordinary parent commit must not depend on an independent desynchronized
+// child that is waiting for its acquire point.
 #[test]
-fn parent_commit_waits_for_earlier_desync_child_acquire() {
+fn parent_commit_does_not_wait_for_earlier_desync_child_acquire() {
     let Some(acquire_timeline) =
         test_syncobj_device().and_then(|device| device.create_timeline_for_tests().ok())
     else {
@@ -1784,14 +1782,14 @@ fn parent_commit_waits_for_earlier_desync_child_acquire() {
     assert!(
         blocked
             .iter()
-            .any(|surface| (surface.width, surface.height) == (20, 15)),
-        "the parent keeps its old frame while the earlier child commit waits"
+            .any(|surface| (surface.width, surface.height) == (30, 25)),
+        "the parent publishes independently while the child acquire waits"
     );
     assert!(
-        !blocked
+        blocked
             .iter()
-            .any(|surface| (surface.width, surface.height) == (30, 25)),
-        "the parent's later commit must not overtake the child's"
+            .any(|surface| (surface.width, surface.height) == (5, 5)),
+        "the child retains its old buffer until its fence signals"
     );
 
     acquire_timeline.signal_point(1).unwrap();
@@ -1801,13 +1799,13 @@ fn parent_commit_waits_for_earlier_desync_child_acquire() {
         ready
             .iter()
             .any(|surface| (surface.width, surface.height) == (30, 25)),
-        "both commits publish once the child's acquire point signals"
+        "the parent remains published after the child's acquire point signals"
     );
     assert!(
         !ready
             .iter()
             .any(|surface| (surface.width, surface.height) == (5, 5)),
-        "the child's new buffer publishes with the parent"
+        "the child's new buffer publishes after its acquire point signals"
     );
 
     drop(sync_surface);

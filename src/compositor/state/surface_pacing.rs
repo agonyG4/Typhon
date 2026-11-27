@@ -446,6 +446,7 @@ impl CompositorState {
 impl CompositorState {
     pub(in crate::compositor) fn has_surface_pacing_work(&self) -> bool {
         !self.active_fifo_barriers.is_empty()
+            || self.surface_transactions.next_parent_hold_deadline_ns().is_some()
             || self.surface_transactions.has_pending_trees()
             || self.has_pending_commit_timing()
     }
@@ -473,6 +474,9 @@ impl CompositorState {
         if let Some(close) = self.window_exit_payloads.pending_close_deadline_ns() {
             deadline = Some(deadline.map_or(close, |current| current.min(close)));
         }
+        if let Some(hold) = self.surface_transactions.next_parent_hold_deadline_ns() {
+            deadline = Some(deadline.map_or(hold, |current| current.min(hold)));
+        }
         if let Some(hold) = self.next_partial_present_hold_deadline_ns() {
             deadline = Some(deadline.map_or(hold, |current| current.min(hold)));
         }
@@ -496,6 +500,7 @@ impl CompositorState {
     /// a render after blocked scene-work entries have been removed.
     pub(in crate::compositor) fn progress_surface_pacing(&mut self, now_ns: u64) -> bool {
         let scene_generation_before = self.scene_render_generation;
+        self.expire_stale_subsurface_holds(now_ns);
         for root in self.window_exit_payloads.expired_pending_closes(now_ns) {
             self.cancel_pending_close(root);
         }
