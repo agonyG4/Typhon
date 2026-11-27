@@ -32,7 +32,7 @@ pub enum XwaylandProfile {
 impl XwaylandMode {
     pub fn parse(value: Option<&str>) -> Self {
         match value {
-            None => Self::ManagedLazy,
+            None => Self::Satellite,
             Some("off") => Self::Off,
             Some("base") => Self::BaseLazy,
             Some("lazy") => Self::ManagedLazy,

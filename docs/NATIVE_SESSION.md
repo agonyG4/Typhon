@@ -71,7 +71,7 @@ bounded by discovered capabilities and transaction validation.
 | `OBLIVION_ONE_SCHEDULING_QOS` | `off`, `auto`, `require` | `auto` | Off makes no scheduler changes. Auto tries verified `SCHED_RR` priority 1 with `SCHED_RESET_ON_FORK` and a finite soft RT-time guard, then RTKit/direct high-priority FAIR, then normal scheduling. Require fails startup unless the reactor's RR state verifies. RTKit realtime is excluded while child resource-limit isolation remains unresolved. Invalid values are configuration errors. |
 | `OBLIVION_ONE_RENDER_WORKER` | `off`, `auto`, `force` | `auto` | Controls the Atomic EGL/GBM render worker. Invalid values are configuration errors. |
 | `OBLIVION_ONE_DMEM_FOREGROUND` | `auto`, `on`, `off` | `auto` | Unknown values warn and use `auto`. |
-| `TYPHON_XWAYLAND` | `off`, `base`, `lazy`, `eager` | `lazy` | Managed XWayland starts on the first local display connection. Unknown values warn and resolve to `off`. See [the modern XWayland profile](xwayland-modern-profile.md). |
+| `TYPHON_XWAYLAND` | `off`, `base`, `lazy`, `eager`, `satellite` | `satellite` | Satellite starts on the first local display connection; `lazy` and `eager` select the native managed XWM. Unknown values warn and resolve to `off`. See [the modern XWayland profile](xwayland-modern-profile.md). |
 
 `OBLIVION_ONE_OUTPUT_MODE_MUTATION` is read once from the compositor launch
 environment during native bootstrap and is not persisted or changeable through

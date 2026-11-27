@@ -144,7 +144,7 @@ Presentation and runtime policies (`off`, `auto`, `force` unless noted):
 - `OBLIVION_ONE_TEARING` (`off` or `auto`)
 - `OBLIVION_ONE_CURSOR` (`auto`, `hardware`, `software`)
 - `OBLIVION_ONE_SCHEDULING_QOS` (`off`, `auto`, `require`)
-- `TYPHON_XWAYLAND` (`off`, `base`, `lazy`, `eager`)
+- `TYPHON_XWAYLAND` (`satellite` by default; `off`, `base`, `lazy`, `eager`)
 
 `force` never bypasses a capability blocker: if the requirement cannot be met,
 Typhon stays on the safer path and `oblivion-one doctor` reports a warning.

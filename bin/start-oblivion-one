@@ -41,6 +41,8 @@ Environment:
   OBLIVION_ONE_SCANOUT_BACKEND native scanout: auto, gpu/native-egl-gbm (explicit Atomic), native-egl-gbm-opaque (rollback), gbm-cpu-write/cpu, or dumb
   OBLIVION_ONE_NATIVE_APP_GPU  native apps: auto, gpu, or cpu
   OBLIVION_ONE_RT_WORKERS all (default), kms, or off rollback; SCHED_RR for KMS commit/render workers
+  TYPHON_XWAYLAND       satellite (default), lazy/eager (native), base, or off
+  TYPHON_XWAYLAND_SATELLITE_BINARY  optional path to a listenfd-capable Satellite
   OBLIVION_ONE_PROFILE   auto, debug, or release (default: auto; native uses release)
   OBLIVION_ONE_BINARY    optional release binary path (default: repo target/release/oblivion-one)
   OBLIVION_ONE_PERF_LOG  set to 1/true/debug to emit structured native perf logs
@@ -119,6 +121,30 @@ export DESKTOP_SESSION="${DESKTOP_SESSION:-oblivion-one}"
 unset WAYLAND_DISPLAY
 unset WAYLAND_SOCKET
 unset DISPLAY
+
+# Like Niri, probe the satellite before the session advertises an X11 display.
+# Run this outside the compositor's frame loop, with a bounded startup wait.
+# Explicit native modes (lazy/eager/base) and off never run this probe.
+if [[ "${TYPHON_XWAYLAND-satellite}" == "satellite" ]]; then
+    if [[ -z "${TYPHON_XWAYLAND_SATELLITE_BINARY:-}" ]]; then
+        for candidate in \
+            /mnt/Aether/Desktop/GitHub/xwayland-satellite-target/release/xwayland-satellite \
+            /mnt/Aether/Desktop/GitHub/satellite-target/release/xwayland-satellite \
+            "$repo_dir/../xwayland-satellite/target/release/xwayland-satellite"; do
+            if [[ -x "$candidate" ]]; then
+                export TYPHON_XWAYLAND_SATELLITE_BINARY="$(realpath -- "$candidate")"
+                break
+            fi
+        done
+    fi
+    satellite_binary="${TYPHON_XWAYLAND_SATELLITE_BINARY:-xwayland-satellite}"
+    if timeout --kill-after=1s 2s "$satellite_binary" :0 --test-listenfd-support >/dev/null 2>&1; then
+        export TYPHON_XWAYLAND=satellite
+    else
+        echo "start-oblivion-one: Satellite unavailable or missing -listenfd support ($satellite_binary); continuing Wayland-only. Set TYPHON_XWAYLAND=lazy to opt into the native XWM." >&2
+        export TYPHON_XWAYLAND=off
+    fi
+fi
 
 command=()
 if [[ "$profile" == "release" ]]; then

@@ -75,9 +75,9 @@ hardware cursor use was explicitly required.
 
 ## XWayland is enabled by default but not broadly real-application-qualified
 
-The managed XWayland/XWM path is implemented and enabled by default: with
-`TYPHON_XWAYLAND` unset it runs in managed lazy mode and starts on the first
-local display connection. `TYPHON_XWAYLAND=off` disables it, `base` arms only
+Satellite is the default on-demand XWayland backend. The native managed
+XWayland/XWM path is available with `TYPHON_XWAYLAND=lazy` and starts on the
+first local display connection. `TYPHON_XWAYLAND=off` disables it, `base` arms only
 the foundation service, and `eager` starts the managed profile during
 bootstrap. The managed XWM lifecycle, bidirectional CLIPBOARD and
 PRIMARY transfer, and XDND in both directions are implemented. Runtime RandR
