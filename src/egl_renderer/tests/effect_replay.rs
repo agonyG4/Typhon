@@ -3201,10 +3201,10 @@ fn precomputed_variant_pixels(
         )
     }
     .expect("shared capture and four Kawase stages execute in real GLES");
-    assert_eq!(build_stats.passes, 5);
+    assert_eq!(build_stats.passes, 1 + 2 * usize::from(build.blur.passes));
     assert_eq!(build_stats.scene_captures, 1);
-    assert_eq!(build_stats.blur_downsamples, 2);
-    assert_eq!(build_stats.blur_upsamples, 2);
+    assert_eq!(build_stats.blur_downsamples, usize::from(build.blur.passes));
+    assert_eq!(build_stats.blur_upsamples, usize::from(build.blur.passes));
     assert_eq!(shared_owner.key.format, EffectTextureFormat::Rgba16Float);
     assert_eq!(
         shared_owner.key.working_space,
@@ -3260,6 +3260,183 @@ fn precomputed_variant_pixels(
         .release(shared_owner)
         .expect("single shared owner releases after graph execution");
     read_diagnostic_pixels(harness)
+}
+
+#[test]
+fn experimental_shared_blur_resolution_visual_comparison() {
+    use oblivion_one::effects::{
+        FrameExecutionCompileOptions, SharedBlurResolution,
+        compile_frame_execution_variants_with_shared_resolution,
+    };
+    let size = (640_u32, 360_u32);
+    let bounds = EffectRect::new(0, 0, size.0, size.1).unwrap();
+    let rect = EffectRect::new(32, 24, 576, 312).unwrap();
+    let full_damage = EffectRegion::from_rect(bounds);
+    let group = VisualGroupId::new(1).unwrap();
+    let mut all_images = Vec::new();
+    for (name, material, policies) in [
+        (
+            "medium",
+            oblivion_one::material::EffectiveMaterial {
+                blur: 0.65,
+                blur_passes: 3,
+                saturation: 0.86,
+                noise: 0.08,
+            },
+            [
+                SharedBlurResolution::Full,
+                SharedBlurResolution::Half,
+                SharedBlurResolution::Quarter,
+            ],
+        ),
+        (
+            "strong",
+            oblivion_one::material::EffectiveMaterial {
+                blur: 0.88,
+                blur_passes: 6,
+                saturation: 0.86,
+                noise: 0.08,
+            },
+            [
+                SharedBlurResolution::Full,
+                SharedBlurResolution::Half,
+                SharedBlurResolution::Quarter,
+            ],
+        ),
+    ] {
+        let (mut scene, registry) = terminal_builtin_blur_scene_with_passes(
+            rect,
+            group,
+            material,
+            None,
+            material.blur_passes,
+        );
+        scene.instances[0].backdrop_reuse =
+            oblivion_one::compositor::EffectBackdropReuse::PrecomputedWindowCandidate;
+        let mut baseline = Vec::new();
+        let mut baseline_bytes = 0;
+        for (i, policy) in policies.into_iter().enumerate() {
+            let variants = compile_frame_execution_variants_with_shared_resolution(
+                &scene,
+                &full_damage,
+                bounds,
+                &registry,
+                FrameExecutionCompileOptions {
+                    precomputed_window_blur: true,
+                    terminal_kawase_fusion: true,
+                    checkpoint_dependency_pruning: false,
+                    shell_backdrop_static: false,
+                },
+                policy,
+            )
+            .unwrap();
+            let plan = variants.precomputed_backdrop.as_ref().unwrap();
+            let graph = variants.precomputed_graph.as_ref().unwrap();
+            let mut harness = GlesEffectTestHarness::new(size.0, size.1);
+            harness.install_texture_backed_output();
+            harness.renderer.set_effect_registry(registry.clone());
+            install_diagnostic_scene(&mut harness, rect, group);
+            // Synthetic wallpaper: broad color transitions, sharp diagonal
+            // edges, and fine contrasting strokes (text-like high frequencies).
+            let mut wallpaper = Vec::new();
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    let (r, g, b) = if x < 200 {
+                        (
+                            (x * 180 / 200 + 24) as u8,
+                            (y * 130 / size.1 + 20) as u8,
+                            190,
+                        )
+                    } else if x < 430 {
+                        let a = if (x + y) % 72 < 36 { 220 } else { 24 };
+                        (a, 80, 255 - a)
+                    } else {
+                        let a = if (x / 3 + y / 5) % 5 == 0 { 20 } else { 235 };
+                        (a, a, a)
+                    };
+                    wallpaper.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+            harness
+                .renderer
+                .resources
+                .test_create_surface_texture(&harness.gl, 7, size.0, size.1, Some(&wallpaper))
+                .unwrap();
+            let repaint = diagnostic_repaint_plan_for_repairs_in_size(&[], true, size);
+            let pixels = precomputed_variant_pixels(
+                &mut harness,
+                plan,
+                graph,
+                &full_damage,
+                &repaint,
+                bounds,
+            );
+            let metrics = harness.renderer.effect_runtime.effect_resources.metrics();
+            let mut errors = Vec::new();
+            if i == 0 {
+                baseline = pixels.clone();
+                baseline_bytes = metrics.current_bytes;
+            }
+            for y in rect.y as usize..(rect.y as usize + rect.height as usize) {
+                for x in rect.x as usize..(rect.x as usize + rect.width as usize) {
+                    let offset = ((size.1 as usize - 1 - y) * size.0 as usize + x) * 4;
+                    for ch in 0..3 {
+                        errors.push(pixels[offset + ch].abs_diff(baseline[offset + ch]));
+                    }
+                }
+            }
+            errors.sort_unstable();
+            let mean = errors.iter().map(|x| f64::from(*x)).sum::<f64>() / errors.len() as f64;
+            let mse =
+                errors.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / errors.len() as f64;
+            println!(
+                "SHARED_BLUR_VISUAL {name} {policy:?} scale={} passes={} radius={} mae={mean:.3} p95={} max={} psnr={:.2} pool_bytes={} peak_bytes={}",
+                plan.blur.scale,
+                plan.blur.passes,
+                plan.blur.radius,
+                errors[errors.len() * 95 / 100],
+                errors.last().unwrap(),
+                10.0 * (255.0_f64.powi(2) / mse).log10(),
+                metrics.current_bytes,
+                metrics.peak_bytes
+            );
+            if i != 0 {
+                assert!(plan.blur.scale <= 0.5);
+                assert!(
+                    mean <= 0.75 && *errors.last().unwrap() <= 4,
+                    "scaled blur diverged from the reference fixture"
+                );
+                assert!(
+                    metrics.current_bytes * 100 <= baseline_bytes * 75,
+                    "scaled blur must reduce pool storage by at least 25%"
+                );
+            }
+            if name == "strong" && policy == SharedBlurResolution::Quarter {
+                assert_eq!(plan.blur.scale, 0.25);
+            }
+            all_images.push(pixels);
+        }
+    }
+    if let Ok(path) = std::env::var("TYPHON_BLUR_COMPARISON_PNG") {
+        let mut sheet = Vec::with_capacity((size.0 * size.1 * 4 * 6) as usize);
+        let row_bytes = (size.0 * 4) as usize;
+        for group in all_images.chunks(3) {
+            for y in (0..size.1 as usize).rev() {
+                for pixels in group {
+                    sheet.extend_from_slice(&pixels[y * row_bytes..(y + 1) * row_bytes]);
+                }
+            }
+        }
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), size.0 * 3, size.1 * 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&sheet)
+            .unwrap();
+    }
 }
 
 #[test]

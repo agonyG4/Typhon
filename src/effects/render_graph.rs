@@ -2487,6 +2487,7 @@ pub fn compile_frame_execution_plan(
         output_bounds,
         registry,
         &[],
+        None,
         ShellConsumerDamage::NONE,
         false,
     )
@@ -2827,6 +2828,52 @@ impl FrameCompileMemo {
     }
 }
 
+/// Experimental resolution cap for shared background blur. The exact graph
+/// remains unchanged, including its terminal fusion and fallback.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SharedBlurResolution {
+    #[default]
+    Full,
+    Half,
+    Quarter,
+    Adaptive,
+}
+
+impl SharedBlurResolution {
+    fn from_environment() -> Self {
+        static POLICY: std::sync::OnceLock<SharedBlurResolution> = std::sync::OnceLock::new();
+        *POLICY.get_or_init(
+            || match std::env::var("TYPHON_SHARED_BLUR_SCALE").as_deref() {
+                Ok("half" | "0.5") => Self::Half,
+                Ok("quarter" | "0.25") => Self::Quarter,
+                Ok("auto") => Self::Adaptive,
+                _ => Self::Full,
+            },
+        )
+    }
+
+    /// Keep the approximate sigma and coarsest sampling lattice by replacing
+    /// a level with a factor-two reduction in the working resolution.
+    /// This is not pixel equivalent; it remains opt-in.
+    pub fn resolve(self, blur: DualKawaseBlurSpec) -> DualKawaseBlurSpec {
+        if blur.scale != 1.0 {
+            return blur;
+        }
+        let skip = match self {
+            Self::Full => 0,
+            Self::Half if blur.passes >= 3 => 1,
+            Self::Quarter | Self::Adaptive if blur.passes >= 5 => 2,
+            Self::Quarter | Self::Adaptive if blur.passes >= 3 => 1,
+            _ => 0,
+        };
+        DualKawaseBlurSpec {
+            passes: blur.passes - skip,
+            scale: 1.0 / f32::from(1u8 << skip),
+            ..blur
+        }
+    }
+}
+
 fn compile_frame_execution_variants_with_options_uncached(
     scene: &ResolvedEffectScene,
     source_damage: &EffectRegion,
@@ -2834,12 +2881,33 @@ fn compile_frame_execution_variants_with_options_uncached(
     registry: &EffectRegistry,
     options: FrameExecutionCompileOptions,
 ) -> Result<CompiledFrameExecutionVariants, RenderGraphCompileError> {
+    compile_frame_execution_variants_with_shared_resolution(
+        scene,
+        source_damage,
+        output_bounds,
+        registry,
+        options,
+        SharedBlurResolution::from_environment(),
+    )
+}
+
+/// Explicit, uncached entry point for visual qualification of experimental
+/// shared blur resolutions without changing the process-wide policy.
+pub fn compile_frame_execution_variants_with_shared_resolution(
+    scene: &ResolvedEffectScene,
+    source_damage: &EffectRegion,
+    output_bounds: EffectRect,
+    registry: &EffectRegistry,
+    options: FrameExecutionCompileOptions,
+    shared_resolution: SharedBlurResolution,
+) -> Result<CompiledFrameExecutionVariants, RenderGraphCompileError> {
     let mut variants = compile_frame_execution_variants_unpruned(
         scene,
         source_damage,
         output_bounds,
         registry,
         options,
+        shared_resolution,
     )?;
     match &mut variants.exact {
         FrameExecutionPlan::LegacyScene => {
@@ -2863,6 +2931,7 @@ fn compile_frame_execution_variants_unpruned(
     output_bounds: EffectRect,
     registry: &EffectRegistry,
     options: FrameExecutionCompileOptions,
+    shared_resolution: SharedBlurResolution,
 ) -> Result<CompiledFrameExecutionVariants, RenderGraphCompileError> {
     let exact = compile_frame_execution_graph(
         scene,
@@ -2870,6 +2939,7 @@ fn compile_frame_execution_variants_unpruned(
         output_bounds,
         registry,
         &[],
+        None,
         ShellConsumerDamage::NONE,
         options.terminal_kawase_fusion,
     )?;
@@ -2946,6 +3016,7 @@ fn compile_frame_execution_variants_unpruned(
             || has_independent_capture(instance.id)
     });
     let (baseline, blur) = eligible[0];
+    let blur = shared_resolution.resolve(blur);
     let eligible_instances = eligible.len();
     let candidates = eligible
         .iter()
@@ -2966,6 +3037,7 @@ fn compile_frame_execution_variants_unpruned(
         output_bounds,
         registry,
         &candidates,
+        Some(blur),
         ShellConsumerDamage {
             consumers: &shell_consumers,
             backdrop_static: options.shell_backdrop_static,
@@ -3114,6 +3186,7 @@ fn compile_frame_execution_graph(
     output_bounds: EffectRect,
     registry: &EffectRegistry,
     precomputed_consumers: &[EffectInstanceId],
+    shared_blur: Option<DualKawaseBlurSpec>,
     shell_damage: ShellConsumerDamage<'_>,
     terminal_kawase_fusion: bool,
 ) -> Result<FrameExecutionPlan, RenderGraphCompileError> {
@@ -3206,6 +3279,7 @@ fn compile_frame_execution_graph(
                 checkpoint_dependencies: &dependencies,
                 output_clip_fallback: effect_damage.output_clip_fallback,
                 precomputed_backdrop: precomputed_consumers.contains(&instance.id),
+                shared_blur,
             },
         )?;
         compiled_instances.push(CompiledEffectInstance {
@@ -3657,6 +3731,7 @@ struct InstanceCompilePlan<'a> {
     checkpoint_dependencies: &'a [GraphPassId],
     output_clip_fallback: Option<EffectRegionClipFallback>,
     precomputed_backdrop: bool,
+    shared_blur: Option<DualKawaseBlurSpec>,
 }
 
 fn resolve_output(
@@ -3703,6 +3778,7 @@ fn compile_instance(
         checkpoint_dependencies,
         output_clip_fallback,
         precomputed_backdrop,
+        shared_blur,
     } = plan;
     let visual_group = instance.visual_group;
     let mut outputs = [None; MAX_EFFECT_PROGRAM_NODES];
@@ -3730,8 +3806,14 @@ fn compile_instance(
                 let (domain, width, height, working_space) = match source {
                     EffectSource::Backdrop if precomputed_backdrop => (
                         output_bounds,
-                        output_bounds.width,
-                        output_bounds.height,
+                        scaled_dimension(
+                            output_bounds.width,
+                            shared_blur.map_or(1.0, |blur| blur.scale),
+                        ),
+                        scaled_dimension(
+                            output_bounds.height,
+                            shared_blur.map_or(1.0, |blur| blur.scale),
+                        ),
                         EffectWorkingSpace::LinearSrgb,
                     ),
                     EffectSource::Backdrop => {
