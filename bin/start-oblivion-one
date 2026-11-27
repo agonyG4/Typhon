@@ -127,15 +127,10 @@ unset DISPLAY
 # Explicit native modes (lazy/eager/base) and off never run this probe.
 if [[ "${TYPHON_XWAYLAND-satellite}" == "satellite" ]]; then
     if [[ -z "${TYPHON_XWAYLAND_SATELLITE_BINARY:-}" ]]; then
-        for candidate in \
-            /mnt/Aether/Desktop/GitHub/xwayland-satellite-target/release/xwayland-satellite \
-            /mnt/Aether/Desktop/GitHub/satellite-target/release/xwayland-satellite \
-            "$repo_dir/../xwayland-satellite/target/release/xwayland-satellite"; do
-            if [[ -x "$candidate" ]]; then
-                export TYPHON_XWAYLAND_SATELLITE_BINARY="$(realpath -- "$candidate")"
-                break
-            fi
-        done
+        satellite_fork="$repo_dir/../xwayland-satellite/target/release/xwayland-satellite"
+        if [[ -x "$satellite_fork" ]]; then
+            export TYPHON_XWAYLAND_SATELLITE_BINARY="$(realpath -s -- "$satellite_fork")"
+        fi
     fi
     satellite_binary="${TYPHON_XWAYLAND_SATELLITE_BINARY:-xwayland-satellite}"
     if timeout --kill-after=1s 2s "$satellite_binary" :0 --test-listenfd-support >/dev/null 2>&1; then
