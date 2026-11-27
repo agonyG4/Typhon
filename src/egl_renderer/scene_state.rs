@@ -54,6 +54,7 @@ pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) scene_vertex_buffer_capacity: usize,
     pub(in crate::egl_renderer) scene_vertex_stream: super::vertex_stream::VertexStream,
     pub(in crate::egl_renderer) scene_geometry_dirty: bool,
+    pub(super) cpu_geometry_trim_deadline: Option<std::time::Instant>,
     pub(in crate::egl_renderer) overlay_vertex_array: GlVertexArray,
     pub(in crate::egl_renderer) overlay_vertex_buffer: GlBuffer,
     pub(in crate::egl_renderer) overlay_vertex_buffer_capacity: usize,
@@ -1040,6 +1041,92 @@ pub(in crate::egl_renderer) fn client_cursor_quad(
             render_plan.content_target.height(),
             uv,
         ),
+    }
+}
+
+const GEOMETRY_TRIM_IDLE_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn geometry_trim_target<T>(values: &Vec<T>) -> Option<usize> {
+    let element_bytes = std::mem::size_of::<T>();
+    let target = values.len().saturating_mul(2).max(64);
+    (element_bytes != 0
+        && values.capacity() > target.saturating_mul(2)
+        && values
+            .capacity()
+            .saturating_sub(target)
+            .saturating_mul(element_bytes)
+            >= 64 * 1024)
+        .then_some(target)
+}
+
+fn trim_geometry_vec<T>(values: &mut Vec<T>) {
+    if let Some(target) = geometry_trim_target(values) {
+        values.shrink_to(target);
+    }
+}
+
+impl SceneRenderState {
+    // Capacity-only changes preserve geometry indices, cache keys and VBO contents.
+    pub(in crate::egl_renderer) fn note_cpu_geometry_capacity(&mut self, now: std::time::Instant) {
+        let excess = geometry_trim_target(&self.vertices).is_some()
+            || geometry_trim_target(&self.commands).is_some()
+            || geometry_trim_target(&self.capture_layers).is_some()
+            || geometry_trim_target(&self.capture_visual_groups).is_some()
+            || geometry_trim_target(&self.capture_unclipped_visual_groups).is_some()
+            || geometry_trim_target(&self.capture_execution_rects).is_some()
+            || geometry_trim_target(&self.presentation_opacities).is_some()
+            || geometry_trim_target(&self.scene_visibility_plan).is_some();
+        if excess {
+            self.cpu_geometry_trim_deadline
+                .get_or_insert(now + GEOMETRY_TRIM_IDLE_DELAY);
+        } else {
+            self.cpu_geometry_trim_deadline = None;
+        }
+    }
+
+    pub(super) fn maintain_cpu_geometry_capacity(&mut self, now: std::time::Instant) {
+        if !self
+            .cpu_geometry_trim_deadline
+            .is_some_and(|deadline| deadline <= now)
+        {
+            return;
+        }
+        self.cpu_geometry_trim_deadline = None;
+        trim_geometry_vec(&mut self.vertices);
+        trim_geometry_vec(&mut self.commands);
+        trim_geometry_vec(&mut self.capture_layers);
+        trim_geometry_vec(&mut self.capture_visual_groups);
+        trim_geometry_vec(&mut self.capture_unclipped_visual_groups);
+        trim_geometry_vec(&mut self.capture_execution_rects);
+        trim_geometry_vec(&mut self.presentation_opacities);
+        trim_geometry_vec(&mut self.scene_visibility_plan);
+    }
+}
+
+#[cfg(test)]
+mod geometry_residency_tests {
+    use super::*;
+
+    #[test]
+    fn trim_preserves_live_geometry_and_growth_headroom() {
+        let mut geometry = Vec::with_capacity(64 * 1024);
+        geometry.extend(0..128_u32);
+        let original = geometry.clone();
+        trim_geometry_vec(&mut geometry);
+        assert_eq!(geometry, original);
+        assert!(geometry.capacity() >= 256);
+        assert!(geometry.capacity() < 64 * 1024);
+    }
+
+    #[test]
+    fn trim_does_not_churn_small_or_currently_large_geometry() {
+        let mut small = Vec::<u32>::with_capacity(256);
+        trim_geometry_vec(&mut small);
+        assert_eq!(small.capacity(), 256);
+        let mut large = Vec::<u32>::with_capacity(64 * 1024);
+        large.resize(32 * 1024, 0);
+        trim_geometry_vec(&mut large);
+        assert_eq!(large.capacity(), 64 * 1024);
     }
 }
 

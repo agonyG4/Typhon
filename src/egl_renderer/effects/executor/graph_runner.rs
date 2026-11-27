@@ -1829,6 +1829,23 @@ pub(super) fn execute_graph_passes_inner(
                     ),
                 );
             }
+            // Renew only leases actually referenced by an executed pass.
+            // In particular, planning a skipped blur never refreshes its cache.
+            let mut cache_use_time = None;
+            for id in physical_pass
+                .inputs
+                .iter()
+                .copied()
+                .chain(physical_pass.output)
+            {
+                if let Some(binding) = textures.get(&id)
+                    && binding.ownership() != crate::egl_renderer::effects::resources::GraphTextureBindingOwnership::FrameTransient
+                {
+                    renderer.runtime.effect_resources.note_cache_binding_use(
+                        binding, *cache_use_time.get_or_insert_with(Instant::now),
+                    );
+                }
+            }
             if let Some(plan) = retained_plan.as_ref() {
                 if let Some(output) = pass.output
                     && plan.is_candidate_texture(output)

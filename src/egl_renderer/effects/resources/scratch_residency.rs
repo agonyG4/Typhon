@@ -111,11 +111,6 @@ impl ScratchResidencyState {
         self.warm_deadline = Some(self.warm_deadline.map_or(now, |deadline| deadline.min(now)));
     }
 
-    pub fn arm_cold_trim_now(&mut self, now: Instant) {
-        self.cold_deadline = Some(now);
-        self.cold_waiting_for_active = false;
-    }
-
     pub fn next_deadline(&self) -> Option<Instant> {
         match (self.warm_deadline, self.cold_deadline) {
             (Some(warm), Some(cold)) => Some(warm.min(cold)),

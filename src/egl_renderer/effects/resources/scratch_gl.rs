@@ -42,33 +42,75 @@ impl super::EffectGlResourceCache {
         let _ = self.metrics();
     }
 
-    /// Called only after a real frame executes, not on skipped frames.
-    pub(crate) fn note_rendered_cache_activity(&mut self, now: Instant) {
-        self.idle_cache_deadline = (!self.checkpoint_captures.is_empty()
-            || self.precomputed_backdrop.is_some()
-            || !self.retained_outputs.is_empty())
-        .then(|| now + RETAINED_CACHE_IDLE_DELAY);
+    /// Track physical cache leases independently, not the output's frame clock.
+    pub(crate) fn note_cache_texture_use(&mut self, id: u64, now: Instant) {
+        self.cache_use_deadlines
+            .insert(id, now + RETAINED_CACHE_IDLE_DELAY);
+    }
+
+    pub(crate) fn note_cache_binding_use(
+        &mut self,
+        binding: &super::GraphTextureBinding,
+        now: Instant,
+    ) {
+        if let Some(deadline) = self.cache_use_deadlines.get_mut(&binding.id) {
+            *deadline = now + RETAINED_CACHE_IDLE_DELAY;
+        }
     }
 
     pub(crate) fn next_scratch_maintenance_deadline(&self) -> Option<Instant> {
         self.pool
             .next_scratch_maintenance_deadline()
             .into_iter()
-            .chain(self.idle_cache_deadline)
+            .chain(self.cache_use_deadlines.values().copied())
             .min()
     }
 
+    fn expire_unused_cache_leases(&mut self, now: Instant) {
+        let deadlines = &self.cache_use_deadlines;
+        let expired = |id| deadlines.get(&id).is_some_and(|deadline| *deadline <= now);
+        let checkpoints: Vec<_> = self
+            .checkpoint_captures
+            .iter()
+            .filter(|(_, entry)| expired(entry.texture.id))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let outputs: Vec<_> = self
+            .retained_outputs
+            .iter()
+            .filter(|(_, entry)| expired(entry.texture.id))
+            .map(|(id, _)| *id)
+            .collect();
+        let backdrop = self
+            .precomputed_backdrop
+            .as_ref()
+            .is_some_and(|(_, tex)| expired(tex.id));
+        let any = !checkpoints.is_empty() || !outputs.is_empty() || backdrop;
+        for key in checkpoints {
+            self.evict_checkpoint_capture(&key);
+        }
+        for id in outputs {
+            if let Some(entry) = self.retained_outputs.remove(&id) {
+                let _ = self.release(entry.texture);
+            }
+        }
+        if backdrop {
+            self.clear_precomputed_backdrop();
+        }
+        // Returning a non-scratch lease marks it stale (epoch zero). Reclaim
+        // only stale scratch, preserving the active effect's hot working set.
+        if any {
+            self.pool.scratch_residency.arm_warm_trim_now(now);
+        }
+    }
+
     pub(crate) fn maintain_scratch(&mut self, gl: &glow::Context, now: Instant) -> bool {
-        // The renderer maintenance lane runs between complete frame executions.
-        // Cached effect textures are not scanout buffers or lifecycle leases.
         if self
-            .idle_cache_deadline
-            .is_some_and(|deadline| deadline <= now)
+            .cache_use_deadlines
+            .values()
+            .any(|deadline| *deadline <= now)
         {
-            self.idle_cache_deadline = None;
-            self.clear_checkpoint_capture_cache();
-            self.clear_retained_effect_outputs();
-            self.pool.scratch_residency.arm_cold_trim_now(now);
+            self.expire_unused_cache_leases(now);
         }
         let Some(kind) = self.pool.scratch_residency.due_kind(now) else {
             return false;
@@ -96,6 +138,7 @@ impl super::EffectGlResourceCache {
 #[cfg(test)]
 mod tests {
     use glow::HasContext;
+    use std::time::{Duration, Instant};
 
     use super::super::{
         EffectGlResourceCache, EffectTextureFilter, EffectTextureFormat, EffectTextureKey,
@@ -119,7 +162,7 @@ mod tests {
             .acquire_with_purpose(&harness.gl, key, EffectTexturePurpose::Checkpoint)
             .unwrap();
         let checkpoint_gl = cache.gl_textures[&checkpoint.id];
-        // A precomputed backdrop is a persistent checkpoint lease.
+        // The checkpoint is a persistent cache lease.
         let cache_key = super::super::tests::sample_checkpoint_key();
         cache.insert_checkpoint_capture(
             cache_key,
@@ -131,14 +174,14 @@ mod tests {
         let lifecycle = cache.acquire_lifecycle(&harness.gl, key).unwrap();
         let lifecycle_gl = cache.gl_textures[&lifecycle.id];
         let now = Instant::now();
-        cache.note_rendered_cache_activity(now);
+        cache.note_cache_texture_use(checkpoint.id, now);
         assert_eq!(
             cache.next_scratch_maintenance_deadline(),
             Some(now + Duration::from_secs(30))
         );
         cache.maintain_scratch(&harness.gl, now + Duration::from_secs(29));
         assert!(cache.pool.is_checked_out(checkpoint.id));
-        cache.note_rendered_cache_activity(now + Duration::from_secs(29));
+        cache.note_cache_texture_use(checkpoint.id, now + Duration::from_secs(29));
         cache.maintain_scratch(&harness.gl, now + Duration::from_secs(30));
         assert!(cache.pool.is_checked_out(checkpoint.id));
         cache.maintain_scratch(&harness.gl, now + Duration::from_secs(59));
@@ -148,6 +191,58 @@ mod tests {
         assert!(unsafe { harness.gl.is_texture(lifecycle_gl) });
         assert_eq!(cache.next_scratch_maintenance_deadline(), None);
         cache.release(lifecycle).unwrap();
+        cache.destroy(&harness.gl);
+    }
+
+    #[test]
+    fn unused_checkpoint_expires_while_other_cache_binding_stays_hot() {
+        use super::super::{CachedCheckpointCapture, EffectTexturePurpose, GraphTextureBinding};
+        let harness = crate::egl_renderer::tests::GlesEffectTestHarness::new(16, 16);
+        let mut cache = EffectGlResourceCache::new();
+        let key = EffectTextureKey::new(
+            16,
+            16,
+            EffectTextureFormat::Rgba8,
+            EffectTextureFilter::Nearest,
+            EffectWorkingSpace::OutputEncodedSrgb,
+        );
+        let old = cache
+            .acquire_with_purpose(&harness.gl, key, EffectTexturePurpose::Checkpoint)
+            .unwrap();
+        let hot = cache
+            .acquire_with_purpose(&harness.gl, key, EffectTexturePurpose::Checkpoint)
+            .unwrap();
+        let old_gl = cache.gl_textures[&old.id];
+        let hot_gl = cache.gl_textures[&hot.id];
+        let checkpoint_key = super::super::tests::sample_checkpoint_key();
+        cache.insert_checkpoint_capture(
+            checkpoint_key.clone(),
+            CachedCheckpointCapture {
+                texture: old.clone(),
+                last_populated_frame_serial: Some(1),
+            },
+        );
+        cache.store_precomputed_backdrop(
+            super::super::tests::precomputed_key((16, 16)),
+            hot.clone(),
+        );
+        let now = Instant::now();
+        cache.note_cache_texture_use(old.id, now);
+        cache.note_cache_texture_use(hot.id, now);
+        let binding = GraphTextureBinding::precomputed_backdrop_alias(hot.clone());
+        cache.note_cache_binding_use(&binding, now + Duration::from_secs(29));
+        cache.maintain_scratch(&harness.gl, now + Duration::from_secs(30));
+        assert!(!cache.checkpoint_captures.contains_key(&checkpoint_key));
+        assert!(!unsafe { harness.gl.is_texture(old_gl) });
+        assert!(unsafe { harness.gl.is_texture(hot_gl) });
+        assert!(cache.pool.is_checked_out(hot.id));
+        assert_eq!(
+            cache.next_scratch_maintenance_deadline(),
+            Some(now + Duration::from_secs(59))
+        );
+        cache.maintain_scratch(&harness.gl, now + Duration::from_secs(59));
+        assert!(!unsafe { harness.gl.is_texture(hot_gl) });
+        assert!(cache.cache_use_deadlines.is_empty());
         cache.destroy(&harness.gl);
     }
 

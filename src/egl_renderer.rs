@@ -237,6 +237,7 @@ impl GlesSceneRenderer {
             .next_scratch_maintenance_deadline()
             .into_iter()
             .chain(self.resources.next_upload_maintenance_deadline())
+            .chain(self.scene_state.cpu_geometry_trim_deadline)
             .min()
     }
 
@@ -250,6 +251,7 @@ impl GlesSceneRenderer {
 
     pub(crate) fn maintain_effect_scratch(&mut self, now: std::time::Instant) -> bool {
         self.resources.maintain_upload_storage(now);
+        self.scene_state.maintain_cpu_geometry_capacity(now);
         self.effect_runtime
             .effect_resources
             .maintain_scratch(&self.gl, now)
@@ -415,6 +417,7 @@ impl GlesSceneRenderer {
                 scene_vertex_buffer_capacity: MIN_VERTEX_BUFFER_BYTES,
                 scene_vertex_stream: vertex_stream::VertexStream::new(128 * 1024),
                 scene_geometry_dirty: true,
+                cpu_geometry_trim_deadline: None,
                 overlay_vertex_array,
                 overlay_vertex_buffer,
                 overlay_vertex_buffer_capacity: MIN_VERTEX_BUFFER_BYTES,

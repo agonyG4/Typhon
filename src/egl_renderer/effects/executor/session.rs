@@ -49,12 +49,22 @@ pub(super) fn prepare_checkpoint_cache_bindings(
     compatibility: CheckpointCacheCompatibility,
     active_output_texture_available: bool,
     debug_config: EffectDebugConfig,
+    selection: &EffectExecutionSelection,
 ) -> PreparedCheckpointCaptures {
-    let candidates = if super::super::checkpoint_cache_enabled() {
+    let mut candidates = if super::super::checkpoint_cache_enabled() {
         checkpoint_capture_cache_candidates(graph, &debug_config, active_output_texture_available)
     } else {
         Vec::new()
     };
+    // Keep compatible resident entries for causal reuse, but don't allocate a
+    // missing checkpoint just to hold it through frames that never use it.
+    candidates.retain(|(key, plan)| {
+        effect_resources.checkpoint_capture_texture(key).is_some()
+            || graph.passes.iter().any(|pass| {
+                selection.executed_passes.contains(&pass.id)
+                    && (pass.output == Some(plan.id) || pass.inputs.contains(&plan.id))
+            })
+    });
     let graph_peak_bytes = estimate_graph_peak_bytes(graph).ok();
     effect_resources.prepare_checkpoint_captures(gl, compatibility, graph_peak_bytes, &candidates)
 }
@@ -441,6 +451,7 @@ pub(crate) fn prepare_effect_graph_execution_with_external_bindings<'a>(
         compatibility,
         context.scene.active_output_texture.is_some(),
         debug_config,
+        selection,
     );
     let trace_summary = effect_trace_summary(context, graph, Some(repaint_plan), selection);
     context

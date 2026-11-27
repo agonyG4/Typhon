@@ -823,7 +823,7 @@ pub(crate) struct EffectGlResourceCache {
     checkpoint_captures: HashMap<CheckpointCaptureCacheKey, CachedCheckpointCapture>,
     checkpoint_compatibility: Option<CheckpointCacheCompatibility>,
     checkpoint_frame_serial: u64,
-    idle_cache_deadline: Option<std::time::Instant>,
+    cache_use_deadlines: HashMap<u64, std::time::Instant>,
     checkpoint_causal_baseline: Option<CheckpointCacheCausalBaseline>,
     precomputed_backdrop: Option<(PrecomputedBackdropCacheKey, PooledEffectTexture)>,
     retained_outputs: HashMap<EffectInstanceId, RetainedEffectOutput>,
@@ -852,7 +852,7 @@ impl EffectGlResourceCache {
             checkpoint_captures: HashMap::default(),
             checkpoint_compatibility: None,
             checkpoint_frame_serial: 0,
-            idle_cache_deadline: None,
+            cache_use_deadlines: HashMap::default(),
             checkpoint_causal_baseline: None,
             precomputed_backdrop: None,
             retained_outputs: HashMap::default(),
@@ -1467,6 +1467,7 @@ impl EffectGlResourceCache {
             entry.identity = identity;
             entry.valid = valid;
             entry.frame_serial = frame_serial;
+            self.note_cache_texture_use(texture.id, std::time::Instant::now());
             return Ok(None);
         }
         if let Some(previous) = self.retained_outputs.remove(&instance) {
@@ -1481,6 +1482,7 @@ impl EffectGlResourceCache {
         if retained_bytes.saturating_add(bytes) > RETAINED_EFFECT_OUTPUT_BUDGET_BYTES {
             return Ok(Some(texture));
         }
+        self.note_cache_texture_use(texture.id, std::time::Instant::now());
         self.retained_outputs.insert(
             instance,
             RetainedEffectOutput {
@@ -1522,6 +1524,7 @@ impl EffectGlResourceCache {
         key: &PrecomputedBackdropCacheKey,
     ) -> Option<PooledEffectTexture> {
         let (stored_key, texture) = self.precomputed_backdrop.take()?;
+        self.cache_use_deadlines.remove(&texture.id);
         if stored_key == *key {
             return Some(texture);
         }
@@ -1541,6 +1544,7 @@ impl EffectGlResourceCache {
         self.clear_precomputed_backdrop();
         self.pool
             .set_purpose(&texture, EffectTexturePurpose::Checkpoint);
+        self.note_cache_texture_use(texture.id, std::time::Instant::now());
         self.precomputed_backdrop = Some((key, texture));
     }
 
@@ -1746,6 +1750,7 @@ impl EffectGlResourceCache {
         &mut self,
         texture: PooledEffectTexture,
     ) -> Result<(), EffectResourceError> {
+        self.cache_use_deadlines.remove(&texture.id);
         self.pool.return_texture(texture)
     }
 
@@ -1772,6 +1777,7 @@ impl EffectGlResourceCache {
     ) {
         self.pool
             .set_purpose(&capture.texture, EffectTexturePurpose::Checkpoint);
+        self.note_cache_texture_use(capture.texture.id, std::time::Instant::now());
         self.checkpoint_captures.insert(key, capture);
     }
 
@@ -3322,7 +3328,7 @@ mod tests {
         assert_eq!(cache.pool.checked_out_bytes(), 0);
     }
 
-    fn precomputed_key(output_size: (u32, u32)) -> PrecomputedBackdropCacheKey {
+    pub(super) fn precomputed_key(output_size: (u32, u32)) -> PrecomputedBackdropCacheKey {
         PrecomputedBackdropCacheKey::new(
             output_size,
             DualKawaseBlurSpec::new(4.0, 2, 1.0).unwrap(),
