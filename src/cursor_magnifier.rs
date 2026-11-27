@@ -39,11 +39,12 @@ const FULL_SHAKE_DISTANCE: f64 = 1100.0;
 /// visible at once instead of creeping in from 1x.
 const ONSET_ENERGY: f64 = 0.35;
 /// How long the cursor keeps its size after the last shaking sample.
-const HOLD_AFTER_SHAKE: Duration = Duration::from_millis(300);
+const HOLD_AFTER_SHAKE: Duration = Duration::from_millis(450);
 /// Spring stiffness (rad/s) while growing and while shrinking; critically
-/// damped, these settle in about 6.6 / omega seconds.
-const GROW_OMEGA: f64 = 24.0;
-const SHRINK_OMEGA: f64 = 19.0;
+/// damped, these settle in about 6.6 / omega seconds (~0.41 s growing,
+/// ~0.53 s shrinking). Softer than KWin's 200 ms InOutCubic on purpose.
+const GROW_OMEGA: f64 = 16.0;
+const SHRINK_OMEGA: f64 = 12.5;
 /// Below these the spring counts as settled and snaps to its target.
 const SETTLE_DISTANCE: f64 = 0.002;
 const SETTLE_VELOCITY: f64 = 0.02;
