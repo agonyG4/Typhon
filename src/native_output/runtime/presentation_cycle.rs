@@ -884,7 +884,7 @@ impl NativeRuntime {
                     worker_queue_available,
                 ),
                 adaptive_buffering.force_unavailable_blocker(),
-                output_transactions.validate_terminal_ownership().is_ok(),
+                || output_transactions.validate_terminal_ownership().is_ok(),
             );
             Some(pipeline)
         } else {

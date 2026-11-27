@@ -390,7 +390,7 @@ pub(super) fn log_output_pipeline_snapshot(
     pipeline: &OutputPipelineSnapshot,
     scheduling: PipelineSchedulingDiagnostics,
     force_unavailable: Option<TripleCapabilityBlocker>,
-    terminal_ownership_valid: bool,
+    terminal_ownership_valid: impl FnOnce() -> bool,
 ) {
     perf.log("native.presentation_pipeline", || {
         vec![
@@ -429,7 +429,7 @@ pub(super) fn log_output_pipeline_snapshot(
                 "force_unavailable",
                 force_unavailable.map_or("none", TripleCapabilityBlocker::as_str),
             ),
-            NativePerfField::bool("terminal_ownership_valid", terminal_ownership_valid),
+            NativePerfField::bool("terminal_ownership_valid", terminal_ownership_valid()),
         ]
     });
 }

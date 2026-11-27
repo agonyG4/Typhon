@@ -18,7 +18,7 @@ use super::{
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EffectRegistry {
-    programs: HashMap<EffectProgramId, ValidatedEffectProgram>,
+    programs: Arc<HashMap<EffectProgramId, ValidatedEffectProgram>>,
 }
 
 impl EffectRegistry {
@@ -40,8 +40,12 @@ impl EffectRegistry {
         {
             return Err(EffectRegistryError::Full);
         }
-        self.programs.insert(program.program.id, program);
+        Arc::make_mut(&mut self.programs).insert(program.program.id, program);
         Ok(())
+    }
+
+    pub(super) fn same_compile_registry(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.programs, &other.programs) || self == other
     }
 
     pub fn get(&self, id: EffectProgramId) -> Option<&ValidatedEffectProgram> {

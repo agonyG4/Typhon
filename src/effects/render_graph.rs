@@ -2587,7 +2587,7 @@ pub fn compile_shared_frame_execution_variants_with_options(
     options: FrameExecutionCompileOptions,
 ) -> Result<SharedFrameExecutionVariants, RenderGraphCompileError> {
     if let Some(variants) = FRAME_COMPILE_MEMO.with(|memo| {
-        memo.borrow()
+        memo.borrow_mut()
             .lookup(scene, source_damage, output_bounds, registry, options)
     }) {
         compile_memo_trace::note_hit();
@@ -2781,23 +2781,27 @@ thread_local! {
 
 impl FrameCompileMemo {
     fn lookup(
-        &self,
+        &mut self,
         scene: &ResolvedEffectScene,
         source_damage: &EffectRegion,
         output_bounds: EffectRect,
         registry: &EffectRegistry,
         options: FrameExecutionCompileOptions,
     ) -> Option<SharedFrameExecutionVariants> {
-        self.entries
-            .iter()
-            .find(|entry| {
-                entry.options == options
-                    && entry.output_bounds == output_bounds
-                    && entry.source_damage == *source_damage
-                    && same_compile_scene(&entry.scene, scene)
-                    && entry.registry == *registry
-            })
-            .map(|entry| entry.variants.clone())
+        let index = self.entries.iter().position(|entry| {
+            entry.options == options
+                && entry.output_bounds == output_bounds
+                && entry.source_damage == *source_damage
+                && same_compile_scene(&entry.scene, scene)
+                && entry.registry.same_compile_registry(registry)
+        })?;
+        // Exact-key LRU: a hit protects a frequently reused graph from the
+        // occasional compilation caused by resize or changing damage.
+        if index != 0 {
+            let entry = self.entries.remove(index).expect("matched memo entry");
+            self.entries.push_front(entry);
+        }
+        self.entries.front().map(|entry| entry.variants.clone())
     }
 
     fn store(

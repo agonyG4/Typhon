@@ -1225,7 +1225,9 @@ pub(crate) fn drain_eventfd(fd: &OwnedFd) -> std::io::Result<()> {
             )
         };
         if result == std::mem::size_of::<u64>() as isize {
-            continue;
+            // Non-semaphore eventfd drains its counter in one read. Any new
+            // notification remains readable by the level-triggered reactor.
+            return Ok(());
         }
         if result < 0 {
             let error = std::io::Error::last_os_error();
