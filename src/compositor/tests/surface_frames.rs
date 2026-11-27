@@ -1206,9 +1206,9 @@ fn destroyed_clients_scrub_pending_captured_and_retired_releases() {
 
 // Firefox 160 presents a hover-only frame into the first buffer of a
 // recreated swapchain; the rest of that buffer is transparent.
-fn assert_partial_frame_in_fresh_dmabuf_waits_for_its_replacement(fifo_barriers: bool) {
+fn assert_partial_frame_in_fresh_dmabuf(fifo_barriers: bool, hold_enabled: bool) {
     let socket_name = unique_socket_name();
-    let server = if fifo_barriers {
+    let mut server = if fifo_barriers {
         OwnCompositorServer::bind_with_capabilities_and_frame_pacing(
             &socket_name,
             true,
@@ -1221,14 +1221,21 @@ fn assert_partial_frame_in_fresh_dmabuf_waits_for_its_replacement(fifo_barriers:
     } else {
         OwnCompositorServer::bind(&socket_name).unwrap()
     };
+    server.state.partial_present_hold_enabled = hold_enabled;
     let socket_path = runtime_socket_path(&socket_name);
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
     let widths = partial_present_in_fresh_dmabuf_widths(&socket_path, &commands, fifo_barriers);
-    let _server = stop_controllable_test_server(commands, server_thread);
+    let server = stop_controllable_test_server(commands, server_thread);
 
     let [after_partial, after_full, after_deadline] = widths.unwrap();
-    assert_eq!(after_partial, Some(20), "the partial frame is held");
+    if hold_enabled {
+        assert_eq!(after_partial, Some(20), "the opt-in partial frame is held");
+    } else {
+        assert_eq!(after_partial, Some(30), "valid partial damage publishes immediately");
+        assert!(server.state.recent_dmabuf_buffers.is_empty());
+        assert!(server.state.partial_present_holds.is_empty());
+    }
     assert_eq!(after_full, Some(30), "its full replacement publishes");
     assert_eq!(
         after_deadline,
@@ -1239,12 +1246,22 @@ fn assert_partial_frame_in_fresh_dmabuf_waits_for_its_replacement(fifo_barriers:
 
 #[test]
 fn partial_frame_in_fresh_dmabuf_waits_for_its_replacement() {
-    assert_partial_frame_in_fresh_dmabuf_waits_for_its_replacement(false);
+    assert_partial_frame_in_fresh_dmabuf(false, true);
 }
 
 #[test]
 fn partial_frame_in_fresh_dmabuf_waits_for_its_fifo_paced_replacement() {
-    assert_partial_frame_in_fresh_dmabuf_waits_for_its_replacement(true);
+    assert_partial_frame_in_fresh_dmabuf(true, true);
+}
+
+#[test]
+fn partial_frame_in_fresh_dmabuf_publishes_without_heuristic_by_default() {
+    assert_partial_frame_in_fresh_dmabuf(false, false);
+}
+
+#[test]
+fn partial_frame_in_fresh_dmabuf_with_fifo_publishes_without_heuristic_by_default() {
+    assert_partial_frame_in_fresh_dmabuf(true, false);
 }
 
 #[test]

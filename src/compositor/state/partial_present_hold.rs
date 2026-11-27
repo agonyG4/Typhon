@@ -1,4 +1,7 @@
-//! Hold for partial frames presented into a freshly allocated buffer.
+//! Opt-in workaround for suspected partial frames in newly seen buffers.
+//! Disabled by default: Wayland damage describes changed content, not pixel
+//! initialization, and a new buffer with partial damage can be fully valid.
+//! The heuristic is not a protocol synchronization requirement.
 //!
 //! Firefox 160 (WebRender partial present on NVIDIA egl-wayland) recreates
 //! its EGL swapchain when the toplevel size changes and can present a frame

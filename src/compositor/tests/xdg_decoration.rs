@@ -1817,7 +1817,20 @@ fn desynchronized_child_waits_for_root_commit_after_resize_ack() {
 // child node of the root commit while the resize hold is active.
 #[test]
 fn partial_page_frame_in_fresh_dmabuf_waits_for_the_next_root_commit_during_resize() {
-    let (socket_path, commands, server_thread) = start_server();
+    assert_partial_page_frame_during_resize(true);
+}
+
+#[test]
+fn partial_page_frame_in_fresh_dmabuf_publishes_with_root_during_resize_by_default() {
+    assert_partial_page_frame_during_resize(false);
+}
+
+fn assert_partial_page_frame_during_resize(hold_enabled: bool) {
+    let socket_name = unique_socket_name();
+    let mut server = OwnCompositorServer::bind(&socket_name).expect("bind test compositor");
+    server.state.partial_present_hold_enabled = hold_enabled;
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
     let mut client = MappedDecorationClient::connect(&socket_path, &commands, 2)
         .expect("connect decoration client");
     let dmabuf = client.dmabuf.clone().expect("dmabuf global");
@@ -1871,8 +1884,8 @@ fn partial_page_frame_in_fresh_dmabuf_waits_for_the_next_root_commit_during_resi
     client.commit_surface(&commands).unwrap();
     assert_eq!(
         child_width(&commands),
-        Some(280),
-        "the partial page frame does not publish with the root commit"
+        Some(if hold_enabled { 280 } else { 320 }),
+        "only the opt-in workaround holds a partial page after the root commit"
     );
 
     let full = create_test_dmabuf_buffer_with_size(&dmabuf, &qh, 0xff33_3333, 320, 220).unwrap();

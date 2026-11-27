@@ -175,6 +175,12 @@ its scene/render generation. This keeps the root render assignment, popup
 placements, ActiveScene origins, output membership, and pointer hit state
 consistent with the resulting surface tree.
 
+Wayland buffer damage describes changed content, not initialized pixels. Fresh
+DMA-BUFs with partial damage are admitted normally once their protocol and acquire
+dependencies are ready. The legacy client-corruption workaround is disabled by
+default; set `TYPHON_PARTIAL_PRESENT_HOLD=1` before compositor startup only for
+A/B diagnosis. It may introduce latency and does not validate pixel contents.
+
 The canonical window-frame placement is the top-left of effective XDG
 geometry; root `wl_surface` render placement compensates for the geometry
 origin:

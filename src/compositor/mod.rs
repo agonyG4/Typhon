@@ -822,6 +822,8 @@ pub struct CompositorState {
     active_fifo_barriers: HashMap<u32, ActiveFifoBarrier>,
     active_commit_timing_targets:
         HashMap<u32, Vec<(u64, SurfaceCommitSequence, CommitTimingReadiness)>>,
+    /// Opt-in workaround for suspected client-side partial-present corruption.
+    partial_present_hold_enabled: bool,
     /// Content updates held as partial frames in a fresh dmabuf, with their
     /// forward-progress deadline (state/partial_present_hold.rs).
     partial_present_holds: HashMap<SurfaceCommitId, u64>,

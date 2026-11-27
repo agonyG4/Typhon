@@ -619,6 +619,11 @@ impl OwnCompositorServer {
             .map_err(|error| CompositorError::Bind(error.to_string()))?;
 
         let mut state = CompositorState::new(syncobj_device);
+        #[cfg(not(test))]
+        {
+            state.partial_present_hold_enabled =
+                std::env::var_os("TYPHON_PARTIAL_PRESENT_HOLD").is_some_and(|value| value == "1");
+        }
         if let Some(output_id) = state.native_output_id() {
             state.publish_output_global(&display.handle(), output_id);
         }
