@@ -50,7 +50,10 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 }
 
 fn fixture_requests(peer: &mut UnixStream) -> (Vec<PropertyChange>, Vec<Notify>, Vec<u8>) {
-    let bytes = super::read_fixture_requests(peer);
+    decode_fixture_requests(&super::read_fixture_requests(peer))
+}
+
+fn decode_fixture_requests(bytes: &[u8]) -> (Vec<PropertyChange>, Vec<Notify>, Vec<u8>) {
     let mut changes = Vec::new();
     let mut notifies = Vec::new();
     let mut opcodes = Vec::new();
@@ -1453,7 +1456,7 @@ fn expected_retirement_recreates_fresh_owner_only_after_destroy_notify() {
             && mask & xproto::EventMask::PROPERTY_CHANGE.bits() != 0
             && mask & xproto::EventMask::STRUCTURE_NOTIFY.bits() != 0
     }));
-    let (changes, _, opcodes) = fixture_requests(&mut peer);
+    let (changes, _, opcodes) = decode_fixture_requests(&bytes);
     assert!(changes.iter().any(|change| {
         change.window == fresh_owner
             && change.property == timestamp_atom
