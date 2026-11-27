@@ -118,6 +118,35 @@ pub(crate) struct SequencedRenderControl {
     pub(crate) control: AtomicRenderControl,
 }
 
+/// One bounded spare allocation per worker. The reactor and render worker
+/// never wait for this cache; contention simply falls back to ordinary Vec
+/// allocation. Only empty storage crosses back, never live controls.
+#[derive(Default)]
+struct RenderControlStoragePool {
+    spare: Mutex<Vec<SequencedRenderControl>>,
+}
+
+impl RenderControlStoragePool {
+    fn take(&self) -> Vec<SequencedRenderControl> {
+        self.spare
+            .try_lock()
+            .map(|mut spare| std::mem::take(&mut *spare))
+            .unwrap_or_default()
+    }
+
+    fn recycle(&self, mut controls: Vec<SequencedRenderControl>) {
+        debug_assert!(controls.is_empty());
+        if !controls.is_empty() || controls.capacity() == 0 {
+            return;
+        }
+        if let Ok(mut spare) = self.spare.try_lock()
+            && spare.capacity() < controls.capacity()
+        {
+            std::mem::swap(&mut *spare, &mut controls);
+        }
+    }
+}
+
 pub(crate) struct AtomicRenderWorkerJob {
     pub(crate) job_id: RenderWorkerJobId,
     pub(crate) frame_id: u64,
@@ -430,6 +459,7 @@ pub(crate) struct AtomicRenderWorkerHandle {
     join: Option<JoinHandle<()>>,
     rt_worker: Option<RenderRtWorker>,
     rt_admission: Arc<Mutex<()>>,
+    control_storage: Arc<RenderControlStoragePool>,
     busy: bool,
     initialized: bool,
     fatal: Arc<AtomicBool>,
@@ -450,6 +480,7 @@ impl AtomicRenderWorkerHandle {
             join: None,
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
+            control_storage: Arc::new(RenderControlStoragePool::default()),
             busy: false,
             initialized: true,
             fatal: Arc::new(AtomicBool::new(false)),
@@ -476,6 +507,8 @@ impl AtomicRenderWorkerHandle {
         let (discovery_tx, discovery_rx) = mpsc::sync_channel(1);
         let rt_admission = Arc::new(Mutex::new(()));
         let worker_rt_admission = Arc::clone(&rt_admission);
+        let control_storage = Arc::new(RenderControlStoragePool::default());
+        let worker_control_storage = Arc::clone(&control_storage);
         let join = oblivion_one::native::scheduling_qos::spawn_role_thread(
             "typhon-render",
             oblivion_one::native::scheduling_qos::SchedulingThreadRole::Render,
@@ -509,6 +542,7 @@ impl AtomicRenderWorkerHandle {
                     render_worker_loop(
                         rt_worker,
                         worker_rt_admission,
+                        worker_control_storage,
                         bootstrap,
                         command_rx,
                         event_tx,
@@ -544,6 +578,7 @@ impl AtomicRenderWorkerHandle {
                 join: Some(join),
                 rt_worker,
                 rt_admission,
+                control_storage,
                 busy: false,
                 initialized: false,
                 fatal,
@@ -592,6 +627,10 @@ impl AtomicRenderWorkerHandle {
             .map_err(|_| io::Error::other("render worker dropped renderer initialization"))??;
         self.initialized = true;
         Ok(info)
+    }
+
+    pub(super) fn take_control_storage(&self) -> Vec<SequencedRenderControl> {
+        self.control_storage.take()
     }
 
     pub(crate) fn event_fd(&self) -> i32 {
@@ -1089,6 +1128,7 @@ fn requires_fair_render_controls(controls: &[SequencedRenderControl]) -> bool {
 fn render_worker_loop(
     rt_worker: Option<RenderRtWorker>,
     rt_admission: Arc<Mutex<()>>,
+    control_storage: Arc<RenderControlStoragePool>,
     bootstrap: AtomicRenderDomainBootstrap,
     commands: Receiver<RenderWorkerCommand>,
     events: SyncSender<AtomicRenderWorkerEvent>,
@@ -1265,7 +1305,7 @@ fn render_worker_loop(
                     need_no_visual_release_fence,
                     dispatch_at_ns,
                     required_control_epoch,
-                    controls_before,
+                    mut controls_before,
                 } = job;
                 let worker_started = Instant::now();
                 let worker_started_at_ns = clock_ns(libc::CLOCK_MONOTONIC);
@@ -1282,7 +1322,7 @@ fn render_worker_loop(
                         &controls_before,
                         required_control_epoch,
                     )?;
-                    for control in controls_before {
+                    for control in controls_before.drain(..) {
                         apply_worker_control(
                             domain,
                             candidate_domain.as_mut().map(|(_, domain)| domain),
@@ -1290,6 +1330,7 @@ fn render_worker_loop(
                         )?;
                         applied_control_epoch = control.epoch;
                     }
+                    control_storage.recycle(std::mem::take(&mut controls_before));
                     let result = domain.render_to_slot_with_rt(
                         target,
                         frame_id,
@@ -1394,7 +1435,7 @@ fn render_worker_loop(
                     frame_id,
                     mut frozen_frame,
                     required_control_epoch,
-                    controls_before,
+                    mut controls_before,
                 } = initial;
                 let mut gpu_sampling_started = false;
                 let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -1409,7 +1450,7 @@ fn render_worker_loop(
                             &controls_before,
                             required_control_epoch,
                         )?;
-                        for control in controls_before {
+                        for control in controls_before.drain(..) {
                             apply_worker_control(
                                 domain,
                                 candidate_domain.as_mut().map(|(_, domain)| domain),
@@ -1417,6 +1458,7 @@ fn render_worker_loop(
                             )?;
                             applied_control_epoch = control.epoch;
                         }
+                        control_storage.recycle(std::mem::take(&mut controls_before));
                         let result = domain.render_to_slot(
                             target,
                             frame_id,
@@ -1484,7 +1526,7 @@ fn render_worker_loop(
                 let AtomicRenderWorkerReleaseFence {
                     job_id,
                     required_control_epoch,
-                    controls_before,
+                    mut controls_before,
                 } = request;
                 let fenced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || -> io::Result<io::Result<NativeRenderFence>> {
@@ -1498,7 +1540,7 @@ fn render_worker_loop(
                             &controls_before,
                             required_control_epoch,
                         )?;
-                        for control in controls_before {
+                        for control in controls_before.drain(..) {
                             apply_worker_control(
                                 active,
                                 candidate_domain.as_mut().map(|(_, domain)| domain),
@@ -1506,6 +1548,7 @@ fn render_worker_loop(
                             )?;
                             applied_control_epoch = control.epoch;
                         }
+                        control_storage.recycle(std::mem::take(&mut controls_before));
                         Ok(active.create_render_fence())
                     },
                 ));
@@ -1554,7 +1597,7 @@ fn render_worker_loop(
                     effect_generation,
                     cursor_image,
                     required_control_epoch,
-                    controls_before,
+                    mut controls_before,
                 } = candidate;
                 let mut gpu_sampling_started = false;
                 let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -1576,10 +1619,11 @@ fn render_worker_loop(
                             &controls_before,
                             required_control_epoch,
                         )?;
-                        for control in controls_before {
+                        for control in controls_before.drain(..) {
                             apply_worker_control(active, None, control.control)?;
                             applied_control_epoch = control.epoch;
                         }
+                        control_storage.recycle(std::mem::take(&mut controls_before));
 
                         let device = gbm::Device::new(render_device_fd)?;
                         let bootstrap = AtomicRenderDomainBootstrap::new(device)?;
@@ -1665,7 +1709,7 @@ fn render_worker_loop(
             }
             RenderWorkerCommand::PromoteCandidate {
                 identity,
-                controls_before,
+                mut controls_before,
                 required_control_epoch,
             } => {
                 let promoted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -1680,7 +1724,7 @@ fn render_worker_loop(
                             &controls_before,
                             required_control_epoch,
                         )?;
-                        for control in controls_before {
+                        for control in controls_before.drain(..) {
                             apply_worker_control(
                                 active,
                                 candidate_domain.as_mut().map(|(_, domain)| domain),
@@ -1688,6 +1732,7 @@ fn render_worker_loop(
                             )?;
                             applied_control_epoch = control.epoch;
                         }
+                        control_storage.recycle(std::mem::take(&mut controls_before));
                         let (actual, _) = candidate_domain.as_ref().ok_or_else(|| {
                             io::Error::other("candidate promotion has no prepared render domain")
                         })?;
@@ -1782,6 +1827,7 @@ fn render_worker_loop(
                             )?;
                             applied_control_epoch = control.epoch;
                         }
+                        control_storage.recycle(std::mem::take(&mut capture.controls_before));
                         match domain.capture_scene(&mut capture.frozen_frame) {
                             Ok(payload) => Ok(payload),
                             Err(error) => {
@@ -1821,7 +1867,7 @@ fn render_worker_loop(
                     previous_generation,
                     manifest,
                     required_control_epoch,
-                    controls_before,
+                    mut controls_before,
                 } = reload;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || -> io::Result<Result<Option<PreparedWorkerEffectReload>, String>> {
@@ -1835,7 +1881,7 @@ fn render_worker_loop(
                             &controls_before,
                             required_control_epoch,
                         )?;
-                        for control in controls_before {
+                        for control in controls_before.drain(..) {
                             apply_worker_control(
                                 domain,
                                 candidate_domain.as_mut().map(|(_, domain)| domain),
@@ -1843,6 +1889,7 @@ fn render_worker_loop(
                             )?;
                             applied_control_epoch = control.epoch;
                         }
+                        control_storage.recycle(std::mem::take(&mut controls_before));
                         let reload_result = (|| {
                             let loaded_manifest = match manifest {
                                 Some((path, manifest)) => Some((path, manifest)),
@@ -1900,7 +1947,7 @@ fn render_worker_loop(
                 }
             }
             RenderWorkerCommand::ApplyControls {
-                controls,
+                mut controls,
                 required_control_epoch,
                 response,
             } => {
@@ -1916,7 +1963,7 @@ fn render_worker_loop(
                             &controls,
                             required_control_epoch,
                         )?;
-                        for control in controls {
+                        for control in controls.drain(..) {
                             apply_worker_control(
                                 domain,
                                 candidate_domain.as_mut().map(|(_, domain)| domain),
@@ -1924,6 +1971,7 @@ fn render_worker_loop(
                             )?;
                             applied_control_epoch = control.epoch;
                         }
+                        control_storage.recycle(std::mem::take(&mut controls));
                         Ok(applied_control_epoch)
                     },
                 ));
@@ -2374,6 +2422,22 @@ mod tests {
     }
 
     #[test]
+    fn control_storage_recycles_only_empty_allocations_without_waiting() {
+        let pool = RenderControlStoragePool::default();
+        assert_eq!(pool.take().capacity(), 0);
+        let controls = Vec::with_capacity(8);
+        let capacity = controls.capacity();
+        pool.recycle(controls);
+        let guard = pool.spare.lock().unwrap();
+        assert_eq!(pool.take().capacity(), 0);
+        drop(guard);
+        let recycled = pool.take();
+        assert!(recycled.is_empty());
+        assert_eq!(recycled.capacity(), capacity);
+        assert_eq!(pool.take().capacity(), 0);
+    }
+
+    #[test]
     fn control_lane_failure_reports_first_specific_cause() {
         let (commands, _command_rx) = mpsc::sync_channel(1);
         commands
@@ -2389,6 +2453,7 @@ mod tests {
             join: None,
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
+            control_storage: Arc::new(RenderControlStoragePool::default()),
             busy: false,
             initialized: true,
             fatal,
@@ -2427,6 +2492,7 @@ mod tests {
             join: None,
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
+            control_storage: Arc::new(RenderControlStoragePool::default()),
             busy: true,
             initialized: true,
             fatal: Arc::clone(&fatal),
@@ -2463,6 +2529,7 @@ mod tests {
             join: None,
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
+            control_storage: Arc::new(RenderControlStoragePool::default()),
             busy: true,
             initialized: true,
             fatal,
@@ -2498,6 +2565,7 @@ mod tests {
             join: None,
             rt_worker: None,
             rt_admission: Arc::new(Mutex::new(())),
+            control_storage: Arc::new(RenderControlStoragePool::default()),
             busy: true,
             initialized: true,
             fatal,

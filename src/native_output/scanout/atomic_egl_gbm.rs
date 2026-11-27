@@ -297,6 +297,9 @@ fn queue_render_control_parts(
     match render_transport {
         AtomicRenderTransport::Synchronous(domain) => apply_render_control(domain, control),
         AtomicRenderTransport::Worker(worker) => {
+            if pending_render_controls.capacity() == 0 {
+                *pending_render_controls = worker.take_control_storage();
+            }
             let incoming_control_kind = render_control_kind(&control);
             match enqueue_pending_render_control(
                 pending_render_controls,
