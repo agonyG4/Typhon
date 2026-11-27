@@ -196,6 +196,14 @@ impl RendererResourceState {
         }
     }
 
+    pub(super) fn next_upload_maintenance_deadline(&self) -> Option<std::time::Instant> {
+        self.upload.next_deadline()
+    }
+
+    pub(super) fn maintain_upload_storage(&mut self, now: std::time::Instant) {
+        self.upload.maintain(now);
+    }
+
     pub(super) fn mark_cursor_stale(&mut self) {
         self.ui.mark_cursor_stale();
     }

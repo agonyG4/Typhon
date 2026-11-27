@@ -244,6 +244,7 @@ pub(super) fn write_surface_pixels_to_resource(
         if !pack_surface_rect_rgba(surface, rect, &mut upload.rgba) {
             continue;
         }
+        upload.note_conversion(std::time::Instant::now());
         uploaded_bytes = uploaded_bytes.saturating_add(write_rgba_bytes_to_resource(
             gl,
             resource,
@@ -265,6 +266,7 @@ pub(super) fn write_argb_pixels_to_resource(
         return write_bgra_bytes_to_resource(gl, resource, rect, bytemuck::cast_slice(pixels), 0);
     }
     pack_argb_pixels_rgba(pixels, &mut upload.rgba);
+    upload.note_conversion(std::time::Instant::now());
     write_rgba_bytes_to_resource(gl, resource, rect, &upload.rgba)
 }
 

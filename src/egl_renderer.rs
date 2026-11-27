@@ -235,6 +235,9 @@ impl GlesSceneRenderer {
         self.effect_runtime
             .effect_resources
             .next_scratch_maintenance_deadline()
+            .into_iter()
+            .chain(self.resources.next_upload_maintenance_deadline())
+            .min()
     }
 
     pub(crate) fn effect_scratch_residency_snapshot(
@@ -246,6 +249,7 @@ impl GlesSceneRenderer {
     }
 
     pub(crate) fn maintain_effect_scratch(&mut self, now: std::time::Instant) -> bool {
+        self.resources.maintain_upload_storage(now);
         self.effect_runtime
             .effect_resources
             .maintain_scratch(&self.gl, now)

@@ -823,6 +823,7 @@ pub(crate) struct EffectGlResourceCache {
     checkpoint_captures: HashMap<CheckpointCaptureCacheKey, CachedCheckpointCapture>,
     checkpoint_compatibility: Option<CheckpointCacheCompatibility>,
     checkpoint_frame_serial: u64,
+    idle_cache_deadline: Option<std::time::Instant>,
     checkpoint_causal_baseline: Option<CheckpointCacheCausalBaseline>,
     precomputed_backdrop: Option<(PrecomputedBackdropCacheKey, PooledEffectTexture)>,
     retained_outputs: HashMap<EffectInstanceId, RetainedEffectOutput>,
@@ -851,6 +852,7 @@ impl EffectGlResourceCache {
             checkpoint_captures: HashMap::default(),
             checkpoint_compatibility: None,
             checkpoint_frame_serial: 0,
+            idle_cache_deadline: None,
             checkpoint_causal_baseline: None,
             precomputed_backdrop: None,
             retained_outputs: HashMap::default(),
@@ -2290,7 +2292,7 @@ mod tests {
         );
     }
 
-    fn sample_checkpoint_key() -> CheckpointCaptureCacheKey {
+    pub(super) fn sample_checkpoint_key() -> CheckpointCaptureCacheKey {
         let graph = backdrop_stack_graph(1, EffectRegion::empty());
         let checkpoint = graph
             .passes

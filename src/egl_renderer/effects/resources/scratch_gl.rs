@@ -1,4 +1,6 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const RETAINED_CACHE_IDLE_DELAY: Duration = Duration::from_secs(30);
 
 use glow::HasContext;
 
@@ -40,11 +42,34 @@ impl super::EffectGlResourceCache {
         let _ = self.metrics();
     }
 
+    /// Called only after a real frame executes, not on skipped frames.
+    pub(crate) fn note_rendered_cache_activity(&mut self, now: Instant) {
+        self.idle_cache_deadline = (!self.checkpoint_captures.is_empty()
+            || self.precomputed_backdrop.is_some()
+            || !self.retained_outputs.is_empty())
+        .then(|| now + RETAINED_CACHE_IDLE_DELAY);
+    }
+
     pub(crate) fn next_scratch_maintenance_deadline(&self) -> Option<Instant> {
-        self.pool.next_scratch_maintenance_deadline()
+        self.pool
+            .next_scratch_maintenance_deadline()
+            .into_iter()
+            .chain(self.idle_cache_deadline)
+            .min()
     }
 
     pub(crate) fn maintain_scratch(&mut self, gl: &glow::Context, now: Instant) -> bool {
+        // The renderer maintenance lane runs between complete frame executions.
+        // Cached effect textures are not scanout buffers or lifecycle leases.
+        if self
+            .idle_cache_deadline
+            .is_some_and(|deadline| deadline <= now)
+        {
+            self.idle_cache_deadline = None;
+            self.clear_checkpoint_capture_cache();
+            self.clear_retained_effect_outputs();
+            self.pool.scratch_residency.arm_cold_trim_now(now);
+        }
         let Some(kind) = self.pool.scratch_residency.due_kind(now) else {
             return false;
         };
@@ -76,6 +101,55 @@ mod tests {
         EffectGlResourceCache, EffectTextureFilter, EffectTextureFormat, EffectTextureKey,
         EffectWorkingSpace,
     };
+
+    #[test]
+    fn idle_cache_reclaims_checkpoints_and_preserves_lifecycle_leases() {
+        use super::super::{CachedCheckpointCapture, EffectTexturePurpose};
+        use std::time::{Duration, Instant};
+        let harness = crate::egl_renderer::tests::GlesEffectTestHarness::new(16, 16);
+        let mut cache = EffectGlResourceCache::new();
+        let key = EffectTextureKey::new(
+            16,
+            16,
+            EffectTextureFormat::Rgba8,
+            EffectTextureFilter::Nearest,
+            EffectWorkingSpace::OutputEncodedSrgb,
+        );
+        let checkpoint = cache
+            .acquire_with_purpose(&harness.gl, key, EffectTexturePurpose::Checkpoint)
+            .unwrap();
+        let checkpoint_gl = cache.gl_textures[&checkpoint.id];
+        // A precomputed backdrop is a persistent checkpoint lease.
+        let cache_key = super::super::tests::sample_checkpoint_key();
+        cache.insert_checkpoint_capture(
+            cache_key,
+            CachedCheckpointCapture {
+                texture: checkpoint.clone(),
+                last_populated_frame_serial: Some(1),
+            },
+        );
+        let lifecycle = cache.acquire_lifecycle(&harness.gl, key).unwrap();
+        let lifecycle_gl = cache.gl_textures[&lifecycle.id];
+        let now = Instant::now();
+        cache.note_rendered_cache_activity(now);
+        assert_eq!(
+            cache.next_scratch_maintenance_deadline(),
+            Some(now + Duration::from_secs(30))
+        );
+        cache.maintain_scratch(&harness.gl, now + Duration::from_secs(29));
+        assert!(cache.pool.is_checked_out(checkpoint.id));
+        cache.note_rendered_cache_activity(now + Duration::from_secs(29));
+        cache.maintain_scratch(&harness.gl, now + Duration::from_secs(30));
+        assert!(cache.pool.is_checked_out(checkpoint.id));
+        cache.maintain_scratch(&harness.gl, now + Duration::from_secs(59));
+        assert!(cache.checkpoint_captures.is_empty());
+        assert!(!unsafe { harness.gl.is_texture(checkpoint_gl) });
+        assert!(cache.pool.is_checked_out(lifecycle.id));
+        assert!(unsafe { harness.gl.is_texture(lifecycle_gl) });
+        assert_eq!(cache.next_scratch_maintenance_deadline(), None);
+        cache.release(lifecycle).unwrap();
+        cache.destroy(&harness.gl);
+    }
 
     #[test]
     fn warm_and_cold_reclaim_delete_gl_textures_and_recreate_effect_fbos() {
