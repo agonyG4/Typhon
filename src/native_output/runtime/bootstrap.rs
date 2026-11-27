@@ -52,6 +52,7 @@ pub(super) fn log_native_runtime_bootstrap(
     bootstrap: &NativeOutputBootstrap,
     session_probe: &NativeSessionProbe,
     vrr_policy: VrrPolicy,
+    vrr_policy_source: oblivion_one::display_vrr::VrrPolicySource,
     startup_app: Option<&Vec<String>>,
     perf: NativePerfLogger,
 ) {
@@ -70,7 +71,11 @@ pub(super) fn log_native_runtime_bootstrap(
         display_optional_path(bootstrap.render_device.as_deref())
     );
     println!("selected output: pending KMS target selection");
-    println!("native VRR policy: {}", vrr_policy.as_str());
+    println!(
+        "native VRR policy: {} (source: {})",
+        vrr_policy.as_str(),
+        vrr_policy_source.as_str()
+    );
     println!("native VRR capability: pending live atomic DRM discovery");
     match bootstrap.kms_resources.as_ref() {
         Ok(Some(resources)) => {
@@ -107,6 +112,7 @@ pub(super) fn log_native_runtime_bootstrap(
                 display_optional_path(bootstrap.render_device.as_deref()),
             ),
             NativePerfField::str("vrr_policy", vrr_policy.as_str()),
+            NativePerfField::str("vrr_policy_source", vrr_policy_source.as_str()),
             NativePerfField::str("input_target", session_probe.plan.input_strategy.as_str()),
             NativePerfField::str("output_target", session_probe.plan.output_strategy.as_str()),
         ]
@@ -191,6 +197,7 @@ struct NativeRuntimeBootstrapTail {
     dmabuf_feedback_compatibility: DmabufFeedbackCompatibility,
     dmabuf_feedback_compat_metrics: DmabufFeedbackCompatibilityMetrics,
     vrr_policy: VrrPolicy,
+    vrr_policy_source: oblivion_one::display_vrr::VrrPolicySource,
     initial_presented_scene: NativeFrameSceneSnapshot,
 }
 impl NativeRuntime {
@@ -234,6 +241,7 @@ impl NativeRuntime {
             dmabuf_feedback_compatibility,
             dmabuf_feedback_compat_metrics,
             vrr_policy,
+            vrr_policy_source,
             initial_presented_scene,
         } = parts;
         let output_generation = output_epoch.get();
@@ -817,6 +825,7 @@ impl NativeRuntime {
                 .expect("bootstrap termination journal available"),
             started_at: Instant::now(),
             vrr_policy,
+            vrr_policy_source,
             xwayland,
             xwayland_reactor_tokens,
             xwayland_reactor_generation: 0,
@@ -922,12 +931,13 @@ impl NativeRuntime {
         let startup_app = (!app.is_empty()).then_some(app);
         let bootstrap = NativeOutputBootstrap::discover();
         let session_probe = NativeSessionProbe::detect();
-        let vrr_policy = native_vrr_policy_from_environment();
+        let (vrr_policy, vrr_policy_source) = native_vrr_policy_at_startup();
         log_native_runtime_bootstrap(
             &server,
             &bootstrap,
             &session_probe,
             vrr_policy,
+            vrr_policy_source,
             startup_app.as_ref(),
             perf,
         );
@@ -1912,6 +1922,7 @@ impl NativeRuntime {
                 dmabuf_feedback_compatibility,
                 dmabuf_feedback_compat_metrics,
                 vrr_policy,
+                vrr_policy_source,
                 initial_presented_scene,
             },
             output_mode_mutation_policy,

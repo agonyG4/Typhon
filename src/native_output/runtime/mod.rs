@@ -192,6 +192,7 @@ pub(crate) use termination::format_error_chain;
 mod secondary_hold;
 mod overlay_probe;
 mod virtual_resolution;
+mod display_vrr;
 mod vrr_cadence;
 mod wake_plan;
 mod window_exit_frame;
@@ -781,7 +782,10 @@ pub(crate) struct NativeRuntime {
     system_action_transport: NativeSystemActionTransport,
     termination: NativeTerminationJournal,
     started_at: Instant,
+    /// Live Adaptive Sync policy. Every presentation decision reads it, so
+    /// `display.vrr.set` takes effect on the next composited or direct frame.
     vrr_policy: VrrPolicy,
+    vrr_policy_source: oblivion_one::display_vrr::VrrPolicySource,
     xwayland: XwaylandService,
     xwayland_reactor_tokens: Vec<(ReactorToken, XwaylandReactorRegistration)>,
     xwayland_reactor_generation: u64,

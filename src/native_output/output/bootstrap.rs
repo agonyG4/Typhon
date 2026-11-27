@@ -16,16 +16,24 @@ pub(crate) struct NativeConnector {
     pub(crate) edid_vrr_range: Option<EdidVrrRange>,
 }
 
-pub(crate) fn native_vrr_policy_from_environment() -> VrrPolicy {
-    let Some(value) = std::env::var_os("OBLIVION_ONE_VRR") else {
-        return VrrPolicy::Auto;
-    };
+/// Startup VRR policy: `OBLIVION_ONE_VRR` when set, else the policy saved by
+/// `display.vrr.set`, else Auto. Never fails; a bad file means Auto.
+pub(crate) fn native_vrr_policy_at_startup()
+-> (VrrPolicy, oblivion_one::display_vrr::VrrPolicySource) {
+    oblivion_one::display_vrr::select_startup_vrr_policy(
+        native_vrr_policy_from_environment(),
+        &oblivion_one::display_vrr::DisplayVrrStore::from_environment(),
+    )
+}
+
+fn native_vrr_policy_from_environment() -> Option<VrrPolicy> {
+    let value = std::env::var_os(oblivion_one::display_vrr::VRR_ENVIRONMENT_VARIABLE)?;
     let value = value.to_string_lossy();
     let policy = VrrPolicy::from_environment(Some(&value));
     if should_warn_unknown_vrr_policy(&value, policy) {
         eprintln!("native KMS: unknown OBLIVION_ONE_VRR={value:?}; using auto");
     }
-    policy
+    Some(policy)
 }
 
 fn should_warn_unknown_vrr_policy(value: &str, policy: VrrPolicy) -> bool {

@@ -285,6 +285,11 @@ pub fn human(result: &AstreactlResult) -> String {
             snapshot.gains[1],
             snapshot.gains[2],
         ),
+        AstreactlResult::DisplayVrr(snapshot) => format!(
+            "VRR: {} ({})",
+            sanitize_terminal_text(&snapshot.policy),
+            sanitize_terminal_text(&snapshot.source),
+        ),
         AstreactlResult::PresentationTrace(snapshot) => format!(
             "Presentation trace: {}{}",
             if snapshot.active { "on" } else { "off" },

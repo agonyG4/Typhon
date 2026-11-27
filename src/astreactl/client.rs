@@ -177,6 +177,10 @@ fn decode_command_result(
             serde_json::from_value::<crate::control_snapshots::DisplayNightShiftSnapshot>(value)
                 .map(AstreactlResult::DisplayNightShift)
         }
+        "display.vrr.get" | "display.vrr.set" => {
+            serde_json::from_value::<crate::control_snapshots::DisplayVrrSnapshot>(value)
+                .map(AstreactlResult::DisplayVrr)
+        }
         "animation.config.get" | "animation.config.set" => {
             serde_json::from_value::<crate::animation_control::AnimationControlSnapshot>(value)
                 .map(AstreactlResult::Animation)
@@ -498,6 +502,29 @@ mod tests {
                 Err(AstreactlError::MalformedResponse)
             ));
         }
+    }
+
+    #[test]
+    fn display_vrr_response_round_trips_to_the_same_json_line() {
+        for command in ["display.vrr.get", "display.vrr.set"] {
+            let wire = serde_json::json!({"policy": "auto", "source": "saved"});
+            let decoded = decode_command_result(command, ControlResponse::success(1, wire.clone()))
+                .expect("display vrr response");
+            assert!(matches!(decoded, AstreactlResult::DisplayVrr(_)));
+            assert_eq!(
+                serde_json::to_string(&decoded).unwrap(),
+                r#"{"policy":"auto","source":"saved"}"#
+            );
+            assert_eq!(
+                crate::astreactl::output::human(&decoded),
+                "VRR: auto (saved)"
+            );
+        }
+        let unexpected = serde_json::json!({"policy": "auto", "source": "saved", "extra": 1});
+        assert!(matches!(
+            decode_command_result("display.vrr.get", ControlResponse::success(1, unexpected)),
+            Err(AstreactlError::MalformedResponse)
+        ));
     }
 
     #[test]

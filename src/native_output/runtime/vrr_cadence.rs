@@ -402,6 +402,13 @@ impl VrrCadenceRecorder {
         !self.desktop_gate.open()
     }
 
+    /// Forget the desktop cadence verdict after a live VRR policy change, as
+    /// if the output had just started: the gate closes and must prove a
+    /// stable cadence again before desktop VRR engages under `on`.
+    pub(crate) fn reset_desktop_gate(&mut self) {
+        self.desktop_gate = DesktopCadenceGate::default();
+    }
+
     pub(crate) const fn secondary_hold(&self) -> &super::secondary_hold::SecondaryFrameHold {
         &self.secondary_hold
     }
@@ -888,6 +895,27 @@ mod tests {
         let (_, flips) = feed(&mut gate, 1_000_000_000, &video, false);
         assert_eq!(flips, [true]);
         assert!(gate.open());
+    }
+
+    #[test]
+    fn policy_change_reset_closes_an_open_desktop_gate() {
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, None));
+        let video: Vec<u64> = (0..20)
+            .map(|i| {
+                if i % 3 == 0 {
+                    3 * REFRESH_165
+                } else {
+                    2 * REFRESH_165
+                }
+            })
+            .collect();
+        feed(&mut recorder.desktop_gate, 1_000_000_000, &video, false);
+        assert!(!recorder.desktop_cadence_unstable());
+        recorder.reset_desktop_gate();
+        assert!(recorder.desktop_cadence_unstable());
+        // The reset gate reopens only after proving the cadence again.
+        let (_, flips) = feed(&mut recorder.desktop_gate, 2_000_000_000, &video, false);
+        assert_eq!(flips, [true]);
     }
 
     #[test]

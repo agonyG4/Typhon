@@ -1198,6 +1198,17 @@ pub struct DisplayNightShiftSnapshot {
     pub gains: [f64; 3],
 }
 
+/// Adaptive Sync (VRR) policy as reported by `display.vrr.get` and `.set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+pub struct DisplayVrrSnapshot {
+    /// `off`, `auto` or `on`.
+    pub policy: String,
+    /// `environment`, `saved` or `default`: where the active policy came from.
+    pub source: String,
+}
+
 /// Rounded window corner configuration as reported by `astreactl corners`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowCornersSnapshot {
@@ -1235,6 +1246,7 @@ pub enum AstreactlResult {
     PresentationTrace(PresentationTraceSnapshot),
     DisplayWhitepoint(DisplayWhitepointSnapshot),
     DisplayNightShift(DisplayNightShiftSnapshot),
+    DisplayVrr(DisplayVrrSnapshot),
     Wallpaper(WallpaperSnapshot),
     WallpaperList(WallpaperListSnapshot),
 }

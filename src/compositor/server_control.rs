@@ -111,6 +111,15 @@ impl crate::compositor::CompositorState {
         );
     }
 
+    /// The output presentation policy (VRR) changed: the scene is the same,
+    /// but every output must present again so the new state reaches KMS.
+    pub(crate) fn note_output_presentation_policy_change(&mut self) {
+        self.advance_render_generation_with_scene_effect(
+            super::RenderGenerationCause::OutputChange,
+            false,
+        );
+    }
+
     pub(crate) fn note_trusted_effect_registry_reload(&mut self) {
         self.advance_render_generation_with_scene_effect(
             super::RenderGenerationCause::EffectBinding,
@@ -317,6 +326,10 @@ impl OwnCompositorServer {
     /// Present a new frame so a changed output color transform reaches KMS.
     pub fn note_output_color_change(&mut self) {
         self.state.note_output_color_change();
+    }
+
+    pub fn note_output_presentation_policy_change(&mut self) {
+        self.state.note_output_presentation_policy_change();
     }
 
     pub fn note_trusted_effect_registry_reload(&mut self) {

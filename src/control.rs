@@ -84,6 +84,8 @@ pub enum ControlCommand {
     DisplayWhitepointSet,
     DisplayNightShiftGet,
     DisplayNightShiftSet,
+    DisplayVrrGet,
+    DisplayVrrSet,
     MaterialConfigurationGet,
     WindowShadowGet,
     WindowShadowSet,
@@ -148,6 +150,8 @@ impl ControlCommand {
             Self::DisplayWhitepointSet => "display.whitepoint.set",
             Self::DisplayNightShiftGet => "display.nightshift.get",
             Self::DisplayNightShiftSet => "display.nightshift.set",
+            Self::DisplayVrrGet => "display.vrr.get",
+            Self::DisplayVrrSet => "display.vrr.set",
             Self::MaterialConfigurationGet => "material.config.get",
             Self::WindowShadowGet => "window.shadow.get",
             Self::WindowShadowSet => "window.shadow.set",
@@ -212,6 +216,8 @@ impl ControlCommand {
             "display.whitepoint.set" => Self::DisplayWhitepointSet,
             "display.nightshift.get" => Self::DisplayNightShiftGet,
             "display.nightshift.set" => Self::DisplayNightShiftSet,
+            "display.vrr.get" => Self::DisplayVrrGet,
+            "display.vrr.set" => Self::DisplayVrrSet,
             "material.config.get" => Self::MaterialConfigurationGet,
             "window.shadow.get" => Self::WindowShadowGet,
             "window.shadow.set" => Self::WindowShadowSet,
@@ -604,6 +610,19 @@ mod tests {
         assert_eq!(ControlCommand::BlurStatus.as_str(), "blur.status");
         assert_eq!(ControlCommand::BlurReload.as_str(), "blur.reload");
         assert_eq!(ControlCommand::parse("blur.set-enabled"), None);
+    }
+
+    #[test]
+    fn display_vrr_commands_are_canonical() {
+        for (name, command) in [
+            ("display.vrr.get", ControlCommand::DisplayVrrGet),
+            ("display.vrr.set", ControlCommand::DisplayVrrSet),
+        ] {
+            assert_eq!(ControlCommand::parse(name), Some(command));
+            assert_eq!(command.as_str(), name);
+        }
+        assert_eq!(ControlCommand::parse("display.vrr"), None);
+        assert_eq!(ControlCommand::parse("vrr.set"), None);
     }
 
     #[test]

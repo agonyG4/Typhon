@@ -125,7 +125,7 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|wallpaper ...|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
+                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|vrr get|vrr set off|auto|on|wallpaper ...|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
                 );
                 return Ok(0);
             }
@@ -362,6 +362,17 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             ));
         }
         parse_nightshift_command(&positionals[1..])?
+    } else if command == "vrr" {
+        if keyboard_configure.has_any()
+            || cursor_theme.is_some()
+            || cursor_size.is_some()
+            || wallpaper_fit.is_some()
+        {
+            return Err(AstreactlError::Usage(
+                "vrr commands do not accept unrelated options".to_string(),
+            ));
+        }
+        parse_vrr_command(&positionals[1..])?
     } else if command == "whitepoint" {
         if keyboard_configure.has_any()
             || cursor_theme.is_some()
@@ -478,6 +489,25 @@ fn parse_nightshift_command(
         }
         _ => Err(AstreactlError::Usage(USAGE.to_string())),
     }
+}
+
+fn parse_vrr_command(
+    positionals: &[String],
+) -> Result<(&'static str, &'static str, serde_json::Value), AstreactlError> {
+    const USAGE: &str = "vrr takes get, or set off|auto|on (or just off|auto|on)";
+    let policy = match positionals.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["get"] => return Ok(("vrr", "display.vrr.get", serde_json::json!({}))),
+        ["set", policy] | [policy] => policy,
+        _ => return Err(AstreactlError::Usage(USAGE.to_string())),
+    };
+    if oblivion_one::display_vrr::parse_vrr_policy(policy).is_none() {
+        return Err(AstreactlError::Usage(USAGE.to_string()));
+    }
+    Ok((
+        "vrr",
+        "display.vrr.set",
+        serde_json::json!({ "policy": policy }),
+    ))
 }
 
 fn parse_whitepoint_command(
@@ -1292,7 +1322,7 @@ fn exit_code(error: &AstreactlError) -> u8 {
 mod tests {
     use super::{
         KeyboardConfigureOptions, parse_keyboard_command, parse_keyboard_configure_command,
-        parse_wallpaper_command, parse_window_command,
+        parse_vrr_command, parse_wallpaper_command, parse_window_command,
     };
     use oblivion_one::astreactl::wallpaper::DEFAULT_WALLPAPER_TIMEOUT;
     use oblivion_one::control_snapshots::AstreactlResult;
@@ -1437,6 +1467,34 @@ mod tests {
                 "variant": null
             })
         );
+    }
+
+    #[test]
+    fn vrr_parser_maps_get_set_and_shorthand() {
+        let args = |values: &[&str]| -> Vec<String> {
+            values.iter().map(|value| value.to_string()).collect()
+        };
+        let (display, wire, request) = parse_vrr_command(&args(&["get"])).unwrap();
+        assert_eq!((display, wire), ("vrr", "display.vrr.get"));
+        assert_eq!(request, serde_json::json!({}));
+        for policy in ["off", "auto", "on"] {
+            for arguments in [args(&["set", policy]), args(&[policy])] {
+                let (_, wire, request) = parse_vrr_command(&arguments).unwrap();
+                assert_eq!(wire, "display.vrr.set");
+                assert_eq!(request, serde_json::json!({"policy": policy}));
+            }
+        }
+        for arguments in [
+            args(&[]),
+            args(&["set"]),
+            args(&["set", "1"]),
+            args(&["set", "ON"]),
+            args(&["enable"]),
+            args(&["get", "extra"]),
+            args(&["set", "on", "extra"]),
+        ] {
+            assert!(parse_vrr_command(&arguments).is_err(), "args={arguments:?}");
+        }
     }
 
     #[test]
