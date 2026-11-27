@@ -52,10 +52,12 @@ pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) scene_vertex_array: GlVertexArray,
     pub(in crate::egl_renderer) scene_vertex_buffer: GlBuffer,
     pub(in crate::egl_renderer) scene_vertex_buffer_capacity: usize,
+    pub(in crate::egl_renderer) scene_vertex_stream: super::vertex_stream::VertexStream,
     pub(in crate::egl_renderer) scene_geometry_dirty: bool,
     pub(in crate::egl_renderer) overlay_vertex_array: GlVertexArray,
     pub(in crate::egl_renderer) overlay_vertex_buffer: GlBuffer,
     pub(in crate::egl_renderer) overlay_vertex_buffer_capacity: usize,
+    pub(in crate::egl_renderer) overlay_vertex_stream: super::vertex_stream::VertexStream,
     pub(in crate::egl_renderer) overlay_geometry_dirty: bool,
     pub(in crate::egl_renderer) current_framebuffer_origin: OutputFramebufferOrigin,
     pub(in crate::egl_renderer) current_size: (u32, u32),
@@ -1043,6 +1045,8 @@ pub(in crate::egl_renderer) fn client_cursor_quad(
 
 impl SceneRenderState {
     pub(in crate::egl_renderer) fn destroy_gl_resources(&mut self, gl: &glow::Context) {
+        self.scene_vertex_stream.destroy(gl);
+        self.overlay_vertex_stream.destroy(gl);
         unsafe {
             gl.delete_buffer(self.scene_vertex_buffer);
             gl.delete_vertex_array(self.scene_vertex_array);

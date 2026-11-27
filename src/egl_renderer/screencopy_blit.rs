@@ -314,17 +314,14 @@ impl super::GlesSceneRenderer {
             }
             // The overlay geometry buffer is reused; the next frame re-uploads
             // its own cursor geometry.
-            let required_size = std::mem::size_of_val(vertices.as_slice());
-            super::geometry::ensure_vertex_buffer_capacity(
+            scene.overlay_geometry_dirty = true;
+            scene.overlay_vertex_stream.upload(
                 gl,
+                scene.overlay_vertex_array,
                 scene.overlay_vertex_buffer,
                 &mut scene.overlay_vertex_buffer_capacity,
-                required_size,
+                bytemuck::cast_slice(&vertices),
             );
-            scene.overlay_geometry_dirty = true;
-            gl.bind_vertex_array(Some(scene.overlay_vertex_array));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(scene.overlay_vertex_buffer));
-            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytemuck::cast_slice(&vertices));
             gl.draw_arrays(
                 glow::TRIANGLES,
                 command.vertex_start as i32,

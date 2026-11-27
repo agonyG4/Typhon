@@ -48,6 +48,7 @@ mod resources;
 mod scene;
 mod scene_state;
 pub(crate) mod screencopy_blit;
+mod vertex_stream;
 
 pub(in crate::egl_renderer) use checkpoint::{
     CheckpointCausalState, EglCheckpointSceneCausalSnapshot,
@@ -408,10 +409,12 @@ impl GlesSceneRenderer {
                 scene_vertex_array,
                 scene_vertex_buffer,
                 scene_vertex_buffer_capacity: MIN_VERTEX_BUFFER_BYTES,
+                scene_vertex_stream: vertex_stream::VertexStream::new(128 * 1024),
                 scene_geometry_dirty: true,
                 overlay_vertex_array,
                 overlay_vertex_buffer,
                 overlay_vertex_buffer_capacity: MIN_VERTEX_BUFFER_BYTES,
+                overlay_vertex_stream: vertex_stream::VertexStream::new(4096),
                 overlay_geometry_dirty: true,
                 current_framebuffer_origin: OutputFramebufferOrigin::BottomLeft,
                 current_size: (width, height),

@@ -28,7 +28,7 @@ use super::super::geometry::{
 use super::super::{
     EffectExecutionTargets, EffectFramebufferTarget, EglRect, GlesSceneFrameStats,
     OutputFramebufferOrigin, OutputRect, RendererResult, SceneRenderState, SceneTextureSources,
-    VisualGroupId, ensure_vertex_buffer_capacity, intersect_output_rect, output_rect_for_egl_clip,
+    VisualGroupId, intersect_output_rect, output_rect_for_egl_clip,
 };
 use super::gpu_timing::{
     CaptureExecutionTimingSummary, CaptureTimingMetadata, CaptureTimingMode,

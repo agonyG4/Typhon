@@ -1859,3 +1859,92 @@ fn real_gles_screenshot_scene_draw_keeps_windows_next_to_their_shadow() {
         harness.gl.delete_texture(window_texture);
     }
 }
+
+#[test]
+fn real_gles_vertex_stream_retains_geometry_and_rotates_without_corruption() {
+    let mut harness = GlesEffectTestHarness::new(16, 16);
+    let key = rgba_to_pixel([255, 0, 0, 255]);
+    let texture = create_effect_test_texture(&harness.gl, 1, 1, &[255, 0, 0, 255]);
+    harness
+        .renderer
+        .resources
+        .test_install_decoration_texture(EglDrawLayer::SolidRgba(key), texture);
+    unsafe {
+        harness.gl.disable(glow::SCISSOR_TEST);
+        harness.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+        harness.gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+
+    let mut first_slot = None;
+    let mut second_slot = None;
+    // Multiple uploads within one GPU command stream: prior draws must retain
+    // their own vertices even as the ring wraps or falls back to mutable storage.
+    for x in 0..16 {
+        let scene = &mut harness.renderer.scene_state;
+        scene.vertices.clear();
+        scene.commands.clear();
+        push_draw_command(
+            &mut scene.vertices,
+            &mut scene.commands,
+            EglDrawLayer::SolidRgba(key),
+            EglRect::new(x as f32, 0.0, 1.0, 16.0),
+            16,
+            16,
+            OutputFramebufferOrigin::BottomLeft,
+        );
+        scene.presentation_opacities = vec![1.0];
+        scene.scene_geometry_dirty = true;
+        harness
+            .renderer
+            .draw_command_batch(true, None)
+            .expect("scene draws");
+        let slot = harness
+            .renderer
+            .scene_state
+            .scene_vertex_stream
+            .test_active_slot();
+        if x == 0 {
+            first_slot = slot;
+        }
+        if x == 1 {
+            second_slot = slot;
+        }
+    }
+    if first_slot.is_some() {
+        assert!(second_slot.is_some());
+        assert_ne!(first_slot, second_slot);
+    }
+    let pixels = read_effect_test_pixels(&harness.gl, 16, 16);
+    for x in 0..16 {
+        assert_effect_test_pixel(&pixels, 16, x, 8, [255, 0, 0, 255]);
+    }
+
+    // Clean geometry must remain bound to its original slot on subsequent draws.
+    let slot = harness
+        .renderer
+        .scene_state
+        .scene_vertex_stream
+        .test_active_slot();
+    unsafe {
+        harness.gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+    harness
+        .renderer
+        .draw_command_batch(true, None)
+        .expect("retained scene draws");
+    assert_eq!(
+        slot,
+        harness
+            .renderer
+            .scene_state
+            .scene_vertex_stream
+            .test_active_slot()
+    );
+    let pixels = read_effect_test_pixels(&harness.gl, 16, 16);
+    assert_effect_test_pixel(&pixels, 16, 15, 8, [255, 0, 0, 255]);
+    assert_effect_test_pixel(&pixels, 16, 0, 8, [0, 0, 0, 0]);
+    assert_eq!(unsafe { harness.gl.get_error() }, glow::NO_ERROR);
+    unsafe {
+        harness.gl.delete_texture(texture);
+    }
+}

@@ -783,23 +783,15 @@ impl EffectExecutionContext<'_> {
                 .saturating_add(planned_command_count);
         }
         let required_size = self.scene.vertices.len() * std::mem::size_of::<EglTexturedVertex>();
-        ensure_vertex_buffer_capacity(
-            self.gl,
-            self.scene.scene_vertex_buffer,
-            &mut self.scene.scene_vertex_buffer_capacity,
-            required_size,
-        );
         let mut uploaded = false;
         if self.scene.scene_geometry_dirty {
-            unsafe {
-                self.gl
-                    .bind_buffer(glow::ARRAY_BUFFER, Some(self.scene.scene_vertex_buffer));
-                self.gl.buffer_sub_data_u8_slice(
-                    glow::ARRAY_BUFFER,
-                    0,
-                    bytemuck::cast_slice(self.scene.vertices.as_slice()),
-                );
-            }
+            self.scene.scene_vertex_stream.upload(
+                self.gl,
+                self.scene.scene_vertex_array,
+                self.scene.scene_vertex_buffer,
+                &mut self.scene.scene_vertex_buffer_capacity,
+                bytemuck::cast_slice(self.scene.vertices.as_slice()),
+            );
             self.scene.scene_geometry_dirty = false;
             uploaded = true;
         }
@@ -1521,45 +1513,29 @@ impl EffectExecutionContext<'_> {
         let mut upload_bytes = 0;
         let mut uploaded = false;
         let vertex_array = if scene {
-            ensure_vertex_buffer_capacity(
-                self.gl,
-                self.scene.scene_vertex_buffer,
-                &mut self.scene.scene_vertex_buffer_capacity,
-                required_size,
-            );
             if self.scene.scene_geometry_dirty {
                 upload_bytes = required_size;
-                unsafe {
-                    self.gl
-                        .bind_buffer(glow::ARRAY_BUFFER, Some(self.scene.scene_vertex_buffer));
-                    self.gl.buffer_sub_data_u8_slice(
-                        glow::ARRAY_BUFFER,
-                        0,
-                        bytemuck::cast_slice(self.scene.vertices.as_slice()),
-                    );
-                }
+                self.scene.scene_vertex_stream.upload(
+                    self.gl,
+                    self.scene.scene_vertex_array,
+                    self.scene.scene_vertex_buffer,
+                    &mut self.scene.scene_vertex_buffer_capacity,
+                    bytemuck::cast_slice(self.scene.vertices.as_slice()),
+                );
                 self.scene.scene_geometry_dirty = false;
                 uploaded = true;
             }
             self.scene.scene_vertex_array
         } else {
-            ensure_vertex_buffer_capacity(
-                self.gl,
-                self.scene.overlay_vertex_buffer,
-                &mut self.scene.overlay_vertex_buffer_capacity,
-                required_size,
-            );
             if self.scene.overlay_geometry_dirty {
                 upload_bytes = required_size;
-                unsafe {
-                    self.gl
-                        .bind_buffer(glow::ARRAY_BUFFER, Some(self.scene.overlay_vertex_buffer));
-                    self.gl.buffer_sub_data_u8_slice(
-                        glow::ARRAY_BUFFER,
-                        0,
-                        bytemuck::cast_slice(self.scene.cursor_vertices.as_slice()),
-                    );
-                }
+                self.scene.overlay_vertex_stream.upload(
+                    self.gl,
+                    self.scene.overlay_vertex_array,
+                    self.scene.overlay_vertex_buffer,
+                    &mut self.scene.overlay_vertex_buffer_capacity,
+                    bytemuck::cast_slice(self.scene.cursor_vertices.as_slice()),
+                );
                 self.scene.overlay_geometry_dirty = false;
                 uploaded = true;
             }
