@@ -367,9 +367,111 @@ impl EglCheckpointSceneCausalSnapshot {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Evidence for the final contribution, separate from the region-free retained
+/// texture identity used during interactive resize.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::egl_renderer) struct CheckpointCompositeEvidence {
+    pub(in crate::egl_renderer) region: oblivion_one::effects::EffectRegion,
+    capture_domain: oblivion_one::effects::EffectRect,
+    capture_size: (u32, u32),
+    capture_space: oblivion_one::effects::EffectWorkingSpace,
+    capture_origin: oblivion_one::effects::GraphTextureOrigin,
+    sample_radius: (u32, u32),
+    input_domain: oblivion_one::effects::EffectRect,
+    input_size: (u32, u32),
+    input_space: oblivion_one::effects::EffectWorkingSpace,
+    input_origin: oblivion_one::effects::GraphTextureOrigin,
+    color_conversion: oblivion_one::effects::EffectColorConversion,
+    encode_output: bool,
+    visual_group: Option<VisualGroupId>,
+    coverage: Option<oblivion_one::effects::EffectCoverage>,
+    opacity_bits: u32,
+    clip: Option<EglCheckpointRectBits>,
+    alpha_mode: oblivion_one::effects::EffectAlphaMode,
+    terminal: Option<oblivion_one::effects::CompiledTerminalKawaseComposite>,
+}
+
+pub(in crate::egl_renderer) fn checkpoint_composite_evidence(
+    scene: &super::scene_state::SceneRenderState,
+    graph: &oblivion_one::effects::CompiledFrameGraph,
+    instance: &oblivion_one::effects::CompiledEffectInstance,
+) -> Option<CheckpointCompositeEvidence> {
+    use oblivion_one::effects::{GraphTextureSource, RenderPassKind};
+    let mut passes = graph
+        .passes
+        .iter()
+        .filter(|pass| pass.instance == instance.id);
+    let capture = passes
+        .clone()
+        .find(|pass| pass.kind == RenderPassKind::SceneCapture)?;
+    let mut composites = passes
+        .clone()
+        .filter(|pass| pass.kind == RenderPassKind::Composite);
+    let composite = composites.next()?;
+    if composites.next().is_some()
+        || passes.any(|pass| {
+            matches!(
+                pass.kind,
+                RenderPassKind::SurfaceCapture | RenderPassKind::OutputPostProcess
+            )
+        })
+        || !matches!(
+            composite.anchor,
+            oblivion_one::compositor::EffectAnchor::BeforeSurface(_)
+        )
+        || composite.inputs.len() != 1
+    {
+        return None;
+    }
+    let output = graph
+        .textures
+        .iter()
+        .find(|texture| Some(texture.id) == composite.output)?;
+    if output.source != GraphTextureSource::Output {
+        return None;
+    }
+    let captured = graph
+        .textures
+        .iter()
+        .find(|texture| Some(texture.id) == capture.output)?;
+    let input = graph
+        .textures
+        .iter()
+        .find(|texture| texture.id == composite.inputs[0])?;
+    Some(CheckpointCompositeEvidence {
+        region: instance.output_influence_region.clone(),
+        capture_domain: captured.domain,
+        capture_size: (captured.width, captured.height),
+        capture_space: captured.working_space,
+        capture_origin: captured.origin,
+        sample_radius: instance.sample_radius,
+        input_domain: input.domain,
+        input_size: (input.width, input.height),
+        input_space: input.working_space,
+        input_origin: input.origin,
+        color_conversion: composite.color_conversion,
+        encode_output: composite.encode_output,
+        visual_group: composite.visual_group,
+        coverage: composite.coverage.clone(),
+        opacity_bits: composite
+            .composite_opacity
+            .map_or_else(
+                || scene.presentation_opacity_for_visual_group(composite.visual_group),
+                |opacity| opacity.clamp(0.0, 1.0),
+            )
+            .to_bits(),
+        clip: scene
+            .presentation_clip_for_visual_group(composite.visual_group)
+            .map(EglCheckpointRectBits::from_rect),
+        alpha_mode: composite.alpha_mode,
+        terminal: composite.terminal_kawase.clone(),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::egl_renderer) struct CheckpointEffectCausalState {
     pub(in crate::egl_renderer) semantic_signature: u64,
+    pub(in crate::egl_renderer) composite_evidence: Option<CheckpointCompositeEvidence>,
     pub(in crate::egl_renderer) frame_demand: oblivion_one::effects::EffectFrameDemand,
     pub(in crate::egl_renderer) causal_backdrop_only: bool,
     pub(in crate::egl_renderer) capture_owner_root: Option<u32>,
@@ -382,7 +484,7 @@ pub(in crate::egl_renderer) struct CheckpointEffectCausalState {
     pub(in crate::egl_renderer) dependencies: Vec<oblivion_one::effects::EffectInstanceId>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::egl_renderer) struct CheckpointCausalState {
     pub(in crate::egl_renderer) scene: EglCheckpointSceneCausalSnapshot,
     pub(in crate::egl_renderer) effects:

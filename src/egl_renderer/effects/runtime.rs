@@ -34,6 +34,7 @@ pub(in crate::egl_renderer) struct EffectRuntime {
     pub(in crate::egl_renderer) checkpoint_dependency_pruning_policy:
         CheckpointDependencyPruningPolicy,
     pub(in crate::egl_renderer) canonical_blur_semantics_policy: CanonicalBlurSemanticsPolicy,
+    pub(in crate::egl_renderer) regional_retained_damage: bool,
     effect_clock_start: Instant,
     pub(in crate::egl_renderer) effect_time_seconds: f32,
     pub(in crate::egl_renderer) effect_delta_seconds: f32,
@@ -155,6 +156,8 @@ impl EffectRuntime {
             terminal_blur_fusion_policy,
             checkpoint_dependency_pruning_policy,
             canonical_blur_semantics_policy,
+            regional_retained_damage: std::env::var_os("TYPHON_EFFECT_REGIONAL_RETAINED_DAMAGE")
+                .is_some_and(|value| value == "1"),
             effect_clock_start: Instant::now(),
             effect_time_seconds: 0.0,
             effect_delta_seconds: 0.0,

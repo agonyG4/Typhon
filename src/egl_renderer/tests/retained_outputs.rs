@@ -323,13 +323,29 @@ fn run_surface_content_change_with_damage(
     changed: OutputRect,
     damage_above: Option<OutputRect>,
 ) -> (Vec<u8>, usize, oblivion_one::effects::CompiledFrameGraph) {
-    let fixture = wide_three_checkpoint_fixture();
+    run_surface_content_change_with_policy(
+        wide_three_checkpoint_fixture(),
+        retained,
+        changed,
+        damage_above,
+        false,
+    )
+}
+
+fn run_surface_content_change_with_policy(
+    fixture: NativeThreeCheckpointFixture,
+    retained: bool,
+    changed: OutputRect,
+    damage_above: Option<OutputRect>,
+    regional: bool,
+) -> (Vec<u8>, usize, oblivion_one::effects::CompiledFrameGraph) {
     let full_region = EffectRegion::from_rect(fixture.output_bounds);
     let full_repair = OutputRect::new(0, 0, fixture.output_size.0, fixture.output_size.1);
     let mut harness = GlesEffectTestHarness::new(fixture.output_size.0, fixture.output_size.1);
     harness.install_texture_backed_output();
     install_native_three_checkpoint_diagnostic_scene(&mut harness, fixture.scene);
 
+    harness.renderer.effect_runtime.regional_retained_damage = regional;
     let first_graph = compile_native_three_checkpoint_graph(fixture, &full_region);
     render_retained_test_frame(
         &mut harness,
@@ -462,6 +478,72 @@ fn retained_outputs_miss_when_surface_damage_reaches_the_sampled_region() {
     );
     assert!(
         cached == uncached,
+        "{}",
+        diagnostic_difference(&cached, &uncached)
+    );
+}
+
+#[test]
+fn regional_retained_damage_avoids_cascading_misses_and_matches_uncached_pixels() {
+    let mut fixture = wide_three_checkpoint_fixture();
+    // The declared two-level footprint is 88 px. Keep the capture domains
+    // overlapping the preceding composites, but the changed pixels and
+    // their expanded influence outside C's sampled domain.
+    fixture.effect_c.target_bounds = EffectRect::new(200, 24, 96, 72).unwrap();
+    fixture.effect_b.target_bounds = EffectRect::new(380, 32, 96, 72).unwrap();
+    let changed = OutputRect::new(4, 32, 2, 2);
+    let (legacy, legacy_hits, _) =
+        run_surface_content_change_with_policy(fixture, true, changed, Some(fixture.repair), false);
+    let (regional, regional_hits, graph) =
+        run_surface_content_change_with_policy(fixture, true, changed, Some(fixture.repair), true);
+    let (uncached, _, _) =
+        run_surface_content_change_with_policy(fixture, false, changed, Some(fixture.repair), true);
+    assert!(
+        !graph.instances[1].dependencies.is_empty(),
+        "C must depend on A"
+    );
+    assert!(
+        !graph.instances[2].dependencies.is_empty(),
+        "B must depend on C"
+    );
+    assert!(
+        regional_hits > legacy_hits,
+        "regional hits={regional_hits}, legacy hits={legacy_hits}"
+    );
+    assert_eq!(
+        regional,
+        uncached,
+        "regional vs uncached: {}",
+        diagnostic_difference(&regional, &uncached)
+    );
+    assert_eq!(
+        legacy,
+        uncached,
+        "legacy vs uncached: {}",
+        diagnostic_difference(&legacy, &uncached)
+    );
+}
+
+#[test]
+fn regional_retained_damage_updates_overlapping_pixels() {
+    let fixture = wide_three_checkpoint_fixture();
+    let (cached, _, _) = run_surface_content_change_with_policy(
+        fixture,
+        true,
+        fixture.repair,
+        Some(fixture.repair),
+        true,
+    );
+    let (uncached, _, _) = run_surface_content_change_with_policy(
+        fixture,
+        false,
+        fixture.repair,
+        Some(fixture.repair),
+        true,
+    );
+    assert_eq!(
+        cached,
+        uncached,
         "{}",
         diagnostic_difference(&cached, &uncached)
     );

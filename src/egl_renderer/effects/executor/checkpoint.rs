@@ -45,6 +45,9 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
         .map(|pass| (pass.id, pass))
         .collect::<rustc_hash::FxHashMap<_, _>>();
 
+    // Known changes to the final composite, not merely its retained input.
+    // Missing entries are unknown and must never be treated as empty damage.
+    let mut composited_damage = rustc_hash::FxHashMap::<EffectInstanceId, EffectRegion>::default();
     for instance in &graph.instances {
         let scene_captures = graph
             .passes
@@ -72,7 +75,8 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
         let dependency_history_matches = previous_instance
             .zip(dependency_ids.as_ref())
             .is_some_and(|(previous, dependencies)| previous.dependencies == *dependencies);
-        let dependency_outputs_unchanged = dependency_history_matches
+        let legacy_dependencies_unchanged = !runtime.regional_retained_damage
+            && dependency_history_matches
             && dependency_ids.as_ref().is_some_and(|dependencies| {
                 dependencies.iter().all(|dependency| {
                     plan.instances
@@ -80,6 +84,46 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
                         .is_some_and(|stability| stability.output_unchanged)
                 })
             });
+        let composite_evidence = runtime
+            .regional_retained_damage
+            .then(|| {
+                crate::egl_renderer::checkpoint::checkpoint_composite_evidence(
+                    scene, graph, instance,
+                )
+            })
+            .flatten();
+        let sampled_region = runtime
+            .regional_retained_damage
+            .then(|| {
+                primary_capture
+                    .and_then(|pass| {
+                        graph
+                            .textures
+                            .iter()
+                            .find(|texture| Some(texture.id) == pass.output)
+                    })
+                    .map(|texture| EffectRegion::from_rect(texture.domain))
+            })
+            .flatten();
+        let sampled_region = sampled_region.as_ref().unwrap_or(&instance.capture_region);
+        let dependency_damage = if runtime.regional_retained_damage && dependency_history_matches {
+            dependency_ids.as_ref().and_then(|dependencies| {
+                dependencies
+                    .iter()
+                    .try_fold(EffectRegion::empty(), |damage, dependency| {
+                        Some(damage.union(composited_damage.get(dependency)?))
+                    })
+            })
+        } else {
+            None
+        };
+        let dependency_outputs_unchanged = if runtime.regional_retained_damage {
+            dependency_damage
+                .as_ref()
+                .is_some_and(|damage| !damage.intersects(sampled_region))
+        } else {
+            legacy_dependencies_unchanged
+        };
         let current_composition_boundary = primary_capture.map(|pass| {
             let (draw_end, _) = composition_range_with_metadata(
                 &scene.commands,
@@ -114,14 +158,14 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
         let ordinary_prefix_unchanged = prefix_unchanged
             || prefix_damage
                 .as_ref()
-                .is_some_and(|damage| !damage.intersects(&instance.capture_region))
+                .is_some_and(|damage| !damage.intersects(sampled_region))
             || current_composition_boundary.is_some_and(|(draw_end, _, _, _)| {
                 scene_damage_misses_unchanged_geometry(
                     cache_baseline,
                     current_scene,
                     scene_damage,
                     draw_end,
-                    &instance.capture_region,
+                    sampled_region,
                 )
             });
         let composition_boundary_unchanged = previous_instance
@@ -149,7 +193,51 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
                 && previous.frame_demand != EffectFrameDemand::Continuous
         });
         let output_unchanged = source_unchanged && semantic_state_unchanged;
-        if !ordinary_prefix_unchanged
+        if runtime.regional_retained_damage {
+            // With a proven unchanged composition boundary, union ordinary
+            // source damage and changes from preceding effects. Expand once
+            // by this instance's declared sampling footprint.
+            if supported_topology
+                && composition_boundary_unchanged
+                && capture_owner_unchanged
+                && semantic_state_unchanged
+                && let Some(dependencies) = dependency_damage.as_ref()
+                && let Some(ordinary) = if ordinary_prefix_unchanged {
+                    Some(EffectRegion::empty())
+                } else {
+                    prefix_damage.clone()
+                }
+                && let Some(bounds) =
+                    EffectRect::new(0, 0, scene.current_size.0, scene.current_size.1)
+            {
+                let damage = ordinary.union(dependencies).intersect(sampled_region);
+                if !damage.is_empty() {
+                    plan.backdrop_damage.insert(
+                        instance.id,
+                        damage.expand_clamped_xy(
+                            instance.sample_radius.0,
+                            instance.sample_radius.1,
+                            bounds,
+                        ),
+                    );
+                }
+            }
+            // A resize-stable semantic signature does not cover mask or
+            // opacity changes. Compare final composite evidence separately.
+            if let Some(current) = composite_evidence.as_ref()
+                && previous_instance.and_then(|previous| previous.composite_evidence.as_ref())
+                    == Some(current)
+                && cache_baseline
+                    .zip(current_scene)
+                    .is_some_and(|(old, new)| old.scene.output_size == new.output_size)
+            {
+                if output_unchanged {
+                    composited_damage.insert(instance.id, EffectRegion::empty());
+                } else if let Some(damage) = plan.backdrop_damage.get(&instance.id) {
+                    composited_damage.insert(instance.id, damage.intersect(&current.region));
+                }
+            }
+        } else if !ordinary_prefix_unchanged
             && supported_topology
             && composition_boundary_unchanged
             && capture_owner_unchanged
@@ -237,6 +325,10 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
                         plan.instances
                             .get(dependency)
                             .is_some_and(|stability| stability.output_unchanged)
+                            && (!runtime.regional_retained_damage
+                                || composited_damage
+                                    .get(dependency)
+                                    .is_some_and(EffectRegion::is_empty))
                     })
                 });
             let (draw_end, _) = composition_range_with_metadata(

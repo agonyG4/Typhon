@@ -615,6 +615,53 @@ fn dependency_stability_propagates_and_fails_closed() {
 }
 
 #[test]
+fn regional_retained_damage_does_not_confuse_stable_texture_with_composite() {
+    let fixture = native_three_checkpoint_fixture();
+    let mut harness = GlesEffectTestHarness::new(fixture.output_size.0, fixture.output_size.1);
+    install_native_three_checkpoint_diagnostic_scene(&mut harness, fixture.scene);
+    harness.renderer.effect_runtime.regional_retained_damage = true;
+    let graph = compile_native_three_checkpoint_graph(fixture, &EffectRegion::empty());
+    set_current_snapshot(&mut harness.renderer, &signatures(fixture.scene, None));
+    harness
+        .renderer
+        .effect_runtime
+        .effect_resources
+        .begin_checkpoint_frame();
+    promote_current_cache_causal_state(&mut harness.renderer, &graph);
+    harness
+        .renderer
+        .effect_runtime
+        .effect_resources
+        .begin_checkpoint_frame();
+
+    let unchanged = effects::checkpoint_causal_stability_plan(&harness.renderer, &graph);
+    assert!(
+        unchanged
+            .instances
+            .values()
+            .all(|stability| stability.output_unchanged)
+    );
+    let mut changed = graph.clone();
+    let a = EffectInstanceId::new(31).unwrap();
+    changed
+        .passes
+        .iter_mut()
+        .find(|pass| pass.instance == a && pass.kind == RenderPassKind::Composite)
+        .unwrap()
+        .composite_opacity = Some(0.5);
+    let plan = effects::checkpoint_causal_stability_plan(&harness.renderer, &changed);
+    assert!(
+        plan.instances[&a].output_unchanged,
+        "the pre-composite texture is unchanged"
+    );
+    assert!(
+        !plan.instances[&EffectInstanceId::new(32).unwrap()].output_unchanged,
+        "the dependent backdrop cannot reuse the old composite"
+    );
+    assert!(!plan.instances[&EffectInstanceId::new(33).unwrap()].output_unchanged);
+}
+
+#[test]
 fn later_overlapping_surface_change_zero_copies_earlier_checkpoints() {
     let fixture = native_three_checkpoint_fixture();
     let incremental_config = effects::EffectDebugConfig::new_with_checkpoint_capture_path(

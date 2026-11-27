@@ -1317,6 +1317,8 @@ pub(in crate::egl_renderer) fn promote_checkpoint_cache_causal_state(
                     &scene.commands,
                     &scene.capture_layers,
                     &scene.capture_visual_groups,
+                    scene,
+                    effects.regional_retained_damage,
                 )
             });
     if let Some(state) = candidate_state {
@@ -1336,6 +1338,8 @@ fn build_checkpoint_causal_state(
     commands: &[super::super::geometry::EglDrawCommand],
     capture_layers: &[super::super::effects::CaptureLayer],
     capture_visual_groups: &[Option<oblivion_one::compositor::VisualGroupId>],
+    render_scene: &SceneRenderState,
+    regional_retained_damage: bool,
 ) -> CheckpointCausalState {
     let mut effects = HashMap::default();
     if let Some(graph) = graph {
@@ -1372,6 +1376,15 @@ fn build_checkpoint_causal_state(
                 instance.id,
                 CheckpointEffectCausalState {
                     semantic_signature: instance.semantic_signature,
+                    composite_evidence: regional_retained_damage
+                        .then(|| {
+                            super::super::checkpoint::checkpoint_composite_evidence(
+                                render_scene,
+                                graph,
+                                instance,
+                            )
+                        })
+                        .flatten(),
                     frame_demand: instance.frame_demand,
                     causal_backdrop_only: scene_captures.len() == 1 && !has_surface_capture,
                     capture_owner_root: scene_captures.first().and_then(|pass| {
