@@ -153,6 +153,12 @@ impl DrmSyncobjTimeline {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    /// Identity of a live imported timeline, not its recyclable kernel handle.
+    /// Only compare while an owning timeline reference remains alive.
+    pub(crate) fn release_index_identity(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
     pub fn signal_point(&self, point: u64) -> io::Result<()> {
         self.inner.device.signal_point(self.inner.handle, point)
     }

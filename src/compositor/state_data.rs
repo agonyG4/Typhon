@@ -2264,6 +2264,167 @@ impl DmabufReleaseObligation {
     }
 }
 
+/// A coarse key for ordinary wl_buffers and an exact key for live syncobj
+/// timelines. Protocol object ids are only client-local; the final comparison
+/// must still use same_release_token, including its destroyed-resource rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ActiveReleaseBucket {
+    WlBuffer(u32),
+    ExplicitSync(usize, u64),
+}
+
+impl ActiveReleaseBucket {
+    fn for_obligation(obligation: &DmabufReleaseObligation) -> Self {
+        match &obligation.release {
+            SurfaceBufferRelease::WlBuffer(buffer) => Self::WlBuffer(buffer.id().protocol_id()),
+            SurfaceBufferRelease::ExplicitSync(point) => {
+                Self::ExplicitSync(point.timeline.release_index_identity(), point.point)
+            }
+        }
+    }
+}
+
+/// Own both indexes together, so even lifecycle rollback and shutdown cannot
+/// bypass release-token tracking. Most buckets have one owner and allocate no
+/// heap storage beyond the hash table itself.
+#[derive(Debug, Default)]
+pub(super) struct ActiveDmabufBuffers {
+    by_surface: std::collections::HashMap<u32, DmabufReleaseObligation>,
+    by_release: std::collections::HashMap<ActiveReleaseBucket, smallvec::SmallVec<[u32; 2]>>,
+}
+
+impl ActiveDmabufBuffers {
+    pub(super) fn insert(
+        &mut self,
+        surface: u32,
+        obligation: DmabufReleaseObligation,
+    ) -> Option<DmabufReleaseObligation> {
+        let key = ActiveReleaseBucket::for_obligation(&obligation);
+        let old = self.by_surface.insert(surface, obligation);
+        if let Some(previous) = &old {
+            let old_key = ActiveReleaseBucket::for_obligation(previous);
+            if old_key == key {
+                return old;
+            }
+            self.remove_index(old_key, surface);
+        }
+        self.by_release.entry(key).or_default().push(surface);
+        old
+    }
+
+    fn remove_index(&mut self, key: ActiveReleaseBucket, surface: u32) {
+        let owners = self
+            .by_release
+            .get_mut(&key)
+            .expect("active DMA-BUF release bucket missing");
+        let position = owners
+            .iter()
+            .position(|owner| *owner == surface)
+            .expect("active DMA-BUF release owner missing");
+        owners.swap_remove(position);
+        if owners.is_empty() {
+            self.by_release.remove(&key);
+        }
+    }
+
+    pub(super) fn remove(&mut self, surface: &u32) -> Option<DmabufReleaseObligation> {
+        let old = self.by_surface.remove(surface)?;
+        self.remove_index(ActiveReleaseBucket::for_obligation(&old), *surface);
+        Some(old)
+    }
+
+    pub(super) fn get(&self, surface: &u32) -> Option<&DmabufReleaseObligation> {
+        self.by_surface.get(surface)
+    }
+
+    pub(super) fn has_release(&self, obligation: &DmabufReleaseObligation) -> bool {
+        self.has_other_release(obligation, None)
+    }
+
+    pub(super) fn has_other_release(
+        &self,
+        obligation: &DmabufReleaseObligation,
+        excluded_surface: Option<u32>,
+    ) -> bool {
+        self.by_release
+            .get(&ActiveReleaseBucket::for_obligation(obligation))
+            .is_some_and(|owners| {
+                owners.iter().any(|surface| {
+                    Some(*surface) != excluded_surface
+                        && self
+                            .by_surface
+                            .get(surface)
+                            .is_some_and(|active| active.same_release_token(obligation))
+                })
+            })
+    }
+
+    pub(super) fn contains_key(&self, surface: &u32) -> bool {
+        self.by_surface.contains_key(surface)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.by_surface.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_surface.is_empty()
+    }
+}
+
+impl IntoIterator for ActiveDmabufBuffers {
+    type Item = (u32, DmabufReleaseObligation);
+    type IntoIter = std::collections::hash_map::IntoIter<u32, DmabufReleaseObligation>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.by_surface.into_iter()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn active_dmabuf_index_tracks_shared_and_replaced_release_tokens() {
+    let mut active = ActiveDmabufBuffers::default();
+    let first = DmabufReleaseObligation {
+        buffer_id: BufferId::for_tests(1),
+        release: SurfaceBufferRelease::ExplicitSync(ExplicitSyncPoint::for_tests(7, 5)),
+    };
+    let distinct = DmabufReleaseObligation {
+        buffer_id: first.buffer_id,
+        release: SurfaceBufferRelease::ExplicitSync(ExplicitSyncPoint::for_tests(7, 5)),
+    };
+    let next = match &first.release {
+        SurfaceBufferRelease::ExplicitSync(point) => {
+            let mut point = point.clone();
+            point.point += 1;
+            DmabufReleaseObligation {
+                buffer_id: first.buffer_id,
+                release: SurfaceBufferRelease::ExplicitSync(point),
+            }
+        }
+        _ => unreachable!(),
+    };
+    active.insert(1, first.clone());
+    active.insert(2, first.clone());
+    assert!(active.has_release(&first));
+    assert!(active.has_other_release(&first, Some(1)));
+    assert!(!active.has_release(&distinct));
+    assert!(!active.has_release(&next));
+    active.insert(1, next.clone());
+    assert!(active.has_release(&next));
+    assert!(!active.has_other_release(&first, Some(2)));
+    active.remove(&2);
+    assert!(!active.has_release(&first));
+    active.insert(1, distinct.clone());
+    assert!(!active.has_release(&next));
+    assert!(active.has_release(&distinct));
+    active.remove(&1);
+    assert!(active.is_empty());
+    assert!(active.by_release.is_empty());
+}
+
 impl SurfaceBufferRelease {
     /// Compares protocol completion identity, not the underlying client buffer allocation.
     /// An explicit-sync reuse of one `wl_buffer` has a new token when its timeline point changes.

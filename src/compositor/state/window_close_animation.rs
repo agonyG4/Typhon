@@ -496,11 +496,7 @@ impl CompositorState {
                 || self.buffer_release_is_owned(&obligation)
                 || self
                     .active_dmabuf_buffers
-                    .iter()
-                    .any(|(owner_surface_id, other)| {
-                        *owner_surface_id != surface.surface_id
-                            && other.same_release_token(&obligation)
-                    })
+                    .has_other_release(&obligation, Some(surface.surface_id))
                 || held_release_obligations.iter().any(
                     |held: &super::window_exit_retained::WindowExitReleaseObligation| {
                         held.obligation.same_release_token(&obligation)

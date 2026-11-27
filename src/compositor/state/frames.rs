@@ -1194,9 +1194,7 @@ impl CompositorState {
         &self,
         obligation: &DmabufReleaseObligation,
     ) -> bool {
-        self.active_dmabuf_buffers
-            .values()
-            .any(|active| active.same_release_token(obligation))
+        self.active_dmabuf_buffers.has_release(obligation)
     }
 
     pub(in crate::compositor) fn complete_dmabuf_release_if_inactive(

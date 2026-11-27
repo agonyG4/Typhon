@@ -990,7 +990,7 @@ pub struct CompositorState {
     held_pointer_buttons: Vec<PointerPress>,
     implicit_pointer_grab: Option<ImplicitPointerGrab>,
     recent_input_serials: Vec<InputSerial>,
-    active_dmabuf_buffers: HashMap<u32, DmabufReleaseObligation>,
+    active_dmabuf_buffers: ActiveDmabufBuffers,
     pending_dmabuf_buffer_releases: Vec<DmabufReleaseObligation>,
     deferred_dmabuf_buffer_releases: Vec<DmabufReleaseObligation>,
     explicit_release_signal_retries: Vec<DmabufReleaseObligation>,

@@ -307,11 +307,7 @@ impl CompositorState {
                 || self.buffer_release_is_owned(&obligation)
                 || self
                     .active_dmabuf_buffers
-                    .iter()
-                    .any(|(owner_surface_id, other)| {
-                        *owner_surface_id != surface.surface_id
-                            && other.same_release_token(&obligation)
-                    })
+                    .has_other_release(&obligation, Some(surface.surface_id))
                 || release_candidates.iter().any(
                     |held: &super::lifecycle_retained::LifecycleHeldReleaseObligation| {
                         held.obligation.same_release_token(&obligation)
@@ -438,23 +434,19 @@ impl CompositorState {
             if same_active_owner {
                 continue;
             }
-            let token_owned_by_another_surface =
-                self.active_dmabuf_buffers
-                    .iter()
-                    .any(|(surface_id, active)| {
-                        *surface_id != held.surface_id
-                            && active.same_release_token(&held.obligation)
-                    });
+            let token_owned_by_another_surface = self
+                .active_dmabuf_buffers
+                .has_other_release(&held.obligation, Some(held.surface_id));
             if self.buffer_release_is_owned(&held.obligation) || token_owned_by_another_surface {
                 self.note_buffer_release_duplicate_attempt();
                 continue;
             }
-            let release_to_queue = match self.active_dmabuf_buffers.entry(held.surface_id) {
-                std::collections::hash_map::Entry::Occupied(_) => Some(held.obligation),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(held.obligation);
-                    None
-                }
+            let release_to_queue = if self.active_dmabuf_buffers.contains_key(&held.surface_id) {
+                Some(held.obligation)
+            } else {
+                self.active_dmabuf_buffers
+                    .insert(held.surface_id, held.obligation);
+                None
             };
             if let Some(obligation) = release_to_queue {
                 self.queue_dmabuf_buffer_release(obligation);
@@ -489,10 +481,7 @@ impl CompositorState {
                         .get(&held.surface_id)
                         .is_some_and(|current| current.buffer_id() == held.obligation.buffer_id);
                     let token_owned_elsewhere = self.buffer_release_is_owned(&held.obligation)
-                        || self
-                            .active_dmabuf_buffers
-                            .values()
-                            .any(|active| active.same_release_token(&held.obligation));
+                        || self.active_dmabuf_buffers.has_release(&held.obligation);
                     if source_is_current && !token_owned_elsewhere {
                         self.active_dmabuf_buffers
                             .insert(held.surface_id, held.obligation);

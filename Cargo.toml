@@ -48,6 +48,7 @@ x11rb-protocol = "0.13.2"
 zbus = { version = "5.16.0", default-features = false, features = ["async-io"] }
 xcursor = "=0.3.10"
 rustc-hash = "2"
+smallvec = "1.15"
 
 [profile.release]
 lto = "thin"
