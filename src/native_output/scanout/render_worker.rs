@@ -1322,6 +1322,14 @@ fn render_worker_loop(
                 }));
                 let event = match rendered {
                     Ok(Ok((result, no_visual_release_fence))) => {
+                        let worker_finished_at_ns = clock_ns(libc::CLOCK_MONOTONIC);
+                        let worker_wall_ns = worker_started_at_ns
+                            .zip(worker_finished_at_ns)
+                            .map(|(start, end)| end.saturating_sub(start))
+                            .unwrap_or_else(|| {
+                                u64::try_from(worker_started.elapsed().as_nanos())
+                                    .unwrap_or(u64::MAX)
+                            });
                         AtomicRenderWorkerEvent::Rendered(AtomicRenderWorkerCompletion {
                             job_id,
                             frame_id,
@@ -1337,12 +1345,11 @@ fn render_worker_loop(
                             phase_durations,
                             dispatch_at_ns,
                             worker_started_at_ns,
-                            worker_finished_at_ns: clock_ns(libc::CLOCK_MONOTONIC),
+                            worker_finished_at_ns,
                             worker_thread_cpu_ns: worker_cpu_started_ns
                                 .zip(clock_ns(libc::CLOCK_THREAD_CPUTIME_ID))
                                 .map(|(started, finished)| finished.saturating_sub(started)),
-                            worker_wall_ns: u64::try_from(worker_started.elapsed().as_nanos())
-                                .unwrap_or(u64::MAX),
+                            worker_wall_ns,
                         })
                     }
                     Ok(Err(error)) => AtomicRenderWorkerEvent::Fatal {
@@ -2099,7 +2106,9 @@ fn drain_eventfd(fd: &OwnedFd) -> io::Result<()> {
             )
         };
         if read == std::mem::size_of::<u64>() as isize {
-            continue;
+            // Non-semaphore eventfd: one read drains the counter atomically.
+            // Later notifications remain readable on level-triggered epoll.
+            return Ok(());
         }
         if read < 0 {
             let error = io::Error::last_os_error();
@@ -2152,27 +2161,7 @@ fn publish_event(
     events
         .send(event)
         .map_err(|_| io::Error::other("render completion receiver disconnected"))?;
-    let value = 1u64;
-    loop {
-        let written = unsafe {
-            libc::write(
-                fd.as_raw_fd(),
-                (&value as *const u64).cast(),
-                std::mem::size_of::<u64>(),
-            )
-        };
-        if written == std::mem::size_of::<u64>() as isize {
-            return Ok(());
-        }
-        if written < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        return Err(io::Error::other("short render eventfd write"));
-    }
+    signal_eventfd(fd)
 }
 
 pub(super) fn validate_render_control_batch(

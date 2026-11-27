@@ -1126,8 +1126,6 @@ impl GlesSceneRenderer {
         target: EglOutputRenderTarget,
         mut request: EglSceneDrawRequest<'_>,
     ) -> RendererResult<EglFrameOutcome> {
-        // A frame starts from what the driver says, not a remembered program.
-        gl_dedup::reset_thread();
         request.width = target.width;
         request.height = target.height;
         let previous_output_framebuffer = self.scene_state.active_output_framebuffer;
@@ -1164,6 +1162,8 @@ impl GlesSceneRenderer {
         buffer_age: BufferAge,
         framebuffer_origin: OutputFramebufferOrigin,
     ) -> RendererResult<EglFrameOutcome> {
+        // No EGL binding changes occur inside the frame pipeline.
+        let _context_scope = gl_dedup::begin_frame_context();
         let Self {
             gl,
             cursor_image,
