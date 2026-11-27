@@ -432,15 +432,26 @@ impl CompositorState {
             let curve = self.workspace_overview_curve();
             let bar_target = if mode.is_application() { 0.0 } else { 1.0 };
             let self_style = self.workspace_overview_style();
-            let windows = self.workspace_overview_visuals_at(now);
-            let mut progress = OverviewMotion::at_rest(0.0, now);
-            progress.retarget(1.0, curve, now);
+            // Reversing into the same layout needs no cross-fade: the open
+            // and bar springs keep their velocity, so every window (and the
+            // shell's cards) simply turns around on the same tracks.
+            let same_layout = self.workspace_overview.as_ref().is_some_and(|overview| {
+                overview.mode == mode && overview.workspace == workspace
+            });
+            let transition = (!same_layout).then(|| {
+                let windows = self.workspace_overview_visuals_at(now);
+                let mut progress = OverviewMotion::at_rest(0.0, now);
+                progress.retarget(1.0, curve, now);
+                OverviewModeTransition { progress, windows }
+            });
             let overview = self
                 .workspace_overview
                 .as_mut()
                 .expect("overview checked above");
             overview.bar.retarget(bar_target, curve, now);
-            overview.mode_transition = Some(OverviewModeTransition { progress, windows });
+            if transition.is_some() {
+                overview.mode_transition = transition;
+            }
             overview.mode = mode;
             overview.style = self_style;
             overview.workspace = workspace;
@@ -1164,22 +1175,37 @@ impl CompositorState {
             let progress = transition.progress.value(overview.curve, at);
             for target in targets.windows().iter().copied() {
                 let root = target.root_surface_id();
-                let from = transition
-                    .windows
-                    .get(&root)
-                    .copied()
-                    .unwrap_or(OverviewWindowVisual {
-                        rect: target.canonical_rect(),
-                        opacity: 0.0,
-                        clip: None,
-                    });
-                let to_rect = transforms
+                let leaving = self.workspace_overview_role(overview, root).is_none();
+                let mut to_rect = transforms
                     .iter()
                     .find(|transform| transform.root_surface_id == root)
                     .map_or(target.canonical_rect(), |transform| {
                         transform.presented_rect
                     });
-                let to_opacity = if self.workspace_overview_role(overview, root).is_none() {
+                let mut to_clip = clips
+                    .iter()
+                    .find(|(window, _)| window.root_surface_id() == root)
+                    .map(|(_, rect)| *rect);
+                // A window that was not on screen appears where it goes
+                // (e.g. inside its Spaces card) instead of flying in from
+                // its desktop position.
+                let from = transition
+                    .windows
+                    .get(&root)
+                    .copied()
+                    .filter(|visual| visual.opacity > 0.0)
+                    .unwrap_or(OverviewWindowVisual {
+                        rect: to_rect,
+                        opacity: 0.0,
+                        clip: to_clip,
+                    });
+                // A window the new mode does not show fades where it was
+                // instead of travelling back to its desktop position.
+                if leaving {
+                    to_rect = from.rect;
+                    to_clip = from.clip;
+                }
+                let to_opacity = if leaving {
                     0.0
                 } else {
                     opacities
@@ -1197,10 +1223,6 @@ impl CompositorState {
                     target,
                     from.opacity + (to_opacity - from.opacity) * progress,
                 ));
-                let to_clip = clips
-                    .iter()
-                    .find(|(window, _)| window.root_surface_id() == root)
-                    .map(|(_, rect)| *rect);
                 if (from.clip.is_some() || to_clip.is_some())
                     && let Some(output) = geometry.output_rect()
                 {
@@ -2316,6 +2338,124 @@ mod tests {
         assert_eq!(opacity(&after), opacity(&before));
         assert_eq!(opacity(&later), 1.0);
         assert_eq!(opacity(&settled), 1.0);
+    }
+
+    fn project(
+        state: &CompositorState,
+        targets: &NativeFramePresentationTargets,
+        at: AnimationTime,
+    ) -> PresentationSceneSample {
+        let mut sample = PresentationSceneSample::empty_for_output(
+            OutputId::from_raw(1).unwrap(),
+            at,
+            crate::presentation_animation::PresentationSampleTimeSource::MonotonicFallback,
+        );
+        state.project_workspace_overview(&mut sample, targets, at);
+        sample
+    }
+
+    fn opacity_of(sample: &PresentationSceneSample, root: u32) -> f64 {
+        sample
+            .opacities
+            .iter()
+            .find(|opacity| opacity.root_surface_id == root)
+            .map_or(1.0, |opacity| opacity.opacity.get())
+    }
+
+    /// Fixture with 302 on desktop 2, the given overview open and then
+    /// halfway closed.
+    fn halfway_closed_overview(application: bool) -> CompositorState {
+        let mut state = overview_fixture();
+        state.ensure_native_output_id().unwrap();
+        state.focused_window_id = state.window_id_for_surface(301);
+        let other = state.window_id_for_surface(302).unwrap();
+        assert!(state.move_window_family_to_workspace(other, workspace(2)));
+        assert!(state.toggle_workspace_overview(application));
+        finish_animation(&mut state);
+        assert!(state.dismiss_workspace_overview());
+        state.workspace_overview.as_mut().unwrap().open =
+            OverviewMotion::at_rest(0.5, AnimationTime::from_nanos(0));
+        state
+    }
+
+    #[test]
+    fn reopening_mission_control_while_it_closes_keeps_thumbnails_on_their_cards() {
+        let mut state = halfway_closed_overview(false);
+        assert!(state.toggle_workspace_overview(false));
+        let overview = state.workspace_overview.as_ref().unwrap();
+        assert_eq!(overview.exit, None);
+        assert!(!overview.mode.is_application());
+        assert!(
+            overview.mode_transition.is_none(),
+            "the same layout turns around on the open spring the shell samples too"
+        );
+    }
+
+    #[test]
+    fn app_expose_from_closing_mission_control_fades_card_windows_in_place() {
+        let mut state = halfway_closed_overview(false);
+        let targets = state.workspace_overview_targets();
+        let at = AnimationTime::from_nanos(0);
+        let before = project(&state, &targets, at);
+        let card_rect = before.transform_for_root(302).unwrap().presented_rect;
+        assert!(state.toggle_workspace_overview(true));
+        let started = state
+            .workspace_overview
+            .as_ref()
+            .unwrap()
+            .mode_transition
+            .as_ref()
+            .expect("a different mode blends from the visible overview")
+            .progress
+            .started_at;
+        let later = project(
+            &state,
+            &targets,
+            AnimationTime::from_nanos(started.as_nanos() + 100_000_000),
+        );
+        assert_eq!(
+            later.transform_for_root(302).unwrap().presented_rect,
+            card_rect,
+            "a card window App Exposé does not show must not fly to its desktop position"
+        );
+        assert!(opacity_of(&later, 302) < opacity_of(&before, 302));
+        let settled = project(
+            &state,
+            &targets,
+            AnimationTime::from_nanos(started.as_nanos() + 3_000_000_000),
+        );
+        assert_eq!(opacity_of(&settled, 302), 0.0);
+    }
+
+    #[test]
+    fn mission_control_from_closing_app_expose_grows_card_windows_in_their_cards() {
+        let mut state = halfway_closed_overview(true);
+        assert!(state.toggle_workspace_overview(false));
+        let targets = state.workspace_overview_targets();
+        let started = state
+            .workspace_overview
+            .as_ref()
+            .unwrap()
+            .mode_transition
+            .as_ref()
+            .expect("a different mode blends from the visible overview")
+            .progress
+            .started_at;
+        for offset in [0, 100_000_000] {
+            let at = AnimationTime::from_nanos(started.as_nanos() + offset);
+            let blended = project(&state, &targets, at);
+            let transition = state.workspace_overview.as_mut().unwrap().mode_transition.take();
+            let plain = project(&state, &targets, at);
+            state.workspace_overview.as_mut().unwrap().mode_transition = transition;
+            assert_eq!(
+                blended.transform_for_root(302).unwrap().presented_rect,
+                plain.transform_for_root(302).unwrap().presented_rect,
+                "a window that was hidden appears on its card, not at its desktop position"
+            );
+            if offset == 0 {
+                assert_eq!(opacity_of(&blended, 302), 0.0);
+            }
+        }
     }
 
     #[test]
