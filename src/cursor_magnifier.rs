@@ -2,15 +2,21 @@
 //! mouse pointer to locate").
 //!
 //! [`ShakeDetector`] watches the pointer path: a shake is a path much longer
-//! than the box it stays in during a short window. While shaking continues
-//! the cursor grows toward [`MAX_MAGNIFICATION`]; once it stops, the cursor
-//! holds briefly and shrinks back. Growth and shrink follow a frame-rate
-//! independent exponential approach so retargeting mid-animation is smooth.
+//! than the box it stays in during a short window. Like macOS, the cursor
+//! does not jump to its full size: every shaking sample adds "shake energy"
+//! in proportion to the distance travelled, and the target size follows that
+//! energy, so the cursor keeps growing while the shake goes on. Once the
+//! shake stops the energy drains after a short hold and the cursor shrinks.
 //!
-//! [`resample_premultiplied_argb`] scales the theme image. The magnified
-//! frame is resampled from the largest frame of the same XCursor file when
-//! one is available, so a big cursor stays sharp instead of being a blurry
-//! upscale of the 24 px frame.
+//! The drawn scale follows the target through a critically damped spring,
+//! integrated in closed form: it starts and lands with zero velocity, never
+//! overshoots, and retargets smoothly while the user is still shaking.
+//!
+//! [`magnify_cursor_image`] resamples the theme image around the hotspot:
+//! the hotspot always lands on an exact destination pixel corner, so the tip
+//! stays perfectly still while the body grows. The pixels come from the
+//! largest frame of the same XCursor file when one is available, so a big
+//! cursor stays sharp instead of being a blurry upscale of the 24 px frame.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -26,15 +32,25 @@ const SHAKE_WINDOW: Duration = Duration::from_millis(600);
 const SHAKE_SENSITIVITY: f64 = 4.0;
 /// Bounding-box diagonal below which jitter is not a shake (logical px).
 const MIN_SHAKE_DIAGONAL: f64 = 100.0;
-/// How long the cursor stays big after the last shaking sample.
-const HOLD_AFTER_SHAKE: Duration = Duration::from_millis(450);
-/// Exponential time constants for growing and shrinking.
-const GROW_TAU_SECONDS: f64 = 0.075;
-const SHRINK_TAU_SECONDS: f64 = 0.11;
-/// Scale steps below this are snapped to the target.
-const SETTLE_EPSILON: f64 = 0.004;
+/// Shaking path (logical px) that takes the cursor from its onset size to
+/// full size; a brisk shake covers it in roughly a third of a second.
+const FULL_SHAKE_DISTANCE: f64 = 1100.0;
+/// Energy granted when a shake is first recognised, so the response is
+/// visible at once instead of creeping in from 1x.
+const ONSET_ENERGY: f64 = 0.35;
+/// How long the cursor keeps its size after the last shaking sample.
+const HOLD_AFTER_SHAKE: Duration = Duration::from_millis(300);
+/// Spring stiffness (rad/s) while growing and while shrinking; critically
+/// damped, these settle in about 6.6 / omega seconds.
+const GROW_OMEGA: f64 = 24.0;
+const SHRINK_OMEGA: f64 = 19.0;
+/// Below these the spring counts as settled and snaps to its target.
+const SETTLE_DISTANCE: f64 = 0.002;
+const SETTLE_VELOCITY: f64 = 0.02;
 /// Wake cadence while the scale animates; presentation paces the real frames.
 const ANIMATION_STEP: Duration = Duration::from_millis(4);
+/// Cached magnified frames are keyed on the scale in 1/256 steps.
+const SCALE_KEY_STEPS: f64 = 256.0;
 const MAX_HISTORY: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
@@ -90,8 +106,7 @@ impl ShakeDetector {
         };
         let (mut left, mut right, mut top, mut bottom) = (first.x, first.x, first.y, first.y);
         let mut distance = 0.0;
-        for pair in self.history.iter().zip(self.history.iter().skip(1)) {
-            let (a, b) = pair;
+        for (a, b) in self.history.iter().zip(self.history.iter().skip(1)) {
             distance += (b.x - a.x).hypot(b.y - a.y);
             left = left.min(b.x);
             right = right.max(b.x);
@@ -112,8 +127,12 @@ fn same_direction(a: f64, b: f64) -> bool {
 pub struct CursorMagnifier {
     enabled: bool,
     detector: ShakeDetector,
+    last_position: Option<(f64, f64)>,
+    /// 0..=1; how far the shake has pushed the cursor toward full size.
+    energy: f64,
     last_shake_at: Option<Instant>,
     scale: f64,
+    velocity: f64,
     last_step_at: Option<Instant>,
 }
 
@@ -122,8 +141,11 @@ impl Default for CursorMagnifier {
         Self {
             enabled: std::env::var("TYPHON_SHAKE_CURSOR").map_or(true, |value| value != "0"),
             detector: ShakeDetector::default(),
+            last_position: None,
+            energy: 0.0,
             last_shake_at: None,
             scale: 1.0,
+            velocity: 0.0,
             last_step_at: None,
         }
     }
@@ -135,23 +157,31 @@ impl CursorMagnifier {
         if !enabled {
             self.detector.reset();
             self.last_shake_at = None;
+            self.energy = 0.0;
         }
     }
 
     /// Feeds a pointer motion sample in logical layout coordinates. Returns
     /// whether the magnifier needs a frame.
     pub fn note_motion(&mut self, x: f64, y: f64, now: Instant) -> bool {
-        if !self.enabled {
+        let step = self
+            .last_position
+            .map_or(0.0, |(last_x, last_y)| (x - last_x).hypot(y - last_y));
+        self.last_position = Some((x, y));
+        if !self.enabled || !self.detector.update(x, y, now) {
             return false;
         }
-        if self.detector.update(x, y, now) {
-            if self.last_shake_at.is_none() && self.scale <= 1.0 {
-                self.last_step_at = Some(now);
-            }
-            self.last_shake_at = Some(now);
-            return true;
+        if !self.holding(now) {
+            // A new shake: start from a visible size, keeping any energy a
+            // shrinking cursor still has.
+            self.energy = self.energy.max(ONSET_ENERGY);
         }
-        false
+        self.energy = (self.energy + step / FULL_SHAKE_DISTANCE).min(1.0);
+        if self.last_step_at.is_none() {
+            self.last_step_at = Some(now);
+        }
+        self.last_shake_at = Some(now);
+        true
     }
 
     /// Breaks the current gesture, e.g. when a button press starts a drag.
@@ -159,33 +189,59 @@ impl CursorMagnifier {
         self.detector.reset();
     }
 
+    fn holding(&self, now: Instant) -> bool {
+        self.last_shake_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= HOLD_AFTER_SHAKE)
+    }
+
     fn target(&self, now: Instant) -> f64 {
-        match self.last_shake_at {
-            Some(at) if now.saturating_duration_since(at) <= HOLD_AFTER_SHAKE => MAX_MAGNIFICATION,
-            _ => 1.0,
+        if self.holding(now) {
+            // Ease-out on the energy: the first strokes count the most.
+            let energy = self.energy.clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - energy) * (1.0 - energy);
+            1.0 + (MAX_MAGNIFICATION - 1.0) * eased
+        } else {
+            1.0
         }
+    }
+
+    fn settled(&self, target: f64) -> bool {
+        (self.scale - target).abs() <= SETTLE_DISTANCE && self.velocity.abs() <= SETTLE_VELOCITY
     }
 
     /// Advances the animation to `now` and returns the scale to draw.
     pub fn advance(&mut self, now: Instant) -> f64 {
+        if !self.holding(now) {
+            self.energy = 0.0;
+        }
         let target = self.target(now);
         let dt = self
             .last_step_at
-            .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64());
+            .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64())
+            .min(0.1);
         self.last_step_at = Some(now);
-        if (self.scale - target).abs() > SETTLE_EPSILON {
-            let tau = if target > self.scale {
-                GROW_TAU_SECONDS
+        if !self.settled(target) {
+            let omega = if target >= self.scale {
+                GROW_OMEGA
             } else {
-                SHRINK_TAU_SECONDS
+                SHRINK_OMEGA
             };
-            let blend = 1.0 - (-dt / tau).exp();
-            self.scale += (target - self.scale) * blend;
+            // Critically damped spring toward `target`, exact for constant
+            // target: x(t) = target + (c1 + c2 t) e^(-omega t).
+            let c1 = self.scale - target;
+            let c2 = self.velocity + omega * c1;
+            let decay = (-omega * dt).exp();
+            self.scale = target + (c1 + c2 * dt) * decay;
+            self.velocity = (c2 - omega * (c1 + c2 * dt)) * decay;
         }
-        if (self.scale - target).abs() <= SETTLE_EPSILON {
+        if self.settled(target) {
             self.scale = target;
+            self.velocity = 0.0;
         }
-        if self.scale <= 1.0 && target <= 1.0 {
+        // A spring from rest never undershoots its target, but keep the
+        // cursor from ever drawing below its own size.
+        self.scale = self.scale.max(1.0);
+        if self.scale <= 1.0 && target <= 1.0 && self.velocity == 0.0 {
             self.last_shake_at = None;
             self.last_step_at = None;
         }
@@ -209,11 +265,11 @@ impl CursorMagnifier {
         // only advance when pointer motion happened to request a frame.
         let next_step = self.last_step_at.map_or(now, |step| step + ANIMATION_STEP);
         let target = self.target(now);
-        if (self.scale - target).abs() > SETTLE_EPSILON {
+        if !self.settled(target) {
             return Some(next_step);
         }
         if target > 1.0 {
-            // Holding at full size: wake when the hold expires.
+            // Holding at size: wake when the hold expires.
             return Some(at + HOLD_AFTER_SHAKE + Duration::from_millis(1));
         }
         // Settled back at 1x: one more step clears the engagement.
@@ -227,22 +283,21 @@ impl CursorMagnifier {
 }
 
 /// Scales a cursor to `scale` times its base size, using `source` (a larger
-/// frame of the same cursor) for the pixels when given. The hotspot follows
-/// the base image so the tip stays exactly under the pointer.
+/// frame of the same cursor) for the pixels when given.
+///
+/// The scaling is anchored at the hotspot: the hotspot maps to an integer
+/// destination pixel corner and every other pixel is sampled relative to it,
+/// so successive frames of a size animation keep the tip exactly still.
 pub fn magnify_cursor_image(
     base: &CompositorCursorImage,
     source: Option<&CompositorCursorImage>,
     scale: f64,
     max_extent: u32,
 ) -> Option<CompositorCursorImage> {
-    let max_extent = max_extent.max(1);
-    let fit = f64::from(max_extent) / f64::from(base.width.max(base.height));
-    let scale = scale.min(fit);
-    let width = ((f64::from(base.width) * scale).round() as u32).clamp(1, max_extent);
-    let height = ((f64::from(base.height) * scale).round() as u32).clamp(1, max_extent);
-    if width == base.width && height == base.height {
+    if scale <= 1.0 {
         return None;
     }
+    let max_extent = max_extent.max(1);
     // A larger frame of the same cursor gives sharper pixels and a more
     // precise hotspot; its proportions must match the base frame.
     let source = source
@@ -252,19 +307,29 @@ pub fn magnify_cursor_image(
             (rx - ry).abs() <= 0.02 * rx.max(ry)
         })
         .unwrap_or(base);
-    let pixels = resample_premultiplied_argb(
+    // Destination pixels per source pixel.
+    let mut k = scale * f64::from(base.width) / f64::from(source.width);
+    let mut layout = AnchoredLayout::new(source, k);
+    for _ in 0..4 {
+        let largest = layout.width.max(layout.height);
+        if largest <= max_extent {
+            break;
+        }
+        k *= f64::from(max_extent) / f64::from(largest) * 0.999;
+        layout = AnchoredLayout::new(source, k);
+    }
+    let width = layout.width.min(max_extent);
+    let height = layout.height.min(max_extent);
+    let pixels = resample_anchored(
         &source.pixels_argb8888,
-        source.width,
-        source.height,
-        width,
-        height,
+        (source.width, source.height),
+        (f64::from(source.hotspot_x), f64::from(source.hotspot_y)),
+        (width, height),
+        (f64::from(layout.hotspot_x), f64::from(layout.hotspot_y)),
+        k,
     );
-    let sx = f64::from(width) / f64::from(source.width);
-    let sy = f64::from(height) / f64::from(source.height);
-    let hotspot_x = (f64::from(source.hotspot_x) * sx).round() as i32;
-    let hotspot_y = (f64::from(source.hotspot_y) * sy).round() as i32;
-    let hotspot_x = hotspot_x.clamp(0, width as i32 - 1);
-    let hotspot_y = hotspot_y.clamp(0, height as i32 - 1);
+    let hotspot_x = (layout.hotspot_x as i32).clamp(0, width as i32 - 1);
+    let hotspot_y = (layout.hotspot_y as i32).clamp(0, height as i32 - 1);
     let mut image =
         CompositorCursorImage::from_argb8888(pixels, width, height, hotspot_x, hotspot_y).ok()?;
     image.requested_size = base.requested_size;
@@ -273,20 +338,51 @@ pub fn magnify_cursor_image(
     Some(image)
 }
 
-/// Separable tent-filter resample of premultiplied ARGB8888. The filter
-/// widens with the reduction ratio, so downscaling averages area instead of
-/// aliasing and upscaling is bilinear.
-pub fn resample_premultiplied_argb(
+/// Destination size and hotspot for a source scaled by `k` around its
+/// hotspot: just enough pixels to hold the scaled image on both sides.
+struct AnchoredLayout {
+    width: u32,
+    height: u32,
+    hotspot_x: u32,
+    hotspot_y: u32,
+}
+
+impl AnchoredLayout {
+    fn new(source: &CompositorCursorImage, k: f64) -> Self {
+        let axis = |hotspot: i32, extent: u32| {
+            let before = f64::from(hotspot) * k;
+            let after = f64::from(extent as i32 - hotspot) * k;
+            let anchor = (before - 1e-6).ceil().max(0.0);
+            let total = (anchor + after - 1e-6).ceil().max(anchor + 1.0);
+            (anchor as u32, total as u32)
+        };
+        let (hotspot_x, width) = axis(source.hotspot_x, source.width);
+        let (hotspot_y, height) = axis(source.hotspot_y, source.height);
+        Self {
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+        }
+    }
+}
+
+/// Separable tent-filter resample of premultiplied ARGB8888 with an explicit
+/// mapping: destination coordinate `d` samples source coordinate
+/// `(d - dst_anchor) / k + src_anchor`. The filter widens with the reduction
+/// ratio, so downscaling averages area and upscaling is bilinear; samples
+/// falling outside the source are transparent.
+fn resample_anchored(
     pixels: &[u32],
-    src_width: u32,
-    src_height: u32,
-    dst_width: u32,
-    dst_height: u32,
+    (src_width, src_height): (u32, u32),
+    (src_anchor_x, src_anchor_y): (f64, f64),
+    (dst_width, dst_height): (u32, u32),
+    (dst_anchor_x, dst_anchor_y): (f64, f64),
+    k: f64,
 ) -> Vec<u32> {
     let (sw, sh) = (src_width as usize, src_height as usize);
     let (dw, dh) = (dst_width as usize, dst_height as usize);
-    // Horizontal pass into float RGBA rows.
-    let x_weights = filter_weights(sw, dw);
+    let x_weights = anchored_weights(sw, dw, k, dst_anchor_x, src_anchor_x);
     let mut horizontal = vec![[0.0_f32; 4]; dw * sh];
     for y in 0..sh {
         let row = &pixels[y * sw..(y + 1) * sw];
@@ -301,7 +397,7 @@ pub fn resample_premultiplied_argb(
             horizontal[y * dw + x] = acc;
         }
     }
-    let y_weights = filter_weights(sh, dh);
+    let y_weights = anchored_weights(sh, dh, k, dst_anchor_y, src_anchor_y);
     let mut out = vec![0_u32; dw * dh];
     for (y, taps) in y_weights.iter().enumerate() {
         for x in 0..dw {
@@ -318,27 +414,80 @@ pub fn resample_premultiplied_argb(
     out
 }
 
-fn filter_weights(src: usize, dst: usize) -> Vec<Vec<(usize, f32)>> {
-    let ratio = src as f64 / dst as f64;
-    let support = ratio.max(1.0);
-    (0..dst)
-        .map(|d| {
-            let center = (d as f64 + 0.5) * ratio;
-            let first = ((center - support).floor().max(0.0)) as usize;
-            let last = ((center + support).ceil() as usize).min(src);
-            let mut taps = Vec::with_capacity(last.saturating_sub(first));
-            let mut total = 0.0;
-            for s in first..last {
-                let distance = ((s as f64 + 0.5) - center).abs() / support;
-                let weight = (1.0 - distance).max(0.0);
-                if weight > 0.0 {
-                    taps.push((s, weight));
-                    total += weight;
+/// Resample without an anchor: the whole source stretched onto the whole
+/// destination.
+pub fn resample_premultiplied_argb(
+    pixels: &[u32],
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+) -> Vec<u32> {
+    let (sw, sh) = (src_width as usize, src_height as usize);
+    let (dw, dh) = (dst_width as usize, dst_height as usize);
+    let x_weights = anchored_weights(sw, dw, dw as f64 / sw as f64, 0.0, 0.0);
+    let y_weights = anchored_weights(sh, dh, dh as f64 / sh as f64, 0.0, 0.0);
+    let mut horizontal = vec![[0.0_f32; 4]; dw * sh];
+    for y in 0..sh {
+        for (x, taps) in x_weights.iter().enumerate() {
+            let mut acc = [0.0_f32; 4];
+            for &(index, weight) in taps {
+                let channels = unpack(pixels[y * sw + index]);
+                for c in 0..4 {
+                    acc[c] += channels[c] * weight;
                 }
             }
-            if taps.is_empty() {
-                let nearest = (center.floor() as usize).min(src - 1);
-                return vec![(nearest, 1.0)];
+            horizontal[y * dw + x] = acc;
+        }
+    }
+    let mut out = vec![0_u32; dw * dh];
+    for (y, taps) in y_weights.iter().enumerate() {
+        for x in 0..dw {
+            let mut acc = [0.0_f32; 4];
+            for &(index, weight) in taps {
+                let channels = horizontal[index * dw + x];
+                for c in 0..4 {
+                    acc[c] += channels[c] * weight;
+                }
+            }
+            out[y * dw + x] = pack(acc);
+        }
+    }
+    out
+}
+
+/// Tent-filter taps per destination pixel for the mapping
+/// `src = (dst - dst_anchor) / k + src_anchor`. Weights are normalised over
+/// the whole kernel, including taps outside the source, so edges fade into
+/// transparency instead of smearing the border pixels outward.
+fn anchored_weights(
+    src: usize,
+    dst: usize,
+    k: f64,
+    dst_anchor: f64,
+    src_anchor: f64,
+) -> Vec<Vec<(usize, f32)>> {
+    let support = (1.0 / k).max(1.0);
+    (0..dst)
+        .map(|d| {
+            let center = (d as f64 + 0.5 - dst_anchor) / k + src_anchor;
+            let first = (center - support).floor() as i64;
+            let last = (center + support).ceil() as i64;
+            let mut taps = Vec::new();
+            let mut total = 0.0;
+            for s in first..=last {
+                let distance = ((s as f64 + 0.5) - center).abs() / support;
+                let weight = 1.0 - distance;
+                if weight <= 0.0 {
+                    continue;
+                }
+                total += weight;
+                if s >= 0 && (s as usize) < src {
+                    taps.push((s as usize, weight));
+                }
+            }
+            if total <= 0.0 {
+                return Vec::new();
             }
             taps.into_iter()
                 .map(|(s, w)| (s, (w / total) as f32))
@@ -366,8 +515,8 @@ fn pack(channels: [f32; 4]) -> u32 {
         | channel(channels[3])
 }
 
-/// Caches the magnified frame so an unchanged pixel size reuses the same
-/// `Arc` (no cursor plane re-upload) and the large source frame per file.
+/// Caches the magnified frame so an unchanged scale reuses the same `Arc`
+/// (no cursor plane re-upload) and the large source frame per file.
 #[derive(Debug, Default)]
 pub struct MagnifiedCursorCache {
     last: Option<(Arc<CompositorCursorImage>, u32, Arc<CompositorCursorImage>)>,
@@ -381,13 +530,13 @@ impl MagnifiedCursorCache {
         scale: f64,
         max_extent: u32,
     ) -> Arc<CompositorCursorImage> {
-        if scale <= 1.0 {
+        let key = (scale * SCALE_KEY_STEPS).round() as u32;
+        if key <= SCALE_KEY_STEPS as u32 {
             return base;
         }
-        let key_width = (f64::from(base.width) * scale).round() as u32;
-        if let Some((cached_base, width, image)) = &self.last
+        if let Some((cached_base, cached_key, image)) = &self.last
             && Arc::ptr_eq(cached_base, &base)
-            && *width == key_width
+            && *cached_key == key
         {
             return image.clone();
         }
@@ -398,11 +547,13 @@ impl MagnifiedCursorCache {
         } else {
             self.large_source(&base, wanted)
         };
-        let Some(image) = magnify_cursor_image(&base, source.as_deref(), scale, max_extent) else {
+        let quantized = f64::from(key) / SCALE_KEY_STEPS;
+        let Some(image) = magnify_cursor_image(&base, source.as_deref(), quantized, max_extent)
+        else {
             return base;
         };
         let image = Arc::new(image);
-        self.last = Some((base, key_width, image.clone()));
+        self.last = Some((base, key, image.clone()));
         image
     }
 
@@ -446,6 +597,33 @@ mod tests {
         shaken
     }
 
+    /// Shakes `strokes` times (175 px each, 8 ms samples), advancing the
+    /// animation like presentation does; returns the largest scale drawn.
+    fn shake(magnifier: &mut CursorMagnifier, now: &mut Instant, strokes: usize) -> f64 {
+        let mut largest: f64 = 1.0;
+        for stroke in 0..strokes {
+            for step in 0..8 {
+                let progress = step as f64 * 25.0;
+                let x = if stroke % 2 == 0 {
+                    progress
+                } else {
+                    200.0 - progress
+                };
+                *now += Duration::from_millis(8);
+                magnifier.note_motion(x, 0.0, *now);
+                largest = largest.max(magnifier.advance(*now));
+            }
+        }
+        largest
+    }
+
+    fn enabled_magnifier() -> CursorMagnifier {
+        CursorMagnifier {
+            enabled: true,
+            ..CursorMagnifier::default()
+        }
+    }
+
     #[test]
     fn back_and_forth_motion_is_a_shake() {
         let mut detector = ShakeDetector::default();
@@ -478,14 +656,26 @@ mod tests {
     }
 
     #[test]
-    fn magnifier_grows_holds_and_returns_to_normal() {
-        let mut magnifier = CursorMagnifier {
-            enabled: true,
-            ..CursorMagnifier::default()
-        };
-        let start = Instant::now();
-        let mut now = start;
-        for stroke in 0..8 {
+    fn longer_shakes_grow_the_cursor_further() {
+        let mut short = enabled_magnifier();
+        let mut long = enabled_magnifier();
+        let (mut now_short, mut now_long) = (Instant::now(), Instant::now());
+        let short_peak = shake(&mut short, &mut now_short, 6);
+        let long_peak = shake(&mut long, &mut now_long, 14);
+        assert!(short.engaged() && long.engaged());
+        assert!(short_peak > 1.2, "a shake must visibly grow the cursor");
+        assert!(long_peak > short_peak + 0.3, "{long_peak} vs {short_peak}");
+        assert!(long_peak > MAX_MAGNIFICATION - 0.25);
+        assert!(long_peak <= MAX_MAGNIFICATION + 1e-9);
+    }
+
+    #[test]
+    fn growth_starts_and_ends_without_a_jump() {
+        let mut magnifier = enabled_magnifier();
+        let mut now = Instant::now();
+        let mut previous = 1.0;
+        let mut largest_step: f64 = 0.0;
+        for stroke in 0..14 {
             for step in 0..8 {
                 let progress = step as f64 * 25.0;
                 let x = if stroke % 2 == 0 {
@@ -493,62 +683,47 @@ mod tests {
                 } else {
                     200.0 - progress
                 };
-                now += Duration::from_millis(8);
+                now += Duration::from_millis(6);
                 magnifier.note_motion(x, 0.0, now);
-                magnifier.advance(now);
+                let scale = magnifier.advance(now);
+                largest_step = largest_step.max((scale - previous).abs());
+                previous = scale;
             }
         }
-        assert!(magnifier.engaged());
-        for _ in 0..60 {
-            now += Duration::from_millis(6);
-            magnifier.advance(now);
-        }
-        assert!(magnifier.scale() > MAX_MAGNIFICATION - 0.05);
-        now += HOLD_AFTER_SHAKE;
-        for _ in 0..200 {
-            now += Duration::from_millis(6);
-            magnifier.advance(now);
-        }
-        assert_eq!(magnifier.scale(), 1.0);
-        assert!(!magnifier.engaged());
-        assert_eq!(magnifier.next_deadline(now), None);
+        // At 6 ms frames the spring never moves the size abruptly.
+        assert!(largest_step < 0.17, "largest per-frame step {largest_step}");
     }
 
     #[test]
     fn still_pointer_shrinks_on_its_own_deadlines() {
-        let mut magnifier = CursorMagnifier {
-            enabled: true,
-            ..CursorMagnifier::default()
-        };
+        let mut magnifier = enabled_magnifier();
         let mut now = Instant::now();
-        for stroke in 0..8 {
-            for step in 0..8 {
-                let progress = step as f64 * 25.0;
-                let x = if stroke % 2 == 0 {
-                    progress
-                } else {
-                    200.0 - progress
-                };
-                now += Duration::from_millis(8);
-                magnifier.note_motion(x, 0.0, now);
-                magnifier.advance(now);
-            }
-        }
+        shake(&mut magnifier, &mut now, 10);
         // No more motion: only the magnifier's own deadlines drive frames,
         // the way the runtime wakes and presents for it.
         let mut frames = 0;
+        let mut previous = magnifier.scale();
+        let mut shrinking = false;
         for _ in 0..2000 {
             let Some(deadline) = magnifier.next_deadline(now) else {
                 break;
             };
             now = now.max(deadline);
             assert!(magnifier.is_due(now));
-            magnifier.advance(now);
+            let scale = magnifier.advance(now);
+            // The spring may still finish growing during the hold; once the
+            // shrink starts it must go down monotonically, without a bounce.
+            if shrinking {
+                assert!(scale <= previous + 1e-9, "shrink must not bounce");
+            }
+            shrinking |= scale < previous;
+            previous = scale;
             frames += 1;
         }
         assert_eq!(magnifier.scale(), 1.0);
         assert!(!magnifier.engaged());
-        assert!(frames > 10, "shrink should animate over several frames");
+        assert_eq!(magnifier.next_deadline(now), None);
+        assert!(frames > 30, "shrink should animate over many frames");
     }
 
     #[test]
@@ -559,8 +734,33 @@ mod tests {
         assert_eq!((image.width, image.height), (72, 72));
         assert_eq!((image.hotspot_x, image.hotspot_y), (12, 6));
         let capped = magnify_cursor_image(&base, None, 3.0, 64).unwrap();
-        assert_eq!((capped.width, capped.height), (64, 64));
+        assert!(capped.width <= 64 && capped.height <= 64);
+        assert!(capped.width >= 62);
         assert!(magnify_cursor_image(&base, None, 1.0, 256).is_none());
+    }
+
+    #[test]
+    fn tip_stays_on_the_hotspot_at_every_scale() {
+        // Only the hotspot pixel and the pixels right/below it are opaque,
+        // like an arrow tip at (4, 2).
+        let mut pixels = vec![0_u32; 24 * 24];
+        for y in 2..24 {
+            for x in 4..24 {
+                pixels[y * 24 + x] = 0xffff_ffff;
+            }
+        }
+        let base = CompositorCursorImage::from_argb8888(pixels, 24, 24, 4, 2).unwrap();
+        for step in 1..=80 {
+            let scale = 1.0 + f64::from(step) * 0.025;
+            let image = magnify_cursor_image(&base, None, scale, 256).unwrap();
+            let (hx, hy) = (image.hotspot_x as u32, image.hotspot_y as u32);
+            let at = |x: u32, y: u32| image.pixels_argb8888[(y * image.width + x) as usize] >> 24;
+            assert!(at(hx + 1, hy + 1) > 200, "scale {scale}: tip moved");
+            assert!(
+                at(hx - 1, hy - 1) < 60,
+                "scale {scale}: content left of tip"
+            );
+        }
     }
 
     #[test]
@@ -572,10 +772,10 @@ mod tests {
             }
         }
         let out = resample_premultiplied_argb(&pixels, 8, 8, 24, 24);
-        assert_eq!(out[0], 0xff20_4060);
-        assert_eq!(out[23], 0);
+        assert_eq!(out[24 + 1], 0xff20_4060);
+        assert_eq!(out[24 + 23], 0);
         let down = resample_premultiplied_argb(&out, 24, 24, 8, 8);
-        assert_eq!(down[0], 0xff20_4060);
-        assert_eq!(down[7], 0);
+        assert_eq!(down[8 + 1], 0xff20_4060);
+        assert_eq!(down[8 + 7], 0);
     }
 }
