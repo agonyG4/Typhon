@@ -1179,6 +1179,44 @@ fn generation_exhaustion_fails_instead_of_reusing_identity() {
 }
 
 #[test]
+fn managed_lazy_start_and_display_validation_invalidate_reactor_registrations() {
+    let _lock = display_test_lock();
+    let (root, mut service, mut supervisor) = service_at_root_with_sleeping_binary(
+        XwaylandMode::ManagedLazy,
+        "startup-reactor-invalidation",
+    );
+    let armed = service.reactor_registration_generation();
+    assert_eq!(service.reactor_registrations().count(), 2);
+    service.handle_listener_readiness(&mut supervisor).unwrap();
+    assert_ne!(service.reactor_registration_generation(), armed);
+    assert!(
+        service
+            .reactor_registrations()
+            .any(|r| r.purpose == XwaylandReactorPurpose::DisplayReady)
+    );
+    assert!(!service.reactor_registrations().any(|r| matches!(
+        r.purpose,
+        XwaylandReactorPurpose::ListenFilesystem | XwaylandReactorPurpose::ListenAbstract
+    )));
+    let started = service.reactor_registration_generation();
+    let generation = service.generation().unwrap();
+    let display = format!("{}\n", service.display_number().unwrap());
+    service
+        .handle_displayfd_bytes(generation, display.as_bytes(), &mut supervisor)
+        .unwrap();
+    assert_ne!(service.reactor_registration_generation(), started);
+    assert!(
+        !service
+            .reactor_registrations()
+            .any(|r| r.purpose == XwaylandReactorPurpose::DisplayReady)
+    );
+    service.emergency_cleanup(&mut supervisor).unwrap();
+    drop(service);
+    drop(supervisor);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn listener_readiness_starts_one_generation_even_when_delivered_twice() {
     let (root, mut service, mut supervisor) = service_at_root(XwaylandMode::BaseLazy, "/bin/true");
     assert!(

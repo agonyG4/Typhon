@@ -182,6 +182,8 @@ impl XwaylandService {
             );
         }
         if validated {
+            // A validated displayfd is no longer a desired reactor source.
+            self.bump_reactor_registration_generation();
             self.log_displayfd_event(
                 "displayfd_validated",
                 None,

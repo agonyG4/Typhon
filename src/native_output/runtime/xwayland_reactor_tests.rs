@@ -89,9 +89,16 @@ fn sync_sources(
     event_loop: &mut NativeEventLoop,
     service: &mut XwaylandService,
     tokens: &mut Vec<(ReactorToken, XwaylandReactorRegistration)>,
+    last_synced_generation: &mut u64,
 ) -> io::Result<()> {
-    super::sync_xwayland_reactor_sources(event_loop, service, tokens)
-        .map_err(|error| io::Error::other(error.to_string()))
+    super::sync_xwayland_reactor_sources_with_generation(
+        event_loop,
+        service,
+        tokens,
+        last_synced_generation,
+    )
+    .map(|_| ())
+    .map_err(|error| io::Error::other(error.to_string()))
 }
 
 #[test]
@@ -299,7 +306,7 @@ fn xwayland_reactor_x11_window_reaches_window_ready_without_direct_fd_polling() 
     let mut compositor =
         OwnCompositorServer::bind_cpu_composition(&socket_name).expect("bind test compositor");
     let config = XwaylandConfig {
-        mode: XwaylandMode::ManagedEager,
+        mode: XwaylandMode::ManagedLazy,
         profile: XwaylandProfile::Managed,
         binary,
         satellite_binary: PathBuf::from("xwayland-satellite"),
@@ -309,9 +316,20 @@ fn xwayland_reactor_x11_window_reaches_window_ready_without_direct_fd_polling() 
     };
     let mut supervisor = ChildSupervisor::new();
     let mut service = XwaylandService::bootstrap_with_config(config).expect("bootstrap service");
+    let mut event_loop = NativeEventLoop::new().expect("create native reactor");
+    let mut tokens = Vec::new();
+    let mut last_synced_generation = 0;
+    sync_sources(
+        &mut event_loop,
+        &mut service,
+        &mut tokens,
+        &mut last_synced_generation,
+    )
+    .expect("register armed listeners");
+    assert_eq!(tokens.len(), 2);
     service
         .handle_listener_readiness(&mut supervisor)
-        .expect("start eager generation");
+        .expect("start lazy generation");
     let generation = service.generation().expect("starting generation");
     let private_stream = service
         .take_private_wayland_client(generation)
@@ -380,9 +398,22 @@ fn xwayland_reactor_x11_window_reaches_window_ready_without_direct_fd_polling() 
         compositor
     });
 
-    let mut event_loop = NativeEventLoop::new().expect("create native reactor");
-    let mut tokens = Vec::new();
-    sync_sources(&mut event_loop, &mut service, &mut tokens).expect("register XWayland sources");
+    sync_sources(
+        &mut event_loop,
+        &mut service,
+        &mut tokens,
+        &mut last_synced_generation,
+    )
+    .expect("register XWayland sources");
+    assert!(
+        tokens
+            .iter()
+            .any(|(_, registration)| registration.purpose == XwaylandReactorPurpose::DisplayReady)
+    );
+    assert!(!tokens.iter().any(|(_, registration)| matches!(
+        registration.purpose,
+        XwaylandReactorPurpose::ListenFilesystem | XwaylandReactorPurpose::ListenAbstract
+    )));
     event_loop
         .arm_deadline(Some(
             monotonic_now_ns()
@@ -425,8 +456,13 @@ fn xwayland_reactor_x11_window_reaches_window_ready_without_direct_fd_polling() 
         if service.state_kind() == XwaylandStateKind::Starting && binds_seen {
             let _ = service.initialize_managed_xwm(generation, &mut supervisor);
         }
-        sync_sources(&mut event_loop, &mut service, &mut tokens)
-            .expect("synchronize startup-to-running sources");
+        sync_sources(
+            &mut event_loop,
+            &mut service,
+            &mut tokens,
+            &mut last_synced_generation,
+        )
+        .expect("synchronize startup-to-running sources");
         if startup_xwm_token.is_none() {
             startup_xwm_token = tokens
                 .iter()
@@ -624,8 +660,13 @@ fn xwayland_reactor_x11_window_reaches_window_ready_without_direct_fd_polling() 
             }
         }
         apply_compositor_commands(&compositor_command_receiver, &mut service, &mut supervisor);
-        sync_sources(&mut event_loop, &mut service, &mut tokens)
-            .expect("synchronize running XWM source");
+        sync_sources(
+            &mut event_loop,
+            &mut service,
+            &mut tokens,
+            &mut last_synced_generation,
+        )
+        .expect("synchronize running XWM source");
     }
     assert!(map_requested, "MapRequest did not reach the managed XWM");
     assert_eq!(
@@ -779,8 +820,13 @@ fn xwayland_reactor_x11_window_reaches_window_ready_without_direct_fd_polling() 
             }
         }
         apply_compositor_commands(&compositor_command_receiver, &mut service, &mut supervisor);
-        sync_sources(&mut event_loop, &mut service, &mut tokens)
-            .expect("synchronize resize reactor sources");
+        sync_sources(
+            &mut event_loop,
+            &mut service,
+            &mut tokens,
+            &mut last_synced_generation,
+        )
+        .expect("synchronize resize reactor sources");
     }
     answer_x11_sync_requests(
         &client,
@@ -962,8 +1008,13 @@ fn xwayland_reactor_x11_window_reaches_window_ready_without_direct_fd_polling() 
             }
         }
         apply_compositor_commands(&compositor_command_receiver, &mut service, &mut supervisor);
-        sync_sources(&mut event_loop, &mut service, &mut tokens)
-            .expect("synchronize unrelated reactor sources");
+        sync_sources(
+            &mut event_loop,
+            &mut service,
+            &mut tokens,
+            &mut last_synced_generation,
+        )
+        .expect("synchronize unrelated reactor sources");
     }
     let unrelated_snapshot = unrelated_snapshot.expect("unrelated WindowReady snapshot");
     let (barrier_sender, barrier_receiver) = mpsc::channel();
@@ -1110,8 +1161,13 @@ fn xwayland_reactor_x11_window_reaches_window_ready_without_direct_fd_polling() 
             }
         }
         apply_compositor_commands(&compositor_command_receiver, &mut service, &mut supervisor);
-        sync_sources(&mut event_loop, &mut service, &mut tokens)
-            .expect("synchronize popup reactor sources");
+        sync_sources(
+            &mut event_loop,
+            &mut service,
+            &mut tokens,
+            &mut last_synced_generation,
+        )
+        .expect("synchronize popup reactor sources");
     }
     let popup_snapshot = popup_snapshot.expect("popup WindowReady snapshot");
     assert_eq!(
@@ -1271,8 +1327,13 @@ fn xwayland_reactor_x11_window_reaches_window_ready_without_direct_fd_polling() 
             }
         }
         apply_compositor_commands(&compositor_command_receiver, &mut service, &mut supervisor);
-        sync_sources(&mut event_loop, &mut service, &mut tokens)
-            .expect("synchronize popup unmap reactor sources");
+        sync_sources(
+            &mut event_loop,
+            &mut service,
+            &mut tokens,
+            &mut last_synced_generation,
+        )
+        .expect("synchronize popup unmap reactor sources");
     }
     apply_compositor_commands(&compositor_command_receiver, &mut service, &mut supervisor);
     assert_eq!(service.state_kind(), XwaylandStateKind::Running);
@@ -1314,8 +1375,13 @@ fn xwayland_reactor_x11_window_reaches_window_ready_without_direct_fd_polling() 
     service
         .emergency_cleanup(&mut supervisor)
         .expect("clean up native reactor XWayland");
-    sync_sources(&mut event_loop, &mut service, &mut tokens)
-        .expect("retire native reactor sources");
+    sync_sources(
+        &mut event_loop,
+        &mut service,
+        &mut tokens,
+        &mut last_synced_generation,
+    )
+    .expect("retire native reactor sources");
     running.store(false, Ordering::Relaxed);
     let _ = server_thread.join().expect("join compositor test thread");
     drop(client);

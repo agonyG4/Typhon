@@ -164,6 +164,9 @@ impl XwaylandService {
                 ),
             )
         };
+        if drain.closed {
+            self.bump_reactor_registration_generation();
+        }
         self.record_stderr_drain(generation, process_id, forward, drain);
         Ok(())
     }
@@ -610,6 +613,12 @@ impl XwaylandService {
                 "managed XWM readiness barrier is incomplete",
             ));
         }
+        // Startup may install a new socket or change its writable interest even
+        // when progress returns WouldBlock. Compare the actual registrations.
+        let previous_interest = resources
+            .xwm_startup
+            .as_ref()
+            .and_then(|startup| startup.raw_fd().map(|fd| (fd, startup.wants_writable())));
         if resources.xwm_startup.is_none() {
             let Some(wm_stream) = resources.wm.take() else {
                 let error = io::Error::other("managed XWM stream was already transferred");
@@ -666,6 +675,9 @@ impl XwaylandService {
                     drain_pending: false,
                     stderr: resources.stderr,
                 }));
+                // Startup and running XWM have distinct reactor owners, even
+                // when the descriptor number and writable interest match.
+                self.bump_reactor_registration_generation();
                 self.metrics.state_transitions = self.metrics.state_transitions.saturating_add(1);
                 self.log_readiness_progress("xwm_running_wm_s0_verified");
                 self.log_state_transition();
@@ -679,7 +691,14 @@ impl XwaylandService {
                         startup.ownership_step(),
                     );
                 }
+                let current_interest = resources
+                    .xwm_startup
+                    .as_ref()
+                    .and_then(|startup| startup.raw_fd().map(|fd| (fd, startup.wants_writable())));
                 self.state = ServiceState::Starting(resources);
+                if previous_interest != current_interest {
+                    self.bump_reactor_registration_generation();
+                }
                 Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "managed XWM startup is waiting for the reactor",

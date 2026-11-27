@@ -458,7 +458,9 @@ impl NativeRuntime {
             .initialize_managed_xwm(generation, &mut self.process_supervisor)
         {
             Ok(()) => self.sync_xwayland_reactor_sources(),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                self.sync_xwayland_reactor_sources()
+            }
             Err(error) => {
                 eprintln!("native XWayland managed startup contained: {error}");
                 self.sync_xwayland_reactor_sources()

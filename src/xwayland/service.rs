@@ -1176,6 +1176,8 @@ impl XwaylandService {
             started_ns,
             deadline_ns,
         });
+        // Armed listeners are replaced by the generation's displayfd and stderr.
+        self.bump_reactor_registration_generation();
         self.metrics.state_transitions = self.metrics.state_transitions.saturating_add(1);
         self.log_state_transition();
         Ok(())
