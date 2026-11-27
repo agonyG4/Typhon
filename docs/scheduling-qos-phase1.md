@@ -64,15 +64,67 @@ worker with it; a render-worker overrun is logged and demotes only that worker.
 
 Workers use the reactor's RT budget and SIGXCPU fail-safe. The reactor arms
 the budget first and applies worker RR only after its own RR state verifies.
-Each worker is addressed by its registered TID, and the SIGXCPU handler demotes
+Each worker has its own bounded watchdog slot (16 per role, excess workers
+remain FAIR), and the SIGXCPU handler demotes
 the overrunning worker itself to `SCHED_OTHER | SCHED_RESET_ON_FORK`. The
 cycle boundary then logs the overrun and sets the worker to nice -10.
 
 A worker never remains RR while the budget is inactive. Budget retirement,
 session suspend, and shutdown each demote RR workers to high-priority FAIR
 before the process-wide `RLIMIT_RTTIME` is restored. Workers that overrun are
-not re-promoted until restart. Workers registered after the reactor is promoted
-stay FAIR until the next reactor RR acquisition.
+not automatically re-promoted for the reactor or KMS roles. Render is the
+exception: the reactor admits it to RR at a verified idle frame boundary,
+including workers registered after startup. This never takes an RT grant from
+a worker-side thread or bypasses an inactive reactor budget.
+
+### Scoped render RT and recovery
+
+The render command lane stays high-priority FAIR for lifecycle commands,
+capture, shader reload, scratch maintenance and frame batches that publish
+GPU resources or finish outstanding GPU work. Ordinary frame admission can
+restore RR when the reactor is still RR and the 100 ms guard is armed. A
+per-worker nonblocking admission gate serializes promotion against autonomous
+scratch maintenance; the reactor never waits for maintenance. On contention,
+maintenance waits on the command channel instead of polling. Healthy RR
+admission and completion bypass recovery locks; an atomic ready flag gates
+retries, and a pending-incident bitset keeps healthy reactor cycles cheap.
+
+A render overrun records the frame ID and operation phase before immediate
+signal-path demotion. The cycle observes confirmed FAIR state, restores the
+guarded process-wide limit and starts a 1, 2, then 4 second cooldown. A retry
+also requires eight successfully rendered frames with at most 20 ms thread
+CPU and 50 ms wall time each. Only the reactor can re-promote the registered
+worker at the next eligible frame admission. A fourth overrun without sustained
+recovery, failed budget rearm, or failed RR request leaves render FAIR for the
+rest of the process. After at least 60 seconds and 120 healthy RT frames,
+the strike history resets. The watchdog keeps active TIDs registered until
+verified kernel demotion, including suspend, shutdown and worker retirement.
+Failure to re-arm the process-wide guard disables RR for every role. Smaller
+valid inherited budgets remain respected. KMS and
+reactor overruns retain their existing conservative behavior.
+
+KMS diagnostic geometry probes and TEST_ONLY validation execute in a scoped
+FAIR region. The next actual commit restores RR only while worker admission
+is open and the verified reactor budget is active. The scope never holds its
+lifetime lock across driver calls; shutdown and session suspension close
+promotion admission before retiring registered targets. Normal KMS commits
+bypass scheduler syscalls when already RR. TEST_ONLY is sometimes on the
+presentation critical path; the latency tradeoff requires driver benchmarks.
+
+Atomic EGL domains now avoid redundant eglMakeCurrent calls by checking the
+actual thread-local EGL context/display binding, not a shadow cache. All
+these bindings are surfaceless; candidate swaps and teardown still switch
+contexts when required. Render overrun telemetry identifies context
+activation, target preparation, scene drawing, screencopy, fence export,
+control batches and exceptional finish work. Recovery consumes the existing
+frame-completion timestamp instead of querying another clock. Per-worker
+telemetry occupies separate cache lines, and phase transitions do not
+rewrite the frame ID. CPU-only control bookkeeping bypasses context
+activation entirely; resource invalidation keeps the conservative binding.
+
+These thresholds are initial policy constants, not hardware-qualified values.
+Stress tests on supported drivers must measure actual recovery, missed frames,
+and the rate of overruns before tuning them.
 
 ## Phase 2 render-worker boundary
 

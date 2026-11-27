@@ -31,6 +31,7 @@ use oblivion_one::native::kms::{
     PageFlipToken,
 };
 use oblivion_one::native::presentation_deadline::{MonotonicTimestampNs, PresentationTargetReason};
+use oblivion_one::native::scheduling_qos;
 use std::{
     collections::VecDeque,
     io,
@@ -956,6 +957,7 @@ fn publish_terminal_sidecar_return(
 
 fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
     let mut dispatch_models = KmsDispatchModels::default();
+    let rt_worker = scheduling_qos::current_kms_rt_worker();
     loop {
         let Some(work) = take_next_work(&shared) else {
             return;
@@ -967,10 +969,12 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         } = match work {
             WorkerWork::Job(job) => job,
             WorkerWork::PrimaryGeometryProbe(probe) => {
+                let _fair = scheduling_qos::inhibit_kms_diagnostic_rt(rt_worker);
                 run_primary_geometry_probe(&shared, &executor, probe);
                 continue;
             }
         };
+        scheduling_qos::prepare_kms_commit_rt(rt_worker);
         let service_class = KmsServiceClass::from_kind(job.kind);
         if service_class == KmsServiceClass::CursorPlaneDelta {
             let mode_key = job
@@ -1047,6 +1051,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         if matches!(job.test_policy.effective(), KmsTestOnlyPolicy::Required) {
             set_worker_phase(&shared, KmsWorkerPhase::TestOnly);
             let test = {
+                let _fair = scheduling_qos::inhibit_kms_diagnostic_rt(rt_worker);
                 let _submit_gate = shared
                     .submit_gate
                     .lock()
@@ -1113,6 +1118,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     return;
                 }
             }
+        }
+        if matches!(job.test_policy.effective(), KmsTestOnlyPolicy::Required) {
+            scheduling_qos::prepare_kms_commit_rt(rt_worker);
         }
         let pre_submit_completed_at = monotonic_now_ns();
         loop {

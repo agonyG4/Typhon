@@ -1034,20 +1034,244 @@ static RT_DEMOTION_COUNT: AtomicU64 = AtomicU64::new(0);
 static SIGXCPU_HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 const SIGXCPU_DEMOTION_POLICY: libc::c_int = libc::SCHED_OTHER | libc::SCHED_RESET_ON_FORK;
 
-// Indexed by position in RT_WORKER_ROLES: 0 is KmsCommit, 1 is Render.
-// RT_WORKER_TIDS holds the registered TID of each worker. RT_WORKER_ACTIVE holds
-// that TID only while the worker is SCHED_RR, so a SIGXCPU claim and the
-// reactor's budget retirement can each take the slot exactly once.
-const RT_WORKER_ROLES: [SchedulingThreadRole; 2] = [
-    SchedulingThreadRole::KmsCommit,
-    SchedulingThreadRole::Render,
-];
-static RT_WORKER_TIDS: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
-static RT_WORKER_ACTIVE: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
-static RT_WORKER_OVERRUN: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-static RT_WORKER_OVERRUN_REPORTED: [AtomicBool; 2] =
-    [AtomicBool::new(false), AtomicBool::new(false)];
-static RT_WORKER_DEMOTION_COUNT: AtomicU64 = AtomicU64::new(0);
+// A bounded, signal-safe registry. Each worker gets its own slot; excess
+// workers remain FAIR. Separate role ranges keep registration deterministic.
+const RT_SLOTS_PER_ROLE: usize = 16;
+const RT_SLOT_COUNT: usize = RT_SLOTS_PER_ROLE * 2;
+static RT_WORKER_TIDS: [AtomicI32; RT_SLOT_COUNT] = [const { AtomicI32::new(0) }; RT_SLOT_COUNT];
+static RT_WORKER_ACTIVE: [AtomicI32; RT_SLOT_COUNT] = [const { AtomicI32::new(0) }; RT_SLOT_COUNT];
+static RT_WORKER_OVERRUN: [AtomicBool; RT_SLOT_COUNT] =
+    [const { AtomicBool::new(false) }; RT_SLOT_COUNT];
+static RT_WORKER_OVERRUN_REPORTED: [AtomicBool; RT_SLOT_COUNT] =
+    [const { AtomicBool::new(false) }; RT_SLOT_COUNT];
+static RT_WORKER_DEMOTION_COUNT: [AtomicU64; RT_SLOT_COUNT] =
+    [const { AtomicU64::new(0) }; RT_SLOT_COUNT];
+static RT_WORKER_PENDING: AtomicU64 = AtomicU64::new(0);
+static RT_WORKER_PROMOTIONS_ALLOWED: AtomicBool = AtomicBool::new(false);
+static RT_WORKER_INHIBITED: [AtomicBool; RT_SLOT_COUNT] =
+    [const { AtomicBool::new(false) }; RT_SLOT_COUNT];
+// Serializes TID publication/retirement with cold-path scheduler syscalls.
+// The reactor never takes a blocking lock during frame admission.
+static RT_WORKER_LIFETIME: [Mutex<()>; RT_SLOT_COUNT] = [const { Mutex::new(()) }; RT_SLOT_COUNT];
+static RT_WORKER_RECOVERY: [Mutex<RenderRtRecovery>; RT_SLOT_COUNT] =
+    [const { Mutex::new(RenderRtRecovery::new()) }; RT_SLOT_COUNT];
+static RT_WORKER_RECOVERING: [AtomicBool; RT_SLOT_COUNT] =
+    [const { AtomicBool::new(false) }; RT_SLOT_COUNT];
+static RT_WORKER_RETRY_READY: [AtomicBool; RT_SLOT_COUNT] =
+    [const { AtomicBool::new(false) }; RT_SLOT_COUNT];
+static RT_WORKER_LOCKED_OUT: [AtomicBool; RT_SLOT_COUNT] =
+    [const { AtomicBool::new(false) }; RT_SLOT_COUNT];
+
+fn rt_worker_role(index: usize) -> SchedulingThreadRole {
+    if index < RT_SLOTS_PER_ROLE {
+        SchedulingThreadRole::KmsCommit
+    } else {
+        SchedulingThreadRole::Render
+    }
+}
+
+fn rt_worker_range(role: SchedulingThreadRole) -> Option<std::ops::Range<usize>> {
+    match role {
+        SchedulingThreadRole::KmsCommit => Some(0..RT_SLOTS_PER_ROLE),
+        SchedulingThreadRole::Render => Some(RT_SLOTS_PER_ROLE..RT_SLOT_COUNT),
+        _ => None,
+    }
+}
+
+fn rt_worker_index(role: SchedulingThreadRole, tid: i32) -> Option<usize> {
+    if tid <= 0 {
+        return None;
+    }
+    rt_worker_range(role)?.find(|&index| RT_WORKER_TIDS[index].load(Ordering::Acquire) == tid)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RenderRtWorker {
+    index: usize,
+    tid: i32,
+}
+
+pub fn render_rt_worker(tid: i32) -> Option<RenderRtWorker> {
+    rt_worker_index(SchedulingThreadRole::Render, tid).map(|index| RenderRtWorker { index, tid })
+}
+
+impl RenderRtWorker {
+    fn registered(self) -> bool {
+        RT_WORKER_TIDS[self.index].load(Ordering::Acquire) == self.tid
+    }
+
+    pub fn is_realtime(self) -> bool {
+        RT_WORKER_ACTIVE[self.index].load(Ordering::Acquire) == self.tid
+            && !RT_WORKER_OVERRUN[self.index].load(Ordering::Acquire)
+            && !RT_BUDGET_OVERRUN.load(Ordering::Acquire)
+    }
+
+    pub fn needs_promotion(self) -> bool {
+        !self.is_realtime()
+            && self.registered()
+            && !RT_WORKER_LOCKED_OUT[self.index].load(Ordering::Acquire)
+            && !RT_BUDGET_OVERRUN.load(Ordering::Acquire)
+            && RT_WORKER_PROMOTIONS_ALLOWED.load(Ordering::Acquire)
+            && MANAGER
+                .get()
+                .is_some_and(|manager| manager.budget_active.load(Ordering::Acquire))
+            && (!RT_WORKER_OVERRUN[self.index].load(Ordering::Acquire)
+                || RT_WORKER_RETRY_READY[self.index].load(Ordering::Acquire))
+    }
+}
+
+const RECOVERY_BASE_NS: u64 = 1_000_000_000;
+const RECOVERY_MAX_RETRIES: u32 = 3;
+const RECOVERY_HEALTHY_FRAMES: u32 = 8;
+const RECOVERY_STABLE_NS: u64 = 60_000_000_000;
+const RECOVERY_STABLE_FRAMES: u32 = 120;
+const RECOVERY_CPU_NS: u64 = 20_000_000;
+const RECOVERY_WALL_NS: u64 = 50_000_000;
+
+#[derive(Debug, Default)]
+struct RenderRtRecovery {
+    strikes: u32,
+    retry_at_ns: u64,
+    healthy_frames: u32,
+    recovered_at_ns: Option<u64>,
+    locked_out: bool,
+}
+
+impl RenderRtRecovery {
+    const fn new() -> Self {
+        Self {
+            strikes: 0,
+            retry_at_ns: 0,
+            healthy_frames: 0,
+            recovered_at_ns: None,
+            locked_out: false,
+        }
+    }
+
+    fn overrun(&mut self, now: u64, budget_rearmed: bool) {
+        self.strikes = self.strikes.saturating_add(1);
+        self.healthy_frames = 0;
+        self.recovered_at_ns = None;
+        self.locked_out |= !budget_rearmed || self.strikes > RECOVERY_MAX_RETRIES;
+        if !self.locked_out {
+            self.retry_at_ns = now.saturating_add(RECOVERY_BASE_NS << (self.strikes - 1));
+        }
+    }
+
+    fn can_retry(&self, now: u64) -> bool {
+        self.strikes != 0
+            && !self.locked_out
+            && now >= self.retry_at_ns
+            && self.healthy_frames >= RECOVERY_HEALTHY_FRAMES
+    }
+
+    fn frame(&mut self, now: u64, cpu_ns: Option<u64>, wall_ns: u64, fallback: bool) {
+        let healthy =
+            cpu_ns.is_some_and(|cpu| cpu <= RECOVERY_CPU_NS) && wall_ns <= RECOVERY_WALL_NS;
+        if !healthy {
+            self.healthy_frames = 0;
+            return;
+        }
+        self.healthy_frames = self.healthy_frames.saturating_add(1);
+        if !fallback
+            && self
+                .recovered_at_ns
+                .is_some_and(|at| now.saturating_sub(at) >= RECOVERY_STABLE_NS)
+            && self.healthy_frames >= RECOVERY_STABLE_FRAMES
+        {
+            *self = Self::default();
+        }
+    }
+
+    fn recovered(&mut self, now: u64) {
+        self.healthy_frames = 0;
+        self.recovered_at_ns = Some(now);
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum RenderRtPhase {
+    Idle = 0,
+    Frame = 1,
+    FrameControls = 2,
+    Maintenance = 3,
+    Lifecycle = 4,
+    Capture = 5,
+    EffectReload = 6,
+    ContextActivation = 7,
+    TargetPreparation = 8,
+    SceneDraw = 9,
+    Screencopy = 10,
+    FenceExport = 11,
+    FinishWork = 12,
+}
+
+// Frequent writes from distinct outputs must not share a cache line.
+#[repr(align(64))]
+struct RenderRtTelemetry {
+    phase: AtomicU64,
+    frame: AtomicU64,
+    overrun_phase: AtomicU64,
+    overrun_frame: AtomicU64,
+}
+
+impl RenderRtTelemetry {
+    const fn new() -> Self {
+        Self {
+            phase: AtomicU64::new(0),
+            frame: AtomicU64::new(0),
+            overrun_phase: AtomicU64::new(0),
+            overrun_frame: AtomicU64::new(0),
+        }
+    }
+}
+
+static RENDER_RT_TELEMETRY: [RenderRtTelemetry; RT_SLOT_COUNT] =
+    [const { RenderRtTelemetry::new() }; RT_SLOT_COUNT];
+
+fn render_phase_name(phase: u64) -> &'static str {
+    match phase {
+        1 => "frame",
+        2 => "frame_controls",
+        3 => "scratch_maintenance",
+        4 => "lifecycle",
+        5 => "capture",
+        6 => "effect_reload",
+        7 => "egl_context",
+        8 => "target_preparation",
+        9 => "scene_draw",
+        10 => "screencopy",
+        11 => "fence_export",
+        12 => "finish_work",
+        _ => "idle",
+    }
+}
+
+pub fn set_render_rt_phase(worker: Option<RenderRtWorker>, phase: RenderRtPhase, frame: u64) {
+    let Some(worker) = worker else {
+        return;
+    };
+    if !worker.registered() {
+        return;
+    }
+    let telemetry = &RENDER_RT_TELEMETRY[worker.index];
+    // Set the frame once at the command boundary; phase changes do not
+    // repeatedly write the same ID during the draw.
+    if matches!(
+        phase,
+        RenderRtPhase::Idle
+            | RenderRtPhase::FrameControls
+            | RenderRtPhase::Maintenance
+            | RenderRtPhase::Lifecycle
+            | RenderRtPhase::Capture
+            | RenderRtPhase::EffectReload
+            | RenderRtPhase::Frame
+    ) {
+        telemetry.frame.store(frame, Ordering::Relaxed);
+    }
+    telemetry.phase.store(phase as u64, Ordering::Relaxed);
+}
 
 struct BrokerRequest {
     tid: i32,
@@ -1316,12 +1540,6 @@ pub fn observe_rt_budget_event() -> bool {
     true
 }
 
-fn rt_worker_index(role: SchedulingThreadRole) -> Option<usize> {
-    RT_WORKER_ROLES
-        .iter()
-        .position(|candidate| *candidate == role)
-}
-
 fn set_requested_class(snapshot: &mut SchedulingDiagnosticSnapshot, class: SchedulingClass) {
     snapshot.requested_class = class;
     snapshot.requested_priority = class.requested_priority();
@@ -1335,9 +1553,10 @@ fn refresh_rt_worker_snapshot(snapshot: &mut SchedulingDiagnosticSnapshot) {
         snapshot.effective_nice = state.nice;
         snapshot.reset_on_fork_effective = state.reset_on_fork;
     }
-    snapshot.demotion_count = RT_WORKER_DEMOTION_COUNT.load(Ordering::Relaxed);
-    snapshot.rt_budget_overrun = rt_worker_index(snapshot.role)
-        .is_some_and(|index| RT_WORKER_OVERRUN[index].load(Ordering::Relaxed));
+    if let Some(index) = rt_worker_index(snapshot.role, snapshot.tid) {
+        snapshot.demotion_count = RT_WORKER_DEMOTION_COUNT[index].load(Ordering::Relaxed);
+        snapshot.rt_budget_overrun = RT_WORKER_OVERRUN[index].load(Ordering::Relaxed);
+    }
 }
 
 /// Move enabled KMS/render workers to the reactor's RR class. Callers hold the
@@ -1349,12 +1568,27 @@ fn promote_rt_workers(
     if RT_BUDGET_OVERRUN.load(Ordering::Acquire) {
         return;
     }
-    for (index, role) in RT_WORKER_ROLES.into_iter().enumerate() {
-        if !manager.rt_worker_enabled(role) || RT_WORKER_OVERRUN[index].load(Ordering::Acquire) {
+    RT_WORKER_PROMOTIONS_ALLOWED.store(true, Ordering::SeqCst);
+    for index in 0..RT_SLOTS_PER_ROLE {
+        let role = rt_worker_role(index);
+        let Ok(_lifetime) = RT_WORKER_LIFETIME[index].try_lock() else {
+            continue;
+        };
+        // Render promotion is owned by idle frame admission, not by startup
+        // or session resume; those boundaries may be doing driver work.
+        if role == SchedulingThreadRole::Render
+            || !manager.rt_worker_enabled(role)
+            || RT_WORKER_INHIBITED[index].load(Ordering::Acquire)
+            || RT_WORKER_LOCKED_OUT[index].load(Ordering::Acquire)
+            || RT_WORKER_OVERRUN[index].load(Ordering::Acquire)
+        {
             continue;
         }
         let tid = RT_WORKER_TIDS[index].load(Ordering::Acquire);
         if tid <= 0 {
+            continue;
+        }
+        if RT_WORKER_ACTIVE[index].load(Ordering::Acquire) == tid {
             continue;
         }
         let result = request_rt_worker_round_robin(index, tid);
@@ -1382,9 +1616,47 @@ fn promote_rt_workers(
     }
 }
 
+fn worker_budget_verified(manager: &QosManager) -> bool {
+    if !RT_WORKER_PROMOTIONS_ALLOWED.load(Ordering::Acquire)
+        || !manager.budget_active.load(Ordering::Acquire)
+        || RT_BUDGET_OVERRUN.load(Ordering::Acquire)
+        || RT_WORKER_PENDING.load(Ordering::Acquire) != 0
+    {
+        return false;
+    }
+    let expected = manager
+        .original_rt_limit
+        .and_then(|original| guarded_rt_limit(original, RT_BUDGET_US).ok());
+    matches!((get_rt_limit(), expected), (Ok(actual), Some(expected))
+        if actual.rlim_cur == expected.rlim_cur && actual.rlim_max == expected.rlim_max)
+}
+
+fn worker_rr_is_verified(
+    state: KernelSchedulingState,
+    active_slot: bool,
+    worker_overrun: bool,
+    reactor_overrun: bool,
+) -> bool {
+    active_slot
+        && !worker_overrun
+        && !reactor_overrun
+        && EffectiveSchedulingClass::from_kernel(state).is_expected_reactor_rr(state.reset_on_fork)
+}
+
+fn worker_promotion_admitted(open: bool, inhibited: bool, overrun: bool) -> bool {
+    open && !inhibited && !overrun
+}
+
 fn request_rt_worker_round_robin(index: usize, tid: i32) -> Result<(), String> {
-    // Publish the slot before the policy change so a SIGXCPU claim can always
-    // find a worker that has just become RR.
+    // Callers hold the slot lifetime lock. Recheck retirement and scoped
+    // inhibition before publishing a new target.
+    if !worker_promotion_admitted(
+        RT_WORKER_PROMOTIONS_ALLOWED.load(Ordering::SeqCst),
+        RT_WORKER_INHIBITED[index].load(Ordering::Acquire),
+        RT_BUDGET_OVERRUN.load(Ordering::Acquire),
+    ) {
+        return Err("worker realtime admission closed".to_owned());
+    }
     RT_WORKER_ACTIVE[index].store(tid, Ordering::SeqCst);
     let minimum = unsafe { libc::sched_get_priority_min(libc::SCHED_RR) };
     if minimum != REACTOR_RR_PRIORITY {
@@ -1405,21 +1677,20 @@ fn request_rt_worker_round_robin(index: usize, tid: i32) -> Result<(), String> {
     }
     match inspect_kernel_state(tid) {
         Ok(state)
-            if EffectiveSchedulingClass::from_kernel(state)
-                .is_expected_reactor_rr(state.reset_on_fork) =>
+            if worker_rr_is_verified(
+                state,
+                RT_WORKER_ACTIVE[index].load(Ordering::SeqCst) == tid,
+                RT_WORKER_OVERRUN[index].load(Ordering::SeqCst),
+                RT_BUDGET_OVERRUN.load(Ordering::SeqCst)
+                    || !RT_WORKER_PROMOTIONS_ALLOWED.load(Ordering::SeqCst),
+            ) =>
         {
             Ok(())
         }
         Ok(state) => {
             // An RR thread without a slot would escape the budget teardown, so
             // remove it before reporting the failed request.
-            let _ = set_scheduler_other_preserving_flags(tid);
-            let _ = RT_WORKER_ACTIVE[index].compare_exchange(
-                tid,
-                0,
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-            );
+            retire_failed_rt_worker_promotion(index, tid);
             Err(format!(
                 "SCHED_RR request did not verify (policy={} reset_on_fork={})",
                 EffectiveSchedulingClass::from_kernel(state).as_str(),
@@ -1427,35 +1698,288 @@ fn request_rt_worker_round_robin(index: usize, tid: i32) -> Result<(), String> {
             ))
         }
         Err(error) => {
-            let _ = set_scheduler_other_preserving_flags(tid);
-            let _ = RT_WORKER_ACTIVE[index].compare_exchange(
-                tid,
-                0,
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-            );
+            retire_failed_rt_worker_promotion(index, tid);
             Err(format!("SCHED_RR verification failed: {error}"))
         }
     }
 }
 
-/// Return every worker that holds RR to high-priority FAIR. Each slot is taken
-/// once, so repeated calls and a racing SIGXCPU claim cannot both demote it.
+// A signal may claim the published slot while the promotion syscall is in
+// flight. If verification loses that race, remove RR before returning.
+fn verify_fair_or_exit(tid: i32) {
+    if set_scheduler_other_preserving_flags(tid).is_err() {
+        let policy = unsafe { libc::sched_getscheduler(tid) };
+        let gone = policy < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if !gone && (policy < 0 || policy & !libc::SCHED_RESET_ON_FORK != libc::SCHED_OTHER) {
+            unsafe { libc::_exit(128 + libc::SIGXCPU) };
+        }
+    }
+}
+
+fn retire_failed_rt_worker_promotion(index: usize, tid: i32) {
+    verify_fair_or_exit(tid);
+    let _ = RT_WORKER_ACTIVE[index].compare_exchange(tid, 0, Ordering::SeqCst, Ordering::Relaxed);
+}
+
+/// Called only on the render worker before driver work. Keep the watchdog
+/// target live until verified kernel demotion; failure is fail-closed.
+pub fn inhibit_render_worker_rt(worker: Option<RenderRtWorker>) {
+    let Some(worker) = worker else {
+        return;
+    };
+    if !worker.registered() || RT_WORKER_ACTIVE[worker.index].load(Ordering::Acquire) != worker.tid
+    {
+        return;
+    }
+    // Scoped demotion and worker retirement both leave the watchdog armed
+    // until the kernel has verified FAIR.
+    verify_fair_or_exit(worker.tid);
+    let _ = RT_WORKER_ACTIVE[worker.index].compare_exchange(
+        worker.tid,
+        0,
+        Ordering::SeqCst,
+        Ordering::Relaxed,
+    );
+}
+
+/// The KMS worker owns this handle and scopes only diagnostic/test operations.
+/// Actual commits retain RR, subject to the same process-wide budget.
+#[derive(Clone, Copy)]
+pub struct KmsRtWorker {
+    index: usize,
+    tid: i32,
+}
+
+pub fn current_kms_rt_worker() -> Option<KmsRtWorker> {
+    let tid = unsafe { libc::gettid() };
+    rt_worker_index(SchedulingThreadRole::KmsCommit, tid).map(|index| KmsRtWorker { index, tid })
+}
+
+pub struct KmsFairScope {
+    worker: Option<KmsRtWorker>,
+}
+
+impl Drop for KmsFairScope {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker {
+            RT_WORKER_INHIBITED[worker.index].store(false, Ordering::Release);
+        }
+    }
+}
+
+pub fn inhibit_kms_diagnostic_rt(worker: Option<KmsRtWorker>) -> KmsFairScope {
+    if let Some(worker) = worker {
+        let index = worker.index;
+        // Only cold diagnostic paths acquire the lifetime lock; the lock is
+        // never held across the driver call. Mark inhibition before demotion.
+        let _lifetime = RT_WORKER_LIFETIME[index]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        RT_WORKER_INHIBITED[index].store(true, Ordering::Release);
+        if RT_WORKER_ACTIVE[index].load(Ordering::Acquire) == worker.tid {
+            retire_failed_rt_worker_promotion(index, worker.tid);
+        }
+    }
+    KmsFairScope { worker }
+}
+
+pub fn prepare_kms_commit_rt(worker: Option<KmsRtWorker>) {
+    let Some(worker) = worker else {
+        return;
+    };
+    let index = worker.index;
+    // Normal commits require only the active-slot read.
+    if RT_WORKER_ACTIVE[index].load(Ordering::Acquire) == worker.tid
+        || RT_WORKER_OVERRUN[index].load(Ordering::Acquire)
+        || RT_WORKER_LOCKED_OUT[index].load(Ordering::Acquire)
+        || !RT_WORKER_PROMOTIONS_ALLOWED.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let Some(manager) = MANAGER.get() else {
+        return;
+    };
+    let Ok(_lifetime) = RT_WORKER_LIFETIME[index].try_lock() else {
+        return;
+    };
+    if RT_WORKER_TIDS[index].load(Ordering::Acquire) != worker.tid
+        || RT_WORKER_INHIBITED[index].load(Ordering::Acquire)
+        || RT_WORKER_OVERRUN[index].load(Ordering::Acquire)
+        || RT_WORKER_ACTIVE[index].load(Ordering::Acquire) != 0
+        || !worker_budget_verified(manager)
+    {
+        return;
+    }
+    if let Err(error) = request_rt_worker_round_robin(index, worker.tid) {
+        if RT_WORKER_PROMOTIONS_ALLOWED.load(Ordering::Acquire)
+            && !RT_BUDGET_OVERRUN.load(Ordering::Acquire)
+            && !RT_WORKER_OVERRUN[index].load(Ordering::Acquire)
+        {
+            RT_WORKER_LOCKED_OUT[index].store(true, Ordering::Release);
+            eprintln!(
+                "scheduling QoS: KMS tid={} cannot restore RR: {error}",
+                worker.tid
+            );
+        }
+    }
+}
+
+/// The reactor calls this only when the render command lane is idle and the
+/// admission gate excludes autonomous maintenance. No worker-side promotion,
+/// blocking lock, D-Bus request or RT budget relaxation is allowed here.
+pub fn prepare_render_frame_rt(worker: Option<RenderRtWorker>) {
+    let Some(worker) = worker else {
+        return;
+    };
+    // Normal frame admission: no locks, clocks, or syscalls.
+    if !worker.needs_promotion() {
+        return;
+    }
+    let Some(manager) = MANAGER.get() else {
+        return;
+    };
+    let index = worker.index;
+    if !manager.budget_active.load(Ordering::Acquire)
+        || RT_BUDGET_OVERRUN.load(Ordering::Acquire)
+        || ACTIVE_REACTOR_TID.load(Ordering::Acquire) != unsafe { libc::gettid() }
+        || RT_WORKER_PENDING.load(Ordering::Acquire) != 0
+    {
+        return;
+    }
+    let Ok(_lifetime) = RT_WORKER_LIFETIME[index].try_lock() else {
+        return;
+    };
+    if !worker.registered() || RT_WORKER_ACTIVE[index].load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let tid = worker.tid;
+    let fallback = RT_WORKER_OVERRUN[index].load(Ordering::Acquire);
+    // Do not query the kernel limit until the cooldown and frame gates pass.
+    let mut recovery = if fallback {
+        if !RT_WORKER_OVERRUN_REPORTED[index].load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(recovery) = RT_WORKER_RECOVERY[index].try_lock() else {
+            return;
+        };
+        let now = crate::native::event_loop::monotonic_now_ns().unwrap_or(0);
+        if !recovery.can_retry(now) {
+            return;
+        }
+        Some((recovery, now))
+    } else {
+        None
+    };
+    if !worker_budget_verified(manager) {
+        return;
+    }
+    if fallback {
+        RT_WORKER_RETRY_READY[index].store(false, Ordering::Release);
+        RT_WORKER_OVERRUN_REPORTED[index].store(false, Ordering::Release);
+        RT_WORKER_OVERRUN[index].store(false, Ordering::SeqCst);
+    }
+    match request_rt_worker_round_robin(index, tid) {
+        Ok(())
+            if !RT_WORKER_OVERRUN[index].load(Ordering::Acquire)
+                && !RT_BUDGET_OVERRUN.load(Ordering::Acquire) =>
+        {
+            if let Ok(mut snapshots) = manager.snapshots.try_lock()
+                && let Some(snapshot) = snapshots.get_mut(&(SchedulingThreadRole::Render, tid))
+            {
+                set_requested_class(
+                    snapshot,
+                    SchedulingClass::RealtimeRoundRobin {
+                        priority: REACTOR_RR_PRIORITY,
+                    },
+                );
+                snapshot.backend = SchedulingBackend::Direct;
+                snapshot.degradation_reason = None;
+                refresh_rt_worker_snapshot(snapshot);
+            }
+            if let Some((recovery, now)) = recovery.as_mut() {
+                recovery.recovered(*now);
+                eprintln!(
+                    "scheduling QoS: render tid={tid} recovered SCHED_RR after {} overrun(s)",
+                    recovery.strikes
+                );
+            }
+        }
+        Err(error) if !RT_WORKER_OVERRUN[index].load(Ordering::Acquire) => {
+            RT_WORKER_LOCKED_OUT[index].store(true, Ordering::Release);
+            RT_WORKER_RECOVERING[index].store(false, Ordering::Release);
+            if fallback {
+                RT_WORKER_OVERRUN[index].store(true, Ordering::Release);
+                RT_WORKER_OVERRUN_REPORTED[index].store(true, Ordering::Release);
+            }
+            eprintln!(
+                "scheduling QoS: render tid={tid} RR promotion failed; remaining FAIR: {error}"
+            );
+        }
+        _ => {}
+    }
+}
+
+/// No mutex or timestamp reads on healthy frame completions. The worker
+/// reports the actual scheduling class at completion, not the class inferred
+/// later by the reactor after an asynchronous maintenance transition.
+pub fn observe_render_frame_health(
+    worker: Option<RenderRtWorker>,
+    cpu_ns: Option<u64>,
+    wall_ns: u64,
+    finished_at_ns: Option<u64>,
+) {
+    let Some(worker) = worker else {
+        return;
+    };
+    let index = worker.index;
+    if !RT_WORKER_RECOVERING[index].load(Ordering::Acquire) || !worker.registered() {
+        return;
+    }
+    let fallback = RT_WORKER_OVERRUN[index].load(Ordering::Acquire);
+    if (!fallback && !worker.is_realtime())
+        || (fallback && !RT_WORKER_OVERRUN_REPORTED[index].load(Ordering::Acquire))
+    {
+        return;
+    }
+    let Ok(mut recovery) = RT_WORKER_RECOVERY[index].try_lock() else {
+        return;
+    };
+    let Some(now) = finished_at_ns else {
+        return;
+    };
+    recovery.frame(now, cpu_ns, wall_ns, fallback);
+    if fallback {
+        RT_WORKER_RETRY_READY[index].store(recovery.can_retry(now), Ordering::Release);
+    }
+    if recovery.strikes == 0 {
+        RT_WORKER_RECOVERING[index].store(false, Ordering::Release);
+    }
+}
+
+/// Budget retirement is a cold path. Serialize with worker exit and never
+/// revoke a live watchdog target before verified kernel demotion.
 fn demote_rt_workers(manager: &QosManager) {
-    for (index, role) in RT_WORKER_ROLES.into_iter().enumerate() {
-        let tid = RT_WORKER_ACTIVE[index].swap(0, Ordering::SeqCst);
+    // Close admission before acquiring slot locks; a KMS worker can be in
+    // the middle of a scoped restore even if its active slot was still zero.
+    RT_WORKER_PROMOTIONS_ALLOWED.store(false, Ordering::SeqCst);
+    for index in 0..RT_SLOT_COUNT {
+        if RT_WORKER_TIDS[index].load(Ordering::Acquire) <= 0
+            && RT_WORKER_ACTIVE[index].load(Ordering::Acquire) <= 0
+        {
+            continue;
+        }
+        let _lifetime = RT_WORKER_LIFETIME[index]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tid = RT_WORKER_ACTIVE[index].load(Ordering::Acquire);
         if tid <= 0 {
             continue;
         }
-        let policy = set_scheduler_other_preserving_flags(tid);
-        let nice = set_nice(tid, HIGH_PRIORITY_NICE);
-        let degradation = policy
-            .err()
-            .or(nice.err())
-            .map(|error| format!("worker demotion failed: {error}"));
-        // The reactor may already hold the registry (for example during
-        // promotion), so a busy lock leaves the diagnostic row to be refreshed
-        // on the next read.
+        verify_fair_or_exit(tid);
+        let _ =
+            RT_WORKER_ACTIVE[index].compare_exchange(tid, 0, Ordering::SeqCst, Ordering::Relaxed);
+        let degradation = set_nice(tid, HIGH_PRIORITY_NICE).err();
+        let role = rt_worker_role(index);
         if let Ok(mut snapshots) = manager.snapshots.try_lock()
             && let Some(snapshot) = snapshots.get_mut(&(role, tid))
         {
@@ -1469,55 +1993,89 @@ fn demote_rt_workers(manager: &QosManager) {
     }
 }
 
-/// Cycle-boundary follow-up for workers demoted by the SIGXCPU handler. The
-/// signal path only sets atomics; logging and registry updates happen here.
+/// The handler publishes a pending bit only after the demotion syscall.
+/// Healthy cycles do one atomic load, independent of the number of outputs.
 pub fn observe_rt_worker_budget_events() {
     let Some(manager) = MANAGER.get() else {
         return;
     };
-    for (index, role) in RT_WORKER_ROLES.into_iter().enumerate() {
-        if !RT_WORKER_OVERRUN[index].load(Ordering::Relaxed)
-            || RT_WORKER_OVERRUN_REPORTED[index].swap(true, Ordering::Relaxed)
-        {
+    if RT_WORKER_PENDING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut pending = RT_WORKER_PENDING.swap(0, Ordering::AcqRel);
+    let rearmed = manager.rearm_rt_budget_after_worker_overrun();
+    if !rearmed && manager.budget_active.load(Ordering::Acquire) {
+        // RLIMIT_RTTIME is process-wide; do not leave other roles in RR
+        // when its guarded limit cannot be verified.
+        let tid = unsafe { libc::gettid() };
+        RT_BUDGET_OVERRUN.store(true, Ordering::SeqCst);
+        verify_fair_or_exit(tid);
+        observe_rt_budget_event();
+    }
+    while pending != 0 {
+        let index = pending.trailing_zeros() as usize;
+        let bit = 1u64 << index;
+        pending &= !bit;
+        let Ok(_lifetime) = RT_WORKER_LIFETIME[index].try_lock() else {
+            RT_WORKER_PENDING.fetch_or(bit, Ordering::Release);
             continue;
-        }
-        let tid = RT_WORKER_TIDS[index].load(Ordering::Acquire);
-        let fallback = if tid > 0 {
-            set_nice(tid, HIGH_PRIORITY_NICE)
-        } else {
-            Err("worker TID is no longer registered".to_owned())
         };
-        if tid > 0
-            && let Ok(mut snapshots) = manager.snapshots.try_lock()
-            && let Some(snapshot) = snapshots.get_mut(&(role, tid))
-        {
-            set_requested_class(
-                snapshot,
-                SchedulingClass::requested_for(role, manager.baseline_nice),
+        let role = rt_worker_role(index);
+        let tid = RT_WORKER_TIDS[index].load(Ordering::Acquire);
+        if role == SchedulingThreadRole::Render {
+            let Ok(mut recovery) = RT_WORKER_RECOVERY[index].try_lock() else {
+                RT_WORKER_PENDING.fetch_or(bit, Ordering::Release);
+                continue;
+            };
+            recovery.overrun(
+                crate::native::event_loop::monotonic_now_ns().unwrap_or(0),
+                rearmed,
             );
-            refresh_rt_worker_snapshot(snapshot);
-            snapshot.degradation_reason =
-                Some("demoted by SIGXCPU after RLIMIT_RTTIME budget".to_owned());
+            RT_WORKER_RETRY_READY[index].store(false, Ordering::Release);
+            RT_WORKER_LOCKED_OUT[index].store(recovery.locked_out, Ordering::Release);
+            RT_WORKER_RECOVERING[index].store(!recovery.locked_out, Ordering::Release);
+            eprintln!(
+                "scheduling QoS: render tid={tid} overrun phase={} frame={} strike={} locked_out={}",
+                render_phase_name(
+                    RENDER_RT_TELEMETRY[index]
+                        .overrun_phase
+                        .load(Ordering::Relaxed)
+                ),
+                RENDER_RT_TELEMETRY[index]
+                    .overrun_frame
+                    .load(Ordering::Relaxed),
+                recovery.strikes,
+                recovery.locked_out
+            );
+        }
+        RT_WORKER_OVERRUN_REPORTED[index].store(true, Ordering::Release);
+        if tid > 0 {
+            let _ = set_nice(tid, HIGH_PRIORITY_NICE);
+            if let Ok(mut snapshots) = manager.snapshots.try_lock()
+                && let Some(snapshot) = snapshots.get_mut(&(role, tid))
+            {
+                set_requested_class(
+                    snapshot,
+                    SchedulingClass::requested_for(role, manager.baseline_nice),
+                );
+                refresh_rt_worker_snapshot(snapshot);
+                snapshot.degradation_reason =
+                    Some("demoted by SIGXCPU after RLIMIT_RTTIME budget".to_owned());
+            }
         }
         eprintln!(
-            "scheduling QoS: {} worker exceeded its {RT_BUDGET_US}us RT budget at monotonic_ns={}; demoted to SCHED_OTHER nice {} ({})",
-            role.as_str(),
-            crate::native::event_loop::monotonic_now_ns().unwrap_or(0),
-            HIGH_PRIORITY_NICE,
-            fallback
-                .as_ref()
-                .map_or_else(String::as_str, |()| "applied"),
+            "scheduling QoS: {} worker tid={tid} exceeded RT budget; demoted to SCHED_OTHER",
+            role.as_str()
         );
-        manager.rearm_rt_budget_after_worker_overrun();
     }
 }
 
-fn unblock_sigxcpu_for_current_thread() {
+fn unblock_sigxcpu_for_current_thread() -> bool {
     let mut signal_set = unsafe { std::mem::zeroed::<libc::sigset_t>() };
     if unsafe { libc::sigemptyset(&mut signal_set) } != 0
         || unsafe { libc::sigaddset(&mut signal_set, libc::SIGXCPU) } != 0
     {
-        return;
+        return false;
     }
     // Workers inherit the creating thread's mask, which may block SIGXCPU
     // while the reactor is mid-budget. A worker needs the signal so that an
@@ -1530,28 +2088,29 @@ fn unblock_sigxcpu_for_current_thread() {
             io::Error::from_raw_os_error(result)
         );
     }
+    result == 0
 }
 
 pub struct RoleRegistration {
     role: SchedulingThreadRole,
     tid: i32,
+    rt_slot: Option<usize>,
 }
 
 impl Drop for RoleRegistration {
     fn drop(&mut self) {
-        if let Some(index) = rt_worker_index(self.role) {
-            let _ = RT_WORKER_ACTIVE[index].compare_exchange(
-                self.tid,
-                0,
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-            );
-            let _ = RT_WORKER_TIDS[index].compare_exchange(
-                self.tid,
-                0,
-                Ordering::SeqCst,
-                Ordering::Relaxed,
-            );
+        if let Some(index) = self.rt_slot {
+            // Never let an exiting worker retain RT or release a TID while
+            // another thread is issuing a promotion syscall for that slot.
+            let _lifetime = RT_WORKER_LIFETIME[index]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if RT_WORKER_TIDS[index].load(Ordering::Acquire) == self.tid {
+                if RT_WORKER_ACTIVE[index].load(Ordering::Acquire) == self.tid {
+                    retire_failed_rt_worker_promotion(index, self.tid);
+                }
+                RT_WORKER_TIDS[index].store(0, Ordering::Release);
+            }
         }
         if let Some(manager) = MANAGER.get()
             && let Ok(mut snapshots) = manager.snapshots.lock()
@@ -1569,10 +2128,9 @@ pub fn register_current_thread_role(role: SchedulingThreadRole) -> RoleRegistrat
         "reactor must use reactor-only scheduling authority"
     );
     let tid = unsafe { libc::gettid() };
+    let mut rt_slot = None;
     if let Some(manager) = MANAGER.get() {
-        if rt_worker_index(role).is_some() && manager.rt_worker_enabled(role) {
-            unblock_sigxcpu_for_current_thread();
-        }
+        let rt_eligible = manager.rt_worker_enabled(role) && unblock_sigxcpu_for_current_thread();
         let mut operations = LinuxSchedulingOperations { manager };
         let snapshot = configure_worker_policy(
             role,
@@ -1584,11 +2142,54 @@ pub fn register_current_thread_role(role: SchedulingThreadRole) -> RoleRegistrat
         manager.record(snapshot);
         // Publish the TID only after FAIR configuration. Reactor promotion may
         // only see a worker whose own policy writes have finished.
-        if let Some(index) = rt_worker_index(role) {
-            RT_WORKER_TIDS[index].store(tid, Ordering::Release);
+        if rt_eligible {
+            rt_slot = register_rt_worker_slot(role, tid);
+            if rt_slot.is_none() {
+                eprintln!(
+                    "scheduling QoS: no watchdog slot for {} tid={tid}; remaining FAIR",
+                    role.as_str()
+                );
+            }
         }
     }
-    RoleRegistration { role, tid }
+    RoleRegistration { role, tid, rt_slot }
+}
+
+fn register_rt_worker_slot(role: SchedulingThreadRole, tid: i32) -> Option<usize> {
+    for index in rt_worker_range(role)? {
+        let Ok(_lifetime) = RT_WORKER_LIFETIME[index].try_lock() else {
+            continue;
+        };
+        if RT_WORKER_TIDS[index].load(Ordering::Acquire) != 0
+            || RT_WORKER_ACTIVE[index].load(Ordering::Acquire) != 0
+            || (RT_WORKER_OVERRUN[index].load(Ordering::Acquire)
+                && !RT_WORKER_OVERRUN_REPORTED[index].load(Ordering::Acquire))
+        {
+            continue;
+        }
+        let Ok(mut recovery) = RT_WORKER_RECOVERY[index].try_lock() else {
+            continue;
+        };
+        *recovery = RenderRtRecovery::new();
+        RT_WORKER_OVERRUN[index].store(false, Ordering::Relaxed);
+        RT_WORKER_OVERRUN_REPORTED[index].store(false, Ordering::Relaxed);
+        RT_WORKER_LOCKED_OUT[index].store(false, Ordering::Relaxed);
+        RT_WORKER_INHIBITED[index].store(false, Ordering::Relaxed);
+        RT_WORKER_RETRY_READY[index].store(false, Ordering::Relaxed);
+        RT_WORKER_RECOVERING[index].store(false, Ordering::Relaxed);
+        RT_WORKER_DEMOTION_COUNT[index].store(0, Ordering::Relaxed);
+        RENDER_RT_TELEMETRY[index].phase.store(0, Ordering::Relaxed);
+        RENDER_RT_TELEMETRY[index].frame.store(0, Ordering::Relaxed);
+        RENDER_RT_TELEMETRY[index]
+            .overrun_phase
+            .store(0, Ordering::Relaxed);
+        RENDER_RT_TELEMETRY[index]
+            .overrun_frame
+            .store(0, Ordering::Relaxed);
+        RT_WORKER_TIDS[index].store(tid, Ordering::Release);
+        return Some(index);
+    }
+    None
 }
 
 /// Create a classified helper. A realtime creator is temporarily normalized
@@ -1892,8 +2493,8 @@ pub fn diagnostic_snapshots() -> Vec<SchedulingDiagnosticSnapshot> {
         } else {
             snapshot.degradation_reason = Some("thread ended before diagnostic query".to_owned());
         }
-        if let Some(index) = rt_worker_index(snapshot.role) {
-            snapshot.demotion_count = RT_WORKER_DEMOTION_COUNT.load(Ordering::Relaxed);
+        if let Some(index) = rt_worker_index(snapshot.role, snapshot.tid) {
+            snapshot.demotion_count = RT_WORKER_DEMOTION_COUNT[index].load(Ordering::Relaxed);
             snapshot.rt_budget_overrun = RT_WORKER_OVERRUN[index].load(Ordering::Relaxed);
             if snapshot.rt_budget_overrun {
                 snapshot.degradation_reason =
@@ -1901,7 +2502,7 @@ pub fn diagnostic_snapshots() -> Vec<SchedulingDiagnosticSnapshot> {
             }
             // The live slot decides whether a worker is still requested as RR,
             // so a row written while the registry was busy cannot go stale.
-            let active = RT_WORKER_ACTIVE[index].load(Ordering::Relaxed) != 0;
+            let active = RT_WORKER_ACTIVE[index].load(Ordering::Relaxed) == snapshot.tid;
             let is_rr = matches!(
                 snapshot.requested_class,
                 SchedulingClass::RealtimeRoundRobin { .. }
@@ -2051,22 +2652,26 @@ impl QosManager {
     /// After delivering SIGXCPU the kernel raises the process-wide soft
     /// RLIMIT_RTTIME by one second. Once a worker overran, restore the guarded
     /// soft budget so the reactor and the remaining RR worker keep 100 ms.
-    fn rearm_rt_budget_after_worker_overrun(&self) {
-        if !self.budget_active.load(Ordering::Acquire) {
-            return;
+    fn rearm_rt_budget_after_worker_overrun(&self) -> bool {
+        if !self.budget_active.load(Ordering::Acquire) || RT_BUDGET_OVERRUN.load(Ordering::Acquire)
+        {
+            return false;
         }
         let Some(original_rt_limit) = self.original_rt_limit else {
-            return;
+            return false;
         };
         let Ok(guarded) = guarded_rt_limit(original_rt_limit, RT_BUDGET_US) else {
-            return;
+            return false;
         };
         if unsafe { libc::setrlimit(libc::RLIMIT_RTTIME, &guarded) } != 0 {
             eprintln!(
                 "scheduling QoS: cannot re-arm RLIMIT_RTTIME after worker overrun: {}",
                 io::Error::last_os_error()
             );
+            return false;
         }
+        matches!(get_rt_limit(), Ok(actual)
+            if actual.rlim_cur == guarded.rlim_cur && actual.rlim_max == guarded.rlim_max)
     }
 
     /// Returns true only for the call that retired an active budget.
@@ -2320,9 +2925,9 @@ fn claim_reactor_for_sigxcpu(
 
 /// Claim a worker whose RT budget overran. Like `claim_reactor_for_sigxcpu`, it
 /// publishes the sticky role overrun before clearing the target slot.
-fn claim_rt_worker_for_sigxcpu(
-    active: &[AtomicI32; 2],
-    overrun: &[AtomicBool; 2],
+fn claim_rt_worker_for_sigxcpu<const N: usize>(
+    active: &[AtomicI32; N],
+    overrun: &[AtomicBool; N],
     current_tid: i32,
 ) -> Option<usize> {
     if current_tid <= 0 {
@@ -2331,9 +2936,10 @@ fn claim_rt_worker_for_sigxcpu(
     let index = active
         .iter()
         .position(|slot| slot.load(Ordering::SeqCst) == current_tid)?;
-    overrun[index].store(true, Ordering::SeqCst);
-    active[index]
-        .compare_exchange(current_tid, 0, Ordering::SeqCst, Ordering::Relaxed)
+    // Publish failure before any demotion; the handler keeps the active
+    // watchdog slot until the kernel syscall succeeds.
+    overrun[index]
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
         .ok()
         .map(|_| index)
 }
@@ -2341,7 +2947,19 @@ fn claim_rt_worker_for_sigxcpu(
 extern "C" fn sigxcpu_demote(_signal: libc::c_int) {
     // SAFETY: SYS_gettid is a side-effect-free raw syscall, safe in a handler.
     let current_tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
-    if claim_rt_worker_for_sigxcpu(&RT_WORKER_ACTIVE, &RT_WORKER_OVERRUN, current_tid).is_some() {
+    if let Some(index) =
+        claim_rt_worker_for_sigxcpu(&RT_WORKER_ACTIVE, &RT_WORKER_OVERRUN, current_tid)
+    {
+        if index >= RT_SLOTS_PER_ROLE {
+            RENDER_RT_TELEMETRY[index].overrun_phase.store(
+                RENDER_RT_TELEMETRY[index].phase.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            RENDER_RT_TELEMETRY[index].overrun_frame.store(
+                RENDER_RT_TELEMETRY[index].frame.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+        }
         let parameter = libc::sched_param { sched_priority: 0 };
         // SAFETY: Same raw scheduler syscall as the reactor path, applied only
         // to the worker this handler just claimed.
@@ -2356,7 +2974,14 @@ extern "C" fn sigxcpu_demote(_signal: libc::c_int) {
         if result < 0 {
             unsafe { libc::_exit(128 + libc::SIGXCPU) };
         }
-        RT_WORKER_DEMOTION_COUNT.fetch_add(1, Ordering::Relaxed);
+        let _ = RT_WORKER_ACTIVE[index].compare_exchange(
+            current_tid,
+            0,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        );
+        RT_WORKER_DEMOTION_COUNT[index].fetch_add(1, Ordering::Relaxed);
+        RT_WORKER_PENDING.fetch_or(1u64 << index, Ordering::Release);
         return;
     }
     let Some(tid) = claim_reactor_for_sigxcpu(&ACTIVE_REACTOR_TID, &RT_BUDGET_OVERRUN) else {
@@ -3165,6 +3790,122 @@ mod tests {
     }
 
     #[test]
+    fn worker_promotion_cannot_verify_after_watchdog_claim_or_reactor_overrun() {
+        let rr = KernelSchedulingState {
+            policy: PolicyKind::RoundRobin,
+            priority: REACTOR_RR_PRIORITY,
+            nice: HIGH_PRIORITY_NICE,
+            reset_on_fork: true,
+        };
+        assert!(worker_rr_is_verified(rr, true, false, false));
+        assert!(!worker_rr_is_verified(rr, false, false, false));
+        assert!(!worker_rr_is_verified(rr, true, true, false));
+        assert!(!worker_rr_is_verified(rr, true, false, true));
+    }
+
+    #[test]
+    fn promotion_requires_open_budget_and_uninhibited_worker() {
+        assert!(worker_promotion_admitted(true, false, false));
+        assert!(!worker_promotion_admitted(false, false, false));
+        assert!(!worker_promotion_admitted(true, true, false));
+        assert!(!worker_promotion_admitted(true, false, true));
+    }
+
+    #[test]
+    fn render_telemetry_has_disjoint_cache_lines() {
+        assert_eq!(std::mem::align_of::<RenderRtTelemetry>(), 64);
+        assert_eq!(std::mem::size_of::<RenderRtTelemetry>() % 64, 0);
+    }
+
+    #[test]
+    fn kms_diagnostic_scope_blocks_promotion_until_exit() {
+        let index = register_rt_worker_slot(SchedulingThreadRole::KmsCommit, 800_101).unwrap();
+        let worker = KmsRtWorker {
+            index,
+            tid: 800_101,
+        };
+        {
+            let _scope = inhibit_kms_diagnostic_rt(Some(worker));
+            assert!(RT_WORKER_INHIBITED[index].load(Ordering::Acquire));
+            assert!(request_rt_worker_round_robin(index, worker.tid).is_err());
+        }
+        assert!(!RT_WORKER_INHIBITED[index].load(Ordering::Acquire));
+        RT_WORKER_TIDS[index].store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn independent_worker_slots_do_not_share_failures() {
+        let first = register_rt_worker_slot(SchedulingThreadRole::Render, 800_001).unwrap();
+        let second = register_rt_worker_slot(SchedulingThreadRole::Render, 800_002).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            rt_worker_index(SchedulingThreadRole::Render, 800_001),
+            Some(first)
+        );
+        RT_WORKER_OVERRUN[first].store(true, Ordering::Relaxed);
+        assert!(!RT_WORKER_OVERRUN[second].load(Ordering::Relaxed));
+        RT_WORKER_TIDS[first].store(0, Ordering::Release);
+        let third = register_rt_worker_slot(SchedulingThreadRole::Render, 800_003).unwrap();
+        assert_ne!(third, first, "unreported incident must survive worker exit");
+        RT_WORKER_OVERRUN_REPORTED[first].store(true, Ordering::Release);
+        let reused = register_rt_worker_slot(SchedulingThreadRole::Render, 800_004).unwrap();
+        assert_eq!(reused, first);
+        assert!(!RT_WORKER_OVERRUN[reused].load(Ordering::Relaxed));
+        RT_WORKER_TIDS[reused].store(0, Ordering::Release);
+        RT_WORKER_TIDS[second].store(0, Ordering::Release);
+        RT_WORKER_TIDS[third].store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn render_recovery_requires_cooldown_and_healthy_frames() {
+        let mut recovery = RenderRtRecovery::default();
+        recovery.overrun(0, true);
+        for _ in 0..RECOVERY_HEALTHY_FRAMES {
+            recovery.frame(0, Some(1_000_000), 2_000_000, true);
+        }
+        assert!(!recovery.can_retry(RECOVERY_BASE_NS - 1));
+        assert!(recovery.can_retry(RECOVERY_BASE_NS));
+        recovery.frame(RECOVERY_BASE_NS, Some(RECOVERY_CPU_NS + 1), 1, true);
+        assert!(!recovery.can_retry(RECOVERY_BASE_NS));
+        recovery.frame(RECOVERY_BASE_NS, None, 1, true);
+        assert_eq!(recovery.healthy_frames, 0);
+    }
+
+    #[test]
+    fn render_recovery_backs_off_and_locks_out_after_repeated_overruns() {
+        let mut recovery = RenderRtRecovery::default();
+        for strike in 1..=RECOVERY_MAX_RETRIES {
+            recovery.overrun(10, true);
+            assert_eq!(
+                recovery.retry_at_ns,
+                10 + (RECOVERY_BASE_NS << (strike - 1))
+            );
+            assert!(!recovery.locked_out);
+            recovery.recovered(recovery.retry_at_ns);
+        }
+        recovery.overrun(100, true);
+        assert!(recovery.locked_out);
+        assert!(!recovery.can_retry(u64::MAX));
+        let mut unsafe_budget = RenderRtRecovery::default();
+        unsafe_budget.overrun(0, false);
+        assert!(unsafe_budget.locked_out);
+    }
+
+    #[test]
+    fn render_recovery_forgives_strikes_after_sustained_healthy_rt() {
+        let mut recovery = RenderRtRecovery::default();
+        recovery.overrun(0, true);
+        recovery.recovered(RECOVERY_BASE_NS);
+        for _ in 0..RECOVERY_STABLE_FRAMES {
+            recovery.frame(RECOVERY_BASE_NS, Some(1), 1, false);
+        }
+        assert_eq!(recovery.strikes, 1);
+        recovery.frame(RECOVERY_BASE_NS + RECOVERY_STABLE_NS, Some(1), 1, false);
+        assert_eq!(recovery.strikes, 0);
+        assert!(!recovery.locked_out);
+    }
+
+    #[test]
     fn rt_worker_sigxcpu_claim_is_role_scoped_sticky_and_single_shot() {
         let active = [AtomicI32::new(801), AtomicI32::new(0)];
         let overrun = [AtomicBool::new(false), AtomicBool::new(false)];
@@ -3172,7 +3913,7 @@ mod tests {
         assert_eq!(claim_rt_worker_for_sigxcpu(&active, &overrun, 801), Some(0));
         assert!(overrun[0].load(Ordering::Acquire));
         assert!(!overrun[1].load(Ordering::Acquire));
-        assert_eq!(active[0].load(Ordering::Acquire), 0);
+        assert_eq!(active[0].load(Ordering::Acquire), 801);
         assert_eq!(claim_rt_worker_for_sigxcpu(&active, &overrun, 801), None);
 
         let active = [AtomicI32::new(0), AtomicI32::new(805)];
@@ -3180,7 +3921,7 @@ mod tests {
         assert_eq!(claim_rt_worker_for_sigxcpu(&active, &overrun, 805), Some(1));
         assert!(!overrun[0].load(Ordering::Acquire));
         assert!(overrun[1].load(Ordering::Acquire));
-        assert_eq!(active[1].load(Ordering::Acquire), 0);
+        assert_eq!(active[1].load(Ordering::Acquire), 805);
     }
 
     #[test]
@@ -3202,22 +3943,22 @@ mod tests {
 
     #[test]
     fn rt_worker_overrun_is_sticky_before_its_slot_is_cleared() {
+        let active = [AtomicI32::new(801)];
+        let overrun = [AtomicBool::new(false)];
+        assert_eq!(claim_rt_worker_for_sigxcpu(&active, &overrun, 801), Some(0));
+        assert!(overrun[0].load(Ordering::Acquire));
+        assert_eq!(active[0].load(Ordering::Acquire), 801);
         let source = include_str!("scheduling_qos.rs");
-        let claim = source
-            .split_once("fn claim_rt_worker_for_sigxcpu(")
-            .expect("worker claim helper exists")
-            .1
-            .split_once("extern \"C\" fn sigxcpu_demote")
-            .expect("worker claim helper precedes the handler")
-            .0;
-        let overrun = claim
-            .find("overrun[index].store(true")
-            .expect("worker overrun is published");
-        let slot_clear = claim
-            .find("active[index]")
-            .and_then(|start| claim[start..].find(".compare_exchange").map(|o| start + o))
-            .expect("worker slot is cleared atomically");
-        assert!(overrun < slot_clear);
+        let handler = source
+            .split_once(r#"extern "C" fn sigxcpu_demote"#)
+            .unwrap()
+            .1;
+        let demotion = handler.find("SYS_sched_setscheduler").unwrap();
+        let clear = handler
+            .find("RT_WORKER_ACTIVE[index].compare_exchange")
+            .unwrap();
+        let publish = handler.find("RT_WORKER_PENDING.fetch_or").unwrap();
+        assert!(demotion < clear && clear < publish);
     }
 
     #[test]

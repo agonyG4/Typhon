@@ -13,7 +13,7 @@ use std::{
     fmt, io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
@@ -30,6 +30,7 @@ use oblivion_one::cursor_theme::CompositorCursorImage;
 use oblivion_one::effects::{EffectRegistryGeneration, PreparedEffectRegistryReload};
 use oblivion_one::native::OutputEpochId;
 use oblivion_one::native::kms::DrmFormatModifierPair;
+use oblivion_one::native::scheduling_qos::{self, RenderRtPhase, RenderRtWorker};
 
 pub(crate) type AtomicRenderWorkerDiscovery =
     Vec<oblivion_one::render_backend::egl_gles::EglGlesDmabufFormat>;
@@ -427,6 +428,8 @@ pub(crate) struct AtomicRenderWorkerHandle {
     events: Receiver<AtomicRenderWorkerEvent>,
     event_fd: Arc<OwnedFd>,
     join: Option<JoinHandle<()>>,
+    rt_worker: Option<RenderRtWorker>,
+    rt_admission: Arc<Mutex<()>>,
     busy: bool,
     initialized: bool,
     fatal: Arc<AtomicBool>,
@@ -445,6 +448,8 @@ impl AtomicRenderWorkerHandle {
             events,
             event_fd: Arc::new(create_eventfd().expect("eventfd")),
             join: None,
+            rt_worker: None,
+            rt_admission: Arc::new(Mutex::new(())),
             busy: false,
             initialized: true,
             fatal: Arc::new(AtomicBool::new(false)),
@@ -469,10 +474,13 @@ impl AtomicRenderWorkerHandle {
         let (command_tx, command_rx) = mpsc::sync_channel(1);
         let (event_tx, event_rx) = mpsc::sync_channel(1);
         let (discovery_tx, discovery_rx) = mpsc::sync_channel(1);
+        let rt_admission = Arc::new(Mutex::new(()));
+        let worker_rt_admission = Arc::clone(&rt_admission);
         let join = oblivion_one::native::scheduling_qos::spawn_role_thread(
             "typhon-render",
             oblivion_one::native::scheduling_qos::SchedulingThreadRole::Render,
             move || {
+                let rt_worker = scheduling_qos::render_rt_worker(unsafe { libc::gettid() });
                 let boot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let device = gbm::Device::new(render_device_fd)?;
                     let bootstrap = AtomicRenderDomainBootstrap::new(device)?;
@@ -492,13 +500,15 @@ impl AtomicRenderWorkerHandle {
                         return;
                     }
                 };
-                if discovery_tx.send(Ok(formats)).is_err() {
+                if discovery_tx.send(Ok((formats, rt_worker))).is_err() {
                     return;
                 }
                 let panic_events = event_tx.clone();
                 let panic_fd = Arc::clone(&worker_event_fd);
                 let loop_result = super::render_worker_panic::catch_render_worker_loop(|| {
                     render_worker_loop(
+                        rt_worker,
+                        worker_rt_admission,
                         bootstrap,
                         command_rx,
                         event_tx,
@@ -522,7 +532,7 @@ impl AtomicRenderWorkerHandle {
                 }
             },
         )?;
-        let formats = discovery_rx
+        let (formats, rt_worker) = discovery_rx
             .recv()
             .map_err(|_| io::Error::other("render worker exited before EGL discovery"))?
             .map_err(io::Error::other)?;
@@ -532,6 +542,8 @@ impl AtomicRenderWorkerHandle {
                 events: event_rx,
                 event_fd,
                 join: Some(join),
+                rt_worker,
+                rt_admission,
                 busy: false,
                 initialized: false,
                 fatal,
@@ -603,6 +615,19 @@ impl AtomicRenderWorkerHandle {
         if !self.initialized || self.busy || self.fatal.load(Ordering::Acquire) {
             return Err(job);
         }
+        // Healthy RR frames need no admission lock. Only a promotion needs
+        // to exclude autonomous maintenance, and the reactor never waits.
+        let _admission = if self.rt_worker.is_some_and(RenderRtWorker::needs_promotion)
+            && !requires_fair_render_controls(&job.controls_before)
+        {
+            let admission = self.rt_admission.try_lock().ok();
+            if admission.is_some() {
+                scheduling_qos::prepare_render_frame_rt(self.rt_worker);
+            }
+            admission
+        } else {
+            None
+        };
         match self.commands.try_send(RenderWorkerCommand::Render(job)) {
             Ok(()) => {
                 self.busy = true;
@@ -1048,7 +1073,22 @@ impl Drop for AtomicRenderWorkerHandle {
     }
 }
 
+fn requires_fair_render_controls(controls: &[SequencedRenderControl]) -> bool {
+    controls.iter().any(|entry| {
+        matches!(
+            &entry.control,
+            AtomicRenderControl::PublishMaterialEffectGeneration(_)
+                | AtomicRenderControl::PublishEffectRegistryGeneration(_)
+                | AtomicRenderControl::SetCursorImage(_)
+                | AtomicRenderControl::RebindPoolGeneration(_)
+                | AtomicRenderControl::FinishRenderWork
+        )
+    })
+}
+
 fn render_worker_loop(
+    rt_worker: Option<RenderRtWorker>,
+    rt_admission: Arc<Mutex<()>>,
     bootstrap: AtomicRenderDomainBootstrap,
     commands: Receiver<RenderWorkerCommand>,
     events: SyncSender<AtomicRenderWorkerEvent>,
@@ -1061,6 +1101,7 @@ fn render_worker_loop(
     let mut candidate_domain: Option<(AtomicRenderCandidateIdentity, AtomicRenderDomain)> = None;
     let mut applied_control_epoch = 0u64;
     loop {
+        scheduling_qos::set_render_rt_phase(rt_worker, RenderRtPhase::Idle, 0);
         let deadline = scratch_maintenance::nearest_deadline(
             domain
                 .as_ref()
@@ -1072,51 +1113,101 @@ fn render_worker_loop(
         let command = match scratch_maintenance::wait_for_command(&commands, deadline) {
             scratch_maintenance::WaitOutcome::Command(command) => command,
             scratch_maintenance::WaitOutcome::Disconnected => break,
-            scratch_maintenance::WaitOutcome::Maintenance => match commands.try_recv() {
-                Ok(command) => command,
-                Err(TryRecvError::Disconnected) => break,
-                Err(TryRecvError::Empty) => {
-                    let now = Instant::now();
-                    let target = scratch_maintenance::due_target(
-                        domain
-                            .as_ref()
-                            .and_then(AtomicRenderDomain::next_scratch_maintenance_deadline),
-                        candidate_domain
-                            .as_ref()
-                            .and_then(|(_, domain)| domain.next_scratch_maintenance_deadline()),
-                        now,
-                    );
-                    let result = match target {
-                        Some(scratch_maintenance::MaintenanceTarget::Active) => domain
-                            .as_mut()
-                            .ok_or_else(|| io::Error::other("active render domain is unavailable"))
-                            .and_then(|domain| domain.maintain_effect_scratch(now)),
-                        Some(scratch_maintenance::MaintenanceTarget::Candidate) => candidate_domain
-                            .as_mut()
-                            .map(|(_, domain)| domain)
-                            .ok_or_else(|| {
-                                io::Error::other("candidate render domain is unavailable")
-                            })
-                            .and_then(|domain| domain.maintain_effect_scratch(now)),
-                        None => Ok(()),
-                    };
-                    if result.is_err() {
-                        fatal.store(true, Ordering::Release);
-                        let _ = publish_event(
-                            &events,
-                            &event_fd,
-                            AtomicRenderWorkerEvent::Fatal {
-                                job_id: None,
-                                gpu_execution_uncertain: true,
-                                reason: "scratch_maintenance_failed",
-                            },
+            scratch_maintenance::WaitOutcome::Maintenance => {
+                // Recheck the channel while holding the gate: a frame can
+                // arrive concurrently with the maintenance deadline.
+                let _admission = match rt_admission.try_lock() {
+                    Ok(guard) => Some(guard),
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                };
+                // The only other owner is the producer, which always attempts
+                // to send a frame before releasing the gate. Wait for that
+                // command (or disconnect), not a polling timeout.
+                let received = if _admission.is_some() {
+                    commands.try_recv()
+                } else {
+                    commands.recv().map_err(|_| TryRecvError::Disconnected)
+                };
+                match received {
+                    Ok(command) => command,
+                    Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => {
+                        scheduling_qos::set_render_rt_phase(
+                            rt_worker,
+                            RenderRtPhase::Maintenance,
+                            0,
                         );
-                        break;
+                        scheduling_qos::inhibit_render_worker_rt(rt_worker);
+                        let now = Instant::now();
+                        let target = scratch_maintenance::due_target(
+                            domain
+                                .as_ref()
+                                .and_then(AtomicRenderDomain::next_scratch_maintenance_deadline),
+                            candidate_domain
+                                .as_ref()
+                                .and_then(|(_, domain)| domain.next_scratch_maintenance_deadline()),
+                            now,
+                        );
+                        let result = match target {
+                            Some(scratch_maintenance::MaintenanceTarget::Active) => domain
+                                .as_mut()
+                                .ok_or_else(|| {
+                                    io::Error::other("active render domain is unavailable")
+                                })
+                                .and_then(|domain| domain.maintain_effect_scratch(now)),
+                            Some(scratch_maintenance::MaintenanceTarget::Candidate) => {
+                                candidate_domain
+                                    .as_mut()
+                                    .map(|(_, domain)| domain)
+                                    .ok_or_else(|| {
+                                        io::Error::other("candidate render domain is unavailable")
+                                    })
+                                    .and_then(|domain| domain.maintain_effect_scratch(now))
+                            }
+                            None => Ok(()),
+                        };
+                        if result.is_err() {
+                            fatal.store(true, Ordering::Release);
+                            let _ = publish_event(
+                                &events,
+                                &event_fd,
+                                AtomicRenderWorkerEvent::Fatal {
+                                    job_id: None,
+                                    gpu_execution_uncertain: true,
+                                    reason: "scratch_maintenance_failed",
+                                },
+                            );
+                            break;
+                        }
+                        continue;
                     }
-                    continue;
                 }
-            },
+            }
         };
+        let phase = match &command {
+            RenderWorkerCommand::Render(job) => {
+                scheduling_qos::set_render_rt_phase(
+                    rt_worker,
+                    RenderRtPhase::FrameControls,
+                    job.frame_id,
+                );
+                if requires_fair_render_controls(&job.controls_before) {
+                    Some(RenderRtPhase::FrameControls)
+                } else {
+                    None
+                }
+            }
+            RenderWorkerCommand::Capture(_) => Some(RenderRtPhase::Capture),
+            RenderWorkerCommand::ReloadEffects(_) => Some(RenderRtPhase::EffectReload),
+            _ => Some(RenderRtPhase::Lifecycle),
+        };
+        if let Some(phase) = phase {
+            if !matches!(phase, RenderRtPhase::FrameControls) {
+                scheduling_qos::set_render_rt_phase(rt_worker, phase, 0);
+            }
+            scheduling_qos::inhibit_render_worker_rt(rt_worker);
+        }
         match command {
             RenderWorkerCommand::Initialize { init, response } => {
                 let Some(bootstrap) = bootstrap.take() else {
@@ -1199,12 +1290,13 @@ fn render_worker_loop(
                         )?;
                         applied_control_epoch = control.epoch;
                     }
-                    let result = domain.render_to_slot(
+                    let result = domain.render_to_slot_with_rt(
                         target,
                         frame_id,
                         &mut frozen_frame,
                         &mut gpu_sampling_started,
                         Some(&mut phase_durations),
+                        rt_worker,
                     );
                     match &result {
                         Ok(AtomicSlotRenderOutcome::Rendered(_)) => {}
@@ -1212,6 +1304,8 @@ fn render_worker_loop(
                         | Ok(AtomicSlotRenderOutcome::LifecycleFallback { .. })
                         | Err(_) => {
                             if gpu_sampling_started {
+                                scheduling_qos::set_render_rt_phase(rt_worker, RenderRtPhase::FinishWork, frame_id);
+                                scheduling_qos::inhibit_render_worker_rt(rt_worker);
                                 domain.finish_render_work();
                             }
                         }
@@ -1219,6 +1313,7 @@ fn render_worker_loop(
                     let no_visual_release_fence = if need_no_visual_release_fence
                         && matches!(&result, Ok(AtomicSlotRenderOutcome::Skipped { .. }))
                     {
+                        scheduling_qos::set_render_rt_phase(rt_worker, RenderRtPhase::FenceExport, frame_id);
                         domain.create_render_fence().ok()
                     } else {
                         None
@@ -1265,6 +1360,18 @@ fn render_worker_loop(
                         reason: "panic_during_render",
                     },
                 };
+                if let AtomicRenderWorkerEvent::Rendered(completion) = &event
+                    && matches!(&completion.result, Ok(AtomicSlotRenderOutcome::Rendered(_)))
+                {
+                    // Observe scheduling before the next maintenance operation
+                    // can change it. No lock on the healthy steady-state path.
+                    scheduling_qos::observe_render_frame_health(
+                        rt_worker,
+                        completion.worker_thread_cpu_ns,
+                        completion.worker_wall_ns,
+                        completion.worker_finished_at_ns,
+                    );
+                }
                 fatal.store(
                     matches!(&event, AtomicRenderWorkerEvent::Fatal { .. }),
                     Ordering::Release,
@@ -1880,7 +1987,18 @@ pub(super) fn apply_render_control(
     domain: &mut AtomicRenderDomain,
     control: AtomicRenderControl,
 ) -> Result<(), io::Error> {
-    domain.activate_context()?;
+    // Presentation bookkeeping and cursor metadata do not touch GL.
+    // Keep the conservative binding for resource invalidation/release,
+    // effect generation changes, and driver operations.
+    if !matches!(
+        &control,
+        AtomicRenderControl::CommitPresented { .. }
+            | AtomicRenderControl::FrameSwapFailed
+            | AtomicRenderControl::SetCursorImage(_)
+            | AtomicRenderControl::RebindPoolGeneration(_)
+    ) {
+        domain.activate_context()?;
+    }
     match control {
         AtomicRenderControl::CommitPresented {
             frame,
@@ -2280,6 +2398,8 @@ mod tests {
             events,
             event_fd,
             join: None,
+            rt_worker: None,
+            rt_admission: Arc::new(Mutex::new(())),
             busy: false,
             initialized: true,
             fatal,
@@ -2316,6 +2436,8 @@ mod tests {
             events,
             event_fd,
             join: None,
+            rt_worker: None,
+            rt_admission: Arc::new(Mutex::new(())),
             busy: true,
             initialized: true,
             fatal: Arc::clone(&fatal),
@@ -2350,6 +2472,8 @@ mod tests {
             events,
             event_fd,
             join: None,
+            rt_worker: None,
+            rt_admission: Arc::new(Mutex::new(())),
             busy: true,
             initialized: true,
             fatal,
@@ -2383,6 +2507,8 @@ mod tests {
             events,
             event_fd,
             join: None,
+            rt_worker: None,
+            rt_admission: Arc::new(Mutex::new(())),
             busy: true,
             initialized: true,
             fatal,

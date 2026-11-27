@@ -6,6 +6,7 @@ pub(crate) use virtual_output::VirtualOutputRenderer;
 use gbm::AsRaw as _;
 use glow::HasContext;
 use khronos_egl as egl;
+use oblivion_one::native::scheduling_qos::{self, RenderRtPhase, RenderRtWorker};
 use oblivion_one::{
     cursor_theme::CompositorCursorImage,
     effects::{
@@ -37,6 +38,11 @@ use super::{
 
 const EGL_PLATFORM_GBM_KHR: egl::Enum = 0x31d7;
 const EGL_LINUX_DMA_BUF_EXT: egl::Enum = 0x3270;
+
+#[inline]
+fn ensure_context_binding(current: bool, bind: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    if current { Ok(()) } else { bind() }
+}
 
 /// Owns the native display object for the entire EGLDisplay lifetime.
 struct EglNativeDisplay {
@@ -337,6 +343,9 @@ impl AtomicRenderDomain {
             .map(GlesSceneRenderer::effect_scratch_residency_snapshot)
     }
 
+    /// All AtomicRenderDomain bindings are surfaceless. EGL's thread-local
+    /// current binding is authoritative even after candidate swaps or teardown.
+    /// Avoid re-entering eglMakeCurrent on the steady-state rendering path.
     pub(super) fn activate_context(&self) -> io::Result<()> {
         let native_display = self
             .native_display
@@ -345,10 +354,16 @@ impl AtomicRenderDomain {
         let context = self
             .egl_context
             .ok_or_else(|| io::Error::other("Atomic EGL context is unavailable"))?;
-        native_display
-            .egl
-            .make_current(native_display.display, None, None, Some(context))
-            .map_err(native_egl_io_error)
+        ensure_context_binding(
+            native_display.egl.get_current_context() == Some(context)
+                && native_display.egl.get_current_display() == Some(native_display.display),
+            || {
+                native_display
+                    .egl
+                    .make_current(native_display.display, None, None, Some(context))
+                    .map_err(native_egl_io_error)
+            },
+        )
     }
 
     pub(super) fn install_pool(
@@ -525,27 +540,43 @@ impl AtomicRenderDomain {
         frame_id: u64,
         frozen_frame: &mut FrozenNativeRenderFrame,
         gpu_sampling_started: &mut bool,
-        mut phase_durations: Option<&mut AtomicRenderPhaseDurations>,
+        phase_durations: Option<&mut AtomicRenderPhaseDurations>,
     ) -> io::Result<AtomicSlotRenderOutcome> {
+        self.render_to_slot_with_rt(
+            target,
+            frame_id,
+            frozen_frame,
+            gpu_sampling_started,
+            phase_durations,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_to_slot_with_rt(
+        &mut self,
+        target: RenderTargetRequest,
+        frame_id: u64,
+        frozen_frame: &mut FrozenNativeRenderFrame,
+        gpu_sampling_started: &mut bool,
+        mut phase_durations: Option<&mut AtomicRenderPhaseDurations>,
+        rt_worker: Option<RenderRtWorker>,
+    ) -> io::Result<AtomicSlotRenderOutcome> {
+        scheduling_qos::set_render_rt_phase(rt_worker, RenderRtPhase::ContextActivation, frame_id);
         let context_activation_started =
             phase_durations.as_ref().map(|_| std::time::Instant::now());
         let native_display = self
             .native_display
             .as_ref()
             .ok_or_else(|| io::Error::other("Atomic EGL display is unavailable"))?;
-        let context = self
-            .egl_context
-            .ok_or_else(|| io::Error::other("Atomic EGL context is unavailable"))?;
-        native_display
-            .egl
-            .make_current(native_display.display, None, None, Some(context))
-            .map_err(native_egl_io_error)?;
+        self.activate_context()?;
         if let (Some(durations), Some(started)) =
             (phase_durations.as_deref_mut(), context_activation_started)
         {
             durations.egl_context_activation_ns = elapsed_nanos(started);
         }
 
+        scheduling_qos::set_render_rt_phase(rt_worker, RenderRtPhase::TargetPreparation, frame_id);
         let target_preparation_started =
             phase_durations.as_ref().map(|_| std::time::Instant::now());
         let (framebuffer, sampleable_texture) = self
@@ -564,6 +595,7 @@ impl AtomicRenderDomain {
                 .saturating_add(elapsed_nanos(started));
         }
 
+        scheduling_qos::set_render_rt_phase(rt_worker, RenderRtPhase::SceneDraw, frame_id);
         let started = std::time::Instant::now();
         *gpu_sampling_started = true;
         let scene_drawing_started = phase_durations.as_ref().map(|_| std::time::Instant::now());
@@ -602,6 +634,11 @@ impl AtomicRenderDomain {
                 if !screencopy_targets.is_empty()
                     && let (Some(gl), Some(scene)) = (self.gl.as_ref(), self.scene.as_mut())
                 {
+                    scheduling_qos::set_render_rt_phase(
+                        rt_worker,
+                        RenderRtPhase::Screencopy,
+                        frame_id,
+                    );
                     // The cursor goes into the copies only; the output keeps
                     // showing it wherever it already is.
                     self.screencopy_destinations.blit_targets(
@@ -628,6 +665,11 @@ impl AtomicRenderDomain {
                     .as_mut()
                     .expect("live Atomic render domain owns its scene renderer")
                     .trace_render_fence_export_begin();
+                scheduling_qos::set_render_rt_phase(
+                    rt_worker,
+                    RenderRtPhase::FenceExport,
+                    frame_id,
+                );
                 let fence_started = phase_durations.as_ref().map(|_| std::time::Instant::now());
                 let fence_result = self.create_render_fence();
                 if let (Some(durations), Some(started)) =
@@ -685,13 +727,7 @@ impl AtomicRenderDomain {
             .native_display
             .as_ref()
             .ok_or_else(|| io::Error::other("Atomic EGL display is unavailable"))?;
-        let context = self
-            .egl_context
-            .ok_or_else(|| io::Error::other("Atomic EGL context is unavailable"))?;
-        native_display
-            .egl
-            .make_current(native_display.display, None, None, Some(context))
-            .map_err(native_egl_io_error)?;
+        self.activate_context()?;
         let include_cursor = frozen_frame.capture_cursor();
         let request = frozen_frame
             .draw_request(None)
@@ -1075,6 +1111,27 @@ mod tests {
         AtomicRenderDomainBootstrapPayload, teardown_render_slot_resources,
         terminate_before_release_native_device,
     };
+
+    #[test]
+    fn context_binding_skips_redundant_calls_and_preserves_errors() {
+        use super::ensure_context_binding;
+        let mut binds = 0;
+        ensure_context_binding(true, || {
+            binds += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(binds, 0);
+        ensure_context_binding(false, || {
+            binds += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(binds, 1);
+        assert!(
+            ensure_context_binding(false, || Err(std::io::Error::other("context lost"))).is_err()
+        );
+    }
 
     #[test]
     fn render_domain_worker_bootstrap_payload_is_send() {
