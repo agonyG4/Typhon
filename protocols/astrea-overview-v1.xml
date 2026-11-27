@@ -48,6 +48,7 @@
       <entry name="active" value="1" summary="the workspace the overview was opened from"/>
       <entry name="highlighted" value="2" summary="under the pointer or the drop target"/>
       <entry name="new" value="4" summary="an empty workspace offered as a new desktop"/>
+      <entry name="fullscreen" value="8" summary="a Space holding one fullscreen window; name is its identifier"/>
     </enum>
 
     <enum name="style">
@@ -143,7 +144,9 @@
         The rectangle is the expanded thumbnail; label it below. workspace is
         the Typhon workspace number (ext-workspace id typhon.workspace.N).
         name is the user's name for the desktop, empty for the default; a card
-        being dragged moves with the pointer.
+        being dragged moves with the pointer. For a fullscreen Space, name is
+        the astrea_toplevel_v1 identifier of its window instead, so the shell
+        can label the card with the app's name.
       </description>
       <arg name="workspace" type="uint"/>
       <arg name="name" type="string"/>

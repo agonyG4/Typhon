@@ -54,29 +54,20 @@ impl CompositorState {
         if self.fullscreen_workspace_origin(origin).is_some() {
             return;
         }
-        let occupied = self
-            .desktop_windows
-            .values()
-            .filter_map(|window| window.management?.regular_workspace())
-            .collect::<HashSet<_>>();
         let output = self.workspace_manager.workspace_output(origin);
-        let dedicated = self
-            .workspace_manager
-            .workspaces()
-            .filter(|&workspace| {
-                workspace != origin
-                    && !self.workspace_manager.is_visible(workspace)
-                    && !occupied.contains(&workspace)
-                    && !self.workspace_is_kept(workspace)
-                    && self.fullscreen_workspace_origin(workspace).is_none()
-            })
-            .min_by_key(|&workspace| {
+        let dedicated = self.open_workspace_after(origin).or_else(|| {
+            let occupied = self.occupied_workspaces();
+            self.workspace_manager
+                .workspaces()
+                .filter(|&workspace| workspace != origin && self.workspace_is_free(workspace, &occupied))
+                .min_by_key(|&workspace| {
                 (
                     self.workspace_manager.workspace_output(workspace) != output,
                     workspace < origin,
                     workspace,
                 )
-            });
+            })
+        });
         let Some(dedicated) = dedicated else {
             return;
         };
@@ -142,8 +133,100 @@ impl CompositorState {
         if let Some(output) = space.borrowed_from {
             self.workspace_manager
                 .assign_hidden_workspace(space.dedicated, output);
+        } else {
+            self.close_workspace_gap(space.dedicated);
         }
         self.publish_workspace_state();
+    }
+
+    fn occupied_workspaces(&self) -> HashSet<WorkspaceId> {
+        self.desktop_windows
+            .values()
+            .filter_map(|window| window.management?.regular_workspace())
+            .collect()
+    }
+
+    /// Hidden, empty and not held by the Spaces bar or a fullscreen window.
+    fn workspace_is_free(&self, workspace: WorkspaceId, occupied: &HashSet<WorkspaceId>) -> bool {
+        !self.workspace_manager.is_visible(workspace)
+            && !occupied.contains(&workspace)
+            && !self.workspace_is_kept(workspace)
+            && self.fullscreen_workspace_origin(workspace).is_none()
+    }
+
+    /// The desktops of `origin`'s output that follow it, up to the first one
+    /// that is free or belongs to another output.
+    fn workspace_run_after(
+        &self,
+        origin: WorkspaceId,
+        occupied: &HashSet<WorkspaceId>,
+    ) -> (Vec<WorkspaceId>, Option<WorkspaceId>) {
+        let output = self.workspace_manager.workspace_output(origin);
+        let mut following = self
+            .workspace_manager
+            .workspaces()
+            .filter(|&workspace| workspace > origin)
+            .collect::<Vec<_>>();
+        following.sort_unstable();
+        let mut run = Vec::new();
+        for workspace in following {
+            if self.workspace_manager.workspace_output(workspace) != output {
+                return (run, None);
+            }
+            if self.workspace_is_free(workspace, occupied) {
+                return (run, Some(workspace));
+            }
+            run.push(workspace);
+        }
+        (run, None)
+    }
+
+    /// macOS opens a fullscreen Space right after the desktop it came from:
+    /// the desktops after `origin` move up by one to the next free number and
+    /// the one after `origin` is returned, free.
+    fn open_workspace_after(&mut self, origin: WorkspaceId) -> Option<WorkspaceId> {
+        let occupied = self.occupied_workspaces();
+        let (run, free) = self.workspace_run_after(origin, &occupied);
+        let free = free?;
+        // Only the shown desktop can follow its contents to a new number.
+        if run
+            .iter()
+            .any(|&workspace| self.workspace_manager.is_visible(workspace))
+        {
+            return None;
+        }
+        let chain = run.iter().copied().chain([free]).collect::<Vec<_>>();
+        let destination = chain
+            .iter()
+            .zip(&chain[1..])
+            .map(|(&source, &target)| (source, target))
+            .collect::<HashMap<_, _>>();
+        self.relocate_workspace_contents(&destination);
+        Some(chain[0])
+    }
+
+    /// The Space closes like on macOS: the desktops after `dedicated` move
+    /// back down by one, so they keep the numbers they had before it opened.
+    fn close_workspace_gap(&mut self, dedicated: WorkspaceId) {
+        let occupied = self.occupied_workspaces();
+        if !self.workspace_is_free(dedicated, &occupied) {
+            return;
+        }
+        let (run, _) = self.workspace_run_after(dedicated, &occupied);
+        let active = self.active_workspace();
+        let visible_elsewhere = |workspace: &WorkspaceId| {
+            *workspace != active && self.workspace_manager.is_visible(*workspace)
+        };
+        if run.is_empty() || run.iter().any(visible_elsewhere) {
+            return;
+        }
+        let chain = [dedicated].into_iter().chain(run).collect::<Vec<_>>();
+        let destination = chain[1..]
+            .iter()
+            .zip(&chain)
+            .map(|(&source, &target)| (source, target))
+            .collect::<HashMap<_, _>>();
+        self.relocate_workspace_contents(&destination);
     }
 
     fn activate_fullscreen_workspace(&mut self, workspace: WorkspaceId) {

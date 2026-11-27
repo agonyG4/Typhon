@@ -737,9 +737,10 @@ impl CompositorState {
 
     /// Names a desktop; an empty name restores the default one.
     pub(in crate::compositor) fn rename_workspace(&mut self, workspace: u32, name: &str) -> bool {
-        let Some(workspace) = WorkspaceId::new(workspace)
-            .filter(|workspace| self.workspace_manager.contains(*workspace))
-        else {
+        let Some(workspace) = WorkspaceId::new(workspace).filter(|workspace| {
+            self.workspace_manager.contains(*workspace)
+                && self.fullscreen_workspace_origin(*workspace).is_none()
+        }) else {
             return false;
         };
         let name = name
@@ -790,12 +791,21 @@ impl CompositorState {
             .filter(|(source, target)| source != target)
             .map(|(source, target)| (*source, *target))
             .collect::<HashMap<_, _>>();
-        if self.fullscreen_workspaces.values().any(|space| {
-            destination.contains_key(&space.origin) || destination.contains_key(&space.dedicated)
-        }) {
-            return false;
-        }
+        self.relocate_workspace_contents(&destination);
+        self.refresh_workspace_overview_spaces();
+        true
+    }
 
+    /// Moves what each desktop in `destination` holds to its target: windows,
+    /// names, kept state and fullscreen Spaces. The shown desktop keeps being
+    /// the shown one under its new number.
+    pub(in crate::compositor) fn relocate_workspace_contents(
+        &mut self,
+        destination: &HashMap<WorkspaceId, WorkspaceId>,
+    ) {
+        if destination.is_empty() {
+            return;
+        }
         let desired = self
             .desktop_windows
             .iter()
@@ -810,7 +820,7 @@ impl CompositorState {
         }
         let mut names = HashMap::default();
         let mut kept = Vec::new();
-        for (source, target) in &destination {
+        for (source, target) in destination {
             if let Some(name) = self.workspace_names.remove(source) {
                 names.insert(*target, name);
             }
@@ -820,28 +830,35 @@ impl CompositorState {
         }
         self.workspace_names.extend(names);
         self.kept_workspaces.extend(kept);
+        for space in self.fullscreen_workspaces.values_mut() {
+            if let Some(target) = destination.get(&space.origin) {
+                space.origin = *target;
+            }
+            if let Some(target) = destination.get(&space.dedicated) {
+                space.dedicated = *target;
+            }
+        }
 
         // The shown desktop keeps being the shown one wherever it moved.
         let shown = self
             .workspace_overview
             .as_ref()
-            .map(|overview| overview.workspace);
-        if let Some(shown) = shown
-            && let Some(target) = destination.get(&shown).copied()
-            && let Some(mut overview) = self.workspace_overview.take()
-        {
+            .map_or_else(|| self.active_workspace(), |overview| overview.workspace);
+        if let Some(target) = destination.get(&shown).copied() {
+            // Taken out so the switch is not routed through the overview.
+            let overview = self.workspace_overview.take();
             let kept = self.kept_workspaces.clone();
             let names = self.workspace_names.clone();
             self.activate_workspace(target);
             self.kept_workspaces = kept;
             self.workspace_names = names;
             self.workspace_presentation.clear();
-            overview.workspace = target;
-            self.workspace_overview = Some(overview);
+            if let Some(mut overview) = overview {
+                overview.workspace = target;
+                self.workspace_overview = Some(overview);
+            }
         }
         self.queue_workspace_publication_commands();
-        self.refresh_workspace_overview_spaces();
-        true
     }
 
     fn workspace_overview_geometry(&self, overview: &WorkspaceOverview) -> OverviewGeometry {
@@ -1891,13 +1908,27 @@ impl CompositorState {
             if space.new {
                 flags |= astrea_overview_v1::SpaceFlags::New;
             }
+            // A fullscreen Space is labelled with its app, like on macOS.
+            let fullscreen_window = self
+                .fullscreen_workspaces
+                .iter()
+                .find(|(_, fullscreen)| fullscreen.dedicated == space.workspace)
+                .map(|(window_id, _)| *window_id);
+            if fullscreen_window.is_some() {
+                flags |= astrea_overview_v1::SpaceFlags::Fullscreen;
+            }
             let (x, y, width, height) =
                 local(self.overview_card_rect(overview, &geometry, index, now));
             observer.space(
                 space.workspace.get(),
-                self.workspace_name(space.workspace)
-                    .unwrap_or_default()
-                    .to_string(),
+                fullscreen_window.map_or_else(
+                    || {
+                        self.workspace_name(space.workspace)
+                            .unwrap_or_default()
+                            .to_string()
+                    },
+                    |window_id| window_id.get().to_string(),
+                ),
                 x,
                 y,
                 width,
@@ -2736,6 +2767,46 @@ mod tests {
         assert!(!state.workspace_is_kept(workspace(2)));
         assert!(state.toggle_workspace_overview(false));
         assert_eq!(listed(&state), [(1, false), (2, true)]);
+    }
+
+    #[test]
+    fn fullscreen_space_opens_after_its_desktop_and_closes_back() {
+        let mut state = overview_fixture();
+        let first = state.window_id_for_surface(301).unwrap();
+        let second = state.window_id_for_surface(302).unwrap();
+        assert!(state.move_window_family_to_workspace(second, workspace(2)));
+        assert!(state.rename_workspace(2, "Music"));
+        let location = |state: &CompositorState, root: u32| {
+            state.regular_workspace_for_presentation_owner(root)
+        };
+
+        // Like macOS, the Space goes right after desktop 1 and the desktops
+        // after it move up by one with their names.
+        state.enter_fullscreen_workspace(first);
+        assert_eq!(location(&state, 301), Some(workspace(2)));
+        assert_eq!(location(&state, 302), Some(workspace(3)));
+        assert_eq!(state.workspace_name(workspace(3)), Some("Music"));
+        assert_eq!(state.workspace_name(workspace(2)), None);
+        assert_eq!(state.active_workspace(), workspace(2));
+        assert_eq!(state.fullscreen_workspace_origin(workspace(2)), Some(workspace(1)));
+        assert!(!state.rename_workspace(2, "Movie"), "a fullscreen Space is not renamed");
+
+        // Leaving it closes the gap: the desktops get their numbers back.
+        state.leave_fullscreen_workspace(first);
+        assert_eq!(location(&state, 301), Some(workspace(1)));
+        assert_eq!(location(&state, 302), Some(workspace(2)));
+        assert_eq!(state.workspace_name(workspace(2)), Some("Music"));
+        assert_eq!(state.active_workspace(), workspace(1));
+        assert!(state.fullscreen_workspaces.is_empty());
+
+        // A Space closing in the background keeps the shown desktop shown.
+        state.enter_fullscreen_workspace(first);
+        state.activate_workspace(workspace(3));
+        state.leave_fullscreen_workspace(first);
+        assert_eq!(location(&state, 301), Some(workspace(1)));
+        assert_eq!(location(&state, 302), Some(workspace(2)));
+        assert_eq!(state.active_workspace(), workspace(2));
+        assert_eq!(state.workspace_name(workspace(2)), Some("Music"));
     }
 
     #[test]
