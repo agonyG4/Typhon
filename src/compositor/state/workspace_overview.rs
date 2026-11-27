@@ -32,6 +32,8 @@ const KEY_RIGHT: u32 = 106;
 const KEY_DOWN: u32 = 108;
 
 const DRAG_THRESHOLD: f64 = 6.0;
+/// How much bigger a desktop card grows while it is held, picked up.
+const CARD_LIFT_SCALE: f64 = 0.08;
 /// Height of the collapsed Spaces bar, which shows only desktop names.
 const BAR_COLLAPSED_HEIGHT: f64 = 44.0;
 const BAR_TOP_PADDING: f64 = 14.0;
@@ -212,6 +214,10 @@ pub(in crate::compositor) struct WorkspaceOverview {
     mode_transition: Option<OverviewModeTransition>,
     exit: Option<OverviewExit>,
     pressed: Option<(OverviewTarget, (f64, f64))>,
+    /// The desktop card held under the pointer grows (1) and settles back (0)
+    /// when let go.
+    lift: OverviewMotion,
+    lifted: Option<WorkspaceId>,
     highlight: Option<OverviewTarget>,
     /// One more frame is due after the tracks settle.
     settle_frame_pending: bool,
@@ -492,10 +498,11 @@ impl CompositorState {
             mode_transition: None,
             exit: None,
             pressed: None,
+            lift: OverviewMotion::at_rest(0.0, now),
+            lifted: None,
             highlight: None,
             settle_frame_pending: true,
         });
-        self.prune_workspace_names();
         self.clear_pointer_focus();
         self.workspace_overview_changed();
         true
@@ -612,7 +619,11 @@ impl CompositorState {
             .slots
             .iter()
             .all(|slot| slot.slot_sample(curve, now).2);
-        if !slots_settled {
+        let lift_settled = overview.lift.sample(curve, now).2;
+        if lift_settled && overview.lift.target == 0.0 {
+            overview.lifted = None;
+        }
+        if !slots_settled || !lift_settled {
             // The shell draws the cards where Typhon draws their windows.
             overview.settle_frame_pending = true;
             self.publish_workspace_overview();
@@ -689,7 +700,8 @@ impl CompositorState {
             .collect()
     }
 
-    /// A desktop the user left empty goes away, with its name.
+    /// A desktop the user left empty goes away, unless it has a name: like a
+    /// macOS desktop, a named one stays until its name is cleared.
     pub(in crate::compositor) fn note_workspace_left(&mut self, workspace: WorkspaceId) {
         if self.occupied_regular_workspaces().contains(&workspace)
             || self
@@ -699,28 +711,44 @@ impl CompositorState {
         {
             return;
         }
-        let kept = self.kept_workspaces.remove(&workspace);
-        let named = self.workspace_names.remove(&workspace).is_some();
-        if kept || named {
+        if self.kept_workspaces.remove(&workspace) {
             self.queue_workspace_publication_commands();
         }
     }
 
-    /// Forgets names of desktops that are no longer listed anywhere.
-    fn prune_workspace_names(&mut self) {
-        if self.workspace_names.is_empty() {
-            return;
+    /// Restores the desktop names saved by an earlier session.
+    pub(in crate::compositor) fn load_persisted_workspace_names(&mut self) {
+        self.workspace_names = crate::workspace_names::WorkspaceNamesDocument::load()
+            .into_iter()
+            .filter_map(|(number, name)| {
+                WorkspaceId::new(number)
+                    .filter(|workspace| self.workspace_manager.contains(*workspace))
+                    .map(|workspace| (workspace, name))
+            })
+            .collect();
+        if !self.workspace_names.is_empty() {
+            self.queue_workspace_publication_commands();
         }
-        let occupied = self.occupied_regular_workspaces();
-        let visible = self.workspace_manager.visible_workspaces();
-        let kept = &self.kept_workspaces;
-        let fullscreen = &self.fullscreen_workspaces;
-        self.workspace_names.retain(|id, _| {
-            occupied.contains(id)
-                || kept.contains(id)
-                || visible.contains(*id)
-                || fullscreen.values().any(|space| space.origin == *id)
-        });
+    }
+
+    /// Saved by desktop number, not counting open fullscreen Spaces, so the
+    /// names land on the same desktops in a session that has none.
+    fn save_workspace_names(&self) {
+        let names = self
+            .workspace_names
+            .iter()
+            .map(|(workspace, name)| {
+                let spaces_before = self
+                    .fullscreen_workspaces
+                    .values()
+                    .filter(|space| space.dedicated < *workspace)
+                    .count() as u32;
+                (workspace.get() - spaces_before, name.clone())
+            })
+            .collect();
+        if let Err(error) = crate::workspace_names::WorkspaceNamesDocument::save(names) {
+            eprintln!("typhon: desktop names not saved: {error}");
+        }
     }
 
     pub(in crate::compositor) fn workspace_name(&self, workspace: WorkspaceId) -> Option<&str> {
@@ -729,6 +757,7 @@ impl CompositorState {
 
     pub(in crate::compositor) fn workspace_is_kept(&self, workspace: WorkspaceId) -> bool {
         self.kept_workspaces.contains(&workspace)
+            || self.workspace_names.contains_key(&workspace)
             || self
                 .fullscreen_workspaces
                 .values()
@@ -750,11 +779,17 @@ impl CompositorState {
             .take(WORKSPACE_NAME_MAX_CHARS)
             .collect::<String>();
         let changed = if name.is_empty() {
-            self.workspace_names.remove(&workspace).is_some()
+            // Back to an ordinary desktop: it goes once left empty.
+            let removed = self.workspace_names.remove(&workspace).is_some();
+            if removed {
+                self.kept_workspaces.insert(workspace);
+            }
+            removed
         } else {
             self.workspace_names.insert(workspace, name.clone()) != Some(name)
         };
         if changed {
+            self.save_workspace_names();
             self.queue_workspace_publication_commands();
             self.publish_workspace_overview();
         }
@@ -828,8 +863,12 @@ impl CompositorState {
                 kept.push(*target);
             }
         }
+        let renamed = !names.is_empty();
         self.workspace_names.extend(names);
         self.kept_workspaces.extend(kept);
+        if renamed {
+            self.save_workspace_names();
+        }
         for space in self.fullscreen_workspaces.values_mut() {
             if let Some(target) = destination.get(&space.origin) {
                 space.origin = *target;
@@ -1425,7 +1464,7 @@ impl CompositorState {
         at: AnimationTime,
     ) -> PresentationRect {
         let card = geometry.card(index);
-        match self.workspace_overview_card_drag() {
+        let rect = match self.workspace_overview_card_drag() {
             Some((workspace, dx))
                 if overview.spaces.get(index).map(|space| space.workspace) == Some(workspace) =>
             {
@@ -1439,7 +1478,22 @@ impl CompositorState {
                 }
                 _ => card,
             },
+        };
+        // A held card is picked up: it grows about its centre.
+        if overview.lifted.is_none()
+            || overview.spaces.get(index).map(|space| space.workspace) != overview.lifted
+        {
+            return rect;
         }
+        let scale = 1.0 + CARD_LIFT_SCALE * overview.lift.value(overview.curve, at);
+        let (width, height) = (rect.width() * scale, rect.height() * scale);
+        PresentationRect::new(
+            rect.x() - (width - rect.width()) / 2.0,
+            rect.y() - (height - rect.height()) / 2.0,
+            width,
+            height,
+        )
+        .unwrap_or(rect)
     }
 
     /// Where a dragged card would land: the desktop, its drop position among
@@ -1693,7 +1747,25 @@ impl CompositorState {
         };
         if pressed {
             overview.pressed = Some((target, pointer));
+            // Holding a desktop card picks it up.
+            if let OverviewTarget::Workspace(workspace) = target
+                && !overview
+                    .spaces
+                    .iter()
+                    .any(|space| space.workspace == workspace && space.new)
+            {
+                let (curve, now) = (overview.curve, Self::workspace_overview_now());
+                overview.lifted = Some(workspace);
+                overview.lift.retarget(1.0, curve, now);
+                overview.settle_frame_pending = true;
+                self.workspace_overview_changed();
+            }
             return true;
+        }
+        let (curve, now) = (overview.curve, Self::workspace_overview_now());
+        let lowered = overview.lift.retarget(0.0, curve, now);
+        if lowered {
+            overview.settle_frame_pending = true;
         }
         match (overview.pressed.take(), target) {
             (Some((OverviewTarget::Window(root), _)), OverviewTarget::Workspace(workspace))
@@ -1719,6 +1791,8 @@ impl CompositorState {
                         *dropped = OverviewMotion::at_rest(slot, now);
                         dropped.slot_retarget(index as f64, curve, now);
                     }
+                    // The card settles back down under its new number.
+                    overview.lifted = overview.spaces.get(index).map(|space| space.workspace);
                     overview.settle_frame_pending = true;
                 }
                 self.workspace_overview_changed();
@@ -1750,6 +1824,9 @@ impl CompositorState {
         if dragged {
             self.workspace_overview_pointer_moved();
             self.advance_render_generation(RenderGenerationCause::WorkspaceOverview);
+        }
+        if lowered {
+            self.workspace_overview_changed();
         }
         true
     }
@@ -2767,6 +2844,71 @@ mod tests {
         assert!(!state.workspace_is_kept(workspace(2)));
         assert!(state.toggle_workspace_overview(false));
         assert_eq!(listed(&state), [(1, false), (2, true)]);
+    }
+
+    #[test]
+    fn named_desktop_stays_while_empty_until_its_name_is_cleared() {
+        let mut state = overview_fixture();
+        assert!(state.toggle_workspace_overview(false));
+        finish_animation(&mut state);
+        let plus = center(card(&state, 1));
+        click(&mut state, plus);
+        assert!(state.rename_workspace(2, "Music"));
+        assert!(state.close_workspace_overview());
+
+        // Entering the named desktop and leaving it empty keeps it.
+        state.activate_workspace(workspace(2));
+        state.workspace_presentation.clear();
+        state.activate_workspace(workspace(1));
+        state.workspace_presentation.clear();
+        assert!(state.workspace_is_kept(workspace(2)));
+        assert_eq!(state.workspace_name(workspace(2)), Some("Music"));
+        assert!(state.toggle_workspace_overview(false));
+        assert_eq!(listed(&state), [(1, false), (2, false), (3, true)]);
+        assert!(state.close_workspace_overview());
+
+        // Without its name it is an ordinary desktop again.
+        assert!(state.rename_workspace(2, ""));
+        state.activate_workspace(workspace(2));
+        state.workspace_presentation.clear();
+        state.activate_workspace(workspace(1));
+        state.workspace_presentation.clear();
+        assert!(!state.workspace_is_kept(workspace(2)));
+    }
+
+    #[test]
+    fn holding_a_desktop_card_lifts_it_and_letting_go_settles_it() {
+        let mut state = overview_fixture();
+        assert!(state.toggle_workspace_overview(false));
+        finish_animation(&mut state);
+        let plus = center(card(&state, 1));
+        click(&mut state, plus);
+        let rest = card(&state, 0);
+        let drawn = |state: &CompositorState| {
+            let overview = state.workspace_overview.as_ref().unwrap();
+            let geometry = state.workspace_overview_geometry(overview);
+            state.overview_card_rect(
+                overview,
+                &geometry,
+                0,
+                AnimationTime::from_nanos(u64::MAX / 2),
+            )
+        };
+
+        let (x, y) = center(rest);
+        state.send_pointer_motion(x, y);
+        state.send_pointer_button(LEFT_BUTTON, true);
+        let held = drawn(&state);
+        assert!(held.width() > rest.width() && held.height() > rest.height());
+        assert!(
+            (held.x() + held.width() / 2.0 - x).abs() < 0.5,
+            "grows about its centre"
+        );
+
+        state.send_pointer_button(LEFT_BUTTON, false);
+        let overview = state.workspace_overview.as_ref().unwrap();
+        assert_eq!(overview.lift.target, 0.0);
+        assert!((drawn(&state).width() - rest.width()).abs() < 0.5);
     }
 
     #[test]

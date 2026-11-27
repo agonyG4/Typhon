@@ -629,6 +629,7 @@ impl OwnCompositorServer {
             );
         }
         state.window_corner_radius = crate::window_corners::WindowCornerConfig::load().radius;
+        state.load_persisted_workspace_names();
         state.load_persisted_decoration_theme();
         state.set_gpu_protocol_capabilities(gpu_capabilities.clone());
         let verifier: AstreaShellCapabilityVerifier = astrea_shell_capability.verifier();
