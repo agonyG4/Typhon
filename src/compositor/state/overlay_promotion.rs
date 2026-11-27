@@ -4,12 +4,12 @@
 
 use super::*;
 use crate::compositor::direct_scanout::direct_scanout_viewport_compatibility;
-use crate::effects::EffectRect;
-use crate::render_backend::buffer::{DrmFormat, SurfaceBufferSource};
 use crate::compositor::overlay_promotion::{
     OverlayPromotionCandidate, OverlayPromotionRejection, opaque_region_covers,
     rounded_window_interior, select_overlay_promotion_surface,
 };
+use crate::effects::EffectRect;
+use crate::render_backend::buffer::{DrmFormat, SurfaceBufferSource};
 
 impl CompositorState {
     /// The window, if any, whose client buffer can go on an overlay plane for
@@ -50,19 +50,11 @@ impl CompositorState {
             return Err(Reject::InputPopupVisible);
         }
         let scene = self.canonical_presentation_scene();
-        if !scene
-            .fullscreen_plan
-            .composition_underlay_roots
-            .is_empty()
-        {
+        if !scene.fullscreen_plan.composition_underlay_roots.is_empty() {
             return Err(Reject::FullscreenUnderlay);
         }
         let surfaces = scene.surfaces.as_ref();
-        let render_targets = crate::compositor::render::surface_render_space_targets(
-            surfaces,
-            scene.surface_origins.as_ref(),
-            1.0,
-        );
+        let render_targets = scene.render_targets();
         let decorations = self.native_decoration_render_instances_for_scale_with_origins(
             surfaces,
             scene.surface_origins.as_ref(),
@@ -71,7 +63,7 @@ impl CompositorState {
         let selection = select_overlay_promotion_surface(
             surfaces,
             &decorations,
-            &render_targets,
+            render_targets.as_ref(),
             scene.popup_surface_ids.as_ref(),
             output_size,
             |root_surface_id| self.window_id_for_surface(root_surface_id).is_some(),
@@ -110,17 +102,17 @@ impl CompositorState {
         if self
             .presentation_animator
             .has_geometry_track(window_scene_node_id)
-            || self
-                .presented_presentation_geometry_is_non_identity_for_scene_node(window_scene_node_id)
+            || self.presented_presentation_geometry_is_non_identity_for_scene_node(
+                window_scene_node_id,
+            )
         {
             return Err(Reject::AnimationTransform);
         }
         if self
             .presentation_animator
             .has_opacity_track(window_scene_node_id)
-            || self.presented_presentation_opacity_is_non_identity_for_scene_node(
-                window_scene_node_id,
-            )
+            || self
+                .presented_presentation_opacity_is_non_identity_for_scene_node(window_scene_node_id)
         {
             return Err(Reject::PresentationOpacity);
         }

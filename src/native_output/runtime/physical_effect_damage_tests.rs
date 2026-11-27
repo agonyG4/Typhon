@@ -690,7 +690,8 @@ fn removed_visible_effect_across_registry_reload_is_full_output() {
         7,
     )
     .scene
-    .physical_effect_damage;
+    .physical_effect_damage
+    .clone();
     let current = NativeEffectDamageFrameSnapshot {
         registry_generation: 8,
         ..NativeEffectDamageFrameSnapshot::default()
@@ -721,7 +722,8 @@ fn introduced_visible_effect_across_registry_reload_is_full_output() {
         8,
     )
     .scene
-    .physical_effect_damage;
+    .physical_effect_damage
+    .clone();
 
     let expanded = expand_physical_effect_damage(
         NativeOutputDamage::empty(),

@@ -118,10 +118,11 @@ fn c2_native_snapshot_workloads_report_surface_and_visual_group_reconstruction()
 #[test]
 fn native_damage_includes_old_and_new_effect_regions() {
     let previous = NativeSceneSnapshot::default();
-    let current = NativeSceneSnapshot {
-        effect_damage: EffectRegion::from_rect(EffectRect::new(40, 30, 20, 10).unwrap()),
-        ..Default::default()
-    };
+    let current =
+        NativeSceneSnapshot::from(crate::native_output::output::NativeSceneSnapshotData {
+            effect_damage: EffectRegion::from_rect(EffectRect::new(40, 30, 20, 10).unwrap()),
+            ..Default::default()
+        });
 
     let damage = native_output_damage_for_scene_snapshots(
         200,
@@ -161,9 +162,11 @@ fn native_damage_covers_old_and_new_window_shadow_footprints() {
                 && rect.y.saturating_add(rect.height as i32) >= 50
         })
     };
-    let snapshot = |shadows| NativeSceneSnapshot {
-        shadows,
-        ..Default::default()
+    let snapshot = |shadows| {
+        NativeSceneSnapshot::from(crate::native_output::output::NativeSceneSnapshotData {
+            shadows,
+            ..Default::default()
+        })
     };
 
     // A moved shadow repaints where it was and where it is now.
@@ -212,9 +215,11 @@ fn native_damage_covers_old_and_new_window_shadow_footprints() {
 
 #[test]
 fn native_damage_repaints_output_around_natural_scale_presentation() {
-    let snapshot = |natural_scale_presentation| NativeSceneSnapshot {
-        natural_scale_presentation,
-        ..Default::default()
+    let snapshot = |natural_scale_presentation| {
+        NativeSceneSnapshot::from(crate::native_output::output::NativeSceneSnapshotData {
+            natural_scale_presentation,
+            ..Default::default()
+        })
     };
     let damage = |previous, current| {
         native_output_damage_for_scene_snapshots(

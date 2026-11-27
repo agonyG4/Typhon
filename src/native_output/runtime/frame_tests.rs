@@ -1630,13 +1630,13 @@ fn stationary_effect_damage_ignores_scene_publication_generation() {
     };
     let make_snapshot = |generation, registry_generation, instance| {
         finalize_snapshot(
-            NativeSceneSnapshot {
+            NativeSceneSnapshot::from(crate::native_output::output::NativeSceneSnapshotData {
                 physical_effect_damage: crate::native_output::NativeEffectDamageFrameSnapshot {
                     registry_generation,
                     ..Default::default()
                 },
                 ..Default::default()
-            },
+            }),
             &[],
             oblivion_one::compositor::SpecialWorkspaceDim::default(),
             FullscreenRenderPlanMetrics::default(),
@@ -1814,7 +1814,11 @@ fn effect_visual_groups_follow_the_scene_without_external_overlays() {
         }
     };
     // Compositor numbering over every surface: 801=1, 802=2, 803=3, 804=4.
-    let mut instances = vec![instance(1, 802, 2), instance(2, 803, 3), instance(3, 804, 4)];
+    let mut instances = vec![
+        instance(1, 802, 2),
+        instance(2, 803, 3),
+        instance(3, 804, 4),
+    ];
     let mut point = None;
     super::remap_effect_visual_groups_to_scene(
         &mut instances,

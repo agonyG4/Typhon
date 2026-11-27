@@ -136,6 +136,15 @@ fn fullscreen_canonical_scene_keeps_subsurface_scanout_identity_aligned_after_fi
         .map(|surface| surface.surface_id)
         .collect::<Vec<_>>();
     let scene = state.canonical_presentation_scene();
+    assert_eq!(
+        scene.render_targets().as_ref(),
+        crate::compositor::render::surface_render_space_targets(
+            scene.surfaces.as_ref(),
+            scene.surface_origins.as_ref(),
+            1.0,
+        )
+        .as_slice()
+    );
     let canonical_ids = scene
         .surfaces
         .iter()
@@ -279,6 +288,15 @@ fn transitioning_fullscreen_keeps_raw_scene_content_and_does_not_gain_scanout() 
         .map(|surface| surface.surface_id)
         .collect::<Vec<_>>();
     let scene = state.canonical_presentation_scene();
+    assert_eq!(
+        scene.render_targets().as_ref(),
+        crate::compositor::render::surface_render_space_targets(
+            scene.surfaces.as_ref(),
+            scene.surface_origins.as_ref(),
+            1.0,
+        )
+        .as_slice()
+    );
     let canonical_ids = scene
         .surfaces
         .iter()

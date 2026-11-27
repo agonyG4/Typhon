@@ -63,6 +63,7 @@ pub(in crate::compositor) struct ActiveSceneView {
     scene_node_indices: HashMap<SceneNodeId, usize>,
     surface_origins: Vec<(i32, i32)>,
     surface_render_assignments: Vec<render::SurfaceRenderSpaceAssignment>,
+    surface_render_targets: Vec<SurfaceTargetRect>,
     popup_surface_ids: Vec<u32>,
     selection: Option<ActiveSceneSelection>,
     rebuild_count: u64,
@@ -97,6 +98,15 @@ impl ActiveSceneView {
 
     pub(in crate::compositor) fn surface_origins(&self) -> &[(i32, i32)] {
         &self.surface_origins
+    }
+
+    fn refresh_render_targets(&mut self) {
+        self.surface_render_targets.clear();
+        self.surface_render_targets.extend(
+            self.surface_render_assignments
+                .iter()
+                .map(|assignment| assignment.target),
+        );
     }
 
     pub(in crate::compositor) fn surface_render_assignments(
@@ -1385,6 +1395,7 @@ impl CompositorState {
         self.active_scene_view.scene_node_indices = scene_node_indices;
         self.active_scene_view.surface_origins = surface_origins;
         self.active_scene_view.surface_render_assignments = surface_render_assignments;
+        self.active_scene_view.refresh_render_targets();
         self.active_scene_view.popup_surface_ids = popup_surface_ids;
         self.active_scene_view.selection = Some(selection);
         self.active_scene_view.rebuild_count =
@@ -1499,6 +1510,7 @@ impl CompositorState {
                     render::surface_origins(&self.active_scene_view.surfaces);
                 self.active_scene_view.surface_render_assignments =
                     render::surface_render_space_assignments(&self.active_scene_view.surfaces, 1.0);
+                self.active_scene_view.refresh_render_targets();
             }
             self.active_scene_view.incremental_surface_update_count = self
                 .active_scene_view
@@ -1577,6 +1589,7 @@ impl CompositorState {
                     render::surface_origins(&self.active_scene_view.surfaces);
                 self.active_scene_view.surface_render_assignments =
                     render::surface_render_space_assignments(&self.active_scene_view.surfaces, 1.0);
+                self.active_scene_view.refresh_render_targets();
             }
             self.active_scene_view.incremental_surface_update_count = self
                 .active_scene_view
@@ -1598,6 +1611,10 @@ impl CompositorState {
 
     pub(in crate::compositor) fn active_scene_surface_origins(&self) -> &[(i32, i32)] {
         self.active_scene_view.surface_origins()
+    }
+
+    pub(in crate::compositor) fn active_scene_render_targets(&self) -> &[SurfaceTargetRect] {
+        &self.active_scene_view.surface_render_targets
     }
 
     pub(in crate::compositor) fn active_scene_surface_render_assignments(

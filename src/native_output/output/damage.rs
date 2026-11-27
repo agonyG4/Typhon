@@ -355,8 +355,33 @@ pub(crate) struct NativePresentationEffectInfluenceSnapshot {
     pub(crate) region: oblivion_one::effects::EffectRegion,
 }
 
+/// Frozen frame evidence shared by render transport and physical scene history.
+/// Mutation is copy-on-write: a READY or submitted frame never observes a
+/// later edit to the live projection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct NativeSceneSnapshot {
+pub(crate) struct NativeSceneSnapshot(std::sync::Arc<NativeSceneSnapshotData>);
+
+impl From<NativeSceneSnapshotData> for NativeSceneSnapshot {
+    fn from(data: NativeSceneSnapshotData) -> Self {
+        Self(std::sync::Arc::new(data))
+    }
+}
+
+impl std::ops::Deref for NativeSceneSnapshot {
+    type Target = NativeSceneSnapshotData;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for NativeSceneSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NativeSceneSnapshotData {
     pub(crate) surfaces: Vec<NativeSceneSurfaceSnapshot>,
     pub(crate) decorations: Vec<DecorationSceneSnapshot>,
     pub(crate) popup_surface_ids: Vec<u32>,
@@ -482,24 +507,28 @@ impl NativeSceneSnapshot {
         let visual_root_by_surface_id = {
             #[cfg(test)]
             note_native_snapshot_visual_group_build();
-            oblivion_one::compositor::visual_stack_groups(surfaces, popup_surface_ids)
-                .into_iter()
-                .flat_map(|group| {
-                    group
-                        .surface_indices()
-                        .iter()
-                        .map(|&index| (surfaces[index].surface_id, group.root_surface_id()))
-                        .collect::<Vec<_>>()
-                })
-                .collect::<HashMap<_, _>>()
+            let mut roots = vec![0; surfaces.len()];
+            for group in
+                oblivion_one::compositor::shared_visual_stack_groups(surfaces, popup_surface_ids)
+                    .iter()
+            {
+                for &index in group.surface_indices() {
+                    roots[index] = group.root_surface_id();
+                }
+            }
+            roots
         };
         let surfaces: Vec<NativeSceneSurfaceSnapshot> = elements
             .iter()
             .zip(surfaces)
             .zip(scene_node_ids.iter().copied())
             .zip(presentation_owner_roots.iter().copied())
+            .enumerate()
             .map(
-                |(((element, surface), scene_node_id), presentation_owner_root_surface_id)| {
+                |(
+                    index,
+                    (((element, surface), scene_node_id), presentation_owner_root_surface_id),
+                )| {
                     #[cfg(test)]
                     note_native_snapshot_surface_projection();
                     let RenderSceneElementId::Surface(surface_id) = element.id();
@@ -541,10 +570,7 @@ impl NativeSceneSnapshot {
                     NativeSceneSurfaceSnapshot {
                         scene_node_id,
                         surface_id,
-                        visual_root_surface_id: visual_root_by_surface_id
-                            .get(&surface_id)
-                            .copied()
-                            .unwrap_or(surface_id),
+                        visual_root_surface_id: visual_root_by_surface_id[index],
                         presentation_owner_root_surface_id,
                         bounds: NativeDamageRect::from_render_element_bounds(element),
                         damage,
@@ -556,7 +582,7 @@ impl NativeSceneSnapshot {
             .collect();
         let surface_order_signature =
             surface_order_signature(surfaces.iter().map(|surface| surface.surface_id));
-        Self {
+        Self::from(NativeSceneSnapshotData {
             surfaces,
             decorations,
             popup_surface_ids: popup_surface_ids.to_vec(),
@@ -569,7 +595,7 @@ impl NativeSceneSnapshot {
             surface_order_signature,
             shadows: Vec::new(),
             natural_scale_presentation,
-        }
+        })
     }
 
     pub(crate) fn identity_signature(&self) -> u64 {
@@ -1596,4 +1622,17 @@ pub(crate) fn native_repaint_cause_label(
         return "accepted_client";
     }
     "unknown"
+}
+
+#[cfg(test)]
+#[test]
+fn native_scene_snapshot_clone_shares_evidence_and_mutation_detaches() {
+    let mut original = NativeSceneSnapshot::default();
+    original.popup_surface_ids = vec![1, 2];
+    let frozen = original.clone();
+    assert!(std::sync::Arc::ptr_eq(&original.0, &frozen.0));
+    original.popup_surface_ids.push(3);
+    assert_eq!(frozen.popup_surface_ids, [1, 2]);
+    assert_eq!(original.popup_surface_ids, [1, 2, 3]);
+    assert!(!std::sync::Arc::ptr_eq(&original.0, &frozen.0));
 }

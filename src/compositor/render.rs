@@ -490,7 +490,7 @@ impl VisualGroupId {
 pub struct VisualStackGroup {
     root_surface_id: u32,
     root_surface_index: usize,
-    surface_indices: Vec<usize>,
+    surface_indices: Arc<Vec<usize>>,
     popup: bool,
 }
 
@@ -576,6 +576,86 @@ pub fn visual_stack_groups(
     surfaces: &[RenderableSurface],
     popup_surface_ids: &[u32],
 ) -> Vec<VisualStackGroup> {
+    shared_visual_stack_groups(surfaces, popup_surface_ids)
+        .as_ref()
+        .clone()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VisualTopologyKey {
+    surface: u32,
+    parent: Option<u32>,
+    render_parent: Option<u32>,
+}
+
+impl VisualTopologyKey {
+    fn from_surface(surface: &RenderableSurface) -> Self {
+        Self {
+            surface: surface.surface_id,
+            parent: surface.placement.parent_surface_id,
+            render_parent: surface
+                .render_placement
+                .unwrap_or(surface.placement)
+                .parent_surface_id,
+        }
+    }
+}
+
+struct VisualTopologyEntry {
+    keys: Vec<VisualTopologyKey>,
+    popup_ids: Vec<u32>,
+    groups: Arc<Vec<VisualStackGroup>>,
+}
+
+thread_local! {
+    static VISUAL_TOPOLOGY_MEMO: std::cell::RefCell<std::collections::VecDeque<VisualTopologyEntry>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// Topology depends only on ordering, parent links and popup membership.
+/// Buffer swaps, damage, animation position and dimensions cannot invalidate it.
+pub fn shared_visual_stack_groups(
+    surfaces: &[RenderableSurface],
+    popup_surface_ids: &[u32],
+) -> Arc<Vec<VisualStackGroup>> {
+    VISUAL_TOPOLOGY_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let found = memo.iter().position(|entry| {
+            entry.popup_ids == popup_surface_ids
+                && entry.keys.len() == surfaces.len()
+                && entry
+                    .keys
+                    .iter()
+                    .copied()
+                    .eq(surfaces.iter().map(VisualTopologyKey::from_surface))
+        });
+        if let Some(index) = found {
+            if index != 0 {
+                let entry = memo.remove(index).expect("matched topology");
+                memo.push_front(entry);
+            }
+            return Arc::clone(&memo.front().expect("matched topology").groups);
+        }
+        let groups = Arc::new(build_visual_stack_groups(surfaces, popup_surface_ids));
+        if memo.len() == 3 {
+            memo.pop_back();
+        }
+        memo.push_front(VisualTopologyEntry {
+            keys: surfaces
+                .iter()
+                .map(VisualTopologyKey::from_surface)
+                .collect(),
+            popup_ids: popup_surface_ids.to_vec(),
+            groups: Arc::clone(&groups),
+        });
+        groups
+    })
+}
+
+fn build_visual_stack_groups(
+    surfaces: &[RenderableSurface],
+    popup_surface_ids: &[u32],
+) -> Vec<VisualStackGroup> {
     let root_indices = surface_root_indices(surfaces);
     let popup_surface_ids = popup_surface_ids
         .iter()
@@ -613,7 +693,7 @@ pub fn visual_stack_groups(
         .map(|root_index| VisualStackGroup {
             root_surface_id: surfaces[root_index].surface_id,
             root_surface_index: root_index,
-            surface_indices: std::mem::take(&mut surface_indices_by_root[root_index]),
+            surface_indices: Arc::new(std::mem::take(&mut surface_indices_by_root[root_index])),
             popup: popup_surface_ids.contains(&surfaces[root_index].surface_id),
         })
         .collect()
@@ -645,8 +725,9 @@ fn window_visual_stack_order_with_popups(
         .enumerate()
         .map(|(index, decoration)| (decoration.root_surface_id, index))
         .collect::<rustc_hash::FxHashMap<_, _>>();
-    visual_stack_groups(surfaces, popup_surface_ids)
-        .into_iter()
+    shared_visual_stack_groups(surfaces, popup_surface_ids)
+        .iter()
+        .cloned()
         .map(|visual| WindowVisualGroup {
             decoration_index: (!visual.is_popup())
                 .then(|| decoration_indices.get(&visual.root_surface_id()).copied())
@@ -4119,6 +4200,31 @@ mod tests {
 
         assert_eq!(frame[0], 0xffff_0000);
         assert_eq!(renderer.last_orphan_decoration_count(), 1);
+    }
+
+    #[test]
+    fn visual_topology_cache_ignores_geometry_but_rechecks_parents_and_popups() {
+        let root = solid_test_surface(701, 0, 0, 4, 4, 0xffff_0000);
+        let mut child = solid_test_surface(702, 0, 0, 2, 2, 0xff00_00ff);
+        child.placement = SurfacePlacement::subsurface(701, 0, 0);
+        let mut surfaces = vec![root, child];
+        let first = shared_visual_stack_groups(&surfaces, &[]);
+        surfaces[1].x += 10;
+        assert!(Arc::ptr_eq(
+            &first,
+            &shared_visual_stack_groups(&surfaces, &[])
+        ));
+        let popup = shared_visual_stack_groups(&surfaces, &[702]);
+        assert_eq!(popup.len(), 2);
+        assert!(!Arc::ptr_eq(&first, &popup));
+        surfaces.swap(0, 1);
+        let reordered = shared_visual_stack_groups(&surfaces, &[]);
+        assert_eq!(*reordered, build_visual_stack_groups(&surfaces, &[]));
+        assert!(!Arc::ptr_eq(&first, &reordered));
+        surfaces[0].placement = surfaces[1].placement;
+        let detached = shared_visual_stack_groups(&surfaces, &[]);
+        assert_eq!(*detached, build_visual_stack_groups(&surfaces, &[]));
+        assert_eq!(detached.len(), 2);
     }
 
     #[test]

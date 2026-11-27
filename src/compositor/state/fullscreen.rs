@@ -21,12 +21,24 @@ pub(in crate::compositor) struct CanonicalPresentationScene<'a> {
     pub(in crate::compositor) scene_node_ids: Cow<'a, [SceneNodeId]>,
     pub(in crate::compositor) presentation_owner_root_surface_ids: Cow<'a, [u32]>,
     pub(in crate::compositor) surface_origins: Cow<'a, [(i32, i32)]>,
+    cached_render_targets: Option<&'a [SurfaceTargetRect]>,
     pub(in crate::compositor) popup_surface_ids: Cow<'a, [u32]>,
     pub(in crate::compositor) fullscreen_plan: FullscreenCompositionPlan,
     pub(in crate::compositor) visibility: FullscreenRenderPlanMetrics,
 }
 
 impl CanonicalPresentationScene<'_> {
+    pub(in crate::compositor) fn render_targets(&self) -> Cow<'_, [SurfaceTargetRect]> {
+        match self.cached_render_targets {
+            Some(targets) => Cow::Borrowed(targets),
+            None => Cow::Owned(render::surface_render_space_targets(
+                self.surfaces.as_ref(),
+                self.surface_origins.as_ref(),
+                1.0,
+            )),
+        }
+    }
+
     pub(in crate::compositor) fn surface_index(&self, surface_id: u32) -> Option<usize> {
         self.surfaces
             .iter()
@@ -1069,11 +1081,13 @@ impl CompositorState {
             Cow::Borrowed(self.active_scene_presentation_owner_roots_in_order());
         let surface_origins: Cow<'_, [(i32, i32)]> =
             Cow::Borrowed(self.active_scene_surface_origins());
+        let cached_render_targets = Some(self.active_scene_render_targets());
         let popup_surface_ids: Cow<'_, [u32]> =
             Cow::Borrowed(self.active_scene_popup_surface_ids());
         debug_assert_eq!(surfaces.len(), scene_nodes.len());
         debug_assert_eq!(surfaces.len(), owner_roots.len());
         debug_assert_eq!(surfaces.len(), surface_origins.len());
+        debug_assert_eq!(surfaces.len(), self.active_scene_render_targets().len());
         let eligibility = self.fullscreen_presentation_eligibility();
         let plan = self.fullscreen_composition_plan_for_eligibility(eligibility);
         let metrics = self.fullscreen_render_plan_metrics_for_plan(&plan, eligibility);
@@ -1083,6 +1097,7 @@ impl CompositorState {
                 scene_node_ids: scene_nodes,
                 presentation_owner_root_surface_ids: owner_roots,
                 surface_origins,
+                cached_render_targets,
                 popup_surface_ids,
                 fullscreen_plan: plan,
                 visibility: metrics,
@@ -1098,6 +1113,7 @@ impl CompositorState {
                 scene_node_ids: scene_nodes,
                 presentation_owner_root_surface_ids: owner_roots,
                 surface_origins,
+                cached_render_targets,
                 popup_surface_ids,
                 fullscreen_plan: plan,
                 visibility: metrics,
@@ -1120,6 +1136,7 @@ impl CompositorState {
             scene_node_ids: Cow::Owned(filtered_scene_nodes),
             presentation_owner_root_surface_ids: Cow::Owned(filtered_owner_roots),
             surface_origins: Cow::Owned(filtered_origins),
+            cached_render_targets: None,
             popup_surface_ids,
             fullscreen_plan: plan,
             visibility: metrics,

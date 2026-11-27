@@ -316,12 +316,9 @@ impl CompositorState {
             blockers.push(DirectScanoutSceneRejection::FullscreenUnderlayVisible);
         }
         let output_rect = SurfaceTargetRect::new(0, 0, output_size.width, output_size.height);
-        let render_targets = crate::compositor::render::surface_render_space_targets(
-            scene.surfaces.as_ref(),
-            scene.surface_origins.as_ref(),
-            1.0,
-        );
-        let coverage = self.presentation_coverage_analysis_for_scene(&scene, &render_targets);
+        let render_targets = scene.render_targets();
+        let coverage =
+            self.presentation_coverage_analysis_for_scene(&scene, render_targets.as_ref());
         let active_drag_icon_visible = self
             .active_drag_icon_surface_id()
             .into_iter()

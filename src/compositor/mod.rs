@@ -397,7 +397,7 @@ pub use render::{
     render_scene_elements_for_surfaces, scale_desktop_visual_state, scale_logical_coordinate,
     scale_logical_extent, server_frame_rects_by_surface, server_frame_rects_for_surface,
     surface_origin, surface_origins, surface_render_plan, surface_render_plan_with_clip,
-    surface_render_plans_with_aperture, surface_render_space_assignments, visual_stack_groups,
+    shared_visual_stack_groups, surface_render_plans_with_aperture, surface_render_space_assignments, visual_stack_groups,
     window_visual_stack_order, xwayland_visual_backing_target,
 };
 use runtime_files::{compositor_debug_surface_logging_enabled, unique_runtime_file_path};

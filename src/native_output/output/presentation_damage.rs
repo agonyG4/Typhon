@@ -443,7 +443,7 @@ mod tests {
     }
 
     fn scene() -> NativeSceneSnapshot {
-        NativeSceneSnapshot {
+        NativeSceneSnapshot::from(crate::native_output::output::NativeSceneSnapshotData {
             surfaces: vec![
                 super::super::NativeSceneSurfaceSnapshot {
                     scene_node_id: SceneNodeId::from_raw(7).expect("test node"),
@@ -476,8 +476,8 @@ mod tests {
                     commit_sequence: 1,
                 },
             ],
-            ..NativeSceneSnapshot::default()
-        }
+            ..Default::default()
+        })
     }
 
     fn clip_frame_snapshot(clip: Option<PresentationClipRect>) -> PresentationFrameSnapshot {
@@ -515,66 +515,67 @@ mod tests {
     }
 
     fn clip_scene() -> NativeSceneSnapshot {
-        let mut scene = NativeSceneSnapshot {
-            surfaces: vec![
-                super::super::NativeSceneSurfaceSnapshot {
-                    scene_node_id: SceneNodeId::from_raw(7).expect("test node"),
-                    surface_id: 70,
-                    visual_root_surface_id: 70,
-                    presentation_owner_root_surface_id: 7,
-                    bounds: Some(NativeDamageRect {
-                        x: 10,
-                        y: 20,
-                        width: 80,
-                        height: 80,
-                    }),
-                    damage: super::super::NativeSurfaceDamageEvidence::AuthoritativeEmpty,
-                    content_generation: 1,
-                    commit_sequence: 1,
-                },
-                super::super::NativeSceneSurfaceSnapshot {
-                    scene_node_id: SceneNodeId::from_raw(8).expect("test node"),
-                    surface_id: 80,
-                    visual_root_surface_id: 80,
-                    presentation_owner_root_surface_id: 7,
-                    bounds: Some(NativeDamageRect {
-                        x: 100,
-                        y: 40,
-                        width: 60,
-                        height: 50,
-                    }),
-                    damage: super::super::NativeSurfaceDamageEvidence::AuthoritativeEmpty,
-                    content_generation: 1,
-                    commit_sequence: 1,
-                },
-                super::super::NativeSceneSurfaceSnapshot {
-                    scene_node_id: SceneNodeId::from_raw(9).expect("test node"),
-                    surface_id: 90,
-                    visual_root_surface_id: 90,
-                    presentation_owner_root_surface_id: 9,
-                    bounds: Some(NativeDamageRect {
-                        x: 300,
-                        y: 30,
-                        width: 50,
-                        height: 50,
-                    }),
-                    damage: super::super::NativeSurfaceDamageEvidence::AuthoritativeEmpty,
-                    content_generation: 1,
-                    commit_sequence: 1,
-                },
-            ],
-            decorations: vec![DecorationSceneSnapshot::from_bounds_with_scene_node(
-                SceneNodeId::from_raw(7).expect("test node"),
-                WindowId::from_raw(7).expect("test window"),
-                7,
-                20,
-                10,
-                60,
-                10,
-                1,
-            )],
-            ..NativeSceneSnapshot::default()
-        };
+        let mut scene =
+            NativeSceneSnapshot::from(crate::native_output::output::NativeSceneSnapshotData {
+                surfaces: vec![
+                    super::super::NativeSceneSurfaceSnapshot {
+                        scene_node_id: SceneNodeId::from_raw(7).expect("test node"),
+                        surface_id: 70,
+                        visual_root_surface_id: 70,
+                        presentation_owner_root_surface_id: 7,
+                        bounds: Some(NativeDamageRect {
+                            x: 10,
+                            y: 20,
+                            width: 80,
+                            height: 80,
+                        }),
+                        damage: super::super::NativeSurfaceDamageEvidence::AuthoritativeEmpty,
+                        content_generation: 1,
+                        commit_sequence: 1,
+                    },
+                    super::super::NativeSceneSurfaceSnapshot {
+                        scene_node_id: SceneNodeId::from_raw(8).expect("test node"),
+                        surface_id: 80,
+                        visual_root_surface_id: 80,
+                        presentation_owner_root_surface_id: 7,
+                        bounds: Some(NativeDamageRect {
+                            x: 100,
+                            y: 40,
+                            width: 60,
+                            height: 50,
+                        }),
+                        damage: super::super::NativeSurfaceDamageEvidence::AuthoritativeEmpty,
+                        content_generation: 1,
+                        commit_sequence: 1,
+                    },
+                    super::super::NativeSceneSurfaceSnapshot {
+                        scene_node_id: SceneNodeId::from_raw(9).expect("test node"),
+                        surface_id: 90,
+                        visual_root_surface_id: 90,
+                        presentation_owner_root_surface_id: 9,
+                        bounds: Some(NativeDamageRect {
+                            x: 300,
+                            y: 30,
+                            width: 50,
+                            height: 50,
+                        }),
+                        damage: super::super::NativeSurfaceDamageEvidence::AuthoritativeEmpty,
+                        content_generation: 1,
+                        commit_sequence: 1,
+                    },
+                ],
+                decorations: vec![DecorationSceneSnapshot::from_bounds_with_scene_node(
+                    SceneNodeId::from_raw(7).expect("test node"),
+                    WindowId::from_raw(7).expect("test window"),
+                    7,
+                    20,
+                    10,
+                    60,
+                    10,
+                    1,
+                )],
+                ..Default::default()
+            });
         scene
             .surfaces
             .sort_unstable_by_key(|surface| surface.scene_node_id);
@@ -582,7 +583,7 @@ mod tests {
     }
 
     fn effect_halo_scene() -> NativeSceneSnapshot {
-        NativeSceneSnapshot {
+        NativeSceneSnapshot::from(crate::native_output::output::NativeSceneSnapshotData {
             surfaces: vec![super::super::NativeSceneSurfaceSnapshot {
                 scene_node_id: SceneNodeId::from_raw(7).expect("test node"),
                 surface_id: 70,
@@ -607,8 +608,8 @@ mod tests {
                     ),
                 },
             ],
-            ..NativeSceneSnapshot::default()
-        }
+            ..Default::default()
+        })
     }
 
     fn effect_scene_for_owner(
@@ -616,7 +617,7 @@ mod tests {
         root_surface_id: u32,
         rect: NativeDamageRect,
     ) -> NativeSceneSnapshot {
-        NativeSceneSnapshot {
+        NativeSceneSnapshot::from(crate::native_output::output::NativeSceneSnapshotData {
             presentation_effect_influences: vec![
                 super::super::NativePresentationEffectInfluenceSnapshot {
                     scene_node_id,
@@ -627,8 +628,8 @@ mod tests {
                     ),
                 },
             ],
-            ..NativeSceneSnapshot::default()
-        }
+            ..Default::default()
+        })
     }
 
     fn assert_damage_covers(damage: &NativeOutputDamage, expected: NativeDamageRect) {
