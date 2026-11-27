@@ -530,7 +530,7 @@ impl NativeRuntime {
         let operation_plan = work_domains.operation_plan();
         let wayland_client_work = work_domains.wayland_protocol;
         let xwayland_work = work_domains.xwayland;
-        let work_decision = NativeWorkDomains::from_wakeup(&cycle.wakeup, &runtime_state);
+        let work_decision = work_domains.decision();
         cycle.work_class = work_decision.work_class;
         {
             let metrics = self.resource_efficiency_mut();
@@ -874,7 +874,8 @@ impl NativeRuntime {
                 monotonic_now_ns()?,
             );
         }
-        let xwayland_scene_work = wayland_client_work || xwayland_work;
+        let xwayland_scene_work =
+            !self.xwayland.is_satellite() && (wayland_client_work || xwayland_work);
         if xwayland_scene_work {
             let _ = self.service_input_at_routing_guard_checkpoint(
                 &mut routing_guard,
@@ -1169,9 +1170,9 @@ impl NativeRuntime {
             parked_cycle.shutdown_requested |= primary_cycle.shutdown_requested;
             admitted |= self.with_parked_head(index, |runtime| -> NativeResult<bool> {
                 let state = runtime.native_runtime_state(parked_cycle, monotonic_now_ns()?);
-                parked_cycle.work_class =
-                    NativeWorkDomains::from_wakeup(&parked_cycle.wakeup, &state).work_class;
-                let work = NativeWorkDomains::classify(&parked_cycle.wakeup, &state)
+                let domains = NativeWorkDomains::classify(&parked_cycle.wakeup, &state);
+                parked_cycle.work_class = domains.decision().work_class;
+                let work = domains
                     .operation_plan()
                     .presentation_admitted(
                         parked_cycle.redraw_requested,

@@ -377,6 +377,10 @@ impl XwaylandService {
         self.mode.is_managed()
     }
 
+    pub fn is_satellite(&self) -> bool {
+        self.mode.is_satellite()
+    }
+
     pub fn reactor_registration_generation(&self) -> u64 {
         self.reactor_registration_generation
     }

@@ -2101,9 +2101,17 @@ fn satellite_listener_readiness_launches_satellite_with_listener_fds() {
     assert_eq!(service.state_kind(), XwaylandStateKind::Satellite);
     assert_eq!(service.reactor_registrations().count(), 0);
     let generation_before_flush = service.reactor_registration_generation();
-    service
-        .flush_managed_commands(&mut supervisor)
-        .expect("flush with satellite running");
+    for now in 0..128 {
+        service
+            .handle_deadline(now, &mut supervisor)
+            .expect("unrelated timer");
+        service
+            .handle_focus_deadline(now, &mut supervisor)
+            .expect("unrelated focus timer");
+        service
+            .flush_managed_commands(&mut supervisor)
+            .expect("flush with satellite running");
+    }
     let generation_after_flush = service.reactor_registration_generation();
     assert_eq!(supervisor.active_count(), 1);
     assert!(
@@ -2135,7 +2143,7 @@ fn satellite_listener_readiness_launches_satellite_with_listener_fds() {
     fs::remove_dir_all(root).expect("remove test root");
     assert_eq!(
         generation_after_flush, generation_before_flush,
-        "a managed command flush in satellite mode must keep reactor registrations current"
+        "unrelated timers and managed command flushes must not invalidate satellite registrations"
     );
 }
 
@@ -2166,6 +2174,11 @@ fn satellite_clean_exit_rearms_and_next_x11_client_relaunches() {
     assert!(service.handle_process_exit(&exit).expect("handle exit"));
     assert_eq!(service.state_kind(), XwaylandStateKind::Armed);
     assert_eq!(service.reactor_registrations().count(), 2);
+    let armed_generation = service.reactor_registration_generation();
+    service
+        .handle_deadline(0, &mut supervisor)
+        .expect("unrelated armed timer");
+    assert_eq!(service.reactor_registration_generation(), armed_generation);
 
     fs::remove_file(root.join("satellite-release")).expect("reset release");
     fs::remove_file(&record).expect("reset record");
@@ -2197,9 +2210,16 @@ fn satellite_crash_enters_backoff_then_returns_to_armed() {
     let exit = reap_one(&mut supervisor);
     assert!(service.handle_process_exit(&exit).expect("handle crash"));
     assert_eq!(service.state_kind(), XwaylandStateKind::Backoff);
-    assert!(service.next_deadline_ns().is_some());
-    assert!(service.handle_deadline(u64::MAX, &mut supervisor).is_ok());
+    let deadline = service.next_deadline_ns().expect("backoff deadline");
+    let generation = service.reactor_registration_generation();
+    service
+        .handle_deadline(deadline.saturating_sub(1), &mut supervisor)
+        .expect("early timer");
+    assert_eq!(service.reactor_registration_generation(), generation);
+    assert!(service.handle_deadline(deadline, &mut supervisor).is_ok());
     assert_eq!(service.state_kind(), XwaylandStateKind::Armed);
+    assert!(service.reactor_registration_generation() > generation);
+    assert_eq!(service.reactor_registrations().count(), 2);
     drop(service);
     drop(supervisor);
     fs::remove_dir_all(root).expect("remove test root");

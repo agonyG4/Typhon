@@ -235,6 +235,9 @@ impl NativeRuntime {
     /// Synchronize one bounded pass across the compositor-owned DND outbox and
     /// the generation-owned XWM wire adapter.
     pub(super) fn sync_xwayland_dnd(&mut self) -> NativeResult<()> {
+        if self.xwayland.is_satellite() {
+            return Ok(());
+        }
         for feedback in self.xwayland.take_managed_dnd_feedback() {
             match feedback {
                 oblivion_one::xwayland::XwaylandDndFeedback::Status {
@@ -348,6 +351,9 @@ impl NativeRuntime {
     }
 
     pub(super) fn sync_xwayland_selection_metadata(&mut self) -> NativeResult<()> {
+        if self.xwayland.is_satellite() {
+            return Ok(());
+        }
         for event in self.xwayland.take_managed_selection_events() {
             self.server.apply_xwayland_selection_event(event);
         }
@@ -384,6 +390,9 @@ impl NativeRuntime {
     }
 
     pub(super) fn submit_xwayland_selection_data_requests(&mut self) -> NativeResult<()> {
+        if self.xwayland.is_satellite() {
+            return Ok(());
+        }
         let requests = self.server.take_xwayland_selection_data_requests();
         if requests.is_empty() {
             return Ok(());
@@ -394,6 +403,9 @@ impl NativeRuntime {
     }
 
     pub(super) fn service_xwayland_proxy_selection_data_requests(&mut self) -> NativeResult<()> {
+        if self.xwayland.is_satellite() {
+            return Ok(());
+        }
         let requests = self.xwayland.take_managed_proxy_selection_data_requests();
         if requests.is_empty() {
             return Ok(());
@@ -441,6 +453,11 @@ impl NativeRuntime {
     }
 
     pub(super) fn dispatch_xwayland_scene_batch(&mut self) -> NativeResult<bool> {
+        // Satellite windows arrive as ordinary Wayland surfaces. Do not open
+        // a managed XWM transaction for their frame callbacks or commits.
+        if self.xwayland.is_satellite() {
+            return Ok(false);
+        }
         let token = self.server.begin_xwayland_scene_batch().map_err(|error| {
             std::io::Error::other(format!("begin XWayland scene batch: {error:?}"))
         })?;
@@ -584,6 +601,9 @@ impl NativeRuntime {
             let xwayland_exit = self.xwayland.handle_process_exit(&exit)?;
             if xwayland_exit {
                 self.revoke_xwayland_private_client();
+                // A clean satellite exit re-arms the listening sockets.
+                // Reconcile here rather than depend on a subsequent XWM batch.
+                self.sync_xwayland_reactor_sources()?;
             }
             if exit.kind == ProcessKind::ShellSessionCritical {
                 let transferred_pid = transfer_astrea_shell_authorization(

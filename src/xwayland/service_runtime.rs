@@ -21,6 +21,11 @@ impl XwaylandService {
         command: XwmCommand,
         same_batch_terminal: bool,
     ) -> io::Result<()> {
+        // The satellite owns X11 window management; no managed command can
+        // change reactor interest in this mode.
+        if self.is_satellite() {
+            return Ok(());
+        }
         let command_kind = command.kind_name();
         let primary_xid = command.primary_handle().map(|handle| handle.xid());
         let generation = command
@@ -127,6 +132,9 @@ impl XwaylandService {
         now_ns: u64,
         supervisor: &mut ChildSupervisor,
     ) -> io::Result<()> {
+        if !matches!(self.state, ServiceState::Running(_)) {
+            return Ok(());
+        }
         self.bump_reactor_registration_generation();
         let focus_error = if let ServiceState::Running(resources) = &mut self.state {
             resources
@@ -148,7 +156,16 @@ impl XwaylandService {
         now_ns: u64,
         supervisor: &mut ChildSupervisor,
     ) -> io::Result<()> {
-        self.bump_reactor_registration_generation();
+        // A generic frame/input timer is not an XWM registration change.
+        // Managed deadline processing can change writable/transfer interests;
+        // retired resources also need their bounded stderr drain progressed.
+        // Other states invalidate registrations through actual transitions.
+        if matches!(self.state, ServiceState::Running(_))
+            || !self.retired_resources.is_empty()
+            || self.retired_lease.is_some()
+        {
+            self.bump_reactor_registration_generation();
+        }
         if let Some(pending) = self.pending_termination {
             if !supervisor.contains_id(pending.process_id) {
                 self.pending_termination = None;
