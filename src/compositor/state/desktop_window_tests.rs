@@ -3344,6 +3344,8 @@ fn x11_resize_queues_a_typed_backend_command() {
         resize_epoch,
     ));
     state.queue_backend_configure(id, geometry, ToplevelMode::Normal, true);
+    let latest = WindowGeometry::new(geometry.placement, 1100, 800);
+    state.queue_backend_configure(id, latest, ToplevelMode::Normal, true);
     let commands = state.take_backend_commands();
     assert_eq!(commands.len(), 1);
     assert!(matches!(
@@ -3352,9 +3354,18 @@ fn x11_resize_queues_a_typed_backend_command() {
             window,
             resizing: true,
             resize_epoch: Some(17),
+            geometry,
             ..
-        } if window == id
+        } if window == id && geometry == latest
     ));
+    state.queue_backend_configure(id, geometry, ToplevelMode::Normal, true);
+    state.queue_backend_finalize_resize(id, geometry, ToplevelMode::Normal);
+    state.queue_backend_configure(id, latest, ToplevelMode::Normal, true);
+    assert_eq!(
+        state.take_backend_commands().len(),
+        3,
+        "finalize is an ordering barrier"
+    );
 }
 
 #[test]

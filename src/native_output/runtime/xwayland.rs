@@ -55,17 +55,25 @@ const fn proxy_snapshot_index(kind: oblivion_one::xwayland::XwaylandSelectionKin
     }
 }
 
-fn coalesce_client_list_sync(commands: Vec<XwmCommand>) -> Vec<XwmCommand> {
-    let mut normalized = Vec::with_capacity(commands.len());
+fn coalesce_client_list_sync(mut commands: Vec<XwmCommand>) -> Vec<XwmCommand> {
+    // Most batches contain no client-list mutation. Reuse the original allocation.
     let mut latest_snapshot = None;
-    for command in commands {
-        match command {
-            command @ XwmCommand::SyncClientLists { .. } => latest_snapshot = Some(command),
-            command => normalized.push(command),
+    commands.retain_mut(|command| {
+        if matches!(command, XwmCommand::SyncClientLists { .. }) {
+            latest_snapshot = Some(std::mem::replace(
+                command,
+                XwmCommand::SyncClientLists {
+                    client_list: Vec::new(),
+                    stacking: Vec::new(),
+                },
+            ));
+            false
+        } else {
+            true
         }
-    }
-    normalized.extend(latest_snapshot);
-    normalized
+    });
+    commands.extend(latest_snapshot);
+    commands
 }
 
 fn transfer_astrea_shell_authorization(
@@ -95,6 +103,12 @@ fn normalize_destroyed_xwayland_commands(
     commands: Vec<XwmCommand>,
     destroyed: &HashSet<X11WindowHandle>,
 ) -> DestroyedCommandNormalization {
+    if destroyed.is_empty() {
+        return DestroyedCommandNormalization {
+            commands,
+            ..Default::default()
+        };
+    }
     let mut normalized = Vec::with_capacity(commands.len());
     let mut pruned_commands = 0;
     let mut pruned_handles = 0;
@@ -670,6 +684,7 @@ impl NativeRuntime {
 
     pub(super) fn dispatch_xwayland_events(&mut self, wakeup: &NativeWakeup) -> NativeResult<()> {
         let mut started_generation = None;
+        let mut drained_readable_xwm = false;
         for event in wakeup.xwayland_events.iter().copied() {
             let Some((_, registration)) = self
                 .xwayland_reactor_tokens
@@ -683,6 +698,12 @@ impl NativeRuntime {
                 );
                 continue;
             };
+            if registration.purpose == XwaylandReactorPurpose::Xwm
+                && registration.generation == self.xwayland.generation()
+                && event.flags & libc::EPOLLIN as u32 != 0
+            {
+                drained_readable_xwm = true;
+            }
             let continuation = match self.xwayland.handle_reactor_event_with_token(
                 registration.purpose,
                 registration.generation,
@@ -711,6 +732,18 @@ impl NativeRuntime {
             if continuation {
                 self.request_native_continuation(NativeContinuationReason::XwaylandContinuation)?;
             }
+        }
+        // A continuation can be delivered by eventfd alone, after x11rb has
+        // already consumed the socket bytes. Do not wait for another X11 event.
+        if !drained_readable_xwm
+            && wakeup
+                .continuation
+                .contains(NativeContinuationReason::XwaylandContinuation)
+            && self
+                .xwayland
+                .resume_managed_xwm(&mut self.process_supervisor)
+        {
+            self.request_native_continuation(NativeContinuationReason::XwaylandContinuation)?;
         }
         self.sync_xwayland_reactor_sources()?;
         if let Some(generation) = started_generation {

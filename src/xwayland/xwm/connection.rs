@@ -121,12 +121,18 @@ impl<S: Stream> ReactorStream<S> {
         // The queue is at most 1 MiB and cannot grow under this guard. Each
         // iteration removes positive progress or stops immediately on EAGAIN.
         while !queued.is_empty() {
-            let mut scratch = [0u8; 16 * 1024];
-            let count = scratch.len().min(queued.len());
-            for (slot, value) in scratch[..count].iter_mut().zip(queued.iter().take(count)) {
-                *slot = *value;
-            }
-            match self.inner.write(&scratch[..count], &mut Vec::new()) {
+            let (first, second) = queued.as_slices();
+            let first = &first[..first.len().min(16 * 1024)];
+            let second = &second[..second.len().min(16 * 1024 - first.len())];
+            let result = if second.is_empty() {
+                self.inner.write(first, &mut Vec::new())
+            } else {
+                self.inner.write_vectored(
+                    &[IoSlice::new(first), IoSlice::new(second)],
+                    &mut Vec::new(),
+                )
+            };
+            match result {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -134,9 +140,7 @@ impl<S: Stream> ReactorStream<S> {
                     ));
                 }
                 Ok(written) => {
-                    for _ in 0..written {
-                        queued.pop_front();
-                    }
+                    queued.drain(..written);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error),
@@ -255,12 +259,48 @@ impl<S: Stream + AsRawFd> Stream for ReactorStream<S> {
         buffers: &[IoSlice<'_>],
         fds: &mut Vec<RawFdContainer>,
     ) -> io::Result<usize> {
-        let total = buffers.iter().map(|buffer| buffer.len()).sum::<usize>();
-        let mut flattened = Vec::with_capacity(total);
-        for buffer in buffers {
-            flattened.extend_from_slice(buffer);
+        if !fds.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "XWM transport does not support ancillary descriptors",
+            ));
         }
-        self.write(&flattened, fds)
+        let total = buffers.iter().try_fold(0usize, |total, buffer| {
+            total
+                .checked_add(buffer.len())
+                .ok_or_else(|| io::Error::other("XWM output length overflow"))
+        })?;
+        if total == 0 {
+            return Ok(0);
+        }
+        let mut queued = self
+            .queued_output
+            .lock()
+            .expect("XWM output mutex poisoned");
+        let written = if self.flush_queued(&mut queued)? {
+            0
+        } else {
+            match self.inner.write_vectored(buffers, fds) {
+                Ok(written) => written,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
+                Err(error) => return Err(error),
+            }
+        };
+        // Preserve the exact accepted prefix if the remaining bytes cannot fit.
+        if total - written > MAX_XWM_OUTPUT_BYTES - queued.len() {
+            return if written > 0 {
+                Ok(written)
+            } else {
+                Err(io::Error::other("XWM output queue exceeded its hard bound"))
+            };
+        }
+        let mut skip = written;
+        for buffer in buffers {
+            let prefix = skip.min(buffer.len());
+            queued.extend(&buffer[prefix..]);
+            skip -= prefix;
+        }
+        Ok(total)
     }
 }
 
@@ -612,6 +652,35 @@ mod tests {
             assert_eq!(*stream.inner.received.lock().unwrap(), accepted);
             assert!(!stream.wants_writable());
         }
+    }
+
+    #[test]
+    fn vectored_short_writes_preserve_order_across_slices_and_ring_wrap() {
+        let stream = scripted_stream(VecDeque::from([3, 0, 0, 2, 0, 1, 0]));
+        let buffers = [
+            IoSlice::new(b"abcde"),
+            IoSlice::new(b""),
+            IoSlice::new(b"fghijkl"),
+        ];
+        assert_eq!(
+            stream.write_vectored(&buffers, &mut Vec::new()).unwrap(),
+            12
+        );
+        assert_eq!(*stream.inner.received.lock().unwrap(), b"abc");
+        assert_eq!(
+            stream
+                .write_vectored(
+                    &[IoSlice::new(b"mnop"), IoSlice::new(b"qrst")],
+                    &mut Vec::new()
+                )
+                .unwrap(),
+            8
+        );
+        while stream.flush_pending().unwrap() {}
+        assert_eq!(
+            *stream.inner.received.lock().unwrap(),
+            b"abcdefghijklmnopqrst"
+        );
     }
 
     #[test]

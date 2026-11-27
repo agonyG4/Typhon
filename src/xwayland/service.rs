@@ -132,6 +132,8 @@ struct RunningResources {
     private_wayland: Option<UnixStream>,
     xwm: Xwm,
     xwm_reactor_token: Option<u64>,
+    // x11rb may have buffered events after the kernel socket has become idle.
+    drain_pending: bool,
     stderr: Option<StderrPipe>,
 }
 
@@ -413,6 +415,15 @@ impl XwaylandService {
         self.note_reactor_registration_with_token_impl(registration, registered, reactor_token);
     }
 
+    /// Resume only the live generation's budget-exhausted XWM drain. This
+    /// also handles events already buffered in x11rb with no fresh EPOLLIN.
+    pub fn resume_managed_xwm(&mut self, supervisor: &mut ChildSupervisor) -> bool {
+        if !matches!(&self.state, ServiceState::Running(resources) if resources.drain_pending) {
+            return false;
+        }
+        self.drain_managed_xwm(supervisor)
+    }
+
     fn drain_managed_xwm(&mut self, supervisor: &mut ChildSupervisor) -> bool {
         let started = std::time::Instant::now();
         let outgoing_sources_before = match &self.state {
@@ -438,7 +449,9 @@ impl XwaylandService {
             _ => return false,
         };
         let drain = match &mut self.state {
-            ServiceState::Running(resources) => resources.xwm.drain_events(256),
+            ServiceState::Running(resources) => resources
+                .xwm
+                .drain_events_for_frame(64, std::time::Duration::from_micros(750)),
             _ => return false,
         };
         match drain {
@@ -563,6 +576,9 @@ impl XwaylandService {
                 if drain.budget_exhausted {
                     self.metrics.xwm_drain_budget_exhaustions =
                         self.metrics.xwm_drain_budget_exhaustions.saturating_add(1);
+                }
+                if let ServiceState::Running(resources) = &mut self.state {
+                    resources.drain_pending = drain.budget_exhausted;
                 }
                 drain.budget_exhausted
             }
@@ -1230,6 +1246,7 @@ impl XwaylandService {
             private_wayland: resources.private_wayland,
             xwm,
             xwm_reactor_token: None,
+            drain_pending: false,
             stderr: resources.stderr,
         }));
         self.metrics.state_transitions = self.metrics.state_transitions.saturating_add(1);

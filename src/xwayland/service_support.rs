@@ -663,6 +663,7 @@ impl XwaylandService {
                     private_wayland: resources.private_wayland,
                     xwm,
                     xwm_reactor_token: None,
+                    drain_pending: false,
                     stderr: resources.stderr,
                 }));
                 self.metrics.state_transitions = self.metrics.state_transitions.saturating_add(1);

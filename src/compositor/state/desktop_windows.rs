@@ -1900,6 +1900,24 @@ impl CompositorState {
                 WindowBackend::X11(handle) => self.x11_resize_interaction_epoch(handle),
                 WindowBackend::Xdg(_) => None,
             });
+        // Consecutive intermediate updates in one X11 resize epoch are replaceable.
+        // Do not cross a finalize, move, focus, mode change, or other command barrier.
+        if resizing
+            && resize_epoch.is_some()
+            && let Some(crate::compositor::window_backend::WindowBackendCommand::Configure {
+                window: previous_window,
+                geometry: previous_geometry,
+                mode: previous_mode,
+                resizing: true,
+                resize_epoch: previous_epoch,
+            }) = self.backend_commands.last_mut()
+            && *previous_window == window_id
+            && *previous_mode == mode
+            && *previous_epoch == resize_epoch
+        {
+            *previous_geometry = geometry;
+            return;
+        }
         self.backend_commands.push(
             crate::compositor::window_backend::WindowBackendCommand::Configure {
                 window: window_id,

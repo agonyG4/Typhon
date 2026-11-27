@@ -442,6 +442,26 @@ fn incomplete_override_redirect_query_tree_reply_does_not_remove_live_window() {
 }
 
 #[test]
+fn frame_budget_yields_and_resumes_queued_x11_events() {
+    let (mut xwm, mut peer) = test_fixture(generation(252));
+    let mut property = [0_u8; 32];
+    property[0] = 28;
+    property[4..8].copy_from_slice(&0xdead_beef_u32.to_ne_bytes());
+    for _ in 0..40 {
+        peer.write_all(&property).expect("queue property event");
+    }
+    let partial = xwm
+        .drain_events_for_frame(64, std::time::Duration::ZERO)
+        .unwrap();
+    assert_eq!(partial.events_processed, 16);
+    assert!(partial.budget_exhausted);
+    assert!(!partial.quiescent);
+    let remaining = xwm.drain_events(256).unwrap();
+    assert_eq!(remaining.events_processed, 24);
+    assert!(remaining.quiescent);
+}
+
+#[test]
 fn partial_xwm_drain_does_not_emit_root_snapshot_before_queued_lifecycle_events() {
     let generation = generation(253);
     let (mut xwm, mut peer) = test_fixture(generation);

@@ -373,7 +373,26 @@ impl Xwm {
     }
 
     pub fn drain_events(&mut self, budget: usize) -> Result<XwmDrain, XwmError> {
+        self.drain_events_impl(budget, None)
+    }
+
+    // Keep a soft CPU-time budget on the native compositor's reactor path.
+    // Check between small rounds, not between individual protocol operations.
+    pub(crate) fn drain_events_for_frame(
+        &mut self,
+        budget: usize,
+        time_budget: std::time::Duration,
+    ) -> Result<XwmDrain, XwmError> {
+        self.drain_events_impl(budget, Some((std::time::Instant::now(), time_budget)))
+    }
+
+    fn drain_events_impl(
+        &mut self,
+        budget: usize,
+        time_budget: Option<(std::time::Instant, std::time::Duration)>,
+    ) -> Result<XwmDrain, XwmError> {
         let budget = budget.min(XWM_EVENT_BUDGET);
+        let quantum = if time_budget.is_some() { 16 } else { budget };
         let mut events_processed = 0;
         let mut replies_processed = 0;
         let mut selection_replies_processed = 0;
@@ -384,7 +403,7 @@ impl Xwm {
         let mut proxy_replies_quiescent = budget != 0;
         let mut budget_exhausted = false;
         loop {
-            let event_budget = budget.saturating_sub(events_processed);
+            let event_budget = budget.saturating_sub(events_processed).min(quantum);
             let event_drain = if event_budget == 0 {
                 events_quiescent = false;
                 budget_exhausted = budget_exhausted || budget != 0;
@@ -397,7 +416,7 @@ impl Xwm {
                 self.poll_root_event_mask()?;
                 Some(drain)
             };
-            let reply_budget = budget.saturating_sub(replies_processed);
+            let reply_budget = budget.saturating_sub(replies_processed).min(quantum);
             let reply_drain = if reply_budget == 0 {
                 property_replies_quiescent = false;
                 budget_exhausted = budget_exhausted || budget != 0;
@@ -409,7 +428,9 @@ impl Xwm {
                 budget_exhausted |= drain.budget_exhausted;
                 Some(drain)
             };
-            let selection_budget = budget.saturating_sub(selection_replies_processed);
+            let selection_budget = budget
+                .saturating_sub(selection_replies_processed)
+                .min(quantum);
             let selection_reply_drain = if selection_budget == 0 {
                 selection_replies_quiescent = false;
                 budget_exhausted = budget_exhausted || budget != 0;
@@ -422,7 +443,9 @@ impl Xwm {
                 budget_exhausted |= drain.budget_exhausted;
                 Some(drain)
             };
-            let payload_budget = budget.saturating_sub(selection_replies_processed);
+            let payload_budget = budget
+                .saturating_sub(selection_replies_processed)
+                .min(quantum);
             let payload_reply_drain = if payload_budget == 0 {
                 payload_replies_quiescent = false;
                 budget_exhausted = budget_exhausted || budget != 0;
@@ -439,7 +462,9 @@ impl Xwm {
                 budget_exhausted |= drain.budget_exhausted;
                 Some(drain)
             };
-            let proxy_budget = budget.saturating_sub(selection_replies_processed);
+            let proxy_budget = budget
+                .saturating_sub(selection_replies_processed)
+                .min(quantum);
             let proxy_reply_drain = if proxy_budget == 0 {
                 proxy_replies_quiescent = false;
                 budget_exhausted = budget_exhausted || budget != 0;
@@ -456,7 +481,9 @@ impl Xwm {
                 budget_exhausted |= drain.budget_exhausted;
                 Some(drain)
             };
-            let dnd_budget = budget.saturating_sub(selection_replies_processed);
+            let dnd_budget = budget
+                .saturating_sub(selection_replies_processed)
+                .min(quantum);
             let dnd_reply_drain = if dnd_budget == 0 {
                 selection_replies_quiescent = false;
                 budget_exhausted = budget_exhausted || budget != 0;
@@ -483,6 +510,13 @@ impl Xwm {
                 && proxy_reply_drain.is_none_or(|drain| drain.processed == 0)
                 && dnd_reply_drain.is_none_or(|processed| processed == 0)
             {
+                break;
+            }
+            if time_budget.is_some_and(|(started, limit)| started.elapsed() >= limit) {
+                budget_exhausted = true;
+                events_quiescent = false;
+                property_replies_quiescent = false;
+                selection_replies_quiescent = false;
                 break;
             }
         }

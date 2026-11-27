@@ -394,6 +394,47 @@ fn read_fixture_requests(peer: &mut UnixStream) -> Vec<u8> {
 }
 
 #[test]
+fn managed_xwm_budget_continuation_drains_without_another_socket_event() {
+    use std::io::Write;
+    let _lock = display_test_lock();
+    let (root, mut service, mut supervisor) =
+        service_at_root_with_sleeping_binary(XwaylandMode::ManagedLazy, "xwm-budget-continuation");
+    service.handle_listener_readiness(&mut supervisor).unwrap();
+    let generation = service.generation().unwrap();
+    let mut peer = service
+        .install_running_xwm_focus_fixture_for_tests(generation, 41, 0)
+        .unwrap();
+    let mut property = [0_u8; 32];
+    property[0] = 28;
+    property[4..8].copy_from_slice(&0xdead_beef_u32.to_ne_bytes());
+    for _ in 0..160 {
+        peer.write_all(&property).unwrap();
+    }
+    assert!(
+        service
+            .handle_reactor_event(
+                XwaylandReactorPurpose::Xwm,
+                Some(generation),
+                libc::EPOLLIN as u32,
+                &mut supervisor
+            )
+            .unwrap()
+    );
+    assert!(service.metrics.xwm_events_received <= 64);
+    for _ in 0..20 {
+        if !service.resume_managed_xwm(&mut supervisor) {
+            break;
+        }
+    }
+    assert_eq!(service.metrics.xwm_events_received, 160);
+    assert!(!service.resume_managed_xwm(&mut supervisor));
+    service.emergency_cleanup(&mut supervisor).unwrap();
+    drop(service);
+    drop(supervisor);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn timer_only_focus_deadline_is_consumed_by_the_service_timer_api() {
     let _lock = display_test_lock();
     let (root, mut service, mut supervisor) =
