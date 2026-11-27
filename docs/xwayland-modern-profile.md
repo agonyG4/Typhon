@@ -1,7 +1,7 @@
 # Typhon modern XWayland profile
 
 Typhon's modern XWayland implementation is a local-only profile that is
-enabled by default in lazy mode. It does not claim support for X11 applications
+available as an explicit opt-in in lazy mode. It does not claim support for X11 applications
 until the managed profile is running; the compositor remains usable when
 XWayland is absent, crashes, or is rejected by the protocol checks.
 
@@ -9,7 +9,11 @@ XWayland is absent, crashes, or is rejected by the protocol checks.
 
 `TYPHON_XWAYLAND` accepts these values:
 
-- unset or `lazy` (the default): enable the managed profile. The service starts
+- unset or `satellite` (the default): use external xwayland-satellite, started
+  on the first local display connection. The standard launcher verifies
+  `--test-listenfd-support` before exposing X11; if the probe fails it continues
+  in Wayland-only mode. `TYPHON_XWAYLAND_SATELLITE_BINARY` overrides the binary.
+- `lazy`: enable the native managed profile. The service starts
   on the first local display connection and exports `DISPLAY` and
   `XAUTHORITY` only after the private XWayland client, committed shell
   binding, and XWM startup have all completed for the same generation.
@@ -28,6 +32,10 @@ the production default is `Xwayland` resolved through `PATH`.
 `TYPHON_XWAYLAND_LOG=1` forwards the bounded XWayland stderr ring.
 
 ## Security and readiness
+
+The following authentication and readiness details describe the native profile.
+Satellite uses the local listening sockets but currently does not export an
+Xauthority cookie.
 
 Each enabled service owns one display number, its lock, both local Unix
 listeners, and a private `0600` Xauthority file under
