@@ -3263,6 +3263,99 @@ fn precomputed_variant_pixels(
 }
 
 #[test]
+fn precomputed_kawase_reuses_downsample_storage_on_the_way_up() {
+    use oblivion_one::effects::{
+        CompiledPrecomputedBackdropBuild, DualKawaseBlurSpec, PrecomputedBackdropBuildStage,
+        PrecomputedBackdropCapturePlan,
+    };
+    let mut harness = GlesEffectTestHarness::new(64, 64);
+    harness.install_texture_backed_output();
+    let bounds = EffectRect::new(0, 0, 64, 64).unwrap();
+    let build = CompiledPrecomputedBackdropBuild {
+        capture: PrecomputedBackdropCapturePlan {
+            domain: bounds,
+            width: 64,
+            height: 64,
+            working_space: EffectWorkingSpace::OutputEncodedSrgb,
+        },
+        blur: DualKawaseBlurSpec::new(2.0, 2, 1.0).unwrap(),
+        output_bounds: bounds,
+        working_space: EffectWorkingSpace::LinearSrgb,
+        stages: vec![
+            PrecomputedBackdropBuildStage::SceneCaptureReplay,
+            PrecomputedBackdropBuildStage::KawaseDownsample {
+                level: 1,
+                width: 32,
+                height: 32,
+            },
+            PrecomputedBackdropBuildStage::KawaseDownsample {
+                level: 2,
+                width: 16,
+                height: 16,
+            },
+            PrecomputedBackdropBuildStage::KawaseUpsample {
+                level: 1,
+                width: 32,
+                height: 32,
+            },
+            PrecomputedBackdropBuildStage::KawaseUpsample {
+                level: 0,
+                width: 64,
+                height: 64,
+            },
+        ],
+    };
+    let resources = &mut harness.renderer.effect_runtime.effect_resources;
+    let before = resources.metrics();
+    let capture = resources
+        .acquire(
+            &harness.gl,
+            EffectTextureKey::new(
+                64,
+                64,
+                EffectTextureFormat::Rgba8,
+                EffectTextureFilter::Linear,
+                build.capture.working_space,
+            ),
+        )
+        .unwrap();
+    resources.bind_render_target(&harness.gl, &capture).unwrap();
+    unsafe {
+        harness.gl.disable(glow::SCISSOR_TEST);
+        harness.gl.clear_color(0.5, 0.5, 0.5, 1.0);
+        harness.gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+    resources.unbind_render_target(&harness.gl);
+    let (stats, owner) = {
+        let mut context = harness.renderer.effect_execution_context();
+        effects::execute_precomputed_backdrop_build(
+            &mut context,
+            &build,
+            capture,
+            None,
+            OutputFramebufferOrigin::BottomLeft,
+        )
+    }
+    .unwrap();
+    let resources = &mut harness.renderer.effect_runtime.effect_resources;
+    let after = resources.metrics();
+    assert_eq!(stats.passes, 5);
+    assert_eq!(after.allocation_count - before.allocation_count, 4);
+    assert_eq!(after.reuse_count - before.reuse_count, 1);
+    assert_eq!(
+        after.checked_out_texture_count - before.checked_out_texture_count,
+        1
+    );
+    // Only one 32x32 FP16 backing exists, not one for each direction.
+    assert_eq!(
+        after.current_bytes - before.current_bytes,
+        64 * 64 * 4 + (32 * 32 + 16 * 16 + 64 * 64) * 8
+    );
+    assert_eq!(owner.key.format, EffectTextureFormat::Rgba16Float);
+    resources.release(owner).unwrap();
+}
+
+#[test]
 fn precomputed_baseline_only_scene_content_matches_exact_gles_pixels() {
     assert_precomputed_window_pixels_match_exact(OutputFramebufferOrigin::BottomLeft);
 }

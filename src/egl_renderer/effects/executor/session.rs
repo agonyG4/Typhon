@@ -222,7 +222,11 @@ pub(crate) fn execute_precomputed_backdrop_build(
     timing_scope: Option<super::super::gpu_timing::GraphTimingScope>,
     framebuffer_origin: OutputFramebufferOrigin,
 ) -> RendererResult<(EffectExecutionStats, PooledEffectTexture)> {
-    let mut owned_textures = vec![capture_texture];
+    // A Kawase chain is strictly sequential: each stage consumes only the
+    // preceding texture. Keep at most two leases, so matching downsample
+    // dimensions can be recycled on the way back up.
+    let mut owned_textures = Vec::with_capacity(2);
+    owned_textures.push(capture_texture);
     let capture_pixels =
         u64::from(build.capture.width).saturating_mul(u64::from(build.capture.height));
     let mut stats = EffectExecutionStats {
@@ -255,7 +259,6 @@ pub(crate) fn execute_precomputed_backdrop_build(
             origin: oblivion_one::effects::GraphTextureOrigin::BottomLeft,
         };
         let mut input_is_linear = false;
-        let mut output_index = 0;
         for (stage_index, stage) in build.stages.iter().copied().enumerate().skip(1) {
             let (kind, width, height) = match stage {
                 oblivion_one::effects::PrecomputedBackdropBuildStage::KawaseDownsample {
@@ -278,7 +281,7 @@ pub(crate) fn execute_precomputed_backdrop_build(
             let input_texture = renderer
                 .runtime
                 .effect_resources
-                .texture(&owned_textures[output_index])
+                .texture(&owned_textures[0])
                 .ok_or_else(|| io::Error::other("precomputed backdrop input is not realized"))?;
             let output = renderer.runtime.effect_resources.acquire(
                 renderer.gl,
@@ -291,7 +294,6 @@ pub(crate) fn execute_precomputed_backdrop_build(
                 ),
             )?;
             owned_textures.push(output);
-            output_index = owned_textures.len() - 1;
             let output_layout = FullscreenTextureLayout {
                 width,
                 height,
@@ -326,7 +328,7 @@ pub(crate) fn execute_precomputed_backdrop_build(
                 renderer,
                 input_texture,
                 input_layout,
-                &owned_textures[output_index],
+                &owned_textures[1],
                 output_layout,
                 kind,
                 build.blur.radius,
@@ -337,6 +339,12 @@ pub(crate) fn execute_precomputed_backdrop_build(
             );
             renderer.end_precomputed_build_stage(span);
             draw_result?;
+
+            // Commands in this GLES context are ordered. Once the sampling
+            // draw is queued, the previous input may be recycled for a later
+            // draw without changing pixels or requiring a CPU/GPU fence wait.
+            let previous = owned_textures.swap_remove(0);
+            renderer.runtime.effect_resources.release(previous)?;
 
             stats.passes = stats.passes.saturating_add(1);
             stats.resource_acquisitions = stats.resource_acquisitions.saturating_add(1);
@@ -352,7 +360,7 @@ pub(crate) fn execute_precomputed_backdrop_build(
             input_layout = output_layout;
             input_is_linear = true;
         }
-        Ok(output_index)
+        Ok(0)
     })();
 
     renderer.end_precomputed_build_scope(timing_scope);
