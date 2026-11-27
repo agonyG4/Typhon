@@ -141,21 +141,6 @@ impl CompositorState {
         self.publish_workspace_state();
     }
 
-    /// Super+N counts desktops like macOS: fullscreen Spaces have no number,
-    /// so desktop N is the Nth workspace that is not a Space.
-    pub(in crate::compositor) fn desktop_workspace(
-        &self,
-        number: WorkspaceId,
-    ) -> Option<WorkspaceId> {
-        let mut desktops = self
-            .workspace_manager
-            .workspaces()
-            .filter(|&workspace| self.fullscreen_workspace_origin(workspace).is_none())
-            .collect::<Vec<_>>();
-        desktops.sort_unstable();
-        desktops.get(number.get() as usize - 1).copied()
-    }
-
     /// Moves a fullscreen window out of its Space onto `target`, still
     /// fullscreen there; the Space closes and the view follows the window.
     fn move_fullscreen_space_to_workspace(&mut self, root: WindowId, target: WorkspaceId) -> bool {

@@ -2555,9 +2555,11 @@ pub(crate) fn apply_native_window_action(
         NativeWindowAction::ToggleWorkspaceOverview { application } => {
             server.toggle_workspace_overview(application)
         }
-        NativeWindowAction::SwitchWorkspace(workspace) => server.switch_to_desktop(workspace),
+        NativeWindowAction::SwitchWorkspace(workspace) => {
+            server.switch_workspace_leaving_special(workspace)
+        }
         NativeWindowAction::MoveFocusedWindowToWorkspace(workspace) => {
-            server.move_focused_window_to_desktop(workspace)
+            server.move_focused_window_to_workspace(workspace)
         }
         NativeWindowAction::ToggleSpecialWorkspace(special) => {
             server.toggle_special_workspace(special);
