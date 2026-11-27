@@ -289,7 +289,6 @@ impl CompositorState {
             .expect("configured output size is nonzero");
         let scene = self.canonical_presentation_scene();
         let active_surfaces = scene.surfaces.as_ref();
-        let coverage = self.presentation_coverage_analysis_for_scene(&scene);
         let fullscreen_plan = &scene.fullscreen_plan;
         // Without a source surface the effect analysis only describes why the
         // scene is not scanned out; the decision path skips it.
@@ -322,6 +321,7 @@ impl CompositorState {
             scene.surface_origins.as_ref(),
             1.0,
         );
+        let coverage = self.presentation_coverage_analysis_for_scene(&scene, &render_targets);
         let active_drag_icon_visible = self
             .active_drag_icon_surface_id()
             .into_iter()

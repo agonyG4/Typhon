@@ -735,6 +735,7 @@ pub struct AdaptiveRenderJournal {
     last_sample_at: Option<MonotonicTimestampNs>,
     pub(crate) missed_deadlines: u64,
     miss_recovery_remaining: usize,
+    prediction_cache: [Cell<Option<(u64, u64, RenderPrediction)>>; 2],
 }
 
 impl Default for AdaptiveRenderJournal {
@@ -755,12 +756,19 @@ impl Default for AdaptiveRenderJournal {
             last_sample_at: None,
             missed_deadlines: 0,
             miss_recovery_remaining: 0,
+            prediction_cache: [Cell::new(None), Cell::new(None)],
         }
     }
 }
 
 impl AdaptiveRenderJournal {
+    fn invalidate_prediction(&mut self) {
+        self.prediction_cache[0].set(None);
+        self.prediction_cache[1].set(None);
+    }
+
     pub fn record_render_sample(&mut self, sample_ns: u64, at: MonotonicTimestampNs) {
+        self.invalidate_prediction();
         if let Some(previous_at) = self.last_sample_at {
             let previous_mean = self.ewma_render_ns;
             let previous_deviation = self.upper_render_deviation_ns;
@@ -785,33 +793,40 @@ impl AdaptiveRenderJournal {
     }
 
     pub fn record_wake_lateness(&mut self, sample_ns: u64) {
+        self.invalidate_prediction();
         self.wake_lateness_samples_ns.push(sample_ns);
     }
 
     pub fn record_atomic_submit(&mut self, sample_ns: u64) {
+        self.invalidate_prediction();
         self.atomic_submit_samples_ns.push(sample_ns);
     }
 
     pub fn record_worker_queue_residency(&mut self, sample_ns: u64) {
+        self.invalidate_prediction();
         self.worker_queue_residency_samples_ns.push(sample_ns);
     }
 
     pub fn record_fixed_timed_wake(&mut self, sample_ns: u64) {
+        self.invalidate_prediction();
         self.worker_submit_wake_lateness_samples_ns.push(sample_ns);
     }
 
     pub fn record_worker_service(&mut self, pre_submit_ns: u64, dispatch_ns: u64) {
+        self.invalidate_prediction();
         self.worker_pre_submit_samples_ns.push(pre_submit_ns);
         self.worker_dispatch_samples_ns.push(dispatch_ns);
     }
 
     pub fn record_fixed_submission_budget(&mut self, sample_ns: u64) {
         if sample_ns > 0 {
+            self.invalidate_prediction();
             push_bounded(&mut self.fixed_submission_budget_samples_ns, sample_ns);
         }
     }
 
     pub fn record_target_slip(&mut self, sample_ns: u64) {
+        self.invalidate_prediction();
         self.target_slip_samples_ns.push(sample_ns);
     }
 
@@ -842,6 +857,7 @@ impl AdaptiveRenderJournal {
     ) -> Option<(u64, u64)> {
         let exact_branch_samples = exact_parallel_branch_samples_ns(&observation);
         if let Some((render_ready_ns, queue_ready_ns)) = exact_branch_samples {
+            self.invalidate_prediction();
             // Time a ready frame spent waiting for its predecessor's pageflip
             // exists only because credit 2 queued it behind another primary.
             // Counting it as service made Q predict overlap, which held
@@ -878,6 +894,7 @@ impl AdaptiveRenderJournal {
     pub fn note_proven_deadline_miss(&mut self, disposition: EstimatorRecoveryDisposition) {
         self.missed_deadlines = self.missed_deadlines.saturating_add(1);
         if disposition == EstimatorRecoveryDisposition::ResetIndependentHorizon {
+            self.invalidate_prediction();
             self.miss_recovery_remaining = MISS_RECOVERY_EXACT_SUCCESSES;
         }
     }
@@ -961,6 +978,24 @@ impl AdaptiveRenderJournal {
         kms_apply_guard_ns: u64,
     ) -> RenderPrediction {
         let refresh_ns = duration_ns(refresh_interval).max(1);
+        let cache = &self.prediction_cache[usize::from(cold_wake)];
+        if let Some((cached_refresh, cached_guard, prediction)) = cache.get()
+            && cached_refresh == refresh_ns
+            && cached_guard == kms_apply_guard_ns
+        {
+            return prediction;
+        }
+        let prediction = self.compute_prediction(refresh_ns, cold_wake, kms_apply_guard_ns);
+        cache.set(Some((refresh_ns, kms_apply_guard_ns, prediction)));
+        prediction
+    }
+
+    fn compute_prediction(
+        &self,
+        refresh_ns: u64,
+        cold_wake: bool,
+        kms_apply_guard_ns: u64,
+    ) -> RenderPrediction {
         let p90 = self.p90_recent_render_ns();
         let central_risk = self
             .ewma_render_ns
@@ -3079,6 +3114,53 @@ mod exact_parallel_diagnostics_tests {
         );
         assert_eq!(after_eviction.selected_source.as_str(), "evidence_ceiling");
         assert_eq!(history.risk_ns(), after_eviction.selected_risk_ns);
+    }
+
+    #[test]
+    fn prediction_cache_matches_uncached_after_inputs_change() {
+        let refresh = Duration::from_nanos(REFRESH_NS);
+        let mut journal = AdaptiveRenderJournal::default();
+        fn check(journal: &AdaptiveRenderJournal, refresh: Duration, guard: u64) {
+            for cold in [false, true] {
+                let expected = journal.compute_prediction(duration_ns(refresh).max(1), cold, guard);
+                assert_eq!(journal.base_prediction(refresh, cold, guard), expected);
+                assert_eq!(journal.base_prediction(refresh, cold, guard), expected);
+                assert!(journal.prediction_cache[usize::from(cold)].get().is_some());
+            }
+        }
+        check(&journal, refresh, 300_000);
+        macro_rules! update {
+            ($operation:expr) => {{
+                $operation;
+                assert!(
+                    journal
+                        .prediction_cache
+                        .iter()
+                        .all(|entry| entry.get().is_none())
+                );
+                check(&journal, refresh, 300_000);
+            }};
+        }
+        update!(journal.record_render_sample(1_000_000, MonotonicTimestampNs::new(1)));
+        update!(journal.record_wake_lateness(800_000));
+        update!(journal.record_atomic_submit(100_000));
+        update!(journal.record_worker_queue_residency(250_000));
+        update!(journal.record_fixed_timed_wake(120_000));
+        update!(journal.record_worker_service(80_000, 200_000));
+        update!(journal.record_fixed_submission_budget(700_000));
+        update!(journal.record_frame_service_observation(observation(
+            100_000_000,
+            103_000_000,
+            101_000_000,
+        )));
+        update!(journal.record_target_slip(500_000));
+        update!(
+            journal
+                .note_proven_deadline_miss(EstimatorRecoveryDisposition::ResetIndependentHorizon)
+        );
+        check(&journal, refresh, 900_000);
+        check(&journal, Duration::from_millis(16), 900_000);
+        update!(journal.reset());
     }
 
     #[test]

@@ -609,6 +609,11 @@ impl NativeEventLoop {
     }
 
     pub fn arm_deadline(&mut self, deadline_ns: Option<u64>) -> io::Result<()> {
+        // wait() clears the cached identity after consuming an expiration.
+        // Do not reset an already armed timer (including an unread expiration).
+        if self.armed_deadline_ns == deadline_ns {
+            return Ok(());
+        }
         let value = deadline_ns.unwrap_or(0);
         let timer_spec = libc::itimerspec {
             it_interval: libc::timespec {
@@ -2020,6 +2025,21 @@ mod tests {
 
         assert!(wakeup.reasons.timer());
         assert!(wakeup.timer_lateness_ns.is_some());
+        assert_eq!(event_loop.armed_deadline_ns(), None);
+    }
+
+    #[test]
+    fn unchanged_deadline_preserves_pending_expiration_and_can_rearm_after_read() {
+        let mut event_loop = NativeEventLoop::new().unwrap();
+        let deadline = monotonic_now_ns().unwrap();
+        event_loop.arm_deadline(Some(deadline)).unwrap();
+        event_loop.arm_deadline(Some(deadline)).unwrap();
+        assert!(event_loop.wait().unwrap().reasons.timer());
+        assert_eq!(event_loop.armed_deadline_ns(), None);
+        event_loop.arm_deadline(Some(deadline)).unwrap();
+        assert!(event_loop.wait().unwrap().reasons.timer());
+        assert_eq!(event_loop.fired_deadline_ns(), Some(deadline));
+        event_loop.arm_deadline(None).unwrap();
         assert_eq!(event_loop.armed_deadline_ns(), None);
     }
 

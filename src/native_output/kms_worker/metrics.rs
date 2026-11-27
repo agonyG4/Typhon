@@ -114,25 +114,20 @@ impl AtomicTimingSummary {
     fn snapshot(&self) -> TimingSummarySnapshot {
         let count = self.count.load(Ordering::Relaxed);
         let total_ns = self.total_ns.load(Ordering::Relaxed);
+        let [p50_ns, p95_ns, p99_ns] =
+            percentile_buckets(count, UNSIGNED_BUCKET_LIMITS_NS, 0, |index| {
+                self.buckets[index].load(Ordering::Relaxed)
+            });
         TimingSummarySnapshot {
             count,
             total_ns,
             last_ns: self.last_ns.load(Ordering::Relaxed),
             mean_ns: if count == 0 { 0 } else { total_ns / count },
-            p50_ns: self.percentile_ns(count, 50),
-            p95_ns: self.percentile_ns(count, 95),
-            p99_ns: self.percentile_ns(count, 99),
+            p50_ns,
+            p95_ns,
+            p99_ns,
             max_ns: self.max_ns.load(Ordering::Relaxed),
         }
-    }
-
-    fn percentile_ns(&self, count: u64, percentile: u64) -> u64 {
-        if count == 0 {
-            return 0;
-        }
-        percentile_bucket(count, percentile, UNSIGNED_BUCKET_LIMITS_NS, |index| {
-            self.buckets[index].load(Ordering::Relaxed)
-        })
     }
 }
 
@@ -176,6 +171,10 @@ impl AtomicSignedTimingSummary {
     fn snapshot(&self) -> SignedTimingSummarySnapshot {
         let count = self.count.load(Ordering::Relaxed);
         let total_ns = self.total_ns.load(Ordering::Relaxed);
+        let [p50_ns, p95_ns, p99_ns] =
+            percentile_buckets(count, SIGNED_BUCKET_LIMITS_NS, 0, |index| {
+                self.buckets[index].load(Ordering::Relaxed)
+            });
         SignedTimingSummarySnapshot {
             count,
             total_ns,
@@ -185,9 +184,9 @@ impl AtomicSignedTimingSummary {
             } else {
                 total_ns / i64::try_from(count).unwrap_or(i64::MAX)
             },
-            p50_ns: self.percentile_ns(count, 50),
-            p95_ns: self.percentile_ns(count, 95),
-            p99_ns: self.percentile_ns(count, 99),
+            p50_ns,
+            p95_ns,
+            p99_ns,
             min_ns: if count == 0 {
                 0
             } else {
@@ -200,49 +199,49 @@ impl AtomicSignedTimingSummary {
             },
         }
     }
-
-    fn percentile_ns(&self, count: u64, percentile: u64) -> i64 {
-        if count == 0 {
-            return 0;
-        }
-        percentile_bucket_signed(count, percentile, SIGNED_BUCKET_LIMITS_NS, |index| {
-            self.buckets[index].load(Ordering::Relaxed)
-        })
-    }
 }
 
-fn percentile_bucket<T: Copy, const N: usize>(
+/// Read each atomic histogram bucket at most once, rather than rescanning
+/// the shared cache lines separately for each reported quantile.
+fn percentile_buckets<T: Copy, const N: usize>(
     count: u64,
-    percentile: u64,
     limits: [T; N],
+    empty: T,
     read_bucket: impl Fn(usize) -> u64,
-) -> T {
-    let rank = count.saturating_mul(percentile).saturating_add(99) / 100;
+) -> [T; 3] {
+    if count == 0 {
+        return [empty; 3];
+    }
+    let ranks = [50, 95, 99].map(|p| count.saturating_mul(p).saturating_add(99) / 100);
+    let mut result = [limits[N - 1]; 3];
     let mut seen = 0u64;
+    let mut next = 0;
     for (index, limit) in limits.into_iter().enumerate() {
         seen = seen.saturating_add(read_bucket(index));
-        if seen >= rank {
-            return limit;
+        while next < ranks.len() && seen >= ranks[next] {
+            result[next] = limit;
+            next += 1;
+        }
+        if next == ranks.len() {
+            break;
         }
     }
-    limits[N - 1]
+    result
 }
 
-fn percentile_bucket_signed<T: Copy, const N: usize>(
-    count: u64,
-    percentile: u64,
-    limits: [T; N],
-    read_bucket: impl Fn(usize) -> u64,
-) -> T {
-    let rank = count.saturating_mul(percentile).saturating_add(99) / 100;
-    let mut seen = 0u64;
-    for (index, limit) in limits.into_iter().enumerate() {
-        seen = seen.saturating_add(read_bucket(index));
-        if seen >= rank {
-            return limit;
-        }
-    }
-    limits[N - 1]
+#[test]
+fn histogram_percentiles_share_one_bucket_pass() {
+    let reads = std::cell::Cell::new(0);
+    let values = percentile_buckets(100, [10, 20, 30, 40], 0, |i| {
+        reads.set(reads.get() + 1);
+        [50, 45, 4, 1][i]
+    });
+    assert_eq!(values, [10, 20, 30]);
+    assert_eq!(reads.get(), 3);
+    assert_eq!(
+        percentile_buckets(0, [-10, 0, 10], 0, |_| panic!("empty histogram")),
+        [0; 3]
+    );
 }
 
 #[derive(Debug, Default)]

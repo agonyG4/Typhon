@@ -9,14 +9,10 @@ impl CompositorState {
     pub(in crate::compositor) fn presentation_coverage_analysis_for_scene(
         &self,
         scene: &CanonicalPresentationScene<'_>,
+        render_targets: &[SurfaceTargetRect],
     ) -> PresentationCoverageAnalysis {
         let output_size = BufferSize::new(self.output_size.width, self.output_size.height)
             .expect("configured output size is nonzero");
-        let render_targets = crate::compositor::render::surface_render_space_targets(
-            scene.surfaces.as_ref(),
-            scene.surface_origins.as_ref(),
-            1.0,
-        );
         // A covering application group needs one application surface whose
         // target spans the whole output. Windowed desktops have none (the
         // wallpaper layer spans it but is never an application group), and
@@ -24,17 +20,20 @@ impl CompositorState {
         // main thread when built every cycle only to find that out. Popups
         // may join their parent's group, so they stay candidates.
         let output_rect = SurfaceTargetRect::new(0, 0, output_size.width, output_size.height);
-        let may_cover = scene
-            .surfaces
-            .iter()
-            .zip(render_targets.iter())
-            .any(|(surface, target)| {
-                target.intersection(output_rect) == Some(output_rect)
-                    && (self
-                        .window_id_for_surface(self.root_surface_id_for_surface(surface.surface_id))
-                        .is_some()
-                        || scene.popup_surface_ids.contains(&surface.surface_id))
-            });
+        let may_cover =
+            scene
+                .surfaces
+                .iter()
+                .zip(render_targets.iter())
+                .any(|(surface, target)| {
+                    target.intersection(output_rect) == Some(output_rect)
+                        && (self
+                            .window_id_for_surface(
+                                self.root_surface_id_for_surface(surface.surface_id),
+                            )
+                            .is_some()
+                            || scene.popup_surface_ids.contains(&surface.surface_id))
+                });
         if !may_cover {
             return PresentationCoverageAnalysis::default();
         }
@@ -47,7 +46,7 @@ impl CompositorState {
         analyze_presentation_coverage(
             scene.surfaces.as_ref(),
             &decorations,
-            &render_targets,
+            render_targets,
             scene.popup_surface_ids.as_ref(),
             output_size,
             |root_surface_id| self.window_id_for_surface(root_surface_id).is_some(),
