@@ -204,15 +204,20 @@ impl CursorMagnifier {
     /// When the next animation step (or the end of the hold) is due.
     pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
         let at = self.last_shake_at?;
+        // Anchored on the last presented step, never on `now`: a deadline
+        // derived from `now` is always in the future, so the animation would
+        // only advance when pointer motion happened to request a frame.
+        let next_step = self.last_step_at.map_or(now, |step| step + ANIMATION_STEP);
         let target = self.target(now);
         if (self.scale - target).abs() > SETTLE_EPSILON {
-            return Some(now + ANIMATION_STEP);
+            return Some(next_step);
         }
         if target > 1.0 {
             // Holding at full size: wake when the hold expires.
             return Some(at + HOLD_AFTER_SHAKE + Duration::from_millis(1));
         }
-        Some(now + ANIMATION_STEP)
+        // Settled back at 1x: one more step clears the engagement.
+        Some(next_step)
     }
 
     pub fn is_due(&self, now: Instant) -> bool {
@@ -507,6 +512,43 @@ mod tests {
         assert_eq!(magnifier.scale(), 1.0);
         assert!(!magnifier.engaged());
         assert_eq!(magnifier.next_deadline(now), None);
+    }
+
+    #[test]
+    fn still_pointer_shrinks_on_its_own_deadlines() {
+        let mut magnifier = CursorMagnifier {
+            enabled: true,
+            ..CursorMagnifier::default()
+        };
+        let mut now = Instant::now();
+        for stroke in 0..8 {
+            for step in 0..8 {
+                let progress = step as f64 * 25.0;
+                let x = if stroke % 2 == 0 {
+                    progress
+                } else {
+                    200.0 - progress
+                };
+                now += Duration::from_millis(8);
+                magnifier.note_motion(x, 0.0, now);
+                magnifier.advance(now);
+            }
+        }
+        // No more motion: only the magnifier's own deadlines drive frames,
+        // the way the runtime wakes and presents for it.
+        let mut frames = 0;
+        for _ in 0..2000 {
+            let Some(deadline) = magnifier.next_deadline(now) else {
+                break;
+            };
+            now = now.max(deadline);
+            assert!(magnifier.is_due(now));
+            magnifier.advance(now);
+            frames += 1;
+        }
+        assert_eq!(magnifier.scale(), 1.0);
+        assert!(!magnifier.engaged());
+        assert!(frames > 10, "shrink should animate over several frames");
     }
 
     #[test]
