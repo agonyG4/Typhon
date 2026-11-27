@@ -1682,6 +1682,68 @@ fn pending_close_consumes_the_same_held_buffer_on_unmap() {
 }
 
 #[test]
+fn satellite_close_keeps_dmabuf_live_until_client_unmaps() {
+    let (mut state, root, _, window_id, candidate, _) = direct_fullscreen_xdg_window();
+    let (_display, _client) =
+        super::window_decoration_tests::install_test_toplevel_role(&mut state, root);
+    state.window_mut(window_id).unwrap().x11_proxy_client = true;
+    state.focused_window_id = Some(window_id);
+    promote_direct_candidate(&mut state, &candidate, 12, 12_000);
+    let release = crate::compositor::state_data::DmabufReleaseObligation {
+        buffer_id: candidate.buffer_identity.id(),
+        release: crate::compositor::state_data::SurfaceBufferRelease::ExplicitSync(
+            ExplicitSyncPoint::for_tests_with_signal_script(
+                91,
+                candidate.buffer_identity.id().get(),
+                [true],
+            ),
+        ),
+    };
+    state.active_dmabuf_buffers.insert(root, release.clone());
+
+    assert!(state.close_focused_window());
+    assert!(!state.window_exit_payloads.is_pending_close(root));
+    assert!(!state.window_exit_payloads.has_prepared_root(root));
+    assert!(
+        state
+            .active_dmabuf_buffers
+            .get(&root)
+            .unwrap()
+            .same_release_token(&release)
+    );
+    assert_eq!(
+        state
+            .window_exit_payloads
+            .held_release_obligations()
+            .count(),
+        0
+    );
+
+    state.begin_xdg_empty_or_unmap_commit(root);
+    assert!(state.commit_surface_remove_content(
+        root,
+        SurfaceCommitSequence(2),
+        Vec::new(),
+        super::surface_transactions::SurfacePublicationSource::RemoveContent,
+    ));
+    let exits = state.active_window_exit_render_groups();
+    assert_eq!(exits.len(), 1);
+    assert_eq!(
+        exits[0].content.surfaces[0].buffer_id(),
+        candidate.buffer_identity.id()
+    );
+    assert_eq!(
+        state
+            .window_exit_payloads
+            .held_release_obligations()
+            .count(),
+        1
+    );
+    assert!(state.retire_window_exit_for_root(root));
+    assert_eq!(state.pending_dmabuf_buffer_releases.len(), 1);
+}
+
+#[test]
 fn close_focused_xdg_window_reserves_the_presented_frame() {
     let (mut state, root, node, window_id) =
         admission_window(super::super::window_state::ToplevelMode::Normal, (500, 400));

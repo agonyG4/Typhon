@@ -51,7 +51,15 @@ impl CompositorState {
                 {
                     return WindowActionOutcome::Unavailable;
                 }
-                self.reserve_pending_close(window.root_surface_id);
+                // Satellite translates Close into WM_DELETE_WINDOW. Keep its
+                // X11 buffers live until the client actually unmaps or destroys
+                // the role: pinning a presented DMA-BUF here can delay a final
+                // X11 Present/Wayland release that the client is waiting for.
+                // The normal unmap and role-teardown paths still prepare the
+                // exit animation from the last physically presented content.
+                if !window.x11_proxy_client {
+                    self.reserve_pending_close(window.root_surface_id);
+                }
                 WindowActionOutcome::Changed
             }
         }
