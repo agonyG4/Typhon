@@ -59,14 +59,16 @@ impl CompositorState {
             let occupied = self.occupied_workspaces();
             self.workspace_manager
                 .workspaces()
-                .filter(|&workspace| workspace != origin && self.workspace_is_free(workspace, &occupied))
+                .filter(|&workspace| {
+                    workspace != origin && self.workspace_is_free(workspace, &occupied)
+                })
                 .min_by_key(|&workspace| {
-                (
-                    self.workspace_manager.workspace_output(workspace) != output,
-                    workspace < origin,
-                    workspace,
-                )
-            })
+                    (
+                        self.workspace_manager.workspace_output(workspace) != output,
+                        workspace < origin,
+                        workspace,
+                    )
+                })
         });
         let Some(dedicated) = dedicated else {
             return;
@@ -137,6 +139,66 @@ impl CompositorState {
             self.close_workspace_gap(space.dedicated);
         }
         self.publish_workspace_state();
+    }
+
+    /// Super+N counts desktops like macOS: fullscreen Spaces have no number,
+    /// so desktop N is the Nth workspace that is not a Space.
+    pub(in crate::compositor) fn desktop_workspace(
+        &self,
+        number: WorkspaceId,
+    ) -> Option<WorkspaceId> {
+        let mut desktops = self
+            .workspace_manager
+            .workspaces()
+            .filter(|&workspace| self.fullscreen_workspace_origin(workspace).is_none())
+            .collect::<Vec<_>>();
+        desktops.sort_unstable();
+        desktops.get(number.get() as usize - 1).copied()
+    }
+
+    /// Moves a fullscreen window out of its Space onto `target`, still
+    /// fullscreen there; the Space closes and the view follows the window.
+    fn move_fullscreen_space_to_workspace(&mut self, root: WindowId, target: WorkspaceId) -> bool {
+        let Some(space) = self.fullscreen_workspaces.get(&root).copied() else {
+            return false;
+        };
+        if target == space.dedicated
+            || !self.workspace_manager.contains(target)
+            || self.fullscreen_workspace_origin(target).is_some()
+        {
+            return false;
+        }
+        self.fullscreen_workspaces.remove(&root);
+        // Windows opened inside the Space go along with it.
+        let desired = self
+            .desktop_windows
+            .iter()
+            .filter(|(_, window)| {
+                window
+                    .management
+                    .and_then(|state| state.regular_workspace())
+                    == Some(space.dedicated)
+            })
+            .map(|(&id, _)| (id, WorkspaceLocation::Regular(target)))
+            .collect::<HashMap<_, _>>();
+        if !self.move_windows_to_locations(&desired) {
+            self.fullscreen_workspaces.insert(root, space);
+            return false;
+        }
+        if self.workspace_manager.is_visible(space.dedicated) {
+            let _ = self.raise_window_id(root);
+            let _ = self.activate_workspace(target);
+        } else {
+            self.note_workspace_left(space.dedicated);
+        }
+        if let Some(output) = space.borrowed_from {
+            self.workspace_manager
+                .assign_hidden_workspace(space.dedicated, output);
+        } else {
+            self.close_workspace_gap(space.dedicated);
+        }
+        self.publish_workspace_state();
+        true
     }
 
     fn occupied_workspaces(&self) -> HashSet<WorkspaceId> {
@@ -924,6 +986,10 @@ impl CompositorState {
         let Some(window_id) = self.focused_window_id else {
             return false;
         };
+        let root = self.workspace_family_root(window_id);
+        if self.fullscreen_workspaces.contains_key(&root) {
+            return self.move_fullscreen_space_to_workspace(root, workspace);
+        }
         let moved = self.move_window_family_to_workspace(window_id, workspace);
         if moved
             && workspace != self.active_workspace()

@@ -2788,8 +2788,14 @@ mod tests {
         assert_eq!(state.workspace_name(workspace(3)), Some("Music"));
         assert_eq!(state.workspace_name(workspace(2)), None);
         assert_eq!(state.active_workspace(), workspace(2));
-        assert_eq!(state.fullscreen_workspace_origin(workspace(2)), Some(workspace(1)));
-        assert!(!state.rename_workspace(2, "Movie"), "a fullscreen Space is not renamed");
+        assert_eq!(
+            state.fullscreen_workspace_origin(workspace(2)),
+            Some(workspace(1))
+        );
+        assert!(
+            !state.rename_workspace(2, "Movie"),
+            "a fullscreen Space is not renamed"
+        );
 
         // Leaving it closes the gap: the desktops get their numbers back.
         state.leave_fullscreen_workspace(first);
@@ -2807,6 +2813,39 @@ mod tests {
         assert_eq!(location(&state, 302), Some(workspace(2)));
         assert_eq!(state.active_workspace(), workspace(2));
         assert_eq!(state.workspace_name(workspace(2)), Some("Music"));
+    }
+
+    #[test]
+    fn desktop_numbers_skip_fullscreen_spaces_and_take_fullscreen_windows() {
+        let mut state = overview_fixture();
+        let first = state.window_id_for_surface(301).unwrap();
+        let sober = state.window_id_for_surface(302).unwrap();
+        assert!(state.move_window_family_to_workspace(sober, workspace(2)));
+        let location = |state: &CompositorState, root: u32| {
+            state.regular_workspace_for_presentation_owner(root)
+        };
+
+        // Desktop 1's fullscreen Space takes number 2; desktop 2 is still
+        // desktop 2 for Super+2.
+        state.enter_fullscreen_workspace(first);
+        assert_eq!(location(&state, 302), Some(workspace(3)));
+        assert_eq!(state.desktop_workspace(workspace(1)), Some(workspace(1)));
+        assert_eq!(state.desktop_workspace(workspace(2)), Some(workspace(3)));
+        assert!(
+            state.switch_workspace_leaving_special(state.desktop_workspace(workspace(2)).unwrap())
+        );
+        assert_eq!(state.active_workspace(), workspace(3));
+
+        // Super+Shift+2 on the fullscreen window brings it to desktop 2,
+        // still fullscreen there, and its Space closes.
+        state.focused_window_id = Some(first);
+        let target = state.desktop_workspace(workspace(2)).unwrap();
+        assert!(state.move_focused_window_to_workspace(target));
+        assert!(state.fullscreen_workspaces.is_empty());
+        assert_eq!(location(&state, 301), Some(workspace(2)));
+        assert_eq!(location(&state, 302), Some(workspace(2)));
+        assert_eq!(state.active_workspace(), workspace(2));
+        assert_eq!(state.desktop_workspace(workspace(2)), Some(workspace(2)));
     }
 
     #[test]

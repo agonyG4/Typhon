@@ -2010,6 +2010,21 @@ impl OwnCompositorServer {
         self.state.move_focused_window_to_workspace(workspace)
     }
 
+    /// Super+N: desktop N, not counting fullscreen Spaces.
+    pub fn switch_to_desktop(&mut self, number: WorkspaceId) -> bool {
+        self.state
+            .desktop_workspace(number)
+            .is_some_and(|workspace| self.state.switch_workspace_leaving_special(workspace))
+    }
+
+    /// Super+Shift+N: moves the focused window to desktop N, not counting
+    /// fullscreen Spaces.
+    pub fn move_focused_window_to_desktop(&mut self, number: WorkspaceId) -> bool {
+        self.state
+            .desktop_workspace(number)
+            .is_some_and(|workspace| self.state.move_focused_window_to_workspace(workspace))
+    }
+
     pub fn toggle_special_workspace(
         &mut self,
         id: SpecialWorkspaceId,
