@@ -411,8 +411,8 @@ logs `fallback_spawn_failed`, consumes the binding, and continues running.
 Client launch policy removes host activation/display routes and sets Typhon's
 Wayland socket. The managed XWayland service supplies its own private
 display environment; clients do not inherit a host X11 display. With
-`TYPHON_XWAYLAND` unset the managed service runs in the lazy profile (started on
-demand); `TYPHON_XWAYLAND=off` disables it. This policy affects child
+`TYPHON_XWAYLAND` unset the service uses on-demand Satellite; `lazy` opts into
+the native managed profile and `off` disables XWayland. This policy affects child
 environments only; it never chooses the compositor runtime.
 
 ## Session boundary
