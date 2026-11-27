@@ -49,21 +49,23 @@ impl FramePipeline<'_> {
         planned: &PlannedFrame,
         framebuffer_origin: super::super::OutputFramebufferOrigin,
     ) -> RendererResult<()> {
-        let compiled_graph = match &planned.execution_plan {
+        let compiled_graph = match planned.execution_plan.as_ref() {
             oblivion_one::effects::FrameExecutionPlan::EffectGraph(graph) => Some(graph),
             oblivion_one::effects::FrameExecutionPlan::LegacyScene => None,
         };
-        self.effects.effect_trace.frame_boundary(
-            "renderer_draw_complete",
-            "begin",
-            telemetry::effect_trace_summary(
-                self.scene,
-                request.effects,
-                Some(&planned.plan),
-                compiled_graph,
-                planned.selected_effect_count,
-            ),
-        );
+        if self.effects.effect_trace.enabled() {
+            self.effects.effect_trace.frame_boundary(
+                "renderer_draw_complete",
+                "begin",
+                telemetry::effect_trace_summary(
+                    self.scene,
+                    request.effects,
+                    Some(&planned.plan),
+                    compiled_graph,
+                    planned.selected_effect_count,
+                ),
+            );
+        }
         let mut precomputed_telemetry = PrecomputedWindowBlurFrameTelemetry {
             fallback_reason: "none",
             ..PrecomputedWindowBlurFrameTelemetry::default()
@@ -73,7 +75,7 @@ impl FramePipeline<'_> {
         } else {
             Ok(())
         };
-        let draw_result = baseline_result.and_then(|()| match &planned.execution_plan {
+        let draw_result = baseline_result.and_then(|()| match planned.execution_plan.as_ref() {
             oblivion_one::effects::FrameExecutionPlan::LegacyScene => {
                 self.draw_textured_layers(&planned.plan, framebuffer_origin, true, true)
             }
@@ -139,7 +141,7 @@ impl FramePipeline<'_> {
                                 if let Err(error) = release {
                                     return Err(error.into());
                                 }
-                                let exact_graph = match planned.exact_execution_plan.as_ref() {
+                                let exact_graph = match planned.exact_execution_plan.as_deref() {
                                     Some(
                                         oblivion_one::effects::FrameExecutionPlan::EffectGraph(
                                             graph,
@@ -203,7 +205,7 @@ impl FramePipeline<'_> {
                         SharedPreparationOutcome::Failed => {
                             precomputed_telemetry.fallback = true;
                             precomputed_telemetry.fallback_reason = "shared_prepare_failed";
-                            let exact_graph = match planned.exact_execution_plan.as_ref() {
+                            let exact_graph = match planned.exact_execution_plan.as_deref() {
                                 Some(oblivion_one::effects::FrameExecutionPlan::EffectGraph(
                                     graph,
                                 )) => graph,
@@ -307,12 +309,29 @@ impl FramePipeline<'_> {
             }
         });
         if matches!(
-            &planned.execution_plan,
+            planned.execution_plan.as_ref(),
             oblivion_one::effects::FrameExecutionPlan::LegacyScene
         ) {
             self.emit_precomputed_window_blur_telemetry(planned, &precomputed_telemetry);
         }
         if let Err(error) = draw_result {
+            if self.effects.effect_trace.enabled() {
+                self.effects.effect_trace.frame_boundary(
+                    "renderer_draw_complete",
+                    "end",
+                    telemetry::effect_trace_summary(
+                        self.scene,
+                        request.effects,
+                        Some(&planned.plan),
+                        compiled_graph,
+                        planned.selected_effect_count,
+                    ),
+                );
+            }
+            self.scene.repaint_planner.invalidate();
+            return Err(error);
+        }
+        if self.effects.effect_trace.enabled() {
             self.effects.effect_trace.frame_boundary(
                 "renderer_draw_complete",
                 "end",
@@ -324,20 +343,7 @@ impl FramePipeline<'_> {
                     planned.selected_effect_count,
                 ),
             );
-            self.scene.repaint_planner.invalidate();
-            return Err(error);
         }
-        self.effects.effect_trace.frame_boundary(
-            "renderer_draw_complete",
-            "end",
-            telemetry::effect_trace_summary(
-                self.scene,
-                request.effects,
-                Some(&planned.plan),
-                compiled_graph,
-                planned.selected_effect_count,
-            ),
-        );
         Ok(())
     }
 
@@ -373,7 +379,7 @@ impl FramePipeline<'_> {
         planned: &PlannedFrame,
         framebuffer_origin: super::super::OutputFramebufferOrigin,
     ) -> RendererResult<()> {
-        match &planned.execution_plan {
+        match planned.execution_plan.as_ref() {
             oblivion_one::effects::FrameExecutionPlan::LegacyScene => {
                 self.draw_textured_layers(&planned.plan, framebuffer_origin, false, false)?;
             }
@@ -395,7 +401,7 @@ impl FramePipeline<'_> {
                         })
                     });
                 let baseline_result = if optimized_consumer_selected {
-                    let exact_graph = match planned.exact_execution_plan.as_ref() {
+                    let exact_graph = match planned.exact_execution_plan.as_deref() {
                         Some(oblivion_one::effects::FrameExecutionPlan::EffectGraph(graph)) => {
                             graph
                         }
@@ -856,7 +862,7 @@ impl FramePipeline<'_> {
                 .precomputed_backdrop
                 .as_ref()
                 .and_then(|precomputed| {
-                    let graph = match planned.exact_execution_plan.as_ref()? {
+                    let graph = match planned.exact_execution_plan.as_deref()? {
                         oblivion_one::effects::FrameExecutionPlan::EffectGraph(graph) => graph,
                         oblivion_one::effects::FrameExecutionPlan::LegacyScene => return None,
                     };

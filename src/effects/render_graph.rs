@@ -1,4 +1,4 @@
-use std::{fmt::Write as _, num::NonZeroU16};
+use std::{fmt::Write as _, num::NonZeroU16, sync::Arc};
 
 use crate::compositor::{
     EffectAnchor, EffectAnchorScope, ResolvedEffectInstance, ResolvedEffectScene, VisualGroupId,
@@ -2517,6 +2517,46 @@ pub fn compile_frame_execution_variants(
     )
 }
 
+/// Immutable compiled plans for the renderer. The owned API remains
+/// available for callers that intentionally mutate a graph.
+#[derive(Clone, Debug)]
+pub struct SharedFrameExecutionVariants {
+    pub exact: Arc<FrameExecutionPlan>,
+    pub precomputed: Option<Arc<FrameExecutionPlan>>,
+    pub precomputed_backdrop: Option<Arc<CompiledPrecomputedBackdropPlan>>,
+    pub eligible_instances: usize,
+    pub checkpoint_dependency_pruning: Arc<EffectCheckpointDependencyPruningPlan>,
+}
+
+impl From<CompiledFrameExecutionVariants> for SharedFrameExecutionVariants {
+    fn from(owned: CompiledFrameExecutionVariants) -> Self {
+        Self {
+            exact: Arc::new(owned.exact),
+            precomputed: owned
+                .precomputed_graph
+                .map(|graph| Arc::new(FrameExecutionPlan::EffectGraph(graph))),
+            precomputed_backdrop: owned.precomputed_backdrop.map(Arc::new),
+            eligible_instances: owned.eligible_instances,
+            checkpoint_dependency_pruning: Arc::new(owned.checkpoint_dependency_pruning),
+        }
+    }
+}
+
+impl SharedFrameExecutionVariants {
+    fn to_owned_variants(&self) -> CompiledFrameExecutionVariants {
+        CompiledFrameExecutionVariants {
+            exact: self.exact.as_ref().clone(),
+            precomputed_graph: self.precomputed.as_deref().and_then(|plan| match plan {
+                FrameExecutionPlan::EffectGraph(graph) => Some(graph.clone()),
+                FrameExecutionPlan::LegacyScene => None,
+            }),
+            precomputed_backdrop: self.precomputed_backdrop.as_deref().cloned(),
+            eligible_instances: self.eligible_instances,
+            checkpoint_dependency_pruning: self.checkpoint_dependency_pruning.as_ref().clone(),
+        }
+    }
+}
+
 /// Compile exact causal execution with explicitly selected physical graph
 /// optimizations. Terminal Kawase fusion remains exact; precomputed backdrop
 /// construction remains a separate, non-causal execution variant.
@@ -2527,6 +2567,25 @@ pub fn compile_frame_execution_variants_with_options(
     registry: &EffectRegistry,
     options: FrameExecutionCompileOptions,
 ) -> Result<CompiledFrameExecutionVariants, RenderGraphCompileError> {
+    compile_shared_frame_execution_variants_with_options(
+        scene,
+        source_damage,
+        output_bounds,
+        registry,
+        options,
+    )
+    .map(|variants| variants.to_owned_variants())
+}
+
+/// Reuse immutable execution graphs without cloning their textures, passes,
+/// or dependency lists on cache hits. Keys retain exact input comparison.
+pub fn compile_shared_frame_execution_variants_with_options(
+    scene: &ResolvedEffectScene,
+    source_damage: &EffectRegion,
+    output_bounds: EffectRect,
+    registry: &EffectRegistry,
+    options: FrameExecutionCompileOptions,
+) -> Result<SharedFrameExecutionVariants, RenderGraphCompileError> {
     if let Some(variants) = FRAME_COMPILE_MEMO.with(|memo| {
         memo.borrow()
             .lookup(scene, source_damage, output_bounds, registry, options)
@@ -2546,13 +2605,14 @@ pub fn compile_frame_execution_variants_with_options(
             )
         });
     }
-    let variants = compile_frame_execution_variants_with_options_uncached(
-        scene,
-        source_damage,
-        output_bounds,
-        registry,
-        options,
-    )?;
+    let variants =
+        SharedFrameExecutionVariants::from(compile_frame_execution_variants_with_options_uncached(
+            scene,
+            source_damage,
+            output_bounds,
+            registry,
+            options,
+        )?);
     FRAME_COMPILE_MEMO.with(|memo| {
         memo.borrow_mut().store(
             scene,
@@ -2569,8 +2629,8 @@ pub fn compile_frame_execution_variants_with_options(
 /// Graph compilation is a pure function of its inputs; frames whose effect
 /// scene, source damage and options repeat (a client redrawing the same
 /// rect, an animation-free desktop) reuse the previous compilation. Inputs
-/// are compared exactly. Two entries cover the shell-static retry that
-/// compiles the same frame twice.
+/// are compared exactly. Three bounded entries cover the shell-static retry
+/// and the intervening-draw demotion without evicting the initial plan.
 #[derive(Default)]
 struct FrameCompileMemo {
     entries: std::collections::VecDeque<FrameCompileMemoEntry>,
@@ -2582,10 +2642,10 @@ struct FrameCompileMemoEntry {
     output_bounds: EffectRect,
     registry: EffectRegistry,
     options: FrameExecutionCompileOptions,
-    variants: CompiledFrameExecutionVariants,
+    variants: SharedFrameExecutionVariants,
 }
 
-const FRAME_COMPILE_MEMO_ENTRIES: usize = 2;
+const FRAME_COMPILE_MEMO_ENTRIES: usize = 3;
 
 /// `TYPHON_COMPILE_MEMO_TRACE=1` logs, every 600 lookups, how many hit the
 /// memo and which input first differed from the newest entry on each miss.
@@ -2595,11 +2655,24 @@ mod compile_memo_trace {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const REASONS: [&str; 18] = [
-        "empty", "options", "output_bounds", "source_damage", "summary",
-        "shared_backdrop_point", "instance_count", "registry", "inst.id",
-        "inst.program", "inst.anchor", "inst.region", "inst.target_bounds",
-        "inst.parameter_block", "inst.coverage", "inst.signature",
-        "inst.frame_demand", "inst.other",
+        "empty",
+        "options",
+        "output_bounds",
+        "source_damage",
+        "summary",
+        "shared_backdrop_point",
+        "instance_count",
+        "registry",
+        "inst.id",
+        "inst.program",
+        "inst.anchor",
+        "inst.region",
+        "inst.target_bounds",
+        "inst.parameter_block",
+        "inst.coverage",
+        "inst.signature",
+        "inst.frame_demand",
+        "inst.other",
     ];
     static HITS: AtomicU64 = AtomicU64::new(0);
     static MISSES: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
@@ -2673,7 +2746,10 @@ mod compile_memo_trace {
 
     fn maybe_report() {
         let hits = HITS.load(Ordering::Relaxed);
-        let misses: u64 = MISSES.iter().map(|value| value.load(Ordering::Relaxed)).sum();
+        let misses: u64 = MISSES
+            .iter()
+            .map(|value| value.load(Ordering::Relaxed))
+            .sum();
         if (hits + misses) % 600 != 0 {
             return;
         }
@@ -2711,7 +2787,7 @@ impl FrameCompileMemo {
         output_bounds: EffectRect,
         registry: &EffectRegistry,
         options: FrameExecutionCompileOptions,
-    ) -> Option<CompiledFrameExecutionVariants> {
+    ) -> Option<SharedFrameExecutionVariants> {
         self.entries
             .iter()
             .find(|entry| {
@@ -2731,7 +2807,7 @@ impl FrameCompileMemo {
         output_bounds: EffectRect,
         registry: &EffectRegistry,
         options: FrameExecutionCompileOptions,
-        variants: CompiledFrameExecutionVariants,
+        variants: SharedFrameExecutionVariants,
     ) {
         if self.entries.len() == FRAME_COMPILE_MEMO_ENTRIES {
             self.entries.pop_back();
@@ -9666,6 +9742,43 @@ mod tests {
         );
         assert!(demand.contains(EffectInstanceId::new(2).unwrap()));
         assert!(!demand.contains(EffectInstanceId::new(1).unwrap()));
+    }
+
+    #[test]
+    fn shared_compile_cache_reuses_exact_graph_and_preserves_owned_api() {
+        let (scene, registry) = synthesized_builtin_blur_scene(2);
+        let bounds = EffectRect::new(0, 0, 640, 480).unwrap();
+        let damage = full_test_damage(bounds);
+        let options = FrameExecutionCompileOptions {
+            precomputed_window_blur: true,
+            ..Default::default()
+        };
+        let compile = || {
+            compile_shared_frame_execution_variants_with_options(
+                &scene, &damage, bounds, &registry, options,
+            )
+            .unwrap()
+        };
+        let first = compile();
+        let second = compile();
+        assert!(Arc::ptr_eq(&first.exact, &second.exact));
+        if let (Some(a), Some(b)) = (&first.precomputed, &second.precomputed) {
+            assert!(Arc::ptr_eq(a, b));
+        }
+        let owned = compile_frame_execution_variants_with_options(
+            &scene, &damage, bounds, &registry, options,
+        )
+        .unwrap();
+        assert_eq!(owned, first.to_owned_variants());
+        let changed = compile_shared_frame_execution_variants_with_options(
+            &scene,
+            &EffectRegion::from_rect(EffectRect::new(30, 40, 3, 4).unwrap()),
+            bounds,
+            &registry,
+            options,
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&first.exact, &changed.exact));
     }
 
     fn compile_terminal_fusion_variant(

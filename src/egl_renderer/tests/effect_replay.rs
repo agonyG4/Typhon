@@ -3434,7 +3434,8 @@ fn assert_precomputed_window_pixels_match_exact(origin: OutputFramebufferOrigin)
     assert!(
         demote_window_backdrops_with_intervening_draws(
             &scene,
-            &variants,
+            &variants.exact,
+            variants.precomputed_backdrop.as_ref(),
             &harness.renderer.scene_state,
         )
         .is_none()
@@ -3445,7 +3446,8 @@ fn assert_precomputed_window_pixels_match_exact(origin: OutputFramebufferOrigin)
         EglRect::new((b_bounds.x - 8) as f32, b_bounds.y as f32, 4.0, 4.0);
     let validated = demote_window_backdrops_with_intervening_draws(
         &scene,
-        &variants,
+        &variants.exact,
+        variants.precomputed_backdrop.as_ref(),
         &harness.renderer.scene_state,
     )
     .expect("B must include the intervening draw in its capture");
@@ -6945,10 +6947,14 @@ fn layer_blur_over_layer_blur_samples_the_lower_layer_content() {
                 checkpoint_dependency_pruning: pruning,
                 shell_backdrop_static: false,
             };
-            let under =
-                b_region_pixels(EffectRect::new(100, 60, 120, 100).expect("A under B"), options);
-            let away =
-                b_region_pixels(EffectRect::new(10, 10, 60, 40).expect("A away from B"), options);
+            let under = b_region_pixels(
+                EffectRect::new(100, 60, 120, 100).expect("A under B"),
+                options,
+            );
+            let away = b_region_pixels(
+                EffectRect::new(10, 10, 60, 40).expect("A away from B"),
+                options,
+            );
             let mean_difference = under
                 .iter()
                 .zip(&away)

@@ -1,13 +1,13 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use glow::HasContext;
 use khronos_egl as egl;
 use oblivion_one::{
     compositor::{self, RenderableSurface},
     effects::{
-        CompiledFrameExecutionVariants, CompiledPrecomputedBackdropPlan, EffectExecutionDemand,
-        FrameExecutionCompileOptions, FrameExecutionPlan, RenderPassKind,
-        compile_frame_execution_variants_with_options, configured_effect_demand_planner_policy,
+        CompiledPrecomputedBackdropPlan, EffectExecutionDemand, FrameExecutionCompileOptions,
+        FrameExecutionPlan, RenderPassKind, compile_shared_frame_execution_variants_with_options,
+        configured_effect_demand_planner_policy,
     },
 };
 
@@ -159,11 +159,12 @@ fn shell_backdrop_validated_scene<'a>(
 /// including the filter reach and grid alignment outside the visible window.
 pub(in crate::egl_renderer) fn demote_window_backdrops_with_intervening_draws(
     scene: &compositor::ResolvedEffectScene,
-    variants: &CompiledFrameExecutionVariants,
+    exact: &FrameExecutionPlan,
+    plan: Option<&CompiledPrecomputedBackdropPlan>,
     state: &super::super::scene_state::SceneRenderState,
 ) -> Option<compositor::ResolvedEffectScene> {
-    let plan = variants.precomputed_backdrop.as_ref()?;
-    let FrameExecutionPlan::EffectGraph(exact) = &variants.exact else {
+    let plan = plan?;
+    let FrameExecutionPlan::EffectGraph(exact) = exact else {
         return None;
     };
     let anchor_start = |anchor, group, scope| {
@@ -358,9 +359,9 @@ pub(super) enum FramePlanOutcome {
 
 pub(super) struct PlannedFrame {
     pub(super) plan: RepaintPlan,
-    pub(super) execution_plan: FrameExecutionPlan,
-    pub(super) exact_execution_plan: Option<FrameExecutionPlan>,
-    pub(super) precomputed_backdrop: Option<CompiledPrecomputedBackdropPlan>,
+    pub(super) execution_plan: Arc<FrameExecutionPlan>,
+    pub(super) exact_execution_plan: Option<Arc<FrameExecutionPlan>>,
+    pub(super) precomputed_backdrop: Option<Arc<CompiledPrecomputedBackdropPlan>>,
     pub(super) precomputed_eligible_instances: usize,
     pub(super) exact_effect_execution_demand: Option<EffectExecutionDemand>,
     pub(super) exact_effect_selection: Option<EffectExecutionSelection>,
@@ -835,7 +836,7 @@ impl FramePipeline<'_> {
                 self.scene.frame_stats.effect_instances_visible;
             self.scene.frame_stats.effect_failure_reason =
                 Some(super::super::effects::EffectFailureReason::GraphCompile);
-            (FrameExecutionPlan::LegacyScene, None, None, 0)
+            (Arc::new(FrameExecutionPlan::LegacyScene), None, None, 0)
         } else {
             let debug_config = *super::super::effects::effect_debug_config();
             let terminal_kawase_fusion = super::super::effects::terminal_fusion_allowed()
@@ -892,7 +893,7 @@ impl FramePipeline<'_> {
                 );
             let compile = |effect_scene: &compositor::ResolvedEffectScene,
                            shell_backdrop_static| {
-                compile_frame_execution_variants_with_options(
+                compile_shared_frame_execution_variants_with_options(
                     effect_scene,
                     &effect_source_damage,
                     output_bounds,
@@ -927,7 +928,8 @@ impl FramePipeline<'_> {
             if let Ok(variants) = &compiled
                 && let Some(validated) = demote_window_backdrops_with_intervening_draws(
                     &effect_scene,
-                    variants,
+                    variants.exact.as_ref(),
+                    variants.precomputed_backdrop.as_deref(),
                     self.scene,
                 )
             {
@@ -955,13 +957,13 @@ impl FramePipeline<'_> {
                 Ok(variants) => {
                     self.effects.effect_trace.checkpoint_dependency_pruning(
                         self.effects.checkpoint_dependency_pruning_policy.as_str(),
-                        variants.checkpoint_dependency_pruning.stats,
+                        variants.checkpoint_dependency_pruning.stats.clone(),
                     );
                     let has_precomputed = variants.precomputed_backdrop.is_some();
                     let execution_plan = variants
-                        .precomputed_graph
-                        .map_or_else(|| variants.exact.clone(), FrameExecutionPlan::EffectGraph);
-                    if let FrameExecutionPlan::EffectGraph(graph) = &execution_plan {
+                        .precomputed
+                        .unwrap_or_else(|| Arc::clone(&variants.exact));
+                    if let FrameExecutionPlan::EffectGraph(graph) = execution_plan.as_ref() {
                         telemetry::record_effect_graph_metrics(self.scene, graph_metrics(graph));
                     }
                     if has_precomputed {
@@ -988,16 +990,16 @@ impl FramePipeline<'_> {
                         Some(super::super::effects::EffectFailureReason::GraphCompile);
                     self.effects.failed_effect_generation =
                         Some(self.effects.effect_registry_generation);
-                    (FrameExecutionPlan::LegacyScene, None, None, 0)
+                    (Arc::new(FrameExecutionPlan::LegacyScene), None, None, 0)
                 }
             }
         };
-        if matches!(&execution_plan, FrameExecutionPlan::LegacyScene) {
+        if matches!(execution_plan.as_ref(), FrameExecutionPlan::LegacyScene) {
             self.effects
                 .effect_resources
                 .clear_checkpoint_capture_cache();
         }
-        let compiled_graph = match &execution_plan {
+        let compiled_graph = match execution_plan.as_ref() {
             FrameExecutionPlan::EffectGraph(graph) => Some(graph),
             FrameExecutionPlan::LegacyScene => None,
         };
@@ -1032,7 +1034,7 @@ impl FramePipeline<'_> {
                 None,
             ),
         );
-        let output_damage = match &execution_plan {
+        let output_damage = match execution_plan.as_ref() {
             FrameExecutionPlan::LegacyScene => prepared.output_damage,
             FrameExecutionPlan::EffectGraph(graph) => {
                 merge_effect_damage(prepared.output_damage, &graph.final_damage, width, height)
@@ -1102,7 +1104,7 @@ impl FramePipeline<'_> {
     ) {
         let width = self.scene.current_size.0;
         let height = self.scene.current_size.1;
-        let compiled_graph = match &planned.execution_plan {
+        let compiled_graph = match planned.execution_plan.as_ref() {
             FrameExecutionPlan::EffectGraph(graph) => Some(graph),
             FrameExecutionPlan::LegacyScene => None,
         };
@@ -1114,20 +1116,22 @@ impl FramePipeline<'_> {
                 compiled_graph.map(|graph| effect_demand_plan_begin_seed(&planned.plan, graph))
             })
             .flatten();
-        let mut demand_trace_begin_summary = telemetry::effect_trace_summary(
-            self.scene,
-            request.effects,
-            Some(&planned.plan),
-            compiled_graph,
-            None,
-        );
-        demand_trace_begin_summary.demand_plan = demand_trace_seed;
-        self.effects.effect_trace.frame_boundary(
-            "effect_demand_plan",
-            "begin",
-            demand_trace_begin_summary,
-        );
-        let demand = match &planned.execution_plan {
+        if self.effects.effect_trace.enabled() {
+            let mut demand_trace_begin_summary = telemetry::effect_trace_summary(
+                self.scene,
+                request.effects,
+                Some(&planned.plan),
+                compiled_graph,
+                None,
+            );
+            demand_trace_begin_summary.demand_plan = demand_trace_seed;
+            self.effects.effect_trace.frame_boundary(
+                "effect_demand_plan",
+                "begin",
+                demand_trace_begin_summary,
+            );
+        }
+        let demand = match planned.execution_plan.as_ref() {
             FrameExecutionPlan::LegacyScene => None,
             FrameExecutionPlan::EffectGraph(graph) => {
                 Some(if self.effects.effect_trace.enabled() {
@@ -1154,7 +1158,7 @@ impl FramePipeline<'_> {
                 })
             }
         };
-        let exact_demand = match &planned.exact_execution_plan {
+        let exact_demand = match planned.exact_execution_plan.as_deref() {
             Some(FrameExecutionPlan::EffectGraph(graph)) => {
                 let mut exact_repaint_plan = planned.plan.clone();
                 Some(resolve_effect_execution_for_repaint_plan(
@@ -1174,19 +1178,21 @@ impl FramePipeline<'_> {
             .enabled()
             .then(|| demand.as_ref().map(EffectExecutionDemand::plan_stats))
             .flatten();
-        let mut demand_trace_end_summary = telemetry::effect_trace_summary(
-            self.scene,
-            request.effects,
-            Some(&planned.plan),
-            compiled_graph,
-            selected_effect_count,
-        );
-        demand_trace_end_summary.demand_plan = demand_trace_stats;
-        self.effects.effect_trace.frame_boundary(
-            "effect_demand_plan",
-            "end",
-            demand_trace_end_summary,
-        );
+        if self.effects.effect_trace.enabled() {
+            let mut demand_trace_end_summary = telemetry::effect_trace_summary(
+                self.scene,
+                request.effects,
+                Some(&planned.plan),
+                compiled_graph,
+                selected_effect_count,
+            );
+            demand_trace_end_summary.demand_plan = demand_trace_stats;
+            self.effects.effect_trace.frame_boundary(
+                "effect_demand_plan",
+                "end",
+                demand_trace_end_summary,
+            );
+        }
         self.effects.effect_trace.effect_repaint_provenance(|| {
             EffectRepaintProvenanceSnapshot::new(
                 planned
@@ -1272,7 +1278,10 @@ impl FramePipeline<'_> {
             self.scene.cursor_commands.len(),
             &repair_rects,
         );
-        let effect_selection = match (&planned.execution_plan, &planned.effect_execution_demand) {
+        let effect_selection = match (
+            planned.execution_plan.as_ref(),
+            &planned.effect_execution_demand,
+        ) {
             (FrameExecutionPlan::EffectGraph(graph), Some(demand)) => {
                 let mut selection = super::super::effects::select_effect_execution(graph, demand);
                 // Consumers of a shared backdrop sample it, so they are
@@ -1318,7 +1327,7 @@ impl FramePipeline<'_> {
             _ => None,
         };
         let exact_effect_selection = match (
-            &planned.exact_execution_plan,
+            planned.exact_execution_plan.as_deref(),
             &planned.exact_effect_execution_demand,
         ) {
             (Some(FrameExecutionPlan::EffectGraph(graph)), Some(demand)) => {

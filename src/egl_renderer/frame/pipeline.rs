@@ -70,7 +70,7 @@ impl<'a> FramePipeline<'a> {
         self.realize_consumers(egl, egl_display, &request, &planned, &consumers)?;
         self.execute_frame(&request, &planned, framebuffer_origin)?;
         if let Some((x, y)) = crate::egl_renderer::effects::take_scene_trace_probe() {
-            let final_damage = match &planned.execution_plan {
+            let final_damage = match planned.execution_plan.as_ref() {
                 oblivion_one::effects::FrameExecutionPlan::EffectGraph(graph) => {
                     format!("{:?}", graph.final_damage.rects())
                 }
