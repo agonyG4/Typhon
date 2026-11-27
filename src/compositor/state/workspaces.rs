@@ -51,7 +51,9 @@ impl CompositorState {
         else {
             return;
         };
-        if self.fullscreen_workspace_origin(origin).is_some() {
+        if self.fullscreen_workspace_origin(origin).is_some()
+            || !self.workspace_has_other_windows(origin, window_id)
+        {
             return;
         }
         let output = self.workspace_manager.workspace_output(origin);
@@ -184,6 +186,16 @@ impl CompositorState {
         }
         self.publish_workspace_state();
         true
+    }
+
+    /// A window alone on its desktop goes fullscreen in place: a Space only
+    /// opens when other, unminimized windows would stay behind it.
+    fn workspace_has_other_windows(&self, workspace: WorkspaceId, root: WindowId) -> bool {
+        self.desktop_windows.iter().any(|(&id, window)| {
+            window.management.and_then(|state| state.regular_workspace()) == Some(workspace)
+                && !window.state.is_minimized()
+                && self.workspace_family_root(id) != root
+        })
     }
 
     fn occupied_workspaces(&self) -> HashSet<WorkspaceId> {

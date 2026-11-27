@@ -392,6 +392,33 @@ pub(in crate::compositor::tests) fn create_three_buffered_toplevels_then_client_
     Ok((state, surface_ids))
 }
 
+/// Maps a plain buffered window and keeps its client alive, e.g. to leave a
+/// window behind a fullscreen one on the same desktop.
+pub(in crate::compositor::tests) fn create_buffered_background_toplevel(
+    socket_path: &PathBuf,
+    commands: &Sender<ServerCommand>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let stream = UnixStream::connect(socket_path)?;
+    let connection = Connection::from_socket(stream)?;
+    let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection)?;
+    let qh = queue.handle();
+
+    let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ())?;
+    let wm_base: client_xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ())?;
+    let shm: client_wl_shm::WlShm = globals.bind(&qh, 1..=1, ())?;
+    let (surface, _xdg_surface, _toplevel) =
+        create_test_buffered_toplevel(&compositor, &wm_base, &shm, &qh, 300, 200)?;
+    surface.commit();
+    connection.flush()?;
+
+    let mut state = RegistryTestState::default();
+    queue.roundtrip(&mut state)?;
+    wait_for_server_commands(commands);
+    queue.roundtrip(&mut state)?;
+    retain_live_test_connection(connection);
+    Ok(())
+}
+
 pub(in crate::compositor::tests) fn create_buffered_toplevel_then_shortcut_fullscreen_with_committed_geometry(
     socket_path: &PathBuf,
     commands: &Sender<ServerCommand>,

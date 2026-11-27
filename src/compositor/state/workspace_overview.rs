@@ -2332,10 +2332,17 @@ mod tests {
     }
 
     fn overview_fixture() -> CompositorState {
+        overview_fixture_with(&[301, 302])
+    }
+
+    fn overview_fixture_with(roots: &[u32]) -> CompositorState {
         let mut state = CompositorState::default();
         state.set_output_size(1440, 900);
-        let roots = [301, 302];
-        let windows = roots.map(|root| (root, WindowId::from_raw(u64::from(root)).unwrap()));
+        let roots = roots.to_vec();
+        let windows = roots
+            .iter()
+            .map(|&root| (root, WindowId::from_raw(u64::from(root)).unwrap()))
+            .collect::<Vec<_>>();
         state.install_native_frame_test_scene(
             roots
                 .into_iter()
@@ -2913,7 +2920,8 @@ mod tests {
 
     #[test]
     fn fullscreen_space_opens_after_its_desktop_and_closes_back() {
-        let mut state = overview_fixture();
+        // 303 stays behind on desktop 1, so fullscreen opens a Space.
+        let mut state = overview_fixture_with(&[301, 302, 303]);
         let first = state.window_id_for_surface(301).unwrap();
         let second = state.window_id_for_surface(302).unwrap();
         assert!(state.move_window_family_to_workspace(second, workspace(2)));
@@ -2958,8 +2966,23 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_space_takes_the_next_number_and_super_shift_n_leaves_it() {
+    fn fullscreen_window_alone_on_its_desktop_stays_there() {
         let mut state = overview_fixture();
+        let first = state.window_id_for_surface(301).unwrap();
+        let second = state.window_id_for_surface(302).unwrap();
+        assert!(state.move_window_family_to_workspace(second, workspace(2)));
+
+        state.enter_fullscreen_workspace(first);
+        assert!(state.fullscreen_workspaces.is_empty());
+        assert_eq!(state.regular_workspace_for_presentation_owner(301), Some(workspace(1)));
+        assert_eq!(state.regular_workspace_for_presentation_owner(302), Some(workspace(2)));
+        assert_eq!(state.active_workspace(), workspace(1));
+    }
+
+    #[test]
+    fn fullscreen_space_takes_the_next_number_and_super_shift_n_leaves_it() {
+        // 303 stays behind on desktop 1, so fullscreen opens a Space.
+        let mut state = overview_fixture_with(&[301, 302, 303]);
         let first = state.window_id_for_surface(301).unwrap();
         let sober = state.window_id_for_surface(302).unwrap();
         assert!(state.move_window_family_to_workspace(sober, workspace(2)));

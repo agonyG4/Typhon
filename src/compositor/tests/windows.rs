@@ -1136,6 +1136,9 @@ fn dedicated_fullscreen_workspace_returns_window_to_its_origin() {
         .unwrap();
         capture_focused_surface_id(&commands).unwrap()
     };
+    // A window alone on its desktop goes fullscreen in place; this one stays
+    // behind so the fullscreen windows get their own Spaces.
+    create_buffered_background_toplevel(&socket_path, &commands).unwrap();
     let first = enter_fullscreen();
     commands
         .send(ServerCommand::ActivateWorkspace {
