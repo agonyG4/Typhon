@@ -190,6 +190,8 @@ pub(crate) struct GlesSceneRenderer {
     resources: RendererResourceState,
     #[cfg(feature = "wallpaper-runtime")]
     wallpaper: wallpaper::NativeWallpaper,
+    #[cfg(feature = "wallpaper-runtime")]
+    wallpaper_revision: wallpaper::WallpaperRevision,
 }
 
 struct CaptureRendererState {
@@ -278,8 +280,19 @@ impl GlesSceneRenderer {
         {
             self.resources
                 .set_wallpaper_texture(self.wallpaper.texture());
-            self.invalidate_presented_damage_history();
+            self.note_wallpaper_content_changed();
         }
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    fn note_wallpaper_content_changed(&mut self) {
+        self.wallpaper_revision.changed();
+        // Ordinary Wayland surface signatures cannot prove native wallpaper
+        // pixels unchanged. Keep geometry and buffer-age history, but expire
+        // pixel-dependent checkpoint/blur caches.
+        self.effect_runtime
+            .effect_resources
+            .invalidate_checkpoint_capture_contents();
     }
 
     pub(crate) fn finish_render_work(&self) {
@@ -503,6 +516,8 @@ impl GlesSceneRenderer {
             resources: RendererResourceState::new(egl_image_target_texture_2d),
             #[cfg(feature = "wallpaper-runtime")]
             wallpaper: wallpaper::NativeWallpaper::new(),
+            #[cfg(feature = "wallpaper-runtime")]
+            wallpaper_revision: wallpaper::WallpaperRevision::default(),
         })
     }
 
@@ -1213,28 +1228,33 @@ impl GlesSceneRenderer {
         framebuffer_origin: OutputFramebufferOrigin,
     ) -> RendererResult<EglFrameOutcome> {
         #[cfg(feature = "wallpaper-runtime")]
-        let request = {
+        let (request, wallpaper_revision) = {
             let mut request = request;
+            let mut revision = None;
             if let Some((output, paper, visible, refresh_millihz)) = request.wallpaper_output
                 && request.window_preview.is_none()
                 && !self.effect_runtime.capture_in_progress
             {
                 self.wallpaper.set_output(output, visible, refresh_millihz);
-                self.resources.set_wallpaper_surface(paper);
+                let surface_changed = self.resources.set_wallpaper_surface(paper);
                 let changed = self.wallpaper.pump(
                     egl,
                     egl_display,
                     &self.gl,
                     (request.width, request.height),
                 );
-                self.resources
+                let texture_changed = self
+                    .resources
                     .set_wallpaper_texture(self.wallpaper.texture());
-                if changed {
-                    request.current_damage = Some(OutputDamage::Full);
-                    self.invalidate_presented_damage_history();
+                if changed || surface_changed || texture_changed {
+                    self.note_wallpaper_content_changed();
                 }
+                if self.wallpaper_revision.needs_damage() {
+                    request.current_damage = Some(OutputDamage::Full);
+                }
+                revision = Some(self.wallpaper_revision.current());
             }
-            request
+            (request, revision)
         };
         // No EGL binding changes occur inside the frame pipeline.
         let _context_scope = gl_dedup::begin_frame_context();
@@ -1251,7 +1271,7 @@ impl GlesSceneRenderer {
             (request.width, request.height),
             framebuffer_origin,
         );
-        frame::FramePipeline::new(
+        let outcome = frame::FramePipeline::new(
             gl,
             cursor_image,
             scene_state,
@@ -1260,7 +1280,15 @@ impl GlesSceneRenderer {
             resources,
             output_target_space,
         )
-        .render(egl, egl_display, request, buffer_age, framebuffer_origin)
+        .render(egl, egl_display, request, buffer_age, framebuffer_origin);
+        #[cfg(feature = "wallpaper-runtime")]
+        let outcome = outcome.map(|mut outcome| {
+            if let EglFrameOutcome::Rendered { commit, .. } = &mut outcome {
+                commit.wallpaper_revision = wallpaper_revision;
+            }
+            outcome
+        });
+        outcome
     }
 
     pub(crate) fn commit_presented(
@@ -1268,6 +1296,18 @@ impl GlesSceneRenderer {
         frame: EglSceneFrameCommit,
         presented_transition_damage: OutputDamage,
     ) {
+        // Physical snapshots track Wayland surfaces, not the external
+        // producer. Record the native transition in the same age journal
+        // only after the matching output frame has actually presented.
+        #[cfg(feature = "wallpaper-runtime")]
+        let presented_transition_damage = if frame
+            .wallpaper_revision
+            .is_some_and(|revision| self.wallpaper_revision.commit_presented(revision))
+        {
+            OutputDamage::Full
+        } else {
+            presented_transition_damage
+        };
         self.scene_state
             .repaint_planner
             .commit_presented_transition(presented_transition_damage);

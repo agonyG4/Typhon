@@ -365,6 +365,8 @@ impl FramePipeline<'_> {
         telemetry::record_repaint_stats(self.scene, &planned.plan);
         EglFrameOutcome::Rendered {
             commit: EglSceneFrameCommit {
+                #[cfg(feature = "wallpaper-runtime")]
+                wallpaper_revision: None,
                 repaint_plan: planned.plan,
                 damage_state: planned.damage_state,
                 scene_key: planned.candidate_scene_key,

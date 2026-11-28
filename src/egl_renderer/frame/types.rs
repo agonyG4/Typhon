@@ -200,6 +200,8 @@ pub(crate) struct EglOutputRenderTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EglSceneFrameCommit {
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(in crate::egl_renderer) wallpaper_revision: Option<u64>,
     pub(in crate::egl_renderer) repaint_plan: RepaintPlan,
     pub(in crate::egl_renderer) damage_state: EglPresentedDamageState,
     pub(in crate::egl_renderer) scene_key: EglSceneCacheKey,
@@ -213,6 +215,8 @@ impl EglSceneFrameCommit {
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
         Self {
+            #[cfg(feature = "wallpaper-runtime")]
+            wallpaper_revision: None,
             repaint_plan: RepaintPlan {
                 render_damage: OutputDamage::Empty,
                 repair_damage: OutputDamage::Empty,

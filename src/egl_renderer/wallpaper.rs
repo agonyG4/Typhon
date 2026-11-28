@@ -149,6 +149,31 @@ pub(crate) fn frame_interval_ns() -> u64 {
     })
 }
 
+/// Native pixels are not represented by Wayland surface commit sequences.
+/// Keep their presentation debt until the exact rendered revision flips.
+#[derive(Default)]
+pub(super) struct WallpaperRevision {
+    current: u64,
+    presented: u64,
+}
+impl WallpaperRevision {
+    pub(super) fn changed(&mut self) {
+        self.current = self.current.wrapping_add(1);
+    }
+    pub(super) fn current(&self) -> u64 {
+        self.current
+    }
+    pub(super) fn needs_damage(&self) -> bool {
+        self.current != self.presented
+    }
+    /// Returns whether this physical transition changed wallpaper pixels.
+    pub(super) fn commit_presented(&mut self, revision: u64) -> bool {
+        let changed = self.presented != revision;
+        self.presented = revision;
+        changed
+    }
+}
+
 #[derive(Default)]
 struct FrameGate {
     next: Option<Instant>,
@@ -958,6 +983,24 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn wallpaper_revision_tracks_exact_presented_transition() {
+        let mut revision = WallpaperRevision::default();
+        assert!(!revision.needs_damage());
+        revision.changed();
+        let older = revision.current();
+        revision.changed();
+        let newer = revision.current();
+        assert!(revision.needs_damage());
+        assert!(revision.commit_presented(older));
+        assert!(revision.needs_damage()); // a later rendered frame is not yet presented
+        assert!(revision.commit_presented(newer));
+        assert!(!revision.needs_damage());
+        assert!(!revision.commit_presented(newer)); // unrelated repaint
+        revision.changed(); // discarded candidate never acknowledges its revision
+        assert!(revision.needs_damage());
+    }
 
     #[test]
     fn wallpaper_frame_gate_caps_sampling_even_for_unrelated_draws() {

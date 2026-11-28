@@ -214,13 +214,17 @@ impl RendererResourceState {
     }
 
     #[cfg(feature = "wallpaper-runtime")]
-    pub(super) fn set_wallpaper_texture(&mut self, texture: Option<glow::Texture>) {
+    pub(super) fn set_wallpaper_texture(&mut self, texture: Option<glow::Texture>) -> bool {
+        let changed = self.wallpaper_texture != texture;
         self.wallpaper_texture = texture;
+        changed
     }
 
     #[cfg(feature = "wallpaper-runtime")]
-    pub(super) fn set_wallpaper_surface(&mut self, surface: Option<u32>) {
+    pub(super) fn set_wallpaper_surface(&mut self, surface: Option<u32>) -> bool {
+        let changed = self.wallpaper_texture.is_some() && self.wallpaper_surface != surface;
         self.wallpaper_surface = surface;
+        changed
     }
 
     pub(super) fn next_upload_maintenance_deadline(&self) -> Option<std::time::Instant> {
