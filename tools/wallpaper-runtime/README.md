@@ -131,10 +131,35 @@ The compositor now has a Rust-only Wallframe v9 framing and typed consumer
 protocol implementation in `src/egl_renderer/wallpaper/{wire,protocol}.rs`.
 It uses bounded nonblocking sockets, owned SCM_RIGHTS descriptors, and validates
 message sizes and buffer metadata. The live protocol test registers a temporary
-output and disconnects without changing a physical display. The production EGL
-consumer still uses the pinned display library until native import, explicit
-sync and pool retirement are qualified.
+output and disconnects without changing a physical display. The Rust consumer now also uses Typhon's shared DMA-BUF importer, GPU-side EGL
+acquire wait and native DRM release syncobj attachment. Select it with
+`TYPHON_WALLPAPER_NATIVE_CLIENT=1` when launching Typhon. The pinned C consumer
+remains the default and a session-local fallback if the native client fails;
+no live compositor restart is performed by qualification. Both use the same
+retained texture, visibility policy, frame gate and wallpaper revision tracking.
+The native path only advertises negotiated single-plane RGBA formats, verifies
+the same-user socket peer, and opens the EGL-associated DRM device rather than
+an arbitrary render node. The native producer still lives outside Typhon.
 
     cargo test --bin oblivion-one wallpaper::wire::tests
     cargo test --bin oblivion-one wallpaper::protocol::tests
     cargo test --bin oblivion-one live_daemon_handshake -- --ignored --nocapture
+
+Native GPU qualification on NVIDIA RTX 3060 Ti (2026-11-28): 40 sampled frames
+across pool generations 2 and 3, four distinct non-black pixel hashes, 40
+direct release-fence attachments, zero finish fallbacks and seven unsampled
+leases released. The probe selected wallpapers only on its temporary display.
+The integrated test binary initially exposed a zero-timeout syncobj wait in the
+test itself; the corrected test uses an absolute monotonic deadline. Final
+GPU qualification used an isolated harness of the real consumer, DMA-BUF
+importer and fence code; the running desktop is unchanged.
+
+    TYPHON_WALLPAPER_TEST_SWITCH=/path/to/waywallen-switch \
+    TYPHON_WALLPAPER_TEST_WALLPAPER_ID=ANIMATED_ID \
+    TYPHON_WALLPAPER_TEST_REBIND_ID=OTHER_ANIMATED_ID \
+    cargo test --release --bin oblivion-one native_wallframe_gpu_stream -- --ignored --nocapture
+
+The rebind ID is optional. Run only against a daemon with a suitable test
+wallpaper; the test creates and removes its own registration. Native is still
+opt-in until the live compositor path is qualified and the legacy dependency
+can be removed.

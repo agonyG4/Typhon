@@ -25,6 +25,37 @@ use ui::DecorationResourceKey;
 use ui::UiResourceStore;
 use upload::UploadScratch;
 
+/// The native wallpaper consumer uses the same validated DMA-BUF import and
+/// residency accounting as ordinary surfaces, but owns the producer pool.
+#[cfg(feature = "wallpaper-runtime")]
+pub(super) struct WallpaperImportedImage(EglImageResource);
+
+#[cfg(feature = "wallpaper-runtime")]
+impl WallpaperImportedImage {
+    pub(super) fn import(
+        egl: &EglInstance,
+        display: egl::Display,
+        gl: &glow::Context,
+        handle: &oblivion_one::render_backend::buffer::DmabufBufferHandle,
+    ) -> RendererResult<Self> {
+        use glow::HasContext;
+        let previous = unsafe { gl.get_parameter_texture(glow::TEXTURE_BINDING_2D) };
+        let importer =
+            dmabuf_import::DmabufImporter::new(super::load_egl_image_target_texture_2d(egl));
+        let result = importer.create_resource(gl, egl, display, handle);
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, previous);
+        }
+        result.map(Self)
+    }
+    pub(super) fn texture(&self) -> glow::Texture {
+        self.0.texture
+    }
+    pub(super) fn destroy(self, egl: &EglInstance, display: egl::Display, gl: &glow::Context) {
+        image::destroy_image_resource(gl, egl, display, self.0);
+    }
+}
+
 /// One read-only borrowed route to ordinary compositor-owned textures.
 /// Lifecycle retained textures are resolved separately through EffectRuntime.
 #[derive(Clone, Copy)]

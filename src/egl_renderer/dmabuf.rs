@@ -68,7 +68,7 @@ pub(crate) fn query_egl_dmabuf_feedback(
         .map(|raw_format| {
             (
                 DrmFormat::from_fourcc(raw_format as u32),
-                query_egl_modifiers_for_format(query_modifiers, display, raw_format),
+                query_egl_modifiers_for_format(query_modifiers, display, raw_format, false),
             )
         })
         .collect::<Vec<_>>();
@@ -204,6 +204,7 @@ fn query_egl_modifiers_for_format(
     query_modifiers: EglQueryDmaBufModifiersExt,
     display: egl::Display,
     raw_format: egl::Int,
+    include_linear: bool,
 ) -> Vec<EglQueriedModifier> {
     let mut modifier_count = 0;
     let ok = unsafe {
@@ -241,12 +242,48 @@ fn query_egl_modifiers_for_format(
         .zip(external_only)
         .take(modifier_count as usize)
         .filter_map(|(modifier, external_only)| {
-            (modifier != DrmModifier::LINEAR.0).then_some(EglQueriedModifier {
+            (include_linear || modifier != DrmModifier::LINEAR.0).then_some(EglQueriedModifier {
                 modifier: DrmModifier(modifier),
                 external_only: external_only != egl::FALSE,
             })
         })
         .collect()
+}
+
+/// Wallframe supports only single-plane RGBA8888-family formats. Unlike
+/// scanout feedback, negotiate LINEAR when the driver really reports it.
+#[cfg(feature = "wallpaper-runtime")]
+pub(super) fn query_wallpaper_formats(egl: &EglInstance, display: egl::Display) -> Vec<(u32, u64)> {
+    const RGBA: [[u8; 4]; 8] = [
+        *b"AB24", *b"XB24", *b"AR24", *b"XR24", *b"RGBA", *b"BGRA", *b"RGBX", *b"BGRX",
+    ];
+    let Some((formats, modifiers)) = load_dmabuf_modifier_queries(egl, display) else {
+        return Vec::new();
+    };
+    let mut count = 0;
+    if unsafe { formats(display.as_ptr(), 0, ptr::null_mut(), &mut count) } != egl::TRUE
+        || !(1..=4096).contains(&count)
+    {
+        return Vec::new();
+    }
+    let mut raw = vec![0; count as usize];
+    if unsafe { formats(display.as_ptr(), count, raw.as_mut_ptr(), &mut count) } != egl::TRUE {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    for fourcc in raw.into_iter().take(count.max(0) as usize) {
+        if !RGBA.contains(&(fourcc as u32).to_le_bytes()) {
+            continue;
+        }
+        for modifier in query_egl_modifiers_for_format(modifiers, display, fourcc, true) {
+            if !modifier.external_only && modifier.modifier != DrmModifier::INVALID {
+                result.push((fourcc as u32, modifier.modifier.0));
+            }
+        }
+    }
+    result.sort_unstable();
+    result.dedup();
+    result
 }
 
 fn load_dmabuf_modifier_queries(

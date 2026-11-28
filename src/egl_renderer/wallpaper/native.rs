@@ -1,0 +1,686 @@
+//! Native Wallframe consumer. The producer owns its pool; the compositor
+//! retains only imported GPU views and one independent sampled texture.
+use super::{
+    CallbackState, DispatchScope, FrameGate, PendingFrame, RetainedTexture, frame_interval_ns,
+    protocol::{Client, DisplayMetrics, Event, Pool, Registration},
+    wire,
+};
+use crate::egl_renderer::{
+    EglInstance,
+    dmabuf::{query_egl_main_device, query_wallpaper_formats},
+    native_fence::{NativeRenderFence, wait_native_acquire},
+    resources::WallpaperImportedImage,
+};
+use glow::HasContext;
+use khronos_egl as egl;
+use oblivion_one::{
+    render_backend::buffer::{
+        BufferSize, DmabufBufferHandle, DmabufPlane, DmabufPlaneDescriptor, DrmFormat, DrmModifier,
+    },
+    syncobj::release_binary_syncobj,
+};
+use std::{
+    fs::{File, OpenOptions},
+    io,
+    os::fd::AsFd,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+pub(super) struct NativeConsumer {
+    client: Client,
+    drm: File,
+    formats: Vec<(u32, u64)>,
+    pool: Vec<WallpaperImportedImage>,
+    last_generation: u64,
+    last_composition: u64,
+    failed_generation: Option<u64>,
+    #[cfg(test)]
+    release_counts: [u64; 3], // attached, finish fallback, unsampled
+}
+
+fn metrics(size: (u32, u32), refresh: u32) -> DisplayMetrics {
+    DisplayMetrics {
+        width: size.0,
+        height: size.1,
+        refresh_millihz: refresh.max(1000),
+    }
+}
+fn invalid(s: &str) -> String {
+    format!("Wallframe: {s}")
+}
+
+impl NativeConsumer {
+    pub(super) fn new(
+        egl: &EglInstance,
+        display: egl::Display,
+        path: &Path,
+        name: String,
+        size: (u32, u32),
+        refresh: u32,
+    ) -> Result<Self, String> {
+        let formats = query_wallpaper_formats(egl, display);
+        if formats.is_empty() {
+            return Err(invalid("no negotiated EGL RGBA DMA-BUF formats"));
+        }
+        let (node, identity) = query_egl_main_device(egl, display)
+            .ok_or_else(|| invalid("EGL DRM device unavailable"))?;
+        let drm = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&node)
+            .map_err(|e| e.to_string())?;
+        if drm.metadata().map_err(|e| e.to_string())?.rdev() != identity {
+            return Err(invalid("DRM device identity changed"));
+        }
+        let cap = |c: u32| {
+            drm_ffi::get_capability(drm.as_fd(), u64::from(c))
+                .map(|c| c.value != 0)
+                .unwrap_or(false)
+        };
+        if !cap(drm_sys::DRM_CAP_SYNCOBJ) {
+            return Err(invalid("DRM binary syncobj unavailable"));
+        }
+        let sync_caps = 2 | if cap(drm_sys::DRM_CAP_SYNCOBJ_TIMELINE) {
+            4
+        } else {
+            0
+        };
+        let registration = Registration {
+            name,
+            metrics: metrics(size, refresh),
+            formats: formats.clone(),
+            drm_node: (libc::major(identity), libc::minor(identity)),
+            sync_caps,
+            window_flags: 0,
+        };
+        let client = Client::new(
+            wire::connect(path).map_err(|e| e.to_string())?,
+            registration,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            client,
+            drm,
+            formats,
+            pool: Vec::new(),
+            last_generation: 0,
+            last_composition: 0,
+            failed_generation: None,
+            #[cfg(test)]
+            release_counts: [0; 3],
+        })
+    }
+    pub(super) fn ready(&self) -> bool {
+        self.client.ready()
+    }
+    pub(super) fn fd(&self) -> i32 {
+        self.client.fd()
+    }
+    pub(super) fn wants_write(&self) -> bool {
+        self.client.wants_write()
+    }
+    pub(super) fn window_state(&mut self, hidden: bool) -> io::Result<()> {
+        self.client.window_state(if hidden { 8 } else { 0 })
+    }
+    pub(super) fn metrics(&mut self, size: (u32, u32), refresh: u32) -> io::Result<()> {
+        self.client.metrics(metrics(size, refresh))
+    }
+
+    fn release(
+        &mut self,
+        mut frame: PendingFrame,
+        scope: Option<&DispatchScope<'_>>,
+        sampled: bool,
+    ) -> Result<(), String> {
+        drop(frame.acquire.take());
+        let fd = frame
+            .release
+            .take()
+            .ok_or_else(|| invalid("missing release syncobj"))?;
+        let drm = self.drm.as_fd();
+        if sampled {
+            let scope = scope.ok_or_else(|| invalid("missing GPU release scope"))?;
+            let fence = NativeRenderFence::create(scope.egl, scope.display, scope.gl, scope.fence)
+                .and_then(|mut f| Ok(f.take_submission_fd()?));
+            let attached = fence
+                .ok()
+                .is_some_and(|f| release_binary_syncobj(drm, fd.as_fd(), Some(f.as_fd())).is_ok());
+            #[cfg(test)]
+            {
+                self.release_counts[usize::from(!attached)] += 1;
+            }
+            if !attached {
+                unsafe {
+                    scope.gl.finish();
+                }
+                release_binary_syncobj(drm, fd.as_fd(), None).map_err(|e| e.to_string())?;
+            }
+        } else {
+            #[cfg(test)]
+            {
+                self.release_counts[2] += 1;
+            }
+            release_binary_syncobj(drm, fd.as_fd(), None).map_err(|e| e.to_string())?;
+        }
+        self.client
+            .release_armed(frame.generation, frame.seq)
+            .map_err(|e| e.to_string())
+    }
+    fn discard_pending(&mut self, state: &mut CallbackState) -> Result<(), String> {
+        if let Some(frame) = state.pending.take() {
+            self.release(frame, None, false)?;
+        }
+        Ok(())
+    }
+    fn destroy_pool(&mut self, scope: &DispatchScope<'_>) {
+        for image in self.pool.drain(..) {
+            image.destroy(scope.egl, scope.display, scope.gl);
+        }
+    }
+    fn import_pool(
+        &self,
+        pool: Pool,
+        scope: &DispatchScope<'_>,
+    ) -> Result<Vec<WallpaperImportedImage>, String> {
+        // The consumer advertised single-plane RGBA only. Never import
+        // unnegotiated formats or use guessed buffer layouts.
+        if pool.planes != 1
+            || pool.count > 16
+            || !self.formats.contains(&(pool.fourcc, pool.modifier))
+        {
+            return Err(invalid("unnegotiated buffer layout"));
+        }
+        let size = BufferSize::new(pool.width, pool.height)
+            .ok_or_else(|| invalid("invalid buffer extent"))?;
+        let mut result = Vec::with_capacity(pool.count as usize);
+        let imported = (|| {
+            for (i, fd) in pool.fds.into_iter().enumerate() {
+                if pool.modifier == 0 {
+                    let stride = u64::from(pool.strides[i]);
+                    let row = u64::from(pool.width) * 4;
+                    let end =
+                        u64::from(pool.offsets[i]) + stride * u64::from(pool.height - 1) + row;
+                    if stride < row || end > pool.sizes[i] {
+                        return Err(invalid("undersized linear buffer"));
+                    }
+                }
+                let plane = DmabufPlane::new(
+                    fd,
+                    DmabufPlaneDescriptor {
+                        plane_index: 0,
+                        offset: pool.offsets[i],
+                        stride: pool.strides[i],
+                        modifier: DrmModifier(pool.modifier),
+                    },
+                );
+                let handle =
+                    DmabufBufferHandle::new(size, DrmFormat::from_fourcc(pool.fourcc), vec![plane])
+                        .map_err(|e| format!("Wallframe DMA-BUF: {e:?}"))?;
+                result.push(
+                    WallpaperImportedImage::import(scope.egl, scope.display, scope.gl, &handle)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            Ok(())
+        })();
+        if let Err(e) = imported {
+            for image in result.drain(..) {
+                image.destroy(scope.egl, scope.display, scope.gl);
+            }
+            return Err(e);
+        }
+        Ok(result)
+    }
+    fn event(
+        &mut self,
+        event: Event,
+        state: &mut CallbackState,
+        scope: &DispatchScope<'_>,
+    ) -> Result<(), String> {
+        match event {
+            Event::Bind(pool) => {
+                if pool.generation <= self.last_generation
+                    || pool.composition.generation <= self.last_composition
+                    || self
+                        .client
+                        .presentation
+                        .is_none_or(|p| p.generation != pool.presentation_generation)
+                {
+                    return Err(invalid("non-monotonic or inconsistent pool generation"));
+                }
+                let generation = pool.generation;
+                let composition = pool.composition.generation;
+                let size = (pool.width, pool.height);
+                let slots = pool.count;
+                self.last_generation = generation;
+                let candidate = match self.import_pool(pool, scope) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("wallpaper native import failed: {e}");
+                        self.failed_generation = Some(generation);
+                        self.client
+                            .import_failed(generation, "Typhon EGL DMA-BUF import failed")
+                            .map_err(|e| e.to_string())?;
+                        return Ok(());
+                    }
+                };
+                if let Err(e) = self.discard_pending(state) {
+                    for image in candidate {
+                        image.destroy(scope.egl, scope.display, scope.gl);
+                    }
+                    return Err(e);
+                }
+                self.destroy_pool(scope);
+                self.pool = candidate;
+                self.last_composition = composition;
+                self.failed_generation = None;
+                state.generation = generation;
+                state.size = size;
+                state.slots = slots;
+                state.seq = 0;
+            }
+            Event::Composition(c) => {
+                if c.buffer_generation != state.generation || c.generation <= self.last_composition
+                {
+                    return Err(invalid("invalid composition generation"));
+                }
+                self.last_composition = c.generation;
+            }
+            Event::Frame(f) => {
+                let frame = PendingFrame {
+                    buffer_index: f.index,
+                    generation: f.generation,
+                    seq: f.seq,
+                    acquire: Some(f.acquire),
+                    release: Some(f.release),
+                };
+                if f.generation != state.generation || state.generation == 0 {
+                    self.release(frame, None, false)?;
+                    if f.generation > self.last_generation {
+                        return Err(invalid("frame references a future generation"));
+                    }
+                } else if f.index >= state.slots || f.seq <= state.seq {
+                    self.release(frame, None, false)?;
+                    return Err(invalid("invalid frame index or sequence"));
+                } else {
+                    if let Err(error) = self.discard_pending(state) {
+                        let _ = self.release(frame, None, false);
+                        return Err(error);
+                    }
+                    state.seq = f.seq;
+                    if state.hidden {
+                        self.release(frame, None, false)?;
+                    } else {
+                        state.pending = Some(frame);
+                    }
+                }
+            }
+            Event::Unbind(generation) => {
+                if self.failed_generation == Some(generation) {
+                    self.failed_generation = None;
+                } else if generation != 0 && generation == state.generation {
+                    self.discard_pending(state)?;
+                    self.destroy_pool(scope);
+                    state.generation = 0;
+                    state.slots = 0;
+                } else {
+                    return Err(invalid("unbind generation mismatch"));
+                }
+                self.client
+                    .ack_unbind(generation)
+                    .map_err(|e| e.to_string())?;
+            }
+            Event::Presentation(p) => {
+                if self.client.presentation.is_none_or(|old| {
+                    p.generation <= old.generation || p.state_generation <= old.state_generation
+                }) {
+                    return Err(invalid("invalid presentation snapshot generation"));
+                }
+                self.client.presentation = Some(p);
+            }
+            Event::PresentationState(state_generation, config_generation) => {
+                let p = self
+                    .client
+                    .presentation
+                    .as_mut()
+                    .ok_or_else(|| invalid("missing presentation snapshot"))?;
+                if config_generation != p.generation || state_generation <= p.state_generation {
+                    return Err(invalid("invalid presentation state generation"));
+                }
+                p.state_generation = state_generation;
+            }
+            _ => return Err(invalid("unexpected post-handshake event")),
+        }
+        Ok(())
+    }
+    fn consume(
+        &mut self,
+        state: &mut CallbackState,
+        scope: &DispatchScope<'_>,
+    ) -> Result<(), String> {
+        let Some(mut frame) = state.pending.take() else {
+            return Ok(());
+        };
+        if state.hidden || state.failed || frame.generation != state.generation {
+            return self.release(frame, None, false);
+        }
+        let mut sampled = false;
+        let result = (|| {
+            let texture = self
+                .pool
+                .get(frame.buffer_index as usize)
+                .ok_or_else(|| invalid("missing imported texture"))?
+                .texture();
+            let acquire = frame
+                .acquire
+                .take()
+                .ok_or_else(|| invalid("missing acquire fence"))?;
+            wait_native_acquire(scope.egl, scope.display, acquire).map_err(|e| e.to_string())?;
+            if state.retained.as_ref().is_none_or(|t| t.size != state.size) {
+                let next = RetainedTexture::new(scope.gl, state.size)?;
+                if let Some(old) = state.retained.replace(next) {
+                    old.destroy(scope.gl);
+                }
+            }
+            sampled = true;
+            state.retained.as_ref().unwrap().copy(scope.gl, texture)?;
+            state.changed = true;
+            Ok(())
+        })();
+        let released = self.release(frame, Some(scope), sampled);
+        result.and(released)
+    }
+    pub(super) fn pump(
+        &mut self,
+        state: &mut CallbackState,
+        scope: &DispatchScope<'_>,
+        gate: &mut FrameGate,
+    ) -> Result<(), String> {
+        self.client.flush().map_err(|e| e.to_string())?;
+        let started = Instant::now();
+        let was_ready = self.ready();
+        let budget = if !was_ready || state.hidden || gate.allows(started) {
+            16
+        } else {
+            0
+        };
+        for _ in 0..budget {
+            let mut poll = libc::pollfd {
+                fd: self.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let count = unsafe { libc::poll(&mut poll, 1, 0) };
+            if count < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    break;
+                }
+                return Err(e.to_string());
+            }
+            if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                return Err(invalid("peer disconnected"));
+            }
+            if poll.revents & libc::POLLIN == 0 {
+                break;
+            }
+            if let Some(event) = self.client.advance().map_err(|e| e.to_string())? {
+                self.event(event, state, scope)?;
+            }
+            if started.elapsed() >= Duration::from_millis(2) {
+                break;
+            }
+        }
+        if !was_ready && self.ready() {
+            eprintln!(
+                "wallpaper runtime (Rust): connected display_id={}",
+                self.client.display_id.unwrap_or_default()
+            );
+        }
+        if state.hidden || gate.allows(started) {
+            self.consume(state, scope)?;
+        }
+        if state.changed {
+            gate.sampled(Instant::now(), Duration::from_nanos(frame_interval_ns()));
+        }
+        self.client.flush().map_err(|e| e.to_string())
+    }
+    pub(super) fn destroy(mut self, state: &mut CallbackState, scope: &DispatchScope<'_>) {
+        let _ = self.discard_pending(state);
+        let _ = self.client.flush();
+        self.destroy_pool(scope);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egl_renderer::native_fence::NativeFenceFunctions;
+    use gbm::AsRaw;
+    use std::{os::fd::OwnedFd, process::Command};
+
+    // Explicit opt-in: registers a uniquely named test output and selects a
+    // wallpaper for that output ID only. No physical KMS output is modified.
+    #[test]
+    #[ignore = "requires a real GBM/EGL GPU, Waywallen daemon and test wallpaper"]
+    fn native_wallframe_gpu_stream() {
+        let switch =
+            std::env::var_os("TYPHON_WALLPAPER_TEST_SWITCH").expect("test switch executable");
+        let wallpaper =
+            std::env::var("TYPHON_WALLPAPER_TEST_WALLPAPER_ID").expect("test wallpaper ID");
+        let rebind = std::env::var("TYPHON_WALLPAPER_TEST_REBIND_ID").ok();
+        let node = std::env::var_os("TYPHON_WALLPAPER_RENDER_NODE")
+            .unwrap_or_else(|| "/dev/dri/renderD128".into());
+        let device = gbm::Device::new(OwnedFd::from(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(node)
+                .unwrap(),
+        ))
+        .unwrap();
+        let egl = unsafe { EglInstance::load_required() }.unwrap();
+        let display = unsafe {
+            egl.get_platform_display(
+                0x31d7,
+                device.as_raw_mut() as egl::NativeDisplayType,
+                &[egl::ATTRIB_NONE],
+            )
+        }
+        .unwrap();
+        egl.initialize(display).unwrap();
+        egl.bind_api(egl::OPENGL_ES_API).unwrap();
+        let attrs = [
+            egl::SURFACE_TYPE,
+            0,
+            egl::RENDERABLE_TYPE,
+            egl::OPENGL_ES3_BIT,
+            egl::NONE,
+        ];
+        let mut configs = Vec::with_capacity(egl.matching_config_count(display, &attrs).unwrap());
+        egl.choose_config(display, &attrs, &mut configs).unwrap();
+        let context = egl
+            .create_context(
+                display,
+                configs[0],
+                None,
+                &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE],
+            )
+            .unwrap();
+        egl.make_current(display, None, None, Some(context))
+            .unwrap();
+        let gl = unsafe {
+            glow::Context::from_loader_function(|name| {
+                egl.get_proc_address(name)
+                    .map_or(std::ptr::null(), |f| f as *const _)
+            })
+        };
+        eprintln!("native wallpaper GL: {}", unsafe {
+            gl.get_parameter_string(glow::RENDERER)
+        });
+        let fence = NativeFenceFunctions::load(&egl, display).unwrap();
+        let scope = DispatchScope {
+            egl: &egl,
+            display,
+            gl: &gl,
+            fence,
+        };
+        let result = (|| -> Result<(), String> {
+            let mut consumer = NativeConsumer::new(
+                &egl,
+                display,
+                &super::super::socket_path().map_err(|e| e.to_string())?,
+                format!("Typhon-rust-gpu-test-{}", std::process::id()),
+                (320, 180),
+                60_000,
+            )?;
+            let mut state = CallbackState::default();
+            let mut gate = FrameGate::default();
+            let run = (|| -> Result<(), String> {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !consumer.ready() {
+                    if Instant::now() >= deadline {
+                        return Err(invalid("test handshake timeout"));
+                    }
+                    consumer.pump(&mut state, &scope, &mut gate)?;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let id = consumer.client.display_id.unwrap().to_string();
+                eprintln!("native wallpaper test display_id={id}");
+                // The unique test registration is our only target.
+                let output = Command::new(&switch)
+                    .args(["wallpaper", "apply", &wallpaper, "--display", &id])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !output.status.success() {
+                    return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+                }
+                let mut sampled = 0;
+                let mut generations = Vec::new();
+                let mut hashes = Vec::new();
+                let release_probe = || -> Result<(), String> {
+                    let drm = consumer.drm.as_fd();
+                    let handle = drm_ffi::syncobj::create(drm, false)
+                        .map_err(|e| e.to_string())?
+                        .handle;
+                    let result = (|| {
+                        let exported = drm_ffi::syncobj::handle_to_fd(drm, handle, false)
+                            .map_err(|e| e.to_string())?;
+                        use std::os::fd::FromRawFd;
+                        let exported = unsafe { OwnedFd::from_raw_fd(exported.fd) };
+                        let mut fence = NativeRenderFence::create(&egl, display, &gl, scope.fence)
+                            .map_err(|e| e.to_string())?;
+                        let submission = fence.take_submission_fd().map_err(|e| e.to_string())?;
+                        release_binary_syncobj(drm, exported.as_fd(), Some(submission.as_fd()))
+                            .map_err(|e| e.to_string())?;
+                        unsafe {
+                            gl.finish();
+                        }
+                        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+                        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+                            return Err(io::Error::last_os_error().to_string());
+                        }
+                        let deadline = now.tv_sec * 1_000_000_000 + now.tv_nsec + 1_000_000_000;
+                        drm_ffi::syncobj::wait(drm, &[handle], deadline, true, true)
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
+                    })();
+                    let _ = drm_ffi::syncobj::destroy(drm, handle);
+                    result
+                };
+                release_probe()?;
+                eprintln!("native release sync-file attachment verified");
+                let deadline = Instant::now() + Duration::from_secs(25);
+                while sampled < 40 && Instant::now() < deadline {
+                    state.changed = false;
+                    consumer.pump(&mut state, &scope, &mut gate)?;
+                    if state.changed {
+                        sampled += 1;
+                        if generations.last() != Some(&state.generation) {
+                            generations.push(state.generation);
+                        }
+                        if sampled == 1 || sampled == 15 || sampled == 30 || sampled == 40 {
+                            let retained = state.retained.as_ref().unwrap();
+                            let mut bytes =
+                                vec![0; retained.size.0 as usize * retained.size.1 as usize * 4];
+                            unsafe {
+                                let previous =
+                                    gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
+                                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(retained.draw));
+                                gl.read_pixels(
+                                    0,
+                                    0,
+                                    retained.size.0 as i32,
+                                    retained.size.1 as i32,
+                                    glow::RGBA,
+                                    glow::UNSIGNED_BYTE,
+                                    glow::PixelPackData::Slice(Some(&mut bytes)),
+                                );
+                                let error = gl.get_error();
+                                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous);
+                                if error != glow::NO_ERROR {
+                                    return Err(format!("test readback GL error {error:#x}"));
+                                }
+                            }
+                            if !bytes.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]) {
+                                return Err(invalid("black wallpaper image"));
+                            }
+                            let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                            });
+                            hashes.push(hash);
+                        }
+                        if sampled == 20 {
+                            consumer
+                                .metrics((400, 240), 60_000)
+                                .map_err(|e| e.to_string())?;
+                            if let Some(rebind) = rebind.as_ref() {
+                                let output = Command::new(&switch)
+                                    .args(["wallpaper", "apply", rebind, "--display", &id])
+                                    .output()
+                                    .map_err(|e| e.to_string())?;
+                                if !output.status.success() {
+                                    return Err(
+                                        String::from_utf8_lossy(&output.stderr).into_owned()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                if sampled != 40 {
+                    return Err(format!("native stream timed out after {sampled} frames"));
+                }
+                if consumer.release_counts[0] != 40 || consumer.release_counts[1] != 0 {
+                    return Err(format!(
+                        "unexpected release counts {:?}",
+                        consumer.release_counts
+                    ));
+                }
+                if rebind.is_some() && generations.len() < 2 {
+                    return Err(invalid("test did not observe a new pool"));
+                }
+                if !hashes.windows(2).any(|pair| pair[0] != pair[1]) {
+                    return Err(invalid("test wallpaper did not animate"));
+                }
+                eprintln!(
+                    "native stream sampled={sampled}, generations={generations:?}, hashes={hashes:?}, releases={:?}",
+                    consumer.release_counts
+                );
+                Ok(())
+            })();
+            consumer.destroy(&mut state, &scope);
+            if let Some(retained) = state.retained.take() {
+                retained.destroy(&gl);
+            }
+            run
+        })();
+        egl.make_current(display, None, None, None).unwrap();
+        egl.destroy_context(display, context).unwrap();
+        egl.terminate(display).unwrap();
+        result.unwrap();
+    }
+}

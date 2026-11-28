@@ -115,6 +115,36 @@ impl DrmSyncobjDevice {
     }
 }
 
+/// Resolve a binary release syncobj imported from a producer. If a sync-file
+/// is supplied, attach its fence directly to the existing object (without
+/// waiting on the CPU). The caller retains both FDs, including on failure.
+#[cfg(feature = "wallpaper-runtime")]
+pub fn release_binary_syncobj(
+    drm: BorrowedFd<'_>,
+    release: BorrowedFd<'_>,
+    fence: Option<BorrowedFd<'_>>,
+) -> io::Result<()> {
+    let handle = drm_ffi::syncobj::fd_to_handle(drm, release, false)?.handle;
+    let result = if let Some(fence) = fence {
+        let mut args = drm_sys::drm_syncobj_handle {
+            handle,
+            flags: drm_sys::DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+            fd: fence.as_raw_fd(),
+            pad: 0,
+            point: 0,
+        };
+        raw_drm_ioctl(
+            drm.as_raw_fd(),
+            drm_iowr::<drm_sys::drm_syncobj_handle>(0xC2),
+            &mut args,
+        )
+    } else {
+        drm_ffi::syncobj::signal(drm, &[handle]).map(|_| ())
+    };
+    let _ = drm_ffi::syncobj::destroy(drm, handle);
+    result
+}
+
 fn duplicate_file_cloexec(file: BorrowedFd<'_>) -> io::Result<File> {
     let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if fd < 0 {

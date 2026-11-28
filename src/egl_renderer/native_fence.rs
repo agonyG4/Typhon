@@ -57,6 +57,35 @@ impl NativeFenceFunctions {
     }
 }
 
+/// Transfer an acquire sync-file to EGL and queue a GPU-side wait. EGL
+/// assumes FD ownership only after successful sync creation.
+#[cfg(feature = "wallpaper-runtime")]
+pub(super) fn wait_native_acquire(
+    egl: &EglInstance,
+    display: egl::Display,
+    fd: OwnedFd,
+) -> RendererResult<()> {
+    use std::os::fd::IntoRawFd;
+    const EGL_SYNC_NATIVE_FENCE_FD_ANDROID: egl::Attrib = 0x3145;
+    let sync = unsafe {
+        egl.create_sync(
+            display,
+            EGL_SYNC_NATIVE_FENCE_ANDROID,
+            &[
+                EGL_SYNC_NATIVE_FENCE_FD_ANDROID,
+                fd.as_raw_fd() as egl::Attrib,
+                egl::ATTRIB_NONE,
+            ],
+        )?
+    };
+    let _ = fd.into_raw_fd();
+    let waited = egl.wait_sync(display, sync, 0);
+    let destroyed = unsafe { egl.destroy_sync(display, sync) };
+    waited?;
+    destroyed?;
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct NativeRenderFence {
     submission_fd: Option<OwnedFd>,

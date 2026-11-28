@@ -1399,7 +1399,7 @@ impl GlesSceneRenderer {
         #[cfg(feature = "wallpaper-runtime")]
         {
             self.resources.set_wallpaper_texture(None);
-            self.wallpaper.destroy(&self.gl);
+            self.wallpaper.destroy(egl, egl_display, &self.gl);
         }
         self.resources.destroy(&self.gl, egl, egl_display);
         self.lifecycle

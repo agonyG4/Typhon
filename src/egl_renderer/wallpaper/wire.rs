@@ -12,6 +12,57 @@ const MAX_FDS: usize = 64;
 const MAX_QUEUE_BYTES: usize = 256 * 1024;
 const MAX_QUEUE_MESSAGES: usize = 256;
 
+/// AF_UNIX connect must not block the compositor when the daemon's listen
+/// backlog is full. Such failures are retried by the existing discovery gate.
+pub(super) fn connect(path: &std::path::Path) -> io::Result<UnixStream> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let mut address: libc::sockaddr_un = unsafe { mem::zeroed() };
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= address.sun_path.len() {
+        return Err(invalid("invalid Wallframe socket path"));
+    }
+    address.sun_family = libc::AF_UNIX as _;
+    for (dst, &src) in address.sun_path.iter_mut().zip(bytes) {
+        *dst = src as _;
+    }
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let len = (mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    if unsafe { libc::connect(raw, (&address as *const libc::sockaddr_un).cast(), len) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut peer: libc::ucred = unsafe { mem::zeroed() };
+    let mut len = mem::size_of::<libc::ucred>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            raw,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if peer.uid != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Wallframe peer UID mismatch",
+        ));
+    }
+    Ok(UnixStream::from(fd))
+}
+
 #[derive(Debug)]
 pub(super) struct Message {
     pub(super) opcode: u16,

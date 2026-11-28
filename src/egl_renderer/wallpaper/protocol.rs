@@ -139,6 +139,7 @@ pub(super) struct Registration {
     pub(super) metrics: DisplayMetrics,
     pub(super) formats: Vec<(u32, u64)>,
     pub(super) drm_node: (u32, u32),
+    pub(super) sync_caps: u32,
     pub(super) window_flags: u32,
 }
 impl Registration {
@@ -168,7 +169,7 @@ impl Registration {
         w.u32(self.drm_node.0);
         w.u32(self.drm_node.1);
         w.u32(1 << 1); // HOST_VISIBLE, same as the EGL consumer contract
-        w.u32((1 << 1) | (1 << 2)); // binary and timeline syncobj
+        w.u32(self.sync_caps); // binary and timeline syncobj
         w.u32(1 | (1 << 6) | (1 << 7)); // sRGB, limited range, premultiplied alpha
         w.u32(MAX_EXTENT);
         w.u32(MAX_EXTENT);
@@ -447,7 +448,7 @@ impl Client {
             (_, Event::Error(code, message)) => Err(io::Error::other(format!(
                 "Wallframe daemon error {code}: {message}"
             ))),
-            (Handshake::Welcome, Event::Welcome(_)) => {
+            (Handshake::Welcome, Event::Welcome(_version)) => {
                 self.wire.queue(CAPABILITIES, &capabilities())?;
                 self.wire.queue(REGISTER, &self.registration.encode()?)?;
                 self.registered = Some((self.registration.metrics, self.registration.window_flags));
@@ -527,6 +528,7 @@ mod tests {
             },
             formats: vec![(0x34324241, 0), (0x34325258, 0)],
             drm_node: (0, 0),
+            sync_caps: 6,
             window_flags: 8,
         }
     }
