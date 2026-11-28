@@ -366,6 +366,8 @@ impl FramePipeline<'_> {
             commit: EglSceneFrameCommit {
                 #[cfg(feature = "wallpaper-runtime")]
                 wallpaper_revision: None,
+                #[cfg(feature = "wallpaper-runtime")]
+                wallpaper_damage: self.wallpaper_damage.take(),
                 repaint_plan: planned.plan,
                 damage_state: planned.damage_state,
                 scene_key: planned.candidate_scene_key,

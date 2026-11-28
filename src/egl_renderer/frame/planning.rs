@@ -736,10 +736,6 @@ impl FramePipeline<'_> {
                 damage_authority_available,
                 output_damage,
             );
-        let scene_damage_trace =
-            self.effects.effect_trace.enabled().then(|| {
-                DamageTraceSnapshot::from_damage(&output_damage, frame.width, frame.height)
-            });
         self.scene.frame_stats.contradictory_empty_damage = contradictory_empty_damage;
         let damage_state = EglOutputDamageTracker::candidate_state(
             frame.width,
@@ -901,6 +897,39 @@ impl FramePipeline<'_> {
             self.scene.current_size,
             framebuffer_origin,
         );
+        #[cfg(feature = "wallpaper-runtime")]
+        let output_damage = if self.wallpaper_dirty {
+            let wallpaper_damage = if !scene_changed
+                && !commands_changed
+                && request.effects.is_empty()
+                && request.lifecycle.samples.is_empty()
+                && request.window_preview.is_none()
+                && !self.effects.capture_in_progress
+            {
+                self.resources
+                    .wallpaper_pixel_source()
+                    .map_or(OutputDamage::Full, |(layer, _)| {
+                        super::super::geometry::wallpaper_exposed_damage(
+                            &self.scene.commands,
+                            layer,
+                            frame.width,
+                            frame.height,
+                        )
+                    })
+            } else {
+                // Backdrop effects can read pixels under opaque windows; a
+                // changed scene or lifecycle capture also needs full damage.
+                OutputDamage::Full
+            };
+            self.wallpaper_damage = Some(wallpaper_damage.clone());
+            output_damage.union(wallpaper_damage, frame.width, frame.height)
+        } else {
+            output_damage
+        };
+        let scene_damage_trace =
+            self.effects.effect_trace.enabled().then(|| {
+                DamageTraceSnapshot::from_damage(&output_damage, frame.width, frame.height)
+            });
         PreparedSceneFrame {
             output_damage,
             damage_state,

@@ -71,9 +71,13 @@ refresh in millihertz rather than a fixed 60 Hz.
 
 Wallpaper pixel revisions are carried by rendered output commits. Damage is
 acknowledged only by presentation of that revision, including after discarded
-or superseded frames. A new wallpaper image still damages the full output
-because the producer exposes no dirty rectangles, but it no longer clears
-the buffer-age journal or the learned repaint cost. Native wallpaper pixel revisions are included in the checkpoint draw-layer
+or superseded frames. The producer exposes no dirty rectangles. On a stable ordinary scene with
+no effects or lifecycle replays, wallpaper damage excludes proven opaque
+coverage above the last wallpaper draw. Fractional edges and unproven
+coverage are preserved; fragmentation, scene changes, blur, or an absent
+wallpaper source fall back to full damage. Presentation history accepts the
+regional proof only when its scene identity matches the actual predecessor.
+The buffer-age journal and learned repaint cost are preserved. Native wallpaper pixel revisions are included in the checkpoint draw-layer
 identity. The ordinary causal prefix and regional damage proofs invalidate
 dependent effects, without discarding unrelated caches or the causal arena.
 Full output damage remains conservative because producer dirty rectangles

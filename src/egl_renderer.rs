@@ -1232,9 +1232,9 @@ impl GlesSceneRenderer {
         framebuffer_origin: OutputFramebufferOrigin,
     ) -> RendererResult<EglFrameOutcome> {
         #[cfg(feature = "wallpaper-runtime")]
-        let (request, wallpaper_revision) = {
-            let mut request = request;
+        let (request, wallpaper_revision, wallpaper_dirty) = {
             let mut revision = None;
+            let mut dirty = false;
             if let Some((output, paper, visible, refresh_millihz)) = request.wallpaper_output
                 && request.window_preview.is_none()
                 && !self.effect_runtime.capture_in_progress
@@ -1253,12 +1253,10 @@ impl GlesSceneRenderer {
                 if changed || surface_changed || texture_changed {
                     self.note_wallpaper_content_changed();
                 }
-                if self.wallpaper_revision.needs_damage() {
-                    request.current_damage = Some(OutputDamage::Full);
-                }
+                dirty = self.wallpaper_revision.needs_damage();
                 revision = Some(self.wallpaper_revision.current());
             }
-            (request, revision)
+            (request, revision, dirty)
         };
         // No EGL binding changes occur inside the frame pipeline.
         let _context_scope = gl_dedup::begin_frame_context();
@@ -1275,7 +1273,7 @@ impl GlesSceneRenderer {
             (request.width, request.height),
             framebuffer_origin,
         );
-        let outcome = frame::FramePipeline::new(
+        let pipeline = frame::FramePipeline::new(
             gl,
             cursor_image,
             scene_state,
@@ -1283,8 +1281,14 @@ impl GlesSceneRenderer {
             effect_runtime,
             resources,
             output_target_space,
-        )
-        .render(egl, egl_display, request, buffer_age, framebuffer_origin);
+        );
+        #[cfg(feature = "wallpaper-runtime")]
+        let pipeline = {
+            let mut pipeline = pipeline;
+            pipeline.set_wallpaper_dirty(wallpaper_dirty);
+            pipeline
+        };
+        let outcome = pipeline.render(egl, egl_display, request, buffer_age, framebuffer_origin);
         #[cfg(feature = "wallpaper-runtime")]
         let outcome = outcome.map(|mut outcome| {
             if let EglFrameOutcome::Rendered { commit, .. } = &mut outcome {
@@ -1308,7 +1312,19 @@ impl GlesSceneRenderer {
             .wallpaper_revision
             .is_some_and(|revision| self.wallpaper_revision.commit_presented(revision))
         {
-            OutputDamage::Full
+            // A queued render may have been based on another predecessor.
+            // Regional wallpaper evidence is valid only for the same
+            // confirmed scene identity and an actual render-time debt.
+            if self.scene_state.presented_scene_key == Some(frame.scene_key) {
+                let (width, height) = (frame.scene_key.width, frame.scene_key.height);
+                presented_transition_damage.union(
+                    frame.wallpaper_damage.clone().unwrap_or(OutputDamage::Full),
+                    width,
+                    height,
+                )
+            } else {
+                OutputDamage::Full
+            }
         } else {
             presented_transition_damage
         };

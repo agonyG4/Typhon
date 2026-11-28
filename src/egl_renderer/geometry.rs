@@ -1350,6 +1350,75 @@ fn output_rects_overlap(left: OutputRect, right: OutputRect) -> bool {
         && right_y < left_y + i64::from(left.height)
 }
 
+/// Wallpaper pixels change independently of wl_surface commits. Only
+/// subtract opaque coverage above the last substituted command. The caller
+/// must exclude effects and lifecycle replays and prove scene identity.
+#[cfg(feature = "wallpaper-runtime")]
+pub(super) fn wallpaper_exposed_damage(
+    commands: &[EglDrawCommand],
+    layer: EglDrawLayer,
+    width: u32,
+    height: u32,
+) -> super::OutputDamage {
+    use super::{OutputDamage, OutputRect};
+    let Some(last) = commands.iter().rposition(|command| command.layer == layer) else {
+        return OutputDamage::Full;
+    };
+    let mut exposed = EglVisibleRegion::new(EglRect::new(0.0, 0.0, width as f32, height as f32));
+    for command in commands[last + 1..].iter().rev() {
+        // Only ordinary surface commands carry a client opaque-region
+        // promise. Never subtract overlays, shadows or synthetic effects.
+        if !matches!(command.layer, EglDrawLayer::Surface(_)) || command.shadow_mask.is_some() {
+            continue;
+        }
+        for opaque in &command.opaque_regions {
+            let Some(opaque) = opaque.intersection(command.bounds).and_then(|rect| {
+                command
+                    .presentation_clip
+                    .map_or(Some(rect), |clip| rect.intersection(clip))
+            }) else {
+                continue;
+            };
+            // Round coverage inward. Fractional pixel edges must be repainted.
+            let left = opaque.x.ceil();
+            let top = opaque.y.ceil();
+            let right = (opaque.x + opaque.width).floor();
+            let bottom = (opaque.y + opaque.height).floor();
+            if right <= left || bottom <= top {
+                continue;
+            }
+            if !exposed.subtract(EglRect::new(left, top, right - left, bottom - top)) {
+                return OutputDamage::Full;
+            }
+        }
+        if exposed.is_empty() {
+            break;
+        }
+    }
+    let damage = OutputDamage::rects(
+        width,
+        height,
+        exposed
+            .pieces
+            .iter()
+            .take(exposed.len)
+            .flatten()
+            .map(|rect| {
+                OutputRect::new(
+                    rect.x as i32,
+                    rect.y as i32,
+                    rect.width as u32,
+                    rect.height as u32,
+                )
+            }),
+    );
+    if damage.pixels(width, height) == Some(u64::from(width) * u64::from(height)) {
+        OutputDamage::Full
+    } else {
+        damage
+    }
+}
+
 pub(super) fn plan_visibility(
     commands: &[EglDrawCommand],
     repair: EglRect,
@@ -2417,6 +2486,63 @@ mod tests {
             vertex_count: 6,
             sampling: SurfaceSampling::ScaledLinear,
         }
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    #[test]
+    fn wallpaper_damage_subtracts_only_proven_opaque_coverage() {
+        use super::super::OutputDamage;
+        let full = EglRect::new(0.0, 0.0, 100.0, 100.0);
+        let background = test_command(full, vec![full]);
+        let layer = background.layer;
+        let mut opaque = test_command(
+            EglRect::new(0.0, 0.0, 80.0, 100.0),
+            vec![EglRect::new(0.0, 0.0, 80.0, 100.0)],
+        );
+        opaque.layer = EglDrawLayer::Surface(5);
+        let commands = [background.clone(), opaque.clone()];
+        assert_eq!(
+            wallpaper_exposed_damage(&commands, layer, 100, 100).pixels(100, 100),
+            Some(2000)
+        );
+
+        // Coverage below the wallpaper cannot hide it.
+        assert_eq!(
+            wallpaper_exposed_damage(&[opaque.clone(), background.clone()], layer, 100, 100),
+            OutputDamage::Full
+        );
+        // Repeated wallpaper commands (workspace echo) must also be damaged.
+        assert_eq!(
+            wallpaper_exposed_damage(
+                &[background.clone(), opaque.clone(), background.clone()],
+                layer,
+                100,
+                100
+            ),
+            OutputDamage::Full
+        );
+        // Fractional clip edges remain in damage.
+        opaque.presentation_clip = Some(EglRect::new(0.5, 0.0, 39.0, 100.0));
+        assert_eq!(
+            wallpaper_exposed_damage(&[background.clone(), opaque.clone()], layer, 100, 100)
+                .pixels(100, 100),
+            Some(6200)
+        );
+        opaque.opaque_regions.clear();
+        assert_eq!(
+            wallpaper_exposed_damage(&[background.clone(), opaque], layer, 100, 100),
+            OutputDamage::Full
+        );
+        assert_eq!(
+            wallpaper_exposed_damage(&[], layer, 100, 100),
+            OutputDamage::Full
+        );
+        let mut covering = test_command(full, vec![full]);
+        covering.layer = EglDrawLayer::Surface(6);
+        assert_eq!(
+            wallpaper_exposed_damage(&[background, covering], layer, 100, 100),
+            OutputDamage::Empty
+        );
     }
 
     fn assert_same_region_plan(a: &SceneRegionPlan, b: &SceneRegionPlan) {

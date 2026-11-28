@@ -19,6 +19,10 @@ pub(in crate::egl_renderer) struct FramePipeline<'a> {
     pub(super) effects: &'a mut super::super::effects::EffectRuntime,
     pub(super) resources: &'a mut RendererResourceState,
     pub(super) output_target_space: LifecycleRenderTargetSpace,
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) wallpaper_dirty: bool,
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) wallpaper_damage: Option<super::super::OutputDamage>,
 }
 
 impl<'a> FramePipeline<'a> {
@@ -40,7 +44,16 @@ impl<'a> FramePipeline<'a> {
             effects,
             resources,
             output_target_space,
+            #[cfg(feature = "wallpaper-runtime")]
+            wallpaper_dirty: false,
+            #[cfg(feature = "wallpaper-runtime")]
+            wallpaper_damage: None,
         }
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(in crate::egl_renderer) fn set_wallpaper_dirty(&mut self, dirty: bool) {
+        self.wallpaper_dirty = dirty;
     }
 
     pub(in crate::egl_renderer) fn render(
