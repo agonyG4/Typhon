@@ -300,6 +300,22 @@ impl NativePaintStats {
                     "blur_dependency_cache_admissions",
                     repaint.blur_dependency_cache_admissions,
                 ),
+                NativePerfField::usize(
+                    "checkpoint_snapshot_builds",
+                    repaint.checkpoint_snapshot_builds,
+                ),
+                NativePerfField::usize(
+                    "checkpoint_snapshot_bypasses",
+                    repaint.checkpoint_snapshot_bypasses,
+                ),
+                NativePerfField::usize(
+                    "checkpoint_arena_reused_commands",
+                    repaint.checkpoint_arena_reused_commands,
+                ),
+                NativePerfField::usize(
+                    "checkpoint_arena_reserved_bytes",
+                    repaint.checkpoint_arena_reserved_bytes,
+                ),
                 NativePerfField::usize("base_region_plan_builds", repaint.base_region_plan_builds),
                 NativePerfField::usize("base_region_cache_hits", repaint.base_region_cache_hits),
                 NativePerfField::usize(

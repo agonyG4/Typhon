@@ -45,6 +45,10 @@ pub(super) struct NativeRenderTelemetry {
     blur_dependency_cache_misses: u64,
     blur_dependency_cache_bypasses: u64,
     blur_dependency_cache_admissions: u64,
+    checkpoint_snapshot_builds: u64,
+    checkpoint_snapshot_bypasses: u64,
+    checkpoint_arena_reused_commands: u64,
+    checkpoint_arena_reserved_bytes: u64,
     full_repaint_reasons: [u64; RENDER_REPAINT_REASON_COUNT],
     gpu_residency: crate::gpu_residency::GpuResidencyRendererSummary,
     pub(super) resource_efficiency: ResourceEfficiencyMetrics,
@@ -75,6 +79,10 @@ pub(super) struct NativeRenderTelemetrySnapshot {
     pub(super) blur_dependency_cache_misses: u64,
     pub(super) blur_dependency_cache_bypasses: u64,
     pub(super) blur_dependency_cache_admissions: u64,
+    pub(super) checkpoint_snapshot_builds: u64,
+    pub(super) checkpoint_snapshot_bypasses: u64,
+    pub(super) checkpoint_arena_reused_commands: u64,
+    pub(super) checkpoint_arena_reserved_bytes: u64,
     pub(super) full_repaint_reasons: [u64; RENDER_REPAINT_REASON_COUNT],
 }
 
@@ -133,6 +141,16 @@ impl NativeRenderTelemetry {
     }
 
     fn record_region_planning(&mut self, stats: &GlesSceneFrameStats) {
+        self.checkpoint_snapshot_builds = self
+            .checkpoint_snapshot_builds
+            .saturating_add(stats.checkpoint_snapshot_builds as u64);
+        self.checkpoint_snapshot_bypasses = self
+            .checkpoint_snapshot_bypasses
+            .saturating_add(stats.checkpoint_snapshot_bypasses as u64);
+        self.checkpoint_arena_reused_commands = self
+            .checkpoint_arena_reused_commands
+            .saturating_add(stats.checkpoint_arena_reused_commands as u64);
+        self.checkpoint_arena_reserved_bytes = stats.checkpoint_arena_reserved_bytes as u64;
         self.blur_dependency_cache_hits = self
             .blur_dependency_cache_hits
             .saturating_add(stats.blur_dependency_cache_hits as u64);
@@ -243,6 +261,10 @@ impl NativeRenderTelemetry {
             blur_dependency_cache_misses: self.blur_dependency_cache_misses,
             blur_dependency_cache_bypasses: self.blur_dependency_cache_bypasses,
             blur_dependency_cache_admissions: self.blur_dependency_cache_admissions,
+            checkpoint_snapshot_builds: self.checkpoint_snapshot_builds,
+            checkpoint_snapshot_bypasses: self.checkpoint_snapshot_bypasses,
+            checkpoint_arena_reused_commands: self.checkpoint_arena_reused_commands,
+            checkpoint_arena_reserved_bytes: self.checkpoint_arena_reserved_bytes,
             full_repaint_reasons: self.full_repaint_reasons,
         }
     }
@@ -298,6 +320,10 @@ impl NativeRenderTelemetry {
             blur_dependency_cache_misses: snapshot.blur_dependency_cache_misses,
             blur_dependency_cache_bypasses: snapshot.blur_dependency_cache_bypasses,
             blur_dependency_cache_admissions: snapshot.blur_dependency_cache_admissions,
+            checkpoint_snapshot_builds: snapshot.checkpoint_snapshot_builds,
+            checkpoint_snapshot_bypasses: snapshot.checkpoint_snapshot_bypasses,
+            checkpoint_arena_reused_commands: snapshot.checkpoint_arena_reused_commands,
+            checkpoint_arena_reserved_bytes: snapshot.checkpoint_arena_reserved_bytes,
             full_repaint_reasons,
         }
     }

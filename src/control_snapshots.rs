@@ -799,6 +799,14 @@ pub struct RepaintPerformanceSnapshot {
     pub blur_dependency_cache_bypasses: u64,
     #[serde(default)]
     pub blur_dependency_cache_admissions: u64,
+    #[serde(default)]
+    pub checkpoint_snapshot_builds: u64,
+    #[serde(default)]
+    pub checkpoint_snapshot_bypasses: u64,
+    #[serde(default)]
+    pub checkpoint_arena_reused_commands: u64,
+    #[serde(default)]
+    pub checkpoint_arena_reserved_bytes: u64,
     pub full_repaint_reasons: std::collections::BTreeMap<String, u64>,
 }
 

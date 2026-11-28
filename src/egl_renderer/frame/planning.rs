@@ -786,11 +786,6 @@ impl FramePipeline<'_> {
                 framebuffer_origin,
             );
             presentation_owner_roots_by_surface.clear();
-            if presentation_owner_roots_by_surface.capacity()
-                > request.surfaces.len().saturating_mul(2).max(512)
-            {
-                presentation_owner_roots_by_surface.shrink_to_fit();
-            }
             self.scene.presentation_owner_scratch = presentation_owner_roots_by_surface;
         }
         self.scene.rebuild_lifecycle_marker_commands(
@@ -809,27 +804,68 @@ impl FramePipeline<'_> {
             self.cursor_image,
             self.resources.texture_view().cursor_size(),
         );
-        let snapshot = self
-            .scene
-            .current_checkpoint_scene_causal_snapshot
-            .get_or_insert_with(|| EglCheckpointSceneCausalSnapshot {
-                output_size: (frame.width, frame.height),
-                commands: Vec::new(),
-                presentation_visual_group_owners: Default::default(),
-            });
-        snapshot.refresh(
-            (frame.width, frame.height),
-            &self.scene.commands,
-            &self.scene.vertices,
-            &surface_signatures,
-            &self.scene.presentation_opacities,
-            &self.scene.presentation_visual_group_owners,
-            &mut self.scene.checkpoint_signature_scratch,
-        );
-        surface_signatures.clear();
-        if surface_signatures.capacity() > request.surfaces.len().saturating_mul(2).max(512) {
-            surface_signatures.shrink_to_fit();
+        let now = std::time::Instant::now();
+        self.scene.checkpoint_command_arena.begin(now);
+        if !request.effects.is_empty() {
+            let snapshot = self
+                .scene
+                .current_checkpoint_scene_causal_snapshot
+                .get_or_insert_with(|| EglCheckpointSceneCausalSnapshot {
+                    output_size: (frame.width, frame.height),
+                    commands: Vec::new(),
+                    presentation_visual_group_owners: Default::default(),
+                });
+            snapshot.refresh_with_arena(
+                (frame.width, frame.height),
+                &self.scene.commands,
+                &self.scene.vertices,
+                &surface_signatures,
+                &self.scene.presentation_opacities,
+                &self.scene.presentation_visual_group_owners,
+                &mut self.scene.checkpoint_signature_scratch,
+                &mut self.scene.checkpoint_command_arena,
+            );
+            self.scene.frame_stats.checkpoint_snapshot_builds = 1;
+        } else {
+            // The serial advances even on legacy/skipped frames. Invalidate
+            // historical causal evidence, not GPU textures, when effects vanish.
+            if let Some(mut snapshot) = self.scene.current_checkpoint_scene_causal_snapshot.take() {
+                snapshot.recycle_tail(0, &mut self.scene.checkpoint_command_arena);
+            }
+            self.effects
+                .effect_resources
+                .invalidate_checkpoint_causal_state();
+            self.scene.frame_stats.checkpoint_snapshot_bypasses = 1;
         }
+        self.scene.frame_stats.checkpoint_arena_reused_commands =
+            self.scene.checkpoint_command_arena.reused;
+        self.scene.frame_stats.checkpoint_arena_reserved_bytes =
+            self.scene.checkpoint_command_arena.reserved_bytes();
+        // Deferred, periodic capacity maintenance, independent of frame count.
+        let deadline = self
+            .scene
+            .checkpoint_trim_deadline
+            .get_or_insert(now + std::time::Duration::from_secs(15));
+        if now >= *deadline {
+            *deadline = now + std::time::Duration::from_secs(15);
+            if let Some(snapshot) = self.scene.current_checkpoint_scene_causal_snapshot.as_mut() {
+                snapshot.trim_spare_capacity();
+            }
+            if self.scene.checkpoint_signature_scratch.capacity()
+                > surface_signatures.len().saturating_mul(2).max(512)
+            {
+                self.scene.checkpoint_signature_scratch.shrink_to_fit();
+            }
+            if self.scene.presentation_owner_scratch.capacity()
+                > surface_signatures.len().saturating_mul(2).max(512)
+            {
+                self.scene.presentation_owner_scratch.shrink_to_fit();
+            }
+            if surface_signatures.capacity() > surface_signatures.len().saturating_mul(2).max(512) {
+                surface_signatures.shrink_to(surface_signatures.len());
+            }
+        }
+        surface_signatures.clear();
         self.scene.frame_surface_signatures = surface_signatures;
         self.lifecycle.rebuild_visual_source_commands(
             request.lifecycle,

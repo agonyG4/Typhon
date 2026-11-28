@@ -8,8 +8,7 @@ use oblivion_one::effects::{
 
 use super::super::checkpoint::CheckpointEffectCausalState;
 use super::super::{
-    CheckpointCausalState, EffectExecutionContext, EffectFailureReason, LifecycleRenderContext,
-    RendererResult,
+    EffectExecutionContext, EffectFailureReason, LifecycleRenderContext, RendererResult,
     damage::{OutputRect, RenderExecution, RepaintPlan},
     effects::{
         EffectDebugConfig, EffectExecutionSelection, EffectExecutionStats, EffectTextureFilter,
@@ -1308,25 +1307,25 @@ pub(in crate::egl_renderer) fn promote_checkpoint_cache_causal_state(
 ) {
     scene.ensure_capture_command_metadata();
     let frame_serial = effects.effect_resources.checkpoint_frame_serial();
-    let candidate_state =
-        scene
-            .current_checkpoint_scene_causal_snapshot
-            .clone()
-            .map(|scene_snapshot| {
-                build_checkpoint_causal_state(
-                    scene_snapshot,
-                    Some(graph),
-                    &scene.commands,
-                    &scene.capture_layers,
-                    &scene.capture_visual_groups,
-                    scene,
-                    effects.regional_retained_damage,
-                )
-            });
-    if let Some(state) = candidate_state {
-        effects
-            .effect_resources
-            .promote_checkpoint_causal_state(frame_serial, state);
+    if let Some(snapshot) = scene.current_checkpoint_scene_causal_snapshot.as_ref() {
+        let causal_effects = build_checkpoint_causal_effects(
+            snapshot,
+            Some(graph),
+            &scene.commands,
+            &scene.capture_layers,
+            &scene.capture_visual_groups,
+            scene,
+            effects.regional_retained_damage,
+        );
+        effects.effect_resources.promote_checkpoint_causal_state(
+            frame_serial,
+            snapshot,
+            causal_effects,
+            &mut scene.checkpoint_command_arena,
+        );
+        scene.frame_stats.checkpoint_arena_reused_commands = scene.checkpoint_command_arena.reused;
+        scene.frame_stats.checkpoint_arena_reserved_bytes =
+            scene.checkpoint_command_arena.reserved_bytes();
     } else {
         effects
             .effect_resources
@@ -1334,15 +1333,15 @@ pub(in crate::egl_renderer) fn promote_checkpoint_cache_causal_state(
     }
 }
 
-fn build_checkpoint_causal_state(
-    scene: super::super::EglCheckpointSceneCausalSnapshot,
+fn build_checkpoint_causal_effects(
+    scene: &super::super::EglCheckpointSceneCausalSnapshot,
     graph: Option<&CompiledFrameGraph>,
     commands: &[super::super::geometry::EglDrawCommand],
     capture_layers: &[super::super::effects::CaptureLayer],
     capture_visual_groups: &[Option<oblivion_one::compositor::VisualGroupId>],
     render_scene: &SceneRenderState,
     regional_retained_damage: bool,
-) -> CheckpointCausalState {
+) -> HashMap<oblivion_one::effects::EffectInstanceId, CheckpointEffectCausalState> {
     let mut effects = HashMap::default();
     if let Some(graph) = graph {
         let passes_by_id = graph
@@ -1408,7 +1407,7 @@ fn build_checkpoint_causal_state(
             );
         }
     }
-    CheckpointCausalState { scene, effects }
+    effects
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -53,6 +53,61 @@ pub(in crate::egl_renderer) struct EglCheckpointSceneCausalSnapshot {
         std::collections::HashMap<VisualGroupId, u32>,
 }
 
+// A bounded pool for temporarily inactive commands. Only empty vectors are
+// retained here, never causal evidence or buffer identities.
+#[derive(Default)]
+pub(in crate::egl_renderer) struct CheckpointCommandArena {
+    spare: Vec<(Vec<[u32; 4]>, Vec<EglCheckpointRectBits>)>,
+    bytes: usize,
+    last_recycle: Option<std::time::Instant>,
+    pub(in crate::egl_renderer) reused: usize,
+}
+
+impl CheckpointCommandArena {
+    const MAX_BYTES: usize = 256 * 1024;
+    const MAX_COMMANDS: usize = 512;
+    pub(in crate::egl_renderer) fn begin(&mut self, now: std::time::Instant) {
+        self.reused = 0;
+        if self.last_recycle.is_some_and(|last| {
+            now.saturating_duration_since(last) >= std::time::Duration::from_secs(15)
+        }) {
+            self.spare = Vec::new();
+            self.bytes = 0;
+            self.last_recycle = None;
+        }
+    }
+    fn recycle(&mut self, mut vertices: Vec<[u32; 4]>, mut opaque: Vec<EglCheckpointRectBits>) {
+        let bytes = vertices
+            .capacity()
+            .saturating_mul(16)
+            .saturating_add(opaque.capacity().saturating_mul(16));
+        if bytes == 0
+            || self.spare.len() >= Self::MAX_COMMANDS
+            || self.bytes.saturating_add(bytes) > Self::MAX_BYTES
+        {
+            return;
+        }
+        vertices.clear();
+        opaque.clear();
+        self.bytes += bytes;
+        self.spare.push((vertices, opaque));
+    }
+    fn take(&mut self) -> (Vec<[u32; 4]>, Vec<EglCheckpointRectBits>) {
+        if let Some((vertices, opaque)) = self.spare.pop() {
+            self.bytes -= vertices.capacity() * 16 + opaque.capacity() * 16;
+            self.reused += 1;
+            (vertices, opaque)
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
+    pub(in crate::egl_renderer) fn reserved_bytes(&self) -> usize {
+        self.bytes
+            + self.spare.capacity()
+                * std::mem::size_of::<(Vec<[u32; 4]>, Vec<EglCheckpointRectBits>)>()
+    }
+}
+
 impl EglCheckpointSceneCausalSnapshot {
     #[cfg(test)]
     pub(in crate::egl_renderer) fn new(
@@ -80,8 +135,7 @@ impl EglCheckpointSceneCausalSnapshot {
         snapshot
     }
 
-    /// Refresh the current frame's evidence in place. Retained checkpoints own
-    /// independent snapshots; no historical evidence is mutated by this call.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::egl_renderer) fn refresh(
         &mut self,
@@ -93,6 +147,32 @@ impl EglCheckpointSceneCausalSnapshot {
         presentation_visual_group_owners: &std::collections::HashMap<VisualGroupId, u32>,
         signatures: &mut HashMap<u32, EglSceneSurfaceSignature>,
     ) {
+        self.refresh_with_arena(
+            output_size,
+            commands,
+            vertices,
+            surface_signatures,
+            presentation_opacities,
+            presentation_visual_group_owners,
+            signatures,
+            &mut CheckpointCommandArena::default(),
+        );
+    }
+
+    /// Refresh the current frame's evidence in place. Retained checkpoints own
+    /// independent snapshots; no historical evidence is mutated by this call.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::egl_renderer) fn refresh_with_arena(
+        &mut self,
+        output_size: (u32, u32),
+        commands: &[EglDrawCommand],
+        vertices: &[EglTexturedVertex],
+        surface_signatures: &[EglSceneSurfaceSignature],
+        presentation_opacities: &[f32],
+        presentation_visual_group_owners: &std::collections::HashMap<VisualGroupId, u32>,
+        signatures: &mut HashMap<u32, EglSceneSurfaceSignature>,
+        arena: &mut CheckpointCommandArena,
+    ) {
         signatures.clear();
         signatures.extend(
             surface_signatures
@@ -100,16 +180,19 @@ impl EglCheckpointSceneCausalSnapshot {
                 .map(|signature| (signature.surface_id, *signature)),
         );
         self.output_size = output_size;
-        self.commands.truncate(commands.len());
+        self.recycle_tail(commands.len(), arena);
         self.commands
             .reserve(commands.len().saturating_sub(self.commands.len()));
         for (command_index, command) in commands.iter().enumerate() {
-            let mut command_vertices = Vec::new();
-            let mut opaque_regions = Vec::new();
-            if let Some(previous) = self.commands.get_mut(command_index) {
-                command_vertices = std::mem::take(&mut previous.vertices);
-                opaque_regions = std::mem::take(&mut previous.opaque_regions);
-            }
+            let (mut command_vertices, mut opaque_regions) =
+                if let Some(previous) = self.commands.get_mut(command_index) {
+                    (
+                        std::mem::take(&mut previous.vertices),
+                        std::mem::take(&mut previous.opaque_regions),
+                    )
+                } else {
+                    arena.take()
+                };
             command_vertices.clear();
             opaque_regions.clear();
             let start = usize::try_from(command.vertex_start).ok();
@@ -138,13 +221,6 @@ impl EglCheckpointSceneCausalSnapshot {
                     .copied()
                     .map(EglCheckpointRectBits::from_rect),
             );
-            // Large transient commands must not pin unbounded spare memory.
-            if command_vertices.capacity() > command_vertices.len().saturating_mul(2).max(128) {
-                command_vertices.shrink_to_fit();
-            }
-            if opaque_regions.capacity() > opaque_regions.len().saturating_mul(2).max(128) {
-                opaque_regions.shrink_to_fit();
-            }
             let pixel_source = match command.layer {
                 EglDrawLayer::Surface(surface_id) => signatures
                     .get(&surface_id)
@@ -195,6 +271,86 @@ impl EglCheckpointSceneCausalSnapshot {
                 .iter()
                 .map(|(&group, &owner)| (group, owner)),
         );
+        signatures.clear();
+    }
+
+    pub(in crate::egl_renderer) fn recycle_tail(
+        &mut self,
+        len: usize,
+        arena: &mut CheckpointCommandArena,
+    ) {
+        if self.commands.len() > len {
+            arena.last_recycle = Some(std::time::Instant::now());
+            // Reverse order so an unchanged index preferentially receives its
+            // original buffers when the scene grows again.
+            for command in self.commands.drain(len..).rev() {
+                arena.recycle(command.vertices, command.opaque_regions);
+            }
+        }
+    }
+
+    pub(in crate::egl_renderer) fn copy_from_arena(
+        &mut self,
+        source: &Self,
+        arena: &mut CheckpointCommandArena,
+    ) {
+        self.output_size = source.output_size;
+        self.recycle_tail(source.commands.len(), arena);
+        self.commands
+            .reserve(source.commands.len().saturating_sub(self.commands.len()));
+        for (i, src) in source.commands.iter().enumerate() {
+            let (mut vertices, mut opaque_regions) = if let Some(dst) = self.commands.get_mut(i) {
+                (
+                    std::mem::take(&mut dst.vertices),
+                    std::mem::take(&mut dst.opaque_regions),
+                )
+            } else {
+                arena.take()
+            };
+            vertices.clear();
+            vertices.extend_from_slice(&src.vertices);
+            opaque_regions.clear();
+            opaque_regions.extend_from_slice(&src.opaque_regions);
+            let command = EglCheckpointCommandCausalSnapshot {
+                layer: src.layer,
+                visual_group: src.visual_group,
+                bounds: src.bounds,
+                opaque_regions,
+                presentation_clip: src.presentation_clip,
+                corner_mask: src.corner_mask,
+                shadow_mask: src.shadow_mask,
+                vertex_start: src.vertex_start,
+                vertex_count: src.vertex_count,
+                sampling: src.sampling,
+                presentation_opacity_bits: src.presentation_opacity_bits,
+                presentation_owner_root: src.presentation_owner_root,
+                vertices,
+                pixel_source: src.pixel_source,
+            };
+            if let Some(dst) = self.commands.get_mut(i) {
+                *dst = command;
+            } else {
+                self.commands.push(command);
+            }
+        }
+        self.presentation_visual_group_owners.clear();
+        self.presentation_visual_group_owners.extend(
+            source
+                .presentation_visual_group_owners
+                .iter()
+                .map(|(&g, &o)| (g, o)),
+        );
+    }
+
+    pub(in crate::egl_renderer) fn trim_spare_capacity(&mut self) {
+        for c in &mut self.commands {
+            if c.vertices.capacity() > c.vertices.len().saturating_mul(2).max(128) {
+                c.vertices.shrink_to_fit();
+            }
+            if c.opaque_regions.capacity() > c.opaque_regions.len().saturating_mul(2).max(128) {
+                c.opaque_regions.shrink_to_fit();
+            }
+        }
         if self.commands.capacity() > self.commands.len().saturating_mul(2).max(512) {
             self.commands.shrink_to_fit();
         }
@@ -206,10 +362,6 @@ impl EglCheckpointSceneCausalSnapshot {
                 .max(512)
         {
             self.presentation_visual_group_owners.shrink_to_fit();
-        }
-        signatures.clear();
-        if signatures.capacity() > surface_signatures.len().saturating_mul(2).max(512) {
-            signatures.shrink_to_fit();
         }
     }
 

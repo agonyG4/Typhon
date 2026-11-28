@@ -1061,16 +1061,37 @@ impl EffectGlResourceCache {
     pub(crate) fn promote_checkpoint_causal_state(
         &mut self,
         frame_serial: u64,
-        state: CheckpointCausalState,
+        scene: &super::super::EglCheckpointSceneCausalSnapshot,
+        effects: HashMap<EffectInstanceId, super::super::checkpoint::CheckpointEffectCausalState>,
+        arena: &mut super::super::checkpoint::CheckpointCommandArena,
     ) -> bool {
         if frame_serial != self.checkpoint_frame_serial {
             self.invalidate_checkpoint_causal_state();
             return false;
         }
-        self.checkpoint_causal_baseline = Some(CheckpointCacheCausalBaseline {
-            frame_serial,
-            state,
-        });
+        if let Some(baseline) = self.checkpoint_causal_baseline.as_mut() {
+            baseline.state.scene.copy_from_arena(scene, arena);
+            baseline.state.effects = effects;
+            baseline.frame_serial = frame_serial;
+            // Trim large retained evidence at a bounded cadence, not each frame.
+            if frame_serial % 1024 == 0 {
+                baseline.state.scene.trim_spare_capacity();
+            }
+        } else {
+            let mut snapshot = super::super::EglCheckpointSceneCausalSnapshot {
+                output_size: scene.output_size,
+                commands: Vec::new(),
+                presentation_visual_group_owners: Default::default(),
+            };
+            snapshot.copy_from_arena(scene, arena);
+            self.checkpoint_causal_baseline = Some(CheckpointCacheCausalBaseline {
+                frame_serial,
+                state: CheckpointCausalState {
+                    scene: snapshot,
+                    effects,
+                },
+            });
+        }
         true
     }
 

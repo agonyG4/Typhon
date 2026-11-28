@@ -93,6 +93,8 @@ pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) scene_cache_key: Option<EglSceneCacheKey>,
     pub(in crate::egl_renderer) presented_scene_key: Option<EglSceneCacheKey>,
     pub(in crate::egl_renderer) frame_surface_signatures: Vec<EglSceneSurfaceSignature>,
+    pub(in crate::egl_renderer) checkpoint_command_arena: super::checkpoint::CheckpointCommandArena,
+    pub(in crate::egl_renderer) checkpoint_trim_deadline: Option<std::time::Instant>,
     pub(in crate::egl_renderer) checkpoint_signature_scratch:
         rustc_hash::FxHashMap<u32, EglSceneSurfaceSignature>,
     pub(in crate::egl_renderer) presentation_owner_scratch: HashMap<u32, u32>,

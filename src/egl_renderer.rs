@@ -501,6 +501,8 @@ impl GlesSceneRenderer {
                 current_checkpoint_scene_causal_snapshot: None,
                 frame_surface_signatures: Vec::new(),
                 checkpoint_signature_scratch: Default::default(),
+                checkpoint_command_arena: Default::default(),
+                checkpoint_trim_deadline: None,
                 presentation_owner_scratch: Default::default(),
                 current_scene_damage: None,
                 current_surface_damage: None,

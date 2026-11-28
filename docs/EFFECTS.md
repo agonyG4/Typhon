@@ -177,8 +177,15 @@ retain the original duplicate and bounded-region semantics.
 Frame preparation reuses surface-signature storage, the checkpoint signature
 lookup and current causal snapshot command/vertex/opacity-region arenas.
 Retained checkpoint snapshots remain independent owned evidence. Presentation
-owner mapping is prepared only when scene commands are rebuilt. Oversized
-spare capacities are trimmed when subsequent smaller frames are prepared.
+owner mapping is prepared only when scene commands are rebuilt. A bounded
+inactive-command arena retains at most 512 pairs of empty buffers and 256 KiB
+of their backing storage. Spare buffers expire after 15 seconds without recycling;
+active capacities are checked periodically rather than on every frame. The
+checkpoint baseline refreshes its independent storage instead of deep-cloning
+the current snapshot. Frames with no resolved effects bypass causal snapshot
+construction and invalidate the previous causal baseline. Performance snapshots
+report checkpoint snapshot builds/bypasses, recycled command buffers, and the
+latest reserved bytes of the inactive-command arena (not total snapshot memory).
 
 
 ## Shared window blur

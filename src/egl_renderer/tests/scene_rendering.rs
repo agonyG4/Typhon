@@ -295,6 +295,72 @@ mod checkpoint_causal_snapshot_tests {
         assert!(!original.commands[0].vertices.is_empty());
     }
 
+    #[test]
+    fn checkpoint_arena_recovers_inactive_commands_and_copies_baseline() {
+        let (commands, vertices) = scene_commands();
+        let owners = HashMap::new();
+        let signatures = (1..=3)
+            .map(|id| surface_signature(id, 1))
+            .collect::<Vec<_>>();
+        let mut arena = crate::egl_renderer::checkpoint::CheckpointCommandArena::default();
+        let mut lookup = rustc_hash::FxHashMap::default();
+        let mut current = EglCheckpointSceneCausalSnapshot::new(
+            (1920, 1080),
+            &commands,
+            &vertices,
+            &signatures,
+            &[1.0; 3],
+            &owners,
+        );
+        let mut baseline = current.clone();
+        let ptr = current.commands[2].vertices.as_ptr();
+        current.refresh_with_arena(
+            (1920, 1080),
+            &commands[..1],
+            &vertices,
+            &signatures,
+            &[1.0; 3],
+            &owners,
+            &mut lookup,
+            &mut arena,
+        );
+        assert_eq!(current.commands.len(), 1);
+        assert_eq!(baseline.commands.len(), 3);
+        current.refresh_with_arena(
+            (1920, 1080),
+            &commands,
+            &vertices,
+            &signatures,
+            &[1.0; 3],
+            &owners,
+            &mut lookup,
+            &mut arena,
+        );
+        assert_eq!(current.commands[2].vertices.as_ptr(), ptr);
+        assert_eq!(arena.reused, 2);
+        let baseline_ptr = baseline.commands[0].vertices.as_ptr();
+        let mut updated = signatures.clone();
+        updated[0].generation += 1;
+        current.refresh_with_arena(
+            (1920, 1080),
+            &commands,
+            &vertices,
+            &updated,
+            &[0.5; 3],
+            &owners,
+            &mut lookup,
+            &mut arena,
+        );
+        assert_ne!(baseline, current);
+        baseline.copy_from_arena(&current, &mut arena);
+        assert_eq!(baseline, current);
+        assert_eq!(baseline.commands[0].vertices.as_ptr(), baseline_ptr);
+        current.recycle_tail(0, &mut arena);
+        assert!(!baseline.commands.is_empty());
+        arena.begin(std::time::Instant::now() + std::time::Duration::from_secs(16));
+        assert_eq!(arena.reserved_bytes(), 0);
+    }
+
     fn snapshot(
         commands: &[EglDrawCommand],
         vertices: &[EglTexturedVertex],
