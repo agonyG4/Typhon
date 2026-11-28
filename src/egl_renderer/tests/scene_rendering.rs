@@ -1960,3 +1960,108 @@ fn real_gles_vertex_stream_retains_geometry_and_rotates_without_corruption() {
         harness.gl.delete_texture(texture);
     }
 }
+
+#[cfg(feature = "wallpaper-runtime")]
+#[test]
+fn native_wallpaper_texture_is_composed_as_output_background() {
+    let mut harness = GlesEffectTestHarness::new(4, 4);
+    let texture = create_effect_test_texture(&harness.gl, 1, 1, &[41, 92, 143, 255]);
+    harness
+        .renderer
+        .resources
+        .set_wallpaper_texture(Some(texture));
+    let scene = &mut harness.renderer.scene_state;
+    scene.vertices.clear();
+    scene.commands.clear();
+    push_output_background_command(
+        &mut scene.vertices,
+        &mut scene.commands,
+        4,
+        4,
+        OutputFramebufferOrigin::BottomLeft,
+    );
+    scene.presentation_opacities = vec![1.0];
+    scene
+        .scene_region_plan
+        .build(&scene.commands, &[OutputRect::new(0, 0, 4, 4)]);
+    unsafe {
+        harness.gl.disable(glow::SCISSOR_TEST);
+        harness.gl.clear_color(0.0, 0.0, 0.0, 1.0);
+        harness.gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+    harness
+        .renderer
+        .effect_execution_context()
+        .draw_scene_region_plan()
+        .expect("wallpaper background draws");
+    let pixels = read_effect_test_pixels(&harness.gl, 4, 4);
+    assert_effect_test_pixel(&pixels, 4, 1, 1, [41, 92, 143, 255]);
+    harness.renderer.resources.set_wallpaper_texture(None);
+    unsafe {
+        harness.gl.delete_texture(texture);
+    }
+}
+
+#[cfg(feature = "wallpaper-runtime")]
+#[test]
+#[ignore = "requires a live Waywallen daemon and an EGL context with native fence support"]
+fn native_wallpaper_live_dma_buf_composition() {
+    use std::time::{Duration, Instant};
+    let mut harness = GlesEffectTestHarness::new(320, 180);
+    eprintln!(
+        "wallpaper qualification GL: {:?}",
+        harness.renderer.renderer_info()
+    );
+    harness.renderer.wallpaper.enable_for_test();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut frames = 0;
+    while Instant::now() < deadline && frames < 20 {
+        if harness
+            .renderer
+            .wallpaper
+            .pump(&harness.egl, harness.display, &harness.gl, (320, 180))
+        {
+            if let Some(texture) = harness.renderer.wallpaper.texture() {
+                harness
+                    .renderer
+                    .resources
+                    .set_wallpaper_texture(Some(texture));
+                let scene = &mut harness.renderer.scene_state;
+                scene.vertices.clear();
+                scene.commands.clear();
+                push_output_background_command(
+                    &mut scene.vertices,
+                    &mut scene.commands,
+                    320,
+                    180,
+                    OutputFramebufferOrigin::BottomLeft,
+                );
+                scene.presentation_opacities = vec![1.0];
+                scene
+                    .scene_region_plan
+                    .build(&scene.commands, &[OutputRect::new(0, 0, 320, 180)]);
+                unsafe {
+                    harness.gl.disable(glow::SCISSOR_TEST);
+                    harness.gl.clear_color(0.0, 0.0, 0.0, 1.0);
+                    harness.gl.clear(glow::COLOR_BUFFER_BIT);
+                }
+                harness
+                    .renderer
+                    .effect_execution_context()
+                    .draw_scene_region_plan()
+                    .expect("wallpaper draws");
+                frames += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(frames, 20, "expected 20 composed frames");
+    let pixels = read_effect_test_pixels(&harness.gl, 320, 180);
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0),
+        "wallpaper produced non-black pixels"
+    );
+    eprintln!("wallpaper live composition: {frames} frames");
+}

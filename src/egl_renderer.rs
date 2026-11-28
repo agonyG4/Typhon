@@ -50,6 +50,8 @@ mod scene;
 mod scene_state;
 pub(crate) mod screencopy_blit;
 mod vertex_stream;
+#[cfg(feature = "wallpaper-runtime")]
+mod wallpaper;
 
 pub(in crate::egl_renderer) use checkpoint::{
     CheckpointCausalState, EglCheckpointSceneCausalSnapshot,
@@ -186,6 +188,8 @@ pub(crate) struct GlesSceneRenderer {
     scene_state: SceneRenderState,
     lifecycle: LifecycleRenderState,
     resources: RendererResourceState,
+    #[cfg(feature = "wallpaper-runtime")]
+    wallpaper: wallpaper::NativeWallpaper,
 }
 
 struct CaptureRendererState {
@@ -476,6 +480,8 @@ impl GlesSceneRenderer {
             lifecycle,
             cursor_image,
             resources: RendererResourceState::new(egl_image_target_texture_2d),
+            #[cfg(feature = "wallpaper-runtime")]
+            wallpaper: wallpaper::NativeWallpaper::new(),
         })
     }
 
@@ -524,6 +530,7 @@ impl GlesSceneRenderer {
             lifecycle,
             effect_runtime,
             resources,
+            ..
         } = self;
         let output_target_space = lifecycle::LifecycleRenderTargetSpace::output(
             scene_state.current_size,
@@ -569,6 +576,7 @@ impl GlesSceneRenderer {
             lifecycle,
             effect_runtime,
             resources,
+            ..
         } = self;
         let output_target_space = lifecycle::LifecycleRenderTargetSpace::output(
             scene_state.current_size,
@@ -1183,6 +1191,28 @@ impl GlesSceneRenderer {
         buffer_age: BufferAge,
         framebuffer_origin: OutputFramebufferOrigin,
     ) -> RendererResult<EglFrameOutcome> {
+        #[cfg(feature = "wallpaper-runtime")]
+        let request = {
+            let mut request = request;
+            if request.frame_id.is_some()
+                && request.window_preview.is_none()
+                && !self.effect_runtime.capture_in_progress
+            {
+                let changed = self.wallpaper.pump(
+                    egl,
+                    egl_display,
+                    &self.gl,
+                    (request.width, request.height),
+                );
+                self.resources
+                    .set_wallpaper_texture(self.wallpaper.texture());
+                if changed {
+                    request.current_damage = Some(OutputDamage::Full);
+                    self.invalidate_presented_damage_history();
+                }
+            }
+            request
+        };
         // No EGL binding changes occur inside the frame pipeline.
         let _context_scope = gl_dedup::begin_frame_context();
         let Self {
@@ -1192,6 +1222,7 @@ impl GlesSceneRenderer {
             lifecycle,
             effect_runtime,
             resources,
+            ..
         } = self;
         let output_target_space = lifecycle::LifecycleRenderTargetSpace::output(
             (request.width, request.height),
@@ -1297,6 +1328,11 @@ impl GlesSceneRenderer {
     }
 
     pub(crate) fn destroy(&mut self, egl: &EglInstance, egl_display: egl::Display) {
+        #[cfg(feature = "wallpaper-runtime")]
+        {
+            self.resources.set_wallpaper_texture(None);
+            self.wallpaper.destroy(&self.gl);
+        }
         self.resources.destroy(&self.gl, egl, egl_display);
         self.lifecycle
             .release_all_visual_resources(&mut self.effect_runtime);

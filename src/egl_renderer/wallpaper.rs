@@ -1,0 +1,567 @@
+//! Experimental, opt-in Waywallen consumer on the owning EGL render thread.
+//! One GPU blit into compositor-owned storage decouples producer buffer lifetime
+//! from retained scene/effect replay. No CPU pixel transfer and no global daemon
+//! state changes. The external compositor scheduler still owns render cadence.
+use super::{
+    EglInstance,
+    native_fence::{NativeFenceFunctions, NativeRenderFence},
+};
+use ::waywallen_display as ww;
+use glow::HasContext;
+use khronos_egl as egl;
+use std::{
+    ffi::{CString, c_void},
+    io,
+    num::NonZeroU32,
+    os::{
+        fd::{FromRawFd, IntoRawFd, OwnedFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileTypeExt, MetadataExt},
+        },
+    },
+    path::PathBuf,
+    ptr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+static NEXT_DISPLAY: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct CallbackState {
+    raw: *mut ww::waywallen_display_t,
+    generation: u64,
+    slots: u32,
+    size: (u32, u32),
+    seq: u64,
+    changed: bool,
+    failed: bool,
+    // Only populated for the synchronous dispatch call on the GL owner.
+    scope: *const DispatchScope<'static>,
+    retained: Option<RetainedTexture>,
+}
+
+struct DispatchScope<'a> {
+    egl: &'a EglInstance,
+    display: egl::Display,
+    gl: &'a glow::Context,
+    fence: NativeFenceFunctions,
+}
+
+struct RetainedTexture {
+    texture: glow::Texture,
+    read: glow::Framebuffer,
+    draw: glow::Framebuffer,
+    size: (u32, u32),
+}
+
+impl RetainedTexture {
+    fn new(gl: &glow::Context, size: (u32, u32)) -> Result<Self, String> {
+        unsafe {
+            let texture = gl.create_texture()?;
+            let read = match gl.create_framebuffer() {
+                Ok(value) => value,
+                Err(error) => {
+                    gl.delete_texture(texture);
+                    return Err(error);
+                }
+            };
+            let draw = match gl.create_framebuffer() {
+                Ok(value) => value,
+                Err(error) => {
+                    gl.delete_framebuffer(read);
+                    gl.delete_texture(texture);
+                    return Err(error);
+                }
+            };
+            let previous = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            for (parameter, value) in [
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            ] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
+            }
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                size.0 as i32,
+                size.1 as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, previous);
+            Ok(Self {
+                texture,
+                read,
+                draw,
+                size,
+            })
+        }
+    }
+
+    fn copy(&self, gl: &glow::Context, source: glow::Texture) -> Result<(), String> {
+        unsafe {
+            let read = gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
+            let draw = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+            let scissor = gl.is_enabled(glow::SCISSOR_TEST);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.read));
+            gl.framebuffer_texture_2d(
+                glow::READ_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(source),
+                0,
+            );
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.draw));
+            gl.framebuffer_texture_2d(
+                glow::DRAW_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(self.texture),
+                0,
+            );
+            let complete = gl.check_framebuffer_status(glow::READ_FRAMEBUFFER)
+                == glow::FRAMEBUFFER_COMPLETE
+                && gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER)
+                    == glow::FRAMEBUFFER_COMPLETE;
+            if complete {
+                let (w, h) = (self.size.0 as i32, self.size.1 as i32);
+                gl.blit_framebuffer(
+                    0,
+                    0,
+                    w,
+                    h,
+                    0,
+                    0,
+                    w,
+                    h,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::NEAREST,
+                );
+            }
+            let error = gl.get_error();
+            // Do not keep a producer image attached past its release.
+            gl.framebuffer_texture_2d(
+                glow::READ_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                None,
+                0,
+            );
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, read);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw);
+            if scissor {
+                gl.enable(glow::SCISSOR_TEST);
+            }
+            if !complete || error != glow::NO_ERROR {
+                return Err(format!(
+                    "wallpaper blit failed (complete={complete}, GL={error:#x})"
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    fn destroy(self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_framebuffer(self.read);
+            gl.delete_framebuffer(self.draw);
+            gl.delete_texture(self.texture);
+        }
+    }
+}
+
+unsafe extern "C" fn binding(user: *mut c_void, value: *const ww::waywallen_binding_t) {
+    let state = unsafe { &mut *user.cast::<CallbackState>() };
+    let t = &unsafe { &*value }.textures;
+    state.generation = t.buffer_generation;
+    state.slots = t.count;
+    state.size = (t.tex_width, t.tex_height);
+    state.seq = 0;
+    if t.backend != ww::WAYWALLEN_BACKEND_EGL {
+        state.failed = true;
+    }
+}
+
+unsafe extern "C" fn releasing(user: *mut c_void, _: *const ww::waywallen_textures_t) {
+    let state = unsafe { &mut *user.cast::<CallbackState>() };
+    state.generation = 0;
+    state.slots = 0;
+}
+
+unsafe extern "C" fn disconnected(user: *mut c_void, code: i32, _: *const libc::c_char) {
+    unsafe { &mut *user.cast::<CallbackState>() }.failed = true;
+    eprintln!("wallpaper runtime disconnected: {code}");
+}
+
+fn release(
+    state: &CallbackState,
+    frame: &ww::waywallen_frame_t,
+    scope: Option<&DispatchScope<'_>>,
+    sampled: bool,
+) -> bool {
+    if frame.release_syncobj_fd < 0 {
+        return false;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(frame.release_syncobj_fd) };
+    let ok = if sampled {
+        let Some(scope) = scope else {
+            return false;
+        };
+        let fence = NativeRenderFence::create(scope.egl, scope.display, scope.gl, scope.fence)
+            .and_then(|mut fence| Ok(fence.take_submission_fd()?));
+        // Retain a duplicate for an error path: upstream consumes both FDs
+        // even on failure. Never signal before the GPU copy is complete.
+        match (fence, fd.try_clone()) {
+            (Ok(fence), Ok(fallback)) => {
+                let rc = unsafe {
+                    ww::waywallen_display_release_after_sync_file(
+                        fd.into_raw_fd(),
+                        fence.into_raw_fd(),
+                    )
+                };
+                if rc == ww::WAYWALLEN_OK {
+                    true
+                } else {
+                    unsafe {
+                        scope.gl.finish();
+                        ww::waywallen_display_signal_release_syncobj(fallback.into_raw_fd())
+                            == ww::WAYWALLEN_OK
+                    }
+                }
+            }
+            _ => unsafe {
+                scope.gl.finish();
+                ww::waywallen_display_signal_release_syncobj(fd.into_raw_fd()) == ww::WAYWALLEN_OK
+            },
+        }
+    } else {
+        unsafe {
+            ww::waywallen_display_signal_release_syncobj(fd.into_raw_fd()) == ww::WAYWALLEN_OK
+        }
+    };
+    ok && unsafe {
+        ww::waywallen_display_frame_release_armed(state.raw, frame.buffer_generation, frame.seq)
+            == ww::WAYWALLEN_OK
+    }
+}
+
+unsafe extern "C" fn frame(user: *mut c_void, value: *const ww::waywallen_frame_t) {
+    let state = unsafe { &mut *user.cast::<CallbackState>() };
+    let f = unsafe { &*value };
+    let scope = unsafe { state.scope.as_ref() };
+    // Acquire wait is performed by the library on this current EGL context.
+    // A callback never leaves an acquire fd outstanding even on rejection.
+    if f.egl_acquire_sync_fd >= 0 {
+        unsafe {
+            libc::close(f.egl_acquire_sync_fd);
+        }
+        state.failed = true;
+    }
+    let mut sampled = false;
+    let valid = !state.failed
+        && f.buffer_generation == state.generation
+        && f.buffer_index < state.slots
+        && f.seq > state.seq
+        && state.size.0 > 0
+        && state.size.1 > 0
+        && state.size.0 <= 8192
+        && state.size.1 <= 8192;
+    if valid && let Some(scope) = scope {
+        let mut raw = 0;
+        let rc =
+            unsafe { ww::waywallen_display_create_gl_texture(state.raw, f.buffer_index, &mut raw) };
+        if rc == ww::WAYWALLEN_OK
+            && let Some(source) = NonZeroU32::new(raw)
+        {
+            let result = (|| {
+                if state.retained.as_ref().is_none_or(|t| t.size != state.size) {
+                    let next = RetainedTexture::new(scope.gl, state.size)?;
+                    if let Some(old) = state.retained.replace(next) {
+                        old.destroy(scope.gl);
+                    }
+                }
+                sampled = true;
+                state
+                    .retained
+                    .as_ref()
+                    .ok_or("missing retained texture")?
+                    .copy(scope.gl, glow::NativeTexture(source))
+            })();
+            if result.is_ok() {
+                state.changed = true;
+                state.seq = f.seq;
+            } else {
+                state.failed = true;
+                eprintln!("wallpaper frame: {result:?}");
+            }
+        } else {
+            state.failed = true;
+        }
+    } else {
+        state.failed = true;
+    }
+    if !release(state, f, scope, sampled) {
+        state.failed = true;
+    }
+}
+
+struct Session {
+    raw: *mut ww::waywallen_display_t,
+    state: Box<CallbackState>,
+    connected: bool,
+    deadline: Instant,
+    metrics: (u32, u32),
+    fence: NativeFenceFunctions,
+}
+
+fn socket_path() -> io::Result<PathBuf> {
+    let path = PathBuf::from(
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR missing"))?,
+    );
+    if !path.is_absolute() {
+        return Err(io::Error::other("runtime directory is not absolute"));
+    }
+    let path = path.join("waywallen/display.sock");
+    let meta = std::fs::symlink_metadata(&path)?;
+    if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other("invalid Waywallen socket owner/type"));
+    }
+    Ok(path)
+}
+
+fn metrics(size: (u32, u32)) -> ww::waywallen_display_metrics_t {
+    ww::waywallen_display_metrics_t {
+        width: size.0,
+        height: size.1,
+        refresh_mhz: 60_000,
+    }
+}
+
+impl Session {
+    fn new(egl: &EglInstance, display: egl::Display, size: (u32, u32)) -> Result<Self, String> {
+        let path = socket_path().map_err(|e| e.to_string())?;
+        let path = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        let name = CString::new(format!(
+            "Typhon-native-{}-{}",
+            std::process::id(),
+            NEXT_DISPLAY.fetch_add(1, Ordering::Relaxed)
+        ))
+        .map_err(|e| e.to_string())?;
+        let fence = NativeFenceFunctions::load(egl, display).map_err(|e| e.to_string())?;
+        let mut state = Box::<CallbackState>::default();
+        let cb = ww::waywallen_display_callbacks_t {
+            on_binding_ready: Some(binding),
+            on_textures_releasing: Some(releasing),
+            on_composition_config: None,
+            on_frame_ready: Some(frame),
+            on_presentation_snapshot: None,
+            on_presentation_state: None,
+            on_disconnected: Some(disconnected),
+            user_data: ptr::from_mut(&mut *state).cast(),
+        };
+        let raw = unsafe { ww::waywallen_display_new(&cb) };
+        if raw.is_null() {
+            return Err("display allocation failed".into());
+        }
+        state.raw = raw;
+        let ctx = ww::waywallen_egl_ctx_t {
+            egl_display: display.as_ptr(),
+            get_proc_address: None,
+        };
+        let rc = unsafe { ww::waywallen_display_bind_egl(raw, &ctx) };
+        let rc = if rc == ww::WAYWALLEN_OK {
+            unsafe {
+                ww::waywallen_display_begin_connect(
+                    raw,
+                    path.as_ptr(),
+                    name.as_ptr(),
+                    ptr::null(),
+                    &metrics(size),
+                )
+            }
+        } else {
+            rc
+        };
+        if rc != ww::WAYWALLEN_OK {
+            unsafe {
+                ww::waywallen_display_shutdown(raw);
+            }
+            return Err(format!("wallpaper connect: {rc}"));
+        }
+        Ok(Self {
+            raw,
+            state,
+            connected: false,
+            deadline: Instant::now() + Duration::from_secs(5),
+            metrics: size,
+            fence,
+        })
+    }
+
+    fn pump(
+        &mut self,
+        egl: &EglInstance,
+        display: egl::Display,
+        gl: &glow::Context,
+        size: (u32, u32),
+    ) -> bool {
+        self.state.changed = false;
+        // The borrowed scope only exists during synchronous callbacks. No
+        // callback or Waywallen handle crosses to another thread.
+        let scope = DispatchScope {
+            egl,
+            display,
+            gl,
+            fence: self.fence,
+        };
+        self.state.scope = ptr::from_ref(&scope).cast();
+        if !self.connected {
+            if Instant::now() >= self.deadline {
+                self.state.failed = true;
+            } else {
+                for _ in 0..8 {
+                    let step = unsafe { ww::waywallen_display_advance_handshake(self.raw) };
+                    if step == ww::WAYWALLEN_HS_DONE {
+                        self.connected = true;
+                        eprintln!("wallpaper runtime: connected display_id={}", unsafe {
+                            ww::waywallen_display_get_display_id(self.raw)
+                        });
+                        break;
+                    }
+                    if step < 0 {
+                        self.state.failed = true;
+                        break;
+                    }
+                    if step != ww::WAYWALLEN_HS_PROGRESS {
+                        break;
+                    }
+                }
+            }
+        }
+        if self.connected && !self.state.failed {
+            if size != self.metrics {
+                self.state.failed =
+                    unsafe { ww::waywallen_display_set_metrics(self.raw, &metrics(size)) }
+                        != ww::WAYWALLEN_OK;
+                self.metrics = size;
+            }
+            let mut poll = libc::pollfd {
+                fd: unsafe { ww::waywallen_display_get_fd(self.raw) },
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { ww::waywallen_display_wants_writable(self.raw) } {
+                poll.events |= libc::POLLOUT;
+            }
+            let count = unsafe { libc::poll(&mut poll, 1, 0) };
+            if count < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                self.state.failed = true;
+            }
+            if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                self.state.failed = true;
+            }
+            if !self.state.failed && poll.revents & libc::POLLIN != 0 {
+                let rc = unsafe { ww::waywallen_display_dispatch(self.raw) };
+                self.state.failed |= rc < 0;
+            }
+            if !self.state.failed && unsafe { ww::waywallen_display_wants_writable(self.raw) } {
+                let rc = unsafe { ww::waywallen_display_handle_writable(self.raw) };
+                self.state.failed |= rc < 0;
+            }
+            let rc = unsafe { ww::waywallen_display_drain(self.raw) };
+            self.state.failed |= rc < 0;
+        }
+        self.state.scope = ptr::null();
+        self.state.changed
+    }
+
+    fn destroy(mut self, gl: &glow::Context) {
+        unsafe {
+            ww::waywallen_display_shutdown(self.raw);
+        }
+        if let Some(texture) = self.state.retained.take() {
+            texture.destroy(gl);
+        }
+    }
+}
+
+pub(super) struct NativeWallpaper {
+    enabled: bool,
+    session: Option<Session>,
+    retry_at: Option<Instant>,
+}
+impl NativeWallpaper {
+    pub(super) fn new() -> Self {
+        Self {
+            enabled: std::env::var_os("TYPHON_WALLPAPER_RUNTIME").is_some_and(|v| v == "1"),
+            session: None,
+            retry_at: None,
+        }
+    }
+
+    pub(super) fn pump(
+        &mut self,
+        egl: &EglInstance,
+        display: egl::Display,
+        gl: &glow::Context,
+        size: (u32, u32),
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.session.is_none() {
+            if self.retry_at.is_some_and(|retry| retry > Instant::now()) {
+                return false;
+            }
+            match Session::new(egl, display, size) {
+                Ok(session) => self.session = Some(session),
+                Err(error) => {
+                    eprintln!("wallpaper runtime: {error}");
+                    self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                    return false;
+                }
+            }
+        }
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        let changed = session.pump(egl, display, gl, size);
+        if session.state.failed {
+            let had_texture = session.state.retained.is_some();
+            self.destroy(gl);
+            self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+            return changed || had_texture;
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub(super) fn enable_for_test(&mut self) {
+        self.enabled = true;
+    }
+
+    pub(super) fn texture(&self) -> Option<glow::Texture> {
+        self.session
+            .as_ref()?
+            .state
+            .retained
+            .as_ref()
+            .map(|t| t.texture)
+    }
+
+    pub(super) fn destroy(&mut self, gl: &glow::Context) {
+        if let Some(session) = self.session.take() {
+            session.destroy(gl);
+        }
+    }
+}

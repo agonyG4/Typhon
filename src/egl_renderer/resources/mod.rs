@@ -34,6 +34,7 @@ pub(in crate::egl_renderer) struct ResourceTextureView<'a> {
     frames: &'a HashMap<compositor::ServerFrameColor, EglImageResource>,
     decorations: &'a HashMap<DecorationResourceKey, EglImageResource>,
     cursor: Option<&'a EglImageResource>,
+    wallpaper_texture: Option<glow::Texture>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -137,6 +138,11 @@ impl ResourceTextureView<'_> {
         &self,
         color: compositor::ServerFrameColor,
     ) -> Option<glow::Texture> {
+        if color == compositor::ServerFrameColor::OutputBackground
+            && self.wallpaper_texture.is_some()
+        {
+            return self.wallpaper_texture;
+        }
         self.frames.get(&color).map(|resource| resource.texture)
     }
 
@@ -174,6 +180,7 @@ pub(super) struct RendererResourceState {
     dmabuf: DmabufResourceState,
     ui: UiResourceStore,
     upload: UploadScratch,
+    wallpaper_texture: Option<glow::Texture>,
 }
 
 impl RendererResourceState {
@@ -183,6 +190,7 @@ impl RendererResourceState {
             dmabuf: DmabufResourceState::new(image_target_texture_2d),
             ui: UiResourceStore::default(),
             upload: UploadScratch::default(),
+            wallpaper_texture: None,
         }
     }
 
@@ -193,7 +201,13 @@ impl RendererResourceState {
             frames: &self.ui.frames,
             decorations: &self.ui.decorations,
             cursor: self.ui.cursor.as_ref(),
+            wallpaper_texture: self.wallpaper_texture,
         }
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) fn set_wallpaper_texture(&mut self, texture: Option<glow::Texture>) {
+        self.wallpaper_texture = texture;
     }
 
     pub(super) fn next_upload_maintenance_deadline(&self) -> Option<std::time::Instant> {

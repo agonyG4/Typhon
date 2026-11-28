@@ -7,6 +7,9 @@ edition = "2024"
 name = "astreactl"
 path = "src/bin/astreactl.rs"
 
+[features]
+wallpaper-runtime = ["dep:waywallen-display"]
+
 [dependencies]
 ab_glyph = "0.2.32"
 bitflags = "2.13.0"
@@ -49,6 +52,7 @@ zbus = { version = "5.16.0", default-features = false, features = ["async-io"] }
 xcursor = "=0.3.10"
 rustc-hash = "2"
 smallvec = "1.15"
+waywallen-display = { git = "https://github.com/waywallen/waywallen-display", rev = "235cd12a8c8763ccf7db999445e9070f8e451d75", default-features = false, features = ["egl"], optional = true }
 
 [profile.release]
 lto = "thin"
