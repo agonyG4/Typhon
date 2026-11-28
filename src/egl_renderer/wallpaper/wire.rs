@@ -1,5 +1,6 @@
 //! Wallframe v9 stream framing. Deliberately independent of EGL and the
 //! wallpaper provider's C ABI. All received descriptors are owned immediately.
+use smallvec::SmallVec;
 use std::{
     collections::VecDeque,
     io, mem,
@@ -66,8 +67,8 @@ pub(super) fn connect(path: &std::path::Path) -> io::Result<UnixStream> {
 #[derive(Debug)]
 pub(super) struct Message {
     pub(super) opcode: u16,
-    pub(super) body: Vec<u8>,
-    pub(super) fds: Vec<OwnedFd>,
+    pub(super) body: SmallVec<[u8; 32]>,
+    pub(super) fds: SmallVec<[OwnedFd; 2]>,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -78,13 +79,13 @@ fn invalid(message: &'static str) -> io::Error {
 struct Receive {
     header: [u8; HEADER],
     filled: usize,
-    body: Vec<u8>,
+    body: SmallVec<[u8; 32]>,
     body_filled: usize,
-    fds: Vec<OwnedFd>,
+    fds: SmallVec<[OwnedFd; 2]>,
 }
 
 struct Send {
-    bytes: Vec<u8>,
+    bytes: SmallVec<[u8; 32]>,
     offset: usize,
 }
 
@@ -123,7 +124,7 @@ impl Wire {
         {
             return Err(io::Error::other("Wallframe outbox limit"));
         }
-        let mut bytes = Vec::with_capacity(usize::from(len));
+        let mut bytes = SmallVec::with_capacity(usize::from(len));
         bytes.extend_from_slice(&opcode.to_le_bytes());
         bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(body);
@@ -226,7 +227,7 @@ impl Wire {
 fn recv_part(
     fd: i32,
     target: &mut [u8],
-    descriptors: &mut Vec<OwnedFd>,
+    descriptors: &mut SmallVec<[OwnedFd; 2]>,
 ) -> io::Result<Option<usize>> {
     // usize alignment is sufficient for cmsghdr on Linux. Allocate the
     // actual CMSG_SPACE rounded to words rather than guessing its layout.
@@ -305,10 +306,29 @@ mod tests {
         assert!(wire.receive().unwrap().is_none());
         b.write_all(&[43, 44, 6, 0, 4, 0]).unwrap();
         let m = wire.receive().unwrap().unwrap();
-        assert_eq!((m.opcode, m.body), (5, vec![42, 43, 44]));
+        assert_eq!((m.opcode, m.body.as_slice()), (5, &[42, 43, 44][..]));
         let m = wire.receive().unwrap().unwrap();
-        assert_eq!((m.opcode, m.body), (6, vec![]));
+        assert_eq!((m.opcode, m.body.as_slice()), (6, &[][..]));
     }
+    #[test]
+    fn steady_state_frame_and_release_storage_is_inline() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let mut wire = Wire::new(a).unwrap();
+        wire.queue(13, &[0; 16]).unwrap();
+        assert!(!wire.tx.front().unwrap().bytes.spilled());
+        wire.flush().unwrap();
+        let mut release = [0; 20];
+        b.read_exact(&mut release).unwrap();
+        b.write_all(&[5, 0, 24, 0]).unwrap();
+        b.write_all(&[0; 20]).unwrap();
+        let frame = wire.receive().unwrap().unwrap();
+        assert!(!frame.body.spilled());
+        assert!(!frame.fds.spilled());
+        // Large control messages retain the normal bounded heap fallback.
+        wire.queue(2, &[0; 128]).unwrap();
+        assert!(wire.tx.front().unwrap().bytes.spilled());
+    }
+
     #[test]
     fn bounded_outbox_preserves_order() {
         let (a, mut b) = UnixStream::pair().unwrap();
@@ -371,7 +391,7 @@ mod tests {
             assert_eq!(libc::sendmsg(b.as_raw_fd(), &msg, libc::MSG_NOSIGNAL), 5);
         }
         let m = wire.receive().unwrap().unwrap();
-        assert_eq!(m.body, [17]);
+        assert_eq!(m.body.as_slice(), [17]);
         assert_eq!(m.fds.len(), 1);
         assert_ne!(
             unsafe { libc::fcntl(m.fds[0].as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,

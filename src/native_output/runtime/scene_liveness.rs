@@ -13,13 +13,15 @@ pub(super) const fn scene_visual_debt_has_external_wake_owner(
 pub(super) struct WallpaperWatch {
     token: ReactorToken,
     observation: crate::egl_renderer::wallpaper::SocketObservation,
+    publication: std::sync::Arc<crate::egl_renderer::wallpaper::SocketPublication>,
+    registry_revision: u64,
 }
 
 impl NativeRuntime {
     /// The FPS cap and connection bootstrap cadence. Fullscreen dominance
     /// disarms the wallpaper source; the reactor observes socket readiness
     /// once connected, without continuous idle repaints.
-    fn wallpaper_tick_interval(&self) -> Option<u64> {
+    fn wallpaper_tick_interval(&mut self) -> Option<u64> {
         #[cfg(feature = "wallpaper-runtime")]
         if crate::egl_renderer::wallpaper::runtime_enabled() {
             let visible = self.session.permits_output()
@@ -29,7 +31,7 @@ impl NativeRuntime {
                     NativeScanoutBackend::AtomicEglGbm(_) | NativeScanoutBackend::NativeEglGbm(_)
                 )
                 && !self.server.wallpaper_fullscreen_dominant();
-            crate::egl_renderer::wallpaper::publish_visibility(self.head.output_id.get(), visible);
+            self.publish_wallpaper_visibility(visible);
             if visible {
                 return Some(crate::egl_renderer::wallpaper::frame_interval_ns());
             }
@@ -38,24 +40,60 @@ impl NativeRuntime {
     }
 
     #[cfg(feature = "wallpaper-runtime")]
+    fn publish_wallpaper_visibility(&mut self, visible: bool) {
+        if self.head.wallpaper_visibility != Some(visible) {
+            crate::egl_renderer::wallpaper::publish_visibility(self.head.output_id.get(), visible);
+            self.head.wallpaper_visibility = Some(visible);
+        }
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
     fn sync_wallpaper_watch(&mut self, visible: bool) -> bool {
         use crate::egl_renderer::wallpaper;
         use std::os::fd::AsRawFd;
-        let next = (visible && wallpaper::event_driven_enabled())
-            .then(|| wallpaper::socket_observation(self.head.output_id.get()))
+        let watching = visible && wallpaper::event_driven_enabled();
+        // Stable sessions need only one atomic interest load. Registry lookup
+        // is reserved for connection changes, not pointer/Wayland traffic.
+        if watching
+            && let Some(watch) = self.head.wallpaper_watch.as_mut()
+            && watch.registry_revision == wallpaper::socket_registry_revision()
+        {
+            let (writable, sample_not_before) = watch.publication.interest();
+            if watch.observation.writable == writable {
+                watch.observation.sample_not_before = sample_not_before;
+                return true;
+            }
+            let mut next = watch.observation.clone();
+            next.writable = writable;
+            next.sample_not_before = sample_not_before;
+            if self
+                .event_loop
+                .modify(watch.token, next.events())
+                .unwrap_or(false)
+            {
+                watch.observation = next;
+                return true;
+            }
+        }
+        let next = watching
+            .then(|| wallpaper::socket_publication(self.head.output_id.get()))
             .flatten();
-        if let (Some(watch), Some(next)) = (&mut self.head.wallpaper_watch, next.as_ref()) {
-            if std::sync::Arc::ptr_eq(&watch.observation.fd, &next.fd) {
-                if watch.observation.writable == next.writable {
-                    watch.observation.sample_not_before = next.sample_not_before;
-                    return true;
-                }
-                if self
-                    .event_loop
-                    .modify(watch.token, next.events())
-                    .unwrap_or(false)
+        if let (Some(watch), Some((revision, publication))) =
+            (&mut self.head.wallpaper_watch, next.as_ref())
+        {
+            if std::sync::Arc::ptr_eq(&watch.publication, publication) {
+                let (writable, sample_not_before) = publication.interest();
+                let mut observation = watch.observation.clone();
+                observation.writable = writable;
+                observation.sample_not_before = sample_not_before;
+                if watch.observation.writable == writable
+                    || self
+                        .event_loop
+                        .modify(watch.token, observation.events())
+                        .unwrap_or(false)
                 {
-                    watch.observation = next.clone();
+                    watch.observation = observation;
+                    watch.registry_revision = *revision;
                     return true;
                 }
             }
@@ -65,9 +103,10 @@ impl NativeRuntime {
                 eprintln!("wallpaper reactor unregister: {error}");
             }
         }
-        let Some(next) = next else {
+        let Some((registry_revision, publication)) = next else {
             return false;
         };
+        let next = publication.observation();
         match self.event_loop.register_with_events(
             next.fd.as_raw_fd(),
             NativeEventSource::Wallpaper,
@@ -77,6 +116,8 @@ impl NativeRuntime {
                 self.head.wallpaper_watch = Some(WallpaperWatch {
                     token,
                     observation: next,
+                    publication,
+                    registry_revision,
                 });
                 true
             }
@@ -194,15 +235,12 @@ impl NativeRuntime {
             if !crate::egl_renderer::wallpaper::runtime_enabled() {
                 return;
             }
-            crate::egl_renderer::wallpaper::publish_visibility(self.head.output_id.get(), false);
+            self.publish_wallpaper_visibility(false);
             self.sync_wallpaper_watch(false);
             self.head.wallpaper_next_tick_ns = None;
             for index in 0..self.parked_head_count() {
                 self.with_parked_head(index, |runtime| {
-                    crate::egl_renderer::wallpaper::publish_visibility(
-                        runtime.head.output_id.get(),
-                        false,
-                    );
+                    runtime.publish_wallpaper_visibility(false);
                     runtime.sync_wallpaper_watch(false);
                     runtime.head.wallpaper_next_tick_ns = None;
                 });

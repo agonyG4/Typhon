@@ -497,27 +497,12 @@ impl NativeConsumer {
             0
         };
         for _ in 0..budget {
-            let mut poll = libc::pollfd {
-                fd: self.fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let count = unsafe { libc::poll(&mut poll, 1, 0) };
-            if count < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted {
-                    break;
-                }
-                return Err(e.to_string());
-            }
-            if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                return Err(invalid("peer disconnected"));
-            }
-            if poll.revents & libc::POLLIN == 0 {
-                break;
-            }
-            if let Some(event) = self.client.advance().map_err(|e| e.to_string())? {
-                self.event(event, state, scope)?;
+            // recvmsg is already nonblocking. Do not issue a separate poll
+            // before every message; handshake progress and EAGAIN differ.
+            match self.client.advance().map_err(|e| e.to_string())? {
+                Some(Some(event)) => self.event(event, state, scope)?,
+                Some(None) => {}
+                None => break,
             }
             if started.elapsed() >= Duration::from_millis(2) {
                 break;

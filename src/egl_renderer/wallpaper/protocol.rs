@@ -365,7 +365,7 @@ impl Event {
                     sizes,
                     composition,
                     presentation_generation,
-                    fds,
+                    fds: fds.into_vec(),
                 })
             }
             4 => Self::Composition(Composition::read(&mut r)?),
@@ -439,7 +439,7 @@ impl Client {
     pub(super) fn ready(&self) -> bool {
         self.handshake == Handshake::Ready
     }
-    pub(super) fn advance(&mut self) -> io::Result<Option<Event>> {
+    pub(super) fn advance(&mut self) -> io::Result<Option<Option<Event>>> {
         let Some(message) = self.wire.receive()? else {
             return Ok(None);
         };
@@ -453,7 +453,7 @@ impl Client {
                 self.wire.queue(REGISTER, &self.registration.encode()?)?;
                 self.registered = Some((self.registration.metrics, self.registration.window_flags));
                 self.handshake = Handshake::Accepted;
-                Ok(None)
+                Ok(Some(None))
             }
             (Handshake::Accepted, Event::Accepted(id, p)) => {
                 if id == 0 {
@@ -470,12 +470,12 @@ impl Client {
                         self.window_state(self.registration.window_flags)?;
                     }
                 }
-                Ok(None)
+                Ok(Some(None))
             }
             (Handshake::Ready, Event::Welcome(_) | Event::Accepted(..)) => {
                 Err(invalid("repeated Wallframe handshake"))
             }
-            (Handshake::Ready, event) => Ok(Some(event)),
+            (Handshake::Ready, event) => Ok(Some(Some(event))),
             _ => Err(invalid("unexpected Wallframe handshake event")),
         }
     }
@@ -500,10 +500,10 @@ impl Client {
         self.wire.queue(ACK_UNBIND, &generation.to_le_bytes())
     }
     pub(super) fn release_armed(&mut self, generation: u64, seq: u64) -> io::Result<()> {
-        let mut w = Writer::default();
-        w.u64(generation);
-        w.u64(seq);
-        self.wire.queue(RELEASE_ARMED, &w.0)
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&generation.to_le_bytes());
+        bytes[8..].copy_from_slice(&seq.to_le_bytes());
+        self.wire.queue(RELEASE_ARMED, &bytes)
     }
     pub(super) fn import_failed(&mut self, generation: u64, message: &str) -> io::Result<()> {
         let mut w = Writer::default();
@@ -560,7 +560,7 @@ mod tests {
         let mut w = Writer::default();
         w.string("0.6.3").unwrap();
         send(&mut b, 1, &w.0);
-        assert!(c.advance().unwrap().is_none());
+        assert!(matches!(c.advance().unwrap(), Some(None)));
         c.flush().unwrap();
         assert_eq!(recv(&mut b), (14, capabilities()));
         assert_eq!(recv(&mut b), (2, registration().encode().unwrap()));
@@ -574,7 +574,7 @@ mod tests {
         w.u64(1);
         w.u32(0);
         send(&mut b, 2, &w.0);
-        assert!(c.advance().unwrap().is_none());
+        assert!(matches!(c.advance().unwrap(), Some(None)));
         assert!(c.ready());
         assert_eq!(c.display_id, Some(123));
         c.release_armed(7, 8).unwrap();
@@ -618,7 +618,7 @@ mod tests {
         };
         let Event::Bind(pool) = Event::decode(Message {
             opcode: 3,
-            body: w.0.clone(),
+            body: w.0.clone().into(),
             fds: fds(),
         })
         .unwrap() else {
@@ -630,8 +630,8 @@ mod tests {
         assert!(
             Event::decode(Message {
                 opcode: 3,
-                body: w.0,
-                fds: vec![]
+                body: w.0.into(),
+                fds: Default::default()
             })
             .is_err()
         );
@@ -641,7 +641,7 @@ mod tests {
         w.u64(7);
         let Event::Frame(frame) = Event::decode(Message {
             opcode: 5,
-            body: w.0.clone(),
+            body: w.0.clone().into(),
             fds: fds(),
         })
         .unwrap() else {
@@ -652,7 +652,7 @@ mod tests {
         assert!(
             Event::decode(Message {
                 opcode: 5,
-                body: w.0,
+                body: w.0.into(),
                 fds: fds()
             })
             .is_err()
@@ -671,8 +671,8 @@ mod tests {
         assert!(
             Event::decode(Message {
                 opcode: 3,
-                body: w.0,
-                fds: vec![]
+                body: w.0.into(),
+                fds: Default::default()
             })
             .is_err()
         );

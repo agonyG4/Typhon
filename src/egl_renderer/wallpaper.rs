@@ -26,9 +26,10 @@ pub(crate) fn runtime_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         let requested = std::env::var_os("TYPHON_WALLPAPER_RUNTIME");
-        runtime_policy(requested.as_deref().and_then(std::ffi::OsStr::to_str), || {
-            provider_installed() || daemon_socket_available()
-        })
+        runtime_policy(
+            requested.as_deref().and_then(std::ffi::OsStr::to_str),
+            || provider_installed() || daemon_socket_available(),
+        )
     })
 }
 
@@ -105,19 +106,70 @@ impl SocketObservation {
     }
 }
 
-fn socket_map() -> &'static std::sync::Mutex<std::collections::HashMap<u64, SocketObservation>> {
+/// Session-local publication: only connection/disconnection takes the registry
+/// mutex on the render thread. A single atomic word publishes coherent
+/// write interest and the sampling gate without allocating per frame.
+pub(crate) struct SocketPublication {
+    fd: std::sync::Arc<OwnedFd>,
+    epoch: Instant,
+    interest: AtomicU64,
+}
+impl SocketPublication {
+    fn new(fd: OwnedFd) -> Self {
+        Self {
+            fd: std::sync::Arc::new(fd),
+            epoch: Instant::now(),
+            interest: AtomicU64::new(0),
+        }
+    }
+    fn publish(&self, writable: bool, deadline: Option<Instant>) {
+        let ticks = deadline.map_or(0, |deadline| {
+            (deadline
+                .saturating_duration_since(self.epoch)
+                .as_nanos()
+                .min(u128::from((u64::MAX >> 1) - 1)) as u64)
+                + 1
+        });
+        self.interest
+            .store((ticks << 1) | u64::from(writable), Ordering::Release);
+    }
+    pub(crate) fn interest(&self) -> (bool, Option<Instant>) {
+        let interest = self.interest.load(Ordering::Acquire);
+        let ticks = interest >> 1;
+        (
+            interest & 1 != 0,
+            (ticks != 0).then(|| self.epoch + Duration::from_nanos(ticks - 1)),
+        )
+    }
+    pub(crate) fn observation(&self) -> SocketObservation {
+        let (writable, sample_not_before) = self.interest();
+        SocketObservation {
+            fd: self.fd.clone(),
+            writable,
+            sample_not_before,
+        }
+    }
+}
+
+static SOCKET_REGISTRY_REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn socket_registry_revision() -> u64 {
+    SOCKET_REGISTRY_REVISION.load(Ordering::Acquire)
+}
+
+fn socket_map()
+-> &'static std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<SocketPublication>>> {
     static MAP: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<u64, SocketObservation>>,
+        std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<SocketPublication>>>,
     > = std::sync::OnceLock::new();
     MAP.get_or_init(Default::default)
 }
 
-pub(crate) fn socket_observation(output: u64) -> Option<SocketObservation> {
-    socket_map()
+pub(crate) fn socket_publication(output: u64) -> Option<(u64, std::sync::Arc<SocketPublication>)> {
+    let registry = socket_map()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&output)
-        .cloned()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some((socket_registry_revision(), registry.get(&output)?.clone()))
 }
 
 fn retry_map() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Instant>> {
@@ -395,7 +447,7 @@ struct Session {
     refresh_millihz: u32,
     gate: FrameGate,
     fence: NativeFenceFunctions,
-    observer: Option<std::sync::Arc<OwnedFd>>,
+    observer: Option<std::sync::Arc<SocketPublication>>,
     published_interest: Option<(bool, Option<Instant>)>,
     output: Option<u64>,
 }
@@ -516,26 +568,25 @@ impl Session {
             if dup < 0 {
                 return;
             }
-            self.observer = Some(std::sync::Arc::new(unsafe { OwnedFd::from_raw_fd(dup) }));
-        }
-        if let Some(fd) = self.observer.as_ref() {
-            let writable = self.wants_writable();
-            let interest = (writable, self.gate.next);
-            if self.published_interest == Some(interest) {
-                return;
+            let publication =
+                std::sync::Arc::new(SocketPublication::new(unsafe { OwnedFd::from_raw_fd(dup) }));
+            publication.publish(self.wants_writable(), self.gate.next);
+            {
+                let mut map = socket_map()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                map.insert(output, publication.clone());
+                SOCKET_REGISTRY_REVISION.fetch_add(1, Ordering::Release);
             }
-            self.published_interest = Some(interest);
-            socket_map()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(
-                    output,
-                    SocketObservation {
-                        fd: fd.clone(),
-                        writable,
-                        sample_not_before: self.gate.next,
-                    },
-                );
+            self.published_interest = Some((self.wants_writable(), self.gate.next));
+            self.observer = Some(publication);
+        }
+        if let Some(publication) = self.observer.as_ref() {
+            let interest = (self.wants_writable(), self.gate.next);
+            if self.published_interest != Some(interest) {
+                publication.publish(interest.0, interest.1);
+                self.published_interest = Some(interest);
+            }
         }
     }
 
@@ -552,7 +603,7 @@ impl Session {
         if let Some(fd) = self.observer.take() {
             // A reactor duplicate must not extend a disconnected session.
             unsafe {
-                libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR);
+                libc::shutdown(fd.fd.as_raw_fd(), libc::SHUT_RDWR);
             }
             if let Some(output) = self.output {
                 let mut map = socket_map()
@@ -560,9 +611,10 @@ impl Session {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if map
                     .get(&output)
-                    .is_some_and(|watch| std::sync::Arc::ptr_eq(&watch.fd, &fd))
+                    .is_some_and(|watch| std::sync::Arc::ptr_eq(watch, &fd))
                 {
                     map.remove(&output);
+                    SOCKET_REGISTRY_REVISION.fetch_add(1, Ordering::Release);
                 }
             }
         }
@@ -763,8 +815,12 @@ mod tests {
     fn wallpaper_policy_dormant_without_provider_and_explicit_override() {
         assert!(!runtime_policy(None, || false));
         assert!(runtime_policy(None, || true));
-        assert!(!runtime_policy(Some("0"), || panic!("disabled must not probe")));
-        assert!(runtime_policy(Some("1"), || panic!("explicit opt-in must not probe")));
+        assert!(!runtime_policy(Some("0"), || panic!(
+            "disabled must not probe"
+        )));
+        assert!(runtime_policy(Some("1"), || panic!(
+            "explicit opt-in must not probe"
+        )));
     }
 
     #[test]
@@ -797,6 +853,24 @@ mod tests {
         assert!(gate.allows(start + interval));
         gate.sampled(start + interval, interval);
         assert!(!gate.allows(start + interval + Duration::from_millis(6)));
+    }
+
+    #[test]
+    fn wallpaper_socket_publication_keeps_interest_coherent() {
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let shared = SocketPublication::new(OwnedFd::from(reader));
+        let before = shared.observation();
+        assert!(!before.writable);
+        assert!(before.sample_not_before.is_none());
+        let deadline = shared.epoch + Duration::from_millis(33);
+        shared.publish(true, Some(deadline));
+        let next = shared.observation();
+        assert!(std::sync::Arc::ptr_eq(&before.fd, &next.fd));
+        assert!(next.writable);
+        assert_eq!(next.sample_not_before, Some(deadline));
+        shared.publish(false, None);
+        assert!(shared.observation().sample_not_before.is_none());
+        assert!(!shared.observation().writable);
     }
 
     #[test]

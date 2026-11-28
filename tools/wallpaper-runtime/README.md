@@ -50,7 +50,13 @@ checked at a bounded one-second cadence without repainting, only when the runtim
 resource benchmarks remain follow-ups. No change to the UI.
 
 Protocol dispatch consumes a bounded batch (at most 16 messages and a
-2 ms soft budget). Only the newest valid frame is sampled per batch. Deferred
+2 ms soft budget). Frame messages and their two descriptors, and release
+acknowledgements, use inline storage; larger control messages retain bounded
+heap fallback. Nonblocking recvmsg replaces a separate poll per message.
+Stable socket interest is published atomically on the render thread and
+read from the cached session publication on the reactor. The registry mutex
+is needed only when connections change, and visibility is published only
+on transitions. Only the newest valid frame is sampled per batch. Deferred
 EGL acquire fences are consumed only for that frame; older frames are
 released without GPU waits or copies. The compositor-owned texture and GPU
 release fence still preserve presentation lifetime, including rebinds.

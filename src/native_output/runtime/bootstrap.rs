@@ -756,6 +756,8 @@ impl NativeRuntime {
                 frame_scheduler,
                 wallpaper_next_tick_ns: None,
                 #[cfg(feature = "wallpaper-runtime")]
+                wallpaper_visibility: None,
+                #[cfg(feature = "wallpaper-runtime")]
                 wallpaper_watch: None,
                 atomic_commit_arbiter: AtomicCommitArbiter::new(),
                 output_transactions: OutputTransactionLedger::new_for_output(output_id),
