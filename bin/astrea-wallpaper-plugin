@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Install the optional, out-of-process Astrea Wallpaper Engine provider."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+PLUGIN_ID = "org.astrea.wallpaper-engine"
+UNIT = "astrea-wallpaper-engine.service"
+MANIFEST = {
+    "id": PLUGIN_ID,
+    "name": "Astrea Wallpaper Engine",
+    "version": 1,
+    "type": "wallpaper-provider",
+    "transport": "waywallen-wallframe-v9",
+    "executable": "bin/waywallen.AppImage",
+    "service": UNIT,
+}
+MARKER = "# Managed by astrea-wallpaper-plugin v1\n"
+
+
+def xdg(name, fallback):
+    value = Path(os.environ.get(name) or Path.home() / fallback)
+    if not value.is_absolute():
+        raise ValueError(f"{name} must be absolute")
+    return value
+
+
+def paths():
+    root = xdg("XDG_DATA_HOME", ".local/share") / "astrea/plugins" / PLUGIN_ID
+    unit = xdg("XDG_CONFIG_HOME", ".config") / "systemd/user" / UNIT
+    return root, unit
+
+
+def systemctl(*args, check=True):
+    return subprocess.run(["systemctl", "--user", *args], check=check).returncode
+
+
+def atomic_write(path, data, mode=0o600):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        name = Path(tmp.name)
+        try:
+            tmp.write(data)
+            tmp.flush()
+            os.fchmod(tmp.fileno(), mode)
+            os.replace(name, path)
+        finally:
+            name.unlink(missing_ok=True)
+
+
+def unit_text(binary):
+    value = str(binary)
+    if any(ord(c) < 32 for c in value):
+        raise ValueError("Invalid plugin path")
+    value = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$")
+    return MARKER + f"""[Unit]
+Description=Astrea optional animated wallpaper provider
+
+[Service]
+Type=simple
+ExecStart="{value}" --no-ui --no-display --no-tray
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+"""
+
+
+def check_managed(root, unit):
+    manifest = root / "manifest.json"
+    if root.exists() and not manifest.is_file():
+        raise ValueError(f"Refusing to modify unrecognized plugin directory: {root}")
+    if manifest.is_file() and json.loads(manifest.read_text()).get("id") != PLUGIN_ID:
+        raise ValueError("Unrecognized plugin manifest")
+    if unit.exists() and not unit.read_text().startswith(MARKER):
+        raise ValueError(f"Refusing to replace unmanaged systemd unit: {unit}")
+
+
+def install(source, root, unit):
+    check_managed(root, unit)
+    source = source.resolve(strict=True)
+    if not source.is_file() or not os.access(source, os.X_OK):
+        raise ValueError("Supply an executable Waywallen AppImage")
+    with source.open("rb") as f:
+        magic = f.read(11)
+    if not magic.startswith(b"\x7fELF") or magic[8:11] != b"AI\x02":
+        raise ValueError("Expected a type-2 AppImage")
+    if systemctl("is-active", "--quiet", UNIT, check=False) == 0:
+        raise ValueError("Stop the managed provider before updating it")
+    binary = root / MANIFEST["executable"]
+    # Construct unit before changing any installed file.
+    service = unit_text(binary).encode()
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=binary.parent, delete=False) as tmp:
+        name = Path(tmp.name)
+        try:
+            with source.open("rb") as original:
+                shutil.copyfileobj(original, tmp)
+            tmp.flush()
+            os.fchmod(tmp.fileno(), 0o700)
+            os.replace(name, binary)
+        finally:
+            name.unlink(missing_ok=True)
+    atomic_write(root / "manifest.json", (json.dumps(MANIFEST, indent=2) + "\n").encode())
+    atomic_write(unit, service)
+    systemctl("daemon-reload")
+    print(f"Installed {PLUGIN_ID} at {root}")
+    print("Use astrea-wallpaper-plugin start, or launch the next Typhon session.")
+
+
+def uninstall(root, unit):
+    check_managed(root, unit)
+    if not (root / "manifest.json").is_file():
+        print("Plugin is not installed")
+        return
+    if unit.exists():
+        systemctl("stop", UNIT)
+    (root / MANIFEST["executable"]).unlink(missing_ok=True)
+    (root / "manifest.json").unlink()
+    unit.unlink(missing_ok=True)
+    for path in (root / "bin", root):
+        try:
+            path.rmdir()
+        except OSError:
+            pass  # Preserve user-added files.
+    systemctl("daemon-reload")
+    print("Plugin removed; wallpaper library and settings preserved.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("install").add_argument("appimage", type=Path)
+    for command in ("start", "stop", "status", "uninstall"):
+        commands.add_parser(command)
+    args = parser.parse_args()
+    root, unit = paths()
+    if args.command == "install":
+        install(args.appimage, root, unit)
+    elif args.command == "uninstall":
+        uninstall(root, unit)
+    else:
+        check_managed(root, unit)
+        if not (root / "manifest.json").is_file() or not unit.is_file():
+            raise ValueError("Plugin is not installed")
+        systemctl(args.command, UNIT)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"astrea-wallpaper-plugin: {error}", file=sys.stderr)
+        sys.exit(1)

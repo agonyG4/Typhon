@@ -138,7 +138,9 @@ impl NativeRuntime {
                 && crate::egl_renderer::wallpaper::event_driven_enabled()
                 && !crate::egl_renderer::wallpaper::daemon_socket_available()
             {
-                self.head.wallpaper_next_tick_ns = Some(now_ns.saturating_add(250_000_000));
+                self.head.wallpaper_next_tick_ns = Some(now_ns.saturating_add(
+                    crate::egl_renderer::wallpaper::PROVIDER_DISCOVERY_INTERVAL.as_nanos() as u64,
+                ));
                 return false;
             }
             self.head.wallpaper_next_tick_ns = Some(now_ns.saturating_add(interval));
@@ -172,6 +174,16 @@ impl NativeRuntime {
         if let Some(next) = self.wallpaper_render_not_before_ns(now_ns) {
             return Some(next.max(now_ns.saturating_add(1_000_000)));
         }
+        #[cfg(feature = "wallpaper-runtime")]
+        let interval = if self.head.wallpaper_next_tick_ns.is_none()
+            && !event_driven
+            && crate::egl_renderer::wallpaper::event_driven_enabled()
+            && !crate::egl_renderer::wallpaper::daemon_socket_available()
+        {
+            crate::egl_renderer::wallpaper::PROVIDER_DISCOVERY_INTERVAL.as_nanos() as u64
+        } else {
+            interval
+        };
         let next = *self
             .head
             .wallpaper_next_tick_ns

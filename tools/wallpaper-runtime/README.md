@@ -34,11 +34,11 @@ The existing installed OWE renderer was used for the test, not a build of the
 Astrea fork. The production backend still needs to bind to the compositor's
 existing EGL context and implement GPU-completion-based release.
 
-## Experimental compositor backend
+## Native compositor backend
 
-Build with `cargo build --release --features wallpaper-runtime` in Typhon.
-The backend is disabled unless `TYPHON_WALLPAPER_RUNTIME=1` is present in
-the compositor environment. It registers its own display on the running
+Build with `cargo build --release` in Typhon.
+The backend is enabled by default; set `TYPHON_WALLPAPER_RUNTIME=0` in
+the compositor environment to disable it. It registers its own display on the running
 Waywallen daemon, using the owning GLES context, and publishes an optional
 texture at the compositor's output-background draw slot. New frames trigger
 full scene damage and invalidate retained backdrop history. The producer's
@@ -48,7 +48,7 @@ texture allocation at a fixed size. This is **not** the final zero-copy
 implementation.
 
 
-The physical output scheduler now has an opt-in bounded wallpaper deadline
+The physical output scheduler has a bounded wallpaper deadline
 (default 30 Hz, set `TYPHON_WALLPAPER_FPS=1..60`), so the desktop can animate
 without client commits. The renderer substitutes the native texture at the
 mapped `astrea-paper-wallpaper` surface, preserving its scene placement and
@@ -91,3 +91,36 @@ or superseded frames. A new wallpaper image still damages the full output
 because the producer exposes no dirty rectangles, but it no longer clears
 the buffer-age journal or the learned repaint cost. Pixel-dependent effect
 caches remain conservatively invalidated.
+
+## Independent wallpaper provider package
+
+The standard Typhon Release includes the versioned WallFrame consumer, not
+the wallpaper renderer. The provider lives outside the compositor and can
+be installed or removed without building Typhon again. A normal build is
+`cargo build --locked --release`; distributors can omit the consumer with
+`--no-default-features`.
+
+Install a trusted Waywallen AppImage using the per-user package helper:
+
+```sh
+bin/astrea-wallpaper-plugin install /path/to/waywallen.AppImage
+bin/astrea-wallpaper-plugin start
+bin/astrea-wallpaper-plugin status
+bin/astrea-wallpaper-plugin stop
+bin/astrea-wallpaper-plugin uninstall
+```
+
+The package stores its manifest and stable executable under
+`$XDG_DATA_HOME/astrea/plugins/org.astrea.wallpaper-engine` (default
+`~/.local/share`) and a managed systemd user unit under
+`$XDG_CONFIG_HOME/systemd/user`. The launcher requests the known service
+when the plugin is installed; no arbitrary command from a manifest is
+executed by Typhon. The service uses --no-ui --no-display --no-tray and
+is not globally enabled on login. It remains active until stopped or the
+user manager shuts down. The native host discovers the same-UID socket
+on a one-second idle timer and uses readiness notifications when connected.
+No EGL import or renderer is loaded on a desktop without a provider.
+Uninstall preserves the existing Waywallen configuration and wallpaper
+library. A manually running Waywallen instance must be stopped before
+starting the managed service. Other providers must implement the compatible
+WallFrame transport; arbitrary dynamic libraries are not loaded.

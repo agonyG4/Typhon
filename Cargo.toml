@@ -8,6 +8,7 @@ name = "astreactl"
 path = "src/bin/astreactl.rs"
 
 [features]
+default = ["wallpaper-runtime"]
 wallpaper-runtime = ["dep:waywallen-display"]
 
 [dependencies]

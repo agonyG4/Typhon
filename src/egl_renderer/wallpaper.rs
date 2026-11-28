@@ -1,4 +1,4 @@
-//! Experimental, opt-in Waywallen consumer on the owning EGL render thread.
+//! Optional external wallpaper provider consumer on the owning EGL render thread.
 //! One GPU blit into compositor-owned storage decouples producer buffer lifetime
 //! from retained scene/effect replay. No CPU pixel transfer and no global daemon
 //! state changes. The external compositor scheduler still owns render cadence.
@@ -30,7 +30,7 @@ static NEXT_DISPLAY: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn runtime_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_WALLPAPER_RUNTIME").is_some_and(|v| v == "1"))
+    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_WALLPAPER_RUNTIME").is_none_or(|v| v != "0"))
 }
 
 // The reactor owns visibility, while the EGL render worker owns the display
@@ -132,6 +132,8 @@ pub(crate) fn event_driven_enabled() -> bool {
     *ENABLED
         .get_or_init(|| std::env::var_os("TYPHON_WALLPAPER_EVENT_DRIVEN").is_none_or(|v| v != "0"))
 }
+
+pub(crate) const PROVIDER_DISCOVERY_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) fn daemon_socket_available() -> bool {
     socket_path().is_ok()
@@ -868,6 +870,14 @@ impl NativeWallpaper {
                 return false;
             }
             if !self.visible {
+                return false;
+            }
+            // Normal installations have no wallpaper provider at all. Avoid
+            // loading EGL extensions or logging failed connections on static
+            // desktops. The reactor polls for discovery at a bounded cadence.
+            if !daemon_socket_available() {
+                self.retry_at = Some(Instant::now() + PROVIDER_DISCOVERY_INTERVAL);
+                publish_retry(self.output, self.retry_at);
                 return false;
             }
             match Session::new(egl, display, size, self.output, self.refresh_millihz) {

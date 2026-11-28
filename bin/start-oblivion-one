@@ -41,6 +41,8 @@ Environment:
   OBLIVION_ONE_SCANOUT_BACKEND native scanout: auto, gpu/native-egl-gbm (explicit Atomic), native-egl-gbm-opaque (rollback), gbm-cpu-write/cpu, or dumb
   OBLIVION_ONE_NATIVE_APP_GPU  native apps: auto, gpu, or cpu
   OBLIVION_ONE_RT_WORKERS all (default), kms, or off rollback; SCHED_RR for KMS commit/render workers
+  TYPHON_WALLPAPER_RUNTIME  auto-discover installed wallpaper providers by default; 0 disables
+  TYPHON_WALLPAPER_FPS  maximum wallpaper sampling rate (default: 30)
   TYPHON_XWAYLAND       satellite (default), lazy/eager (native), base, or off
   TYPHON_XWAYLAND_SATELLITE_BINARY  optional path to a listenfd-capable Satellite
   OBLIVION_ONE_PROFILE   auto, debug, or release (default: auto; native uses release)
@@ -164,6 +166,17 @@ if [[ "$profile" == "release" && ! -x "${command[0]}" ]]; then
     echo "start-oblivion-one: missing release binary: ${command[0]}" >&2
     echo "start-oblivion-one: build it before selecting the SDDM session: cargo build --release --manifest-path $repo_dir/Cargo.toml" >&2
     exit 1
+fi
+
+# The provider is installed independently of Typhon. Never execute a
+# command from plugin metadata: only start the known, installed user unit.
+# No plugin, no daemon; a missing user bus must not prevent login.
+wallpaper_manifest="${XDG_DATA_HOME:-$HOME/.local/share}/astrea/plugins/org.astrea.wallpaper-engine/manifest.json"
+if [[ "${TYPHON_WALLPAPER_RUNTIME:-1}" != 0 && -f "$wallpaper_manifest" && -z "${ASTREA_SESSION_INSTANCE:-}" ]]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user start --no-block astrea-wallpaper-engine.service >/dev/null 2>&1 ||
+            echo "start-oblivion-one: optional wallpaper provider not started" >&2
+    fi
 fi
 
 mkdir -p -- "$(dirname -- "$log_file")"
