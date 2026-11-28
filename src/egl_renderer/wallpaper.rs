@@ -131,9 +131,33 @@ struct CallbackState {
     changed: bool,
     hidden: bool,
     failed: bool,
-    // Only populated for the synchronous dispatch call on the GL owner.
-    scope: *const DispatchScope<'static>,
+    pending: Option<PendingFrame>,
     retained: Option<RetainedTexture>,
+}
+
+/// One owned, unsampled producer frame. Newer frames supersede this
+/// lease without an EGL acquire wait or GPU copy.
+struct PendingFrame {
+    buffer_index: u32,
+    generation: u64,
+    seq: u64,
+    acquire: Option<OwnedFd>,
+    release: Option<OwnedFd>,
+}
+
+impl PendingFrame {
+    // The C callback transfers both descriptor lifetimes to the host.
+    unsafe fn from_event(f: &ww::waywallen_frame_t) -> Self {
+        Self {
+            buffer_index: f.buffer_index,
+            generation: f.buffer_generation,
+            seq: f.seq,
+            acquire: (f.egl_acquire_sync_fd >= 0)
+                .then(|| unsafe { OwnedFd::from_raw_fd(f.egl_acquire_sync_fd) }),
+            release: (f.release_syncobj_fd >= 0)
+                .then(|| unsafe { OwnedFd::from_raw_fd(f.release_syncobj_fd) }),
+        }
+    }
 }
 
 struct DispatchScope<'a> {
@@ -275,6 +299,7 @@ impl RetainedTexture {
 
 unsafe extern "C" fn binding(user: *mut c_void, value: *const ww::waywallen_binding_t) {
     let state = unsafe { &mut *user.cast::<CallbackState>() };
+    discard_pending(state);
     let t = &unsafe { &*value }.textures;
     state.generation = t.buffer_generation;
     state.slots = t.count;
@@ -287,6 +312,7 @@ unsafe extern "C" fn binding(user: *mut c_void, value: *const ww::waywallen_bind
 
 unsafe extern "C" fn releasing(user: *mut c_void, _: *const ww::waywallen_textures_t) {
     let state = unsafe { &mut *user.cast::<CallbackState>() };
+    discard_pending(state);
     state.generation = 0;
     state.slots = 0;
 }
@@ -297,23 +323,23 @@ unsafe extern "C" fn disconnected(user: *mut c_void, code: i32, _: *const libc::
 }
 
 fn release(
-    state: &CallbackState,
-    frame: &ww::waywallen_frame_t,
+    raw: *mut ww::waywallen_display_t,
+    mut frame: PendingFrame,
     scope: Option<&DispatchScope<'_>>,
     sampled: bool,
 ) -> bool {
-    if frame.release_syncobj_fd < 0 {
+    drop(frame.acquire.take());
+    let Some(fd) = frame.release.take() else {
         return false;
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(frame.release_syncobj_fd) };
+    };
     let ok = if sampled {
         let Some(scope) = scope else {
             return false;
         };
         let fence = NativeRenderFence::create(scope.egl, scope.display, scope.gl, scope.fence)
             .and_then(|mut fence| Ok(fence.take_submission_fd()?));
-        // Retain a duplicate for an error path: upstream consumes both FDs
-        // even on failure. Never signal before the GPU copy is complete.
+        // Keep a duplicate for the error path: the C API consumes both
+        // descriptors even when attaching the fence fails.
         match (fence, fd.try_clone()) {
             (Ok(fence), Ok(fallback)) => {
                 let rc = unsafe {
@@ -343,69 +369,100 @@ fn release(
         }
     };
     ok && unsafe {
-        ww::waywallen_display_frame_release_armed(state.raw, frame.buffer_generation, frame.seq)
+        ww::waywallen_display_frame_release_armed(raw, frame.generation, frame.seq)
             == ww::WAYWALLEN_OK
+    }
+}
+
+fn discard_pending(state: &mut CallbackState) {
+    if let Some(frame) = state.pending.take() {
+        if !release(state.raw, frame, None, false) {
+            state.failed = true;
+        }
     }
 }
 
 unsafe extern "C" fn frame(user: *mut c_void, value: *const ww::waywallen_frame_t) {
     let state = unsafe { &mut *user.cast::<CallbackState>() };
-    let f = unsafe { &*value };
-    let scope = unsafe { state.scope.as_ref() };
-    // Acquire wait is performed by the library on this current EGL context.
-    // A callback never leaves an acquire fd outstanding even on rejection.
-    if f.egl_acquire_sync_fd >= 0 {
-        unsafe {
-            libc::close(f.egl_acquire_sync_fd);
-        }
-        state.failed = true;
-    }
-    let mut sampled = false;
+    let f = unsafe { PendingFrame::from_event(&*value) };
     let valid = !state.failed
-        && f.buffer_generation == state.generation
+        && f.generation == state.generation
         && f.buffer_index < state.slots
         && f.seq > state.seq
         && state.size.0 > 0
         && state.size.1 > 0
         && state.size.0 <= 8192
-        && state.size.1 <= 8192;
-    if valid && state.hidden {
-        state.seq = f.seq;
-    } else if valid && let Some(scope) = scope {
-        let mut raw = 0;
-        let rc =
-            unsafe { ww::waywallen_display_create_gl_texture(state.raw, f.buffer_index, &mut raw) };
-        if rc == ww::WAYWALLEN_OK
-            && let Some(source) = NonZeroU32::new(raw)
-        {
-            let result = (|| {
-                if state.retained.as_ref().is_none_or(|t| t.size != state.size) {
-                    let next = RetainedTexture::new(scope.gl, state.size)?;
-                    if let Some(old) = state.retained.replace(next) {
-                        old.destroy(scope.gl);
-                    }
+        && state.size.1 <= 8192
+        && f.acquire.is_some()
+        && f.release.is_some();
+    if !valid || state.hidden {
+        if valid {
+            state.seq = f.seq;
+        }
+        if !release(state.raw, f, None, false) || !valid {
+            state.failed = true;
+        }
+        return;
+    }
+    // Latest wins, with exactly one outstanding unsampled frame.
+    discard_pending(state);
+    state.seq = f.seq;
+    state.pending = Some(f);
+}
+
+fn consume_latest(state: &mut CallbackState, scope: &DispatchScope<'_>) {
+    let Some(mut f) = state.pending.take() else {
+        return;
+    };
+    if state.failed || state.hidden || f.generation != state.generation {
+        if !release(state.raw, f, None, false) {
+            state.failed = true;
+        }
+        return;
+    }
+    let Some(acquire) = f.acquire.take() else {
+        let _ = release(state.raw, f, None, false);
+        state.failed = true;
+        return;
+    };
+    if unsafe { ww::waywallen_display_wait_egl_acquire(state.raw, acquire.into_raw_fd()) }
+        != ww::WAYWALLEN_OK
+    {
+        let _ = release(state.raw, f, None, false);
+        state.failed = true;
+        return;
+    }
+    let mut sampled = false;
+    let mut raw = 0;
+    let rc =
+        unsafe { ww::waywallen_display_create_gl_texture(state.raw, f.buffer_index, &mut raw) };
+    if rc == ww::WAYWALLEN_OK
+        && let Some(source) = NonZeroU32::new(raw)
+    {
+        let result = (|| {
+            if state.retained.as_ref().is_none_or(|t| t.size != state.size) {
+                let next = RetainedTexture::new(scope.gl, state.size)?;
+                if let Some(old) = state.retained.replace(next) {
+                    old.destroy(scope.gl);
                 }
-                sampled = true;
-                state
-                    .retained
-                    .as_ref()
-                    .ok_or("missing retained texture")?
-                    .copy(scope.gl, glow::NativeTexture(source))
-            })();
-            if result.is_ok() {
-                state.changed = true;
-                state.seq = f.seq;
-            } else {
-                state.failed = true;
-                eprintln!("wallpaper frame: {result:?}");
             }
+            sampled = true;
+            state
+                .retained
+                .as_ref()
+                .ok_or("missing retained texture")?
+                .copy(scope.gl, glow::NativeTexture(source))
+        })();
+        if result.is_ok() {
+            state.changed = true;
         } else {
             state.failed = true;
+            eprintln!("wallpaper frame: {result:?}");
         }
     } else {
         state.failed = true;
     }
-    if !release(state, f, scope, sampled) {
+    if !release(state.raw, f, Some(scope), sampled) {
         state.failed = true;
     }
 }
@@ -486,6 +543,11 @@ impl Session {
         };
         let rc = unsafe { ww::waywallen_display_bind_egl(raw, &ctx) };
         let rc = if rc == ww::WAYWALLEN_OK {
+            unsafe { ww::waywallen_display_set_deferred_egl_acquire(raw, true) }
+        } else {
+            rc
+        };
+        let rc = if rc == ww::WAYWALLEN_OK {
             unsafe {
                 ww::waywallen_display_begin_connect(
                     raw,
@@ -532,7 +594,6 @@ impl Session {
             gl,
             fence: self.fence,
         };
-        self.state.scope = ptr::from_ref(&scope).cast();
         if !self.connected {
             if Instant::now() >= self.deadline {
                 self.state.failed = true;
@@ -563,25 +624,32 @@ impl Session {
                         != ww::WAYWALLEN_OK;
                 self.metrics = size;
             }
-            let mut poll = libc::pollfd {
-                fd: unsafe { ww::waywallen_display_get_fd(self.raw) },
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { ww::waywallen_display_wants_writable(self.raw) } {
-                poll.events |= libc::POLLOUT;
-            }
-            let count = unsafe { libc::poll(&mut poll, 1, 0) };
-            if count < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                self.state.failed = true;
-            }
-            if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                self.state.failed = true;
-            }
-            if !self.state.failed && poll.revents & libc::POLLIN != 0 {
+            // One protocol message per dispatch. Bound the burst and
+            // sample only the latest frame after dispatch.
+            let started = Instant::now();
+            for _ in 0..16 {
+                let mut poll = libc::pollfd {
+                    fd: unsafe { ww::waywallen_display_get_fd(self.raw) },
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let count = unsafe { libc::poll(&mut poll, 1, 0) };
+                if count < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    self.state.failed = true;
+                }
+                if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    self.state.failed = true;
+                }
+                if self.state.failed || poll.revents & libc::POLLIN == 0 {
+                    break;
+                }
                 let rc = unsafe { ww::waywallen_display_dispatch(self.raw) };
                 self.state.failed |= rc < 0;
+                if self.state.failed || started.elapsed() >= Duration::from_millis(2) {
+                    break;
+                }
             }
+            consume_latest(&mut self.state, &scope);
             if !self.state.failed && unsafe { ww::waywallen_display_wants_writable(self.raw) } {
                 let rc = unsafe { ww::waywallen_display_handle_writable(self.raw) };
                 self.state.failed |= rc < 0;
@@ -589,7 +657,6 @@ impl Session {
             let rc = unsafe { ww::waywallen_display_drain(self.raw) };
             self.state.failed |= rc < 0;
         }
-        self.state.scope = ptr::null();
         if self.connected && !self.state.failed {
             self.publish_socket();
         }
@@ -630,6 +697,7 @@ impl Session {
     }
 
     fn destroy(mut self, gl: &glow::Context) {
+        discard_pending(&mut self.state);
         if let Some(fd) = self.observer.take() {
             // A reactor duplicate must not extend a disconnected session.
             unsafe {
@@ -797,5 +865,34 @@ impl NativeWallpaper {
         if let Some(session) = self.session.take() {
             session.destroy(gl);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn wallpaper_socket_observation_reports_data_and_hup_but_not_idle() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let fd = std::sync::Arc::new(OwnedFd::from(reader));
+        let mut watch = SocketObservation {
+            fd: fd.clone(),
+            writable: false,
+        };
+        assert!(!watch.ready());
+        watch.writable = true;
+        assert!(watch.ready());
+        watch.writable = false;
+        writer.write_all(b"x").unwrap();
+        assert!(watch.ready());
+        let mut reader = UnixStream::from(fd.try_clone().unwrap());
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert!(!watch.ready());
+        drop(writer);
+        assert!(watch.ready());
     }
 }
