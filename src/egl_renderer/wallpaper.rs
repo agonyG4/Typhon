@@ -14,7 +14,7 @@ use std::{
     io,
     num::NonZeroU32,
     os::{
-        fd::{FromRawFd, IntoRawFd, OwnedFd},
+        fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
             fs::{FileTypeExt, MetadataExt},
@@ -55,6 +55,58 @@ fn published_visibility(output: u64) -> Option<bool> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&output)
         .copied()
+}
+
+/// The reactor observes readiness only. The display handle, callbacks and
+/// all EGL operations remain exclusively owned by the render thread.
+#[derive(Clone)]
+pub(crate) struct SocketObservation {
+    pub(crate) fd: std::sync::Arc<OwnedFd>,
+    pub(crate) writable: bool,
+}
+
+impl SocketObservation {
+    pub(crate) fn ready(&self) -> bool {
+        let mut p = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLIN | if self.writable { libc::POLLOUT } else { 0 },
+            revents: 0,
+        };
+        (unsafe { libc::poll(&mut p, 1, 0) }) > 0
+    }
+    pub(crate) fn events(&self) -> u32 {
+        (libc::EPOLLIN
+            | libc::EPOLLERR
+            | libc::EPOLLHUP
+            | libc::EPOLLRDHUP
+            | libc::EPOLLET
+            | if self.writable { libc::EPOLLOUT } else { 0 }) as u32
+    }
+}
+
+fn socket_map() -> &'static std::sync::Mutex<std::collections::HashMap<u64, SocketObservation>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, SocketObservation>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+pub(crate) fn socket_observation(output: u64) -> Option<SocketObservation> {
+    socket_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&output)
+        .cloned()
+}
+
+pub(crate) fn event_driven_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var_os("TYPHON_WALLPAPER_EVENT_DRIVEN").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn daemon_socket_available() -> bool {
+    socket_path().is_ok()
 }
 
 pub(crate) fn frame_interval_ns() -> u64 {
@@ -365,6 +417,8 @@ struct Session {
     deadline: Instant,
     metrics: (u32, u32),
     fence: NativeFenceFunctions,
+    observer: Option<std::sync::Arc<OwnedFd>>,
+    output: Option<u64>,
 }
 
 fn socket_path() -> io::Result<PathBuf> {
@@ -457,6 +511,8 @@ impl Session {
             deadline: Instant::now() + Duration::from_secs(5),
             metrics: size,
             fence,
+            observer: None,
+            output,
         })
     }
 
@@ -534,10 +590,63 @@ impl Session {
             self.state.failed |= rc < 0;
         }
         self.state.scope = ptr::null();
+        if self.connected && !self.state.failed {
+            self.publish_socket();
+        }
         self.state.changed
     }
 
+    fn publish_socket(&mut self) {
+        let Some(output) = self.output else {
+            return;
+        };
+        if !event_driven_enabled() {
+            return;
+        }
+        if self.observer.is_none() {
+            let fd = unsafe { ww::waywallen_display_get_fd(self.raw) };
+            if fd < 0 {
+                return;
+            }
+            let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup < 0 {
+                return;
+            }
+            self.observer = Some(std::sync::Arc::new(unsafe { OwnedFd::from_raw_fd(dup) }));
+        }
+        if let Some(fd) = self.observer.as_ref() {
+            let writable = unsafe { ww::waywallen_display_wants_writable(self.raw) };
+            socket_map()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    output,
+                    SocketObservation {
+                        fd: fd.clone(),
+                        writable,
+                    },
+                );
+        }
+    }
+
     fn destroy(mut self, gl: &glow::Context) {
+        if let Some(fd) = self.observer.take() {
+            // A reactor duplicate must not extend a disconnected session.
+            unsafe {
+                libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR);
+            }
+            if let Some(output) = self.output {
+                let mut map = socket_map()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map
+                    .get(&output)
+                    .is_some_and(|watch| std::sync::Arc::ptr_eq(&watch.fd, &fd))
+                {
+                    map.remove(&output);
+                }
+            }
+        }
         unsafe {
             ww::waywallen_display_shutdown(self.raw);
         }

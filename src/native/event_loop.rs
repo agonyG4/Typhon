@@ -22,6 +22,7 @@ pub enum NativeEventSource {
     ControllerMonitor,
     ControllerDevice(u32),
     DrmHotplug,
+    Wallpaper,
     Timer,
     ExplicitSyncAcquire,
     OutputRenderFence,
@@ -106,6 +107,7 @@ impl WakeReasons {
     const SYSTEM_ACTION: u32 = 1 << 21;
     const RENDER_WORKER: u32 = 1 << 22;
     const DRM_HOTPLUG: u32 = 1 << 23;
+    const WALLPAPER: u32 = 1 << 24;
 
     pub const fn drm(self) -> bool {
         self.0 & Self::DRM != 0
@@ -133,6 +135,10 @@ impl WakeReasons {
 
     pub const fn controller(self) -> bool {
         self.0 & Self::CONTROLLER != 0
+    }
+
+    pub const fn wallpaper(self) -> bool {
+        self.0 & Self::WALLPAPER != 0
     }
 
     pub const fn drm_hotplug(self) -> bool {
@@ -226,6 +232,7 @@ impl WakeReasons {
                 Self::CONTROLLER
             }
             NativeEventSource::DrmHotplug => Self::DRM_HOTPLUG,
+            NativeEventSource::Wallpaper => Self::WALLPAPER,
             NativeEventSource::Timer => Self::TIMER,
             NativeEventSource::ExplicitSyncAcquire => Self::EXPLICIT_SYNC_ACQUIRE,
             NativeEventSource::OutputRenderFence => Self::OUTPUT_RENDER_FENCE,
@@ -750,7 +757,10 @@ impl NativeEventLoop {
                 // A netlink receive-buffer overrun raises EPOLLERR. The runtime
                 // drains the socket and rescans connectors, so the overrun is
                 // a hotplug wake rather than a fatal reactor error.
-                if registration_source == NativeEventSource::DrmHotplug {
+                if matches!(
+                    registration_source,
+                    NativeEventSource::DrmHotplug | NativeEventSource::Wallpaper
+                ) {
                     reasons.insert(registration_source);
                     continue;
                 }
@@ -1370,6 +1380,30 @@ mod tests {
         assert!(wakeup.reasons.render_worker());
         assert!(!wakeup.reasons.drm());
         assert!(!wakeup.reasons.kms_commit_worker());
+    }
+
+    #[test]
+    fn wallpaper_socket_readability_and_disconnect_are_nonfatal() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let (mut receiver, mut sender) = UnixStream::pair().unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let mut event_loop = NativeEventLoop::new().unwrap();
+        let token = event_loop
+            .register_with_events(
+                receiver.as_raw_fd(),
+                NativeEventSource::Wallpaper,
+                (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLET) as u32,
+            )
+            .unwrap();
+        sender.write_all(b"x").unwrap();
+        assert!(event_loop.wait().unwrap().reasons.wallpaper());
+        let mut byte = [0];
+        receiver.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'x']);
+        drop(sender);
+        assert!(event_loop.wait().unwrap().reasons.wallpaper());
+        assert!(event_loop.unregister(token).unwrap());
     }
 
     #[test]

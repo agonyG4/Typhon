@@ -70,7 +70,7 @@ impl BusyLoopDetector {
 
 // Bit layouts mirror `WakeReasons` and `NativeContinuationReasons` in
 // src/native/event_loop.rs.
-const WAKE_REASON_NAMES: [&str; 23] = [
+const WAKE_REASON_NAMES: [&str; 25] = [
     "drm",
     "wayland_listener",
     "wayland_clients",
@@ -94,6 +94,8 @@ const WAKE_REASON_NAMES: [&str; 23] = [
     "controller",
     "system_action",
     "render_worker",
+    "drm_hotplug",
+    "wallpaper",
 ];
 const CONTINUATION_REASON_NAMES: [&str; 10] = [
     "input_backlog",

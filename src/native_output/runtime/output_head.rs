@@ -68,6 +68,8 @@ pub(crate) struct OutputHead {
     )>,
     pub(super) frame_scheduler: NativeFrameScheduler,
     pub(super) wallpaper_next_tick_ns: Option<u64>,
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) wallpaper_watch: Option<super::scene_liveness::WallpaperWatch>,
     pub(super) atomic_commit_arbiter: AtomicCommitArbiter,
     pub(super) output_transactions: OutputTransactionLedger,
     pub(super) presented_planes: crate::native_output::presentation::plane::PresentedPlaneSnapshot,

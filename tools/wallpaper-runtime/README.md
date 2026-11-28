@@ -64,5 +64,9 @@ frame observes the hidden state, the consumer reports it to Waywallen's
 auto-replay policy and skips GPU copies. The last visible draw also arms a bounded owner-thread maintenance check,
 so fullscreen direct scanout can report coverage without a scene draw. The
 daemon owns the actual auto-replay policy (configure fullscreen=pause or stop).
-Readiness-driven reactor wakeups and production resource benchmarks remain
-follow-ups. No change to the UI.
+The reactor observes the display socket with edge-triggered epoll after the
+handshake, preserving the configured FPS cap. It does not request periodic
+wallpaper repaints while the connected socket is idle. Missing daemons are
+checked at a bounded 250 ms cadence without repainting. Set
+`TYPHON_WALLPAPER_EVENT_DRIVEN=0` for the legacy periodic scheduler. Production
+resource benchmarks remain follow-ups. No change to the UI.

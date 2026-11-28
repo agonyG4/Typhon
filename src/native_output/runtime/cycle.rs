@@ -551,6 +551,7 @@ impl NativeRuntime {
             }
         }
         if work_domains.only_controller_work()
+            && !cycle.wakeup.reasons.wallpaper()
             && !cycle.wakeup.reasons.timer()
             && !self.dmabuf_gpu_release_registry.retry_due(now_ns)
         {
@@ -560,7 +561,7 @@ impl NativeRuntime {
             self.finish_slow_cycle(&cycle, render_attempted)?;
             return Ok(());
         }
-        if work_domains.only_system_action_transport_work() {
+        if work_domains.only_system_action_transport_work() && !cycle.wakeup.reasons.wallpaper() {
             self.arm_runtime_deadline()?;
             self.finish_slow_cycle(&cycle, render_attempted)?;
             return Ok(());
@@ -1121,6 +1122,8 @@ impl NativeRuntime {
             visual_scene_debt,
             cursor_temporal_work,
         ) || self.server.has_pending_resize_configure_lead()
+            || cycle.wakeup.reasons.wallpaper()
+            || (cycle.wakeup.reasons.timer() && self.head.wallpaper_next_tick_ns.is_some())
         {
             self.arm_runtime_deadline()?;
         }
@@ -1422,6 +1425,7 @@ impl NativeRuntime {
     }
 
     fn arm_shutdown_deadline(&mut self) -> NativeResult<()> {
+        self.suspend_wallpaper_watches();
         let now_ns = monotonic_now_ns()?;
         let control_timeout_deadline = self.control_server.next_deadline_ns();
         let plan = build_native_wake_plan(NativeWakePlanInputs {
@@ -1451,6 +1455,7 @@ impl NativeRuntime {
     }
 
     fn arm_suspended_deadline(&mut self) -> NativeResult<()> {
+        self.suspend_wallpaper_watches();
         let now_ns = monotonic_now_ns()?;
         let control_timeout_deadline = self.control_server.next_deadline_ns();
         let system_action_transport_deadline = self.system_action_transport.next_deadline_ns();

@@ -9,10 +9,16 @@ pub(super) const fn scene_visual_debt_has_external_wake_owner(
     page_flip_pending || atomic_commit_pending || output_render_fence_pending || render_worker_busy
 }
 
+#[cfg(feature = "wallpaper-runtime")]
+pub(super) struct WallpaperWatch {
+    token: ReactorToken,
+    observation: crate::egl_renderer::wallpaper::SocketObservation,
+}
+
 impl NativeRuntime {
-    /// A bounded compatibility tick drives the renderer when no Wayland
-    /// clients commit. Fullscreen dominance disarms it; normal scene work
-    /// will restart it when the desktop becomes visible again.
+    /// The FPS cap and connection bootstrap cadence. Fullscreen dominance
+    /// disarms the wallpaper source; the reactor observes socket readiness
+    /// once connected, without continuous idle repaints.
     fn wallpaper_tick_interval(&self) -> Option<u64> {
         #[cfg(feature = "wallpaper-runtime")]
         if crate::egl_renderer::wallpaper::runtime_enabled() {
@@ -34,20 +40,139 @@ impl NativeRuntime {
         None
     }
 
+    #[cfg(feature = "wallpaper-runtime")]
+    fn sync_wallpaper_watch(&mut self, visible: bool) -> bool {
+        use crate::egl_renderer::wallpaper;
+        use std::os::fd::AsRawFd;
+        let next = (visible && wallpaper::event_driven_enabled())
+            .then(|| wallpaper::socket_observation(self.head.output_id.get()))
+            .flatten();
+        if let (Some(watch), Some(next)) = (&mut self.head.wallpaper_watch, next.as_ref()) {
+            if std::sync::Arc::ptr_eq(&watch.observation.fd, &next.fd) {
+                if watch.observation.writable == next.writable {
+                    return true;
+                }
+                if self
+                    .event_loop
+                    .modify(watch.token, next.events())
+                    .unwrap_or(false)
+                {
+                    watch.observation = next.clone();
+                    return true;
+                }
+            }
+        }
+        if let Some(old) = self.head.wallpaper_watch.take() {
+            if let Err(error) = self.event_loop.unregister(old.token) {
+                eprintln!("wallpaper reactor unregister: {error}");
+            }
+        }
+        let Some(next) = next else {
+            return false;
+        };
+        match self.event_loop.register_with_events(
+            next.fd.as_raw_fd(),
+            NativeEventSource::Wallpaper,
+            next.events(),
+        ) {
+            Ok(token) => {
+                self.head.wallpaper_watch = Some(WallpaperWatch {
+                    token,
+                    observation: next,
+                });
+                true
+            }
+            Err(error) => {
+                eprintln!("wallpaper reactor register: {error}");
+                false
+            }
+        }
+    }
+
     pub(super) fn service_wallpaper_tick(&mut self, now_ns: u64) -> bool {
-        let Some(interval) = self.wallpaper_tick_interval() else {
+        let interval = self.wallpaper_tick_interval();
+        #[cfg(feature = "wallpaper-runtime")]
+        let event_driven = self.sync_wallpaper_watch(interval.is_some());
+        let Some(interval) = interval else {
             self.head.wallpaper_next_tick_ns = None;
             return false;
         };
+        #[cfg(feature = "wallpaper-runtime")]
+        if event_driven
+            && self
+                .head
+                .wallpaper_watch
+                .as_ref()
+                .is_some_and(|w| !w.observation.ready())
+        {
+            return false;
+        }
         if self
             .head
             .wallpaper_next_tick_ns
             .is_none_or(|next| next <= now_ns)
         {
+            #[cfg(feature = "wallpaper-runtime")]
+            if !event_driven
+                && crate::egl_renderer::wallpaper::event_driven_enabled()
+                && !crate::egl_renderer::wallpaper::daemon_socket_available()
+            {
+                self.head.wallpaper_next_tick_ns = Some(now_ns.saturating_add(250_000_000));
+                return false;
+            }
             self.head.wallpaper_next_tick_ns = Some(now_ns.saturating_add(interval));
             true
         } else {
             false
+        }
+    }
+
+    fn wallpaper_wake_deadline(&mut self, now_ns: u64) -> Option<u64> {
+        let interval = self.wallpaper_tick_interval();
+        #[cfg(feature = "wallpaper-runtime")]
+        let event_driven = self.sync_wallpaper_watch(interval.is_some());
+        let Some(interval) = interval else {
+            self.head.wallpaper_next_tick_ns = None;
+            return None;
+        };
+        #[cfg(feature = "wallpaper-runtime")]
+        if event_driven
+            && self
+                .head
+                .wallpaper_watch
+                .as_ref()
+                .is_some_and(|w| !w.observation.ready())
+        {
+            // Edge-triggered readiness will wake the reactor for the next
+            // message. No timer or repaint while the producer is idle.
+            return None;
+        }
+        let next = *self
+            .head
+            .wallpaper_next_tick_ns
+            .get_or_insert(now_ns.saturating_add(interval));
+        Some(next.max(now_ns.saturating_add(1_000_000)))
+    }
+
+    pub(super) fn suspend_wallpaper_watches(&mut self) {
+        #[cfg(feature = "wallpaper-runtime")]
+        {
+            if !crate::egl_renderer::wallpaper::runtime_enabled() {
+                return;
+            }
+            crate::egl_renderer::wallpaper::publish_visibility(self.head.output_id.get(), false);
+            self.sync_wallpaper_watch(false);
+            self.head.wallpaper_next_tick_ns = None;
+            for index in 0..self.parked_head_count() {
+                self.with_parked_head(index, |runtime| {
+                    crate::egl_renderer::wallpaper::publish_visibility(
+                        runtime.head.output_id.get(),
+                        false,
+                    );
+                    runtime.sync_wallpaper_watch(false);
+                    runtime.head.wallpaper_next_tick_ns = None;
+                });
+            }
         }
     }
 
@@ -157,15 +282,7 @@ impl NativeRuntime {
             && scheduler_wake_requirement.is_none()
             && !scene_visual_debt_has_external_wake_owner
             && secondary_hold_deadline_ns.is_none();
-        let wallpaper_deadline_ns = self.wallpaper_tick_interval().map(|interval| {
-            *self
-                .head
-                .wallpaper_next_tick_ns
-                .get_or_insert(now_ns.saturating_add(interval))
-        });
-        if wallpaper_deadline_ns.is_none() {
-            self.head.wallpaper_next_tick_ns = None;
-        }
+        let wallpaper_deadline_ns = self.wallpaper_wake_deadline(now_ns);
         let plan = build_native_wake_plan(NativeWakePlanInputs {
             now_ns,
             primary_deadline: None,
