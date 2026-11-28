@@ -41,6 +41,10 @@ pub(super) struct NativeRenderTelemetry {
     draw_command_surface_cache_misses: u64,
     draw_command_surface_cache_bypasses: u64,
     draw_command_surface_cache_suspended: u64,
+    blur_dependency_cache_hits: u64,
+    blur_dependency_cache_misses: u64,
+    blur_dependency_cache_bypasses: u64,
+    blur_dependency_cache_admissions: u64,
     full_repaint_reasons: [u64; RENDER_REPAINT_REASON_COUNT],
     gpu_residency: crate::gpu_residency::GpuResidencyRendererSummary,
     pub(super) resource_efficiency: ResourceEfficiencyMetrics,
@@ -67,6 +71,10 @@ pub(super) struct NativeRenderTelemetrySnapshot {
     pub(super) draw_command_surface_cache_misses: u64,
     pub(super) draw_command_surface_cache_bypasses: u64,
     pub(super) draw_command_surface_cache_suspended: u64,
+    pub(super) blur_dependency_cache_hits: u64,
+    pub(super) blur_dependency_cache_misses: u64,
+    pub(super) blur_dependency_cache_bypasses: u64,
+    pub(super) blur_dependency_cache_admissions: u64,
     pub(super) full_repaint_reasons: [u64; RENDER_REPAINT_REASON_COUNT],
 }
 
@@ -125,6 +133,18 @@ impl NativeRenderTelemetry {
     }
 
     fn record_region_planning(&mut self, stats: &GlesSceneFrameStats) {
+        self.blur_dependency_cache_hits = self
+            .blur_dependency_cache_hits
+            .saturating_add(stats.blur_dependency_cache_hits as u64);
+        self.blur_dependency_cache_misses = self
+            .blur_dependency_cache_misses
+            .saturating_add(stats.blur_dependency_cache_misses as u64);
+        self.blur_dependency_cache_bypasses = self
+            .blur_dependency_cache_bypasses
+            .saturating_add(stats.blur_dependency_cache_bypasses as u64);
+        self.blur_dependency_cache_admissions = self
+            .blur_dependency_cache_admissions
+            .saturating_add(stats.blur_dependency_cache_admissions as u64);
         self.draw_command_surface_cache_hits = self
             .draw_command_surface_cache_hits
             .saturating_add(stats.draw_command_surface_cache_hits as u64);
@@ -219,6 +239,10 @@ impl NativeRenderTelemetry {
             draw_command_surface_cache_misses: self.draw_command_surface_cache_misses,
             draw_command_surface_cache_bypasses: self.draw_command_surface_cache_bypasses,
             draw_command_surface_cache_suspended: self.draw_command_surface_cache_suspended,
+            blur_dependency_cache_hits: self.blur_dependency_cache_hits,
+            blur_dependency_cache_misses: self.blur_dependency_cache_misses,
+            blur_dependency_cache_bypasses: self.blur_dependency_cache_bypasses,
+            blur_dependency_cache_admissions: self.blur_dependency_cache_admissions,
             full_repaint_reasons: self.full_repaint_reasons,
         }
     }
@@ -270,6 +294,10 @@ impl NativeRenderTelemetry {
             draw_command_surface_cache_misses: snapshot.draw_command_surface_cache_misses,
             draw_command_surface_cache_bypasses: snapshot.draw_command_surface_cache_bypasses,
             draw_command_surface_cache_suspended: snapshot.draw_command_surface_cache_suspended,
+            blur_dependency_cache_hits: snapshot.blur_dependency_cache_hits,
+            blur_dependency_cache_misses: snapshot.blur_dependency_cache_misses,
+            blur_dependency_cache_bypasses: snapshot.blur_dependency_cache_bypasses,
+            blur_dependency_cache_admissions: snapshot.blur_dependency_cache_admissions,
             full_repaint_reasons,
         }
     }
@@ -1809,6 +1837,16 @@ mod tests {
         assert_eq!(snapshot.draw_command_surface_cache_misses, 1);
         assert_eq!(snapshot.draw_command_surface_cache_bypasses, 2);
         assert_eq!(snapshot.draw_command_surface_cache_suspended, 3);
+        stats.blur_dependency_cache_hits = 9;
+        stats.blur_dependency_cache_misses = 3;
+        stats.blur_dependency_cache_bypasses = 2;
+        stats.blur_dependency_cache_admissions = 1;
+        telemetry.record_region_planning(&stats);
+        let snapshot = telemetry.control_snapshot();
+        assert_eq!(snapshot.blur_dependency_cache_hits, 9);
+        assert_eq!(snapshot.blur_dependency_cache_misses, 3);
+        assert_eq!(snapshot.blur_dependency_cache_bypasses, 2);
+        assert_eq!(snapshot.blur_dependency_cache_admissions, 1);
 
         stats.base_region_spatial_queries = 1;
         stats.base_region_spatial_index_builds = 2;

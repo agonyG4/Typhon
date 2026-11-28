@@ -158,10 +158,16 @@ path. Low hit rates suspend population with adaptive 4/8/16-rebuild backoff. Dis
 bypassed surfaces and surfaces drawn during adaptive suspension.
 Graph compilation reuses the static capture and output influence regions of
 fragmented effects (at least eight rectangles), independently of current
-source damage. A 16-slot, thread-local exact-key cache matches instance,
-footprint, output bounds and full ordered visible region; it retains no GPU
-resources or frame damage. Simple regions use the original path. Disable
-with `TYPHON_BLUR_DEPENDENCY_CACHE=0`.
+source damage. A 16-entry, fully associative thread-local LRU matches instance,
+footprint, output bounds and full ordered visible region. Admission requires a
+repeated sampled geometry hint; actual reuse always checks exact geometry.
+Distinct output bounds can retain independent entries. The graph path avoids
+cloning its unused source-query region. No GPU resources or frame damage are
+retained. Simple regions use the original path. Disable with
+`TYPHON_BLUR_DEPENDENCY_CACHE=0`. Performance snapshots expose
+`blurDependencyCacheHits`, `blurDependencyCacheMisses`,
+`blurDependencyCacheBypasses`, and `blurDependencyCacheAdmissions`. Counters
+measure actual graph compilation work, not whole-graph memo hits.
 
 
 ## Shared window blur

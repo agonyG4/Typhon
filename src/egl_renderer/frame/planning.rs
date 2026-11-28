@@ -858,6 +858,7 @@ impl FramePipeline<'_> {
             "begin",
             telemetry::effect_trace_summary(self.scene, request.effects, None, None, None),
         );
+        let _ = oblivion_one::effects::take_effect_dependency_cache_stats();
         let (
             execution_plan,
             exact_execution_plan,
@@ -1031,6 +1032,11 @@ impl FramePipeline<'_> {
                 }
             }
         };
+        let dependency_stats = oblivion_one::effects::take_effect_dependency_cache_stats();
+        self.scene.frame_stats.blur_dependency_cache_hits = dependency_stats.hits;
+        self.scene.frame_stats.blur_dependency_cache_misses = dependency_stats.misses;
+        self.scene.frame_stats.blur_dependency_cache_bypasses = dependency_stats.bypasses;
+        self.scene.frame_stats.blur_dependency_cache_admissions = dependency_stats.admissions;
         if matches!(execution_plan.as_ref(), FrameExecutionPlan::LegacyScene) {
             self.effects
                 .effect_resources

@@ -840,22 +840,48 @@ impl EffectDependencyGeometry {
 const DEPENDENCY_CACHE_SLOTS: usize = 16;
 const MIN_DEPENDENCY_CACHE_RECTS: usize = 8;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EffectDependencyCacheStats {
+    pub hits: usize,
+    pub misses: usize,
+    pub bypasses: usize,
+    pub admissions: usize,
+}
+
 struct DependencyCacheEntry {
     instance_id: u64,
     footprint: EffectFootprint,
     output_bounds: EffectRect,
     visible_region: EffectRegion,
     geometry: EffectDependencyGeometry,
+    last_used: u64,
+}
+
+// A cheap admission hint, not a correctness key. Actual reuse always
+// compares the entire ordered region and all geometry inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DependencyAdmissionHint {
+    instance_id: u64,
+    footprint: EffectFootprint,
+    output_bounds: EffectRect,
+    rect_count: usize,
+    samples: [Option<EffectRect>; 3],
 }
 
 struct EffectDependencyCache {
     entries: [Option<DependencyCacheEntry>; DEPENDENCY_CACHE_SLOTS],
+    hints: [Option<(DependencyAdmissionHint, u64)>; DEPENDENCY_CACHE_SLOTS],
+    clock: u64,
+    stats: EffectDependencyCacheStats,
 }
 
 impl Default for EffectDependencyCache {
     fn default() -> Self {
         Self {
             entries: std::array::from_fn(|_| None),
+            hints: [None; DEPENDENCY_CACHE_SLOTS],
+            clock: 0,
+            stats: EffectDependencyCacheStats::default(),
         }
     }
 }
@@ -868,19 +894,75 @@ impl EffectDependencyCache {
         visible_region: &EffectRegion,
         output_bounds: EffectRect,
     ) -> (EffectDependencyGeometry, bool) {
-        let slot = (instance_id.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize;
-        let entry = &mut self.entries[slot];
-        if let Some(entry) = entry.as_ref().filter(|e| {
-            e.instance_id == instance_id
-                && e.footprint == footprint
-                && e.output_bounds == output_bounds
-                && e.visible_region == *visible_region
-        }) {
-            return (entry.geometry.clone(), true);
+        self.clock = self.clock.saturating_add(1);
+        let now = self.clock;
+        // Fully associative bounded LRU: 16 metadata comparisons avoid
+        // adversarial slot collisions and preserve independent output keys.
+        for entry in self.entries.iter_mut().flatten() {
+            if entry.instance_id == instance_id
+                && entry.footprint == footprint
+                && entry.output_bounds == output_bounds
+                && entry.visible_region == *visible_region
+            {
+                entry.last_used = now;
+                self.stats.hits += 1;
+                return (entry.geometry.clone(), true);
+            }
         }
+        self.stats.misses += 1;
         let geometry = EffectDependencyGeometry::new(footprint, visible_region, output_bounds);
-        // Recycle bounded arenas on a miss instead of reallocating the
-        // three retained regions on every animated geometry change.
+        let rects = visible_region.rects();
+        let hint = DependencyAdmissionHint {
+            instance_id,
+            footprint,
+            output_bounds,
+            rect_count: rects.len(),
+            samples: [
+                rects.first().copied(),
+                rects.get(rects.len() / 2).copied(),
+                rects.last().copied(),
+            ],
+        };
+        let existing = self.hints.iter().position(|entry| {
+            entry.is_some_and(|(h, _)| {
+                h.instance_id == instance_id && h.output_bounds == output_bounds
+            })
+        });
+        let admit = existing.is_some_and(|i| self.hints[i].is_some_and(|(h, _)| h == hint));
+        let hint_slot = existing
+            .or_else(|| self.hints.iter().position(Option::is_none))
+            .unwrap_or_else(|| {
+                self.hints
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, h)| h.map_or(0, |(_, age)| age))
+                    .unwrap()
+                    .0
+            });
+        self.hints[hint_slot] = Some((hint, now));
+        if !admit {
+            return (geometry, false);
+        }
+        // Prefer replacing a stale geometry for this same output/instance,
+        // then an empty slot, then the least recently used entry.
+        let slot = self
+            .entries
+            .iter()
+            .position(|e| {
+                e.as_ref().is_some_and(|e| {
+                    e.instance_id == instance_id && e.output_bounds == output_bounds
+                })
+            })
+            .or_else(|| self.entries.iter().position(Option::is_none))
+            .unwrap_or_else(|| {
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.as_ref().map_or(0, |e| e.last_used))
+                    .unwrap()
+                    .0
+            });
+        let entry = &mut self.entries[slot];
         let copy_region = |dst: &mut EffectRegion, src: &EffectRegion| {
             dst.rects.clear();
             dst.rects.extend_from_slice(src.rects());
@@ -890,6 +972,7 @@ impl EffectDependencyCache {
             entry.instance_id = instance_id;
             entry.footprint = footprint;
             entry.output_bounds = output_bounds;
+            entry.last_used = now;
             copy_region(&mut entry.visible_region, visible_region);
             copy_region(&mut entry.geometry.capture_region, &geometry.capture_region);
             copy_region(
@@ -897,7 +980,6 @@ impl EffectDependencyCache {
                 &geometry.influence_region,
             );
         } else {
-            // Never retain oversized capacity borrowed from another subsystem.
             let mut key_region = EffectRegion::empty();
             copy_region(&mut key_region, visible_region);
             *entry = Some(DependencyCacheEntry {
@@ -906,14 +988,22 @@ impl EffectDependencyCache {
                 output_bounds,
                 visible_region: key_region,
                 geometry: geometry.clone(),
+                last_used: now,
             });
         }
+        self.stats.admissions += 1;
         (geometry, false)
     }
 }
 
 thread_local! {
     static EFFECT_DEPENDENCY_CACHE:std::cell::RefCell<EffectDependencyCache>=std::cell::RefCell::new(EffectDependencyCache::default());
+}
+
+/// Counters are thread-local and drained around the synchronous graph compile
+/// call, so graph memo hits and other outputs do not replay earlier work.
+pub fn take_effect_dependency_cache_stats() -> EffectDependencyCacheStats {
+    EFFECT_DEPENDENCY_CACHE.with(|cache| std::mem::take(&mut cache.borrow_mut().stats))
 }
 
 fn dependency_cache_enabled() -> bool {
@@ -930,18 +1020,21 @@ pub(crate) fn plan_cached_effect_damage(
     visible_region: &EffectRegion,
     source_damage: &EffectRegion,
     output_bounds: EffectRect,
-) -> EffectDamagePlan {
-    // Native damage is already coarsened; simple regions are cheaper to
-    // expand directly than to retain in a cache.
-    if visible_region.rects().len() < MIN_DEPENDENCY_CACHE_RECTS || !dependency_cache_enabled() {
-        return plan_effect_damage(footprint, visible_region, source_damage, output_bounds);
-    }
-    let (geometry, _hit) = EFFECT_DEPENDENCY_CACHE.with(|cache| {
-        cache
-            .borrow_mut()
-            .geometry(instance_id, footprint, visible_region, output_bounds)
-    });
-    plan_effect_damage_with_geometry(footprint, source_damage, output_bounds, geometry)
+) -> GraphEffectDamagePlan {
+    let geometry = if visible_region.rects().len() < MIN_DEPENDENCY_CACHE_RECTS
+        || !dependency_cache_enabled()
+    {
+        EFFECT_DEPENDENCY_CACHE.with(|cache| cache.borrow_mut().stats.bypasses += 1);
+        EffectDependencyGeometry::new(footprint, visible_region, output_bounds)
+    } else {
+        EFFECT_DEPENDENCY_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .geometry(instance_id, footprint, visible_region, output_bounds)
+                .0
+        })
+    };
+    graph_damage_with_geometry(footprint, source_damage, output_bounds, geometry)
 }
 
 pub fn plan_effect_damage(
@@ -960,6 +1053,31 @@ fn plan_effect_damage_with_geometry(
     output_bounds: EffectRect,
     geometry: EffectDependencyGeometry,
 ) -> EffectDamagePlan {
+    let plan = graph_damage_with_geometry(footprint, source_damage, output_bounds, geometry);
+    EffectDamagePlan {
+        output_damage: plan.output_damage,
+        source_query_region: plan.capture_region.clone(),
+        dependency_region: plan.dependency_region,
+        capture_region: plan.capture_region,
+        output_clip_fallback: plan.output_clip_fallback,
+    }
+}
+
+// The graph compiler never consumes source_query_region, so avoid cloning
+// the capture geometry a third time just to discard it.
+pub(crate) struct GraphEffectDamagePlan {
+    pub(crate) output_damage: EffectRegion,
+    pub(crate) dependency_region: EffectRegion,
+    pub(crate) capture_region: EffectRegion,
+    pub(crate) output_clip_fallback: Option<EffectRegionClipFallback>,
+}
+
+fn graph_damage_with_geometry(
+    footprint: EffectFootprint,
+    source_damage: &EffectRegion,
+    output_bounds: EffectRect,
+    geometry: EffectDependencyGeometry,
+) -> GraphEffectDamagePlan {
     let EffectDependencyGeometry {
         capture_region,
         influence_region: output_influence_region,
@@ -979,9 +1097,8 @@ fn plan_effect_damage_with_geometry(
                 clip_rect_count: output_damage_result.clip_rect_count,
             });
     let output_damage = output_damage_result.region;
-    EffectDamagePlan {
+    GraphEffectDamagePlan {
         output_damage,
-        source_query_region: capture_region.clone(),
         dependency_region: output_influence_region,
         capture_region,
         output_clip_fallback,
@@ -1201,6 +1318,7 @@ mod tests {
         let a = EffectFootprint::symmetric(3);
         let b = EffectFootprint::symmetric(8);
         assert!(!cache.geometry(1, a, &visible, bounds).1);
+        assert!(!cache.geometry(1, a, &visible, bounds).1);
         assert!(cache.geometry(1, a, &visible, bounds).1);
         assert!(!cache.geometry(1, b, &visible, bounds).1);
         let other = (2..1000)
@@ -1210,7 +1328,95 @@ mod tests {
             })
             .unwrap();
         assert!(!cache.geometry(other, b, &visible, bounds).1);
+        assert!(!cache.geometry(other, b, &visible, bounds).1);
         assert!(!cache.geometry(1, b, &visible, bounds).1);
+        assert!(cache.geometry(other, b, &visible, bounds).1);
+        assert!(cache.geometry(1, b, &visible, bounds).1);
+    }
+
+    #[test]
+    fn dependency_cache_preserves_colliding_ids_and_independent_outputs() {
+        let mut cache = EffectDependencyCache::default();
+        let first = EffectRect::new(0, 0, 1920, 1080).unwrap();
+        let second = EffectRect::new(0, 0, 1280, 720).unwrap();
+        let footprint = EffectFootprint::symmetric(24);
+        let mut region = EffectRegion::empty();
+        for i in 0..32 {
+            region.push(EffectRect::new(10, 10 + i * 4, 200, 4).unwrap());
+        }
+        let slot = |id: u64| id.wrapping_mul(0x9e3779b97f4a7c15) >> 60;
+        let ids = (1..1000)
+            .filter(|id| slot(*id) == slot(1))
+            .take(8)
+            .collect::<Vec<_>>();
+        for round in 0..6 {
+            for bounds in [first, second] {
+                for &id in &ids {
+                    let (geometry, hit) = cache.geometry(id, footprint, &region, bounds);
+                    assert_eq!(
+                        geometry,
+                        EffectDependencyGeometry::new(footprint, &region, bounds)
+                    );
+                    assert_eq!(hit, round >= 2);
+                }
+            }
+        }
+        assert_eq!(cache.stats.hits, 64);
+        assert_eq!(cache.stats.misses, 32);
+        assert_eq!(cache.stats.admissions, 16);
+    }
+
+    #[test]
+    fn dependency_admission_ignores_continuous_churn_and_recovers() {
+        let mut cache = EffectDependencyCache::default();
+        let bounds = EffectRect::new(0, 0, 1920, 1080).unwrap();
+        let fp = EffectFootprint::symmetric(24);
+        let mut visible = EffectRegion::empty();
+        for frame in 0..64 {
+            visible = EffectRegion::empty();
+            for row in 0..32 {
+                visible.push(EffectRect::new(frame, 100 + row * 4, 200, 4).unwrap());
+            }
+            assert!(!cache.geometry(1, fp, &visible, bounds).1);
+        }
+        assert_eq!(cache.stats.admissions, 0);
+        assert!(!cache.geometry(1, fp, &visible, bounds).1);
+        assert!(cache.geometry(1, fp, &visible, bounds).1);
+        assert_eq!(cache.stats.admissions, 1);
+        assert_eq!(cache.stats.hits, 1);
+    }
+
+    #[test]
+    fn graph_dependency_plan_preserves_output_and_clip_fallback() {
+        let bounds = EffectRect::new(0, 0, 1920, 1080).unwrap();
+        let fp = EffectFootprint::symmetric(24);
+        let mut visible = EffectRegion::empty();
+        for row in 0..64 {
+            visible.push(EffectRect::new(100, 100 + row * 4, 300, 3).unwrap());
+        }
+        let _ = take_effect_dependency_cache_stats();
+        for frame in 0..16 {
+            let source =
+                EffectRegion::from_rect(EffectRect::new(frame * 20, 50, 180, 400).unwrap());
+            let reference = plan_effect_damage(fp, &visible, &source, bounds);
+            let actual = plan_cached_effect_damage(9101, fp, &visible, &source, bounds);
+            assert_eq!(actual.output_damage, reference.output_damage);
+            assert_eq!(actual.dependency_region, reference.dependency_region);
+            assert_eq!(actual.capture_region, reference.capture_region);
+            assert_eq!(actual.output_clip_fallback, reference.output_clip_fallback);
+        }
+        let stats = take_effect_dependency_cache_stats();
+        if dependency_cache_enabled() {
+            assert_eq!(stats.hits, 14);
+            assert_eq!(stats.misses, 2);
+            assert_eq!(stats.admissions, 1);
+        } else {
+            assert_eq!(stats.bypasses, 16);
+        }
+        assert_eq!(
+            take_effect_dependency_cache_stats(),
+            EffectDependencyCacheStats::default()
+        );
     }
 
     #[test]

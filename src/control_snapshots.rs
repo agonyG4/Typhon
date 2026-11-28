@@ -791,6 +791,14 @@ pub struct RepaintPerformanceSnapshot {
     pub draw_command_surface_cache_bypasses: u64,
     #[serde(default)]
     pub draw_command_surface_cache_suspended: u64,
+    #[serde(default)]
+    pub blur_dependency_cache_hits: u64,
+    #[serde(default)]
+    pub blur_dependency_cache_misses: u64,
+    #[serde(default)]
+    pub blur_dependency_cache_bypasses: u64,
+    #[serde(default)]
+    pub blur_dependency_cache_admissions: u64,
     pub full_repaint_reasons: std::collections::BTreeMap<String, u64>,
 }
 
