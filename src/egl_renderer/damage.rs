@@ -18,7 +18,13 @@ use super::effects::{EffectDebugKawaseMode, effect_debug_config};
 
 pub(crate) const MAX_PARTIAL_REPAINT_RECTS: usize = 8;
 pub(crate) const MAX_DAMAGE_HISTORY_FRAMES: usize = 8;
-const MAX_EXPLICIT_OUTPUT_BUFFER_AGE: u32 = 3;
+// Age 1 is the last presented buffer; age N needs N-1 confirmed
+// presentation transitions. The journal, not the swapchain slot count,
+// determines the largest repairable age.
+const MAX_REPAIRABLE_BUFFER_AGE: u32 = MAX_DAMAGE_HISTORY_FRAMES as u32 + 1;
+// Bound the raw input to quadratic region coalescing, independently of the
+// journal length. A full repaint is preferable to unbounded planner latency.
+const MAX_HISTORY_REPAIR_INPUT_RECTS: usize = 256;
 // A maximized window's content is ~80% of the output; scrolling it must stay
 // partial so shell bars, wallpaper and their blurs are not redrawn every frame.
 const MAX_PARTIAL_REPAINT_PERCENT: u64 = 90;
@@ -862,8 +868,10 @@ pub(crate) enum FullRepaintReason {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum PartialRepaintComplexityPolicy {
     Legacy,
-    #[default]
     StructuredExperimental,
+    ClusteredExperimental,
+    #[default]
+    AdaptiveExperimental,
 }
 
 impl PartialRepaintComplexityPolicy {
@@ -871,6 +879,8 @@ impl PartialRepaintComplexityPolicy {
         match self {
             Self::Legacy => "legacy",
             Self::StructuredExperimental => "structured-experimental",
+            Self::ClusteredExperimental => "clustered-experimental",
+            Self::AdaptiveExperimental => "adaptive-experimental",
         }
     }
 }
@@ -882,6 +892,10 @@ pub(crate) enum PartialRepaintComplexityAction {
     LegacyFull,
     StructuredBoundingBox,
     StructuredManyRectangles,
+    ClusteredRectangles,
+    AdaptiveBoundingBox,
+    AdaptiveOriginal,
+    AdaptiveCostFull,
     StructuredAreaFull,
     StructuredSafetyFull,
 }
@@ -893,6 +907,10 @@ impl PartialRepaintComplexityAction {
             Self::LegacyFull => "legacy_full",
             Self::StructuredBoundingBox => "structured_bbox",
             Self::StructuredManyRectangles => "structured_many_rects",
+            Self::ClusteredRectangles => "clustered_rects",
+            Self::AdaptiveBoundingBox => "adaptive_bbox",
+            Self::AdaptiveOriginal => "adaptive_original",
+            Self::AdaptiveCostFull => "adaptive_cost_full",
             Self::StructuredAreaFull => "structured_area_full",
             Self::StructuredSafetyFull => "structured_safety_full",
         }
@@ -1174,9 +1192,12 @@ pub(crate) struct PartialRepaintPlanner {
     force_full: bool,
     partial_enabled: bool,
     complexity_policy: PartialRepaintComplexityPolicy,
+    cost_profile: RepaintCostProfile,
+    learned_scissor_cost: Option<u64>,
+    cost_command_bounds: Vec<OutputRect>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum PartialRepaintCandidateDecision {
     KeepOriginal {
         action: PartialRepaintComplexityAction,
@@ -1184,6 +1205,9 @@ enum PartialRepaintCandidateDecision {
     UseBoundingBox {
         bbox: OutputRect,
         action: PartialRepaintComplexityAction,
+    },
+    UseClusters {
+        rects: Vec<OutputRect>,
     },
     Full {
         reason: FullRepaintReason,
@@ -1196,6 +1220,42 @@ fn decide_partial_repaint_candidate(
     output_size: (u32, u32),
     policy: PartialRepaintComplexityPolicy,
 ) -> PartialRepaintCandidateDecision {
+    if policy == PartialRepaintComplexityPolicy::AdaptiveExperimental {
+        return decide_adaptive_repaint(
+            repair_damage,
+            output_size,
+            RepaintCostProfile::Effects,
+            None,
+            &[],
+        );
+    }
+    if policy == PartialRepaintComplexityPolicy::ClusteredExperimental {
+        let baseline = decide_partial_repaint_candidate(
+            repair_damage,
+            output_size,
+            PartialRepaintComplexityPolicy::StructuredExperimental,
+        );
+        if let OutputDamage::Rects(rects) = repair_damage
+            && matches!(
+                &baseline,
+                PartialRepaintCandidateDecision::KeepOriginal { .. }
+                    | PartialRepaintCandidateDecision::UseBoundingBox { .. }
+            )
+        {
+            let baseline_cost = match &baseline {
+                PartialRepaintCandidateDecision::UseBoundingBox { bbox, .. } => {
+                    bbox.pixels().saturating_add(CLUSTER_SCISSOR_PIXEL_COST)
+                }
+                _ => cluster_estimated_cost(rects),
+            };
+            if let Some(clusters) = cluster_repair_rects(rects, output_size)
+                && cluster_estimated_cost(&clusters) < baseline_cost
+            {
+                return PartialRepaintCandidateDecision::UseClusters { rects: clusters };
+            }
+        }
+        return baseline;
+    }
     if policy == PartialRepaintComplexityPolicy::Legacy {
         // Preserve the existing fallback order exactly. In particular, an
         // over-complex candidate wins over unavailable pixel arithmetic.
@@ -1322,6 +1382,292 @@ fn decide_partial_repaint_candidate(
     }
 }
 
+// Conservative experimental cost proxy, NOT a measured GPU time. Bound the
+// search and never introduce overlapping repair rectangles or a full repaint.
+const CLUSTER_SCISSOR_PIXEL_COST: u64 = 4096;
+const MAX_CLUSTER_INPUT_RECTS: usize = 32;
+
+fn cluster_estimated_cost(rects: &[OutputRect]) -> u64 {
+    estimate_repaint_cost(rects, CLUSTER_SCISSOR_PIXEL_COST)
+}
+
+fn estimate_repaint_cost(rects: &[OutputRect], scissor_cost: u64) -> u64 {
+    rects.iter().fold(0u64, |cost, rect| {
+        cost.saturating_add(rect.pixels())
+            .saturating_add(scissor_cost)
+    })
+}
+
+fn cluster_intersects(a: OutputRect, b: OutputRect) -> bool {
+    i64::from(a.x) < b.right()
+        && i64::from(b.x) < a.right()
+        && i64::from(a.y) < b.bottom()
+        && i64::from(b.y) < a.bottom()
+}
+
+fn cluster_repair_rects(rects: &[OutputRect], output_size: (u32, u32)) -> Option<Vec<OutputRect>> {
+    cluster_repair_rects_with_cost(
+        rects,
+        output_size,
+        CLUSTER_SCISSOR_PIXEL_COST,
+        25,
+        MAX_PARTIAL_REPAINT_RECTS + 1,
+    )
+}
+
+fn cluster_repair_rects_with_cost(
+    rects: &[OutputRect],
+    output_size: (u32, u32),
+    scissor_cost: u64,
+    extra_percent: u64,
+    min_rects: usize,
+) -> Option<Vec<OutputRect>> {
+    if rects.len() < min_rects || rects.len() > MAX_CLUSTER_INPUT_RECTS {
+        return None;
+    }
+    let original_pixels = rects
+        .iter()
+        .try_fold(0u64, |sum, r| sum.checked_add(r.pixels()))?;
+    let output_pixels = output_pixel_count(output_size)?;
+    let mut result = rects.to_vec();
+    let mut added_pixels = 0u64;
+    // Grow one cluster at a time rather than rescanning every pair after
+    // each merge. Input order is stable and each merge preserves coverage.
+    let mut i = 0;
+    while i + 1 < result.len() {
+        let mut best = None;
+        for j in i + 1..result.len() {
+            let a = result[i];
+            let b = result[j];
+            if cluster_intersects(a, b) {
+                continue;
+            }
+            let Some(bbox) = a.union(b) else { continue };
+            let extra = bbox
+                .pixels()
+                .saturating_sub(a.pixels().saturating_add(b.pixels()));
+            if extra >= scissor_cost
+                || added_pixels.saturating_add(extra)
+                    > original_pixels.saturating_mul(extra_percent) / 100
+                || best.as_ref().is_some_and(|(cost, _, _)| extra >= *cost)
+                || result
+                    .iter()
+                    .enumerate()
+                    .any(|(k, r)| k != i && k != j && cluster_intersects(bbox, *r))
+            {
+                continue;
+            }
+            best = Some((extra, j, bbox));
+        }
+        if let Some((extra, j, bbox)) = best {
+            result[i] = bbox;
+            result.remove(j);
+            added_pixels += extra;
+        } else {
+            i += 1;
+        }
+    }
+    if result.len() == rects.len()
+        || partial_repaint_area_threshold_reached(
+            original_pixels.saturating_add(added_pixels),
+            output_pixels,
+        )
+    {
+        return None;
+    }
+    Some(result)
+}
+
+// Offline calibration on RTX 3060 Ti (GLES, 1080p): one region versus
+// sixteen at equal area and single-region area sweeps. These are conservative
+// pixel-equivalent weights, not a live GPU predictor. Effects are expensive
+// and may expand damage, so use a tighter extra-area budget for those scenes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum RepaintCostProfile {
+    Simple,
+    #[default]
+    Effects,
+}
+
+impl RepaintCostProfile {
+    const fn scissor_cost(self) -> u64 {
+        match self {
+            Self::Simple => 16_384,
+            Self::Effects => 4_096,
+        }
+    }
+    const fn extra_percent(self) -> u64 {
+        match self {
+            Self::Simple => 25,
+            Self::Effects => 10,
+        }
+    }
+}
+
+fn decide_adaptive_repaint(
+    damage: &OutputDamage,
+    size: (u32, u32),
+    profile: RepaintCostProfile,
+    learned_scissor_cost: Option<u64>,
+    command_bounds: &[OutputRect],
+) -> PartialRepaintCandidateDecision {
+    let baseline = decide_partial_repaint_candidate(
+        damage,
+        size,
+        PartialRepaintComplexityPolicy::StructuredExperimental,
+    );
+    let OutputDamage::Rects(rects) = damage else {
+        return baseline;
+    };
+    if rects.is_empty() || rects.len() > MAX_CLUSTER_INPUT_RECTS {
+        return baseline;
+    }
+    if matches!(&baseline, PartialRepaintCandidateDecision::Full { reason, .. }
+        if *reason != FullRepaintReason::DamageAreaThreshold)
+    {
+        return baseline;
+    }
+    let Some(pixels) = damage.pixels(size.0, size.1) else {
+        return baseline;
+    };
+    let Some(output_pixels) = output_pixel_count(size) else {
+        return baseline;
+    };
+    if output_pixels == 0
+        || pixels > output_pixels
+        || rects
+            .iter()
+            .enumerate()
+            .any(|(i, a)| rects[i + 1..].iter().any(|b| cluster_intersects(*a, *b)))
+    {
+        return baseline;
+    }
+    if profile == RepaintCostProfile::Effects
+        && matches!(&baseline, PartialRepaintCandidateDecision::Full { .. })
+    {
+        return baseline;
+    }
+    // One small region has no alternative clustering candidate; avoid
+    // inspecting the scene command list on the common scrolling path.
+    if rects.len() == 1 && !area_percent_reached(pixels, output_pixels, 75) {
+        return PartialRepaintCandidateDecision::KeepOriginal {
+            action: PartialRepaintComplexityAction::AdaptiveOriginal,
+        };
+    }
+    let scissor_cost = if profile == RepaintCostProfile::Simple {
+        learned_scissor_cost.unwrap_or(profile.scissor_cost())
+    } else {
+        profile.scissor_cost()
+    };
+    let extra_budget = pixels.saturating_mul(profile.extra_percent()) / 100;
+    // A merged repair can expose extra commands in its gap. Count potential
+    // command/repair intersections (upper-bound proxy, not actual draw calls).
+    // Split the region overhead between clipping and command replay, normalized
+    // to the original candidate so existing calibration retains its meaning.
+    let bounds = if profile == RepaintCostProfile::Simple {
+        command_bounds
+    } else {
+        &[]
+    };
+    let hits = |regions: &[OutputRect]| -> u64 {
+        regions
+            .iter()
+            .map(|r| {
+                bounds
+                    .iter()
+                    .filter(|b| cluster_intersects(*r, **b))
+                    .count() as u64
+            })
+            .sum()
+    };
+    let original_hits = hits(rects);
+    let cost = |regions: &[OutputRect]| -> u64 {
+        if original_hits == 0 {
+            return estimate_repaint_cost(regions, scissor_cost);
+        }
+        let area = regions
+            .iter()
+            .fold(0u64, |sum, r| sum.saturating_add(r.pixels()));
+        let overhead = (regions.len() as u64).saturating_mul(scissor_cost) / 2;
+        let replay = hits(regions)
+            .saturating_mul(rects.len() as u64)
+            .saturating_mul(scissor_cost)
+            / original_hits.saturating_mul(2);
+        area.saturating_add(overhead).saturating_add(replay)
+    };
+    let full_cost = if profile == RepaintCostProfile::Simple
+        && area_percent_reached(pixels, output_pixels, 75)
+    {
+        cost(&[OutputRect::new(0, 0, size.0, size.1)])
+    } else {
+        u64::MAX
+    };
+    let mut best_cost = cost(rects);
+    let mut best = PartialRepaintCandidateDecision::KeepOriginal {
+        action: PartialRepaintComplexityAction::AdaptiveOriginal,
+    };
+    // The established bounding-box policy is also a candidate. Its larger
+    // area allowance is not a new expansion; retain it when cheaper than
+    // fragmented rendering (verified by the offscreen calibration).
+    if let PartialRepaintCandidateDecision::UseBoundingBox { bbox, .. } = &baseline {
+        let candidate_cost = cost(&[*bbox]);
+        if candidate_cost < best_cost {
+            best_cost = candidate_cost;
+            best = baseline.clone();
+        }
+    }
+    // A bounding box is a candidate even for two to eight rectangles, but
+    // it must obey the extra-area limit and beat the original cost.
+    if rects.len() > 1
+        && let Some(bbox) = rects[1..].iter().try_fold(rects[0], |a, b| a.union(*b))
+        && bbox.pixels().saturating_sub(pixels) <= extra_budget
+        && !area_percent_reached(
+            bbox.pixels(),
+            output_pixels,
+            MAX_BOUNDING_BOX_REPAINT_PERCENT,
+        )
+    {
+        let candidate_cost = cost(&[bbox]);
+        if candidate_cost < best_cost {
+            best_cost = candidate_cost;
+            best = PartialRepaintCandidateDecision::UseBoundingBox {
+                bbox,
+                action: PartialRepaintComplexityAction::AdaptiveBoundingBox,
+            };
+        }
+    }
+    if rects.len() > 2
+        && let Some(clusters) =
+            cluster_repair_rects_with_cost(rects, size, scissor_cost, profile.extra_percent(), 3)
+    {
+        let candidate_cost = cost(&clusters);
+        if candidate_cost < best_cost {
+            best_cost = candidate_cost;
+            best = PartialRepaintCandidateDecision::UseClusters { rects: clusters };
+        }
+    }
+    // Only consider a cost-based full repaint in simple, nearly-full scenes.
+    // A 5% margin avoids switching for noise near the crossover. Never widen
+    // effect scenes to full solely because the estimated cost is lower.
+    if profile == RepaintCostProfile::Simple
+        && area_percent_reached(pixels, output_pixels, 75)
+        && full_cost.saturating_mul(105) < best_cost.saturating_mul(100)
+    {
+        return PartialRepaintCandidateDecision::Full {
+            reason: FullRepaintReason::DamageAreaThreshold,
+            action: PartialRepaintComplexityAction::AdaptiveCostFull,
+        };
+    }
+    // Preserve the established full repaint fallback when its modeled cost
+    // is within the uncertainty margin of the partial candidate.
+    if matches!(&baseline, PartialRepaintCandidateDecision::Full { .. })
+        && best_cost.saturating_mul(105) >= full_cost.saturating_mul(100)
+    {
+        return baseline;
+    }
+    best
+}
+
 fn output_pixel_count(output_size: (u32, u32)) -> Option<u64> {
     u64::from(output_size.0).checked_mul(u64::from(output_size.1))
 }
@@ -1339,14 +1685,17 @@ fn parse_partial_repaint_complexity_policy(
 ) -> (PartialRepaintComplexityPolicy, bool) {
     match value {
         Ok(value) if value == "legacy" => (PartialRepaintComplexityPolicy::Legacy, false),
+        Ok(value) if value == "adaptive-experimental" || value == "adaptive" => {
+            (PartialRepaintComplexityPolicy::AdaptiveExperimental, false)
+        }
+        Ok(value) if value == "clustered-experimental" => {
+            (PartialRepaintComplexityPolicy::ClusteredExperimental, false)
+        }
         Ok(value) if value == "structured-experimental" => (
             PartialRepaintComplexityPolicy::StructuredExperimental,
             false,
         ),
-        Err(VarError::NotPresent) => (
-            PartialRepaintComplexityPolicy::StructuredExperimental,
-            false,
-        ),
+        Err(VarError::NotPresent) => (PartialRepaintComplexityPolicy::default(), false),
         Ok(_) | Err(VarError::NotUnicode(_)) => (PartialRepaintComplexityPolicy::Legacy, true),
     }
 }
@@ -1619,6 +1968,150 @@ mod partial_repaint_complexity_tests {
     }
 
     #[test]
+    fn adaptive_command_cost_avoids_merging_across_expensive_gap() {
+        let input = OutputDamage::rects(1920, 1080, [rect(0, 0, 40, 40), rect(45, 0, 40, 40)]);
+        let mut planner = planner_with_policy(
+            (1920, 1080),
+            PartialRepaintComplexityPolicy::AdaptiveExperimental,
+        );
+        planner.set_cost_scene_has_effects(false);
+        planner.cost_command_bounds = vec![rect(0, 0, 85, 40)];
+        planner
+            .cost_command_bounds
+            .extend(std::iter::repeat_n(rect(40, 0, 5, 40), 8));
+        assert_eq!(
+            planner
+                .plan(input.clone(), BufferAge::Value(1))
+                .repair_damage,
+            input
+        );
+    }
+
+    #[test]
+    fn adaptive_profile_prefers_smaller_repairs_for_effects() {
+        let input = OutputDamage::rects(1920, 1080, (0..9).map(|i| rect(i * 195, 100, 100, 100)));
+        let before = plan_candidate(
+            (1920, 1080),
+            PartialRepaintComplexityPolicy::StructuredExperimental,
+            input.clone(),
+        );
+        let after = plan_candidate(
+            (1920, 1080),
+            PartialRepaintComplexityPolicy::AdaptiveExperimental,
+            input.clone(),
+        );
+        assert_eq!(before.repair_damage.rect_count(), 1);
+        assert_eq!(after.repair_damage, input);
+    }
+
+    #[test]
+    fn adaptive_keeps_the_cheaper_established_bounding_box() {
+        let input = OutputDamage::rects(1920, 1080, (0..9).map(|i| rect(i * 80, 100, 40, 40)));
+        let before = plan_candidate(
+            (1920, 1080),
+            PartialRepaintComplexityPolicy::StructuredExperimental,
+            input.clone(),
+        );
+        let after = plan_candidate(
+            (1920, 1080),
+            PartialRepaintComplexityPolicy::AdaptiveExperimental,
+            input,
+        );
+        assert_eq!(after.repair_damage, before.repair_damage);
+    }
+
+    #[test]
+    fn adaptive_simple_scene_merges_small_nearby_regions() {
+        let input = OutputDamage::rects(1920, 1080, [rect(0, 0, 40, 40), rect(45, 0, 40, 40)]);
+        let mut planner = planner_with_policy(
+            (1920, 1080),
+            PartialRepaintComplexityPolicy::AdaptiveExperimental,
+        );
+        planner.set_cost_scene_has_effects(false);
+        let plan = planner.plan(input, BufferAge::Value(1));
+        assert_eq!(
+            plan.complexity_action,
+            PartialRepaintComplexityAction::AdaptiveBoundingBox
+        );
+        assert_eq!(plan.repair_damage.rect_count(), 1);
+    }
+
+    #[test]
+    fn adaptive_near_full_respects_effect_safety_and_history() {
+        let input = OutputDamage::rects(1920, 1080, [rect(0, 0, 1920, 1000)]);
+        let mut planner = planner_with_policy(
+            (1920, 1080),
+            PartialRepaintComplexityPolicy::AdaptiveExperimental,
+        );
+        assert_eq!(
+            planner.plan(input.clone(), BufferAge::Value(1)).mode,
+            RepaintMode::Full
+        );
+        planner.set_cost_scene_has_effects(false);
+        assert_eq!(
+            planner.plan(input.clone(), BufferAge::Value(1)).mode,
+            RepaintMode::Partial
+        );
+        planner.invalidate();
+        assert_eq!(
+            planner.plan(input, BufferAge::Value(1)).mode,
+            RepaintMode::Full
+        );
+    }
+
+    #[test]
+    fn clustered_repaint_preserves_coverage_and_reduces_fragmentation() {
+        let input = OutputDamage::rects(
+            1920,
+            1080,
+            (0..12).map(|i| rect((i / 6) * 1000 + (i % 6) * 42, 100, 40, 40)),
+        );
+        let result = plan_candidate(
+            (1920, 1080),
+            PartialRepaintComplexityPolicy::ClusteredExperimental,
+            input.clone(),
+        );
+        assert_eq!(
+            result.complexity_action,
+            PartialRepaintComplexityAction::ClusteredRectangles
+        );
+        assert_eq!(result.mode, RepaintMode::Partial);
+        assert_eq!(result.repair_damage.rect_count(), 2);
+        for r in input.rects_slice() {
+            assert!(result.repair_damage.rects_slice().iter().any(|c| c.x <= r.x
+                && c.y <= r.y
+                && c.right() >= r.right()
+                && c.bottom() >= r.bottom()));
+        }
+        assert!(
+            result.repair_damage.pixels(1920, 1080).unwrap()
+                <= input.pixels(1920, 1080).unwrap() * 5 / 4
+        );
+    }
+
+    #[test]
+    fn clustered_repaint_keeps_sparse_and_simple_regions() {
+        let sparse = OutputDamage::rects(
+            1920,
+            1080,
+            (0..12).map(|i| rect((i % 4) * 400, (i / 4) * 350, 10, 10)),
+        );
+        let plan = plan_candidate(
+            (1920, 1080),
+            PartialRepaintComplexityPolicy::ClusteredExperimental,
+            sparse.clone(),
+        );
+        assert_eq!(plan.repair_damage, sparse);
+        let simple = OutputDamage::rects(1920, 1080, [rect(0, 0, 20, 20)]);
+        let plan = plan_candidate(
+            (1920, 1080),
+            PartialRepaintComplexityPolicy::ClusteredExperimental,
+            simple.clone(),
+        );
+        assert_eq!(plan.repair_damage, simple);
+    }
+
+    #[test]
     fn partial_repaint_complexity_policy_names_are_stable() {
         assert_eq!(PartialRepaintComplexityPolicy::Legacy.as_str(), "legacy");
         assert_eq!(
@@ -1668,10 +2161,7 @@ mod partial_repaint_complexity_tests {
         );
         assert_eq!(
             parse_partial_repaint_complexity_policy(Err(VarError::NotPresent)),
-            (
-                PartialRepaintComplexityPolicy::StructuredExperimental,
-                false
-            )
+            (PartialRepaintComplexityPolicy::AdaptiveExperimental, false)
         );
         assert_eq!(
             parse_partial_repaint_complexity_policy(Ok("structured".to_owned())),
@@ -2036,12 +2526,76 @@ impl PartialRepaintPlanner {
             force_full: force_full_repaint_enabled(),
             partial_enabled: true,
             complexity_policy,
+            cost_profile: RepaintCostProfile::default(),
+            learned_scissor_cost: None,
+            cost_command_bounds: Vec::new(),
         }
     }
 
     #[cfg(test)]
     pub(crate) const fn complexity_policy(&self) -> PartialRepaintComplexityPolicy {
         self.complexity_policy
+    }
+
+    pub(super) fn adaptive_feedback_enabled(&self) -> bool {
+        self.complexity_policy == PartialRepaintComplexityPolicy::AdaptiveExperimental
+            && std::env::var_os("TYPHON_REPAINT_GPU_FEEDBACK").as_deref()
+                != Some(std::ffi::OsStr::new("0"))
+    }
+
+    pub(super) fn set_learned_scissor_cost(&mut self, cost: Option<u64>) {
+        self.learned_scissor_cost = cost;
+    }
+
+    pub(super) fn set_cost_command_bounds(&mut self, commands: &[super::geometry::EglDrawCommand]) {
+        self.cost_command_bounds.clear();
+        if self.complexity_policy != PartialRepaintComplexityPolicy::AdaptiveExperimental
+            || self.cost_profile != RepaintCostProfile::Simple
+            || commands.len() > 64
+        {
+            return;
+        }
+        self.cost_command_bounds
+            .extend(commands.iter().filter_map(|c| {
+                let b = c.bounds;
+                let x = b.x().floor() as i32;
+                let y = b.y().floor() as i32;
+                let right = (b.x() + b.width()).ceil() as i32;
+                let bottom = (b.y() + b.height()).ceil() as i32;
+                OutputRect::new(
+                    x,
+                    y,
+                    u32::try_from(i64::from(right) - i64::from(x)).ok()?,
+                    u32::try_from(i64::from(bottom) - i64::from(y)).ok()?,
+                )
+                .clipped(self.output_size.0, self.output_size.1)
+            }));
+    }
+
+    pub(crate) fn set_cost_scene_has_effects(&mut self, has_effects: bool) {
+        self.cost_profile = if has_effects {
+            RepaintCostProfile::Effects
+        } else {
+            RepaintCostProfile::Simple
+        };
+    }
+
+    fn decide_candidate(&self, repair_damage: &OutputDamage) -> PartialRepaintCandidateDecision {
+        if self.complexity_policy == PartialRepaintComplexityPolicy::AdaptiveExperimental {
+            decide_adaptive_repaint(
+                repair_damage,
+                self.output_size,
+                self.cost_profile,
+                self.learned_scissor_cost,
+                &self.cost_command_bounds,
+            )
+        } else {
+            decide_partial_repaint_candidate(
+                repair_damage,
+                self.output_size,
+                self.complexity_policy,
+            )
+        }
     }
 
     pub(crate) fn plan(&mut self, current_damage: OutputDamage, age: BufferAge) -> RepaintPlan {
@@ -2164,7 +2718,7 @@ impl PartialRepaintPlanner {
             }
             BufferAge::Value(value) => value as u32,
         };
-        if age > MAX_EXPLICIT_OUTPUT_BUFFER_AGE {
+        if age > MAX_REPAIRABLE_BUFFER_AGE {
             return self.full_plan(
                 current_damage,
                 Some(age),
@@ -2181,9 +2735,58 @@ impl PartialRepaintPlanner {
             );
         }
         let mut repair_damage = current_damage.clone();
+        if prior_count > 0
+            && self
+                .history
+                .iter()
+                .take(prior_count)
+                .any(|prior| *prior == OutputDamage::Full)
+        {
+            repair_damage = OutputDamage::Full;
+        }
+        let mut input_rects = current_damage.rect_count();
         for prior in self.history.iter().take(prior_count) {
+            if repair_damage == OutputDamage::Full || *prior == OutputDamage::Full {
+                repair_damage = OutputDamage::Full;
+                break;
+            }
+            if *prior == OutputDamage::Empty || *prior == repair_damage {
+                continue;
+            }
+            input_rects = input_rects.saturating_add(prior.rect_count());
+            if input_rects > MAX_HISTORY_REPAIR_INPUT_RECTS {
+                let mut plan = self.full_plan(
+                    current_damage,
+                    Some(age),
+                    FullRepaintReason::TooManyRectangles,
+                );
+                plan.complexity_action =
+                    if self.complexity_policy == PartialRepaintComplexityPolicy::Legacy {
+                        PartialRepaintComplexityAction::LegacyFull
+                    } else {
+                        PartialRepaintComplexityAction::StructuredSafetyFull
+                    };
+                return plan;
+            }
             repair_damage =
                 repair_damage.union(prior.clone(), self.output_size.0, self.output_size.1);
+            if repair_damage == OutputDamage::Full {
+                break;
+            }
+            if repair_damage.rect_count() > oblivion_one::effects::MAX_EFFECT_REGION_RECTS {
+                let mut plan = self.full_plan(
+                    current_damage,
+                    Some(age),
+                    FullRepaintReason::TooManyRectangles,
+                );
+                plan.complexity_action =
+                    if self.complexity_policy == PartialRepaintComplexityPolicy::Legacy {
+                        PartialRepaintComplexityAction::LegacyFull
+                    } else {
+                        PartialRepaintComplexityAction::StructuredSafetyFull
+                    };
+                return plan;
+            }
         }
         if repair_damage == OutputDamage::Empty {
             return RepaintPlan {
@@ -2211,11 +2814,7 @@ impl PartialRepaintPlanner {
         {
             observe(&repair_damage, FullRepaintReason::TooManyRectangles);
         }
-        match decide_partial_repaint_candidate(
-            &repair_damage,
-            self.output_size,
-            self.complexity_policy,
-        ) {
+        match self.decide_candidate(&repair_damage) {
             PartialRepaintCandidateDecision::KeepOriginal { action } => RepaintPlan {
                 render_damage: current_damage,
                 repair_damage,
@@ -2234,6 +2833,15 @@ impl PartialRepaintPlanner {
                 complexity_policy: self.complexity_policy,
                 complexity_action: action,
             },
+            PartialRepaintCandidateDecision::UseClusters { rects } => RepaintPlan {
+                render_damage: current_damage,
+                repair_damage: OutputDamage::Rects(rects),
+                buffer_age: Some(age),
+                mode: RepaintMode::Partial,
+                fallback_reason: None,
+                complexity_policy: self.complexity_policy,
+                complexity_action: PartialRepaintComplexityAction::ClusteredRectangles,
+            },
             PartialRepaintCandidateDecision::Full { reason, action } => {
                 let mut plan = self.full_plan(current_damage, Some(age), reason);
                 plan.complexity_action = action;
@@ -2249,11 +2857,7 @@ impl PartialRepaintPlanner {
     ) {
         plan.complexity_policy = self.complexity_policy;
         if plan.mode == RepaintMode::Partial {
-            match decide_partial_repaint_candidate(
-                &repair_damage,
-                self.output_size,
-                self.complexity_policy,
-            ) {
+            match self.decide_candidate(&repair_damage) {
                 PartialRepaintCandidateDecision::KeepOriginal { action } => {
                     plan.repair_damage = repair_damage;
                     plan.complexity_action = action;
@@ -2261,6 +2865,10 @@ impl PartialRepaintPlanner {
                 PartialRepaintCandidateDecision::UseBoundingBox { bbox, action } => {
                     plan.repair_damage = OutputDamage::Rects(vec![bbox]);
                     plan.complexity_action = action;
+                }
+                PartialRepaintCandidateDecision::UseClusters { rects } => {
+                    plan.repair_damage = OutputDamage::Rects(rects);
+                    plan.complexity_action = PartialRepaintComplexityAction::ClusteredRectangles;
                 }
                 PartialRepaintCandidateDecision::Full { reason, action } => {
                     plan.repair_damage = OutputDamage::Full;
@@ -2310,6 +2918,7 @@ impl PartialRepaintPlanner {
     }
 
     pub(crate) fn invalidate(&mut self) {
+        self.learned_scissor_cost = None;
         self.history.clear();
         self.history_valid = false;
     }

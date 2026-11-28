@@ -279,13 +279,18 @@ pub struct RenderableSurface {
 impl RenderableSurface {
     #[allow(dead_code)]
     pub fn opaque_region(&self) -> SurfaceOpaqueRegion {
+        self.opaque_region_ref().clone()
+    }
+
+    /// Borrow the committed opacity proof without cloning its rectangles.
+    pub fn opaque_region_ref(&self) -> &SurfaceOpaqueRegion {
         #[cfg(not(test))]
         {
-            self.opaque_region.clone()
+            &self.opaque_region
         }
         #[cfg(test)]
         {
-            SurfaceOpaqueRegion::None
+            &SurfaceOpaqueRegion::None
         }
     }
 

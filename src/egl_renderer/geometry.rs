@@ -144,11 +144,11 @@ impl EglVisibleRegion {
         region
     }
 
-    fn is_empty(self) -> bool {
+    fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    fn intersects(self, rect: EglRect) -> bool {
+    fn intersects(&self, rect: EglRect) -> bool {
         self.pieces
             .iter()
             .take(self.len)
@@ -290,7 +290,102 @@ pub(super) struct SceneRegionPlan {
     repair_scratch: Vec<SceneRepairVisibility>,
 }
 
+// The active plan plus two recently used exact plans cover typical double/
+// triple-buffer damage patterns without retaining an unbounded region arena.
+const MAX_CACHED_SCENE_COMMANDS: usize = 512;
+const MAX_CACHED_SCENE_REPAIRS: usize = 32;
+const MAX_CACHED_SCENE_CLIPS: usize = 2048;
+
+#[derive(Debug, Default)]
+pub(super) struct SceneRegionPlanCache {
+    generation: u64,
+    active_valid: bool,
+    previous: std::collections::VecDeque<SceneRegionPlan>,
+}
+
+impl SceneRegionPlanCache {
+    pub(super) fn invalidate(&mut self) {
+        self.generation = 0;
+        self.active_valid = false;
+        self.previous.clear();
+    }
+
+    /// Return true only when no visibility planning was performed. The caller
+    /// supplies the authoritative generation of the ordered base commands.
+    /// Capture selections and lifecycle scratch draws never use this cache.
+    pub(super) fn prepare(
+        &mut self,
+        active: &mut SceneRegionPlan,
+        commands: &[EglDrawCommand],
+        repairs: &[OutputRect],
+        generation: u64,
+        enabled: bool,
+    ) -> bool {
+        if !enabled
+            || generation == 0
+            || repairs.is_empty()
+            || repairs.len() > MAX_CACHED_SCENE_REPAIRS
+            || commands.len() > MAX_CACHED_SCENE_COMMANDS
+        {
+            self.invalidate();
+            active.build(commands, repairs);
+            return false;
+        }
+        if self.generation != generation {
+            self.invalidate();
+            self.generation = generation;
+        }
+        if self.active_valid && active.repairs == repairs && active.is_executable_for(commands) {
+            return true;
+        }
+        if let Some(index) = self
+            .previous
+            .iter()
+            .position(|plan| plan.repairs == repairs && plan.is_executable_for(commands))
+        {
+            let hit = self.previous.remove(index).expect("matched cache entry");
+            let old = std::mem::replace(active, hit);
+            if self.active_valid {
+                self.previous.push_front(old);
+            }
+            self.active_valid = true;
+            return true;
+        }
+
+        if self.active_valid {
+            let scratch = if self.previous.len() == 2 {
+                self.previous.pop_back().expect("full cache")
+            } else {
+                SceneRegionPlan::default()
+            };
+            self.previous.push_front(std::mem::replace(active, scratch));
+        }
+        active.build(commands, repairs);
+        self.active_valid = active.cacheable();
+        false
+    }
+}
+
+pub(super) fn scene_region_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TYPHON_SCENE_REGION_CACHE").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
 impl SceneRegionPlan {
+    fn cacheable(&self) -> bool {
+        self.fallback.is_none()
+            && !self.repairs.is_empty()
+            && self.command_count <= MAX_CACHED_SCENE_COMMANDS
+            && self.commands.capacity() <= MAX_CACHED_SCENE_COMMANDS
+            && self.repairs.capacity() <= MAX_CACHED_SCENE_REPAIRS
+            && self.repair_scratch.capacity() <= MAX_CACHED_SCENE_REPAIRS
+            && self.stats.repairs.capacity() <= MAX_CACHED_SCENE_REPAIRS
+            && self.clip_repair_indices.capacity() <= MAX_CACHED_SCENE_CLIPS
+            && self.consumer_plan.surface_ids.capacity() <= MAX_CACHED_SCENE_CLIPS
+    }
+
     pub(super) fn clear_for_legacy(&mut self) {
         self.clear_for_build();
     }
@@ -1660,6 +1755,108 @@ mod tests {
             vertex_count: 6,
             sampling: SurfaceSampling::ScaledLinear,
         }
+    }
+
+    fn assert_same_region_plan(a: &SceneRegionPlan, b: &SceneRegionPlan) {
+        assert_eq!(a.repairs, b.repairs);
+        assert_eq!(a.commands, b.commands);
+        assert_eq!(a.clip_repair_indices, b.clip_repair_indices);
+        assert_eq!(a.consumer_plan, b.consumer_plan);
+        assert_eq!(a.stats, b.stats);
+        assert_eq!(a.fallback, b.fallback);
+    }
+
+    #[test]
+    fn persistent_region_cache_reuses_three_exact_plans_and_invalidates_generation() {
+        let bounds = EglRect::new(0.0, 0.0, 100.0, 100.0);
+        let mut commands = vec![
+            test_command(bounds, vec![bounds]),
+            test_command(EglRect::new(10.0, 10.0, 60.0, 60.0), vec![]),
+        ];
+        let repairs = [
+            OutputRect::new(0, 0, 100, 100),
+            OutputRect::new(10, 10, 30, 30),
+            OutputRect::new(20, 20, 40, 40),
+        ];
+        let mut plan = SceneRegionPlan::default();
+        let mut cache = SceneRegionPlanCache::default();
+        for round in 0..3 {
+            for repair in &repairs {
+                let hit =
+                    cache.prepare(&mut plan, &commands, std::slice::from_ref(repair), 1, true);
+                assert_eq!(hit, round > 0);
+                let mut expected = SceneRegionPlan::default();
+                expected.build(&commands, std::slice::from_ref(repair));
+                assert_same_region_plan(&plan, &expected);
+            }
+        }
+        commands[1].opaque_regions = vec![commands[1].bounds];
+        assert!(!cache.prepare(&mut plan, &commands, &repairs[2..], 2, true));
+        let mut expected = SceneRegionPlan::default();
+        expected.build(&commands, &repairs[2..]);
+        assert_same_region_plan(&plan, &expected);
+        assert!(cache.prepare(&mut plan, &commands, &repairs[2..], 2, true));
+        assert!(!cache.prepare(&mut plan, &commands, &repairs[2..], 2, false));
+        assert!(!cache.prepare(&mut plan, &commands, &repairs[2..], 0, true));
+    }
+
+    #[test]
+    fn persistent_region_cache_never_reuses_fallback_or_different_repairs() {
+        let bounds = EglRect::new(0.0, 0.0, 100.0, 100.0);
+        let commands = vec![test_command(bounds, vec![bounds])];
+        let repairs = [
+            OutputRect::new(0, 0, 50, 50),
+            OutputRect::new(20, 20, 50, 50),
+        ];
+        let mut plan = SceneRegionPlan::default();
+        let mut cache = SceneRegionPlanCache::default();
+        assert!(!cache.prepare(&mut plan, &commands, &repairs, 1, true));
+        assert_eq!(plan.fallback, Some(SceneRegionFallback::OverlappingRepairs));
+        assert!(!cache.prepare(&mut plan, &commands, &repairs, 1, true));
+        assert!(!cache.prepare(&mut plan, &commands, &repairs[..1], 1, true));
+        assert!(cache.prepare(&mut plan, &commands, &repairs[..1], 1, true));
+        assert!(!cache.prepare(&mut plan, &commands, &repairs[1..], 1, true));
+        assert!(!cache.prepare(&mut plan, &commands, &[], 1, true));
+        assert!(!cache.prepare(&mut plan, &commands, &repairs[..1], 1, true));
+    }
+
+    #[test]
+    fn persistent_region_cache_matches_uncached_plans_under_churn() {
+        let bounds = EglRect::new(0.0, 0.0, 200.0, 160.0);
+        let mut commands = vec![test_command(bounds, vec![bounds])];
+        for i in 0..16u32 {
+            let rect = EglRect::new((i % 4 * 40) as f32, (i / 4 * 30) as f32, 65.0, 45.0);
+            let mut cmd = test_command(rect, if i % 2 == 0 { vec![rect] } else { Vec::new() });
+            cmd.layer = EglDrawLayer::Surface(i + 1);
+            commands.push(cmd);
+        }
+        let mut plan = SceneRegionPlan::default();
+        let mut cache = SceneRegionPlanCache::default();
+        let mut expected = SceneRegionPlan::default();
+        let mut generation = 1u64;
+        let mut seed = 0xa512_90f1u32;
+        let mut hits = 0;
+        for frame in 0..2048 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            if frame % 41 == 0 {
+                generation += 1;
+                commands[1].presentation_clip = if frame % 2 == 0 {
+                    Some(EglRect::new(0.0, 0.0, 25.0, 30.0))
+                } else {
+                    None
+                };
+            }
+            let shift = (seed % 7) * 6;
+            let repairs = [
+                OutputRect::new(shift as i32, 0, 70, 50),
+                OutputRect::new(110, 80, 40 + shift, 40),
+            ];
+            hits += usize::from(cache.prepare(&mut plan, &commands, &repairs, generation, true));
+            expected.build(&commands, &repairs);
+            assert_same_region_plan(&plan, &expected);
+            assert!(cache.previous.len() <= 2);
+        }
+        assert!(hits > 100);
     }
 
     #[test]

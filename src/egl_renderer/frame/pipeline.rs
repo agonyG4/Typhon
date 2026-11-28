@@ -62,6 +62,29 @@ impl<'a> FramePipeline<'a> {
         let prepared_scene = self.prepare_scene(&mut request, &begun, framebuffer_origin);
         self.scene
             .note_cpu_geometry_capacity(std::time::Instant::now());
+        let feedback_key = super::super::repaint_feedback::FeedbackKey {
+            size: self.scene.current_size,
+            topology: self.scene.scene_command_topology_generation,
+            commands: self.scene.commands.len(),
+        };
+        if self.scene.repaint_gpu_timer.active()
+            && request.frame_id.is_some()
+            && request.window_preview.is_none()
+            && !self.effects.capture_in_progress
+        {
+            self.scene.repaint_gpu_timer.feedback.set_key(feedback_key);
+            self.scene.repaint_gpu_timer.collect(self.gl);
+            let epoch = self.scene.repaint_gpu_timer.epoch();
+            let weight = self.scene.repaint_gpu_timer.feedback.weight(epoch);
+            let (samples, last_ns) = self.scene.repaint_gpu_timer.feedback.stats(epoch);
+            self.scene
+                .repaint_planner
+                .set_learned_scissor_cost(Some(weight));
+            self.scene.frame_stats.repaint_feedback_active = true;
+            self.scene.frame_stats.repaint_feedback_scissor_pixels = weight;
+            self.scene.frame_stats.repaint_feedback_matched_samples = samples;
+            self.scene.frame_stats.repaint_feedback_last_gpu_ns = last_ns;
+        }
         let mut planned = match self.plan_frame(&request, prepared_scene, buffer_age)? {
             FramePlanOutcome::Skipped(outcome) => return Ok(outcome),
             FramePlanOutcome::Planned(planned) => planned,
@@ -70,7 +93,51 @@ impl<'a> FramePipeline<'a> {
         self.plan_effect_demand(&request, &mut planned);
         let consumers = self.plan_consumers(&request, &mut planned);
         self.realize_consumers(egl, egl_display, &request, &planned, &consumers)?;
-        self.execute_frame(&request, &planned, framebuffer_origin)?;
+        let timing_slot = if request.frame_id.is_some()
+            && !self.effects.capture_in_progress
+            && request.window_preview.is_none()
+            && self.scene.frame_stats.effect_instances_visible == 0
+            && planned.plan.mode == super::super::damage::RepaintMode::Partial
+            && !self.lifecycle.has_active_samples()
+            && matches!(
+                planned.execution_plan.as_ref(),
+                oblivion_one::effects::FrameExecutionPlan::LegacyScene
+            ) {
+            self.scene.repaint_gpu_timer.begin(self.gl)
+        } else {
+            None
+        };
+        let draws_before = self.scene.frame_stats.draw_calls;
+        let draw_result = self.execute_frame(&request, &planned, framebuffer_origin);
+        if timing_slot.is_some() {
+            let sample = super::super::repaint_feedback::RepaintGpuSample {
+                key: feedback_key,
+                epoch: self.scene.repaint_gpu_timer.epoch(),
+                pixels: planned
+                    .plan
+                    .repair_damage
+                    .pixels(feedback_key.size.0, feedback_key.size.1)
+                    .unwrap_or(0),
+                rects: self.scene.frame_stats.scissor_passes,
+                draws: self
+                    .scene
+                    .frame_stats
+                    .draw_calls
+                    .saturating_sub(draws_before),
+                legacy: self.scene.frame_stats.base_region_legacy_mode_frames != 0
+                    || self.scene.frame_stats.base_region_legacy_fallbacks != 0,
+                ns: 0,
+            };
+            self.scene.repaint_gpu_timer.end(
+                self.gl,
+                timing_slot,
+                sample,
+                draw_result.is_ok()
+                    && !self.lifecycle.has_fallbacks()
+                    && sample.rects == planned.plan.repair_damage.rect_count(),
+            );
+        }
+        draw_result?;
         if let Some((x, y)) = crate::egl_renderer::effects::take_scene_trace_probe() {
             let final_damage = match planned.execution_plan.as_ref() {
                 oblivion_one::effects::FrameExecutionPlan::EffectGraph(graph) => {

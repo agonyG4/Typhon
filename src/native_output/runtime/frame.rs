@@ -1273,6 +1273,41 @@ impl<'a> ResolvedNativeFrameScene<'a> {
             }
         }
         window_corners.sort_by_key(|mask| mask.root_surface_id);
+        static BACKGROUND_OCCLUSION: OnceLock<bool> = OnceLock::new();
+        if *BACKGROUND_OCCLUSION.get_or_init(|| {
+            std::env::var_os("TYPHON_BACKGROUND_OCCLUSION_DAMAGE").is_none_or(|v| v == "1")
+        }) && !overview
+            && !special_workspace_dim.is_active()
+            && workspace_presentation_sample.is_none()
+            && special_workspace_presentation.is_none()
+            && wallpaper_echo.is_none()
+            && lifecycle.samples.is_empty()
+            && exits.is_empty()
+            && pending_closes.is_empty()
+            && external_overlay_surface_ids.is_empty()
+            // Resize-stable effects deliberately capture the whole output;
+            // do not narrow their source damage. Shared shell backdrops use
+            // the exact pixel-source prefix key instead of damage alone.
+            && effects.instances.iter().all(|effect| effect.stable_backdrop_signature.is_none())
+            && presentation_snapshot.transforms.is_empty()
+            && presentation_snapshot.clips.is_empty()
+        {
+            // A translucent window cannot prove opacity, but unrelated
+            // fully opaque windows can still hide background pixels.
+            let translucent_owners: smallvec::SmallVec<[u32; 8]> = presentation_snapshot
+                .opacities
+                .iter()
+                .filter(|o| !o.opacity.is_opaque())
+                .map(|o| o.root_surface_id)
+                .collect();
+            snapshot.freeze_background_occlusion(
+                surfaces.as_ref(),
+                &window_corners,
+                &translucent_owners,
+                output_width,
+                output_height,
+            );
+        }
         let (snapshot, mut scene_identity_signature) = finalize_snapshot(
             snapshot,
             &external_overlay_surface_ids,
@@ -3101,7 +3136,9 @@ fn remap_effect_visual_groups_to_scene(
     let mut group_by_surface = HashMap::new();
     for (index, group) in groups.iter().enumerate() {
         let id = oblivion_one::compositor::VisualGroupId::new(
-            u32::try_from(index).unwrap_or(u32::MAX - 1).saturating_add(1),
+            u32::try_from(index)
+                .unwrap_or(u32::MAX - 1)
+                .saturating_add(1),
         );
         for &surface_index in group.surface_indices() {
             if let Some(surface) = base_surfaces.get(surface_index) {

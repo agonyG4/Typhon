@@ -115,9 +115,18 @@ Diagnostic switches, all off unless set: `TYPHON_EFFECT_EXEC_TRACE=1`,
 `TYPHON_EFFECT_DEBUG_KAWASE_MODE=partial|full` (default `partial`), and
 `TYPHON_EFFECT_DEBUG_CHECKPOINT_CAPTURE_PATH` (default is the framebuffer
 shader copy; `blit` forces the framebuffer blit). Two renderer switches live
-outside the effects engine: `TYPHON_PARTIAL_REPAINT_COMPLEXITY_POLICY` and
+outside the effects engine: `TYPHON_PARTIAL_REPAINT_COMPLEXITY_POLICY` (default
+`adaptive-experimental`, alias `adaptive`) and
 `OBLIVION_ONE_DISABLE_BUFFER_AGE=1`, which disables buffer-age based partial
-repaint.
+repaint. Select `structured-experimental` or `legacy` to compare the older
+policies; `TYPHON_REPAINT_GPU_FEEDBACK=0` disables adaptive GPU calibration.
+Background damage occlusion is enabled by default; disable it independently
+with `TYPHON_BACKGROUND_OCCLUSION_DAMAGE=0`. It only subtracts proven opaque
+coverage and preserves conservative fallback for unverified scene/effect state.
+Ordinary scene-region planning reuses up to three exact repair plans across
+unchanged command topology by default. Set `TYPHON_SCENE_REGION_CACHE=0` to
+rebuild the visibility plan on each frame for comparison. Effect capture
+planning is independent and is not cached by this switch.
 
 ## Shared window blur
 

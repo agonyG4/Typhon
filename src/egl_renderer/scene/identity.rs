@@ -296,6 +296,7 @@ pub(in crate::egl_renderer) struct EglSceneSurfaceSignature {
     pub(in crate::egl_renderer) clip_y: i32,
     pub(in crate::egl_renderer) clip_width: u32,
     pub(in crate::egl_renderer) clip_height: u32,
+    pub(in crate::egl_renderer) opaque_region_hash: u64,
     pub(in crate::egl_renderer) generation: u64,
 }
 
@@ -318,6 +319,30 @@ impl EglSceneSurfaceSignature {
             && self.clip_y == other.clip_y
             && self.clip_width == other.clip_width
             && self.clip_height == other.clip_height
+            && self.opaque_region_hash == other.opaque_region_hash
+    }
+}
+
+fn opaque_region_signature(region: &oblivion_one::compositor::SurfaceOpaqueRegion) -> u64 {
+    use oblivion_one::compositor::SurfaceOpaqueRegion;
+    match region {
+        SurfaceOpaqueRegion::None => 0,
+        SurfaceOpaqueRegion::Full => 1,
+        SurfaceOpaqueRegion::Partial(rects) => {
+            let mut hash = fnv1a_u64(0xcbf2_9ce4_8422_2325, 2);
+            hash = fnv1a_u64(hash, rects.len() as u64);
+            for r in rects {
+                for word in [
+                    r.x() as u64,
+                    r.y() as u64,
+                    u64::from(r.width()),
+                    u64::from(r.height()),
+                ] {
+                    hash = fnv1a_u64(hash, word);
+                }
+            }
+            hash
+        }
     }
 }
 
@@ -347,6 +372,7 @@ pub(in crate::egl_renderer) fn egl_scene_surface_signatures(
                 clip_y: clip.map_or(0, |clip| clip.y()),
                 clip_width: clip.map_or(0, |clip| clip.width()),
                 clip_height: clip.map_or(0, |clip| clip.height()),
+                opaque_region_hash: opaque_region_signature(surface.opaque_region_ref()),
                 generation: surface.generation,
             }
         })
@@ -373,6 +399,7 @@ pub(in crate::egl_renderer) fn egl_scene_surface_signature_hash(
         hash = fnv1a_u64(hash, signature.clip_y as u32 as u64);
         hash = fnv1a_u64(hash, u64::from(signature.clip_width));
         hash = fnv1a_u64(hash, u64::from(signature.clip_height));
+        hash = fnv1a_u64(hash, signature.opaque_region_hash);
     }
     hash
 }
@@ -411,4 +438,17 @@ pub(in crate::egl_renderer) fn egl_decoration_snapshot_signature_hash(
 
 pub(in crate::egl_renderer) const fn fnv1a_u64(hash: u64, value: u64) -> u64 {
     (hash ^ value).wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+#[cfg(test)]
+mod opacity_identity_tests {
+    use super::*;
+    use oblivion_one::compositor::SurfaceOpaqueRegion;
+    #[test]
+    fn opaque_region_identity_distinguishes_none_and_full() {
+        assert_ne!(
+            opaque_region_signature(&SurfaceOpaqueRegion::None),
+            opaque_region_signature(&SurfaceOpaqueRegion::Full)
+        );
+    }
 }

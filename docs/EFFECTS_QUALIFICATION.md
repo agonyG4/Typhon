@@ -292,16 +292,17 @@ that rendering an arbitrary number of rectangles is faster.
 
 ### Partial repaint complexity experiment
 
-The native A/B switch is opt-in and is not production-certified. The unset
-default remains `legacy`; `legacy` keeps the current rectangle-count-first
-fallback behavior. Select the experiment with:
+The native A/B switch now defaults to `adaptive-experimental`; `legacy`
+keeps the original rectangle-count-first fallback behavior. Full live A/B
+qualification is still pending. Select the older structured policy with:
 
 ```bash
 TYPHON_PARTIAL_REPAINT_COMPLEXITY_POLICY=structured-experimental
 ```
 
-The renderer resolves this setting once per process. The only accepted values
-are `legacy` and `structured-experimental`; an unknown or non-Unicode value
+The renderer resolves this setting once per process. Accepted values are
+`legacy`, `structured-experimental`, `clustered-experimental`, and
+`adaptive-experimental` (alias `adaptive`); an unknown or non-Unicode value
 emits one startup warning and selects `legacy`.
 
 The structured policy uses the following decision order, after non-candidate

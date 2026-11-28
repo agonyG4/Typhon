@@ -87,6 +87,7 @@ pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) checkpoint_command_surface_identities:
         HashMap<u32, super::resources::SurfaceDrawDiagnosticIdentity>,
     pub(in crate::egl_renderer) scene_region_plan: geometry::SceneRegionPlan,
+    pub(in crate::egl_renderer) scene_region_cache: geometry::SceneRegionPlanCache,
     pub(in crate::egl_renderer) effect_region_plan: geometry::SceneRegionPlan,
     pub(in crate::egl_renderer) scene_cache_key: Option<EglSceneCacheKey>,
     pub(in crate::egl_renderer) presented_scene_key: Option<EglSceneCacheKey>,
@@ -103,6 +104,7 @@ pub(crate) struct SceneRenderState {
         Option<rustc_hash::FxHashMap<u32, oblivion_one::effects::EffectRegion>>,
     pub(in crate::egl_renderer) damage_tracker: EglOutputDamageTracker,
     pub(in crate::egl_renderer) repaint_planner: PartialRepaintPlanner,
+    pub(in crate::egl_renderer) repaint_gpu_timer: super::effects::RepaintGpuTimer,
     pub(in crate::egl_renderer) active_output_framebuffer: Option<glow::Framebuffer>,
     pub(in crate::egl_renderer) active_output_texture: Option<glow::Texture>,
     pub(in crate::egl_renderer) frame_stats: GlesSceneFrameStats,
@@ -1132,6 +1134,7 @@ mod geometry_residency_tests {
 
 impl SceneRenderState {
     pub(in crate::egl_renderer) fn destroy_gl_resources(&mut self, gl: &glow::Context) {
+        self.repaint_gpu_timer.destroy(gl);
         self.scene_vertex_stream.destroy(gl);
         self.overlay_vertex_stream.destroy(gl);
         unsafe {

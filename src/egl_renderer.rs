@@ -44,6 +44,7 @@ pub(crate) mod gl_dedup;
 mod lifecycle;
 pub(crate) mod native_fence;
 mod program;
+mod repaint_feedback;
 mod resources;
 mod scene;
 mod scene_state;
@@ -273,6 +274,7 @@ impl GlesSceneRenderer {
 
     pub(crate) fn invalidate_presented_damage_history(&mut self) {
         self.scene_state.repaint_planner.invalidate();
+        self.scene_state.repaint_gpu_timer.invalidate();
         self.scene_state.presented_scene_key = None;
         self.effect_runtime
             .effect_resources
@@ -399,6 +401,16 @@ impl GlesSceneRenderer {
         let shadow_box_location = unsafe { gl.get_uniform_location(program, "u_shadow_box") };
         let shadow_window_location = unsafe { gl.get_uniform_location(program, "u_shadow_window") };
         let shadow_params_location = unsafe { gl.get_uniform_location(program, "u_shadow_params") };
+        let repaint_planner =
+            PartialRepaintPlanner::new_configured((width, height), partial_repaint_capabilities);
+        let repaint_gpu_timer = effects::RepaintGpuTimer::new(
+            &gl,
+            repaint_planner.adaptive_feedback_enabled(),
+            |name| {
+                egl.get_proc_address(name)
+                    .map(|symbol| symbol as *const c_void)
+            },
+        );
         Ok(Self {
             gl,
             effect_runtime,
@@ -444,6 +456,7 @@ impl GlesSceneRenderer {
                 scene_visibility_plan: Vec::new(),
                 checkpoint_command_surface_identities: HashMap::new(),
                 scene_region_plan: geometry::SceneRegionPlan::default(),
+                scene_region_cache: geometry::SceneRegionPlanCache::default(),
                 effect_region_plan: geometry::SceneRegionPlan::default(),
                 scene_cache_key: None,
                 presented_scene_key: None,
@@ -451,10 +464,8 @@ impl GlesSceneRenderer {
                 current_scene_damage: None,
                 current_surface_damage: None,
                 damage_tracker: EglOutputDamageTracker::with_cursor_image(cursor_image.clone()),
-                repaint_planner: PartialRepaintPlanner::new_configured(
-                    (width, height),
-                    partial_repaint_capabilities,
-                ),
+                repaint_planner,
+                repaint_gpu_timer,
                 active_output_framebuffer: None,
                 active_output_texture: None,
                 frame_stats: GlesSceneFrameStats::default(),
@@ -1238,6 +1249,7 @@ impl GlesSceneRenderer {
 
     pub(crate) fn frame_swap_failed(&mut self) {
         self.scene_state.repaint_planner.swap_failed();
+        self.scene_state.repaint_gpu_timer.invalidate();
         self.scene_state.frame_stats.history_depth = 0;
     }
 

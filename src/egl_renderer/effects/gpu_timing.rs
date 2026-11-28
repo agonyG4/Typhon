@@ -2866,6 +2866,132 @@ fn create_query_pairs(gl: &glow::Context, span_capacity: usize) -> Result<Vec<Qu
     Ok(queries)
 }
 
+// Separate, tiny frame-level pool; reuse the tested timestamp capability
+// path. Do not run alongside the diagnostic profiler, which also consumes
+// the driver's disjoint status.
+pub(in crate::egl_renderer) struct RepaintGpuTimer {
+    queries: Vec<QueryPair>,
+    pending: [Option<super::super::repaint_feedback::RepaintGpuSample>; 4],
+    path: Option<TimestampPath>,
+    epoch: u64,
+    pub(in crate::egl_renderer) feedback: super::super::repaint_feedback::RepaintFeedback,
+}
+
+impl RepaintGpuTimer {
+    pub(in crate::egl_renderer) fn new(
+        gl: &glow::Context,
+        enabled: bool,
+        load: impl FnMut(&str) -> Option<*const c_void>,
+    ) -> Self {
+        let path = if enabled && !ProfilerConfig::from_environment().gpu_timing_enabled {
+            timestamp_path(gl, QueryTargetFunctions::load_with(load)).ok()
+        } else {
+            None
+        };
+        let queries = if path.is_some() {
+            create_query_pairs(gl, 4).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Self {
+            queries,
+            pending: [None; 4],
+            path,
+            epoch: 0,
+            feedback: Default::default(),
+        }
+    }
+    pub(in crate::egl_renderer) fn active(&self) -> bool {
+        !self.queries.is_empty()
+    }
+    pub(in crate::egl_renderer) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub(in crate::egl_renderer) fn invalidate(&mut self) {
+        // Retire metadata without prematurely reusing outstanding queries.
+        for sample in self.pending.iter_mut().flatten() {
+            sample.ns = u64::MAX;
+        }
+        self.feedback.clear();
+    }
+
+    pub(in crate::egl_renderer) fn collect(&mut self, gl: &glow::Context) {
+        if !self.active() {
+            return;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch % 4 != 0 || self.pending.iter().all(Option::is_none) {
+            return;
+        }
+        let uses_disjoint = self.path.is_some_and(TimestampPath::uses_disjoint);
+        if uses_disjoint && gpu_disjoint(gl) {
+            self.invalidate();
+        }
+        let mut ready = [None; 4];
+        for (i, slot) in self.pending.iter_mut().enumerate() {
+            let Some(mut sample) = *slot else { continue };
+            let pair = self.queries[i];
+            if unsafe { gl.get_query_parameter_u32(pair.end, glow::QUERY_RESULT_AVAILABLE) } == 0
+                || unsafe { gl.get_query_parameter_u32(pair.start, glow::QUERY_RESULT_AVAILABLE) }
+                    == 0
+            {
+                continue;
+            }
+            *slot = None;
+            if sample.ns == u64::MAX {
+                continue;
+            }
+            let start = unsafe { gl.get_query_parameter_u64(pair.start, glow::QUERY_RESULT) };
+            let end = unsafe { gl.get_query_parameter_u64(pair.end, glow::QUERY_RESULT) };
+            if let Some(ns) = end.checked_sub(start) {
+                sample.ns = ns;
+                ready[i] = Some(sample);
+            }
+        }
+        // The status can change while polling. Do not publish samples until
+        // the entire read batch has passed the final disjoint check.
+        if uses_disjoint && gpu_disjoint(gl) {
+            self.invalidate();
+            return;
+        }
+        for sample in ready.into_iter().flatten() {
+            self.feedback.observe(sample, self.epoch);
+        }
+    }
+    pub(in crate::egl_renderer) fn begin(&mut self, gl: &glow::Context) -> Option<usize> {
+        if !self.active() || self.epoch % 8 != 0 {
+            return None;
+        }
+        if self.path.is_some_and(TimestampPath::uses_disjoint) && gpu_disjoint(gl) {
+            self.invalidate();
+        }
+        let slot = self.pending.iter().position(Option::is_none)?;
+        unsafe { gl.query_counter(self.queries[slot].start, glow::TIMESTAMP) };
+        Some(slot)
+    }
+    pub(in crate::egl_renderer) fn end(
+        &mut self,
+        gl: &glow::Context,
+        slot: Option<usize>,
+        mut sample: super::super::repaint_feedback::RepaintGpuSample,
+        valid: bool,
+    ) {
+        let Some(slot) = slot else {
+            return;
+        };
+        unsafe { gl.query_counter(self.queries[slot].end, glow::TIMESTAMP) };
+        if !valid {
+            sample.ns = u64::MAX;
+        }
+        self.pending[slot] = Some(sample);
+    }
+    pub(in crate::egl_renderer) fn destroy(&mut self, gl: &glow::Context) {
+        delete_query_pairs(gl, &mut self.queries);
+        self.pending = [None; 4];
+        self.feedback.clear();
+    }
+}
+
 pub(crate) struct EffectGpuProfiler {
     state: ProfilerState,
 }

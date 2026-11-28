@@ -1045,6 +1045,13 @@ impl FramePipeline<'_> {
             .effect_trace
             .enabled()
             .then(|| DamageTraceSnapshot::from_damage(&output_damage, width, height));
+        self.scene.repaint_planner.set_cost_scene_has_effects(
+            self.scene.frame_stats.effect_instances_visible != 0
+                || !matches!(execution_plan.as_ref(), FrameExecutionPlan::LegacyScene),
+        );
+        self.scene
+            .repaint_planner
+            .set_cost_command_bounds(&self.scene.commands);
         let (plan, complexity_shadow_trace) = if self.effects.effect_trace.enabled() {
             let (plan, shadow) = self
                 .scene
@@ -1239,23 +1246,41 @@ impl FramePipeline<'_> {
         let (width, height) = self.scene.current_size;
         let repair_rects = super::super::repaint_plan_output_rects(&planned.plan, width, height);
         let execution_mode = scene_execution_mode();
-        if execution_mode == SceneExecutionMode::Legacy {
+        let cache_hit = if execution_mode == SceneExecutionMode::Legacy {
+            self.scene.scene_region_cache.invalidate();
             self.scene.scene_region_plan.clear_for_legacy();
             self.scene.frame_stats.base_region_legacy_mode_frames = 1;
+            false
         } else {
-            self.scene
-                .scene_region_plan
-                .build(&self.scene.commands, &repair_rects);
-        }
+            self.scene.scene_region_cache.prepare(
+                &mut self.scene.scene_region_plan,
+                &self.scene.commands,
+                &repair_rects,
+                self.scene.scene_command_topology_generation,
+                super::super::geometry::scene_region_cache_enabled(),
+            )
+        };
         let region_plan = &self.scene.scene_region_plan;
         self.scene.frame_stats.base_region_plan_builds =
-            usize::from(execution_mode != SceneExecutionMode::Legacy);
+            usize::from(execution_mode != SceneExecutionMode::Legacy && !cache_hit);
+        self.scene.frame_stats.base_region_cache_hits = usize::from(cache_hit);
+        self.scene.frame_stats.base_region_cache_saved_pairs = if cache_hit {
+            region_plan.stats.command_repair_tests
+        } else {
+            0
+        };
         self.scene.frame_stats.base_region_input_rects = region_plan.stats.input_rects;
         self.scene.frame_stats.base_region_normalized_rects = region_plan.stats.normalized_rects;
-        self.scene.frame_stats.base_region_commands_visited =
-            region_plan.stats.outer_commands_visited;
-        self.scene.frame_stats.base_region_command_repair_tests =
-            region_plan.stats.command_repair_tests;
+        self.scene.frame_stats.base_region_commands_visited = if cache_hit {
+            0
+        } else {
+            region_plan.stats.outer_commands_visited
+        };
+        self.scene.frame_stats.base_region_command_repair_tests = if cache_hit {
+            0
+        } else {
+            region_plan.stats.command_repair_tests
+        };
         self.scene.frame_stats.base_region_planned_commands = region_plan.stats.planned_commands;
         self.scene.frame_stats.base_region_clip_pieces = region_plan.stats.clip_pieces;
         self.scene

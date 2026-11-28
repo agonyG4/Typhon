@@ -106,6 +106,7 @@ fn test_surface_signature(surface_id: u32, generation: u64) -> EglSceneSurfaceSi
         clip_y: 0,
         clip_width: 160,
         clip_height: 120,
+        opaque_region_hash: 0,
         generation,
     }
 }

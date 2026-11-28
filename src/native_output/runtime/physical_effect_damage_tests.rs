@@ -69,6 +69,7 @@ fn snapshot_with_clip(frame_id: u64, clip: PresentationClip) -> NativeFrameScene
         presentation_owner_root_surface_id: root_surface_id,
         bounds: Some(source),
         damage: NativeSurfaceDamageEvidence::AuthoritativeEmpty,
+        opaque_geometry_valid: false,
         content_generation: 1,
         commit_sequence: 1,
     });
@@ -1056,6 +1057,7 @@ fn ordered_backdrop_frame(frame_id: u64, changed_surface: Option<u32>) -> Native
             } else {
                 NativeSurfaceDamageEvidence::AuthoritativeEmpty
             },
+            opaque_geometry_valid: false,
             content_generation: 1,
             commit_sequence: frame_id,
         });

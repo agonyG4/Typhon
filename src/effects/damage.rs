@@ -766,6 +766,39 @@ pub fn align_domain_to_output_lattice(
     }
 }
 
+/// Output-only damage planning for callers that do not consume capture or
+/// dependency regions. The expanded source may be shared across instances
+/// with the same sampling radii, provided the source and output are unchanged.
+pub fn effect_output_damage_from_expanded_source(
+    footprint: EffectFootprint,
+    visible_region: &EffectRegion,
+    expanded_source: &EffectRegion,
+    output_bounds: EffectRect,
+) -> EffectRegion {
+    if expanded_source.is_empty() || visible_region.is_empty() {
+        return EffectRegion::empty();
+    }
+    let influence = effect_output_influence_region(footprint, visible_region, output_bounds);
+    expanded_source.intersect_bounded_within(&influence)
+}
+
+pub fn plan_effect_output_damage(
+    footprint: EffectFootprint,
+    visible_region: &EffectRegion,
+    source_damage: &EffectRegion,
+    output_bounds: EffectRect,
+) -> EffectRegion {
+    if source_damage.is_empty() || visible_region.is_empty() {
+        return EffectRegion::empty();
+    }
+    let expanded = source_damage.expand_clamped_xy(
+        footprint.sample_radius_x,
+        footprint.sample_radius_y,
+        output_bounds,
+    );
+    effect_output_damage_from_expanded_source(footprint, visible_region, &expanded, output_bounds)
+}
+
 pub fn plan_effect_damage(
     footprint: EffectFootprint,
     visible_region: &EffectRegion,
@@ -950,6 +983,36 @@ mod tests {
 
         assert!(full.coarsened().bounding_rect().is_none());
         assert!(!full.coarsened().is_empty());
+    }
+
+    #[test]
+    fn output_only_damage_matches_full_plan_for_fragmented_and_clipped_regions() {
+        let bounds = EffectRect::new(0, 0, 1920, 1080).unwrap();
+        let mut visible = EffectRegion::empty();
+        let mut source = EffectRegion::empty();
+        for i in 0..32 {
+            visible.push(EffectRect::new((i % 8) * 210 - 20, (i / 8) * 200, 100, 90).unwrap());
+            source.push(EffectRect::new((i % 8) * 210 + 85, (i / 8) * 200 + 20, 30, 30).unwrap());
+        }
+        for radius in [0, 1, 12, 64, 128] {
+            let footprint = EffectFootprint::symmetric(radius);
+            for src in [
+                source.clone(),
+                EffectRegion::empty(),
+                EffectRegion::from_rect(bounds),
+            ] {
+                let reference = plan_effect_damage(footprint, &visible, &src, bounds);
+                let actual = plan_effect_output_damage(footprint, &visible, &src, bounds);
+                assert_eq!(reference.output_damage, actual);
+                let expanded = src.expand_clamped_xy(radius, radius, bounds);
+                assert_eq!(
+                    actual,
+                    effect_output_damage_from_expanded_source(
+                        footprint, &visible, &expanded, bounds
+                    )
+                );
+            }
+        }
     }
 
     #[test]

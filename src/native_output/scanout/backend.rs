@@ -249,6 +249,19 @@ impl NativePaintStats {
                 NativePerfField::u64("current_damage_pixels", repaint.current_damage_pixels),
                 NativePerfField::usize("repair_damage_rects", repaint.repair_damage_rects),
                 NativePerfField::u64("repair_damage_pixels", repaint.repair_damage_pixels),
+                NativePerfField::bool("repaint_feedback_active", repaint.repaint_feedback_active),
+                NativePerfField::u64(
+                    "repaint_feedback_scissor_pixels",
+                    repaint.repaint_feedback_scissor_pixels,
+                ),
+                NativePerfField::u64(
+                    "repaint_feedback_matched_samples",
+                    u64::from(repaint.repaint_feedback_matched_samples),
+                ),
+                NativePerfField::u64(
+                    "repaint_feedback_last_gpu_ns",
+                    repaint.repaint_feedback_last_gpu_ns,
+                ),
                 NativePerfField::usize("scissor_passes", repaint.scissor_passes),
                 NativePerfField::usize("planner_passes", repaint.planner_passes),
                 NativePerfField::usize(
@@ -256,6 +269,11 @@ impl NativePaintStats {
                     repaint.planner_commands_visited,
                 ),
                 NativePerfField::usize("base_region_plan_builds", repaint.base_region_plan_builds),
+                NativePerfField::usize("base_region_cache_hits", repaint.base_region_cache_hits),
+                NativePerfField::usize(
+                    "base_region_cache_saved_pairs",
+                    repaint.base_region_cache_saved_pairs,
+                ),
                 NativePerfField::usize("base_region_input_rects", repaint.base_region_input_rects),
                 NativePerfField::usize(
                     "base_region_normalized_rects",

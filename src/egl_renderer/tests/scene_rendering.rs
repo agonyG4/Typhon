@@ -173,6 +173,7 @@ mod checkpoint_causal_snapshot_tests {
             clip_y: 0,
             clip_width: 64,
             clip_height: 64,
+            opaque_region_hash: 0,
             generation,
         }
     }
@@ -1000,6 +1001,7 @@ fn scene_cache_key_invalidates_when_surface_geometry_changes() {
         clip_y: 0,
         clip_width: 0,
         clip_height: 0,
+        opaque_region_hash: 0,
         generation: 1,
     };
     let resized_signature = EglSceneSurfaceSignature {
@@ -1054,6 +1056,7 @@ fn scene_cache_key_invalidates_when_visual_assignment_changes() {
         clip_y: 0,
         clip_width: 0,
         clip_height: 0,
+        opaque_region_hash: 0,
         generation: 1,
     };
     let cropped_signature = EglSceneSurfaceSignature {
@@ -1139,6 +1142,7 @@ fn scene_cache_key_reuses_geometry_when_visible_buffer_identity_changes() {
         clip_y: 0,
         clip_width: 0,
         clip_height: 0,
+        opaque_region_hash: 0,
         generation: 1,
     };
     let replacement = EglSceneSurfaceSignature {
@@ -1184,6 +1188,7 @@ fn scene_cache_key_reuses_geometry_when_content_generation_changes() {
         clip_y: 0,
         clip_width: 0,
         clip_height: 0,
+        opaque_region_hash: 0,
         generation: 1,
     };
     let key = EglSceneCacheKey::new(
@@ -1230,6 +1235,7 @@ fn scene_cache_hash_preserves_its_exact_surface_field_set() {
         clip_y: 0,
         clip_width: 0,
         clip_height: 0,
+        opaque_region_hash: 0,
         generation: 1,
     };
     let key = EglSceneCacheKey::new(
@@ -1256,6 +1262,10 @@ fn scene_cache_hash_preserves_its_exact_surface_field_set() {
     ));
 
     let hashed_changes = [
+        EglSceneSurfaceSignature {
+            opaque_region_hash: 1,
+            ..signature
+        },
         EglSceneSurfaceSignature {
             surface_id: 8,
             ..signature
@@ -1343,6 +1353,7 @@ fn scene_cache_key_invalidates_when_framebuffer_origin_changes() {
         clip_y: 0,
         clip_width: 0,
         clip_height: 0,
+        opaque_region_hash: 0,
         generation: 1,
     };
     let key = EglSceneCacheKey::new(
@@ -1420,6 +1431,7 @@ fn scene_cache_key_invalidates_when_dock_overlay_partition_changes() {
         clip_y: 0,
         clip_width: 0,
         clip_height: 0,
+        opaque_region_hash: 0,
         generation: 1,
     };
     let surfaces = std::slice::from_ref(&surface);

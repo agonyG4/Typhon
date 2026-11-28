@@ -1955,7 +1955,39 @@ fn structured_policy_keeps_conservative_effect_execution_authoritative() {
 }
 
 #[test]
-fn buffer_age_beyond_three_slot_history_forces_full_repaint() {
+fn extended_history_fragmentation_is_bounded_without_losing_journal() {
+    let size = (3840, 2160);
+    let mut planner = partial_planner_with_policy(
+        size,
+        partial_capabilities(),
+        PartialRepaintComplexityPolicy::StructuredExperimental,
+    );
+    for h in 0..8 {
+        planner.commit_presented_transition(OutputDamage::rects(
+            size.0,
+            size.1,
+            (0..128).map(|i| {
+                let k = h * 128 + i;
+                rect((k % 64) * 55, (k / 64) * 55, 8, 8)
+            }),
+        ));
+    }
+    let current = OutputDamage::rects(size.0, size.1, [rect(3700, 2000, 8, 8)]);
+    let plan = planner.plan(current.clone(), BufferAge::Value(9));
+    assert_eq!(plan.mode, RepaintMode::Full);
+    assert_eq!(
+        plan.fallback_reason,
+        Some(FullRepaintReason::TooManyRectangles)
+    );
+    assert_eq!(planner.history_depth(), 8);
+    assert_eq!(
+        planner.plan(current, BufferAge::Value(1)).mode,
+        RepaintMode::Partial
+    );
+}
+
+#[test]
+fn buffer_age_four_uses_three_confirmed_transitions() {
     let mut planner = partial_planner((100, 80), partial_capabilities());
     for x in [1, 10, 20] {
         let plan = planner.plan(
@@ -1964,17 +1996,115 @@ fn buffer_age_beyond_three_slot_history_forces_full_repaint() {
         );
         planner.commit_presented_transition(plan.render_damage.clone());
     }
-
-    let unsupported = planner.plan(
+    let plan = planner.plan(
         OutputDamage::rects(100, 80, [rect(30, 1, 2, 2)]),
         BufferAge::Value(4),
     );
+    assert_eq!(plan.mode, RepaintMode::Partial);
+    assert_eq!(plan.fallback_reason, None);
+    assert_eq!(plan.repair_damage.rect_count(), 4);
+    for x in [1, 10, 20, 30] {
+        assert!(plan.repair_damage.rects_slice().contains(&rect(x, 1, 2, 2)));
+    }
+}
 
-    assert_eq!(unsupported.mode, RepaintMode::Full);
+#[test]
+fn buffer_age_nine_uses_full_journal_and_ten_falls_back() {
+    let mut planner = partial_planner((100, 80), partial_capabilities());
+    for x in 0..10 {
+        planner.commit_presented_transition(OutputDamage::rects(100, 80, [rect(x, 1, 1, 1)]));
+    }
+    assert_eq!(planner.history_depth(), 8);
+    let current = OutputDamage::rects(100, 80, [rect(10, 1, 1, 1)]);
+    let plan = planner.plan(current.clone(), BufferAge::Value(9));
+    assert_eq!(plan.mode, RepaintMode::Partial);
     assert_eq!(
-        unsupported.fallback_reason,
+        plan.repair_damage,
+        OutputDamage::Rects(vec![rect(2, 1, 9, 1)])
+    );
+    let too_old = planner.plan(current, BufferAge::Value(10));
+    assert_eq!(too_old.mode, RepaintMode::Full);
+    assert_eq!(
+        too_old.fallback_reason,
         Some(FullRepaintReason::InsufficientHistory)
     );
+    assert_eq!(planner.history_depth(), 8);
+}
+
+#[test]
+fn extended_age_rejects_invalid_or_incomplete_history() {
+    let current = OutputDamage::rects(100, 80, [rect(20, 1, 2, 2)]);
+    let mut planner = partial_planner((100, 80), partial_capabilities());
+    planner.commit_presented_transition(OutputDamage::Empty);
+    assert_eq!(
+        planner
+            .plan(current.clone(), BufferAge::Value(4))
+            .fallback_reason,
+        Some(FullRepaintReason::InsufficientHistory)
+    );
+    for _ in 0..8 {
+        planner.commit_presented_transition(OutputDamage::Empty);
+    }
+    planner.commit_presented_transition(OutputDamage::Full);
+    assert_eq!(
+        planner.plan(current.clone(), BufferAge::Value(4)).mode,
+        RepaintMode::Full
+    );
+    planner.swap_failed();
+    assert_eq!(
+        planner
+            .plan(current.clone(), BufferAge::Value(4))
+            .fallback_reason,
+        Some(FullRepaintReason::FirstFrameOrInvalidated)
+    );
+    assert_eq!(software_buffer_age(20, Some(12)), BufferAge::Value(9));
+    assert_eq!(software_buffer_age(20, Some(11)), BufferAge::Value(10));
+    assert_eq!(software_buffer_age(20, None), BufferAge::Value(0));
+}
+
+#[test]
+fn extended_buffer_age_matches_full_reference_with_three_irregular_slots() {
+    let size = (128, 1);
+    let mut planner = partial_planner_with_policy(
+        size,
+        partial_capabilities(),
+        PartialRepaintComplexityPolicy::AdaptiveExperimental,
+    );
+    let mut reference = [0_u8; 128];
+    let mut slots = [[0_u8; 128]; 3];
+    let mut serials = [None; 3];
+    let mut serial = 0_u64;
+    let mut extended_repairs = 0;
+    let mut rng = 0x1234_5678_u64;
+    for frame in 0..1024 {
+        // Slot 2 is periodically dormant; the other two continue swapping.
+        let slot = if frame % 8 == 0 { 2 } else { frame % 2 };
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let x = ((rng >> 32) % 128) as usize;
+        reference[x] = reference[x].wrapping_add(1);
+        let current = OutputDamage::rects(size.0, size.1, [rect(x as i32, 0, 1, 1)]);
+        let age = software_buffer_age(serial, serials[slot]);
+        let plan = planner.plan(current.clone(), age);
+        if matches!(age, BufferAge::Value(4..=9)) && plan.mode == RepaintMode::Partial {
+            extended_repairs += 1;
+        }
+        match &plan.repair_damage {
+            OutputDamage::Full => slots[slot] = reference,
+            OutputDamage::Rects(rects) => {
+                for r in rects {
+                    let start = r.x as usize;
+                    let end = start + r.width as usize;
+                    slots[slot][start..end].copy_from_slice(&reference[start..end]);
+                }
+            }
+            OutputDamage::Empty => {}
+        }
+        assert_eq!(slots[slot], reference, "frame {frame}, age {age:?}");
+        serial += 1;
+        serials[slot] = Some(serial);
+        planner.commit_presented_transition(current);
+    }
+    assert!(extended_repairs > 100);
 }
 
 #[test]

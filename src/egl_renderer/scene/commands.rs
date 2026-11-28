@@ -279,7 +279,7 @@ fn opaque_region_output_rects(
     surface: &RenderableSurface,
     render_plan: compositor::SurfaceRenderPlan,
 ) -> Vec<EglRect> {
-    match surface.opaque_region() {
+    match surface.opaque_region_ref() {
         SurfaceOpaqueRegion::None => Vec::new(),
         SurfaceOpaqueRegion::Full => vec![egl_rect_from_target(render_plan.content_target)],
         SurfaceOpaqueRegion::Partial(rects) => rects

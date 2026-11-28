@@ -2,7 +2,7 @@ use super::*;
 use oblivion_one::compositor::{EffectAnchor, EffectAnchorScope, ResolvedEffectScene};
 use oblivion_one::effects::{
     EffectFootprint, EffectInstanceId, EffectRect, EffectRegion, EffectRegistryGeneration,
-    plan_effect_damage,
+    effect_output_damage_from_expanded_source, plan_effect_output_damage,
 };
 
 /// Immutable renderer-independent effect damage evidence for one resolved frame.
@@ -126,15 +126,35 @@ pub(crate) fn expand_physical_effect_damage(
         return NativeOutputDamage::full_output(output_width, output_height);
     }
 
+    // Source damage is immutable here (unlike the ordered backdrop path).
+    // Cache the expansion by sampling radius for this frame only. Limit the
+    // cache to common radii so arbitrary effect programs cannot grow it.
+    let mut expanded_sources = smallvec::SmallVec::<[((u32, u32), EffectRegion); 4]>::new();
     for instance in previous.instances.iter().chain(&current.instances) {
-        let plan = plan_effect_damage(
-            instance.aggregate_footprint,
-            &instance.region,
-            &source_damage,
-            output_bounds,
-        );
-        output_damage =
-            output_damage.union_effect_region(&plan.output_damage, output_width, output_height);
+        let footprint = instance.aggregate_footprint;
+        let radii = (footprint.sample_radius_x, footprint.sample_radius_y);
+        let dirty =
+            if let Some((_, expanded)) = expanded_sources.iter().find(|(key, _)| *key == radii) {
+                effect_output_damage_from_expanded_source(
+                    footprint,
+                    &instance.region,
+                    expanded,
+                    output_bounds,
+                )
+            } else {
+                let expanded = source_damage.expand_clamped_xy(radii.0, radii.1, output_bounds);
+                let dirty = effect_output_damage_from_expanded_source(
+                    footprint,
+                    &instance.region,
+                    &expanded,
+                    output_bounds,
+                );
+                if expanded_sources.len() < 4 {
+                    expanded_sources.push((radii, expanded));
+                }
+                dirty
+            };
+        output_damage = output_damage.union_effect_region(&dirty, output_width, output_height);
         if output_damage.kind == NativeDamageKind::FullOutput {
             return output_damage;
         }
@@ -216,25 +236,22 @@ pub(crate) fn expand_ordered_backdrop_content_damage(
                     .clipped_to_output(output_bounds.width, output_bounds.height)
                     .and_then(|rect| EffectRect::new(rect.x, rect.y, rect.width, rect.height))
                 {
-                    source_damage = source_damage.union(&EffectRegion::from_rect(rect));
+                    source_damage.push(rect);
                 }
             }
         }
         next_surface = source_end;
-        let plan = plan_effect_damage(
+        let dirty = plan_effect_output_damage(
             instance.aggregate_footprint,
             &instance.region,
             &source_damage,
             output_bounds,
         );
-        output_damage = output_damage.union_effect_region(
-            &plan.output_damage,
-            output_bounds.width,
-            output_bounds.height,
-        );
+        output_damage =
+            output_damage.union_effect_region(&dirty, output_bounds.width, output_bounds.height);
         // A later backdrop can observe this effect's output as well as lower
         // surface content. Keep this causal chain even when regions overlap.
-        source_damage = source_damage.union(&plan.output_damage);
+        source_damage = source_damage.union(&dirty);
     }
     Some(output_damage)
 }
@@ -247,8 +264,9 @@ fn effect_region_from_native_damage(damage: &NativeOutputDamage) -> EffectRegion
             .rects
             .iter()
             .filter_map(|rect| EffectRect::new(rect.x, rect.y, rect.width, rect.height))
-            .fold(EffectRegion::empty(), |region, rect| {
-                region.union(&EffectRegion::from_rect(rect))
+            .fold(EffectRegion::empty(), |mut region, rect| {
+                region.push(rect);
+                region
             }),
     }
 }

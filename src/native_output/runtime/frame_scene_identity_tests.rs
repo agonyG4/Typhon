@@ -463,3 +463,43 @@ fn physical_helpers_expose_decoration_and_cursor_scene_nodes() {
         Some(cursor_node)
     );
 }
+
+#[test]
+fn background_occlusion_memo_reuses_cover_for_content_changes_and_invalidates_opacity() {
+    let mut surfaces = vec![surface(1, 100, 100), surface(2, 60, 60)];
+    surfaces[0].placement = SurfacePlacement::absolute_root_at(0, 0);
+    surfaces[1].placement = SurfacePlacement::absolute_root_at(20, 20);
+    surfaces[1].opaque_region = SurfaceOpaqueRegion::Full;
+    let freeze = |surfaces: &[RenderableSurface], translucent: &[u32]| {
+        let mut scene = NativeSceneSnapshot::from_surfaces_with_scene_nodes_and_presentation_owners(
+            surfaces,
+            &[node(1), node(2)],
+            &[1, 2],
+            Vec::new(),
+            &[],
+        );
+        scene.freeze_background_occlusion(surfaces, &[], translucent, 100, 100);
+        scene
+    };
+    let old = freeze(&surfaces, &[]);
+    assert_eq!(
+        old.background_occlusion.as_ref(),
+        &[NativeDamageRect {
+            x: 20,
+            y: 20,
+            width: 60,
+            height: 60
+        }]
+    );
+    surfaces[0].generation += 1;
+    let changed = freeze(&surfaces, &[]);
+    assert!(std::sync::Arc::ptr_eq(
+        &old.background_occlusion,
+        &changed.background_occlusion
+    ));
+    let translucent = freeze(&surfaces, &[2]);
+    assert!(translucent.background_occlusion.is_empty());
+    surfaces[1].opaque_region = SurfaceOpaqueRegion::None;
+    let transparent = freeze(&surfaces, &[]);
+    assert!(transparent.background_occlusion.is_empty());
+}
