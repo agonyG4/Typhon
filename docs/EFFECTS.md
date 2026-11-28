@@ -138,11 +138,16 @@ original path. Disable incremental reuse alone with
 `baseRegionIncrementalReusedRepairs`; `baseRegionCacheSavedPairs` includes
 both exact-plan hits and incremental savings.
 For stable, sufficiently complex scenes the ordinary planner lazily indexes
-consecutive painter-order command blocks. Sparse repair queries skip only
-blocks proven outside all original repairs; broad queries, fractional
-occlusion geometry, lifecycle markers and changing topology retain the
-ordinary path. Disable independently with `TYPHON_SCENE_SPATIAL_INDEX=0`.
-The base-region command and pair counters exclude spatially skipped work.
+consecutive painter-order command blocks, with axis-strip bitsets for dispersed
+commands. Queries skip only commands proven outside all original repairs.
+Fractional occlusion endpoints on the exact 1/256 pixel grid are supported
+within bounded coordinates; unsupported geometry, lifecycle markers and
+changing topology retain the ordinary path. Spatial and incremental reuse
+can coexist, preserving cached drawable decisions. Disable independently with
+`TYPHON_SCENE_SPATIAL_INDEX=0`. The base-region command and pair counters
+exclude spatially skipped work. Performance snapshots expose
+`baseRegionSpatialQueries`, `baseRegionSpatialIndexBuilds` (attempts),
+`baseRegionSpatialSkippedCommands`, and `baseRegionSpatialSkippedPairs`.
 
 ## Shared window blur
 

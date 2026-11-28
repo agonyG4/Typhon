@@ -1307,6 +1307,26 @@ impl FramePipeline<'_> {
         } else {
             region_plan.incremental_reused_repairs
         };
+        self.scene.frame_stats.base_region_spatial_queries = if cache_hit {
+            0
+        } else {
+            region_plan.spatial_queries
+        };
+        self.scene.frame_stats.base_region_spatial_index_builds = if cache_hit {
+            0
+        } else {
+            region_plan.spatial_index_builds
+        };
+        self.scene.frame_stats.base_region_spatial_skipped_commands = if cache_hit {
+            0
+        } else {
+            region_plan.spatial_skipped_commands
+        };
+        self.scene.frame_stats.base_region_spatial_skipped_pairs = if cache_hit {
+            0
+        } else {
+            region_plan.spatial_skipped_pairs
+        };
         self.scene.frame_stats.base_region_input_rects = region_plan.stats.input_rects;
         self.scene.frame_stats.base_region_normalized_rects = region_plan.stats.normalized_rects;
         self.scene.frame_stats.base_region_commands_visited = if cache_hit {

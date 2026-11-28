@@ -278,6 +278,22 @@ impl NativePaintStats {
                     "base_region_incremental_reused_repairs",
                     repaint.base_region_incremental_reused_repairs,
                 ),
+                NativePerfField::usize(
+                    "base_region_spatial_queries",
+                    repaint.base_region_spatial_queries,
+                ),
+                NativePerfField::usize(
+                    "base_region_spatial_index_builds",
+                    repaint.base_region_spatial_index_builds,
+                ),
+                NativePerfField::usize(
+                    "base_region_spatial_skipped_commands",
+                    repaint.base_region_spatial_skipped_commands,
+                ),
+                NativePerfField::usize(
+                    "base_region_spatial_skipped_pairs",
+                    repaint.base_region_spatial_skipped_pairs,
+                ),
                 NativePerfField::usize("base_region_input_rects", repaint.base_region_input_rects),
                 NativePerfField::usize(
                     "base_region_normalized_rects",
