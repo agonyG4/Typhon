@@ -825,6 +825,16 @@ impl FramePipeline<'_> {
                 &mut self.scene.checkpoint_signature_scratch,
                 &mut self.scene.checkpoint_command_arena,
             );
+            #[cfg(feature = "wallpaper-runtime")]
+            if let Some((layer, revision)) = self.resources.wallpaper_pixel_source()
+                && !snapshot.mark_native_wallpaper(layer, revision)
+            {
+                // A command without complete causal evidence cannot authorize
+                // reuse of any wallpaper-dependent pixels.
+                self.effects
+                    .effect_resources
+                    .invalidate_checkpoint_capture_contents();
+            }
             self.scene.frame_stats.checkpoint_snapshot_builds = 1;
         } else {
             // The serial advances even on legacy/skipped frames. Invalidate

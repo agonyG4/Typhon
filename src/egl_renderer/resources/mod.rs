@@ -218,6 +218,8 @@ pub(super) struct RendererResourceState {
     upload: UploadScratch,
     wallpaper_texture: Option<glow::Texture>,
     wallpaper_surface: Option<u32>,
+    #[cfg(feature = "wallpaper-runtime")]
+    wallpaper_pixel_revision: u64,
 }
 
 impl RendererResourceState {
@@ -229,6 +231,8 @@ impl RendererResourceState {
             upload: UploadScratch::default(),
             wallpaper_texture: None,
             wallpaper_surface: None,
+            #[cfg(feature = "wallpaper-runtime")]
+            wallpaper_pixel_revision: 0,
         }
     }
 
@@ -256,6 +260,21 @@ impl RendererResourceState {
         let changed = self.wallpaper_texture.is_some() && self.wallpaper_surface != surface;
         self.wallpaper_surface = surface;
         changed
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) fn set_wallpaper_pixel_revision(&mut self, revision: u64) {
+        self.wallpaper_pixel_revision = revision;
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) fn wallpaper_pixel_source(&self) -> Option<(super::geometry::EglDrawLayer, u64)> {
+        self.wallpaper_texture?;
+        let layer = self.wallpaper_surface.map_or(
+            super::geometry::EglDrawLayer::Solid(compositor::ServerFrameColor::OutputBackground),
+            super::geometry::EglDrawLayer::Surface,
+        );
+        Some((layer, self.wallpaper_pixel_revision))
     }
 
     pub(super) fn next_upload_maintenance_deadline(&self) -> Option<std::time::Instant> {

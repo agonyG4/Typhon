@@ -67,8 +67,11 @@ Wallpaper pixel revisions are carried by rendered output commits. Damage is
 acknowledged only by presentation of that revision, including after discarded
 or superseded frames. A new wallpaper image still damages the full output
 because the producer exposes no dirty rectangles, but it no longer clears
-the buffer-age journal or the learned repaint cost. Pixel-dependent effect
-caches remain conservatively invalidated.
+the buffer-age journal or the learned repaint cost. Native wallpaper pixel revisions are included in the checkpoint draw-layer
+identity. The ordinary causal prefix and regional damage proofs invalidate
+dependent effects, without discarding unrelated caches or the causal arena.
+Full output damage remains conservative because producer dirty rectangles
+are unavailable.
 
 ## Independent wallpaper provider package
 

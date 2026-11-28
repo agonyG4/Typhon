@@ -25,6 +25,8 @@ impl EglCheckpointRectBits {
 pub(in crate::egl_renderer) enum EglCheckpointPixelSourceIdentity {
     Layer(EglDrawLayer),
     Surface(EglSceneSurfaceSignature),
+    #[cfg(feature = "wallpaper-runtime")]
+    NativeWallpaper(u64),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -272,6 +274,31 @@ impl EglCheckpointSceneCausalSnapshot {
                 .map(|(&group, &owner)| (group, owner)),
         );
         signatures.clear();
+    }
+
+    /// The native wallpaper substitutes this exact draw layer without
+    /// updating the Wayland commit sequence. Mark all copies (including a
+    /// workspace echo) so ordinary prefix/region proofs see the new pixels.
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(in crate::egl_renderer) fn mark_native_wallpaper(
+        &mut self,
+        layer: EglDrawLayer,
+        revision: u64,
+    ) -> bool {
+        let mut proven = true;
+        for command in self
+            .commands
+            .iter_mut()
+            .filter(|command| command.layer == layer)
+        {
+            if command.pixel_source.is_some() {
+                command.pixel_source =
+                    Some(EglCheckpointPixelSourceIdentity::NativeWallpaper(revision));
+            } else {
+                proven = false;
+            }
+        }
+        proven
     }
 
     pub(in crate::egl_renderer) fn recycle_tail(
@@ -762,6 +789,40 @@ mod prefix_change_damage_tests {
             .expect("paired commands give bounded damage");
         assert!(damage.intersects_rect(EffectRect::new(790, 540, 10, 10).unwrap()));
         assert!(!damage.intersects_rect(EffectRect::new(720, 1000, 480, 68).unwrap()));
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    #[test]
+    fn native_wallpaper_revision_invalidates_only_dependent_commands() {
+        let layer = EglDrawLayer::Surface(123);
+        let mut previous = scene(vec![
+            command(SHADOW, 0.0, 0.0, 20.0, 20.0),
+            command(layer, 100.0, 100.0, 300.0, 200.0),
+            command(layer, 500.0, 100.0, 300.0, 200.0),
+        ]);
+        let mut current = previous.clone();
+        assert!(previous.mark_native_wallpaper(layer, 1));
+        assert!(current.mark_native_wallpaper(layer, 2));
+        assert_eq!(previous.unchanged_command_prefix_len(&current), 1);
+        assert!(!previous.only_surface_content_changed_before(&current, 3));
+        let damage = previous
+            .prefix_change_damage(&current, 3, &Default::default())
+            .unwrap();
+        assert!(damage.intersects_rect(EffectRect::new(150, 150, 10, 10).unwrap()));
+        assert!(damage.intersects_rect(EffectRect::new(550, 150, 10, 10).unwrap()));
+        assert!(!damage.intersects_rect(EffectRect::new(0, 0, 20, 20).unwrap()));
+        assert!(
+            previous
+                .prefix_change_damage(&current, 1, &Default::default())
+                .unwrap()
+                .is_empty()
+        );
+        let mut fallback = scene(vec![command(layer, 100.0, 100.0, 300.0, 200.0)]);
+        let static_snapshot = fallback.clone();
+        assert!(fallback.mark_native_wallpaper(layer, 1));
+        assert_eq!(fallback.unchanged_command_prefix_len(&static_snapshot), 0);
+        fallback.commands[0].pixel_source = None;
+        assert!(!fallback.mark_native_wallpaper(layer, 2));
     }
 
     #[test]

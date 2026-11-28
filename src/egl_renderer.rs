@@ -287,12 +287,11 @@ impl GlesSceneRenderer {
     #[cfg(feature = "wallpaper-runtime")]
     fn note_wallpaper_content_changed(&mut self) {
         self.wallpaper_revision.changed();
-        // Ordinary Wayland surface signatures cannot prove native wallpaper
-        // pixels unchanged. Keep geometry and buffer-age history, but expire
-        // pixel-dependent checkpoint/blur caches.
-        self.effect_runtime
-            .effect_resources
-            .invalidate_checkpoint_capture_contents();
+        // Native pixels enter the ordinary checkpoint command identity.
+        // Existing causal prefix/region proofs invalidate dependent effects,
+        // without dropping unrelated textures or the reusable causal arena.
+        self.resources
+            .set_wallpaper_pixel_revision(self.wallpaper_revision.current());
     }
 
     pub(crate) fn finish_render_work(&self) {
