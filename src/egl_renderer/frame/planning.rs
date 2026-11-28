@@ -37,6 +37,45 @@ use super::{
     types::{CaptureCursorOverlay, EglFrameOutcome, EglSceneDrawRequest, FrameSkipReason},
 };
 
+/// Every value affecting the rounded mask or shadow footprint must be
+/// included in the command-cache identity, including CSD frame insets.
+fn fold_window_corner_signature(
+    mut signature: u64,
+    masks: &[oblivion_one::window_corners::WindowCornerMask],
+) -> u64 {
+    for mask in masks {
+        for word in [
+            u64::from(mask.root_surface_id),
+            u64::from(mask.radius.to_bits()),
+            u64::from(mask.focused),
+        ]
+        .into_iter()
+        .chain(mask.insets.map(|inset| u64::from(inset.to_bits())))
+        {
+            signature = (signature ^ word).wrapping_mul(0x1000_0000_01b3);
+        }
+    }
+    signature
+}
+
+#[cfg(test)]
+#[test]
+fn corner_signature_tracks_every_inset() {
+    let mask = oblivion_one::window_corners::WindowCornerMask {
+        root_surface_id: 1,
+        radius: 12.0,
+        insets: [0.0; 4],
+        focused: true,
+    };
+    let base = fold_window_corner_signature(0x1234, &[mask]);
+    for index in 0..4 {
+        let mut changed = mask;
+        changed.insets[index] = 3.5;
+        assert_ne!(base, fold_window_corner_signature(0x1234, &[changed]));
+    }
+    assert_eq!(base, fold_window_corner_signature(0x1234, &[mask]));
+}
+
 /// Shell candidates still on the shared backdrop after validation.
 fn shell_backdrop_consumers(
     scene: &compositor::ResolvedEffectScene,
@@ -612,16 +651,8 @@ impl FramePipeline<'_> {
         }
         // Corner radius or window-mode changes alter the drawn shape without
         // touching any surface, so they must invalidate cached commands.
-        for mask in request.window_corners {
-            for word in [
-                u64::from(mask.root_surface_id),
-                u64::from(mask.radius.to_bits()),
-                u64::from(mask.focused),
-            ] {
-                scene_presentation_signature =
-                    (scene_presentation_signature ^ word).wrapping_mul(0x1000_0000_01b3);
-            }
-        }
+        scene_presentation_signature =
+            fold_window_corner_signature(scene_presentation_signature, request.window_corners);
         let candidate_scene_key = EglSceneCacheKey::new_with_decorations_and_external_overlay_ids(
             frame.width,
             frame.height,

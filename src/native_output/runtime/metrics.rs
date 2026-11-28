@@ -29,6 +29,9 @@ pub(super) struct NativeRenderTelemetry {
     buffer_age_buckets: [u64; RENDER_BUFFER_AGE_BUCKET_COUNT],
     partial_repair_pixels: u64,
     full_output_pixels: u64,
+    base_region_plan_builds: u64,
+    base_region_cache_hits: u64,
+    base_region_cache_saved_pairs: u64,
     full_repaint_reasons: [u64; RENDER_REPAINT_REASON_COUNT],
     gpu_residency: crate::gpu_residency::GpuResidencyRendererSummary,
     pub(super) resource_efficiency: ResourceEfficiencyMetrics,
@@ -43,6 +46,9 @@ pub(super) struct NativeRenderTelemetrySnapshot {
     pub(super) buffer_age_buckets: [u64; RENDER_BUFFER_AGE_BUCKET_COUNT],
     pub(super) partial_repair_pixels: u64,
     pub(super) full_output_pixels: u64,
+    pub(super) base_region_plan_builds: u64,
+    pub(super) base_region_cache_hits: u64,
+    pub(super) base_region_cache_saved_pairs: u64,
     pub(super) full_repaint_reasons: [u64; RENDER_REPAINT_REASON_COUNT],
 }
 
@@ -65,6 +71,7 @@ impl NativeRenderTelemetry {
         output_height: u32,
     ) {
         self.gpu_residency = stats.gpu_residency;
+        self.record_region_planning(&stats);
         self.record_render_us(render_us);
         self.record_repaint(
             stats.repaint_mode,
@@ -88,6 +95,7 @@ impl NativeRenderTelemetry {
     pub(super) fn record_native_paint(&mut self, stats: NativePaintStats) {
         self.record_render_us(stats.render_us);
         if let Some(repaint) = stats.gles_repaint {
+            self.record_region_planning(&repaint);
             self.record_repaint(
                 repaint.repaint_mode,
                 repaint.buffer_age,
@@ -96,6 +104,18 @@ impl NativeRenderTelemetry {
                 repaint.fallback_reason,
             );
         }
+    }
+
+    fn record_region_planning(&mut self, stats: &GlesSceneFrameStats) {
+        self.base_region_plan_builds = self
+            .base_region_plan_builds
+            .saturating_add(stats.base_region_plan_builds as u64);
+        self.base_region_cache_hits = self
+            .base_region_cache_hits
+            .saturating_add(stats.base_region_cache_hits as u64);
+        self.base_region_cache_saved_pairs = self
+            .base_region_cache_saved_pairs
+            .saturating_add(stats.base_region_cache_saved_pairs as u64);
     }
 
     pub(super) fn record_repaint(
@@ -142,6 +162,9 @@ impl NativeRenderTelemetry {
             buffer_age_buckets: self.buffer_age_buckets,
             partial_repair_pixels: self.partial_repair_pixels,
             full_output_pixels: self.full_output_pixels,
+            base_region_plan_builds: self.base_region_plan_builds,
+            base_region_cache_hits: self.base_region_cache_hits,
+            base_region_cache_saved_pairs: self.base_region_cache_saved_pairs,
             full_repaint_reasons: self.full_repaint_reasons,
         }
     }
@@ -181,6 +204,9 @@ impl NativeRenderTelemetry {
             buffer_age_buckets,
             partial_repair_pixels: snapshot.partial_repair_pixels,
             full_output_pixels: snapshot.full_output_pixels,
+            base_region_plan_builds: snapshot.base_region_plan_builds,
+            base_region_cache_hits: snapshot.base_region_cache_hits,
+            base_region_cache_saved_pairs: snapshot.base_region_cache_saved_pairs,
             full_repaint_reasons,
         }
     }
@@ -1683,6 +1709,23 @@ mod tests {
             2
         );
         assert_ne!(fields[3].value, fields[4].value);
+    }
+
+    #[test]
+    fn region_cache_telemetry_counts_hits_and_builds_separately() {
+        let mut telemetry = NativeRenderTelemetry::default();
+        let mut stats = GlesSceneFrameStats::default();
+        stats.base_region_plan_builds = 1;
+        telemetry.record_region_planning(&stats);
+        stats.base_region_plan_builds = 0;
+        stats.base_region_cache_hits = 1;
+        stats.base_region_cache_saved_pairs = 42;
+        telemetry.record_region_planning(&stats);
+        telemetry.record_region_planning(&stats);
+        let snapshot = telemetry.control_snapshot();
+        assert_eq!(snapshot.base_region_plan_builds, 1);
+        assert_eq!(snapshot.base_region_cache_hits, 2);
+        assert_eq!(snapshot.base_region_cache_saved_pairs, 84);
     }
 
     #[test]

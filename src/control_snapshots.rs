@@ -767,6 +767,12 @@ pub struct RepaintPerformanceSnapshot {
     pub buffer_age_buckets: std::collections::BTreeMap<String, u64>,
     pub partial_repair_pixels: u64,
     pub full_output_pixels: u64,
+    #[serde(default)]
+    pub base_region_plan_builds: u64,
+    #[serde(default)]
+    pub base_region_cache_hits: u64,
+    #[serde(default)]
+    pub base_region_cache_saved_pairs: u64,
     pub full_repaint_reasons: std::collections::BTreeMap<String, u64>,
 }
 

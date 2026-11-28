@@ -300,7 +300,13 @@ const MAX_CACHED_SCENE_CLIPS: usize = 2048;
 pub(super) struct SceneRegionPlanCache {
     generation: u64,
     active_valid: bool,
-    previous: std::collections::VecDeque<SceneRegionPlan>,
+    previous: std::collections::VecDeque<CachedSceneRegionPlan>,
+}
+
+#[derive(Debug)]
+struct CachedSceneRegionPlan {
+    generation: u64,
+    plan: SceneRegionPlan,
 }
 
 impl SceneRegionPlanCache {
@@ -332,33 +338,56 @@ impl SceneRegionPlanCache {
             return false;
         }
         if self.generation != generation {
-            self.invalidate();
+            // Retire old plans logically, but retain their bounded arenas for
+            // reuse. They cannot match the new generation.
+            self.active_valid = false;
             self.generation = generation;
+            for entry in &mut self.previous {
+                entry.generation = 0;
+            }
         }
         if self.active_valid && active.repairs == repairs && active.is_executable_for(commands) {
             return true;
         }
-        if let Some(index) = self
-            .previous
-            .iter()
-            .position(|plan| plan.repairs == repairs && plan.is_executable_for(commands))
-        {
+        if let Some(index) = self.previous.iter().position(|entry| {
+            entry.generation == generation
+                && entry.plan.repairs == repairs
+                && entry.plan.is_executable_for(commands)
+        }) {
             let hit = self.previous.remove(index).expect("matched cache entry");
-            let old = std::mem::replace(active, hit);
+            let old = std::mem::replace(active, hit.plan);
             if self.active_valid {
-                self.previous.push_front(old);
+                self.previous.push_front(CachedSceneRegionPlan {
+                    generation,
+                    plan: old,
+                });
+            } else if old.cacheable() {
+                // Old active storage is reusable, never a valid plan.
+                self.previous.push_back(CachedSceneRegionPlan {
+                    generation: 0,
+                    plan: old,
+                });
             }
             self.active_valid = true;
             return true;
         }
 
         if self.active_valid {
-            let scratch = if self.previous.len() == 2 {
-                self.previous.pop_back().expect("full cache")
+            let scratch = if let Some(index) = self
+                .previous
+                .iter()
+                .rposition(|entry| entry.generation == 0)
+            {
+                self.previous.remove(index).expect("retired arena").plan
+            } else if self.previous.len() == 2 {
+                self.previous.pop_back().expect("full cache").plan
             } else {
                 SceneRegionPlan::default()
             };
-            self.previous.push_front(std::mem::replace(active, scratch));
+            self.previous.push_front(CachedSceneRegionPlan {
+                generation,
+                plan: std::mem::replace(active, scratch),
+            });
         }
         active.build(commands, repairs);
         self.active_valid = active.cacheable();
@@ -1818,6 +1847,33 @@ mod tests {
         assert!(!cache.prepare(&mut plan, &commands, &repairs[1..], 1, true));
         assert!(!cache.prepare(&mut plan, &commands, &[], 1, true));
         assert!(!cache.prepare(&mut plan, &commands, &repairs[..1], 1, true));
+    }
+
+    #[test]
+    fn persistent_region_cache_recycles_retired_generation_storage() {
+        let bounds = EglRect::new(0.0, 0.0, 100.0, 100.0);
+        let commands = vec![test_command(bounds, vec![bounds])];
+        let repairs = [
+            OutputRect::new(0, 0, 50, 50),
+            OutputRect::new(50, 50, 50, 50),
+        ];
+        let mut active = SceneRegionPlan::default();
+        let mut cache = SceneRegionPlanCache::default();
+        assert!(!cache.prepare(&mut active, &commands, &repairs[..1], 1, true));
+        let first = active.repairs.as_ptr();
+        assert!(!cache.prepare(&mut active, &commands, &repairs[1..], 1, true));
+        let second = active.repairs.as_ptr();
+        assert_ne!(first, second);
+        for generation in 2..100 {
+            assert!(!cache.prepare(&mut active, &commands, &repairs[..1], generation, true));
+            assert_eq!(active.repairs.as_ptr(), second);
+            assert!(!cache.prepare(&mut active, &commands, &repairs[1..], generation, true));
+            assert_eq!(active.repairs.as_ptr(), first);
+            assert!(cache.prepare(&mut active, &commands, &repairs[..1], generation, true));
+            assert_eq!(active.repairs.as_ptr(), second);
+        }
+        cache.invalidate();
+        assert!(cache.previous.is_empty());
     }
 
     #[test]
