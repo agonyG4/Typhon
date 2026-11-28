@@ -453,6 +453,45 @@ impl CompositorState {
         self.fullscreen_composition_plan_for_eligibility(eligibility)
     }
 
+    fn fullscreen_owner_composition_mode(
+        &self,
+        owner_root_surface_id: u32,
+        exactly_covers_output: bool,
+    ) -> FullscreenCompositionMode {
+        if exactly_covers_output
+            && self
+                .active_scene_surfaces()
+                .iter()
+                .any(|surface| surface.surface_id == owner_root_surface_id)
+            && self.surface_is_visible_in_active_scene(owner_root_surface_id)
+            && !self
+                .toplevel_window_state(owner_root_surface_id)
+                .is_some_and(WindowState::is_minimized)
+            && !self.presentation_animation_pending_for_root(owner_root_surface_id)
+            && self.workspace_presentation.transition().is_none()
+        {
+            FullscreenCompositionMode::Dominant
+        } else {
+            FullscreenCompositionMode::Transitioning
+        }
+    }
+
+    /// Wallpaper admission needs the same mode, not the culling sets or
+    /// diagnostic counters. Share the exact predicate with the full plan.
+    pub(in crate::compositor) fn wallpaper_fullscreen_dominant(&self) -> bool {
+        if self.workspace_overview_on_presenting_output() {
+            return false;
+        }
+        let eligibility = self.fullscreen_presentation_eligibility();
+        eligibility.owner.is_some_and(|owner| {
+            self.fullscreen_owner_composition_mode(
+                owner.owner_root_surface_id,
+                eligibility.exactly_covers_output,
+            )
+            .is_dominant()
+        })
+    }
+
     fn fullscreen_composition_plan_for_eligibility(
         &self,
         eligibility: FullscreenPresentationEligibility,
@@ -464,28 +503,10 @@ impl CompositorState {
             return FullscreenCompositionPlan::default();
         };
         let owner_root_surface_id = owner.owner_root_surface_id;
-        let owner_present = self
-            .active_scene_surfaces()
-            .iter()
-            .any(|surface| surface.surface_id == owner_root_surface_id);
-        let owner_visible = self.surface_is_visible_in_active_scene(owner_root_surface_id)
-            && !self
-                .toplevel_window_state(owner_root_surface_id)
-                .is_some_and(WindowState::is_minimized);
-        // A workspace slide composes both participating workspaces; dominant
-        // culling would drop the other workspace's windows mid-slide.
-        let transition_pending = self
-            .presentation_animation_pending_for_root(owner_root_surface_id)
-            || self.workspace_presentation.transition().is_some();
-        let mode = if owner_present
-            && owner_visible
-            && eligibility.exactly_covers_output
-            && !transition_pending
-        {
-            FullscreenCompositionMode::Dominant
-        } else {
-            FullscreenCompositionMode::Transitioning
-        };
+        let mode = self.fullscreen_owner_composition_mode(
+            owner_root_surface_id,
+            eligibility.exactly_covers_output,
+        );
         let owner_occludes_underlays = mode.is_dominant()
             && self.fullscreen_owner_proves_full_occlusion(owner_root_surface_id, eligibility);
         let mut plan = FullscreenCompositionPlan {

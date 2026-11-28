@@ -2410,6 +2410,10 @@ impl OwnCompositorServer {
             .min()
     }
 
+    pub fn wallpaper_fullscreen_dominant(&self) -> bool {
+        self.state.wallpaper_fullscreen_dominant()
+    }
+
     pub fn fullscreen_render_plan_metrics(&self) -> FullscreenRenderPlanMetrics {
         self.state.fullscreen_render_plan_metrics()
     }

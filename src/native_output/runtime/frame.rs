@@ -2819,9 +2819,7 @@ fn wallpaper_output_for_server(
     Some((
         output.get(),
         server.paper_wallpaper_surface_id(),
-        !server
-            .fullscreen_render_plan_metrics()
-            .fullscreen_composition_active,
+        !server.wallpaper_fullscreen_dominant(),
         server
             .logical_output_refresh_millihz(output)
             .unwrap_or(60_000),

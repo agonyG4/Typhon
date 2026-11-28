@@ -10,8 +10,13 @@ protocol and GPU tests below. It remains available in Git history.
 ## Native compositor backend
 
 Build with `cargo build --release` in Typhon.
-The backend is enabled by default; set `TYPHON_WALLPAPER_RUNTIME=0` in
-the compositor environment to disable it. It registers its own display on the running
+The backend is enabled automatically when the provider is installed or a
+same-UID WallFrame socket is present at compositor startup. Set
+`TYPHON_WALLPAPER_RUNTIME=0` to disable it, or `=1` to explicitly allow
+discovery during a session. Without a provider at startup, there are no
+wallpaper discovery timers, scene queries or socket watches. Installing the
+plugin in that case requires a normal session restart (or explicit opt-in
+at startup), not a rebuild. It registers its own display on the running
 Waywallen daemon, using the owning GLES context, and publishes an optional
 texture at the compositor's output-background draw slot. New frames trigger
 full scene damage and invalidate retained backdrop history. The producer's
@@ -40,7 +45,7 @@ daemon owns the actual auto-replay policy (configure fullscreen=pause or stop).
 The reactor observes the display socket with edge-triggered epoll after the
 handshake, preserving the configured FPS cap. It does not request periodic
 wallpaper repaints while the connected socket is idle. Missing daemons are
-checked at a bounded 250 ms cadence without repainting. Set
+checked at a bounded one-second cadence without repainting, only when the runtime is enabled. Set
 `TYPHON_WALLPAPER_EVENT_DRIVEN=0` for the legacy periodic scheduler. Production
 resource benchmarks remain follow-ups. No change to the UI.
 

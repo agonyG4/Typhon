@@ -28,10 +28,7 @@ impl NativeRuntime {
                     &*self.head.scanout,
                     NativeScanoutBackend::AtomicEglGbm(_) | NativeScanoutBackend::NativeEglGbm(_)
                 )
-                && !self
-                    .server
-                    .fullscreen_render_plan_metrics()
-                    .fullscreen_composition_active;
+                && !self.server.wallpaper_fullscreen_dominant();
             crate::egl_renderer::wallpaper::publish_visibility(self.head.output_id.get(), visible);
             if visible {
                 return Some(crate::egl_renderer::wallpaper::frame_interval_ns());

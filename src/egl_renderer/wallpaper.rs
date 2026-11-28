@@ -1,6 +1,6 @@
 //! Optional external wallpaper provider consumer on the owning EGL render thread.
-//! One GPU blit into compositor-owned storage decouples producer buffer lifetime
-//! from retained scene/effect replay. No CPU pixel transfer and no global daemon
+//! Direct DMA-BUF sampling retains a producer lease until GPU completion.
+//! Snapshot fallback decouples idle presentation from the producer. No global daemon
 //! state changes. The external compositor scheduler still owns render cadence.
 use super::{EglInstance, native_fence::NativeFenceFunctions};
 mod native;
@@ -24,7 +24,33 @@ static NEXT_DISPLAY: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn runtime_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_WALLPAPER_RUNTIME").is_none_or(|v| v != "0"))
+    *ENABLED.get_or_init(|| {
+        let requested = std::env::var_os("TYPHON_WALLPAPER_RUNTIME");
+        runtime_policy(requested.as_deref().and_then(std::ffi::OsStr::to_str), || {
+            provider_installed() || daemon_socket_available()
+        })
+    })
+}
+
+fn runtime_policy(requested: Option<&str>, available: impl FnOnce() -> bool) -> bool {
+    match requested {
+        Some("0") => false,
+        Some("1") => true,
+        _ => available(),
+    }
+}
+
+/// Evaluate once per compositor process, never on the hot rendering path.
+/// Explicit opt-in permits a provider to be installed/started during a session.
+fn provider_installed() -> bool {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+    data_home.is_some_and(|root| {
+        root.join("astrea/plugins/org.astrea.wallpaper-engine/manifest.json")
+            .is_file()
+    })
 }
 
 // The reactor owns visibility, while the EGL render worker owns the display
@@ -732,6 +758,14 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn wallpaper_policy_dormant_without_provider_and_explicit_override() {
+        assert!(!runtime_policy(None, || false));
+        assert!(runtime_policy(None, || true));
+        assert!(!runtime_policy(Some("0"), || panic!("disabled must not probe")));
+        assert!(runtime_policy(Some("1"), || panic!("explicit opt-in must not probe")));
+    }
 
     #[test]
     fn wallpaper_revision_tracks_exact_presented_transition() {

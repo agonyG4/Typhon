@@ -1790,7 +1790,9 @@ pub(in crate::compositor::tests) fn spawn_controllable_test_server(
                         let _ = reply.send(server.state.fullscreen_presentation_eligibility());
                     }
                     ServerCommand::CaptureFullscreenRenderPlanMetrics(reply) => {
-                        let _ = reply.send(server.fullscreen_render_plan_metrics());
+                        let metrics = server.fullscreen_render_plan_metrics();
+                        assert_eq!(server.wallpaper_fullscreen_dominant(), metrics.fullscreen_composition_active);
+                        let _ = reply.send(metrics);
                     }
                     ServerCommand::CaptureConfigureSerial(reply) => {
                         let _ = reply.send(server.state.next_configure_serial);
