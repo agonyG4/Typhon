@@ -22,6 +22,44 @@ use std::{
 
 static NEXT_DISPLAY: AtomicU64 = AtomicU64::new(1);
 
+// Unknown preserves bounded discovery on platforms where the watch failed.
+// Only the native reactor publishes this state. Existing sessions keep the
+// render path admitted until their owned GPU resources have been retired.
+static DISCOVERY_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static NATIVE_SESSIONS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn publish_discovery_state(available: Option<bool>) {
+    DISCOVERY_STATE.store(
+        available.map_or(0, |v| if v { 2 } else { 1 }),
+        Ordering::Release,
+    );
+}
+
+pub(crate) fn has_native_sessions() -> bool {
+    NATIVE_SESSIONS.load(Ordering::Acquire) != 0
+}
+
+pub(crate) fn provider_may_render() -> bool {
+    runtime_enabled() && (DISCOVERY_STATE.load(Ordering::Acquire) != 1 || has_native_sessions())
+}
+
+struct NativeSessionPresence(bool);
+impl NativeSessionPresence {
+    fn new(native_output: bool) -> Self {
+        if native_output {
+            NATIVE_SESSIONS.fetch_add(1, Ordering::Release);
+        }
+        Self(native_output)
+    }
+}
+impl Drop for NativeSessionPresence {
+    fn drop(&mut self) {
+        if self.0 {
+            NATIVE_SESSIONS.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 pub(crate) fn runtime_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -450,6 +488,7 @@ struct Session {
     observer: Option<std::sync::Arc<SocketPublication>>,
     published_interest: Option<(bool, Option<Instant>)>,
     output: Option<u64>,
+    _presence: NativeSessionPresence,
 }
 
 fn socket_path() -> io::Result<PathBuf> {
@@ -498,6 +537,7 @@ impl Session {
             observer: None,
             published_interest: None,
             output,
+            _presence: NativeSessionPresence::new(output.is_some()),
         })
     }
 

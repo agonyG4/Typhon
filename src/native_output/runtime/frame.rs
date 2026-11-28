@@ -2812,7 +2812,7 @@ impl NativeFrameRenderer {
 fn wallpaper_output_for_server(
     server: &OwnCompositorServer,
 ) -> Option<(u64, Option<u32>, bool, u32)> {
-    if !crate::egl_renderer::wallpaper::runtime_enabled() {
+    if !crate::egl_renderer::wallpaper::provider_may_render() {
         return None;
     }
     let output = server.presenting_output_id()?;

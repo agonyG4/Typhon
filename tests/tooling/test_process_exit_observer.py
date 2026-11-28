@@ -22,6 +22,34 @@ OBSERVER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(OBSERVER)
 
 
+class WallpaperSessionTests(unittest.TestCase):
+    def test_last_session_stops_provider_and_disabled_policy_is_respected(self):
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path) / "astrea/plugins/org.astrea.wallpaper-engine"
+            root.mkdir(parents=True)
+            (root / "manifest.json").write_text("{}")
+            runtime = Path(path) / "runtime"
+            runtime.mkdir()
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": path, "XDG_RUNTIME_DIR": str(runtime),
+                                              "TYPHON_WALLPAPER_RUNTIME": "1", "ASTREA_SESSION_INSTANCE": ""}), \
+                 mock.patch.object(OBSERVER, "wallpaper_service") as control:
+                with OBSERVER.wallpaper_session():
+                    with OBSERVER.wallpaper_session():
+                        pass
+                    self.assertEqual([c.args[0] for c in control.call_args_list], ["start", "start"])
+                self.assertEqual([c.args[0] for c in control.call_args_list], ["start", "start", "stop"])
+                control.reset_mock()
+                (root / "disabled").touch()
+                with OBSERVER.wallpaper_session():
+                    pass
+                control.assert_called_once_with("stop")
+                control.reset_mock()
+                (root / "manifest.json").unlink()
+                with OBSERVER.wallpaper_session():
+                    pass
+                control.assert_not_called()
+
+
 class ExitClassificationTests(unittest.TestCase):
     def test_zero_exit_is_successful_shutdown(self):
         result = OBSERVER.classify_wait_result(0, compositor_was_direct_child=True)

@@ -776,6 +776,8 @@ pub(crate) struct NativeRuntime {
     acquire_watches: ExplicitSyncWatchRegistry,
     parked_acquire_watches: Vec<oblivion_one::compositor::AcquireWatchRequest>,
     event_loop: NativeEventLoop,
+    #[cfg(feature = "wallpaper-runtime")]
+    wallpaper_discovery: Option<scene_liveness::WallpaperDiscovery>,
     dmem_foreground: oblivion_one::native::dmem_foreground::DmemForeground,
     dmabuf_gpu_release_registry: DmabufGpuReleaseRegistry,
     control_server: NativeControlServer,

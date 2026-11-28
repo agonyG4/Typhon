@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -456,9 +458,81 @@ def run(args: argparse.Namespace) -> int:
     return result["launcher_exit_code"]
 
 
+WALLPAPER_UNIT = "astrea-wallpaper-engine.service"
+
+
+def wallpaper_root():
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    if not data.is_absolute():
+        data = Path.home() / ".local/share"
+    return data / "astrea/plugins/org.astrea.wallpaper-engine"
+
+
+def wallpaper_service(action):
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", action, "--no-block", WALLPAPER_UNIT],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=3, check=False,
+        )
+        if result.returncode:
+            print(f"Typhon: optional wallpaper service {action} failed", file=sys.stderr)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"Typhon: optional wallpaper service {action}: {error}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def wallpaper_session():
+    """Reuse the existing observer, with one shared flock per live session.
+
+    Last-session cleanup holds an exclusive lock while enqueueing stop.
+    A concurrent new session must acquire its lease before enqueueing start.
+    The lock file is never removed (unlink would split ownership).
+    """
+    root = wallpaper_root()
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if (os.environ.get("TYPHON_WALLPAPER_RUNTIME") == "0"
+        or not (root / "manifest.json").is_file()
+        or not runtime or not Path(runtime).is_absolute()):
+        yield
+        return
+    fd = None
+    try:
+        directory = Path(runtime)
+        if directory.stat().st_uid != os.getuid():
+            raise ValueError("runtime directory is not owned by the user")
+        fd = os.open(directory / "astrea-wallpaper-session.lock",
+                     os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_SH)
+    except (OSError, ValueError) as error:
+        if fd is not None:
+            os.close(fd)
+        print(f"Typhon: wallpaper session lease unavailable: {error}", file=sys.stderr)
+        yield
+        return
+    try:
+        if not (root / "disabled").exists() and not os.environ.get("ASTREA_SESSION_INSTANCE"):
+            wallpaper_service("start")
+        yield
+    finally:
+        # flock conversion is not atomic; either another session retains
+        # ownership or we acquire exclusive ownership and stop the unit.
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                wallpaper_service("stop")
+        finally:
+            os.close(fd)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    return run(args)
+    with wallpaper_session():
+        return run(args)
 
 
 if __name__ == "__main__":

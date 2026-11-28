@@ -492,6 +492,10 @@ impl NativeRuntime {
 
     fn run_cycle(&mut self) -> NativeResult<()> {
         let (mut cycle, mut parked_cycles) = self.wait_for_events_and_pageflips()?;
+        #[cfg(feature = "wallpaper-runtime")]
+        if cycle.wakeup.reasons.wallpaper_discovery() {
+            self.refresh_wallpaper_discovery();
+        }
         // A worker completion returns ownership to the reactor before any
         // planner can admit work for this cycle. The planner below therefore
         // always sees the settled swapchain/transaction state and current

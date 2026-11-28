@@ -44,8 +44,10 @@ so fullscreen direct scanout can report coverage without a scene draw. The
 daemon owns the actual auto-replay policy (configure fullscreen=pause or stop).
 The reactor observes the display socket with edge-triggered epoll after the
 handshake, preserving the configured FPS cap. It does not request periodic
-wallpaper repaints while the connected socket is idle. Missing daemons are
-checked at a bounded one-second cadence without repainting, only when the runtime is enabled. Set
+wallpaper repaints while the connected socket is idle. When enabled, inotify observes the runtime directory and provider socket;
+a missing daemon does not require periodic discovery wakes. A bounded
+one-second retry remains only if the filesystem watch cannot be registered
+or a stale socket needs reconnect recovery. Set
 `TYPHON_WALLPAPER_EVENT_DRIVEN=0` for the legacy periodic scheduler. Production
 resource benchmarks remain follow-ups. No change to the UI.
 
@@ -99,6 +101,7 @@ bin/astrea-wallpaper-plugin start
 bin/astrea-wallpaper-plugin status
 bin/astrea-wallpaper-plugin stop
 bin/astrea-wallpaper-plugin uninstall
+bin/astrea-wallpaper-plugin sync-control  # update only the installed control helper
 ```
 
 The package stores its manifest and stable executable under
@@ -185,3 +188,14 @@ direct-mode probe stalled at a rebind; bounded idle retirement resolved it.
 These are correctness tests, not a controlled FPS or resource benchmark.
 Production fullscreen/direct-scanout and multi-output qualification remain
 follow-ups.
+
+### Provider lifecycle
+
+New packages are installed dormant (a disabled marker); explicit start
+enables playback and future session activation. Stop disables activation and
+stops the complete service; updates preserve the policy. Existing packages
+without the marker retain their previous enabled behavior. The existing
+Typhon exit observer holds one shared session lease; the last observer
+enqueues service stop under an exclusive lock. No resident plugin manager
+is added. Forced SIGKILL of the observer itself cannot run this cleanup.
+The managed service remains independently usable through the explicit CLI.

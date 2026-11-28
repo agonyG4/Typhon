@@ -23,6 +23,7 @@ pub enum NativeEventSource {
     ControllerDevice(u32),
     DrmHotplug,
     Wallpaper,
+    WallpaperDiscovery,
     Timer,
     ExplicitSyncAcquire,
     OutputRenderFence,
@@ -108,6 +109,7 @@ impl WakeReasons {
     const RENDER_WORKER: u32 = 1 << 22;
     const DRM_HOTPLUG: u32 = 1 << 23;
     const WALLPAPER: u32 = 1 << 24;
+    const WALLPAPER_DISCOVERY: u32 = 1 << 25;
 
     pub const fn drm(self) -> bool {
         self.0 & Self::DRM != 0
@@ -137,8 +139,12 @@ impl WakeReasons {
         self.0 & Self::CONTROLLER != 0
     }
 
+    pub const fn wallpaper_discovery(self) -> bool {
+        self.0 & Self::WALLPAPER_DISCOVERY != 0
+    }
+
     pub const fn wallpaper(self) -> bool {
-        self.0 & Self::WALLPAPER != 0
+        self.0 & (Self::WALLPAPER | Self::WALLPAPER_DISCOVERY) != 0
     }
 
     pub const fn drm_hotplug(self) -> bool {
@@ -233,6 +239,7 @@ impl WakeReasons {
             }
             NativeEventSource::DrmHotplug => Self::DRM_HOTPLUG,
             NativeEventSource::Wallpaper => Self::WALLPAPER,
+            NativeEventSource::WallpaperDiscovery => Self::WALLPAPER_DISCOVERY,
             NativeEventSource::Timer => Self::TIMER,
             NativeEventSource::ExplicitSyncAcquire => Self::EXPLICIT_SYNC_ACQUIRE,
             NativeEventSource::OutputRenderFence => Self::OUTPUT_RENDER_FENCE,
@@ -759,7 +766,9 @@ impl NativeEventLoop {
                 // a hotplug wake rather than a fatal reactor error.
                 if matches!(
                     registration_source,
-                    NativeEventSource::DrmHotplug | NativeEventSource::Wallpaper
+                    NativeEventSource::DrmHotplug
+                        | NativeEventSource::Wallpaper
+                        | NativeEventSource::WallpaperDiscovery
                 ) {
                     reasons.insert(registration_source);
                     continue;

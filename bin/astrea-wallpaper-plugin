@@ -21,6 +21,8 @@ MANIFEST = {
     "service": UNIT,
 }
 MARKER = "# Managed by astrea-wallpaper-plugin v1\n"
+AUTOSTART_DISABLED = "disabled"
+CONTROL = "bin/astrea-wallpaper-plugin"
 
 
 def xdg(name, fallback):
@@ -91,6 +93,7 @@ def install(source, root, unit):
         raise ValueError("Expected a type-2 AppImage")
     if systemctl("is-active", "--quiet", UNIT, check=False) == 0:
         raise ValueError("Stop the managed provider before updating it")
+    fresh_install = not (root / "manifest.json").is_file()
     binary = root / MANIFEST["executable"]
     # Construct unit before changing any installed file.
     service = unit_text(binary).encode()
@@ -105,11 +108,40 @@ def install(source, root, unit):
             os.replace(name, binary)
         finally:
             name.unlink(missing_ok=True)
+    # New installations are dormant until explicitly started. Updates keep
+    # the user's existing policy, including legacy enabled installations.
+    if fresh_install:
+        atomic_write(root / AUTOSTART_DISABLED, b"disabled\n")
+    sync_control(root)
     atomic_write(root / "manifest.json", (json.dumps(MANIFEST, indent=2) + "\n").encode())
     atomic_write(unit, service)
     systemctl("daemon-reload")
     print(f"Installed {PLUGIN_ID} at {root}")
-    print("Use astrea-wallpaper-plugin start, or launch the next Typhon session.")
+    print("Use astrea-wallpaper-plugin start to enable and start playback.")
+
+
+def sync_control(root):
+    # Install a fixed, owned command for Settings; never execute a command
+    # obtained from arbitrary plugin manifest metadata.
+    atomic_write(root / CONTROL, Path(__file__).read_bytes(), 0o700)
+
+
+def set_enabled(root, enabled):
+    marker = root / AUTOSTART_DISABLED
+    if enabled:
+        marker.unlink(missing_ok=True)
+    else:
+        atomic_write(marker, b"disabled\n")
+
+
+def start_provider(root):
+    systemctl("start", UNIT)
+    set_enabled(root, True)
+
+
+def stop_provider(root):
+    set_enabled(root, False)
+    systemctl("stop", UNIT)
 
 
 def uninstall(root, unit):
@@ -120,6 +152,8 @@ def uninstall(root, unit):
     if unit.exists():
         systemctl("stop", UNIT)
     (root / MANIFEST["executable"]).unlink(missing_ok=True)
+    (root / CONTROL).unlink(missing_ok=True)
+    (root / AUTOSTART_DISABLED).unlink(missing_ok=True)
     (root / "manifest.json").unlink()
     unit.unlink(missing_ok=True)
     for path in (root / "bin", root):
@@ -133,9 +167,10 @@ def uninstall(root, unit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true", help="Return a JSON result for control commands")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("install").add_argument("appimage", type=Path)
-    for command in ("start", "stop", "status", "uninstall"):
+    for command in ("start", "stop", "status", "uninstall", "sync-control"):
         commands.add_parser(command)
     args = parser.parse_args()
     root, unit = paths()
@@ -147,7 +182,16 @@ def main():
         check_managed(root, unit)
         if not (root / "manifest.json").is_file() or not unit.is_file():
             raise ValueError("Plugin is not installed")
-        systemctl(args.command, UNIT)
+        if args.command == "start":
+            start_provider(root)
+        elif args.command == "stop":
+            stop_provider(root)
+        elif args.command == "sync-control":
+            sync_control(root)
+        else:
+            systemctl(args.command, UNIT)
+        if args.json and args.command in ("start", "stop", "sync-control"):
+            print(json.dumps({"ok": True}))
 
 
 if __name__ == "__main__":

@@ -17,13 +17,211 @@ pub(super) struct WallpaperWatch {
     registry_revision: u64,
 }
 
+/// One inotify descriptor for the runtime directory and provider socket.
+/// No worker, no timer, and no filesystem query in the steady-state reactor.
+#[cfg(feature = "wallpaper-runtime")]
+pub(super) struct WallpaperDiscovery {
+    fd: std::os::fd::OwnedFd,
+    root: std::path::PathBuf,
+    token: Option<ReactorToken>,
+    available: bool,
+    directory_watch: Option<i32>,
+    root_watch: i32,
+}
+
+#[cfg(feature = "wallpaper-runtime")]
+impl WallpaperDiscovery {
+    fn watch(&self, path: &std::path::Path) -> io::Result<i32> {
+        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("invalid wallpaper watch path"))?;
+        let mask = libc::IN_CREATE
+            | libc::IN_DELETE
+            | libc::IN_MOVED_FROM
+            | libc::IN_MOVED_TO
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF
+            | libc::IN_ONLYDIR
+            | libc::IN_DONT_FOLLOW;
+        let watch = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), name.as_ptr(), mask) };
+        if watch < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(watch)
+    }
+
+    fn open(root: std::path::PathBuf) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        if !root.is_absolute() {
+            return Err(io::Error::other("wallpaper runtime directory is relative"));
+        }
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut monitor = Self {
+            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            root,
+            token: None,
+            available: false,
+            directory_watch: None,
+            root_watch: -1,
+        };
+        monitor.rescan()?;
+        Ok(monitor)
+    }
+
+    fn rescan(&mut self) -> io::Result<()> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        self.root_watch = self.watch(&self.root)?;
+        let dir = self.root.join("waywallen");
+        let next_watch = match self.watch(&dir) {
+            Ok(watch) => Some(watch),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        if self.directory_watch != next_watch {
+            if let Some(old) = self.directory_watch {
+                use std::os::fd::AsRawFd;
+                // A moved-away directory can remain alive. Do not retain
+                // its watch when the provider path is replaced.
+                unsafe {
+                    libc::inotify_rm_watch(self.fd.as_raw_fd(), old);
+                }
+            }
+            self.directory_watch = next_watch;
+        }
+        self.available = std::fs::symlink_metadata(dir.join("display.sock"))
+            .is_ok_and(|m| m.file_type().is_socket() && m.uid() == unsafe { libc::geteuid() });
+        Ok(())
+    }
+
+    fn refresh(&mut self) -> io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        let mut bytes = [0u8; 4096];
+        let mut relevant = false;
+        // Level-triggered epoll will service another bounded batch if needed.
+        for _ in 0..8 {
+            let n =
+                unsafe { libc::read(self.fd.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if n == 0 {
+                return Err(io::Error::other("wallpaper discovery closed"));
+            }
+            let mut offset = 0;
+            let header = std::mem::size_of::<libc::inotify_event>();
+            let received = &bytes[..n as usize];
+            while offset + header <= received.len() {
+                // The kernel returns complete variable-length records.
+                let event = unsafe {
+                    std::ptr::read_unaligned(
+                        received.as_ptr().add(offset).cast::<libc::inotify_event>(),
+                    )
+                };
+                offset += header;
+                let end = offset.saturating_add(event.len as usize);
+                if end > received.len() {
+                    return Err(io::Error::other("truncated wallpaper discovery event"));
+                }
+                let name = &received[offset..end];
+                let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+                relevant |= event.mask
+                    & (libc::IN_Q_OVERFLOW
+                        | libc::IN_DELETE_SELF
+                        | libc::IN_MOVE_SELF
+                        | libc::IN_IGNORED)
+                    != 0
+                    || (event.wd == self.root_watch && name == b"waywallen")
+                    || (Some(event.wd) == self.directory_watch && name == b"display.sock");
+                offset = end;
+            }
+        }
+        if !relevant {
+            return Ok(false);
+        }
+        let previous = self.available;
+        self.rescan()?;
+        Ok(previous != self.available)
+    }
+}
+
 impl NativeRuntime {
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) fn init_wallpaper_discovery(&mut self) {
+        use crate::egl_renderer::wallpaper;
+        use std::os::fd::AsRawFd;
+        if !wallpaper::runtime_enabled() || !wallpaper::event_driven_enabled() {
+            return;
+        }
+        let Some(root) = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let result = WallpaperDiscovery::open(root).and_then(|mut monitor| {
+            monitor.token = Some(self.event_loop.register(
+                monitor.fd.as_raw_fd(),
+                NativeEventSource::WallpaperDiscovery,
+            )?);
+            Ok(monitor)
+        });
+        match result {
+            Ok(monitor) => {
+                wallpaper::publish_discovery_state(Some(monitor.available));
+                self.wallpaper_discovery = Some(monitor);
+            }
+            Err(error) => eprintln!("wallpaper discovery fallback: {error}"),
+        }
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) fn refresh_wallpaper_discovery(&mut self) {
+        let Some(monitor) = self.wallpaper_discovery.as_mut() else {
+            return;
+        };
+        match monitor.refresh() {
+            Ok(false) => {}
+            Ok(true) => {
+                crate::egl_renderer::wallpaper::publish_discovery_state(Some(monitor.available));
+                self.head.wallpaper_next_tick_ns = None;
+                for head in &mut self.parked_heads {
+                    head.wallpaper_next_tick_ns = None;
+                }
+            }
+            Err(error) => {
+                eprintln!("wallpaper discovery fallback: {error}");
+                if let Some(token) = monitor.token {
+                    let _ = self.event_loop.unregister(token);
+                }
+                self.wallpaper_discovery = None;
+                crate::egl_renderer::wallpaper::publish_discovery_state(None);
+            }
+        }
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    fn dormant_wallpaper_provider(&self, connected: bool) -> bool {
+        !connected
+            && !crate::egl_renderer::wallpaper::has_native_sessions()
+            && self
+                .wallpaper_discovery
+                .as_ref()
+                .is_some_and(|monitor| !monitor.available)
+    }
+
     /// The FPS cap and connection bootstrap cadence. Fullscreen dominance
     /// disarms the wallpaper source; the reactor observes socket readiness
     /// once connected, without continuous idle repaints.
     fn wallpaper_tick_interval(&mut self) -> Option<u64> {
         #[cfg(feature = "wallpaper-runtime")]
-        if crate::egl_renderer::wallpaper::runtime_enabled() {
+        if crate::egl_renderer::wallpaper::provider_may_render() {
             let visible = self.session.permits_output()
                 && self.shutdown.is_running()
                 && matches!(
@@ -152,6 +350,11 @@ impl NativeRuntime {
             return false;
         };
         #[cfg(feature = "wallpaper-runtime")]
+        if self.dormant_wallpaper_provider(event_driven) {
+            self.head.wallpaper_next_tick_ns = None;
+            return false;
+        }
+        #[cfg(feature = "wallpaper-runtime")]
         if event_driven
             && self
                 .head
@@ -174,7 +377,11 @@ impl NativeRuntime {
             #[cfg(feature = "wallpaper-runtime")]
             if !event_driven
                 && crate::egl_renderer::wallpaper::event_driven_enabled()
-                && !crate::egl_renderer::wallpaper::daemon_socket_available()
+                && !crate::egl_renderer::wallpaper::has_native_sessions()
+                && !self.wallpaper_discovery.as_ref().map_or_else(
+                    crate::egl_renderer::wallpaper::daemon_socket_available,
+                    |monitor| monitor.available,
+                )
             {
                 self.head.wallpaper_next_tick_ns = Some(now_ns.saturating_add(
                     crate::egl_renderer::wallpaper::PROVIDER_DISCOVERY_INTERVAL.as_nanos() as u64,
@@ -197,6 +404,11 @@ impl NativeRuntime {
             return None;
         };
         #[cfg(feature = "wallpaper-runtime")]
+        if self.dormant_wallpaper_provider(event_driven) {
+            self.head.wallpaper_next_tick_ns = None;
+            return None;
+        }
+        #[cfg(feature = "wallpaper-runtime")]
         if event_driven
             && self
                 .head
@@ -216,8 +428,11 @@ impl NativeRuntime {
         let interval = if self.head.wallpaper_next_tick_ns.is_none()
             && !event_driven
             && crate::egl_renderer::wallpaper::event_driven_enabled()
-            && !crate::egl_renderer::wallpaper::daemon_socket_available()
-        {
+            && !crate::egl_renderer::wallpaper::has_native_sessions()
+            && !self.wallpaper_discovery.as_ref().map_or_else(
+                crate::egl_renderer::wallpaper::daemon_socket_available,
+                |monitor| monitor.available,
+            ) {
             crate::egl_renderer::wallpaper::PROVIDER_DISCOVERY_INTERVAL.as_nanos() as u64
         } else {
             interval
@@ -544,5 +759,36 @@ mod scene_visual_debt_wake_owner_tests {
         assert!(scene_visual_debt_has_external_wake_owner(
             true, false, false, false
         ));
+    }
+}
+
+#[cfg(all(test, feature = "wallpaper-runtime"))]
+mod wallpaper_discovery_tests {
+    use super::*;
+    #[test]
+    fn wallpaper_discovery_observes_creation_removal_and_recreation() {
+        use std::os::unix::net::UnixListener;
+        let root =
+            std::env::temp_dir().join(format!("typhon-wallpaper-discovery-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut monitor = WallpaperDiscovery::open(root.clone()).unwrap();
+        assert!(!monitor.available);
+        let dir = root.join("waywallen");
+        std::fs::create_dir(&dir).unwrap();
+        let socket = dir.join("display.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert!(monitor.refresh().unwrap());
+        assert!(monitor.available);
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(monitor.refresh().unwrap());
+        assert!(!monitor.available);
+        std::fs::create_dir(&dir).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert!(monitor.refresh().unwrap());
+        assert!(monitor.available);
+        drop(listener);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

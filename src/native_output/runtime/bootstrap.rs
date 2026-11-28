@@ -821,6 +821,8 @@ impl NativeRuntime {
             acquire_watches,
             parked_acquire_watches: Vec::new(),
             event_loop,
+            #[cfg(feature = "wallpaper-runtime")]
+            wallpaper_discovery: None,
             dmem_foreground,
             dmabuf_gpu_release_registry: DmabufGpuReleaseRegistry::default(),
             control_server,
@@ -889,6 +891,8 @@ impl NativeRuntime {
             }
             runtime.sync_controller_reactor_sources()?;
             runtime.register_drm_hotplug_source()?;
+            #[cfg(feature = "wallpaper-runtime")]
+            runtime.init_wallpaper_discovery();
             runtime.bring_up_secondary_heads(secondary_heads);
             runtime.install_native_wake_plan(initial_wake_plan, scheduler_anchor_ns)?;
             runtime.attach_xwayland_private_client()?;
