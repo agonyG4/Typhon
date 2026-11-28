@@ -145,8 +145,12 @@ impl NativeConsumer {
         let drm = self.drm.as_fd();
         if sampled {
             let scope = scope.ok_or_else(|| invalid("missing GPU release scope"))?;
-            let fence = NativeRenderFence::create(scope.egl, scope.display, scope.gl, scope.fence)
-                .and_then(|mut f| Ok(f.take_submission_fd()?));
+            let fence = NativeRenderFence::export_submission_fd(
+                scope.egl,
+                scope.display,
+                scope.gl,
+                scope.fence,
+            );
             let attached = fence
                 .ok()
                 .is_some_and(|f| release_binary_syncobj(drm, fd.as_fd(), Some(f.as_fd())).is_ok());

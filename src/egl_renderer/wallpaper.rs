@@ -672,6 +672,7 @@ pub(super) struct NativeWallpaper {
     visible: bool,
     refresh_millihz: u32,
     visibility_check_at: Option<Instant>,
+    hidden_drain_until: Option<Instant>,
 }
 impl NativeWallpaper {
     pub(super) fn new() -> Self {
@@ -683,6 +684,7 @@ impl NativeWallpaper {
             visible: true,
             refresh_millihz: 60_000,
             visibility_check_at: None,
+            hidden_drain_until: None,
         }
     }
 
@@ -744,6 +746,11 @@ impl NativeWallpaper {
         };
         if session.state.hidden == self.visible {
             session.set_hidden(!self.visible);
+            // Stop-on-fullscreen can asynchronously unbind its producer pool.
+            // Drain that transition promptly, but do not poll forever if a
+            // user's policy is pause and keeps the pool bound.
+            self.hidden_drain_until =
+                (!self.visible).then(|| Instant::now() + Duration::from_secs(2));
         }
         let mut changed = session.pump(egl, display, gl, size, self.refresh_millihz);
         // Unbind without a replacement is a stop, not a valid animated frame.
@@ -753,9 +760,14 @@ impl NativeWallpaper {
             texture.destroy(gl);
             changed = true;
         }
-        self.visibility_check_at =
-            (self.output.is_some() && (self.visible || session.wants_writable())).then(|| {
-                let check = Instant::now() + Duration::from_millis(250);
+        let draining = session.state.generation != 0
+            && self
+                .hidden_drain_until
+                .is_some_and(|until| until > Instant::now());
+        self.visibility_check_at = (self.output.is_some()
+            && (self.visible || session.wants_writable() || draining))
+            .then(|| {
+                let check = Instant::now() + Duration::from_millis(if draining { 25 } else { 250 });
                 session
                     .state
                     .active
@@ -839,6 +851,7 @@ impl NativeWallpaper {
 
     pub(super) fn destroy(&mut self, egl: &EglInstance, display: egl::Display, gl: &glow::Context) {
         self.visibility_check_at = None;
+        self.hidden_drain_until = None;
         if let Some(session) = self.session.take() {
             session.destroy(egl, display, gl);
         }

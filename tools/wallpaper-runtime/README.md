@@ -199,3 +199,25 @@ Typhon exit observer holds one shared session lease; the last observer
 enqueues service stop under an exclusive lock. No resident plugin manager
 is added. Forced SIGKILL of the observer itself cannot run this cleanup.
 The managed service remains independently usable through the explicit CLI.
+
+### Extracted provider and memory policy
+
+With the managed service stopped, `bin/astrea-wallpaper-plugin use-native`
+extracts the bundled distribution once and runs its AppRun directly. This
+avoids the resident FUSE helper; `use-appimage` switches back. The original
+AppImage stays installed for rollback, and updates invalidate the old
+extraction. This is a bundled executable distribution, not a system-wide
+package or a rebuild against host libraries.
+
+Wallpaper release fences export a single submission FD without a separate
+timing FD. Fullscreen stop is handled by the provider's auto-replay policy;
+hidden sessions drain pending control traffic for a bounded two-second
+transition (or until the producer unbinds), without permanent polling for
+a pause policy.
+When the animated texture substitutes a Paper SHM snapshot, redundant
+uploaded textures are discarded and recreated from the committed CPU
+snapshot on fallback. DMA-BUF-backed fallback resources are not forcibly
+evicted. Paper identification is cached and invalidated at layer lifecycle
+changes. Effects still use conservative full damage unless their sampling
+dependencies can be proven; the bounded visibility maintenance deadline
+remains necessary for direct-scanout and lease retirement.

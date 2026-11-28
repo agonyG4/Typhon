@@ -99,6 +99,17 @@ impl NativeRenderFence {
         gl: &glow::Context,
         functions: NativeFenceFunctions,
     ) -> RendererResult<Self> {
+        Self::export_submission_fd(egl, display, gl, functions).map(Self::from_submission_fd)
+    }
+
+    /// Wallpaper retirement transfers a single fence to the producer and
+    /// never samples presentation timing. Avoid duplicating a disposable FD.
+    pub(crate) fn export_submission_fd(
+        egl: &EglInstance,
+        display: egl::Display,
+        gl: &glow::Context,
+        functions: NativeFenceFunctions,
+    ) -> RendererResult<OwnedFd> {
         let sync = unsafe {
             egl.create_sync(display, EGL_SYNC_NATIVE_FENCE_ANDROID, &[egl::ATTRIB_NONE])?
         };
@@ -111,7 +122,7 @@ impl NativeRenderFence {
         }
         let submission_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         destroy_result?;
-        Ok(Self::from_submission_fd(submission_fd))
+        Ok(submission_fd)
     }
 
     pub(crate) fn from_submission_fd(submission_fd: OwnedFd) -> Self {

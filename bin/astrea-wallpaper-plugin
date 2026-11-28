@@ -23,6 +23,8 @@ MANIFEST = {
 MARKER = "# Managed by astrea-wallpaper-plugin v1\n"
 AUTOSTART_DISABLED = "disabled"
 CONTROL = "bin/astrea-wallpaper-plugin"
+NATIVE = "native"
+NATIVE_MARKER = ".astrea-extracted-provider"
 
 
 def xdg(name, fallback):
@@ -94,6 +96,9 @@ def install(source, root, unit):
     if systemctl("is-active", "--quiet", UNIT, check=False) == 0:
         raise ValueError("Stop the managed provider before updating it")
     fresh_install = not (root / "manifest.json").is_file()
+    target = native_payload(root)
+    if target.exists() and not (target / NATIVE_MARKER).is_file():
+        raise ValueError("Refusing to modify unrecognized native directory")
     binary = root / MANIFEST["executable"]
     # Construct unit before changing any installed file.
     service = unit_text(binary).encode()
@@ -116,6 +121,8 @@ def install(source, root, unit):
     atomic_write(root / "manifest.json", (json.dumps(MANIFEST, indent=2) + "\n").encode())
     atomic_write(unit, service)
     systemctl("daemon-reload")
+    if (target / NATIVE_MARKER).is_file():
+        shutil.rmtree(target)
     print(f"Installed {PLUGIN_ID} at {root}")
     print("Use astrea-wallpaper-plugin start to enable and start playback.")
 
@@ -144,6 +151,51 @@ def stop_provider(root):
     systemctl("stop", UNIT)
 
 
+def native_payload(root):
+    return root / NATIVE
+
+
+def switch_native(root, unit, native):
+    check_managed(root, unit)
+    if systemctl("is-active", "--quiet", UNIT, check=False) == 0:
+        raise ValueError("Stop the managed provider before changing its package format")
+    appimage = root / MANIFEST["executable"]
+    if not appimage.is_file() or not unit.is_file():
+        raise ValueError("Plugin is not installed")
+    target = native_payload(root)
+    if native and not (target / NATIVE_MARKER).is_file():
+        if target.exists():
+            raise ValueError("Refusing to overwrite unrecognized native directory")
+        # Extract once at installation time, never at startup. Keep the
+        # original signed/distributed AppImage for rollback.
+        with tempfile.TemporaryDirectory(dir=root) as temp:
+            subprocess.run([str(appimage), "--appimage-extract"], cwd=temp,
+                           stdout=subprocess.DEVNULL, check=True, timeout=120)
+            payload = Path(temp) / "squashfs-root"
+            for name in ("AppRun", "usr/bin/waywallen", "usr/bin/waywallen-switch"):
+                if not (payload / name).is_file() or not os.access(payload / name, os.X_OK):
+                    raise ValueError("Extracted provider is incomplete")
+            atomic_write(payload / NATIVE_MARKER, b"managed extraction\n")
+            os.rename(payload, target)
+    executable = target / "AppRun" if native else appimage
+    manifest_path = root / "manifest.json"
+    old_unit = unit.read_bytes()
+    old_manifest = manifest_path.read_bytes()
+    manifest = json.loads(old_manifest)
+    manifest["package_format"] = "extracted" if native else "appimage"
+    manifest["executable"] = str(executable.relative_to(root))
+    try:
+        atomic_write(unit, unit_text(executable).encode())
+        atomic_write(manifest_path, (json.dumps(manifest, indent=2) + "\n").encode())
+        systemctl("daemon-reload")
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        atomic_write(unit, old_unit)
+        atomic_write(manifest_path, old_manifest)
+        systemctl("daemon-reload", check=False)
+        raise
+    sync_control(root)
+
+
 def uninstall(root, unit):
     check_managed(root, unit)
     if not (root / "manifest.json").is_file():
@@ -153,6 +205,9 @@ def uninstall(root, unit):
         systemctl("stop", UNIT)
     (root / MANIFEST["executable"]).unlink(missing_ok=True)
     (root / CONTROL).unlink(missing_ok=True)
+    target = native_payload(root)
+    if (target / NATIVE_MARKER).is_file():
+        shutil.rmtree(target)
     (root / AUTOSTART_DISABLED).unlink(missing_ok=True)
     (root / "manifest.json").unlink()
     unit.unlink(missing_ok=True)
@@ -170,7 +225,7 @@ def main():
     parser.add_argument("--json", action="store_true", help="Return a JSON result for control commands")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("install").add_argument("appimage", type=Path)
-    for command in ("start", "stop", "status", "uninstall", "sync-control"):
+    for command in ("start", "stop", "status", "uninstall", "sync-control", "use-native", "use-appimage"):
         commands.add_parser(command)
     args = parser.parse_args()
     root, unit = paths()
@@ -188,6 +243,8 @@ def main():
             stop_provider(root)
         elif args.command == "sync-control":
             sync_control(root)
+        elif args.command in ("use-native", "use-appimage"):
+            switch_native(root, unit, args.command == "use-native")
         else:
             systemctl(args.command, UNIT)
         if args.json and args.command in ("start", "stop", "sync-control"):

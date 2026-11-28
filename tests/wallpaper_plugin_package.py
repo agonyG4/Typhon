@@ -48,6 +48,34 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(keep.read_text(), "preserve")
                 control.assert_any_call("stop", plugin.UNIT)
 
+    def test_extracted_provider_and_rollback(self):
+        with tempfile.TemporaryDirectory() as path:
+            base = Path(path)
+            root = base / "plugins" / plugin.PLUGIN_ID
+            unit = base / "units" / plugin.UNIT
+            app = base / "source.AppImage"
+            app.write_bytes(b"\x7fELF" + bytes(4) + b"AI\x02")
+            app.chmod(0o700)
+            def extract(args, **kwargs):
+                self.assertEqual(args[1], "--appimage-extract")
+                payload = Path(kwargs["cwd"]) / "squashfs-root"
+                for name in ("AppRun", "usr/bin/waywallen", "usr/bin/waywallen-switch"):
+                    binary = payload / name
+                    binary.parent.mkdir(parents=True, exist_ok=True)
+                    binary.write_text("#!/bin/sh\n")
+                    binary.chmod(0o700)
+            with patch.object(plugin, "systemctl", side_effect=lambda *a, **k: 3 if a[0] == "is-active" else 0):
+                plugin.install(app, root, unit)
+                with patch.object(plugin.subprocess, "run", side_effect=extract):
+                    plugin.switch_native(root, unit, True)
+                self.assertIn("native/AppRun", unit.read_text())
+                self.assertTrue((root / plugin.NATIVE / plugin.NATIVE_MARKER).is_file())
+                self.assertTrue((root / plugin.MANIFEST["executable"]).is_file())
+                plugin.switch_native(root, unit, False)
+                self.assertIn("bin/waywallen.AppImage", unit.read_text())
+                plugin.uninstall(root, unit)
+                self.assertFalse((root / plugin.NATIVE).exists())
+
     def test_refuses_unrecognized_installation(self):
         with tempfile.TemporaryDirectory() as path:
             root = Path(path) / "unmanaged"
