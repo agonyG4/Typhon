@@ -124,3 +124,17 @@ Uninstall preserves the existing Waywallen configuration and wallpaper
 library. A manually running Waywallen instance must be stopped before
 starting the managed service. Other providers must implement the compatible
 WallFrame transport; arbitrary dynamic libraries are not loaded.
+
+### Native protocol migration
+
+The compositor now has a Rust-only Wallframe v9 framing and typed consumer
+protocol implementation in `src/egl_renderer/wallpaper/{wire,protocol}.rs`.
+It uses bounded nonblocking sockets, owned SCM_RIGHTS descriptors, and validates
+message sizes and buffer metadata. The live protocol test registers a temporary
+output and disconnects without changing a physical display. The production EGL
+consumer still uses the pinned display library until native import, explicit
+sync and pool retirement are qualified.
+
+    cargo test --bin oblivion-one wallpaper::wire::tests
+    cargo test --bin oblivion-one wallpaper::protocol::tests
+    cargo test --bin oblivion-one live_daemon_handshake -- --ignored --nocapture

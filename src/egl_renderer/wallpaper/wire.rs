@@ -1,0 +1,330 @@
+//! Wallframe v9 stream framing. Deliberately independent of EGL and the
+//! wallpaper provider's C ABI. All received descriptors are owned immediately.
+use std::{
+    collections::VecDeque,
+    io, mem,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::unix::net::UnixStream,
+};
+
+const HEADER: usize = 4;
+const MAX_FDS: usize = 64;
+const MAX_QUEUE_BYTES: usize = 256 * 1024;
+const MAX_QUEUE_MESSAGES: usize = 256;
+
+#[derive(Debug)]
+pub(super) struct Message {
+    pub(super) opcode: u16,
+    pub(super) body: Vec<u8>,
+    pub(super) fds: Vec<OwnedFd>,
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[derive(Default)]
+struct Receive {
+    header: [u8; HEADER],
+    filled: usize,
+    body: Vec<u8>,
+    body_filled: usize,
+    fds: Vec<OwnedFd>,
+}
+
+struct Send {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+pub(super) struct Wire {
+    socket: UnixStream,
+    rx: Receive,
+    tx: VecDeque<Send>,
+    queued_bytes: usize,
+}
+
+impl Wire {
+    /// The caller establishes the connection. This type never blocks on IO.
+    pub(super) fn new(socket: UnixStream) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            rx: Receive::default(),
+            tx: VecDeque::new(),
+            queued_bytes: 0,
+        })
+    }
+    pub(super) fn fd(&self) -> i32 {
+        self.socket.as_raw_fd()
+    }
+    pub(super) fn wants_write(&self) -> bool {
+        !self.tx.is_empty()
+    }
+    /// Consumer requests in v9 carry no file descriptors.
+    pub(super) fn queue(&mut self, opcode: u16, body: &[u8]) -> io::Result<()> {
+        let len = HEADER
+            .checked_add(body.len())
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| invalid("oversized Wallframe message"))?;
+        if self.tx.len() >= MAX_QUEUE_MESSAGES
+            || self.queued_bytes + usize::from(len) > MAX_QUEUE_BYTES
+        {
+            return Err(io::Error::other("Wallframe outbox limit"));
+        }
+        let mut bytes = Vec::with_capacity(usize::from(len));
+        bytes.extend_from_slice(&opcode.to_le_bytes());
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(body);
+        self.queued_bytes += bytes.len();
+        self.tx.push_back(Send { bytes, offset: 0 });
+        Ok(())
+    }
+    /// Bounded nonblocking write, preserving order and partial frames.
+    pub(super) fn flush(&mut self) -> io::Result<()> {
+        for _ in 0..16 {
+            let Some(front) = self.tx.front_mut() else {
+                break;
+            };
+            let bytes = &front.bytes[front.offset..];
+            let n = unsafe {
+                libc::send(
+                    self.socket.as_raw_fd(),
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                match error.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => break,
+                    _ => return Err(error),
+                }
+            }
+            if n == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "Wallframe socket"));
+            }
+            front.offset += n as usize;
+            if front.offset == front.bytes.len() {
+                self.queued_bytes -= front.bytes.len();
+                self.tx.pop_front();
+            }
+        }
+        Ok(())
+    }
+    /// Never read across message boundaries: SCM_RIGHTS belongs to the
+    /// message whose bytes were read. Partial headers/bodies survive EAGAIN.
+    pub(super) fn receive(&mut self) -> io::Result<Option<Message>> {
+        let result = self.receive_inner();
+        if result.is_err() {
+            self.rx = Receive::default();
+        }
+        result
+    }
+    fn receive_inner(&mut self) -> io::Result<Option<Message>> {
+        for _ in 0..16 {
+            let rx = &mut self.rx;
+            if rx.filled < HEADER {
+                let Some(n) = recv_part(
+                    self.socket.as_raw_fd(),
+                    &mut rx.header[rx.filled..],
+                    &mut rx.fds,
+                )?
+                else {
+                    return Ok(None);
+                };
+                rx.filled += n;
+                if rx.filled < HEADER {
+                    continue;
+                }
+                let len = usize::from(u16::from_le_bytes([rx.header[2], rx.header[3]]));
+                if len < HEADER {
+                    return Err(invalid("invalid Wallframe length"));
+                }
+                rx.body.resize(len - HEADER, 0);
+            }
+            if rx.body_filled < rx.body.len() {
+                let Some(n) = recv_part(
+                    self.socket.as_raw_fd(),
+                    &mut rx.body[rx.body_filled..],
+                    &mut rx.fds,
+                )?
+                else {
+                    return Ok(None);
+                };
+                rx.body_filled += n;
+                if rx.body_filled < rx.body.len() {
+                    continue;
+                }
+            }
+            let message = Message {
+                opcode: u16::from_le_bytes([rx.header[0], rx.header[1]]),
+                body: mem::take(&mut rx.body),
+                fds: mem::take(&mut rx.fds),
+            };
+            rx.filled = 0;
+            rx.body_filled = 0;
+            return Ok(Some(message));
+        }
+        Ok(None)
+    }
+}
+
+fn recv_part(
+    fd: i32,
+    target: &mut [u8],
+    descriptors: &mut Vec<OwnedFd>,
+) -> io::Result<Option<usize>> {
+    // usize alignment is sufficient for cmsghdr on Linux. Allocate the
+    // actual CMSG_SPACE rounded to words rather than guessing its layout.
+    const CONTROL_BYTES: usize =
+        unsafe { libc::CMSG_SPACE((MAX_FDS * mem::size_of::<i32>()) as u32) as usize };
+    let mut control = [0usize; CONTROL_BYTES.div_ceil(mem::size_of::<usize>())];
+    let mut iov = libc::iovec {
+        iov_base: target.as_mut_ptr().cast(),
+        iov_len: target.len(),
+    };
+    let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = CONTROL_BYTES;
+    let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC) };
+    if n < 0 {
+        let error = io::Error::last_os_error();
+        return match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => Ok(None),
+            _ => Err(error),
+        };
+    }
+    // Adopt even the descriptors that fit in a truncated control message;
+    // receive() drops them on failure. Linux closes any excess descriptors.
+    let mut unknown = false;
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            let header = &*cmsg;
+            if header.cmsg_level == libc::SOL_SOCKET && header.cmsg_type == libc::SCM_RIGHTS {
+                let base = libc::CMSG_LEN(0) as usize;
+                let payload = header
+                    .cmsg_len
+                    .checked_sub(base)
+                    .ok_or_else(|| invalid("short ancillary header"))?;
+                if payload % mem::size_of::<i32>() != 0 {
+                    return Err(invalid("invalid SCM_RIGHTS length"));
+                }
+                let raw = libc::CMSG_DATA(cmsg).cast::<i32>();
+                for index in 0..payload / mem::size_of::<i32>() {
+                    descriptors.push(OwnedFd::from_raw_fd(raw.add(index).read_unaligned()));
+                }
+            } else {
+                unknown = true;
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    if unknown
+        || msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0
+        || descriptors.len() > MAX_FDS
+    {
+        return Err(invalid("invalid or excessive Wallframe ancillary data"));
+    }
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Wallframe peer closed",
+        ));
+    }
+    Ok(Some(n as usize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    #[test]
+    fn fragmented_messages_and_back_to_back_frames() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let mut wire = Wire::new(a).unwrap();
+        b.write_all(&[5, 0]).unwrap();
+        assert!(wire.receive().unwrap().is_none());
+        b.write_all(&[7, 0, 42]).unwrap();
+        assert!(wire.receive().unwrap().is_none());
+        b.write_all(&[43, 44, 6, 0, 4, 0]).unwrap();
+        let m = wire.receive().unwrap().unwrap();
+        assert_eq!((m.opcode, m.body), (5, vec![42, 43, 44]));
+        let m = wire.receive().unwrap().unwrap();
+        assert_eq!((m.opcode, m.body), (6, vec![]));
+    }
+    #[test]
+    fn bounded_outbox_preserves_order() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let mut wire = Wire::new(a).unwrap();
+        for i in 0..256 {
+            wire.queue(i, &[1, 2]).unwrap();
+        }
+        assert!(wire.queue(0, &[]).is_err());
+        let mut data = [0; 6];
+        for i in 0u16..256 {
+            if i % 16 == 0 {
+                wire.flush().unwrap();
+            }
+            b.read_exact(&mut data).unwrap();
+            assert_eq!(&data[..2], &i.to_le_bytes());
+            assert_eq!(&data[2..], &[6, 0, 1, 2]);
+        }
+        assert!(wire.queue(1, &vec![0; 65532]).is_err());
+    }
+    #[test]
+    fn invalid_frame_and_eof_are_errors() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let mut wire = Wire::new(a).unwrap();
+        b.write_all(&[1, 0, 3, 0]).unwrap();
+        assert_eq!(
+            wire.receive().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(b);
+        assert_eq!(
+            wire.receive().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+    #[test]
+    fn descriptor_ownership_and_cloexec() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut wire = Wire::new(a).unwrap();
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let mut bytes = [5u8, 0, 5, 0, 17];
+        let mut iov = libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        };
+        const SPACE: usize = unsafe { libc::CMSG_SPACE(4) as usize };
+        let mut control = [0usize; SPACE.div_ceil(mem::size_of::<usize>())];
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = SPACE;
+        unsafe {
+            let h = libc::CMSG_FIRSTHDR(&msg);
+            (*h).cmsg_level = libc::SOL_SOCKET;
+            (*h).cmsg_type = libc::SCM_RIGHTS;
+            (*h).cmsg_len = libc::CMSG_LEN(4) as usize;
+            libc::CMSG_DATA(h)
+                .cast::<i32>()
+                .write_unaligned(file.as_raw_fd());
+            assert_eq!(libc::sendmsg(b.as_raw_fd(), &msg, libc::MSG_NOSIGNAL), 5);
+        }
+        let m = wire.receive().unwrap().unwrap();
+        assert_eq!(m.body, [17]);
+        assert_eq!(m.fds.len(), 1);
+        assert_ne!(
+            unsafe { libc::fcntl(m.fds[0].as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
+    }
+}

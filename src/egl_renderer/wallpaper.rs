@@ -6,6 +6,12 @@ use super::{
     EglInstance,
     native_fence::{NativeFenceFunctions, NativeRenderFence},
 };
+// Native transport under qualification before switching the live provider.
+#[allow(dead_code)]
+mod wire;
+#[allow(dead_code)]
+mod protocol;
+
 use ::waywallen_display as ww;
 use glow::HasContext;
 use khronos_egl as egl;
