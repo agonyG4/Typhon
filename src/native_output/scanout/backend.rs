@@ -276,6 +276,14 @@ impl NativePaintStats {
                     "draw_command_surface_cache_misses",
                     repaint.draw_command_surface_cache_misses,
                 ),
+                NativePerfField::usize(
+                    "draw_command_surface_cache_bypasses",
+                    repaint.draw_command_surface_cache_bypasses,
+                ),
+                NativePerfField::usize(
+                    "draw_command_surface_cache_suspended",
+                    repaint.draw_command_surface_cache_suspended,
+                ),
                 NativePerfField::usize("base_region_plan_builds", repaint.base_region_plan_builds),
                 NativePerfField::usize("base_region_cache_hits", repaint.base_region_cache_hits),
                 NativePerfField::usize(

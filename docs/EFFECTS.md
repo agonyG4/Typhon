@@ -150,12 +150,12 @@ exclude spatially skipped work. Performance snapshots expose
 `baseRegionSpatialSkippedCommands`, and `baseRegionSpatialSkippedPairs`.
 On command rebuilds, ordinary unclipped single-quad surfaces can reuse raw
 geometry from the preceding rebuild (8–128 scene surfaces). Group masks,
-shadows, opacity, order and vertex offsets are regenerated. Complex UV,
-viewport, aperture and partial-opacity geometry use the original path;
-wallpaper echo bypasses the cache. Low hit rates temporarily suspend cache
-population to avoid churn. Disable with
-`TYPHON_INCREMENTAL_DRAW_COMMANDS=0`. The per-frame perf log reports
-`draw_command_surface_cache_hits` and `draw_command_surface_cache_misses`.
+shadows, opacity, order and vertex offsets are regenerated. Viewport mapping is keyed by exact source bits and destination size;
+opaque coverage is recomputed from the current surface even on cache hits.
+Complex UV extent, aperture geometry and wallpaper echo use the original
+path. Low hit rates suspend population with adaptive 4/8/16-rebuild backoff. Disable with
+`TYPHON_INCREMENTAL_DRAW_COMMANDS=0`. The perf log and performance snapshot distinguish hits, eligible misses,
+bypassed surfaces and surfaces drawn during adaptive suspension.
 
 
 ## Shared window blur

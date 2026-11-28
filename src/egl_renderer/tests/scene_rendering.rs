@@ -174,6 +174,7 @@ mod checkpoint_causal_snapshot_tests {
             clip_width: 64,
             clip_height: 64,
             opaque_region_hash: 0,
+            geometry_extension_hash: 0,
             generation,
         }
     }
@@ -527,6 +528,184 @@ fn surface_quad_cache_suspends_churn_and_recovers() {
         assert_eq!(commands.len(), 8);
     }
     assert!(recovered);
+}
+
+#[test]
+fn scene_identity_invalidates_viewport_target_hierarchy_and_aperture() {
+    use oblivion_one::compositor::{SurfaceTargetRect, SurfaceVisualAperture, ViewportSourceRect};
+    let base = test_shm_surface(RenderableSurfaceDamage::full());
+    let initial = egl_scene_surface_signatures(std::slice::from_ref(&base))[0];
+    let key = EglSceneCacheKey::new(
+        1920,
+        1080,
+        1,
+        1,
+        &[initial],
+        OutputFramebufferOrigin::BottomLeft,
+    );
+    let mut variants = Vec::new();
+    let mut changed = base.clone();
+    changed.viewport_source = Some(ViewportSourceRect {
+        x: 0.5,
+        y: 0.0,
+        width: 1.0,
+        height: 2.0,
+    });
+    changed.viewport_destination = BufferSize::new(2, 2);
+    variants.push(changed);
+    let mut changed = base.clone();
+    changed.render_target_size = BufferSize::new(40, 60);
+    variants.push(changed);
+    let mut changed = base.clone();
+    changed.placement = SurfacePlacement::absolute_root_at(0, 0);
+    variants.push(changed);
+    let mut changed = base.clone();
+    changed.placement = SurfacePlacement::subsurface(42, 0, 0);
+    variants.push(changed);
+    let mut changed = base.clone();
+    changed.render_backend = SurfaceRenderBackend::Xwayland;
+    variants.push(changed);
+    let mut changed = base.clone();
+    changed.render_placement = Some(SurfacePlacement::subsurface(42, 0, 0));
+    variants.push(changed);
+    let logical = SurfaceTargetRect::new(0, 0, 2, 2);
+    let mut a = base.clone();
+    a.visual_clip = Some(SurfaceVisualAperture::logical_only(logical));
+    let mut b = a.clone();
+    b.visual_clip = Some(SurfaceVisualAperture::for_root_window_preview(
+        (0, 0),
+        BufferSize::new(2, 2).unwrap(),
+        (1, 0, 0, 0),
+        logical,
+    ));
+    let a = egl_scene_surface_signatures(&[a])[0];
+    let b = egl_scene_surface_signatures(&[b])[0];
+    assert_ne!(a.geometry_extension_hash, b.geometry_extension_hash);
+    for surface in variants {
+        let signature = egl_scene_surface_signatures(&[surface])[0];
+        assert!(!initial.same_placement_as(&signature));
+        assert!(!key.is_current(
+            1920,
+            1080,
+            1,
+            1,
+            &[signature],
+            OutputFramebufferOrigin::BottomLeft
+        ));
+    }
+    let mut content = base;
+    content.generation += 1;
+    let signature = egl_scene_surface_signatures(&[content])[0];
+    assert!(initial.same_placement_as(&signature));
+    assert!(key.is_current(
+        1920,
+        1080,
+        2,
+        1,
+        &[signature],
+        OutputFramebufferOrigin::BottomLeft
+    ));
+}
+
+#[test]
+fn surface_quad_cache_viewport_and_opacity_are_independent() {
+    use crate::egl_renderer::scene::{SurfaceQuadCache, push_egl_surface_commands};
+    use oblivion_one::compositor::{
+        SurfaceRenderSpaceAssignment, SurfaceTargetRect, ViewportSourceRect,
+    };
+    let mut surface = test_shm_surface(RenderableSurfaceDamage::full());
+    surface.viewport_source = Some(ViewportSourceRect {
+        x: 0.5,
+        y: 0.0,
+        width: 1.0,
+        height: 2.0,
+    });
+    surface.viewport_destination = BufferSize::new(2, 2);
+    let assignment = SurfaceRenderSpaceAssignment {
+        target: SurfaceTargetRect::new(10, 10, 200, 200),
+        visual_clip: None,
+    };
+    let mut cache = SurfaceQuadCache::default();
+    let mut v = Vec::new();
+    let mut c = Vec::new();
+    for frame in 0..8 {
+        if frame == 2 {
+            surface.opaque_region = SurfaceOpaqueRegion::Full;
+        }
+        if frame == 3 {
+            surface.opaque_region = SurfaceOpaqueRegion::Partial(Vec::new());
+        }
+        if frame == 4 {
+            surface.viewport_source.as_mut().unwrap().x = 0.25;
+        }
+        cache.begin(8, true);
+        v.clear();
+        c.clear();
+        let hit = cache.push(
+            &mut v,
+            &mut c,
+            1920,
+            1080,
+            &surface,
+            assignment.clone(),
+            OutputFramebufferOrigin::BottomLeft,
+            None,
+        );
+        // Keep the synthetic scene's eligibility count realistic by drawing
+        // seven additional stable surfaces.
+        for id in 100..107 {
+            let mut other = surface.clone();
+            other.surface_id = id;
+            other.viewport_source = None;
+            cache.push(
+                &mut v,
+                &mut c,
+                1920,
+                1080,
+                &other,
+                assignment.clone(),
+                OutputFramebufferOrigin::BottomLeft,
+                None,
+            );
+        }
+        let mut first_v = Vec::new();
+        let mut first_c = Vec::new();
+        push_egl_surface_commands(
+            &mut first_v,
+            &mut first_c,
+            1920,
+            1080,
+            &surface,
+            assignment.clone(),
+            OutputFramebufferOrigin::BottomLeft,
+            None,
+        );
+        assert_eq!(c[0], first_c[0]);
+        for (a, b) in v[..6].iter().zip(&first_v) {
+            assert_eq!(a.position.map(f32::to_bits), b.position.map(f32::to_bits));
+            assert_eq!(a.uv.map(f32::to_bits), b.uv.map(f32::to_bits));
+        }
+        assert_eq!(hit, !matches!(frame, 0 | 4));
+        cache.finish();
+        let (hits, misses, bypasses, suspended) = cache.counters();
+        assert_eq!(hits + misses, 8);
+        assert_eq!(bypasses + suspended, 0);
+    }
+    cache.begin(1, true);
+    v.clear();
+    c.clear();
+    assert!(!cache.push(
+        &mut v,
+        &mut c,
+        1920,
+        1080,
+        &surface,
+        assignment,
+        OutputFramebufferOrigin::BottomLeft,
+        None
+    ));
+    cache.finish();
+    assert_eq!(cache.counters(), (0, 0, 1, 0));
 }
 
 #[test]
@@ -1144,6 +1323,7 @@ fn scene_cache_key_invalidates_when_surface_geometry_changes() {
         clip_width: 0,
         clip_height: 0,
         opaque_region_hash: 0,
+        geometry_extension_hash: 0,
         generation: 1,
     };
     let resized_signature = EglSceneSurfaceSignature {
@@ -1199,6 +1379,7 @@ fn scene_cache_key_invalidates_when_visual_assignment_changes() {
         clip_width: 0,
         clip_height: 0,
         opaque_region_hash: 0,
+        geometry_extension_hash: 0,
         generation: 1,
     };
     let cropped_signature = EglSceneSurfaceSignature {
@@ -1285,6 +1466,7 @@ fn scene_cache_key_reuses_geometry_when_visible_buffer_identity_changes() {
         clip_width: 0,
         clip_height: 0,
         opaque_region_hash: 0,
+        geometry_extension_hash: 0,
         generation: 1,
     };
     let replacement = EglSceneSurfaceSignature {
@@ -1331,6 +1513,7 @@ fn scene_cache_key_reuses_geometry_when_content_generation_changes() {
         clip_width: 0,
         clip_height: 0,
         opaque_region_hash: 0,
+        geometry_extension_hash: 0,
         generation: 1,
     };
     let key = EglSceneCacheKey::new(
@@ -1378,6 +1561,7 @@ fn scene_cache_hash_preserves_its_exact_surface_field_set() {
         clip_width: 0,
         clip_height: 0,
         opaque_region_hash: 0,
+        geometry_extension_hash: 0,
         generation: 1,
     };
     let key = EglSceneCacheKey::new(
@@ -1404,6 +1588,10 @@ fn scene_cache_hash_preserves_its_exact_surface_field_set() {
     ));
 
     let hashed_changes = [
+        EglSceneSurfaceSignature {
+            geometry_extension_hash: 1,
+            ..signature
+        },
         EglSceneSurfaceSignature {
             opaque_region_hash: 1,
             ..signature
@@ -1496,6 +1684,7 @@ fn scene_cache_key_invalidates_when_framebuffer_origin_changes() {
         clip_width: 0,
         clip_height: 0,
         opaque_region_hash: 0,
+        geometry_extension_hash: 0,
         generation: 1,
     };
     let key = EglSceneCacheKey::new(
@@ -1574,6 +1763,7 @@ fn scene_cache_key_invalidates_when_dock_overlay_partition_changes() {
         clip_width: 0,
         clip_height: 0,
         opaque_region_hash: 0,
+        geometry_extension_hash: 0,
         generation: 1,
     };
     let surfaces = std::slice::from_ref(&surface);

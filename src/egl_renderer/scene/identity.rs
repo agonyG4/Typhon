@@ -297,6 +297,7 @@ pub(in crate::egl_renderer) struct EglSceneSurfaceSignature {
     pub(in crate::egl_renderer) clip_width: u32,
     pub(in crate::egl_renderer) clip_height: u32,
     pub(in crate::egl_renderer) opaque_region_hash: u64,
+    pub(in crate::egl_renderer) geometry_extension_hash: u64,
     pub(in crate::egl_renderer) generation: u64,
 }
 
@@ -320,6 +321,7 @@ impl EglSceneSurfaceSignature {
             && self.clip_width == other.clip_width
             && self.clip_height == other.clip_height
             && self.opaque_region_hash == other.opaque_region_hash
+            && self.geometry_extension_hash == other.geometry_extension_hash
     }
 }
 
@@ -344,6 +346,75 @@ fn opaque_region_signature(region: &oblivion_one::compositor::SurfaceOpaqueRegio
             hash
         }
     }
+}
+
+// These fields affect render-space assignment, mapping, group order or
+// backing geometry even when the committed extent and buffer are unchanged.
+fn geometry_extension_signature(surface: &RenderableSurface) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |word| h = fnv1a_u64(h, word);
+    for p in [
+        surface.placement,
+        surface.render_placement.unwrap_or(surface.placement),
+    ] {
+        mix(p.parent_surface_id.map_or(0, |id| u64::from(id) + 1));
+        mix(p.local_x as u32 as u64);
+        mix(p.local_y as u32 as u64);
+        mix(p.root_mode as u64);
+    }
+    mix(surface.render_backend as u64);
+    if let Some(size) = surface.render_target_size {
+        mix(1);
+        mix(u64::from(size.width));
+        mix(u64::from(size.height));
+    } else {
+        mix(0);
+    }
+    if let Some(source) = surface.viewport_source {
+        mix(1);
+        for value in [source.x, source.y, source.width, source.height] {
+            mix(value.to_bits());
+        }
+    } else {
+        mix(0);
+    }
+    if let Some(size) = surface.viewport_destination {
+        mix(1);
+        mix(u64::from(size.width));
+        mix(u64::from(size.height));
+    } else {
+        mix(0);
+    }
+    if let Some(extent) = surface.content_uv_extent {
+        mix(1);
+        mix(u64::from(extent.width.to_bits()));
+        mix(u64::from(extent.height.to_bits()));
+        mix(u64::from(extent.edge_extend));
+    } else {
+        mix(0);
+    }
+    if let Some(clip) = surface.visual_clip.as_ref() {
+        mix(1);
+        let content = clip.committed_content_target();
+        mix(u64::from(content.is_some()));
+        mix(clip.committed_extent_regions().len() as u64);
+        for r in std::iter::once(clip.logical_target())
+            .chain(content)
+            .chain(clip.committed_extent_regions().iter().copied())
+        {
+            for word in [
+                r.x() as u32 as u64,
+                r.y() as u32 as u64,
+                u64::from(r.width()),
+                u64::from(r.height()),
+            ] {
+                mix(word);
+            }
+        }
+    } else {
+        mix(0);
+    }
+    h
 }
 
 pub(in crate::egl_renderer) fn egl_scene_surface_signatures(
@@ -373,6 +444,7 @@ pub(in crate::egl_renderer) fn egl_scene_surface_signatures(
                 clip_width: clip.map_or(0, |clip| clip.width()),
                 clip_height: clip.map_or(0, |clip| clip.height()),
                 opaque_region_hash: opaque_region_signature(surface.opaque_region_ref()),
+                geometry_extension_hash: geometry_extension_signature(surface),
                 generation: surface.generation,
             }
         })
@@ -400,6 +472,7 @@ pub(in crate::egl_renderer) fn egl_scene_surface_signature_hash(
         hash = fnv1a_u64(hash, u64::from(signature.clip_width));
         hash = fnv1a_u64(hash, u64::from(signature.clip_height));
         hash = fnv1a_u64(hash, signature.opaque_region_hash);
+        hash = fnv1a_u64(hash, signature.geometry_extension_hash);
     }
     hash
 }

@@ -783,6 +783,14 @@ pub struct RepaintPerformanceSnapshot {
     pub base_region_spatial_skipped_commands: u64,
     #[serde(default)]
     pub base_region_spatial_skipped_pairs: u64,
+    #[serde(default)]
+    pub draw_command_surface_cache_hits: u64,
+    #[serde(default)]
+    pub draw_command_surface_cache_misses: u64,
+    #[serde(default)]
+    pub draw_command_surface_cache_bypasses: u64,
+    #[serde(default)]
+    pub draw_command_surface_cache_suspended: u64,
     pub full_repaint_reasons: std::collections::BTreeMap<String, u64>,
 }
 

@@ -640,6 +640,12 @@ impl FramePipeline<'_> {
         let mut scene_presentation_signature = request
             .special_workspace_dim
             .fold_signature(request.presentation_visual_signature);
+        // Owner remapping changes group opacity and clipping even if the
+        // presentation sample itself has not changed.
+        for &owner in request.presentation_owner_root_surface_ids.iter() {
+            scene_presentation_signature =
+                (scene_presentation_signature ^ u64::from(owner)).wrapping_mul(0x1000_0000_01b3);
+        }
         if let Some(echo) = request.wallpaper_echo {
             scene_presentation_signature = echo.fold_signature(scene_presentation_signature);
         }

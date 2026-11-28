@@ -197,7 +197,8 @@ struct SurfaceQuadKey {
     logical_size: (u32, u32),
     buffer_scale: u32,
     buffer_transform: wayland_server::protocol::wl_output::Transform,
-    opaque: bool,
+    viewport_source: Option<[u64; 4]>,
+    viewport_destination: Option<(u32, u32)>,
 }
 
 impl SurfaceQuadKey {
@@ -210,8 +211,6 @@ impl SurfaceQuadKey {
     ) -> Option<Self> {
         if assignment.visual_clip.is_some()
             || surface.content_uv_extent.is_some()
-            || surface.viewport_source.is_some()
-            || surface.viewport_destination.is_some()
             || width == 0
             || height == 0
             || assignment.target.width() == 0
@@ -219,11 +218,6 @@ impl SurfaceQuadKey {
         {
             return None;
         }
-        let opaque = match surface.opaque_region_ref() {
-            SurfaceOpaqueRegion::None => false,
-            SurfaceOpaqueRegion::Full => true,
-            SurfaceOpaqueRegion::Partial(_) => return None,
-        };
         let size = surface.buffer_size();
         Some(Self {
             target: assignment.target,
@@ -232,7 +226,15 @@ impl SurfaceQuadKey {
             logical_size: (surface.width, surface.height),
             buffer_scale: surface.buffer_scale,
             buffer_transform: surface.buffer_transform,
-            opaque,
+            viewport_source: surface.viewport_source.map(|v| {
+                [
+                    v.x.to_bits(),
+                    v.y.to_bits(),
+                    v.width.to_bits(),
+                    v.height.to_bits(),
+                ]
+            }),
+            viewport_destination: surface.viewport_destination.map(|v| (v.width, v.height)),
         })
     }
 }
@@ -256,21 +258,32 @@ pub(in crate::egl_renderer) struct SurfaceQuadCache {
     eligible: usize,
     cold_rebuilds: u8,
     cooldown: u8,
+    next_cooldown: u8,
+    suspended: bool,
+    misses: usize,
+    bypasses: usize,
+    suspended_surfaces: usize,
 }
 
 impl SurfaceQuadCache {
     pub(in crate::egl_renderer) fn begin(&mut self, count: usize, enabled: bool) {
         self.hits = 0;
         self.eligible = 0;
+        self.misses = 0;
+        self.bypasses = 0;
+        self.suspended_surfaces = 0;
+        self.suspended = false;
         self.enabled = enabled && (MIN_CACHED_SURFACES..=MAX_CACHED_SURFACES).contains(&count);
         self.epoch = self.epoch.wrapping_add(1);
         if !self.enabled || self.epoch == 0 {
             self.entries.clear();
             self.cold_rebuilds = 0;
             self.cooldown = 0;
+            self.next_cooldown = 4;
         } else if self.cooldown > 0 {
             self.cooldown -= 1;
             self.enabled = false;
+            self.suspended = true;
         }
     }
     pub(in crate::egl_renderer) fn finish(&mut self) {
@@ -286,11 +299,22 @@ impl SurfaceQuadCache {
             if self.cold_rebuilds >= 3 {
                 self.entries.clear();
                 self.cold_rebuilds = 0;
-                self.cooldown = 16;
+                self.cooldown = self.next_cooldown.max(4);
+                self.next_cooldown = self.cooldown.saturating_mul(2).min(16);
             }
         } else {
             self.cold_rebuilds = 0;
+            self.next_cooldown = 4;
         }
+    }
+
+    pub(in crate::egl_renderer) fn counters(&self) -> (usize, usize, usize, usize) {
+        (
+            self.hits,
+            self.misses,
+            self.bypasses,
+            self.suspended_surfaces,
+        )
     }
 
     /// Returns true when vertex generation and render-plan mapping were skipped.
@@ -326,11 +350,7 @@ impl SurfaceQuadCache {
                     layer: EglDrawLayer::Surface(surface.surface_id),
                     visual_group,
                     bounds: entry.bounds,
-                    opaque_regions: if key.opaque {
-                        vec![entry.bounds]
-                    } else {
-                        Vec::new()
-                    },
+                    opaque_regions: opaque_regions_for_targets(surface, key.target, key.target),
                     presentation_clip: None,
                     corner_mask: None,
                     shadow_mask: None,
@@ -340,6 +360,13 @@ impl SurfaceQuadCache {
                 });
                 return true;
             }
+        }
+        if key.is_some() {
+            self.misses += 1;
+        } else if self.suspended {
+            self.suspended_surfaces += 1;
+        } else {
+            self.bypasses += 1;
         }
         let vstart = vertices.len();
         let cstart = commands.len();
@@ -363,11 +390,7 @@ impl SurfaceQuadCache {
             if command.layer == EglDrawLayer::Surface(surface.surface_id)
                 && command.vertex_start as usize == vstart
                 && command.vertex_count == 6
-                && if key.opaque {
-                    command.opaque_regions.as_slice() == [command.bounds]
-                } else {
-                    command.opaque_regions.is_empty()
-                }
+                && command.bounds == egl_rect_from_target(key.target)
             {
                 let quad = vertices[vstart..]
                     .try_into()
@@ -492,12 +515,24 @@ fn opaque_region_output_rects(
     surface: &RenderableSurface,
     render_plan: compositor::SurfaceRenderPlan,
 ) -> Vec<EglRect> {
+    opaque_regions_for_targets(
+        surface,
+        render_plan.visual_target,
+        render_plan.content_target,
+    )
+}
+
+fn opaque_regions_for_targets(
+    surface: &RenderableSurface,
+    visual: compositor::SurfaceTargetRect,
+    content: compositor::SurfaceTargetRect,
+) -> Vec<EglRect> {
     match surface.opaque_region_ref() {
         SurfaceOpaqueRegion::None => Vec::new(),
-        SurfaceOpaqueRegion::Full => vec![egl_rect_from_target(render_plan.content_target)],
+        SurfaceOpaqueRegion::Full => vec![egl_rect_from_target(content)],
         SurfaceOpaqueRegion::Partial(rects) => rects
             .iter()
-            .filter_map(|rect| map_opaque_rect_to_output(surface, render_plan, *rect))
+            .filter_map(|rect| map_opaque_rect_to_output(surface, visual, content, *rect))
             .collect(),
     }
 }
@@ -513,13 +548,13 @@ fn egl_rect_from_target(target: compositor::SurfaceTargetRect) -> EglRect {
 
 fn map_opaque_rect_to_output(
     surface: &RenderableSurface,
-    render_plan: compositor::SurfaceRenderPlan,
+    visual: compositor::SurfaceTargetRect,
+    clip: compositor::SurfaceTargetRect,
     opaque: SurfaceOpaqueRect,
 ) -> Option<EglRect> {
     if surface.width == 0 || surface.height == 0 {
         return None;
     }
-    let visual = render_plan.visual_target;
     let logical_x = f64::from(opaque.x());
     let logical_y = f64::from(opaque.y());
     let logical_right = logical_x + f64::from(opaque.width());
@@ -530,7 +565,6 @@ fn map_opaque_rect_to_output(
     let top = f64::from(visual.y()) + logical_y * scale_y;
     let right = f64::from(visual.x()) + logical_right * scale_x;
     let bottom = f64::from(visual.y()) + logical_bottom * scale_y;
-    let clip = render_plan.content_target;
     let clipped_left = left.max(f64::from(clip.x()));
     let clipped_top = top.max(f64::from(clip.y()));
     let clipped_right = right.min(f64::from(clip.x()) + f64::from(clip.width()));

@@ -538,7 +538,7 @@ impl SceneRenderState {
                             && render_assignment.visual_clip.is_none()
                     })
                     .map(|echo| (echo.offset_x * output_scale).round() as i32);
-                let reused = self.surface_quad_cache.push(
+                self.surface_quad_cache.push(
                     &mut self.vertices,
                     &mut self.commands,
                     width,
@@ -548,11 +548,6 @@ impl SceneRenderState {
                     framebuffer_origin,
                     visual_group,
                 );
-                if reused {
-                    self.frame_stats.draw_command_surface_cache_hits += 1;
-                } else {
-                    self.frame_stats.draw_command_surface_cache_misses += 1;
-                }
                 // The wallpaper's second copy, one workspace cell away.
                 if let Some(offset) = echo_offset {
                     let target = render_assignment.target;
@@ -722,6 +717,11 @@ impl SceneRenderState {
         }
 
         self.surface_quad_cache.finish();
+        let (hits, misses, bypasses, suspended) = self.surface_quad_cache.counters();
+        self.frame_stats.draw_command_surface_cache_hits = hits;
+        self.frame_stats.draw_command_surface_cache_misses = misses;
+        self.frame_stats.draw_command_surface_cache_bypasses = bypasses;
+        self.frame_stats.draw_command_surface_cache_suspended = suspended;
         self.scene_cache_key = Some(
             EglSceneCacheKey::new_with_decorations_and_external_overlay_ids(
                 width,
