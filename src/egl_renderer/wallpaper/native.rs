@@ -1,7 +1,8 @@
 //! Native Wallframe consumer. The producer owns its pool; the compositor
-//! retains only imported GPU views and one independent sampled texture.
+//! retains imported GPU views and a leased slot, or an independent fallback texture.
 use super::{
-    DispatchScope, FrameGate, PendingFrame, RetainedTexture, StreamState, frame_interval_ns,
+    ActiveFrame, DispatchScope, FrameGate, PendingFrame, RetainedTexture, StreamState,
+    frame_interval_ns,
     protocol::{Client, DisplayMetrics, Event, Pool, Registration},
     wire,
 };
@@ -36,6 +37,7 @@ pub(super) struct NativeConsumer {
     last_generation: u64,
     last_composition: u64,
     failed_generation: Option<u64>,
+    zero_copy: bool,
     #[cfg(test)]
     release_counts: [u64; 3], // attached, finish fallback, unsampled
 }
@@ -108,6 +110,7 @@ impl NativeConsumer {
             last_generation: 0,
             last_composition: 0,
             failed_generation: None,
+            zero_copy: std::env::var_os("TYPHON_WALLPAPER_ZERO_COPY").is_some_and(|v| v == "1"),
             #[cfg(test)]
             release_counts: [0; 3],
         })
@@ -174,6 +177,39 @@ impl NativeConsumer {
         }
         Ok(())
     }
+    /// Retire only on the render context. The exported fence covers all
+    /// sampling submitted before this point, including repeated scene draws.
+    pub(super) fn retire_active(
+        &mut self,
+        state: &mut StreamState,
+        scope: &DispatchScope<'_>,
+        preserve: bool,
+    ) -> Result<(), String> {
+        let Some(active) = state.active.take() else {
+            return Ok(());
+        };
+        // Preserve a still image across hiding/pausing. This is a one-time
+        // copy on transition, never a per-frame copy on the direct path.
+        let copied = if preserve {
+            (|| {
+                let next = RetainedTexture::new(scope.gl, state.size)?;
+                if let Err(error) = next.copy(scope.gl, active.texture) {
+                    next.destroy(scope.gl);
+                    return Err(error);
+                }
+                if let Some(old) = state.retained.replace(next) {
+                    old.destroy(scope.gl);
+                }
+                Ok(())
+            })()
+        } else {
+            Ok(())
+        };
+        state.changed = true;
+        let released = self.release(active.lease, Some(scope), true);
+        copied.and(released)
+    }
+
     fn destroy_pool(&mut self, scope: &DispatchScope<'_>) {
         for image in self.pool.drain(..) {
             image.destroy(scope.egl, scope.display, scope.gl);
@@ -266,7 +302,10 @@ impl NativeConsumer {
                         return Ok(());
                     }
                 };
-                if let Err(e) = self.discard_pending(state) {
+                if let Err(e) = self
+                    .discard_pending(state)
+                    .and_then(|_| self.retire_active(state, scope, false))
+                {
                     for image in candidate {
                         image.destroy(scope.egl, scope.display, scope.gl);
                     }
@@ -301,6 +340,12 @@ impl NativeConsumer {
                     if f.generation > self.last_generation {
                         return Err(invalid("frame references a future generation"));
                     }
+                } else if state.active.as_ref().is_some_and(|active| {
+                    active.lease.generation == f.generation && active.lease.buffer_index == f.index
+                }) {
+                    // The producer must not send a leased slot again. Do not
+                    // acknowledge a conflicting lease as safely reusable.
+                    return Err(invalid("producer reused an active wallpaper slot"));
                 } else if f.index >= state.slots || f.seq <= state.seq {
                     self.release(frame, None, false)?;
                     return Err(invalid("invalid frame index or sequence"));
@@ -322,6 +367,7 @@ impl NativeConsumer {
                     self.failed_generation = None;
                 } else if generation != 0 && generation == state.generation {
                     self.discard_pending(state)?;
+                    self.retire_active(state, scope, false)?;
                     self.destroy_pool(scope);
                     state.generation = 0;
                     state.slots = 0;
@@ -366,6 +412,47 @@ impl NativeConsumer {
         if state.hidden || state.failed || frame.generation != state.generation {
             return self.release(frame, None, false);
         }
+        // With a one-slot pool, retaining it would stall the producer.
+        // Keep the existing independent-copy path in that case.
+        if self.zero_copy && state.slots >= 2 {
+            let texture = self
+                .pool
+                .get(frame.buffer_index as usize)
+                .ok_or_else(|| invalid("missing imported texture"));
+            let texture = match texture {
+                Ok(image) => image.texture(),
+                Err(error) => {
+                    let _ = self.release(frame, None, false);
+                    return Err(error);
+                }
+            };
+            let Some(acquire) = frame.acquire.take() else {
+                let _ = self.release(frame, None, false);
+                return Err(invalid("missing acquire fence"));
+            };
+            if let Err(error) = wait_native_acquire(scope.egl, scope.display, acquire) {
+                let _ = self.release(frame, None, false);
+                return Err(error.to_string());
+            }
+            if let Err(error) = self.retire_active(state, scope, false) {
+                let _ = self.release(frame, None, false);
+                return Err(error);
+            }
+            if let Some(old) = state.retained.take() {
+                old.destroy(scope.gl);
+            }
+            state.active = Some(ActiveFrame {
+                lease: frame,
+                texture,
+                // No indefinite lease: a producer can drain its pool before
+                // switching content without sending an unbind first.
+                expires_at: Instant::now()
+                    + Duration::from_nanos(frame_interval_ns().saturating_mul(3))
+                        .max(Duration::from_millis(250)),
+            });
+            state.changed = true;
+            return Ok(());
+        }
         let mut sampled = false;
         let result = (|| {
             let texture = self
@@ -398,6 +485,9 @@ impl NativeConsumer {
         scope: &DispatchScope<'_>,
         gate: &mut FrameGate,
     ) -> Result<(), String> {
+        if state.hidden {
+            self.retire_active(state, scope, true)?;
+        }
         self.client.flush().map_err(|e| e.to_string())?;
         let started = Instant::now();
         let was_ready = self.ready();
@@ -442,12 +532,20 @@ impl NativeConsumer {
         if state.hidden || gate.allows(started) {
             self.consume(state, scope)?;
         }
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|f| f.expires_at <= Instant::now())
+        {
+            self.retire_active(state, scope, true)?;
+        }
         if state.changed {
             gate.sampled(Instant::now(), Duration::from_nanos(frame_interval_ns()));
         }
         self.client.flush().map_err(|e| e.to_string())
     }
     pub(super) fn destroy(mut self, state: &mut StreamState, scope: &DispatchScope<'_>) {
+        let _ = self.retire_active(state, scope, false);
         let _ = self.discard_pending(state);
         let _ = self.client.flush();
         self.destroy_pool(scope);
@@ -582,35 +680,51 @@ mod tests {
             eprintln!("native release sync-file attachment verified");
             let deadline = Instant::now() + Duration::from_secs(25);
             let mut size = (320, 180);
+            let mut last_sample = None;
             while sampled < 40 && Instant::now() < deadline {
                 let changed = session.pump(&egl, display, &gl, size, 60_000);
                 if session.state.failed {
                     return Err(invalid("native session failed during streaming"));
                 }
-                if changed {
+                let identity = (session.state.generation, session.state.seq);
+                if changed
+                    && identity.1 != 0
+                    && session.state.texture().is_some()
+                    && last_sample != Some(identity)
+                {
+                    last_sample = Some(identity);
                     sampled += 1;
                     if generations.last() != Some(&session.state.generation) {
                         generations.push(session.state.generation);
                     }
                     if sampled == 1 || sampled == 15 || sampled == 30 || sampled == 40 {
-                        let retained = session.state.retained.as_ref().unwrap();
-                        let mut bytes =
-                            vec![0; retained.size.0 as usize * retained.size.1 as usize * 4];
+                        let (w, h) = session.state.size;
+                        let texture = session.state.texture().unwrap();
+                        let mut bytes = vec![0; w as usize * h as usize * 4];
                         unsafe {
                             let previous =
                                 gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
-                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(retained.draw));
+                            let read = gl.create_framebuffer()?;
+                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
+                            gl.framebuffer_texture_2d(
+                                glow::READ_FRAMEBUFFER,
+                                glow::COLOR_ATTACHMENT0,
+                                glow::TEXTURE_2D,
+                                Some(texture),
+                                0,
+                            );
                             gl.read_pixels(
                                 0,
                                 0,
-                                retained.size.0 as i32,
-                                retained.size.1 as i32,
+                                w as i32,
+                                h as i32,
                                 glow::RGBA,
                                 glow::UNSIGNED_BYTE,
                                 glow::PixelPackData::Slice(Some(&mut bytes)),
                             );
                             let error = gl.get_error();
                             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous);
+                            gl.delete_framebuffer(read);
                             if error != glow::NO_ERROR {
                                 return Err(format!("test readback GL error {error:#x}"));
                             }
@@ -642,11 +756,32 @@ mod tests {
             if sampled != 40 {
                 return Err(format!("native stream timed out after {sampled} frames"));
             }
-            if session.native.release_counts[0] != 40 || session.native.release_counts[1] != 0 {
+            let direct = session.native.zero_copy;
+            let pending = u64::from(session.state.active.is_some());
+            if session.native.release_counts[0] + pending != 40
+                || session.native.release_counts[1] != 0
+            {
                 return Err(format!(
                     "unexpected release counts {:?}",
                     session.native.release_counts
                 ));
+            }
+            if direct && (session.state.active.is_none() || session.state.retained.is_some()) {
+                return Err(invalid(
+                    "zero-copy did not retain the producer slot directly",
+                ));
+            }
+            if direct {
+                // Hidden transition preserves pixels in one independent image,
+                // retires the active lease, and must not keep a producer slot.
+                session.set_hidden(true);
+                session.pump(&egl, display, &gl, size, 60_000);
+                if session.state.failed
+                    || session.state.active.is_some()
+                    || session.native.release_counts[0] != 40
+                {
+                    return Err(invalid("zero-copy visibility retirement failed"));
+                }
             }
             if rebind.is_some() && generations.len() < 2 {
                 return Err(invalid("test did not observe a new pool"));
@@ -655,7 +790,7 @@ mod tests {
                 return Err(invalid("test wallpaper did not animate"));
             }
             eprintln!(
-                "native stream sampled={sampled}, generations={generations:?}, hashes={hashes:?}, releases={:?}",
+                "native stream zero_copy={direct} sampled={sampled}, generations={generations:?}, hashes={hashes:?}, releases={:?}",
                 session.native.release_counts
             );
             Ok(())

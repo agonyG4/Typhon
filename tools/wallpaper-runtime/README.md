@@ -49,8 +49,8 @@ Protocol dispatch consumes a bounded batch (at most 16 messages and a
 EGL acquire fences are consumed only for that frame; older frames are
 released without GPU waits or copies. The compositor-owned texture and GPU
 release fence still preserve presentation lifetime, including rebinds.
-Zero-copy sampling across compositor frames remains a separate lifetime
-optimization.
+The optional direct-sampling path described below removes this per-frame
+copy while retaining the producer lease until GPU completion.
 
 The render-thread sampler enforces the FPS ceiling even on unrelated client
 repaints. Its next eligible sample and reconnect backoff are published to the
@@ -141,3 +141,29 @@ and no-default-features release checks pass offline.
 The rebind ID is optional. Run only against a daemon with a suitable test
 wallpaper; the test creates and removes its own registration. The live compositor should be restarted normally to use the new build.
 Use TYPHON_WALLPAPER_RUNTIME=0 to disable native wallpaper if needed.
+
+### Experimental zero-copy sampling
+
+Set `TYPHON_WALLPAPER_ZERO_COPY=1` in the compositor environment to sample
+the imported producer texture directly. The default retains the previously
+qualified copy path. No additional Cargo dependency is needed.
+
+The current slot is leased across redraws; retiring it exports a GPU fence
+on the owning EGL context, attaches it to the producer's binary syncobj,
+and acknowledges only after successful attachment (or a completed fallback).
+A pool with fewer than two slots uses the ordinary copy path. On hide,
+mode change or idle expiry, a single snapshot copy preserves the last image
+and releases the lease. Idle expiry is max(250 ms, three sampling intervals):
+the daemon can wait for all slots to drain before switching renderers, so
+indefinite retention can deadlock a wallpaper change. The render owner's
+maintenance deadline services expiry even without incoming socket events.
+Rebind, unbind and teardown retire outstanding leases before destroying
+imported pool resources.
+
+Isolated NVIDIA GPU harness: direct and copy paths each sampled 40 frames
+across two pools, with 40 GPU release fences and zero finish fallbacks.
+Direct mode additionally tested hidden transition retirement. The first
+direct-mode probe stalled at a rebind; bounded idle retirement resolved it.
+These are correctness tests, not a controlled FPS or resource benchmark.
+Production fullscreen/direct-scanout and multi-output qualification remain
+follow-ups.

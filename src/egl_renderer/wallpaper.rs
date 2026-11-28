@@ -194,6 +194,24 @@ struct StreamState {
     failed: bool,
     pending: Option<PendingFrame>,
     retained: Option<RetainedTexture>,
+    active: Option<ActiveFrame>,
+}
+
+impl StreamState {
+    fn texture(&self) -> Option<glow::Texture> {
+        self.active
+            .as_ref()
+            .map(|f| f.texture)
+            .or_else(|| self.retained.as_ref().map(|t| t.texture))
+    }
+}
+
+/// A producer slot remains leased until all prior draws on the owning EGL
+/// context have completed. Never acknowledge it merely because it was drawn.
+struct ActiveFrame {
+    lease: PendingFrame,
+    texture: glow::Texture,
+    expires_at: Instant,
 }
 
 /// One owned, unsampled producer frame. Newer frames supersede this
@@ -425,6 +443,8 @@ impl Session {
                 return Err("wallpaper handshake timeout".into());
             }
             if size != self.metrics || refresh_millihz != self.refresh_millihz {
+                // A producer may wait for all leases before reallocating.
+                self.native.retire_active(&mut self.state, &scope, true)?;
                 self.native
                     .metrics(size, refresh_millihz)
                     .map_err(|e| e.to_string())?;
@@ -615,11 +635,17 @@ impl NativeWallpaper {
             texture.destroy(gl);
             changed = true;
         }
-        self.visibility_check_at = (self.output.is_some()
-            && (self.visible || session.wants_writable()))
-        .then(|| Instant::now() + Duration::from_millis(250));
+        self.visibility_check_at =
+            (self.output.is_some() && (self.visible || session.wants_writable())).then(|| {
+                let check = Instant::now() + Duration::from_millis(250);
+                session
+                    .state
+                    .active
+                    .as_ref()
+                    .map_or(check, |f| check.min(f.expires_at))
+            });
         if session.state.failed {
-            let had_texture = session.state.retained.is_some();
+            let had_texture = session.state.texture().is_some();
             self.destroy(egl, display, gl);
             self.retry_at = Some(Instant::now() + Duration::from_secs(5));
             publish_retry(self.output, self.retry_at);
@@ -658,7 +684,25 @@ impl NativeWallpaper {
             return false;
         };
         if published_visibility(output).unwrap_or(self.visible) {
-            self.visibility_check_at = Some(now + Duration::from_millis(250));
+            if session
+                .state
+                .active
+                .as_ref()
+                .is_some_and(|f| f.expires_at <= now)
+            {
+                // An idle producer may be waiting for the last slot to drain.
+                // Service that lease even when no socket event triggers a draw.
+                let size = session.metrics;
+                return self.pump(egl, display, gl, size);
+            }
+            let check = now + Duration::from_millis(250);
+            self.visibility_check_at = Some(
+                session
+                    .state
+                    .active
+                    .as_ref()
+                    .map_or(check, |f| check.min(f.expires_at)),
+            );
             return false;
         }
         let size = session.metrics;
@@ -672,12 +716,7 @@ impl NativeWallpaper {
     }
 
     pub(super) fn texture(&self) -> Option<glow::Texture> {
-        self.session
-            .as_ref()?
-            .state
-            .retained
-            .as_ref()
-            .map(|t| t.texture)
+        self.session.as_ref()?.state.texture()
     }
 
     pub(super) fn destroy(&mut self, egl: &EglInstance, display: egl::Display, gl: &glow::Context) {
