@@ -183,6 +183,219 @@ pub(in crate::egl_renderer) fn rgba_to_pixel(color: [u8; 4]) -> u32 {
         | u32::from(color[2])
 }
 
+// Raw surface geometry is independent of group opacity, rounded masks,
+// decoration ordering and texture identity. Cache only a single un-clipped
+// quad with ordinary buffer mapping; complex surfaces take the original path.
+const MIN_CACHED_SURFACES: usize = 8;
+const MAX_CACHED_SURFACES: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SurfaceQuadKey {
+    target: compositor::SurfaceTargetRect,
+    output: (u32, u32, OutputFramebufferOrigin),
+    buffer_size: (u32, u32),
+    logical_size: (u32, u32),
+    buffer_scale: u32,
+    buffer_transform: wayland_server::protocol::wl_output::Transform,
+    opaque: bool,
+}
+
+impl SurfaceQuadKey {
+    fn new(
+        surface: &RenderableSurface,
+        assignment: &compositor::SurfaceRenderSpaceAssignment,
+        width: u32,
+        height: u32,
+        origin: OutputFramebufferOrigin,
+    ) -> Option<Self> {
+        if assignment.visual_clip.is_some()
+            || surface.content_uv_extent.is_some()
+            || surface.viewport_source.is_some()
+            || surface.viewport_destination.is_some()
+            || width == 0
+            || height == 0
+            || assignment.target.width() == 0
+            || assignment.target.height() == 0
+        {
+            return None;
+        }
+        let opaque = match surface.opaque_region_ref() {
+            SurfaceOpaqueRegion::None => false,
+            SurfaceOpaqueRegion::Full => true,
+            SurfaceOpaqueRegion::Partial(_) => return None,
+        };
+        let size = surface.buffer_size();
+        Some(Self {
+            target: assignment.target,
+            output: (width, height, origin),
+            buffer_size: (size.width, size.height),
+            logical_size: (surface.width, surface.height),
+            buffer_scale: surface.buffer_scale,
+            buffer_transform: surface.buffer_transform,
+            opaque,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct SurfaceQuadEntry {
+    key: SurfaceQuadKey,
+    vertices: [EglTexturedVertex; 6],
+    // No owned opacity Vec allocation in the cache.
+    bounds: EglRect,
+    sampling: SurfaceSampling,
+    epoch: u64,
+}
+
+#[derive(Debug, Default)]
+pub(in crate::egl_renderer) struct SurfaceQuadCache {
+    entries: rustc_hash::FxHashMap<u32, SurfaceQuadEntry>,
+    epoch: u64,
+    enabled: bool,
+    hits: usize,
+    eligible: usize,
+    cold_rebuilds: u8,
+    cooldown: u8,
+}
+
+impl SurfaceQuadCache {
+    pub(in crate::egl_renderer) fn begin(&mut self, count: usize, enabled: bool) {
+        self.hits = 0;
+        self.eligible = 0;
+        self.enabled = enabled && (MIN_CACHED_SURFACES..=MAX_CACHED_SURFACES).contains(&count);
+        self.epoch = self.epoch.wrapping_add(1);
+        if !self.enabled || self.epoch == 0 {
+            self.entries.clear();
+            self.cold_rebuilds = 0;
+            self.cooldown = 0;
+        } else if self.cooldown > 0 {
+            self.cooldown -= 1;
+            self.enabled = false;
+        }
+    }
+    pub(in crate::egl_renderer) fn finish(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let epoch = self.epoch;
+        self.entries.retain(|_, entry| entry.epoch == epoch);
+        // With almost no reuse, hashing/copying/retaining entries costs more
+        // than generating fresh quads. Probe again after a bounded cooldown.
+        if self.eligible < 4 || self.hits * 4 < self.eligible {
+            self.cold_rebuilds = self.cold_rebuilds.saturating_add(1);
+            if self.cold_rebuilds >= 3 {
+                self.entries.clear();
+                self.cold_rebuilds = 0;
+                self.cooldown = 16;
+            }
+        } else {
+            self.cold_rebuilds = 0;
+        }
+    }
+
+    /// Returns true when vertex generation and render-plan mapping were skipped.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::egl_renderer) fn push(
+        &mut self,
+        vertices: &mut Vec<EglTexturedVertex>,
+        commands: &mut Vec<EglDrawCommand>,
+        width: u32,
+        height: u32,
+        surface: &RenderableSurface,
+        assignment: compositor::SurfaceRenderSpaceAssignment,
+        origin: OutputFramebufferOrigin,
+        visual_group: Option<VisualGroupId>,
+    ) -> bool {
+        let key = if self.enabled {
+            SurfaceQuadKey::new(surface, &assignment, width, height, origin)
+        } else {
+            None
+        };
+        if let Some(key) = key {
+            self.eligible += 1;
+            if let Some(entry) = self
+                .entries
+                .get_mut(&surface.surface_id)
+                .filter(|entry| entry.key == key)
+            {
+                entry.epoch = self.epoch;
+                self.hits += 1;
+                let vertex_start = vertices.len() as u32;
+                vertices.extend_from_slice(&entry.vertices);
+                commands.push(EglDrawCommand {
+                    layer: EglDrawLayer::Surface(surface.surface_id),
+                    visual_group,
+                    bounds: entry.bounds,
+                    opaque_regions: if key.opaque {
+                        vec![entry.bounds]
+                    } else {
+                        Vec::new()
+                    },
+                    presentation_clip: None,
+                    corner_mask: None,
+                    shadow_mask: None,
+                    vertex_start,
+                    vertex_count: 6,
+                    sampling: entry.sampling,
+                });
+                return true;
+            }
+        }
+        let vstart = vertices.len();
+        let cstart = commands.len();
+        push_egl_surface_commands(
+            vertices,
+            commands,
+            width,
+            height,
+            surface,
+            assignment,
+            origin,
+            visual_group,
+        );
+        if let Some(key) = key
+            && commands.len() == cstart + 1
+            && vertices.len() == vstart + 6
+            && (self.entries.len() < MAX_CACHED_SURFACES
+                || self.entries.contains_key(&surface.surface_id))
+        {
+            let command = &commands[cstart];
+            if command.layer == EglDrawLayer::Surface(surface.surface_id)
+                && command.vertex_start as usize == vstart
+                && command.vertex_count == 6
+                && if key.opaque {
+                    command.opaque_regions.as_slice() == [command.bounds]
+                } else {
+                    command.opaque_regions.is_empty()
+                }
+            {
+                let quad = vertices[vstart..]
+                    .try_into()
+                    .expect("six generated vertices");
+                self.entries.insert(
+                    surface.surface_id,
+                    SurfaceQuadEntry {
+                        key,
+                        vertices: quad,
+                        bounds: command.bounds,
+                        sampling: command.sampling,
+                        epoch: self.epoch,
+                    },
+                );
+            }
+        }
+        false
+    }
+}
+
+pub(in crate::egl_renderer) fn surface_quad_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TYPHON_INCREMENTAL_DRAW_COMMANDS").as_deref()
+            != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::egl_renderer) fn push_egl_surface_commands(
     vertices: &mut Vec<EglTexturedVertex>,

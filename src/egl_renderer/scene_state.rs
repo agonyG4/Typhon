@@ -64,6 +64,7 @@ pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) current_size: (u32, u32),
     pub(in crate::egl_renderer) vertices: Vec<EglTexturedVertex>,
     pub(in crate::egl_renderer) commands: Vec<EglDrawCommand>,
+    pub(in crate::egl_renderer) surface_quad_cache: super::scene::SurfaceQuadCache,
     pub(in crate::egl_renderer) capture_layers: Vec<super::effects::CaptureLayer>,
     pub(in crate::egl_renderer) capture_visual_groups: Vec<Option<VisualGroupId>>,
     pub(in crate::egl_renderer) capture_unclipped_visual_groups: Vec<VisualGroupId>,
@@ -474,6 +475,10 @@ impl SceneRenderState {
         self.scene_geometry_dirty = true;
         self.vertices.reserve((1 + surfaces.len()) * 6);
         self.commands.reserve(1 + surfaces.len());
+        self.surface_quad_cache.begin(
+            surfaces.len(),
+            super::scene::surface_quad_cache_enabled() && wallpaper_echo.is_none(),
+        );
 
         // A window preview has no output background behind the window.
         if !self.clear_transparent {
@@ -533,7 +538,7 @@ impl SceneRenderState {
                             && render_assignment.visual_clip.is_none()
                     })
                     .map(|echo| (echo.offset_x * output_scale).round() as i32);
-                push_egl_surface_commands(
+                let reused = self.surface_quad_cache.push(
                     &mut self.vertices,
                     &mut self.commands,
                     width,
@@ -543,6 +548,11 @@ impl SceneRenderState {
                     framebuffer_origin,
                     visual_group,
                 );
+                if reused {
+                    self.frame_stats.draw_command_surface_cache_hits += 1;
+                } else {
+                    self.frame_stats.draw_command_surface_cache_misses += 1;
+                }
                 // The wallpaper's second copy, one workspace cell away.
                 if let Some(offset) = echo_offset {
                     let target = render_assignment.target;
@@ -711,6 +721,7 @@ impl SceneRenderState {
             self.presentation_opacities.push(1.0);
         }
 
+        self.surface_quad_cache.finish();
         self.scene_cache_key = Some(
             EglSceneCacheKey::new_with_decorations_and_external_overlay_ids(
                 width,

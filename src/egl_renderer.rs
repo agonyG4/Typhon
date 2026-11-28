@@ -463,6 +463,7 @@ impl GlesSceneRenderer {
                 current_size: (width, height),
                 vertices: Vec::new(),
                 commands: Vec::new(),
+                surface_quad_cache: scene::SurfaceQuadCache::default(),
                 capture_layers: Vec::new(),
                 capture_visual_groups: Vec::new(),
                 capture_unclipped_visual_groups: Vec::new(),

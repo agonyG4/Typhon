@@ -19,6 +19,8 @@ use super::super::{
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GlesSceneFrameStats {
     pub scene_rebuilt: bool,
+    pub draw_command_surface_cache_hits: usize,
+    pub draw_command_surface_cache_misses: usize,
     pub surface_resource_candidates: usize,
     pub surface_resource_consumers: usize,
     pub surface_resource_deferred: usize,

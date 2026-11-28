@@ -148,6 +148,15 @@ can coexist, preserving cached drawable decisions. Disable independently with
 exclude spatially skipped work. Performance snapshots expose
 `baseRegionSpatialQueries`, `baseRegionSpatialIndexBuilds` (attempts),
 `baseRegionSpatialSkippedCommands`, and `baseRegionSpatialSkippedPairs`.
+On command rebuilds, ordinary unclipped single-quad surfaces can reuse raw
+geometry from the preceding rebuild (8–128 scene surfaces). Group masks,
+shadows, opacity, order and vertex offsets are regenerated. Complex UV,
+viewport, aperture and partial-opacity geometry use the original path;
+wallpaper echo bypasses the cache. Low hit rates temporarily suspend cache
+population to avoid churn. Disable with
+`TYPHON_INCREMENTAL_DRAW_COMMANDS=0`. The per-frame perf log reports
+`draw_command_surface_cache_hits` and `draw_command_surface_cache_misses`.
+
 
 ## Shared window blur
 

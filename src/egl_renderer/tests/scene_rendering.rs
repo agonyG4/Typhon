@@ -388,6 +388,148 @@ mod checkpoint_causal_snapshot_tests {
 }
 
 #[test]
+fn surface_quad_cache_matches_uncached_geometry_across_rebuilds() {
+    use crate::egl_renderer::scene::{SurfaceQuadCache, push_egl_surface_commands};
+    use oblivion_one::compositor::{SurfaceRenderSpaceAssignment, SurfaceTargetRect};
+    let mut surfaces = (0..16)
+        .map(|i| {
+            let mut s = test_shm_surface(RenderableSurfaceDamage::full());
+            s.surface_id = i + 100;
+            if i % 2 == 0 {
+                s.opaque_region = SurfaceOpaqueRegion::Full;
+            }
+            s
+        })
+        .collect::<Vec<_>>();
+    let mut cache = SurfaceQuadCache::default();
+    let mut vertices = Vec::new();
+    let mut commands = Vec::new();
+    let mut reference_vertices = Vec::new();
+    let mut reference_commands = Vec::new();
+    for frame in 0..128 {
+        let origin = if frame < 64 {
+            OutputFramebufferOrigin::BottomLeft
+        } else {
+            OutputFramebufferOrigin::TopLeftScanout
+        };
+        let width = if frame < 96 { 1920 } else { 1280 };
+        let height = 1080;
+        let mut hits = 0;
+        vertices.clear();
+        commands.clear();
+        reference_vertices.clear();
+        reference_commands.clear();
+        cache.begin(surfaces.len(), true);
+        if frame == 32 {
+            surfaces[1].opaque_region = SurfaceOpaqueRegion::Full;
+        }
+        if frame == 40 {
+            surfaces[2].buffer_transform = wayland_server::protocol::wl_output::Transform::_90;
+        }
+        if frame == 48 {
+            surfaces[3].viewport_destination = BufferSize::new(4, 4);
+        }
+        if frame == 56 {
+            surfaces[3].viewport_destination = None;
+        }
+        for i in 0..surfaces.len() {
+            let s = &surfaces[(i + frame) % surfaces.len()];
+            let shift = if s.surface_id == 100 { frame as i32 } else { 0 };
+            let assignment = SurfaceRenderSpaceAssignment {
+                target: SurfaceTargetRect::new(
+                    (s.surface_id - 100) as i32 * 75 + shift,
+                    30,
+                    70,
+                    80,
+                ),
+                visual_clip: None,
+            };
+            let group = VisualGroupId::new(i as u32 + 1);
+            hits += usize::from(cache.push(
+                &mut vertices,
+                &mut commands,
+                width,
+                height,
+                s,
+                assignment.clone(),
+                origin,
+                group,
+            ));
+            push_egl_surface_commands(
+                &mut reference_vertices,
+                &mut reference_commands,
+                width,
+                height,
+                s,
+                assignment,
+                origin,
+                group,
+            );
+        }
+        cache.finish();
+        assert_eq!(commands, reference_commands);
+        assert_eq!(vertices.len(), reference_vertices.len());
+        for (a, b) in vertices.iter().zip(&reference_vertices) {
+            assert_eq!(a.position.map(f32::to_bits), b.position.map(f32::to_bits));
+            assert_eq!(a.uv.map(f32::to_bits), b.uv.map(f32::to_bits));
+        }
+        if matches!(frame, 0 | 64 | 96) {
+            assert_eq!(hits, 0);
+        } else {
+            assert!(hits >= 13);
+        }
+    }
+}
+
+#[test]
+fn surface_quad_cache_suspends_churn_and_recovers() {
+    use crate::egl_renderer::scene::SurfaceQuadCache;
+    use oblivion_one::compositor::{SurfaceRenderSpaceAssignment, SurfaceTargetRect};
+    let surfaces = (0..8)
+        .map(|i| {
+            let mut s = test_shm_surface(RenderableSurfaceDamage::full());
+            s.surface_id = i + 100;
+            s
+        })
+        .collect::<Vec<_>>();
+    let mut cache = SurfaceQuadCache::default();
+    let mut vertices = Vec::new();
+    let mut commands = Vec::new();
+    let mut recovered = false;
+    for frame in 0..64 {
+        cache.begin(surfaces.len(), true);
+        vertices.clear();
+        commands.clear();
+        let mut hits = 0;
+        for (i, s) in surfaces.iter().enumerate() {
+            let assignment = SurfaceRenderSpaceAssignment {
+                target: SurfaceTargetRect::new(i as i32 * 20 + frame.min(24), 0, 20, 20),
+                visual_clip: None,
+            };
+            hits += usize::from(cache.push(
+                &mut vertices,
+                &mut commands,
+                1920,
+                1080,
+                s,
+                assignment,
+                OutputFramebufferOrigin::BottomLeft,
+                None,
+            ));
+        }
+        cache.finish();
+        if frame < 25 {
+            assert_eq!(hits, 0);
+        } else if hits == 8 {
+            recovered = true;
+        }
+        assert_eq!(vertices.len(), 48);
+        assert_eq!(commands.len(), 8);
+    }
+    assert!(recovered);
+}
+
+#[test]
 fn ordinary_egl_presentation_opacity_resolves_owner_values() {
     let scene_node_id =
         oblivion_one::core::SceneNodeId::from_raw(1).expect("presentation scene node");
