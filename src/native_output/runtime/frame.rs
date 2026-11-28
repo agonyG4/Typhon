@@ -2788,7 +2788,8 @@ impl NativeFrameRenderer {
         surface_resource_sync_states.extend(lifecycle_surface_resource_sync_states);
         let presentation_visual_signature =
             resolved_scene.presentation.presentation_visual_signature();
-        project_egl_scene_draw_request(
+        #[allow(unused_mut)] // Mutable only with the optional wallpaper backend.
+        let mut request = project_egl_scene_draw_request(
             width,
             height,
             resolved_scene,
@@ -2798,8 +2799,28 @@ impl NativeFrameRenderer {
             current_damage,
             surface_resource_sync_states,
             None,
-        )
+        );
+        #[cfg(feature = "wallpaper-runtime")]
+        {
+            request.wallpaper_output = wallpaper_output_for_server(server);
+        }
+        request
     }
+}
+
+#[cfg(feature = "wallpaper-runtime")]
+fn wallpaper_output_for_server(server: &OwnCompositorServer) -> Option<(u64, Option<u32>, bool)> {
+    if !crate::egl_renderer::wallpaper::runtime_enabled() {
+        return None;
+    }
+    let output = server.native_output_id()?.get();
+    Some((
+        output,
+        server.paper_wallpaper_surface_id(),
+        !server
+            .fullscreen_render_plan_metrics()
+            .fullscreen_composition_active,
+    ))
 }
 
 /// The renderer-facing identity of one frozen native frame. These are the
@@ -2898,6 +2919,8 @@ pub(crate) struct FrozenNativeRenderFrame {
     pub(crate) identity: FrozenRenderSnapshotIdentity,
     projection_consumed: bool,
     capture_cursor: bool,
+    #[cfg(feature = "wallpaper-runtime")]
+    wallpaper_output: Option<(u64, Option<u32>, bool)>,
     /// Client DMA-BUFs to fill from this frame once it is composited.
     pub(crate) screencopy_targets: Vec<crate::native_output::gpu_screencopy::GpuScreencopyTarget>,
     /// Cursor the `overlay_cursor` screencopy targets add to their copies.
@@ -2954,7 +2977,8 @@ impl FrozenNativeRenderFrame {
             ),
         );
 
-        Self::from_snapshot_parts(
+        #[allow(unused_mut)] // Mutable only with the optional wallpaper backend.
+        let mut frozen = Self::from_snapshot_parts(
             width,
             height,
             scene,
@@ -2962,7 +2986,12 @@ impl FrozenNativeRenderFrame {
             client_cursor,
             surface_resource_sync_states,
             current_damage,
-        )
+        );
+        #[cfg(feature = "wallpaper-runtime")]
+        {
+            frozen.wallpaper_output = wallpaper_output_for_server(server);
+        }
+        frozen
     }
 
     fn from_snapshot_parts(
@@ -3002,6 +3031,8 @@ impl FrozenNativeRenderFrame {
             identity,
             projection_consumed: false,
             capture_cursor: false,
+            #[cfg(feature = "wallpaper-runtime")]
+            wallpaper_output: None,
             screencopy_targets: Vec::new(),
             capture_cursor_overlay: None,
         }
@@ -3089,6 +3120,10 @@ impl FrozenNativeRenderFrame {
             std::mem::take(&mut self.surface_resource_sync_states),
             frame_id,
         );
+        #[cfg(feature = "wallpaper-runtime")]
+        {
+            request.wallpaper_output = self.wallpaper_output;
+        }
         request.capture_cursor = self
             .capture_cursor_overlay
             .as_ref()
@@ -3318,6 +3353,8 @@ fn project_egl_scene_draw_request<'a>(
         .window_preview
         .map_or((width, height), |image| (image.width, image.height));
     EglSceneDrawRequest {
+        #[cfg(feature = "wallpaper-runtime")]
+        wallpaper_output: None,
         window_preview: scene.window_preview,
         width,
         height,

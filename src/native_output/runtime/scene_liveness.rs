@@ -10,6 +10,47 @@ pub(super) const fn scene_visual_debt_has_external_wake_owner(
 }
 
 impl NativeRuntime {
+    /// A bounded compatibility tick drives the renderer when no Wayland
+    /// clients commit. Fullscreen dominance disarms it; normal scene work
+    /// will restart it when the desktop becomes visible again.
+    fn wallpaper_tick_interval(&self) -> Option<u64> {
+        #[cfg(feature = "wallpaper-runtime")]
+        if crate::egl_renderer::wallpaper::runtime_enabled() {
+            let visible = self.session.permits_output()
+                && self.shutdown.is_running()
+                && matches!(
+                    &*self.head.scanout,
+                    NativeScanoutBackend::AtomicEglGbm(_) | NativeScanoutBackend::NativeEglGbm(_)
+                )
+                && !self
+                    .server
+                    .fullscreen_render_plan_metrics()
+                    .fullscreen_composition_active;
+            crate::egl_renderer::wallpaper::publish_visibility(self.head.output_id.get(), visible);
+            if visible {
+                return Some(crate::egl_renderer::wallpaper::frame_interval_ns());
+            }
+        }
+        None
+    }
+
+    pub(super) fn service_wallpaper_tick(&mut self, now_ns: u64) -> bool {
+        let Some(interval) = self.wallpaper_tick_interval() else {
+            self.head.wallpaper_next_tick_ns = None;
+            return false;
+        };
+        if self
+            .head
+            .wallpaper_next_tick_ns
+            .is_none_or(|next| next <= now_ns)
+        {
+            self.head.wallpaper_next_tick_ns = Some(now_ns.saturating_add(interval));
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn arm_runtime_deadline(&mut self) -> NativeResult<()> {
         let now_ns = monotonic_now_ns()?;
         let mut plan = self.head_runtime_wake_plan(now_ns)?;
@@ -116,6 +157,15 @@ impl NativeRuntime {
             && scheduler_wake_requirement.is_none()
             && !scene_visual_debt_has_external_wake_owner
             && secondary_hold_deadline_ns.is_none();
+        let wallpaper_deadline_ns = self.wallpaper_tick_interval().map(|interval| {
+            *self
+                .head
+                .wallpaper_next_tick_ns
+                .get_or_insert(now_ns.saturating_add(interval))
+        });
+        if wallpaper_deadline_ns.is_none() {
+            self.head.wallpaper_next_tick_ns = None;
+        }
         let plan = build_native_wake_plan(NativeWakePlanInputs {
             now_ns,
             primary_deadline: None,
@@ -165,6 +215,7 @@ impl NativeRuntime {
                 .flatten(),
             scratch_maintenance_deadline_ns,
             cursor_animation_deadline_ns,
+            wallpaper_deadline_ns,
             secondary_hold_deadline_ns,
             resize_configure_lead_deadline_ns,
             idle_notification_deadline_ns,
@@ -214,6 +265,7 @@ impl NativeRuntime {
                     NativeDeadlineOwner::ResizeConfigureLead => "deadline:resize_configure_lead",
                     NativeDeadlineOwner::IdleNotification => "deadline:idle_notification",
                     NativeDeadlineOwner::HotCorner => "deadline:hot_corner",
+                    NativeDeadlineOwner::Wallpaper => "deadline:wallpaper",
                 }
             } else if plan
                 .continuation

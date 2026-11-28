@@ -2393,6 +2393,23 @@ impl OwnCompositorServer {
         self.state.surface_pacing_metrics
     }
 
+    /// The Paper root for the current output; retain its geometry and its
+    /// committed buffer as the fallback for the optional animated backend.
+    pub fn paper_wallpaper_surface_id(&self) -> Option<u32> {
+        let output = self.native_output_id();
+        self.state
+            .layer_surfaces
+            .iter()
+            .filter(|(_, role)| {
+                role.mapped
+                    && role.namespace == "astrea-paper-wallpaper"
+                    && role.committed.layer == super::layer_shell::Layer::Background
+                    && (role.output.is_none() || role.output == output)
+            })
+            .map(|(id, _)| *id)
+            .min()
+    }
+
     pub fn fullscreen_render_plan_metrics(&self) -> FullscreenRenderPlanMetrics {
         self.state.fullscreen_render_plan_metrics()
     }

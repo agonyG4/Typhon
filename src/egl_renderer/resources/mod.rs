@@ -35,6 +35,7 @@ pub(in crate::egl_renderer) struct ResourceTextureView<'a> {
     decorations: &'a HashMap<DecorationResourceKey, EglImageResource>,
     cursor: Option<&'a EglImageResource>,
     wallpaper_texture: Option<glow::Texture>,
+    wallpaper_surface: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,6 +98,9 @@ impl ResourceTextureView<'_> {
         &self,
         surface_id: u32,
     ) -> Option<glow::Texture> {
+        if self.wallpaper_surface == Some(surface_id) && self.wallpaper_texture.is_some() {
+            return self.wallpaper_texture;
+        }
         match self.surfaces.get(&surface_id)? {
             EglSurfaceResource::Uploaded { image, .. } => Some(image.texture),
             EglSurfaceResource::Dmabuf { key } => self.dmabuf_registry.texture_for_key(key),
@@ -139,6 +143,7 @@ impl ResourceTextureView<'_> {
         color: compositor::ServerFrameColor,
     ) -> Option<glow::Texture> {
         if color == compositor::ServerFrameColor::OutputBackground
+            && self.wallpaper_surface.is_none()
             && self.wallpaper_texture.is_some()
         {
             return self.wallpaper_texture;
@@ -181,6 +186,7 @@ pub(super) struct RendererResourceState {
     ui: UiResourceStore,
     upload: UploadScratch,
     wallpaper_texture: Option<glow::Texture>,
+    wallpaper_surface: Option<u32>,
 }
 
 impl RendererResourceState {
@@ -191,6 +197,7 @@ impl RendererResourceState {
             ui: UiResourceStore::default(),
             upload: UploadScratch::default(),
             wallpaper_texture: None,
+            wallpaper_surface: None,
         }
     }
 
@@ -202,12 +209,18 @@ impl RendererResourceState {
             decorations: &self.ui.decorations,
             cursor: self.ui.cursor.as_ref(),
             wallpaper_texture: self.wallpaper_texture,
+            wallpaper_surface: self.wallpaper_surface,
         }
     }
 
     #[cfg(feature = "wallpaper-runtime")]
     pub(super) fn set_wallpaper_texture(&mut self, texture: Option<glow::Texture>) {
         self.wallpaper_texture = texture;
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) fn set_wallpaper_surface(&mut self, surface: Option<u32>) {
+        self.wallpaper_surface = surface;
     }
 
     pub(super) fn next_upload_maintenance_deadline(&self) -> Option<std::time::Instant> {

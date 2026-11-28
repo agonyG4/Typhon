@@ -754,6 +754,7 @@ impl NativeRuntime {
                 forced_shutdown_inflight: None,
                 forced_shutdown_pacing_settled: None,
                 frame_scheduler,
+                wallpaper_next_tick_ns: None,
                 atomic_commit_arbiter: AtomicCommitArbiter::new(),
                 output_transactions: OutputTransactionLedger::new_for_output(output_id),
                 confirmed_kms_presentation: ConfirmedKmsPresentationState::default(),

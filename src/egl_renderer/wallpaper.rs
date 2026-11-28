@@ -28,6 +28,47 @@ use std::{
 
 static NEXT_DISPLAY: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) fn runtime_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_WALLPAPER_RUNTIME").is_some_and(|v| v == "1"))
+}
+
+// The reactor owns visibility, while the EGL render worker owns the display
+// handle. The map is touched only with the opt-in backend active. Never move
+// the Waywallen handle or EGL context across threads.
+fn visibility_map() -> &'static std::sync::Mutex<std::collections::HashMap<u64, bool>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, bool>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+pub(crate) fn publish_visibility(output: u64, visible: bool) {
+    visibility_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(output, visible);
+}
+
+fn published_visibility(output: u64) -> Option<bool> {
+    visibility_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&output)
+        .copied()
+}
+
+pub(crate) fn frame_interval_ns() -> u64 {
+    static INTERVAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let fps = std::env::var("TYPHON_WALLPAPER_FPS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30)
+            .clamp(1, 60);
+        1_000_000_000 / fps
+    })
+}
+
 #[derive(Default)]
 struct CallbackState {
     raw: *mut ww::waywallen_display_t,
@@ -36,6 +77,7 @@ struct CallbackState {
     size: (u32, u32),
     seq: u64,
     changed: bool,
+    hidden: bool,
     failed: bool,
     // Only populated for the synchronous dispatch call on the GL owner.
     scope: *const DispatchScope<'static>,
@@ -275,7 +317,9 @@ unsafe extern "C" fn frame(user: *mut c_void, value: *const ww::waywallen_frame_
         && state.size.1 > 0
         && state.size.0 <= 8192
         && state.size.1 <= 8192;
-    if valid && let Some(scope) = scope {
+    if valid && state.hidden {
+        state.seq = f.seq;
+    } else if valid && let Some(scope) = scope {
         let mut raw = 0;
         let rc =
             unsafe { ww::waywallen_display_create_gl_texture(state.raw, f.buffer_index, &mut raw) };
@@ -348,14 +392,22 @@ fn metrics(size: (u32, u32)) -> ww::waywallen_display_metrics_t {
 }
 
 impl Session {
-    fn new(egl: &EglInstance, display: egl::Display, size: (u32, u32)) -> Result<Self, String> {
+    fn new(
+        egl: &EglInstance,
+        display: egl::Display,
+        size: (u32, u32),
+        output: Option<u64>,
+    ) -> Result<Self, String> {
         let path = socket_path().map_err(|e| e.to_string())?;
         let path = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-        let name = CString::new(format!(
-            "Typhon-native-{}-{}",
-            std::process::id(),
-            NEXT_DISPLAY.fetch_add(1, Ordering::Relaxed)
-        ))
+        let name = CString::new(match output {
+            Some(output) => format!("Typhon-native-{output}"),
+            None => format!(
+                "Typhon-test-{}-{}",
+                std::process::id(),
+                NEXT_DISPLAY.fetch_add(1, Ordering::Relaxed)
+            ),
+        })
         .map_err(|e| e.to_string())?;
         let fence = NativeFenceFunctions::load(egl, display).map_err(|e| e.to_string())?;
         let mut state = Box::<CallbackState>::default();
@@ -499,14 +551,25 @@ pub(super) struct NativeWallpaper {
     enabled: bool,
     session: Option<Session>,
     retry_at: Option<Instant>,
+    output: Option<u64>,
+    visible: bool,
+    visibility_check_at: Option<Instant>,
 }
 impl NativeWallpaper {
     pub(super) fn new() -> Self {
         Self {
-            enabled: std::env::var_os("TYPHON_WALLPAPER_RUNTIME").is_some_and(|v| v == "1"),
+            enabled: runtime_enabled(),
             session: None,
             retry_at: None,
+            output: None,
+            visible: true,
+            visibility_check_at: None,
         }
+    }
+
+    pub(super) fn set_output(&mut self, output: u64, visible: bool) {
+        self.output = Some(output);
+        self.visible = visible;
     }
 
     pub(super) fn pump(
@@ -523,7 +586,10 @@ impl NativeWallpaper {
             if self.retry_at.is_some_and(|retry| retry > Instant::now()) {
                 return false;
             }
-            match Session::new(egl, display, size) {
+            if !self.visible {
+                return false;
+            }
+            match Session::new(egl, display, size, self.output) {
                 Ok(session) => self.session = Some(session),
                 Err(error) => {
                     eprintln!("wallpaper runtime: {error}");
@@ -535,7 +601,27 @@ impl NativeWallpaper {
         let Some(session) = self.session.as_mut() else {
             return false;
         };
-        let changed = session.pump(egl, display, gl, size);
+        if session.state.hidden == self.visible {
+            session.state.hidden = !self.visible;
+            let flags = if self.visible {
+                0
+            } else {
+                ww::WAYWALLEN_WIN_HAS_FULLSCREEN
+            };
+            let rc = unsafe { ww::waywallen_display_set_window_state(session.raw, flags) };
+            session.state.failed |= rc != ww::WAYWALLEN_OK;
+        }
+        let mut changed = session.pump(egl, display, gl, size);
+        // Unbind without a replacement is a stop, not a valid animated frame.
+        if session.state.generation == 0
+            && let Some(texture) = session.state.retained.take()
+        {
+            texture.destroy(gl);
+            changed = true;
+        }
+        self.visibility_check_at = (self.output.is_some()
+            && (self.visible || unsafe { ww::waywallen_display_wants_writable(session.raw) }))
+        .then(|| Instant::now() + Duration::from_millis(250));
         if session.state.failed {
             let had_texture = session.state.retained.is_some();
             self.destroy(gl);
@@ -543,6 +629,44 @@ impl NativeWallpaper {
             return changed || had_texture;
         }
         changed
+    }
+
+    pub(super) fn visibility_deadline(&self) -> Option<Instant> {
+        self.visibility_check_at
+    }
+
+    /// The last visible draw arms a one-shot owner-thread maintenance check.
+    /// If direct scanout bypasses composition, this still informs the daemon
+    /// of fullscreen coverage. While already hidden no periodic work remains,
+    /// except to retry a pending outbound message. Ordinary scene work resumes it.
+    pub(super) fn maintain_visibility(
+        &mut self,
+        egl: &EglInstance,
+        display: egl::Display,
+        gl: &glow::Context,
+        now: Instant,
+    ) -> bool {
+        if self
+            .visibility_check_at
+            .is_none_or(|deadline| deadline > now)
+        {
+            return false;
+        }
+        let Some(output) = self.output else {
+            self.visibility_check_at = None;
+            return false;
+        };
+        let Some(session) = self.session.as_ref() else {
+            self.visibility_check_at = None;
+            return false;
+        };
+        if published_visibility(output).unwrap_or(self.visible) {
+            self.visibility_check_at = Some(now + Duration::from_millis(250));
+            return false;
+        }
+        let size = session.metrics;
+        self.visible = false;
+        self.pump(egl, display, gl, size)
     }
 
     #[cfg(test)]
@@ -560,6 +684,7 @@ impl NativeWallpaper {
     }
 
     pub(super) fn destroy(&mut self, gl: &glow::Context) {
+        self.visibility_check_at = None;
         if let Some(session) = self.session.take() {
             session.destroy(gl);
         }

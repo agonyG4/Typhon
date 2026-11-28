@@ -351,3 +351,32 @@ fn renderer_capture_restores_only_transient_resource_diagnostics() {
 fn test_texture(value: u32) -> GlTexture {
     glow::NativeTexture(std::num::NonZeroU32::new(value).expect("nonzero test texture"))
 }
+
+#[cfg(feature = "wallpaper-runtime")]
+#[test]
+fn native_wallpaper_replaces_only_paper_and_preserves_static_fallback() {
+    let mut resources = RendererResourceState::new(None);
+    let paper = 41;
+    let original = test_texture(1);
+    let other = test_texture(2);
+    let animated = test_texture(3);
+    let background = test_texture(4);
+    resources.test_install_surface_texture(paper, original);
+    resources.test_install_surface_texture(42, other);
+    resources
+        .test_install_frame_texture(compositor::ServerFrameColor::OutputBackground, background);
+    resources.set_wallpaper_surface(Some(paper));
+    resources.set_wallpaper_texture(Some(animated));
+    let view = resources.texture_view();
+    assert_eq!(view.texture_for_surface(paper), Some(animated));
+    assert_eq!(view.texture_for_surface(42), Some(other));
+    assert_eq!(
+        view.texture_for_frame(compositor::ServerFrameColor::OutputBackground),
+        Some(background)
+    );
+    resources.set_wallpaper_texture(None);
+    assert_eq!(
+        resources.texture_view().texture_for_surface(paper),
+        Some(original)
+    );
+}

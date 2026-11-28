@@ -346,6 +346,7 @@ impl NativeRuntime {
                 refresh_interval_ns,
                 scheduler_anchor_ns,
             ),
+            wallpaper_next_tick_ns: None,
             atomic_commit_arbiter: AtomicCommitArbiter::new(),
             output_transactions: OutputTransactionLedger::new_for_output(output_id),
             confirmed_kms_presentation: ConfirmedKmsPresentationState::default(),

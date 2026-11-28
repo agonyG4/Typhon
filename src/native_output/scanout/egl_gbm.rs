@@ -453,6 +453,8 @@ impl NativeEglGbmScanout {
                     .map_err(native_egl_io_error)
             },
             |now| {
+                #[cfg(feature = "wallpaper-runtime")]
+                scene.maintain_wallpaper_visibility(egl, display, now);
                 scene.maintain_effect_scratch(now);
             },
         )?;

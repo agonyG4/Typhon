@@ -47,8 +47,22 @@ into a compositor-owned texture. There is no CPU readback and no per-frame
 texture allocation at a fixed size. This is **not** the final zero-copy
 implementation.
 
-Current scope: dispatch runs when the existing scene scheduler draws a frame.
-It does not yet wake idle outputs when a wallpaper frame arrives. Paper's
-static layer remains unchanged (and may cover the native background). Physical
-output replacement, output-specific refresh/identity, composition crop, pause
-on occlusion, reconnect persistence and scheduler integration remain follow-ups.
+
+The physical output scheduler now has an opt-in bounded wallpaper deadline
+(default 30 Hz, set `TYPHON_WALLPAPER_FPS=1..60`), so the desktop can animate
+without client commits. The renderer substitutes the native texture at the
+mapped `astrea-paper-wallpaper` surface, preserving its scene placement and
+static buffer as fallback. The display name is `Typhon-native-<output id>`,
+stable for an unchanged logical output ID. Select the wallpaper for that
+display only, using Waywallen or `waywallen-switch wallpaper apply ID --display ID`.
+An external Waywallen layer on the physical output can still obscure the native
+wallpaper; stop that display's wallpaper separately after selecting the native
+display. Do not stop the daemon.
+
+Fullscreen dominance disarms wallpaper-only deadlines, and when a composited
+frame observes the hidden state, the consumer reports it to Waywallen's
+auto-replay policy and skips GPU copies. The last visible draw also arms a bounded owner-thread maintenance check,
+so fullscreen direct scanout can report coverage without a scene draw. The
+daemon owns the actual auto-replay policy (configure fullscreen=pause or stop).
+Readiness-driven reactor wakeups and production resource benchmarks remain
+follow-ups. No change to the UI.

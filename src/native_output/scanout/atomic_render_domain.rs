@@ -330,6 +330,10 @@ impl AtomicRenderDomain {
     pub(super) fn maintain_effect_scratch(&mut self, now: std::time::Instant) -> io::Result<()> {
         self.activate_context()?;
         if let Some(scene) = self.scene.as_mut() {
+            #[cfg(feature = "wallpaper-runtime")]
+            if let Some(display) = self.native_display.as_ref() {
+                scene.maintain_wallpaper_visibility(&display.egl, display.display, now);
+            }
             scene.maintain_effect_scratch(now);
         }
         Ok(())

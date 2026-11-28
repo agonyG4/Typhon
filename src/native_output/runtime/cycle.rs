@@ -1043,6 +1043,7 @@ impl NativeRuntime {
         }
         self.stage_gpu_screencopy_requests(&mut cycle)?;
         self.release_superseded_dmabufs_at_last_use();
+        cycle.redraw_requested |= self.service_wallpaper_tick(monotonic_now_ns()?);
         let presentation_operation_plan = NativeWorkDomains::classify(
             &cycle.wakeup,
             &self.native_runtime_state(&cycle, monotonic_now_ns()?),
@@ -1169,7 +1170,9 @@ impl NativeRuntime {
             parked_cycle.redraw_requested |= primary_cycle.redraw_requested;
             parked_cycle.shutdown_requested |= primary_cycle.shutdown_requested;
             admitted |= self.with_parked_head(index, |runtime| -> NativeResult<bool> {
-                let state = runtime.native_runtime_state(parked_cycle, monotonic_now_ns()?);
+                let now = monotonic_now_ns()?;
+                parked_cycle.redraw_requested |= runtime.service_wallpaper_tick(now);
+                let state = runtime.native_runtime_state(parked_cycle, now);
                 let domains = NativeWorkDomains::classify(&parked_cycle.wakeup, &state);
                 parked_cycle.work_class = domains.decision().work_class;
                 let work = domains

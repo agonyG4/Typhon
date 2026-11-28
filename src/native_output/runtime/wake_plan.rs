@@ -47,9 +47,10 @@ pub(crate) enum NativeDeadlineOwner {
     ResizeConfigureLead,
     IdleNotification,
     HotCorner,
+    Wallpaper,
 }
 
-const DEADLINE_OWNER_COUNT: usize = 20;
+const DEADLINE_OWNER_COUNT: usize = 21;
 
 const fn deadline_owner_index(owner: NativeDeadlineOwner) -> usize {
     match owner {
@@ -73,6 +74,7 @@ const fn deadline_owner_index(owner: NativeDeadlineOwner) -> usize {
         NativeDeadlineOwner::ResizeConfigureLead => 17,
         NativeDeadlineOwner::IdleNotification => 18,
         NativeDeadlineOwner::HotCorner => 19,
+        NativeDeadlineOwner::Wallpaper => 20,
     }
 }
 
@@ -149,6 +151,7 @@ pub(crate) struct NativeWakePlanInputs {
     pub(crate) hot_corner_deadline_ns: Option<u64>,
     pub(crate) scratch_maintenance_deadline_ns: Option<u64>,
     pub(crate) cursor_animation_deadline_ns: Option<u64>,
+    pub(crate) wallpaper_deadline_ns: Option<u64>,
     /// A secondary-only repaint held for the fullscreen cadence owner.
     pub(crate) secondary_hold_deadline_ns: Option<u64>,
     /// When the pending interactive resize configure has to go out.
@@ -302,7 +305,8 @@ impl NativeWakeAuthorityMetrics {
                     | NativeDeadlineOwner::SecondaryHold
                     | NativeDeadlineOwner::ResizeConfigureLead
                     | NativeDeadlineOwner::IdleNotification
-                    | NativeDeadlineOwner::HotCorner => {}
+                    | NativeDeadlineOwner::HotCorner
+                    | NativeDeadlineOwner::Wallpaper => {}
                     NativeDeadlineOwner::SurfacePacing => {
                         self.deadline_owner_surface_pacing =
                             self.deadline_owner_surface_pacing.saturating_add(1)
@@ -441,6 +445,13 @@ impl NativeWakeAuthorityMetrics {
 pub(crate) fn build_native_wake_plan(inputs: NativeWakePlanInputs) -> NativeWakePlan {
     let mut continuation = NativeContinuationReasons::default();
     let mut deadline = inputs.scheduler_wake_requirement.deadline();
+    deadline = earliest_deadline(
+        deadline,
+        inputs.wallpaper_deadline_ns.map(|at_ns| NativeDeadline {
+            owner: NativeDeadlineOwner::Wallpaper,
+            at_ns,
+        }),
+    );
     deadline = earliest_deadline(
         deadline,
         inputs
@@ -1725,4 +1736,35 @@ mod tests {
             u64::MAX
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn wallpaper_deadline_participates_in_existing_timer_arbitration() {
+    let plan = build_native_wake_plan(NativeWakePlanInputs {
+        now_ns: 10,
+        wallpaper_deadline_ns: Some(50),
+        cursor_animation_deadline_ns: Some(80),
+        ..NativeWakePlanInputs::default()
+    });
+    assert_eq!(
+        plan.deadline,
+        Some(NativeDeadline {
+            owner: NativeDeadlineOwner::Wallpaper,
+            at_ns: 50
+        })
+    );
+    let plan = build_native_wake_plan(NativeWakePlanInputs {
+        now_ns: 10,
+        wallpaper_deadline_ns: None,
+        cursor_animation_deadline_ns: Some(80),
+        ..NativeWakePlanInputs::default()
+    });
+    assert_eq!(
+        plan.deadline,
+        Some(NativeDeadline {
+            owner: NativeDeadlineOwner::CursorAnimation,
+            at_ns: 80
+        })
+    );
 }

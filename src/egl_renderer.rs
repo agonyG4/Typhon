@@ -51,7 +51,7 @@ mod scene_state;
 pub(crate) mod screencopy_blit;
 mod vertex_stream;
 #[cfg(feature = "wallpaper-runtime")]
-mod wallpaper;
+pub(crate) mod wallpaper;
 
 pub(in crate::egl_renderer) use checkpoint::{
     CheckpointCausalState, EglCheckpointSceneCausalSnapshot,
@@ -237,13 +237,16 @@ impl GlesSceneRenderer {
     }
 
     pub(crate) fn next_scratch_maintenance_deadline(&self) -> Option<std::time::Instant> {
-        self.effect_runtime
+        let deadline = self
+            .effect_runtime
             .effect_resources
             .next_scratch_maintenance_deadline()
             .into_iter()
             .chain(self.resources.next_upload_maintenance_deadline())
-            .chain(self.scene_state.cpu_geometry_trim_deadline)
-            .min()
+            .chain(self.scene_state.cpu_geometry_trim_deadline);
+        #[cfg(feature = "wallpaper-runtime")]
+        let deadline = deadline.chain(self.wallpaper.visibility_deadline());
+        deadline.min()
     }
 
     pub(crate) fn effect_scratch_residency_snapshot(
@@ -260,6 +263,23 @@ impl GlesSceneRenderer {
         self.effect_runtime
             .effect_resources
             .maintain_scratch(&self.gl, now)
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(crate) fn maintain_wallpaper_visibility(
+        &mut self,
+        egl: &EglInstance,
+        display: egl::Display,
+        now: std::time::Instant,
+    ) {
+        if self
+            .wallpaper
+            .maintain_visibility(egl, display, &self.gl, now)
+        {
+            self.resources
+                .set_wallpaper_texture(self.wallpaper.texture());
+            self.invalidate_presented_damage_history();
+        }
     }
 
     pub(crate) fn finish_render_work(&self) {
@@ -1194,10 +1214,12 @@ impl GlesSceneRenderer {
         #[cfg(feature = "wallpaper-runtime")]
         let request = {
             let mut request = request;
-            if request.frame_id.is_some()
+            if let Some((output, paper, visible)) = request.wallpaper_output
                 && request.window_preview.is_none()
                 && !self.effect_runtime.capture_in_progress
             {
+                self.wallpaper.set_output(output, visible);
+                self.resources.set_wallpaper_surface(paper);
                 let changed = self.wallpaper.pump(
                     egl,
                     egl_display,
