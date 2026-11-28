@@ -54,6 +54,7 @@ pub(in crate::egl_renderer) struct EglCheckpointSceneCausalSnapshot {
 }
 
 impl EglCheckpointSceneCausalSnapshot {
+    #[cfg(test)]
     pub(in crate::egl_renderer) fn new(
         output_size: (u32, u32),
         commands: &[EglDrawCommand],
@@ -62,93 +63,153 @@ impl EglCheckpointSceneCausalSnapshot {
         presentation_opacities: &[f32],
         presentation_visual_group_owners: &std::collections::HashMap<VisualGroupId, u32>,
     ) -> Self {
-        let surface_signatures = surface_signatures
-            .iter()
-            .map(|signature| (signature.surface_id, *signature))
-            .collect::<HashMap<_, _>>();
-        let commands = commands
-            .iter()
-            .enumerate()
-            .map(|(command_index, command)| {
-                let start = usize::try_from(command.vertex_start).ok();
-                let end = start.and_then(|start| {
-                    usize::try_from(command.vertex_count)
-                        .ok()
-                        .and_then(|count| start.checked_add(count))
-                });
-                let command_vertices = start
-                    .zip(end)
-                    .and_then(|(start, end)| vertices.get(start..end))
-                    .map(|vertices| {
-                        vertices
-                            .iter()
-                            .map(|vertex| {
-                                [
-                                    vertex.position[0].to_bits(),
-                                    vertex.position[1].to_bits(),
-                                    vertex.uv[0].to_bits(),
-                                    vertex.uv[1].to_bits(),
-                                ]
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                let vertex_range_is_valid = start
-                    .zip(end)
-                    .is_some_and(|(start, end)| vertices.get(start..end).is_some());
-                let pixel_source = match command.layer {
-                    EglDrawLayer::Surface(surface_id) => surface_signatures
-                        .get(&surface_id)
-                        .copied()
-                        .map(EglCheckpointPixelSourceIdentity::Surface),
-                    EglDrawLayer::Solid(_)
-                    | EglDrawLayer::SolidRgba(_)
-                    | EglDrawLayer::DecorationAsset(_) => {
-                        Some(EglCheckpointPixelSourceIdentity::Layer(command.layer))
-                    }
-                    EglDrawLayer::LifecycleOverlay(_)
-                    | EglDrawLayer::LifecycleResolvedVisual(_)
-                    | EglDrawLayer::Cursor => None,
-                };
-                EglCheckpointCommandCausalSnapshot {
-                    layer: command.layer,
-                    visual_group: command.visual_group,
-                    bounds: EglCheckpointRectBits::from_rect(command.bounds),
-                    opaque_regions: command
-                        .opaque_regions
-                        .iter()
-                        .copied()
-                        .map(EglCheckpointRectBits::from_rect)
-                        .collect(),
-                    presentation_clip: command
-                        .presentation_clip
-                        .map(EglCheckpointRectBits::from_rect),
-                    corner_mask: command.corner_mask.map(|mask| mask.bits()),
-                    shadow_mask: command.shadow_mask.map(|mask| mask.bits()),
-                    vertex_start: command.vertex_start,
-                    vertex_count: command.vertex_count,
-                    sampling: command.sampling,
-                    presentation_opacity_bits: presentation_opacities
-                        .get(command_index)
-                        .copied()
-                        .unwrap_or(1.0)
-                        .to_bits(),
-                    presentation_owner_root: command
-                        .visual_group
-                        .and_then(|group| presentation_visual_group_owners.get(&group).copied()),
-                    vertices: if vertex_range_is_valid {
-                        command_vertices
-                    } else {
-                        Vec::new()
-                    },
-                    pixel_source: pixel_source.filter(|_| vertex_range_is_valid),
-                }
-            })
-            .collect();
-        Self {
+        let mut snapshot = Self {
+            output_size,
+            commands: Vec::new(),
+            presentation_visual_group_owners: Default::default(),
+        };
+        snapshot.refresh(
             output_size,
             commands,
-            presentation_visual_group_owners: presentation_visual_group_owners.clone(),
+            vertices,
+            surface_signatures,
+            presentation_opacities,
+            presentation_visual_group_owners,
+            &mut HashMap::default(),
+        );
+        snapshot
+    }
+
+    /// Refresh the current frame's evidence in place. Retained checkpoints own
+    /// independent snapshots; no historical evidence is mutated by this call.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::egl_renderer) fn refresh(
+        &mut self,
+        output_size: (u32, u32),
+        commands: &[EglDrawCommand],
+        vertices: &[EglTexturedVertex],
+        surface_signatures: &[EglSceneSurfaceSignature],
+        presentation_opacities: &[f32],
+        presentation_visual_group_owners: &std::collections::HashMap<VisualGroupId, u32>,
+        signatures: &mut HashMap<u32, EglSceneSurfaceSignature>,
+    ) {
+        signatures.clear();
+        signatures.extend(
+            surface_signatures
+                .iter()
+                .map(|signature| (signature.surface_id, *signature)),
+        );
+        self.output_size = output_size;
+        self.commands.truncate(commands.len());
+        self.commands
+            .reserve(commands.len().saturating_sub(self.commands.len()));
+        for (command_index, command) in commands.iter().enumerate() {
+            let mut command_vertices = Vec::new();
+            let mut opaque_regions = Vec::new();
+            if let Some(previous) = self.commands.get_mut(command_index) {
+                command_vertices = std::mem::take(&mut previous.vertices);
+                opaque_regions = std::mem::take(&mut previous.opaque_regions);
+            }
+            command_vertices.clear();
+            opaque_regions.clear();
+            let start = usize::try_from(command.vertex_start).ok();
+            let end = start.and_then(|start| {
+                usize::try_from(command.vertex_count)
+                    .ok()
+                    .and_then(|count| start.checked_add(count))
+            });
+            let source_vertices = start
+                .zip(end)
+                .and_then(|(start, end)| vertices.get(start..end));
+            if let Some(source) = source_vertices {
+                command_vertices.extend(source.iter().map(|vertex| {
+                    [
+                        vertex.position[0].to_bits(),
+                        vertex.position[1].to_bits(),
+                        vertex.uv[0].to_bits(),
+                        vertex.uv[1].to_bits(),
+                    ]
+                }));
+            }
+            opaque_regions.extend(
+                command
+                    .opaque_regions
+                    .iter()
+                    .copied()
+                    .map(EglCheckpointRectBits::from_rect),
+            );
+            // Large transient commands must not pin unbounded spare memory.
+            if command_vertices.capacity() > command_vertices.len().saturating_mul(2).max(128) {
+                command_vertices.shrink_to_fit();
+            }
+            if opaque_regions.capacity() > opaque_regions.len().saturating_mul(2).max(128) {
+                opaque_regions.shrink_to_fit();
+            }
+            let pixel_source = match command.layer {
+                EglDrawLayer::Surface(surface_id) => signatures
+                    .get(&surface_id)
+                    .copied()
+                    .map(EglCheckpointPixelSourceIdentity::Surface),
+                EglDrawLayer::Solid(_)
+                | EglDrawLayer::SolidRgba(_)
+                | EglDrawLayer::DecorationAsset(_) => {
+                    Some(EglCheckpointPixelSourceIdentity::Layer(command.layer))
+                }
+                EglDrawLayer::LifecycleOverlay(_)
+                | EglDrawLayer::LifecycleResolvedVisual(_)
+                | EglDrawLayer::Cursor => None,
+            };
+            let refreshed = EglCheckpointCommandCausalSnapshot {
+                layer: command.layer,
+                visual_group: command.visual_group,
+                bounds: EglCheckpointRectBits::from_rect(command.bounds),
+                opaque_regions,
+                presentation_clip: command
+                    .presentation_clip
+                    .map(EglCheckpointRectBits::from_rect),
+                corner_mask: command.corner_mask.map(|mask| mask.bits()),
+                shadow_mask: command.shadow_mask.map(|mask| mask.bits()),
+                vertex_start: command.vertex_start,
+                vertex_count: command.vertex_count,
+                sampling: command.sampling,
+                presentation_opacity_bits: presentation_opacities
+                    .get(command_index)
+                    .copied()
+                    .unwrap_or(1.0)
+                    .to_bits(),
+                presentation_owner_root: command
+                    .visual_group
+                    .and_then(|group| presentation_visual_group_owners.get(&group).copied()),
+                vertices: command_vertices,
+                pixel_source: pixel_source.filter(|_| source_vertices.is_some()),
+            };
+            if let Some(previous) = self.commands.get_mut(command_index) {
+                *previous = refreshed;
+            } else {
+                self.commands.push(refreshed);
+            }
+        }
+        self.presentation_visual_group_owners.clear();
+        self.presentation_visual_group_owners.extend(
+            presentation_visual_group_owners
+                .iter()
+                .map(|(&group, &owner)| (group, owner)),
+        );
+        if self.commands.capacity() > self.commands.len().saturating_mul(2).max(512) {
+            self.commands.shrink_to_fit();
+        }
+        if self.presentation_visual_group_owners.capacity()
+            > self
+                .presentation_visual_group_owners
+                .len()
+                .saturating_mul(2)
+                .max(512)
+        {
+            self.presentation_visual_group_owners.shrink_to_fit();
+        }
+        signatures.clear();
+        if signatures.capacity() > surface_signatures.len().saturating_mul(2).max(512) {
+            signatures.shrink_to_fit();
         }
     }
 

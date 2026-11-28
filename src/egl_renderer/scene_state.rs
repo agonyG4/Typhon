@@ -92,6 +92,10 @@ pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) effect_region_plan: geometry::SceneRegionPlan,
     pub(in crate::egl_renderer) scene_cache_key: Option<EglSceneCacheKey>,
     pub(in crate::egl_renderer) presented_scene_key: Option<EglSceneCacheKey>,
+    pub(in crate::egl_renderer) frame_surface_signatures: Vec<EglSceneSurfaceSignature>,
+    pub(in crate::egl_renderer) checkpoint_signature_scratch:
+        rustc_hash::FxHashMap<u32, EglSceneSurfaceSignature>,
+    pub(in crate::egl_renderer) presentation_owner_scratch: HashMap<u32, u32>,
     pub(in crate::egl_renderer) current_checkpoint_scene_causal_snapshot:
         Option<EglCheckpointSceneCausalSnapshot>,
     /// Scene damage of the frame being planned, before effect expansion: every

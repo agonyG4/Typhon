@@ -417,38 +417,46 @@ fn geometry_extension_signature(surface: &RenderableSurface) -> u64 {
     h
 }
 
+#[cfg(test)]
 pub(in crate::egl_renderer) fn egl_scene_surface_signatures(
     surfaces: &[RenderableSurface],
 ) -> Vec<EglSceneSurfaceSignature> {
-    surfaces
-        .iter()
-        .map(|surface| {
-            let render_placement = surface.render_placement.unwrap_or(surface.placement);
-            let clip = surface.visual_clip.as_ref();
-            EglSceneSurfaceSignature {
-                surface_id: surface.surface_id,
-                commit_sequence: surface.commit_sequence.get(),
-                buffer_id: surface.buffer_id().get(),
-                buffer_width: surface.buffer_size().width,
-                buffer_height: surface.buffer_size().height,
-                buffer_scale: surface.buffer_scale,
-                buffer_transform: surface.buffer_transform,
-                x: surface.x,
-                y: surface.y,
-                width: surface.width,
-                height: surface.height,
-                render_x: render_placement.local_x,
-                render_y: render_placement.local_y,
-                clip_x: clip.map_or(0, |clip| clip.x()),
-                clip_y: clip.map_or(0, |clip| clip.y()),
-                clip_width: clip.map_or(0, |clip| clip.width()),
-                clip_height: clip.map_or(0, |clip| clip.height()),
-                opaque_region_hash: opaque_region_signature(surface.opaque_region_ref()),
-                geometry_extension_hash: geometry_extension_signature(surface),
-                generation: surface.generation,
-            }
-        })
-        .collect()
+    let mut signatures = Vec::with_capacity(surfaces.len());
+    fill_scene_surface_signatures(surfaces, &mut signatures);
+    signatures
+}
+
+pub(in crate::egl_renderer) fn fill_scene_surface_signatures(
+    surfaces: &[RenderableSurface],
+    signatures: &mut Vec<EglSceneSurfaceSignature>,
+) {
+    signatures.clear();
+    signatures.extend(surfaces.iter().map(|surface| {
+        let render_placement = surface.render_placement.unwrap_or(surface.placement);
+        let clip = surface.visual_clip.as_ref();
+        EglSceneSurfaceSignature {
+            surface_id: surface.surface_id,
+            commit_sequence: surface.commit_sequence.get(),
+            buffer_id: surface.buffer_id().get(),
+            buffer_width: surface.buffer_size().width,
+            buffer_height: surface.buffer_size().height,
+            buffer_scale: surface.buffer_scale,
+            buffer_transform: surface.buffer_transform,
+            x: surface.x,
+            y: surface.y,
+            width: surface.width,
+            height: surface.height,
+            render_x: render_placement.local_x,
+            render_y: render_placement.local_y,
+            clip_x: clip.map_or(0, |clip| clip.x()),
+            clip_y: clip.map_or(0, |clip| clip.y()),
+            clip_width: clip.map_or(0, |clip| clip.width()),
+            clip_height: clip.map_or(0, |clip| clip.height()),
+            opaque_region_hash: opaque_region_signature(surface.opaque_region_ref()),
+            geometry_extension_hash: geometry_extension_signature(surface),
+            generation: surface.generation,
+        }
+    }));
 }
 
 pub(in crate::egl_renderer) fn egl_scene_surface_signature_hash(

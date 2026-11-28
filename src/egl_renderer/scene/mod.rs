@@ -9,5 +9,8 @@ pub(in crate::egl_renderer) use commands::{
     push_special_workspace_dim_command,
 };
 pub(in crate::egl_renderer) use identity::{
-    EglSceneCacheKey, EglSceneSurfaceSignature, egl_scene_surface_signatures,
+    EglSceneCacheKey, EglSceneSurfaceSignature, fill_scene_surface_signatures,
 };
+
+#[cfg(test)]
+pub(in crate::egl_renderer) use identity::egl_scene_surface_signatures;

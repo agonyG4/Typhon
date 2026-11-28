@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use glow::HasContext;
 use khronos_egl as egl;
@@ -622,18 +622,17 @@ impl FramePipeline<'_> {
             request.surfaces,
             request.external_overlay_surface_ids,
         );
-        let presentation_owner_roots_by_surface = request
-            .surfaces
-            .iter()
-            .map(|surface| surface.surface_id)
-            .zip(request.presentation_owner_root_surface_ids.iter().copied())
-            .collect::<HashMap<_, _>>();
+
         let scene_surfaces = if request.external_overlay_surface_ids.is_empty() {
             request.surfaces
         } else {
             base_surfaces.as_slice()
         };
-        let surface_signatures = super::super::egl_scene_surface_signatures(request.surfaces);
+        let mut surface_signatures = std::mem::take(&mut self.scene.frame_surface_signatures);
+        super::super::scene::fill_scene_surface_signatures(
+            request.surfaces,
+            &mut surface_signatures,
+        );
         // The dim is a global output change; folding it into the presentation
         // signature invalidates the cached command list and the full output
         // damage exactly when the dim toggles or moves.
@@ -751,6 +750,16 @@ impl FramePipeline<'_> {
         );
 
         if commands_changed {
+            let mut presentation_owner_roots_by_surface =
+                std::mem::take(&mut self.scene.presentation_owner_scratch);
+            presentation_owner_roots_by_surface.clear();
+            presentation_owner_roots_by_surface.extend(
+                request
+                    .surfaces
+                    .iter()
+                    .map(|surface| surface.surface_id)
+                    .zip(request.presentation_owner_root_surface_ids.iter().copied()),
+            );
             self.scene.frame_stats.scene_rebuilt = true;
             self.scene.window_shadow_style = request.window_shadow_style;
             self.scene.window_corner_masks.clear();
@@ -776,6 +785,13 @@ impl FramePipeline<'_> {
                 request.wallpaper_echo,
                 framebuffer_origin,
             );
+            presentation_owner_roots_by_surface.clear();
+            if presentation_owner_roots_by_surface.capacity()
+                > request.surfaces.len().saturating_mul(2).max(512)
+            {
+                presentation_owner_roots_by_surface.shrink_to_fit();
+            }
+            self.scene.presentation_owner_scratch = presentation_owner_roots_by_surface;
         }
         self.scene.rebuild_lifecycle_marker_commands(
             request.lifecycle,
@@ -793,15 +809,28 @@ impl FramePipeline<'_> {
             self.cursor_image,
             self.resources.texture_view().cursor_size(),
         );
-        self.scene.current_checkpoint_scene_causal_snapshot =
-            Some(EglCheckpointSceneCausalSnapshot::new(
-                (frame.width, frame.height),
-                &self.scene.commands,
-                &self.scene.vertices,
-                &surface_signatures,
-                &self.scene.presentation_opacities,
-                &self.scene.presentation_visual_group_owners,
-            ));
+        let snapshot = self
+            .scene
+            .current_checkpoint_scene_causal_snapshot
+            .get_or_insert_with(|| EglCheckpointSceneCausalSnapshot {
+                output_size: (frame.width, frame.height),
+                commands: Vec::new(),
+                presentation_visual_group_owners: Default::default(),
+            });
+        snapshot.refresh(
+            (frame.width, frame.height),
+            &self.scene.commands,
+            &self.scene.vertices,
+            &surface_signatures,
+            &self.scene.presentation_opacities,
+            &self.scene.presentation_visual_group_owners,
+            &mut self.scene.checkpoint_signature_scratch,
+        );
+        surface_signatures.clear();
+        if surface_signatures.capacity() > request.surfaces.len().saturating_mul(2).max(512) {
+            surface_signatures.shrink_to_fit();
+        }
+        self.scene.frame_surface_signatures = surface_signatures;
         self.lifecycle.rebuild_visual_source_commands(
             request.lifecycle,
             request.lifecycle_surfaces,

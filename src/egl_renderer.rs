@@ -94,12 +94,12 @@ pub(in crate::egl_renderer) use geometry::{
     ensure_vertex_buffer_capacity, gl_scissor_to_output_rect, intersect_output_rect,
     output_rect_for_egl_clip,
 };
-#[cfg(test)]
-pub(in crate::egl_renderer) use scene::rgba_to_pixel;
 pub(in crate::egl_renderer) use scene::{
-    EglSceneCacheKey, EglSceneSurfaceSignature, egl_scene_surface_signatures,
-    push_egl_decoration_instance, push_egl_surface_commands, push_output_background_command,
+    EglSceneCacheKey, EglSceneSurfaceSignature, push_egl_decoration_instance,
+    push_egl_surface_commands, push_output_background_command,
 };
+#[cfg(test)]
+pub(in crate::egl_renderer) use scene::{egl_scene_surface_signatures, rgba_to_pixel};
 
 pub(crate) use frame::{
     CaptureCursorOverlay, EglFrameOutcome, EglOutputRenderTarget, EglSceneDrawRequest,
@@ -499,6 +499,9 @@ impl GlesSceneRenderer {
                 scene_cache_key: None,
                 presented_scene_key: None,
                 current_checkpoint_scene_causal_snapshot: None,
+                frame_surface_signatures: Vec::new(),
+                checkpoint_signature_scratch: Default::default(),
+                presentation_owner_scratch: Default::default(),
                 current_scene_damage: None,
                 current_surface_damage: None,
                 damage_tracker: EglOutputDamageTracker::with_cursor_image(cursor_image.clone()),

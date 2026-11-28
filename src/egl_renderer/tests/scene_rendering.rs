@@ -218,6 +218,83 @@ mod checkpoint_causal_snapshot_tests {
         (commands, vertices)
     }
 
+    #[test]
+    fn refreshed_checkpoint_snapshot_preserves_evidence_and_reuses_buffers() {
+        let (mut commands, mut vertices) = scene_commands();
+        let surfaces = (0..3)
+            .map(|i| {
+                let mut s = test_shm_surface(RenderableSurfaceDamage::full());
+                s.surface_id = i + 1;
+                s
+            })
+            .collect::<Vec<_>>();
+        let mut signatures = egl_scene_surface_signatures(&surfaces);
+        let mut owners = HashMap::new();
+        owners.insert(VisualGroupId::new(1).unwrap(), 42);
+        let mut scratch = rustc_hash::FxHashMap::default();
+        let bounds = commands[0].bounds;
+        commands[0].opaque_regions.push(bounds);
+        let mut current = EglCheckpointSceneCausalSnapshot::new(
+            (1920, 1080),
+            &commands,
+            &vertices,
+            &signatures,
+            &[1.0; 3],
+            &owners,
+        );
+        let original = current.clone();
+        let vertex_storage = current.commands[0].vertices.as_ptr();
+        let opaque_storage = current.commands[0].opaque_regions.as_ptr();
+        for frame in 0..128 {
+            signatures[0].generation += 1;
+            vertices[0].position[0] = frame as f32;
+            let opacity = [0.75, 1.0, 0.5];
+            current.refresh(
+                (1920, 1080),
+                &commands,
+                &vertices,
+                &signatures,
+                &opacity,
+                &owners,
+                &mut scratch,
+            );
+            let expected = EglCheckpointSceneCausalSnapshot::new(
+                (1920, 1080),
+                &commands,
+                &vertices,
+                &signatures,
+                &opacity,
+                &owners,
+            );
+            assert_eq!(current, expected);
+            assert_eq!(current.commands[0].vertices.as_ptr(), vertex_storage);
+            assert_eq!(current.commands[0].opaque_regions.as_ptr(), opaque_storage);
+            assert!(scratch.is_empty());
+        }
+        assert_ne!(current, original);
+        commands.truncate(1);
+        commands[0].vertex_start = u32::MAX;
+        commands[0].opaque_regions.clear();
+        owners.clear();
+        signatures.clear();
+        current.refresh(
+            (1280, 720),
+            &commands,
+            &vertices,
+            &signatures,
+            &[],
+            &owners,
+            &mut scratch,
+        );
+        assert_eq!(current.commands.len(), 1);
+        assert!(current.commands[0].vertices.is_empty());
+        assert!(current.commands[0].opaque_regions.is_empty());
+        assert!(current.commands[0].pixel_source.is_none());
+        assert!(current.presentation_visual_group_owners.is_empty());
+        assert_eq!(original.commands.len(), 3);
+        assert!(!original.commands[0].vertices.is_empty());
+    }
+
     fn snapshot(
         commands: &[EglDrawCommand],
         vertices: &[EglTexturedVertex],
