@@ -32,6 +32,7 @@ pub(super) struct NativeRenderTelemetry {
     base_region_plan_builds: u64,
     base_region_cache_hits: u64,
     base_region_cache_saved_pairs: u64,
+    base_region_incremental_reused_repairs: u64,
     full_repaint_reasons: [u64; RENDER_REPAINT_REASON_COUNT],
     gpu_residency: crate::gpu_residency::GpuResidencyRendererSummary,
     pub(super) resource_efficiency: ResourceEfficiencyMetrics,
@@ -49,6 +50,7 @@ pub(super) struct NativeRenderTelemetrySnapshot {
     pub(super) base_region_plan_builds: u64,
     pub(super) base_region_cache_hits: u64,
     pub(super) base_region_cache_saved_pairs: u64,
+    pub(super) base_region_incremental_reused_repairs: u64,
     pub(super) full_repaint_reasons: [u64; RENDER_REPAINT_REASON_COUNT],
 }
 
@@ -116,6 +118,9 @@ impl NativeRenderTelemetry {
         self.base_region_cache_saved_pairs = self
             .base_region_cache_saved_pairs
             .saturating_add(stats.base_region_cache_saved_pairs as u64);
+        self.base_region_incremental_reused_repairs = self
+            .base_region_incremental_reused_repairs
+            .saturating_add(stats.base_region_incremental_reused_repairs as u64);
     }
 
     pub(super) fn record_repaint(
@@ -165,6 +170,7 @@ impl NativeRenderTelemetry {
             base_region_plan_builds: self.base_region_plan_builds,
             base_region_cache_hits: self.base_region_cache_hits,
             base_region_cache_saved_pairs: self.base_region_cache_saved_pairs,
+            base_region_incremental_reused_repairs: self.base_region_incremental_reused_repairs,
             full_repaint_reasons: self.full_repaint_reasons,
         }
     }
@@ -207,6 +213,7 @@ impl NativeRenderTelemetry {
             base_region_plan_builds: snapshot.base_region_plan_builds,
             base_region_cache_hits: snapshot.base_region_cache_hits,
             base_region_cache_saved_pairs: snapshot.base_region_cache_saved_pairs,
+            base_region_incremental_reused_repairs: snapshot.base_region_incremental_reused_repairs,
             full_repaint_reasons,
         }
     }
@@ -1726,6 +1733,16 @@ mod tests {
         assert_eq!(snapshot.base_region_plan_builds, 1);
         assert_eq!(snapshot.base_region_cache_hits, 2);
         assert_eq!(snapshot.base_region_cache_saved_pairs, 84);
+        stats.base_region_plan_builds = 1;
+        stats.base_region_cache_hits = 0;
+        stats.base_region_cache_saved_pairs = 24;
+        stats.base_region_incremental_reused_repairs = 2;
+        telemetry.record_region_planning(&stats);
+        let snapshot = telemetry.control_snapshot();
+        assert_eq!(snapshot.base_region_plan_builds, 2);
+        assert_eq!(snapshot.base_region_cache_hits, 2);
+        assert_eq!(snapshot.base_region_cache_saved_pairs, 108);
+        assert_eq!(snapshot.base_region_incremental_reused_repairs, 2);
     }
 
     #[test]

@@ -288,6 +288,8 @@ pub(super) struct SceneRegionPlan {
     pub(super) fallback: Option<SceneRegionFallback>,
     command_count: usize,
     repair_scratch: Vec<SceneRepairVisibility>,
+    pub(super) incremental_reused_repairs: usize,
+    pub(super) incremental_saved_pairs: usize,
 }
 
 // The active plan plus two recently used exact plans cover typical double/
@@ -326,6 +328,25 @@ impl SceneRegionPlanCache {
         repairs: &[OutputRect],
         generation: u64,
         enabled: bool,
+    ) -> bool {
+        self.prepare_with_incremental(
+            active,
+            commands,
+            repairs,
+            generation,
+            enabled,
+            scene_region_incremental_enabled(),
+        )
+    }
+
+    fn prepare_with_incremental(
+        &mut self,
+        active: &mut SceneRegionPlan,
+        commands: &[EglDrawCommand],
+        repairs: &[OutputRect],
+        generation: u64,
+        enabled: bool,
+        incremental: bool,
     ) -> bool {
         if !enabled
             || generation == 0
@@ -389,7 +410,28 @@ impl SceneRegionPlanCache {
                 plan: std::mem::replace(active, scratch),
             });
         }
-        active.build(commands, repairs);
+        // The most recent exact plan is already in the cache after rotation.
+        // Reuse individual unchanged repairs, even when the entire set differs.
+        let reuse = if incremental && repairs.len() >= 2 && commands.len() >= 16 {
+            self.previous
+                .front()
+                .filter(|entry| entry.generation == generation)
+                .and_then(|entry| IncrementalRepairReuse::new(&entry.plan, commands, repairs))
+        } else {
+            None
+        };
+        if let Some(reuse) = reuse.as_ref() {
+            active.build_selection::<true>(
+                commands,
+                repairs,
+                SceneCommandSelection::All,
+                OcclusionPolicy::OrdinaryScene,
+                &[],
+                Some(reuse),
+            );
+        } else {
+            active.build(commands, repairs);
+        }
         self.active_valid = active.cacheable();
         false
     }
@@ -400,6 +442,91 @@ pub(super) fn scene_region_cache_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         std::env::var_os("TYPHON_SCENE_REGION_CACHE").as_deref() != Some(std::ffi::OsStr::new("0"))
     })
+}
+
+fn scene_region_incremental_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TYPHON_INCREMENTAL_OCCLUSION").as_deref()
+            != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
+/// Exact per-repair decisions from the same ordered command generation.
+/// Stack-bounded masks contain only indices, never client buffers or GL state.
+struct IncrementalRepairReuse<'a> {
+    source: &'a SceneRegionPlan,
+    old_for_new: [Option<usize>; MAX_CACHED_SCENE_REPAIRS],
+    command_masks: [u32; MAX_CACHED_SCENE_COMMANDS],
+    matched: usize,
+    saved_pairs: usize,
+    outer_visits: usize,
+}
+
+impl<'a> IncrementalRepairReuse<'a> {
+    fn new(
+        source: &'a SceneRegionPlan,
+        commands: &[EglDrawCommand],
+        repairs: &[OutputRect],
+    ) -> Option<Self> {
+        // Small/simple plans rarely amortize the remapping work. Lifecycle
+        // markers can interact with termination, so keep their original path.
+        if repairs.len() < 2
+            || repairs.len() > MAX_CACHED_SCENE_REPAIRS
+            || commands.len() < 16
+            || commands.len() > MAX_CACHED_SCENE_COMMANDS
+            || source.repairs.len() > MAX_CACHED_SCENE_REPAIRS
+            || !source.is_executable_for(commands)
+        {
+            return None;
+        }
+        let mut old_for_new = [None; MAX_CACHED_SCENE_REPAIRS];
+        let mut old_to_new = [0u32; MAX_CACHED_SCENE_REPAIRS];
+        let mut matched = 0;
+        let mut saved_pairs = 0;
+        let mut outer_visits = 0;
+        for (index, repair) in repairs.iter().enumerate() {
+            if let Some(old) = source.repairs.iter().position(|r| r == repair) {
+                let stats = &source.stats.repairs[old];
+                old_for_new[index] = Some(old);
+                old_to_new[old] |= 1u32 << index;
+                matched += 1;
+                saved_pairs += stats.commands_visited;
+                outer_visits = outer_visits.max(stats.commands_visited);
+            }
+        }
+        // At least half of the requested regions must be reusable, with
+        // enough avoided intersection work to pay for scanning old clips.
+        if matched == 0 || matched * 2 < repairs.len() || saved_pairs < 32 {
+            return None;
+        }
+        if commands
+            .iter()
+            .any(|c| matches!(c.layer, EglDrawLayer::LifecycleOverlay(_)))
+            || repairs.iter().any(|r| r.width == 0 || r.height == 0)
+            || source.repairs.iter().any(|r| r.width == 0 || r.height == 0)
+        {
+            return None;
+        }
+        let mut command_masks = [0; MAX_CACHED_SCENE_COMMANDS];
+        for cmd in &source.commands {
+            let mut mask = 0;
+            for &old in
+                &source.clip_repair_indices[cmd.clips_start..cmd.clips_start + cmd.clips_len]
+            {
+                mask |= old_to_new[old];
+            }
+            command_masks[cmd.command_index] = mask;
+        }
+        Some(Self {
+            source,
+            old_for_new,
+            command_masks,
+            matched,
+            saved_pairs,
+            outer_visits,
+        })
+    }
 }
 
 impl SceneRegionPlan {
@@ -433,12 +560,13 @@ impl SceneRegionPlan {
     ) {
         let end = end.min(commands.len());
         let start = start.min(end);
-        self.build_selection(
+        self.build_selection::<false>(
             commands,
             repairs,
             SceneCommandSelection::Range { start, end },
             occlusion_policy,
             &[],
+            None,
         );
     }
 
@@ -449,12 +577,13 @@ impl SceneRegionPlan {
         selected_indices: Option<&[usize]>,
         occlusion_policy: OcclusionPolicy,
     ) {
-        self.build_selection(
+        self.build_selection::<false>(
             commands,
             repairs,
             selected_indices.map_or(SceneCommandSelection::All, SceneCommandSelection::Indices),
             occlusion_policy,
             &[],
+            None,
         );
     }
 
@@ -465,23 +594,26 @@ impl SceneRegionPlan {
         selected_indices: &[usize],
         unclipped_visual_groups: &[VisualGroupId],
     ) {
-        self.build_selection(
+        self.build_selection::<false>(
             commands,
             repairs,
             SceneCommandSelection::Indices(selected_indices),
             OcclusionPolicy::Disabled,
             unclipped_visual_groups,
+            None,
         );
     }
 
-    fn build_selection(
+    fn build_selection<const INCREMENTAL: bool>(
         &mut self,
         commands: &[EglDrawCommand],
         repairs: &[OutputRect],
         selection: SceneCommandSelection<'_>,
         occlusion_policy: OcclusionPolicy,
         unclipped_visual_groups: &[VisualGroupId],
+        reuse: Option<&IncrementalRepairReuse<'_>>,
     ) {
+        let reuse = if INCREMENTAL { reuse } else { None };
         self.clear_for_build();
         self.stats.input_rects = repairs.len();
         if repairs.len() > MAX_SCENE_REGION_REPAIRS {
@@ -510,26 +642,44 @@ impl SceneRegionPlan {
         self.repairs.extend_from_slice(repairs);
         self.stats.normalized_rects = repairs.len();
         self.repair_scratch.reserve(repairs.len());
-        for repair in repairs {
+        for (repair_index, repair) in repairs.iter().enumerate() {
             let rect = EglRect::new(
                 repair.x as f32,
                 repair.y as f32,
                 repair.width as f32,
                 repair.height as f32,
             );
+            let reused = reuse
+                .and_then(|r| r.old_for_new[repair_index].map(|old| &r.source.stats.repairs[old]));
             self.repair_scratch.push(SceneRepairVisibility {
                 repair: rect,
                 remaining: EglVisibleRegion::new(rect),
-                terminated: false,
+                terminated: reused.is_some(),
             });
-            self.stats.repairs.push(SceneRegionRepairStats {
-                peak_region_pieces: usize::from(rect.width > 0.0 && rect.height > 0.0),
-                ..Default::default()
-            });
+            self.stats
+                .repairs
+                .push(reused.cloned().unwrap_or_else(|| SceneRegionRepairStats {
+                    peak_region_pieces: usize::from(rect.width > 0.0 && rect.height > 0.0),
+                    ..Default::default()
+                }));
         }
 
+        if let Some(reuse) = reuse {
+            self.incremental_reused_repairs = reuse.matched;
+            self.incremental_saved_pairs = reuse.saved_pairs;
+            self.stats.command_repair_tests = reuse.saved_pairs;
+            self.stats.occlusion_overflow_fallbacks = reuse
+                .old_for_new
+                .iter()
+                .flatten()
+                .filter(|&&old| reuse.source.stats.repairs[old].overflow_fallback)
+                .count();
+        }
         for selection_index in (0..selection.len(commands.len())).rev() {
-            if self.repair_scratch.iter().all(|state| state.terminated) && !has_lifecycle_markers {
+            if self.repair_scratch.iter().all(|state| state.terminated)
+                && !has_lifecycle_markers
+                && reuse.is_none_or(|r| self.stats.outer_commands_visited >= r.outer_visits)
+            {
                 break;
             }
             self.stats.outer_commands_visited += 1;
@@ -554,6 +704,20 @@ impl SceneRegionPlan {
             let mut drawable = false;
             let lifecycle_marker = matches!(command.layer, EglDrawLayer::LifecycleOverlay(_));
             for (repair_index, state) in self.repair_scratch.iter_mut().enumerate() {
+                if let Some(reuse) = reuse.filter(|r| r.old_for_new[repair_index].is_some()) {
+                    if reuse.command_masks[command_index] & (1u32 << repair_index) != 0 {
+                        drawable = true;
+                        if self.clip_repair_indices.len() == MAX_SCENE_REGION_CLIP_PIECES {
+                            self.set_fallback(SceneRegionFallback::ClipArenaOverflow);
+                            return;
+                        }
+                        self.clip_repair_indices.push(repair_index);
+                        if let EglDrawLayer::Surface(id) = command.layer {
+                            self.consumer_plan.add_surface(id);
+                        }
+                    }
+                    continue;
+                }
                 if state.terminated && !lifecycle_marker {
                     continue;
                 }
@@ -689,11 +853,15 @@ impl SceneRegionPlan {
         self.stats.clear();
         self.fallback = None;
         self.command_count = 0;
+        self.incremental_reused_repairs = 0;
+        self.incremental_saved_pairs = 0;
         self.repair_scratch.clear();
     }
 
     fn set_fallback(&mut self, fallback: SceneRegionFallback) {
         self.fallback = Some(fallback);
+        self.incremental_reused_repairs = 0;
+        self.incremental_saved_pairs = 0;
         self.repairs.clear();
         self.commands.clear();
         self.clip_repair_indices.clear();
@@ -1847,6 +2015,83 @@ mod tests {
         assert!(!cache.prepare(&mut plan, &commands, &repairs[1..], 1, true));
         assert!(!cache.prepare(&mut plan, &commands, &[], 1, true));
         assert!(!cache.prepare(&mut plan, &commands, &repairs[..1], 1, true));
+    }
+
+    #[test]
+    fn incremental_region_cache_reuses_exact_repairs_without_changing_plan() {
+        let bounds = EglRect::new(0.0, 0.0, 1000.0, 1000.0);
+        let mut commands = vec![test_command(bounds, vec![bounds])];
+        for i in 0..64u32 {
+            let rect = EglRect::new((i % 8 * 100) as f32, (i / 8 * 100) as f32, 80.0, 80.0);
+            let mut c = test_command(rect, if i % 3 == 0 { vec![rect] } else { vec![] });
+            c.layer = EglDrawLayer::Surface(i + 1);
+            commands.push(c);
+        }
+        let mut active = SceneRegionPlan::default();
+        let mut expected = SceneRegionPlan::default();
+        let mut cache = SceneRegionPlanCache::default();
+        let mut reuse_count = 0;
+        for frame in 0..512u32 {
+            let repairs = [
+                OutputRect::new(0, 0, 1000, 300),
+                OutputRect::new(0, 400, 1000, 200),
+                OutputRect::new((frame % 200) as i32, 700, 300, 200),
+            ];
+            let generation = 1 + u64::from(frame / 64);
+            let hit = cache.prepare_with_incremental(
+                &mut active,
+                &commands,
+                &repairs,
+                generation,
+                true,
+                true,
+            );
+            assert!(!hit);
+            expected.build(&commands, &repairs);
+            assert_same_region_plan(&active, &expected);
+            if frame % 64 == 0 {
+                assert_eq!(active.incremental_reused_repairs, 0);
+            } else {
+                assert_eq!(active.incremental_reused_repairs, 2);
+                assert!(active.incremental_saved_pairs >= 32);
+                reuse_count += 1;
+            }
+        }
+        assert_eq!(reuse_count, 504);
+    }
+
+    #[test]
+    fn incremental_region_cache_preserves_overflow_and_rejects_overlapping_repairs() {
+        let bounds = EglRect::new(0.0, 0.0, 1000.0, 1000.0);
+        let mut commands = vec![test_command(bounds, vec![bounds])];
+        for i in 0..80u32 {
+            let r = EglRect::new(
+                (i % 10 * 80 + 10) as f32,
+                (i / 10 * 40 + 10) as f32,
+                8.0,
+                8.0,
+            );
+            commands.push(test_command(r, vec![r]));
+        }
+        let mut active = SceneRegionPlan::default();
+        let mut expected = SceneRegionPlan::default();
+        let mut cache = SceneRegionPlanCache::default();
+        let fixed = OutputRect::new(0, 0, 1000, 400);
+        let first = [fixed, OutputRect::new(0, 500, 1000, 100)];
+        cache.prepare_with_incremental(&mut active, &commands, &first, 1, true, true);
+        assert!(active.stats.repairs[0].overflow_fallback);
+        let second = [OutputRect::new(0, 650, 1000, 100), fixed];
+        cache.prepare_with_incremental(&mut active, &commands, &second, 1, true, true);
+        expected.build(&commands, &second);
+        assert_same_region_plan(&active, &expected);
+        assert_eq!(active.incremental_reused_repairs, 1);
+        let overlap = [fixed, OutputRect::new(0, 200, 1000, 500)];
+        cache.prepare_with_incremental(&mut active, &commands, &overlap, 1, true, true);
+        assert_eq!(
+            active.fallback,
+            Some(SceneRegionFallback::OverlappingRepairs)
+        );
+        assert_eq!(active.incremental_reused_repairs, 0);
     }
 
     #[test]

@@ -127,6 +127,14 @@ Ordinary scene-region planning reuses up to three exact repair plans across
 unchanged command topology by default. Set `TYPHON_SCENE_REGION_CACHE=0` to
 rebuild the visibility plan on each frame for comparison. Effect capture
 planning is independent and is not cached by this switch.
+When an exact plan misses, unchanged repair rectangles can reuse their
+occlusion decisions from the latest plan of the same command generation.
+This requires disjoint, non-empty repairs, bounded scene complexity and
+sufficient reuse to amortize the remapping. Lifecycle-marker plans use the
+original path. Disable incremental reuse alone with
+`TYPHON_INCREMENTAL_OCCLUSION=0`. The performance snapshot reports
+`baseRegionIncrementalReusedRepairs`; `baseRegionCacheSavedPairs` includes
+both exact-plan hits and incremental savings.
 
 ## Shared window blur
 

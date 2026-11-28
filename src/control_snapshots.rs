@@ -773,6 +773,8 @@ pub struct RepaintPerformanceSnapshot {
     pub base_region_cache_hits: u64,
     #[serde(default)]
     pub base_region_cache_saved_pairs: u64,
+    #[serde(default)]
+    pub base_region_incremental_reused_repairs: u64,
     pub full_repaint_reasons: std::collections::BTreeMap<String, u64>,
 }
 

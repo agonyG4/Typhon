@@ -274,6 +274,10 @@ impl NativePaintStats {
                     "base_region_cache_saved_pairs",
                     repaint.base_region_cache_saved_pairs,
                 ),
+                NativePerfField::usize(
+                    "base_region_incremental_reused_repairs",
+                    repaint.base_region_incremental_reused_repairs,
+                ),
                 NativePerfField::usize("base_region_input_rects", repaint.base_region_input_rects),
                 NativePerfField::usize(
                     "base_region_normalized_rects",

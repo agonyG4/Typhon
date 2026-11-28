@@ -1298,7 +1298,14 @@ impl FramePipeline<'_> {
         self.scene.frame_stats.base_region_cache_saved_pairs = if cache_hit {
             region_plan.stats.command_repair_tests
         } else {
+            region_plan.incremental_saved_pairs
+        };
+        self.scene
+            .frame_stats
+            .base_region_incremental_reused_repairs = if cache_hit {
             0
+        } else {
+            region_plan.incremental_reused_repairs
         };
         self.scene.frame_stats.base_region_input_rects = region_plan.stats.input_rects;
         self.scene.frame_stats.base_region_normalized_rects = region_plan.stats.normalized_rects;
@@ -1310,7 +1317,10 @@ impl FramePipeline<'_> {
         self.scene.frame_stats.base_region_command_repair_tests = if cache_hit {
             0
         } else {
-            region_plan.stats.command_repair_tests
+            region_plan
+                .stats
+                .command_repair_tests
+                .saturating_sub(region_plan.incremental_saved_pairs)
         };
         self.scene.frame_stats.base_region_planned_commands = region_plan.stats.planned_commands;
         self.scene.frame_stats.base_region_clip_pieces = region_plan.stats.clip_pieces;
