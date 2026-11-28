@@ -1,0 +1,12 @@
+[package]
+name = "typhon-wallpaper-runtime"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Isolated qualification binary: the compositor build has no new dependencies.
+[workspace]
+
+[dependencies]
+libc = "0.2"
+waywallen-display = { git = "https://github.com/waywallen/waywallen-display", rev = "235cd12a8c8763ccf7db999445e9070f8e451d75", default-features = false, features = ["egl"] }
