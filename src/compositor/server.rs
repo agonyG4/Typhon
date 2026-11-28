@@ -2397,7 +2397,12 @@ impl OwnCompositorServer {
     /// committed buffer as the fallback for the optional animated backend.
     pub fn paper_wallpaper_surface_id(&self) -> Option<u32> {
         let output = self.presenting_output_id();
-        self.state
+        if let Some((cached_output, surface)) = self.state.paper_wallpaper_cache.get()
+            && cached_output == output
+        {
+            return surface;
+        }
+        let surface = self.state
             .layer_surfaces
             .iter()
             .filter(|(_, role)| {
@@ -2407,7 +2412,9 @@ impl OwnCompositorServer {
                     && (role.output.is_none() || role.output == output)
             })
             .map(|(id, _)| *id)
-            .min()
+            .min();
+        self.state.paper_wallpaper_cache.set(Some((output, surface)));
+        surface
     }
 
     pub fn wallpaper_fullscreen_dominant(&self) -> bool {

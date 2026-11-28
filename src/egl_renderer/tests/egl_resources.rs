@@ -354,6 +354,24 @@ fn test_texture(value: u32) -> GlTexture {
 
 #[cfg(feature = "wallpaper-runtime")]
 #[test]
+fn wallpaper_static_shm_reupload_policy_requires_matching_live_texture() {
+    let mut resources = RendererResourceState::new(None);
+    let surface = lifecycle_shm_surface(RenderableSurfaceDamage::Full);
+    assert!(!resources.wallpaper_replaces_shm(&surface));
+    resources.set_wallpaper_surface(Some(surface.surface_id));
+    assert!(!resources.wallpaper_replaces_shm(&surface));
+    resources.set_wallpaper_texture(Some(test_texture(7)));
+    assert!(resources.wallpaper_replaces_shm(&surface));
+    resources.set_wallpaper_surface(Some(surface.surface_id.wrapping_add(1)));
+    assert!(!resources.wallpaper_replaces_shm(&surface));
+    resources.set_wallpaper_surface(Some(surface.surface_id));
+    resources.set_wallpaper_texture(None);
+    assert!(!resources.wallpaper_replaces_shm(&surface));
+    assert!(surface.cpu_pixels().is_some());
+}
+
+#[cfg(feature = "wallpaper-runtime")]
+#[test]
 fn native_wallpaper_replaces_only_paper_and_preserves_static_fallback() {
     let mut resources = RendererResourceState::new(None);
     let paper = 41;

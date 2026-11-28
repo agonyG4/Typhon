@@ -247,6 +247,16 @@ fn destroy_surface_resource(
 }
 
 impl RendererResourceState {
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(in crate::egl_renderer) fn wallpaper_replaces_shm(
+        &self,
+        surface: &RenderableSurface,
+    ) -> bool {
+        self.wallpaper_texture.is_some()
+            && self.wallpaper_surface == Some(surface.surface_id)
+            && surface.cpu_pixels().is_some()
+    }
+
     pub(super) fn publish_current_dmabuf_owner_metrics(
         &mut self,
         telemetry: &mut ResourceTelemetry<'_>,
@@ -288,6 +298,13 @@ impl RendererResourceState {
             .chain(lifecycle_surfaces)
             .chain(client_cursor)
         {
+            #[cfg(feature = "wallpaper-runtime")]
+            if self.wallpaper_replaces_shm(surface) {
+                if let Some(resource) = self.surfaces.resources.remove(&surface.surface_id) {
+                    destroy_surface_resource(gl, egl, egl_display, resource);
+                }
+                continue;
+            }
             let Some((action, resource)) =
                 reconcile_surface_resource_backing(&mut self.surfaces.resources, surface)
             else {
@@ -347,6 +364,10 @@ impl RendererResourceState {
                 .binary_search(&surface.surface_id)
                 .is_err()
             {
+                continue;
+            }
+            #[cfg(feature = "wallpaper-runtime")]
+            if self.wallpaper_replaces_shm(surface) {
                 continue;
             }
             let sync_state = sync_states

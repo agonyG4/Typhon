@@ -763,6 +763,9 @@ impl CompositorState {
         if let Some(role) = self.layer_surfaces.get_mut(&surface_id) {
             role.mapped = true;
             role.order = activation_order;
+            if role.namespace == "astrea-paper-wallpaper" {
+                self.paper_wallpaper_cache.set(None);
+            }
         }
         self.arrange_layer_surfaces_and_reconfigure_stateful_windows_from(
             previous_usable,
@@ -792,6 +795,9 @@ impl CompositorState {
         };
         let was_mapped = role.mapped;
         role.mapped = false;
+        if role.namespace == "astrea-paper-wallpaper" {
+            self.paper_wallpaper_cache.set(None);
+        }
         role.initial_configure_acknowledged = false;
         role.pending_ack_for_next_surface_commit = None;
         role.last_acknowledged_serial = None;
@@ -883,7 +889,13 @@ impl CompositorState {
             role.last_configure_size = None;
             role.initial_configure_sent = false;
         }
-        self.layer_surfaces.remove(&surface_id);
+        if self
+            .layer_surfaces
+            .remove(&surface_id)
+            .is_some_and(|role| role.namespace == "astrea-paper-wallpaper")
+        {
+            self.paper_wallpaper_cache.set(None);
+        }
         self.deactivate_role_instance_if(surface_id, SurfaceRole::LayerSurface);
         self.unmap_surface_content(surface_id);
         self.arrange_layer_surfaces_and_reconfigure_stateful_windows_from(
@@ -1032,6 +1044,11 @@ impl CompositorState {
         let Some(role) = self.layer_surfaces.get_mut(&surface_id) else {
             return Some(LayerSurfaceCommitEffects::default());
         };
+        if role.namespace == "astrea-paper-wallpaper"
+            && role.committed.layer != captured.state.layer
+        {
+            self.paper_wallpaper_cache.set(None);
+        }
         role.committed = captured.state;
         self.sync_scene_surface_metadata(surface_id);
         Some(effects)

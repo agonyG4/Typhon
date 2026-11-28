@@ -943,6 +943,7 @@ pub struct CompositorState {
     decoration_theme_error: Option<String>,
     toplevel_surfaces: HashMap<u32, ToplevelSurface>,
     layer_surfaces: HashMap<u32, LayerSurfaceRole>,
+    paper_wallpaper_cache: std::cell::Cell<Option<(Option<crate::core::OutputId>, Option<u32>)>>,
     // Monotonic allocator for provisional registration order and map/remap lifecycle order.
     layer_surface_order: u64,
     exclusive_keyboard_layer_surface: Option<u32>,
