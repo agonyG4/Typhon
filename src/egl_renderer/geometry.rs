@@ -287,6 +287,7 @@ pub(super) struct SceneRegionPlan {
     pub(super) stats: SceneRegionPlanStats,
     pub(super) fallback: Option<SceneRegionFallback>,
     command_count: usize,
+    has_lifecycle_markers: bool,
     repair_scratch: Vec<SceneRepairVisibility>,
     pub(super) incremental_reused_repairs: usize,
     pub(super) incremental_saved_pairs: usize,
@@ -410,13 +411,25 @@ impl SceneRegionPlanCache {
                 plan: std::mem::replace(active, scratch),
             });
         }
-        // The most recent exact plan is already in the cache after rotation.
-        // Reuse individual unchanged repairs, even when the entire set differs.
+        // Compare the two retained same-generation plans before materializing
+        // any command masks. Ties favor the most recently used entry.
         let reuse = if incremental && repairs.len() >= 2 && commands.len() >= 16 {
-            self.previous
-                .front()
+            let mut best: Option<IncrementalRepairCandidate<'_>> = None;
+            for entry in self
+                .previous
+                .iter()
                 .filter(|entry| entry.generation == generation)
-                .and_then(|entry| IncrementalRepairReuse::new(&entry.plan, commands, repairs))
+            {
+                if let Some(candidate) =
+                    IncrementalRepairCandidate::estimate(&entry.plan, commands, repairs)
+                    && best
+                        .as_ref()
+                        .is_none_or(|old| candidate.net_score > old.net_score)
+                {
+                    best = Some(candidate);
+                }
+            }
+            best.map(IncrementalRepairReuse::from_candidate)
         } else {
             None
         };
@@ -463,20 +476,34 @@ struct IncrementalRepairReuse<'a> {
     outer_visits: usize,
 }
 
-impl<'a> IncrementalRepairReuse<'a> {
-    fn new(
+/// Estimate avoided work in inexpensive intersection-equivalent units.
+/// This is deliberately conservative: dense translucent scenes have cheap
+/// single-piece tests but still pay to scan and remap every old clip.
+struct IncrementalRepairCandidate<'a> {
+    source: &'a SceneRegionPlan,
+    old_for_new: [Option<usize>; MAX_CACHED_SCENE_REPAIRS],
+    old_to_new: [u32; MAX_CACHED_SCENE_REPAIRS],
+    matched: usize,
+    saved_pairs: usize,
+    outer_visits: usize,
+    net_score: usize,
+}
+
+impl<'a> IncrementalRepairCandidate<'a> {
+    fn estimate(
         source: &'a SceneRegionPlan,
         commands: &[EglDrawCommand],
         repairs: &[OutputRect],
     ) -> Option<Self> {
-        // Small/simple plans rarely amortize the remapping work. Lifecycle
-        // markers can interact with termination, so keep their original path.
-        if repairs.len() < 2
+        // Reject inexpensive or ineligible source plans before matching rects.
+        if source.stats.command_repair_tests < 32
+            || source.has_lifecycle_markers
+            || !source.is_executable_for(commands)
+            || source.repairs.len() > MAX_CACHED_SCENE_REPAIRS
+            || repairs.len() < 2
             || repairs.len() > MAX_CACHED_SCENE_REPAIRS
             || commands.len() < 16
             || commands.len() > MAX_CACHED_SCENE_COMMANDS
-            || source.repairs.len() > MAX_CACHED_SCENE_REPAIRS
-            || !source.is_executable_for(commands)
         {
             return None;
         }
@@ -485,6 +512,7 @@ impl<'a> IncrementalRepairReuse<'a> {
         let mut matched = 0;
         let mut saved_pairs = 0;
         let mut outer_visits = 0;
+        let mut avoided_work = 0usize;
         for (index, repair) in repairs.iter().enumerate() {
             if let Some(old) = source.repairs.iter().position(|r| r == repair) {
                 let stats = &source.stats.repairs[old];
@@ -493,39 +521,59 @@ impl<'a> IncrementalRepairReuse<'a> {
                 matched += 1;
                 saved_pairs += stats.commands_visited;
                 outer_visits = outer_visits.max(stats.commands_visited);
+                // Region subtraction and fragmented remaining regions are
+                // substantially more expensive than a single rectangle test.
+                let fragmentation = stats.peak_region_pieces.saturating_sub(1).min(4);
+                avoided_work += stats.commands_visited
+                    + 3 * stats.opaque_rectangles_subtracted
+                    + stats.commands_visited * fragmentation / 2;
             }
         }
-        // At least half of the requested regions must be reusable, with
-        // enough avoided intersection work to pay for scanning old clips.
         if matched == 0 || matched * 2 < repairs.len() || saved_pairs < 32 {
             return None;
         }
-        if commands
-            .iter()
-            .any(|c| matches!(c.layer, EglDrawLayer::LifecycleOverlay(_)))
+        // The remapper scans ALL source clips, including unmatched ones.
+        // Charge for that scan, command iteration and fixed setup.
+        let remap_cost =
+            16 + source.commands.len() / 2 + source.clip_repair_indices.len() / 3 + saved_pairs / 4;
+        if avoided_work <= remap_cost
             || repairs.iter().any(|r| r.width == 0 || r.height == 0)
             || source.repairs.iter().any(|r| r.width == 0 || r.height == 0)
         {
             return None;
         }
-        let mut command_masks = [0; MAX_CACHED_SCENE_COMMANDS];
-        for cmd in &source.commands {
-            let mut mask = 0;
-            for &old in
-                &source.clip_repair_indices[cmd.clips_start..cmd.clips_start + cmd.clips_len]
-            {
-                mask |= old_to_new[old];
-            }
-            command_masks[cmd.command_index] = mask;
-        }
         Some(Self {
             source,
             old_for_new,
-            command_masks,
+            old_to_new,
             matched,
             saved_pairs,
             outer_visits,
+            net_score: avoided_work - remap_cost,
         })
+    }
+}
+
+impl<'a> IncrementalRepairReuse<'a> {
+    fn from_candidate(candidate: IncrementalRepairCandidate<'a>) -> Self {
+        let mut command_masks = [0; MAX_CACHED_SCENE_COMMANDS];
+        for cmd in &candidate.source.commands {
+            let mut mask = 0;
+            for &old in &candidate.source.clip_repair_indices
+                [cmd.clips_start..cmd.clips_start + cmd.clips_len]
+            {
+                mask |= candidate.old_to_new[old];
+            }
+            command_masks[cmd.command_index] = mask;
+        }
+        Self {
+            source: candidate.source,
+            old_for_new: candidate.old_for_new,
+            command_masks,
+            matched: candidate.matched,
+            saved_pairs: candidate.saved_pairs,
+            outer_visits: candidate.outer_visits,
+        }
     }
 }
 
@@ -638,6 +686,7 @@ impl SceneRegionPlan {
         let has_lifecycle_markers = commands
             .iter()
             .any(|command| matches!(command.layer, EglDrawLayer::LifecycleOverlay(_)));
+        self.has_lifecycle_markers = has_lifecycle_markers;
 
         self.repairs.extend_from_slice(repairs);
         self.stats.normalized_rects = repairs.len();
@@ -853,6 +902,7 @@ impl SceneRegionPlan {
         self.stats.clear();
         self.fallback = None;
         self.command_count = 0;
+        self.has_lifecycle_markers = false;
         self.incremental_reused_repairs = 0;
         self.incremental_saved_pairs = 0;
         self.repair_scratch.clear();
@@ -2015,6 +2065,136 @@ mod tests {
         assert!(!cache.prepare(&mut plan, &commands, &repairs[1..], 1, true));
         assert!(!cache.prepare(&mut plan, &commands, &[], 1, true));
         assert!(!cache.prepare(&mut plan, &commands, &repairs[..1], 1, true));
+    }
+
+    #[test]
+    fn adaptive_reuse_rejects_dense_single_region_and_accepts_four() {
+        let bounds = EglRect::new(0.0, 0.0, 1920.0, 1080.0);
+        let mut commands = vec![test_command(bounds, vec![bounds])];
+        commands.extend((0..128).map(|_| test_command(bounds, vec![])));
+        let mut source = SceneRegionPlan::default();
+        let mut repairs = (0..5)
+            .map(|i| OutputRect::new(0, i * 160, 800, 120))
+            .collect::<Vec<_>>();
+        source.build(&commands, &repairs[..2]);
+        let mut single = repairs[..2].to_vec();
+        single[1].x = 10;
+        assert!(IncrementalRepairCandidate::estimate(&source, &commands, &single).is_none());
+        source.build(&commands, &repairs);
+        repairs[4].x = 10;
+        let candidate = IncrementalRepairCandidate::estimate(&source, &commands, &repairs)
+            .expect("four stable regions amortize dense remapping");
+        assert_eq!(candidate.matched, 4);
+    }
+
+    #[test]
+    fn adaptive_reuse_selects_older_valid_plan() {
+        let bounds = EglRect::new(0.0, 0.0, 1920.0, 1080.0);
+        let mut commands = vec![test_command(bounds, vec![bounds])];
+        for i in 0..64 {
+            let rect = EglRect::new((i % 8 * 110) as f32, (i / 8 * 120) as f32, 90.0, 100.0);
+            commands.push(test_command(rect, vec![rect]));
+        }
+        let first = [
+            OutputRect::new(0, 0, 850, 300),
+            OutputRect::new(0, 400, 850, 200),
+            OutputRect::new(0, 850, 300, 100),
+        ];
+        let second = [
+            OutputRect::new(900, 0, 850, 300),
+            OutputRect::new(900, 400, 850, 200),
+            OutputRect::new(10, 850, 300, 100),
+        ];
+        let mut third = first;
+        third[2].x = 20;
+        let mut cache = SceneRegionPlanCache::default();
+        let mut active = SceneRegionPlan::default();
+        let mut expected = SceneRegionPlan::default();
+        assert!(!cache.prepare_with_incremental(&mut active, &commands, &first, 1, true, true));
+        assert!(!cache.prepare_with_incremental(&mut active, &commands, &second, 1, true, true));
+        assert_eq!(active.incremental_reused_repairs, 0);
+        assert!(!cache.prepare_with_incremental(&mut active, &commands, &third, 1, true, true));
+        assert_eq!(active.incremental_reused_repairs, 2);
+        expected.build(&commands, &third);
+        assert_same_region_plan(&active, &expected);
+        third[2].x = 30;
+        assert!(!cache.prepare_with_incremental(&mut active, &commands, &third, 2, true, true));
+        assert_eq!(active.incremental_reused_repairs, 0);
+    }
+
+    #[test]
+    fn incremental_reuse_randomized_scenes_and_repair_permutations() {
+        let mut seed = 0x9b1021u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as u32
+        };
+        let mut reused = 0;
+        let mut total = 0;
+        for scene in 0..160 {
+            let bounds = EglRect::new(0., 0., 1024., 1024.);
+            let mut commands = vec![test_command(bounds, vec![bounds])];
+            for i in 0..(16 + next() % 110) {
+                let r = EglRect::new(
+                    (next() % 1000) as f32,
+                    (next() % 1000) as f32,
+                    (1 + next() % 300) as f32,
+                    (1 + next() % 300) as f32,
+                );
+                let mut c = test_command(
+                    r,
+                    if next() % 3 == 0 {
+                        vec![r]
+                    } else if next() % 2 == 0 {
+                        vec![EglRect::new(r.x, r.y, r.width / 2., r.height / 2.)]
+                    } else {
+                        vec![]
+                    },
+                );
+                c.layer = EglDrawLayer::Surface(i + 1);
+                if next() % 4 == 0 {
+                    c.presentation_clip = Some(EglRect::new(
+                        r.x + 5.,
+                        r.y + 5.,
+                        r.width / 2.,
+                        r.height / 2.,
+                    ));
+                }
+                commands.push(c);
+            }
+            let mut active = SceneRegionPlan::default();
+            let mut expected = SceneRegionPlan::default();
+            let mut cache = SceneRegionPlanCache::default();
+            let mut repairs = (0..(2 + next() % 12))
+                .map(|i| OutputRect::new((i % 4 * 256) as i32, (i / 4 * 256) as i32, 120, 120))
+                .collect::<Vec<_>>();
+            for frame in 0..128 {
+                if frame % 17 == 0 {
+                    let k = next() as usize % commands.len();
+                    commands[k].opaque_regions.clear();
+                }
+                let k = next() as usize % repairs.len();
+                repairs[k].width = 60 + next() % 120;
+                let len = repairs.len();
+                repairs.rotate_left(next() as usize % len);
+                let hit = cache.prepare_with_incremental(
+                    &mut active,
+                    &commands,
+                    &repairs,
+                    1 + scene * 100 + frame / 17,
+                    true,
+                    true,
+                );
+                expected.build(&commands, &repairs);
+                assert_same_region_plan(&active, &expected);
+                if !hit {
+                    reused += active.incremental_reused_repairs;
+                }
+                total += 1;
+            }
+        }
+        println!("frames={total} reused_regions={reused}");
+        assert!(reused > 1000);
     }
 
     #[test]

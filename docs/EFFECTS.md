@@ -128,7 +128,9 @@ unchanged command topology by default. Set `TYPHON_SCENE_REGION_CACHE=0` to
 rebuild the visibility plan on each frame for comparison. Effect capture
 planning is independent and is not cached by this switch.
 When an exact plan misses, unchanged repair rectangles can reuse their
-occlusion decisions from the latest plan of the same command generation.
+occlusion decisions from the best of the two retained plans of the same command
+generation. A bounded cost estimate accounts for clip density and avoided
+region subtraction before rebuilding indices.
 This requires disjoint, non-empty repairs, bounded scene complexity and
 sufficient reuse to amortize the remapping. Lifecycle-marker plans use the
 original path. Disable incremental reuse alone with
