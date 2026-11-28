@@ -43,6 +43,7 @@ Environment:
   OBLIVION_ONE_RT_WORKERS all (default), kms, or off rollback; SCHED_RR for KMS commit/render workers
   TYPHON_WALLPAPER_RUNTIME  auto-discover installed wallpaper providers by default; 0 disables
   TYPHON_WALLPAPER_FPS  maximum wallpaper sampling rate (default: 30)
+  TYPHON_WALLPAPER_ZERO_COPY  direct wallpaper sampling (default: on); 0 uses copy fallback
   TYPHON_XWAYLAND       satellite (default), lazy/eager (native), base, or off
   TYPHON_XWAYLAND_SATELLITE_BINARY  optional path to a listenfd-capable Satellite
   OBLIVION_ONE_PROFILE   auto, debug, or release (default: auto; native uses release)

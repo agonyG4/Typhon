@@ -15,10 +15,10 @@ the compositor environment to disable it. It registers its own display on the ru
 Waywallen daemon, using the owning GLES context, and publishes an optional
 texture at the compositor's output-background draw slot. New frames trigger
 full scene damage and invalidate retained backdrop history. The producer's
-DMA-BUF is released with a GPU completion sync_file after a GPU-only blit
-into a compositor-owned texture. There is no CPU readback and no per-frame
-texture allocation at a fixed size. This is **not** the final zero-copy
-implementation.
+DMA-BUF is sampled directly by default and released with a GPU completion
+sync_file after its last use. The copy fallback uses a compositor-owned
+texture. Neither path requires CPU readback or per-frame texture allocation
+at a fixed size.
 
 
 The physical output scheduler has a bounded wallpaper deadline
@@ -49,7 +49,7 @@ Protocol dispatch consumes a bounded batch (at most 16 messages and a
 EGL acquire fences are consumed only for that frame; older frames are
 released without GPU waits or copies. The compositor-owned texture and GPU
 release fence still preserve presentation lifetime, including rebinds.
-The optional direct-sampling path described below removes this per-frame
+The default direct-sampling path described below removes this per-frame
 copy while retaining the producer lease until GPU completion.
 
 The render-thread sampler enforces the FPS ceiling even on unrelated client
@@ -142,11 +142,11 @@ The rebind ID is optional. Run only against a daemon with a suitable test
 wallpaper; the test creates and removes its own registration. The live compositor should be restarted normally to use the new build.
 Use TYPHON_WALLPAPER_RUNTIME=0 to disable native wallpaper if needed.
 
-### Experimental zero-copy sampling
+### Zero-copy sampling
 
-Set `TYPHON_WALLPAPER_ZERO_COPY=1` in the compositor environment to sample
-the imported producer texture directly. The default retains the previously
-qualified copy path. No additional Cargo dependency is needed.
+The compositor samples the imported producer texture directly by default.
+Set `TYPHON_WALLPAPER_ZERO_COPY=0` in the compositor environment to use
+the previously qualified copy path. No additional Cargo dependency is needed.
 
 The current slot is leased across redraws; retiring it exports a GPU fence
 on the owning EGL context, attaches it to the producer's binary syncobj,

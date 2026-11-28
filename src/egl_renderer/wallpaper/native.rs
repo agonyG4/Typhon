@@ -110,7 +110,7 @@ impl NativeConsumer {
             last_generation: 0,
             last_composition: 0,
             failed_generation: None,
-            zero_copy: std::env::var_os("TYPHON_WALLPAPER_ZERO_COPY").is_some_and(|v| v == "1"),
+            zero_copy: std::env::var_os("TYPHON_WALLPAPER_ZERO_COPY").is_none_or(|v| v != "0"),
             #[cfg(test)]
             release_counts: [0; 3],
         })
