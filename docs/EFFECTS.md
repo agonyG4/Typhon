@@ -137,6 +137,12 @@ original path. Disable incremental reuse alone with
 `TYPHON_INCREMENTAL_OCCLUSION=0`. The performance snapshot reports
 `baseRegionIncrementalReusedRepairs`; `baseRegionCacheSavedPairs` includes
 both exact-plan hits and incremental savings.
+For stable, sufficiently complex scenes the ordinary planner lazily indexes
+consecutive painter-order command blocks. Sparse repair queries skip only
+blocks proven outside all original repairs; broad queries, fractional
+occlusion geometry, lifecycle markers and changing topology retain the
+ordinary path. Disable independently with `TYPHON_SCENE_SPATIAL_INDEX=0`.
+The base-region command and pair counters exclude spatially skipped work.
 
 ## Shared window blur
 

@@ -291,6 +291,8 @@ pub(super) struct SceneRegionPlan {
     repair_scratch: Vec<SceneRepairVisibility>,
     pub(super) incremental_reused_repairs: usize,
     pub(super) incremental_saved_pairs: usize,
+    pub(super) spatial_skipped_commands: usize,
+    pub(super) spatial_skipped_pairs: usize,
 }
 
 // The active plan plus two recently used exact plans cover typical double/
@@ -304,6 +306,9 @@ pub(super) struct SceneRegionPlanCache {
     generation: u64,
     active_valid: bool,
     previous: std::collections::VecDeque<CachedSceneRegionPlan>,
+    spatial_index: Option<SceneSpatialIndex>,
+    spatial_attempted: bool,
+    generation_misses: u8,
 }
 
 #[derive(Debug)]
@@ -317,6 +322,9 @@ impl SceneRegionPlanCache {
         self.generation = 0;
         self.active_valid = false;
         self.previous.clear();
+        self.spatial_index = None;
+        self.spatial_attempted = false;
+        self.generation_misses = 0;
     }
 
     /// Return true only when no visibility planning was performed. The caller
@@ -364,6 +372,9 @@ impl SceneRegionPlanCache {
             // reuse. They cannot match the new generation.
             self.active_valid = false;
             self.generation = generation;
+            self.spatial_index = None;
+            self.spatial_attempted = false;
+            self.generation_misses = 0;
             for entry in &mut self.previous {
                 entry.generation = 0;
             }
@@ -394,6 +405,12 @@ impl SceneRegionPlanCache {
             return true;
         }
 
+        // Delay index construction until the topology has survived multiple
+        // actual plan misses. Resize/animation churn stays on the old path.
+        self.generation_misses = self.generation_misses.saturating_add(1);
+        let previous_scan_expensive = self.active_valid
+            && active.stats.outer_commands_visited >= 32
+            && active.stats.outer_commands_visited >= commands.len() / 2;
         if self.active_valid {
             let scratch = if let Some(index) = self
                 .previous
@@ -434,14 +451,41 @@ impl SceneRegionPlanCache {
             None
         };
         if let Some(reuse) = reuse.as_ref() {
-            active.build_selection::<true>(
+            active.build_selection::<true, false>(
                 commands,
                 repairs,
                 SceneCommandSelection::All,
                 OcclusionPolicy::OrdinaryScene,
                 &[],
                 Some(reuse),
+                None,
             );
+        } else if commands.len() >= 64
+            && previous_scan_expensive
+            && self.generation_misses >= 3
+            && scene_spatial_index_enabled()
+        {
+            if !self.spatial_attempted {
+                self.spatial_attempted = true;
+                self.spatial_index = SceneSpatialIndex::new(commands);
+            }
+            let skipped = self
+                .spatial_index
+                .as_ref()
+                .and_then(|index| index.query(repairs));
+            if let Some(skipped) = skipped {
+                active.build_selection::<false, true>(
+                    commands,
+                    repairs,
+                    SceneCommandSelection::All,
+                    OcclusionPolicy::OrdinaryScene,
+                    &[],
+                    None,
+                    Some(skipped),
+                );
+            } else {
+                active.build(commands, repairs);
+            }
         } else {
             active.build(commands, repairs);
         }
@@ -454,6 +498,185 @@ pub(super) fn scene_region_cache_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var_os("TYPHON_SCENE_REGION_CACHE").as_deref() != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
+const SPATIAL_BLOCK_SIZE: usize = 8;
+const SPATIAL_MAX_BLOCKS: usize = MAX_CACHED_SCENE_COMMANDS / SPATIAL_BLOCK_SIZE;
+
+// Store endpoints directly, avoiding width reconstruction and rounding that
+// could shrink the conservative bounding box. Blocks preserve painter order.
+#[derive(Debug, Clone, Copy)]
+struct SpatialBounds {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl SpatialBounds {
+    fn from_rect(r: EglRect) -> Option<Self> {
+        let b = Self {
+            left: r.x,
+            top: r.y,
+            right: r.x + r.width,
+            bottom: r.y + r.height,
+        };
+        [b.left, b.top, b.right, b.bottom]
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(b)
+    }
+    // Exact pixel endpoints keep the subtraction path in the exactly
+    // representable integer range of f32, so the remaining region cannot
+    // grow past the original repair due to cancellation/rounding.
+    fn exact_pixel_edges(self) -> bool {
+        [self.left, self.top, self.right, self.bottom]
+            .iter()
+            .all(|v| v.abs() <= 32768.0 && v.fract() == 0.0)
+    }
+
+    fn nonempty(self) -> bool {
+        self.right > self.left && self.bottom > self.top
+    }
+    fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+    fn area(self) -> f32 {
+        (self.right - self.left).max(0.0) * (self.bottom - self.top).max(0.0)
+    }
+
+    fn intersection_area(self, other: Self) -> f32 {
+        (self.right.min(other.right) - self.left.max(other.left)).max(0.0)
+            * (self.bottom.min(other.bottom) - self.top.max(other.top)).max(0.0)
+    }
+
+    fn covers(self, other: Self) -> bool {
+        self.left <= other.left
+            && self.top <= other.top
+            && self.right >= other.right
+            && self.bottom >= other.bottom
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+}
+
+#[derive(Debug)]
+struct SceneSpatialIndex {
+    blocks: [Option<SpatialBounds>; SPATIAL_MAX_BLOCKS],
+    scene_bounds: Option<SpatialBounds>,
+    block_count: usize,
+    command_count: usize,
+}
+
+impl SceneSpatialIndex {
+    fn new(commands: &[EglDrawCommand]) -> Option<Self> {
+        if commands.len() < 64 || commands.len() > MAX_CACHED_SCENE_COMMANDS {
+            return None;
+        }
+        let mut index = Self {
+            blocks: [None; SPATIAL_MAX_BLOCKS],
+            scene_bounds: None,
+            block_count: commands.len().div_ceil(SPATIAL_BLOCK_SIZE),
+            command_count: commands.len(),
+        };
+        for (i, command) in commands.iter().enumerate() {
+            if matches!(command.layer, EglDrawLayer::LifecycleOverlay(_)) {
+                return None;
+            }
+            // Reject unusual geometry, rather than rely on NaN min/max behavior.
+            SpatialBounds::from_rect(command.bounds)?;
+            if let Some(clip) = command.presentation_clip {
+                if !SpatialBounds::from_rect(clip)?.exact_pixel_edges() {
+                    return None;
+                }
+            }
+            for opaque in &command.opaque_regions {
+                if !SpatialBounds::from_rect(*opaque)?.exact_pixel_edges() {
+                    return None;
+                }
+            }
+            let Some(visible) = command.visible_bounds() else {
+                continue;
+            };
+            let b = SpatialBounds::from_rect(visible)?;
+            if !b.nonempty() {
+                continue;
+            }
+            let block = &mut index.blocks[i / SPATIAL_BLOCK_SIZE];
+            *block = Some(block.map_or(b, |old| old.union(b)));
+            index.scene_bounds = Some(index.scene_bounds.map_or(b, |old| old.union(b)));
+        }
+        let scene = index.scene_bounds?;
+        // If most blocks span the entire scene, no nonempty damage within
+        // that scene can skip enough of them. Avoid repeated futile queries.
+        let global_blocks = index.blocks[..index.block_count]
+            .iter()
+            .flatten()
+            .filter(|b| b.covers(scene))
+            .count();
+        if global_blocks * 2 > index.block_count {
+            return None;
+        }
+        Some(index)
+    }
+
+    fn query(&self, repairs: &[OutputRect]) -> Option<u64> {
+        if repairs.is_empty() || repairs.len() > 8 {
+            return None;
+        }
+        let scene = self.scene_bounds?;
+        let mut bounds = [None; 8];
+        let mut repair_area = 0.0;
+        for (i, r) in repairs.iter().enumerate() {
+            let b = SpatialBounds::from_rect(EglRect::new(
+                r.x as f32,
+                r.y as f32,
+                r.width as f32,
+                r.height as f32,
+            ))?;
+            if !b.nonempty() || !b.exact_pixel_edges() {
+                return None;
+            }
+            repair_area += scene.intersection_area(b);
+            bounds[i] = Some(b);
+        }
+        if repair_area >= scene.area() * 0.5 {
+            return None;
+        }
+        let mut skipped = 0u64;
+        let mut skipped_commands = 0;
+        for (i, block) in self.blocks[..self.block_count].iter().enumerate() {
+            if block.is_none_or(|b| {
+                bounds[..repairs.len()]
+                    .iter()
+                    .flatten()
+                    .all(|r| !b.overlaps(*r))
+            }) {
+                skipped |= 1u64 << i;
+                skipped_commands +=
+                    (self.command_count - i * SPATIAL_BLOCK_SIZE).min(SPATIAL_BLOCK_SIZE);
+            }
+        }
+        // A broad query must not pay a second scan for negligible savings.
+        (skipped_commands >= 32 && skipped_commands * 2 >= self.command_count).then_some(skipped)
+    }
+}
+
+fn scene_spatial_index_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TYPHON_SCENE_SPATIAL_INDEX").as_deref() != Some(std::ffi::OsStr::new("0"))
     })
 }
 
@@ -608,12 +831,13 @@ impl SceneRegionPlan {
     ) {
         let end = end.min(commands.len());
         let start = start.min(end);
-        self.build_selection::<false>(
+        self.build_selection::<false, false>(
             commands,
             repairs,
             SceneCommandSelection::Range { start, end },
             occlusion_policy,
             &[],
+            None,
             None,
         );
     }
@@ -625,12 +849,13 @@ impl SceneRegionPlan {
         selected_indices: Option<&[usize]>,
         occlusion_policy: OcclusionPolicy,
     ) {
-        self.build_selection::<false>(
+        self.build_selection::<false, false>(
             commands,
             repairs,
             selected_indices.map_or(SceneCommandSelection::All, SceneCommandSelection::Indices),
             occlusion_policy,
             &[],
+            None,
             None,
         );
     }
@@ -642,17 +867,18 @@ impl SceneRegionPlan {
         selected_indices: &[usize],
         unclipped_visual_groups: &[VisualGroupId],
     ) {
-        self.build_selection::<false>(
+        self.build_selection::<false, false>(
             commands,
             repairs,
             SceneCommandSelection::Indices(selected_indices),
             OcclusionPolicy::Disabled,
             unclipped_visual_groups,
             None,
+            None,
         );
     }
 
-    fn build_selection<const INCREMENTAL: bool>(
+    fn build_selection<const INCREMENTAL: bool, const SPATIAL: bool>(
         &mut self,
         commands: &[EglDrawCommand],
         repairs: &[OutputRect],
@@ -660,7 +886,9 @@ impl SceneRegionPlan {
         occlusion_policy: OcclusionPolicy,
         unclipped_visual_groups: &[VisualGroupId],
         reuse: Option<&IncrementalRepairReuse<'_>>,
+        spatial_skips: Option<u64>,
     ) {
+        let spatial_skips = if SPATIAL { spatial_skips } else { None };
         let reuse = if INCREMENTAL { reuse } else { None };
         self.clear_for_build();
         self.stats.input_rects = repairs.len();
@@ -724,15 +952,41 @@ impl SceneRegionPlan {
                 .filter(|&&old| reuse.source.stats.repairs[old].overflow_fallback)
                 .count();
         }
-        for selection_index in (0..selection.len(commands.len())).rev() {
+        let mut selection_end = selection.len(commands.len());
+        while selection_end > 0 {
             if self.repair_scratch.iter().all(|state| state.terminated)
                 && !has_lifecycle_markers
                 && reuse.is_none_or(|r| self.stats.outer_commands_visited >= r.outer_visits)
             {
                 break;
             }
+            if let Some(skips) = spatial_skips {
+                let block = (selection_end - 1) / SPATIAL_BLOCK_SIZE;
+                if skips & (1u64 << block) != 0 {
+                    let start = block * SPATIAL_BLOCK_SIZE;
+                    let count = selection_end - start;
+                    // All bounds in this block miss the ORIGINAL repairs.
+                    // Remaining visibility can only be a subset of those
+                    // repairs (including the overflow reset), so no command
+                    // can draw or change the occlusion state.
+                    self.stats.outer_commands_visited += count;
+                    self.spatial_skipped_commands += count;
+                    for (state, stats) in self.repair_scratch.iter().zip(&mut self.stats.repairs) {
+                        if !state.terminated {
+                            debug_assert!(!state.remaining.is_empty());
+                            stats.commands_visited += count;
+                            stats.commands_rejected_outside_remaining += count;
+                            self.stats.command_repair_tests += count;
+                            self.spatial_skipped_pairs += count;
+                        }
+                    }
+                    selection_end = start;
+                    continue;
+                }
+            }
+            selection_end -= 1;
             self.stats.outer_commands_visited += 1;
-            let Some(command_index) = selection.index_at(selection_index, commands.len()) else {
+            let Some(command_index) = selection.index_at(selection_end, commands.len()) else {
                 self.set_fallback(SceneRegionFallback::TooManyCommands);
                 return;
             };
@@ -905,6 +1159,8 @@ impl SceneRegionPlan {
         self.has_lifecycle_markers = false;
         self.incremental_reused_repairs = 0;
         self.incremental_saved_pairs = 0;
+        self.spatial_skipped_commands = 0;
+        self.spatial_skipped_pairs = 0;
         self.repair_scratch.clear();
     }
 
@@ -2065,6 +2321,157 @@ mod tests {
         assert!(!cache.prepare(&mut plan, &commands, &repairs[1..], 1, true));
         assert!(!cache.prepare(&mut plan, &commands, &[], 1, true));
         assert!(!cache.prepare(&mut plan, &commands, &repairs[..1], 1, true));
+    }
+
+    #[test]
+    fn spatial_index_preserves_plan_and_rejects_broad_queries() {
+        let bounds = EglRect::new(0.0, 0.0, 1920.0, 1080.0);
+        let mut commands = vec![test_command(bounds, vec![bounds])];
+        for i in 0..128u32 {
+            let rect = EglRect::new((i % 16 * 110) as f32, (i / 16 * 120) as f32, 90.0, 100.0);
+            let mut c = test_command(rect, if i % 3 == 0 { vec![rect] } else { vec![] });
+            c.layer = EglDrawLayer::Surface(i + 1);
+            if i % 7 == 0 {
+                c.presentation_clip = Some(EglRect::new(rect.x + 10.0, rect.y + 10.0, 50.0, 50.0));
+            }
+            commands.push(c);
+        }
+        let index = SceneSpatialIndex::new(&commands).unwrap();
+        assert!(index.query(&[OutputRect::new(0, 0, 1920, 1080)]).is_none());
+        let mut actual = SceneRegionPlan::default();
+        let mut expected = SceneRegionPlan::default();
+        let mut skipped = 0;
+        for i in 0..256 {
+            let repairs = [
+                OutputRect::new(i * 5 % 1500, 0, 120, 90),
+                OutputRect::new(i * 3 % 1500, 240, 120, 90),
+            ];
+            let mask = index.query(&repairs).expect("sparse query");
+            actual.build_selection::<false, true>(
+                &commands,
+                &repairs,
+                SceneCommandSelection::All,
+                OcclusionPolicy::OrdinaryScene,
+                &[],
+                None,
+                Some(mask),
+            );
+            expected.build(&commands, &repairs);
+            assert_same_region_plan(&actual, &expected);
+            skipped += actual.spatial_skipped_commands;
+        }
+        assert!(skipped > 16000);
+        commands[1].opaque_regions = vec![EglRect::new(0.5, 0.0, 4.0, 4.0)];
+        assert!(SceneSpatialIndex::new(&commands).is_none());
+    }
+
+    #[test]
+    fn spatial_index_randomized_sparse_queries_match_full_plans() {
+        let full = EglRect::new(0.0, 0.0, 1920.0, 1080.0);
+        let mut seed = 0x7a12_39b1u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        let mut checked = 0;
+        for scene in 0..64 {
+            let mut commands = vec![test_command(full, vec![full])];
+            for i in 0..192u32 {
+                let x = (i % 16 * 115 + next() % 15) as f32;
+                let y = (i / 16 * 85 + next() % 10) as f32;
+                let r = EglRect::new(
+                    x,
+                    y,
+                    40.0 + (next() % 40) as f32,
+                    30.0 + (next() % 30) as f32,
+                );
+                let opaque = if scene % 3 == 0 || next() % 3 == 0 {
+                    vec![EglRect::new(x + 2.0, y + 2.0, 8.0, 8.0)]
+                } else {
+                    vec![]
+                };
+                let mut c = test_command(r, opaque);
+                c.layer = EglDrawLayer::Surface(i + 1);
+                if next() % 7 == 0 {
+                    c.presentation_clip = Some(EglRect::new(x + 1.0, y + 1.0, 35.0, 25.0));
+                }
+                commands.push(c);
+            }
+            let index = SceneSpatialIndex::new(&commands).unwrap();
+            let mut actual = SceneRegionPlan::default();
+            let mut expected = SceneRegionPlan::default();
+            for _ in 0..64 {
+                let repairs = [
+                    OutputRect::new(
+                        (next() % 1500) as i32,
+                        (next() % 250) as i32,
+                        80 + next() % 80,
+                        70,
+                    ),
+                    OutputRect::new(
+                        (next() % 1500) as i32,
+                        600 + (next() % 250) as i32,
+                        80 + next() % 80,
+                        70,
+                    ),
+                ];
+                if let Some(mask) = index.query(&repairs) {
+                    actual.build_selection::<false, true>(
+                        &commands,
+                        &repairs,
+                        SceneCommandSelection::All,
+                        OcclusionPolicy::OrdinaryScene,
+                        &[],
+                        None,
+                        Some(mask),
+                    );
+                    expected.build(&commands, &repairs);
+                    assert_same_region_plan(&actual, &expected);
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 4096);
+        let mut dense = vec![test_command(full, vec![full])];
+        dense.extend((0..128).map(|_| test_command(full, vec![])));
+        assert!(SceneSpatialIndex::new(&dense).is_none());
+    }
+
+    #[test]
+    fn spatial_index_is_lazy_and_invalidates_with_generation() {
+        let bounds = EglRect::new(0.0, 0.0, 1920.0, 1080.0);
+        let mut commands = vec![test_command(bounds, vec![bounds])];
+        for i in 0..128 {
+            let r = EglRect::new((i % 16 * 110) as f32, (i / 16 * 120) as f32, 90.0, 100.0);
+            commands.push(test_command(r, vec![]));
+        }
+        let mut cache = SceneRegionPlanCache::default();
+        let mut active = SceneRegionPlan::default();
+        let mut expected = SceneRegionPlan::default();
+        for i in 0..8 {
+            let repairs = [OutputRect::new(i * 7, 0, 120, 90)];
+            assert!(!cache.prepare_with_incremental(
+                &mut active,
+                &commands,
+                &repairs,
+                1,
+                true,
+                false
+            ));
+            expected.build(&commands, &repairs);
+            assert_same_region_plan(&active, &expected);
+            if i < 2 {
+                assert!(cache.spatial_index.is_none());
+            } else if scene_spatial_index_enabled() {
+                assert!(active.spatial_skipped_commands > 0);
+            }
+        }
+        commands[120].bounds = EglRect::new(0.0, 0.0, 100.0, 100.0);
+        let repairs = [OutputRect::new(0, 0, 120, 90)];
+        assert!(!cache.prepare_with_incremental(&mut active, &commands, &repairs, 2, true, false));
+        assert!(cache.spatial_index.is_none());
+        expected.build(&commands, &repairs);
+        assert_same_region_plan(&active, &expected);
     }
 
     #[test]

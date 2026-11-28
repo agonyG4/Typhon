@@ -1312,7 +1312,10 @@ impl FramePipeline<'_> {
         self.scene.frame_stats.base_region_commands_visited = if cache_hit {
             0
         } else {
-            region_plan.stats.outer_commands_visited
+            region_plan
+                .stats
+                .outer_commands_visited
+                .saturating_sub(region_plan.spatial_skipped_commands)
         };
         self.scene.frame_stats.base_region_command_repair_tests = if cache_hit {
             0
@@ -1321,6 +1324,7 @@ impl FramePipeline<'_> {
                 .stats
                 .command_repair_tests
                 .saturating_sub(region_plan.incremental_saved_pairs)
+                .saturating_sub(region_plan.spatial_skipped_pairs)
         };
         self.scene.frame_stats.base_region_planned_commands = region_plan.stats.planned_commands;
         self.scene.frame_stats.base_region_clip_pieces = region_plan.stats.clip_pieces;
