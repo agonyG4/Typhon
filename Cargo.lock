@@ -931,7 +931,6 @@ dependencies = [
  "wayland-protocols-wlr",
  "wayland-scanner",
  "wayland-server",
- "waywallen-display",
  "x11rb",
  "x11rb-protocol",
  "xcursor",
@@ -1750,15 +1749,6 @@ dependencies = [
  "libc",
  "log",
  "memoffset",
- "pkg-config",
-]
-
-[[package]]
-name = "waywallen-display"
-version = "0.4.8"
-source = "git+https://github.com/waywallen/waywallen-display?rev=235cd12a8c8763ccf7db999445e9070f8e451d75#235cd12a8c8763ccf7db999445e9070f8e451d75"
-dependencies = [
- "cc",
  "pkg-config",
 ]
 

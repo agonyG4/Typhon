@@ -2,30 +2,20 @@
 //! One GPU blit into compositor-owned storage decouples producer buffer lifetime
 //! from retained scene/effect replay. No CPU pixel transfer and no global daemon
 //! state changes. The external compositor scheduler still owns render cadence.
-use super::{
-    EglInstance,
-    native_fence::{NativeFenceFunctions, NativeRenderFence},
-};
+use super::{EglInstance, native_fence::NativeFenceFunctions};
 mod native;
 mod protocol;
 mod wire;
 
-use ::waywallen_display as ww;
 use glow::HasContext;
 use khronos_egl as egl;
 use std::{
-    ffi::{CString, c_void},
     io,
-    num::NonZeroU32,
     os::{
-        fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{FileTypeExt, MetadataExt},
-        },
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::{FileTypeExt, MetadataExt},
     },
     path::PathBuf,
-    ptr,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -38,8 +28,8 @@ pub(crate) fn runtime_enabled() -> bool {
 }
 
 // The reactor owns visibility, while the EGL render worker owns the display
-// handle. The map is touched only with the opt-in backend active. Never move
-// the Waywallen handle or EGL context across threads.
+// stream. The map is touched only with the wallpaper backend active. Never
+// move the consumer or EGL context across threads.
 fn visibility_map() -> &'static std::sync::Mutex<std::collections::HashMap<u64, bool>> {
     static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, bool>>> =
         std::sync::OnceLock::new();
@@ -61,7 +51,7 @@ fn published_visibility(output: u64) -> Option<bool> {
         .copied()
 }
 
-/// The reactor observes readiness only. The display handle, callbacks and
+/// The reactor observes readiness only. The stream state and
 /// all EGL operations remain exclusively owned by the render thread.
 #[derive(Clone)]
 pub(crate) struct SocketObservation {
@@ -194,8 +184,7 @@ impl FrameGate {
 }
 
 #[derive(Default)]
-struct CallbackState {
-    raw: *mut ww::waywallen_display_t,
+struct StreamState {
     generation: u64,
     slots: u32,
     size: (u32, u32),
@@ -215,21 +204,6 @@ struct PendingFrame {
     seq: u64,
     acquire: Option<OwnedFd>,
     release: Option<OwnedFd>,
-}
-
-impl PendingFrame {
-    // The C callback transfers both descriptor lifetimes to the host.
-    unsafe fn from_event(f: &ww::waywallen_frame_t) -> Self {
-        Self {
-            buffer_index: f.buffer_index,
-            generation: f.buffer_generation,
-            seq: f.seq,
-            acquire: (f.egl_acquire_sync_fd >= 0)
-                .then(|| unsafe { OwnedFd::from_raw_fd(f.egl_acquire_sync_fd) }),
-            release: (f.release_syncobj_fd >= 0)
-                .then(|| unsafe { OwnedFd::from_raw_fd(f.release_syncobj_fd) }),
-        }
-    }
 }
 
 struct DispatchScope<'a> {
@@ -369,181 +343,9 @@ impl RetainedTexture {
     }
 }
 
-unsafe extern "C" fn binding(user: *mut c_void, value: *const ww::waywallen_binding_t) {
-    let state = unsafe { &mut *user.cast::<CallbackState>() };
-    discard_pending(state);
-    let t = &unsafe { &*value }.textures;
-    state.generation = t.buffer_generation;
-    state.slots = t.count;
-    state.size = (t.tex_width, t.tex_height);
-    state.seq = 0;
-    if t.backend != ww::WAYWALLEN_BACKEND_EGL {
-        state.failed = true;
-    }
-}
-
-unsafe extern "C" fn releasing(user: *mut c_void, _: *const ww::waywallen_textures_t) {
-    let state = unsafe { &mut *user.cast::<CallbackState>() };
-    discard_pending(state);
-    state.generation = 0;
-    state.slots = 0;
-}
-
-unsafe extern "C" fn disconnected(user: *mut c_void, code: i32, _: *const libc::c_char) {
-    unsafe { &mut *user.cast::<CallbackState>() }.failed = true;
-    eprintln!("wallpaper runtime disconnected: {code}");
-}
-
-fn release(
-    raw: *mut ww::waywallen_display_t,
-    mut frame: PendingFrame,
-    scope: Option<&DispatchScope<'_>>,
-    sampled: bool,
-) -> bool {
-    drop(frame.acquire.take());
-    let Some(fd) = frame.release.take() else {
-        return false;
-    };
-    let ok = if sampled {
-        let Some(scope) = scope else {
-            return false;
-        };
-        let fence = NativeRenderFence::create(scope.egl, scope.display, scope.gl, scope.fence)
-            .and_then(|mut fence| Ok(fence.take_submission_fd()?));
-        // Keep a duplicate for the error path: the C API consumes both
-        // descriptors even when attaching the fence fails.
-        match (fence, fd.try_clone()) {
-            (Ok(fence), Ok(fallback)) => {
-                let rc = unsafe {
-                    ww::waywallen_display_release_after_sync_file(
-                        fd.into_raw_fd(),
-                        fence.into_raw_fd(),
-                    )
-                };
-                if rc == ww::WAYWALLEN_OK {
-                    true
-                } else {
-                    unsafe {
-                        scope.gl.finish();
-                        ww::waywallen_display_signal_release_syncobj(fallback.into_raw_fd())
-                            == ww::WAYWALLEN_OK
-                    }
-                }
-            }
-            _ => unsafe {
-                scope.gl.finish();
-                ww::waywallen_display_signal_release_syncobj(fd.into_raw_fd()) == ww::WAYWALLEN_OK
-            },
-        }
-    } else {
-        unsafe {
-            ww::waywallen_display_signal_release_syncobj(fd.into_raw_fd()) == ww::WAYWALLEN_OK
-        }
-    };
-    ok && unsafe {
-        ww::waywallen_display_frame_release_armed(raw, frame.generation, frame.seq)
-            == ww::WAYWALLEN_OK
-    }
-}
-
-fn discard_pending(state: &mut CallbackState) {
-    if let Some(frame) = state.pending.take() {
-        if !release(state.raw, frame, None, false) {
-            state.failed = true;
-        }
-    }
-}
-
-unsafe extern "C" fn frame(user: *mut c_void, value: *const ww::waywallen_frame_t) {
-    let state = unsafe { &mut *user.cast::<CallbackState>() };
-    let f = unsafe { PendingFrame::from_event(&*value) };
-    let valid = !state.failed
-        && f.generation == state.generation
-        && f.buffer_index < state.slots
-        && f.seq > state.seq
-        && state.size.0 > 0
-        && state.size.1 > 0
-        && state.size.0 <= 8192
-        && state.size.1 <= 8192
-        && f.acquire.is_some()
-        && f.release.is_some();
-    if !valid || state.hidden {
-        if valid {
-            state.seq = f.seq;
-        }
-        if !release(state.raw, f, None, false) || !valid {
-            state.failed = true;
-        }
-        return;
-    }
-    // Latest wins, with exactly one outstanding unsampled frame.
-    discard_pending(state);
-    state.seq = f.seq;
-    state.pending = Some(f);
-}
-
-fn consume_latest(state: &mut CallbackState, scope: &DispatchScope<'_>) {
-    let Some(mut f) = state.pending.take() else {
-        return;
-    };
-    if state.failed || state.hidden || f.generation != state.generation {
-        if !release(state.raw, f, None, false) {
-            state.failed = true;
-        }
-        return;
-    }
-    let Some(acquire) = f.acquire.take() else {
-        let _ = release(state.raw, f, None, false);
-        state.failed = true;
-        return;
-    };
-    if unsafe { ww::waywallen_display_wait_egl_acquire(state.raw, acquire.into_raw_fd()) }
-        != ww::WAYWALLEN_OK
-    {
-        let _ = release(state.raw, f, None, false);
-        state.failed = true;
-        return;
-    }
-    let mut sampled = false;
-    let mut raw = 0;
-    let rc =
-        unsafe { ww::waywallen_display_create_gl_texture(state.raw, f.buffer_index, &mut raw) };
-    if rc == ww::WAYWALLEN_OK
-        && let Some(source) = NonZeroU32::new(raw)
-    {
-        let result = (|| {
-            if state.retained.as_ref().is_none_or(|t| t.size != state.size) {
-                let next = RetainedTexture::new(scope.gl, state.size)?;
-                if let Some(old) = state.retained.replace(next) {
-                    old.destroy(scope.gl);
-                }
-            }
-            sampled = true;
-            state
-                .retained
-                .as_ref()
-                .ok_or("missing retained texture")?
-                .copy(scope.gl, glow::NativeTexture(source))
-        })();
-        if result.is_ok() {
-            state.changed = true;
-        } else {
-            state.failed = true;
-            eprintln!("wallpaper frame: {result:?}");
-        }
-    } else {
-        state.failed = true;
-    }
-    if !release(state.raw, f, Some(scope), sampled) {
-        state.failed = true;
-    }
-}
-
 struct Session {
-    raw: *mut ww::waywallen_display_t,
-    native: Option<native::NativeConsumer>,
-    state: Box<CallbackState>,
-    connected: bool,
+    native: native::NativeConsumer,
+    state: StreamState,
     deadline: Instant,
     metrics: (u32, u32),
     refresh_millihz: u32,
@@ -570,14 +372,6 @@ fn socket_path() -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn metrics(size: (u32, u32), refresh_millihz: u32) -> ww::waywallen_display_metrics_t {
-    ww::waywallen_display_metrics_t {
-        width: size.0,
-        height: size.1,
-        refresh_mhz: refresh_millihz.max(1_000),
-    }
-}
-
 impl Session {
     fn new(
         egl: &EglInstance,
@@ -585,7 +379,6 @@ impl Session {
         size: (u32, u32),
         output: Option<u64>,
         refresh_millihz: u32,
-        use_native: bool,
     ) -> Result<Self, String> {
         let path = socket_path().map_err(|e| e.to_string())?;
         let name = match output {
@@ -597,76 +390,10 @@ impl Session {
             ),
         };
         let fence = NativeFenceFunctions::load(egl, display).map_err(|e| e.to_string())?;
-        if use_native {
-            let native =
-                native::NativeConsumer::new(egl, display, &path, name, size, refresh_millihz)?;
-            return Ok(Self {
-                raw: ptr::null_mut(),
-                native: Some(native),
-                state: Box::default(),
-                connected: false,
-                deadline: Instant::now() + Duration::from_secs(5),
-                metrics: size,
-                refresh_millihz,
-                gate: FrameGate::default(),
-                fence,
-                observer: None,
-                published_interest: None,
-                output,
-            });
-        }
-        let path = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-        let name = CString::new(name).map_err(|e| e.to_string())?;
-        let mut state = Box::<CallbackState>::default();
-        let cb = ww::waywallen_display_callbacks_t {
-            on_binding_ready: Some(binding),
-            on_textures_releasing: Some(releasing),
-            on_composition_config: None,
-            on_frame_ready: Some(frame),
-            on_presentation_snapshot: None,
-            on_presentation_state: None,
-            on_disconnected: Some(disconnected),
-            user_data: ptr::from_mut(&mut *state).cast(),
-        };
-        let raw = unsafe { ww::waywallen_display_new(&cb) };
-        if raw.is_null() {
-            return Err("display allocation failed".into());
-        }
-        state.raw = raw;
-        let ctx = ww::waywallen_egl_ctx_t {
-            egl_display: display.as_ptr(),
-            get_proc_address: None,
-        };
-        let rc = unsafe { ww::waywallen_display_bind_egl(raw, &ctx) };
-        let rc = if rc == ww::WAYWALLEN_OK {
-            unsafe { ww::waywallen_display_set_deferred_egl_acquire(raw, true) }
-        } else {
-            rc
-        };
-        let rc = if rc == ww::WAYWALLEN_OK {
-            unsafe {
-                ww::waywallen_display_begin_connect(
-                    raw,
-                    path.as_ptr(),
-                    name.as_ptr(),
-                    ptr::null(),
-                    &metrics(size, refresh_millihz),
-                )
-            }
-        } else {
-            rc
-        };
-        if rc != ww::WAYWALLEN_OK {
-            unsafe {
-                ww::waywallen_display_shutdown(raw);
-            }
-            return Err(format!("wallpaper connect: {rc}"));
-        }
+        let native = native::NativeConsumer::new(egl, display, &path, name, size, refresh_millihz)?;
         Ok(Self {
-            raw,
-            native: None,
-            state,
-            connected: false,
+            native,
+            state: StreamState::default(),
             deadline: Instant::now() + Duration::from_secs(5),
             metrics: size,
             refresh_millihz,
@@ -687,150 +414,44 @@ impl Session {
         refresh_millihz: u32,
     ) -> bool {
         self.state.changed = false;
-        // The borrowed scope only exists during synchronous callbacks. No
-        // callback or Waywallen handle crosses to another thread.
         let scope = DispatchScope {
             egl,
             display,
             gl,
             fence: self.fence,
         };
-        if let Some(native) = self.native.as_mut() {
-            let result = (|| {
-                if !native.ready() && Instant::now() >= self.deadline {
-                    return Err("native wallpaper handshake timeout".into());
-                }
-                if size != self.metrics || refresh_millihz != self.refresh_millihz {
-                    native
-                        .metrics(size, refresh_millihz)
-                        .map_err(|e| e.to_string())?;
-                    self.metrics = size;
-                    self.refresh_millihz = refresh_millihz;
-                }
-                if !self.state.failed {
-                    native.pump(&mut self.state, &scope, &mut self.gate)?;
-                }
-                Ok::<(), String>(())
-            })();
-            if let Err(e) = result {
-                self.state.failed = true;
-                eprintln!("wallpaper runtime (Rust): {e}");
+        let result = (|| {
+            if !self.native.ready() && Instant::now() >= self.deadline {
+                return Err("wallpaper handshake timeout".into());
             }
-            self.connected = native.ready();
-            if self.connected && !self.state.failed {
-                self.publish_socket();
-            }
-            return self.state.changed;
-        }
-        if !self.connected {
-            if Instant::now() >= self.deadline {
-                self.state.failed = true;
-            } else {
-                for _ in 0..8 {
-                    let step = unsafe { ww::waywallen_display_advance_handshake(self.raw) };
-                    if step == ww::WAYWALLEN_HS_DONE {
-                        self.connected = true;
-                        eprintln!("wallpaper runtime: connected display_id={}", unsafe {
-                            ww::waywallen_display_get_display_id(self.raw)
-                        });
-                        break;
-                    }
-                    if step < 0 {
-                        self.state.failed = true;
-                        break;
-                    }
-                    if step != ww::WAYWALLEN_HS_PROGRESS {
-                        break;
-                    }
-                }
-            }
-        }
-        if self.connected && !self.state.failed {
             if size != self.metrics || refresh_millihz != self.refresh_millihz {
-                self.state.failed = unsafe {
-                    ww::waywallen_display_set_metrics(self.raw, &metrics(size, refresh_millihz))
-                } != ww::WAYWALLEN_OK;
+                self.native
+                    .metrics(size, refresh_millihz)
+                    .map_err(|e| e.to_string())?;
                 self.metrics = size;
                 self.refresh_millihz = refresh_millihz;
             }
-            // One protocol message per dispatch. Bound the burst and
-            // sample only the latest frame after dispatch.
-            let started = Instant::now();
-            // Other clients can request a draw at the monitor refresh rate.
-            // Enforce the wallpaper cap on the actual sampling path, not
-            // merely on the reactor timer. Hidden frames still get released.
-            let budget = if self.state.hidden || self.gate.allows(started) {
-                16
-            } else {
-                0
-            };
-            for _ in 0..budget {
-                let mut poll = libc::pollfd {
-                    fd: unsafe { ww::waywallen_display_get_fd(self.raw) },
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let count = unsafe { libc::poll(&mut poll, 1, 0) };
-                if count < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                    self.state.failed = true;
-                }
-                if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                    self.state.failed = true;
-                }
-                if self.state.failed || poll.revents & libc::POLLIN == 0 {
-                    break;
-                }
-                let rc = unsafe { ww::waywallen_display_dispatch(self.raw) };
-                self.state.failed |= rc < 0;
-                if self.state.failed || started.elapsed() >= Duration::from_millis(2) {
-                    break;
-                }
+            if !self.state.failed {
+                self.native.pump(&mut self.state, &scope, &mut self.gate)?;
             }
-            consume_latest(&mut self.state, &scope);
-            if self.state.changed {
-                self.gate
-                    .sampled(Instant::now(), Duration::from_nanos(frame_interval_ns()));
-            }
-            if !self.state.failed && unsafe { ww::waywallen_display_wants_writable(self.raw) } {
-                let rc = unsafe { ww::waywallen_display_handle_writable(self.raw) };
-                self.state.failed |= rc < 0;
-            }
-            let rc = unsafe { ww::waywallen_display_drain(self.raw) };
-            self.state.failed |= rc < 0;
+            Ok::<(), String>(())
+        })();
+        if let Err(error) = result {
+            self.state.failed = true;
+            eprintln!("wallpaper runtime: {error}");
         }
-        if self.connected && !self.state.failed {
+        if self.native.ready() && !self.state.failed {
             self.publish_socket();
         }
         self.state.changed
     }
 
-    fn fd(&self) -> i32 {
-        if let Some(native) = self.native.as_ref() {
-            native.fd()
-        } else {
-            unsafe { ww::waywallen_display_get_fd(self.raw) }
-        }
-    }
     fn wants_writable(&self) -> bool {
-        if let Some(native) = self.native.as_ref() {
-            native.wants_write()
-        } else {
-            unsafe { ww::waywallen_display_wants_writable(self.raw) }
-        }
+        self.native.wants_write()
     }
     fn set_hidden(&mut self, hidden: bool) {
         self.state.hidden = hidden;
-        if let Some(native) = self.native.as_mut() {
-            self.state.failed |= native.window_state(hidden).is_err();
-        } else {
-            let flags = if hidden {
-                ww::WAYWALLEN_WIN_HAS_FULLSCREEN
-            } else {
-                0
-            };
-            self.state.failed |= unsafe { ww::waywallen_display_set_window_state(self.raw, flags) }
-                != ww::WAYWALLEN_OK;
-        }
+        self.state.failed |= self.native.window_state(hidden).is_err();
     }
 
     fn publish_socket(&mut self) {
@@ -841,7 +462,7 @@ impl Session {
             return;
         }
         if self.observer.is_none() {
-            let fd = self.fd();
+            let fd = self.native.fd();
             if fd < 0 {
                 return;
             }
@@ -873,19 +494,15 @@ impl Session {
     }
 
     fn destroy(mut self, egl: &EglInstance, display: egl::Display, gl: &glow::Context) {
-        if let Some(native) = self.native.take() {
-            native.destroy(
-                &mut self.state,
-                &DispatchScope {
-                    egl,
-                    display,
-                    gl,
-                    fence: self.fence,
-                },
-            );
-        } else {
-            discard_pending(&mut self.state);
-        }
+        self.native.destroy(
+            &mut self.state,
+            &DispatchScope {
+                egl,
+                display,
+                gl,
+                fence: self.fence,
+            },
+        );
         if let Some(fd) = self.observer.take() {
             // A reactor duplicate must not extend a disconnected session.
             unsafe {
@@ -903,11 +520,6 @@ impl Session {
                 }
             }
         }
-        if !self.raw.is_null() {
-            unsafe {
-                ww::waywallen_display_shutdown(self.raw);
-            }
-        }
         if let Some(texture) = self.state.retained.take() {
             texture.destroy(gl);
         }
@@ -922,8 +534,6 @@ pub(super) struct NativeWallpaper {
     visible: bool,
     refresh_millihz: u32,
     visibility_check_at: Option<Instant>,
-    native_requested: bool,
-    native_failed: bool,
 }
 impl NativeWallpaper {
     pub(super) fn new() -> Self {
@@ -935,9 +545,6 @@ impl NativeWallpaper {
             visible: true,
             refresh_millihz: 60_000,
             visibility_check_at: None,
-            native_requested: std::env::var_os("TYPHON_WALLPAPER_NATIVE_CLIENT")
-                .is_some_and(|v| v == "1"),
-            native_failed: false,
         }
     }
 
@@ -980,25 +587,7 @@ impl NativeWallpaper {
                 publish_retry(self.output, self.retry_at);
                 return false;
             }
-            let use_native = self.native_requested && !self.native_failed;
-            let mut session = Session::new(
-                egl,
-                display,
-                size,
-                self.output,
-                self.refresh_millihz,
-                use_native,
-            );
-            if use_native && session.is_err() {
-                eprintln!(
-                    "wallpaper runtime: native setup failed, reverting to pinned consumer: {}",
-                    session.as_ref().err().unwrap()
-                );
-                self.native_failed = true;
-                session =
-                    Session::new(egl, display, size, self.output, self.refresh_millihz, false);
-            }
-            match session {
+            match Session::new(egl, display, size, self.output, self.refresh_millihz) {
                 Ok(session) => {
                     self.retry_at = None;
                     publish_retry(self.output, None);
@@ -1030,10 +619,6 @@ impl NativeWallpaper {
             && (self.visible || session.wants_writable()))
         .then(|| Instant::now() + Duration::from_millis(250));
         if session.state.failed {
-            if session.native.is_some() {
-                self.native_failed = true;
-                eprintln!("wallpaper runtime: native stream failed, reverting to pinned consumer");
-            }
             let had_texture = session.state.retained.is_some();
             self.destroy(egl, display, gl);
             self.retry_at = Some(Instant::now() + Duration::from_secs(5));

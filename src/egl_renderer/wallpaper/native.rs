@@ -1,7 +1,7 @@
 //! Native Wallframe consumer. The producer owns its pool; the compositor
 //! retains only imported GPU views and one independent sampled texture.
 use super::{
-    CallbackState, DispatchScope, FrameGate, PendingFrame, RetainedTexture, frame_interval_ns,
+    DispatchScope, FrameGate, PendingFrame, RetainedTexture, StreamState, frame_interval_ns,
     protocol::{Client, DisplayMetrics, Event, Pool, Registration},
     wire,
 };
@@ -168,7 +168,7 @@ impl NativeConsumer {
             .release_armed(frame.generation, frame.seq)
             .map_err(|e| e.to_string())
     }
-    fn discard_pending(&mut self, state: &mut CallbackState) -> Result<(), String> {
+    fn discard_pending(&mut self, state: &mut StreamState) -> Result<(), String> {
         if let Some(frame) = state.pending.take() {
             self.release(frame, None, false)?;
         }
@@ -236,7 +236,7 @@ impl NativeConsumer {
     fn event(
         &mut self,
         event: Event,
-        state: &mut CallbackState,
+        state: &mut StreamState,
         scope: &DispatchScope<'_>,
     ) -> Result<(), String> {
         match event {
@@ -357,7 +357,7 @@ impl NativeConsumer {
     }
     fn consume(
         &mut self,
-        state: &mut CallbackState,
+        state: &mut StreamState,
         scope: &DispatchScope<'_>,
     ) -> Result<(), String> {
         let Some(mut frame) = state.pending.take() else {
@@ -394,7 +394,7 @@ impl NativeConsumer {
     }
     pub(super) fn pump(
         &mut self,
-        state: &mut CallbackState,
+        state: &mut StreamState,
         scope: &DispatchScope<'_>,
         gate: &mut FrameGate,
     ) -> Result<(), String> {
@@ -447,7 +447,7 @@ impl NativeConsumer {
         }
         self.client.flush().map_err(|e| e.to_string())
     }
-    pub(super) fn destroy(mut self, state: &mut CallbackState, scope: &DispatchScope<'_>) {
+    pub(super) fn destroy(mut self, state: &mut StreamState, scope: &DispatchScope<'_>) {
         let _ = self.discard_pending(state);
         let _ = self.client.flush();
         self.destroy_pool(scope);
@@ -457,7 +457,6 @@ impl NativeConsumer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::egl_renderer::native_fence::NativeFenceFunctions;
     use gbm::AsRaw;
     use std::{os::fd::OwnedFd, process::Command};
 
@@ -520,164 +519,148 @@ mod tests {
         eprintln!("native wallpaper GL: {}", unsafe {
             gl.get_parameter_string(glow::RENDERER)
         });
-        let fence = NativeFenceFunctions::load(&egl, display).unwrap();
-        let scope = DispatchScope {
-            egl: &egl,
-            display,
-            gl: &gl,
-            fence,
-        };
+        // Exercise the same session owner used by the renderer (no C path
+        // and no opt-in flag), not only the low-level consumer.
+        let mut session =
+            super::super::Session::new(&egl, display, (320, 180), None, 60_000).unwrap();
         let result = (|| -> Result<(), String> {
-            let mut consumer = NativeConsumer::new(
-                &egl,
-                display,
-                &super::super::socket_path().map_err(|e| e.to_string())?,
-                format!("Typhon-rust-gpu-test-{}", std::process::id()),
-                (320, 180),
-                60_000,
-            )?;
-            let mut state = CallbackState::default();
-            let mut gate = FrameGate::default();
-            let run = (|| -> Result<(), String> {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !consumer.ready() {
-                    if Instant::now() >= deadline {
-                        return Err(invalid("test handshake timeout"));
-                    }
-                    consumer.pump(&mut state, &scope, &mut gate)?;
-                    std::thread::sleep(Duration::from_millis(2));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !session.native.ready() {
+                if Instant::now() >= deadline {
+                    return Err(invalid("test handshake timeout"));
                 }
-                let id = consumer.client.display_id.unwrap().to_string();
-                eprintln!("native wallpaper test display_id={id}");
-                // The unique test registration is our only target.
-                let output = Command::new(&switch)
-                    .args(["wallpaper", "apply", &wallpaper, "--display", &id])
-                    .output()
-                    .map_err(|e| e.to_string())?;
-                if !output.status.success() {
-                    return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+                session.pump(&egl, display, &gl, (320, 180), 60_000);
+                if session.state.failed {
+                    return Err(invalid("session handshake failed"));
                 }
-                let mut sampled = 0;
-                let mut generations = Vec::new();
-                let mut hashes = Vec::new();
-                let release_probe = || -> Result<(), String> {
-                    let drm = consumer.drm.as_fd();
-                    let handle = drm_ffi::syncobj::create(drm, false)
-                        .map_err(|e| e.to_string())?
-                        .handle;
-                    let result = (|| {
-                        let exported = drm_ffi::syncobj::handle_to_fd(drm, handle, false)
-                            .map_err(|e| e.to_string())?;
-                        use std::os::fd::FromRawFd;
-                        let exported = unsafe { OwnedFd::from_raw_fd(exported.fd) };
-                        let mut fence = NativeRenderFence::create(&egl, display, &gl, scope.fence)
-                            .map_err(|e| e.to_string())?;
-                        let submission = fence.take_submission_fd().map_err(|e| e.to_string())?;
-                        release_binary_syncobj(drm, exported.as_fd(), Some(submission.as_fd()))
-                            .map_err(|e| e.to_string())?;
-                        unsafe {
-                            gl.finish();
-                        }
-                        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
-                        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
-                            return Err(io::Error::last_os_error().to_string());
-                        }
-                        let deadline = now.tv_sec * 1_000_000_000 + now.tv_nsec + 1_000_000_000;
-                        drm_ffi::syncobj::wait(drm, &[handle], deadline, true, true)
-                            .map_err(|e| e.to_string())?;
-                        Ok(())
-                    })();
-                    let _ = drm_ffi::syncobj::destroy(drm, handle);
-                    result
-                };
-                release_probe()?;
-                eprintln!("native release sync-file attachment verified");
-                let deadline = Instant::now() + Duration::from_secs(25);
-                while sampled < 40 && Instant::now() < deadline {
-                    state.changed = false;
-                    consumer.pump(&mut state, &scope, &mut gate)?;
-                    if state.changed {
-                        sampled += 1;
-                        if generations.last() != Some(&state.generation) {
-                            generations.push(state.generation);
-                        }
-                        if sampled == 1 || sampled == 15 || sampled == 30 || sampled == 40 {
-                            let retained = state.retained.as_ref().unwrap();
-                            let mut bytes =
-                                vec![0; retained.size.0 as usize * retained.size.1 as usize * 4];
-                            unsafe {
-                                let previous =
-                                    gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
-                                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(retained.draw));
-                                gl.read_pixels(
-                                    0,
-                                    0,
-                                    retained.size.0 as i32,
-                                    retained.size.1 as i32,
-                                    glow::RGBA,
-                                    glow::UNSIGNED_BYTE,
-                                    glow::PixelPackData::Slice(Some(&mut bytes)),
-                                );
-                                let error = gl.get_error();
-                                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous);
-                                if error != glow::NO_ERROR {
-                                    return Err(format!("test readback GL error {error:#x}"));
-                                }
-                            }
-                            if !bytes.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]) {
-                                return Err(invalid("black wallpaper image"));
-                            }
-                            let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| {
-                                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
-                            });
-                            hashes.push(hash);
-                        }
-                        if sampled == 20 {
-                            consumer
-                                .metrics((400, 240), 60_000)
-                                .map_err(|e| e.to_string())?;
-                            if let Some(rebind) = rebind.as_ref() {
-                                let output = Command::new(&switch)
-                                    .args(["wallpaper", "apply", rebind, "--display", &id])
-                                    .output()
-                                    .map_err(|e| e.to_string())?;
-                                if !output.status.success() {
-                                    return Err(
-                                        String::from_utf8_lossy(&output.stderr).into_owned()
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(3));
-                }
-                if sampled != 40 {
-                    return Err(format!("native stream timed out after {sampled} frames"));
-                }
-                if consumer.release_counts[0] != 40 || consumer.release_counts[1] != 0 {
-                    return Err(format!(
-                        "unexpected release counts {:?}",
-                        consumer.release_counts
-                    ));
-                }
-                if rebind.is_some() && generations.len() < 2 {
-                    return Err(invalid("test did not observe a new pool"));
-                }
-                if !hashes.windows(2).any(|pair| pair[0] != pair[1]) {
-                    return Err(invalid("test wallpaper did not animate"));
-                }
-                eprintln!(
-                    "native stream sampled={sampled}, generations={generations:?}, hashes={hashes:?}, releases={:?}",
-                    consumer.release_counts
-                );
-                Ok(())
-            })();
-            consumer.destroy(&mut state, &scope);
-            if let Some(retained) = state.retained.take() {
-                retained.destroy(&gl);
+                std::thread::sleep(Duration::from_millis(2));
             }
-            run
+            let id = session.native.client.display_id.unwrap().to_string();
+            eprintln!("native wallpaper test display_id={id}");
+            // The unique test registration is our only target.
+            let output = Command::new(&switch)
+                .args(["wallpaper", "apply", &wallpaper, "--display", &id])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+            }
+            let mut sampled = 0;
+            let mut generations = Vec::new();
+            let mut hashes = Vec::new();
+            let release_probe = || -> Result<(), String> {
+                let drm = session.native.drm.as_fd();
+                let handle = drm_ffi::syncobj::create(drm, false)
+                    .map_err(|e| e.to_string())?
+                    .handle;
+                let result = (|| {
+                    let exported = drm_ffi::syncobj::handle_to_fd(drm, handle, false)
+                        .map_err(|e| e.to_string())?;
+                    use std::os::fd::FromRawFd;
+                    let exported = unsafe { OwnedFd::from_raw_fd(exported.fd) };
+                    let mut fence = NativeRenderFence::create(&egl, display, &gl, session.fence)
+                        .map_err(|e| e.to_string())?;
+                    let submission = fence.take_submission_fd().map_err(|e| e.to_string())?;
+                    release_binary_syncobj(drm, exported.as_fd(), Some(submission.as_fd()))
+                        .map_err(|e| e.to_string())?;
+                    unsafe {
+                        gl.finish();
+                    }
+                    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+                        return Err(io::Error::last_os_error().to_string());
+                    }
+                    let deadline = now.tv_sec * 1_000_000_000 + now.tv_nsec + 1_000_000_000;
+                    drm_ffi::syncobj::wait(drm, &[handle], deadline, true, true)
+                        .map_err(|e| e.to_string())?;
+                    Ok(())
+                })();
+                let _ = drm_ffi::syncobj::destroy(drm, handle);
+                result
+            };
+            release_probe()?;
+            eprintln!("native release sync-file attachment verified");
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let mut size = (320, 180);
+            while sampled < 40 && Instant::now() < deadline {
+                let changed = session.pump(&egl, display, &gl, size, 60_000);
+                if session.state.failed {
+                    return Err(invalid("native session failed during streaming"));
+                }
+                if changed {
+                    sampled += 1;
+                    if generations.last() != Some(&session.state.generation) {
+                        generations.push(session.state.generation);
+                    }
+                    if sampled == 1 || sampled == 15 || sampled == 30 || sampled == 40 {
+                        let retained = session.state.retained.as_ref().unwrap();
+                        let mut bytes =
+                            vec![0; retained.size.0 as usize * retained.size.1 as usize * 4];
+                        unsafe {
+                            let previous =
+                                gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
+                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(retained.draw));
+                            gl.read_pixels(
+                                0,
+                                0,
+                                retained.size.0 as i32,
+                                retained.size.1 as i32,
+                                glow::RGBA,
+                                glow::UNSIGNED_BYTE,
+                                glow::PixelPackData::Slice(Some(&mut bytes)),
+                            );
+                            let error = gl.get_error();
+                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous);
+                            if error != glow::NO_ERROR {
+                                return Err(format!("test readback GL error {error:#x}"));
+                            }
+                        }
+                        if !bytes.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]) {
+                            return Err(invalid("black wallpaper image"));
+                        }
+                        let hash = bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                        });
+                        hashes.push(hash);
+                    }
+                    if sampled == 20 {
+                        size = (400, 240);
+
+                        if let Some(rebind) = rebind.as_ref() {
+                            let output = Command::new(&switch)
+                                .args(["wallpaper", "apply", rebind, "--display", &id])
+                                .output()
+                                .map_err(|e| e.to_string())?;
+                            if !output.status.success() {
+                                return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            if sampled != 40 {
+                return Err(format!("native stream timed out after {sampled} frames"));
+            }
+            if session.native.release_counts[0] != 40 || session.native.release_counts[1] != 0 {
+                return Err(format!(
+                    "unexpected release counts {:?}",
+                    session.native.release_counts
+                ));
+            }
+            if rebind.is_some() && generations.len() < 2 {
+                return Err(invalid("test did not observe a new pool"));
+            }
+            if !hashes.windows(2).any(|pair| pair[0] != pair[1]) {
+                return Err(invalid("test wallpaper did not animate"));
+            }
+            eprintln!(
+                "native stream sampled={sampled}, generations={generations:?}, hashes={hashes:?}, releases={:?}",
+                session.native.release_counts
+            );
+            Ok(())
         })();
+        session.destroy(&egl, display, &gl);
         egl.make_current(display, None, None, None).unwrap();
         egl.destroy_context(display, context).unwrap();
         egl.terminate(display).unwrap();

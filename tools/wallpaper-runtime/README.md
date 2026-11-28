@@ -1,38 +1,11 @@
 # Typhon wallpaper runtime qualification
 
-First integration stage, without changes to the compositor scene graph or Eclipse UI.
-Uses the pinned Waywallen display library and registers a temporary headless output
-with a running same-user daemon. It does not replace the physical output or display
-any frames.
+Typhon implements the Wallframe v9 consumer directly in Rust. The producer
+remains an independently installed Waywallen service. The compositor does
+not link the display SDK or build the external wallpaper engine.
 
-Build and handshake:
-
-    cargo build --release --manifest-path tools/wallpaper-runtime/Cargo.toml
-    tools/wallpaper-runtime/target/release/typhon-wallpaper-runtime
-
-Pass a frame count and timeout to validate an actual stream. Apply a wallpaper only
-to the printed temporary display ID using waywallen-switch, never all displays.
-Use `--egl 20 20` to also import DMA-BUFs into real GL texture objects in a surfaceless GBM/EGL context (no drawing). Set `TYPHON_WALLPAPER_RENDER_NODE` to override the render node.
-The probe validates buffer generation, slot indices and sequence, and acknowledges
-release immediately because it never samples textures. Production must instead
-tie release to GPU completion. Next stage: EGL import on the owning render thread,
-composition, damage, occlusion and output lifecycle. Do not reuse immediate release
-in the production renderer.
-
-## Live qualification (2026-11-28)
-
-Waywallen 0.6.3 and display protocol v9, RTX 3060 Ti / NVIDIA 620.73.04:
-- Headless: 20 frames, exit 0; two buffer generations, three slots each.
-- EGL: 40 frames, all 40 resolved to valid GL texture objects, exit 0.
-  ABGR8888 with NVIDIA modifier `0x0300000000606015`, EGL 1.5.
-- Applied Dino Run only to the temporary display; the physical display remained
-  registered and the temporary output disappeared on shutdown.
-- No pixels were drawn; no claim is made about actual presentation, zero-copy
-  performance, or release-fence integration in Typhon.
-
-The existing installed OWE renderer was used for the test, not a build of the
-Astrea fork. The production backend still needs to bind to the compositor's
-existing EGL context and implement GPU-completion-based release.
+The original standalone C-library probe is superseded by the native Rust
+protocol and GPU tests below. It remains available in Git history.
 
 ## Native compositor backend
 
@@ -131,12 +104,12 @@ The compositor now has a Rust-only Wallframe v9 framing and typed consumer
 protocol implementation in `src/egl_renderer/wallpaper/{wire,protocol}.rs`.
 It uses bounded nonblocking sockets, owned SCM_RIGHTS descriptors, and validates
 message sizes and buffer metadata. The live protocol test registers a temporary
-output and disconnects without changing a physical display. The Rust consumer now also uses Typhon's shared DMA-BUF importer, GPU-side EGL
-acquire wait and native DRM release syncobj attachment. Select it with
-`TYPHON_WALLPAPER_NATIVE_CLIENT=1` when launching Typhon. The pinned C consumer
-remains the default and a session-local fallback if the native client fails;
-no live compositor restart is performed by qualification. Both use the same
-retained texture, visibility policy, frame gate and wallpaper revision tracking.
+output and disconnects without changing a physical display. The Rust consumer uses Typhon's shared DMA-BUF importer, GPU-side EGL acquire
+wait and native DRM release syncobj attachment. This is the only consumer
+path; no experimental flag is required. Connection or protocol failures
+return to the static background and retry the native connection after a
+bounded delay. The retained texture, visibility policy, frame gate and
+wallpaper revision tracking remain unchanged.
 The native path only advertises negotiated single-plane RGBA formats, verifies
 the same-user socket peer, and opens the EGL-associated DRM device rather than
 an arbitrary render node. The native producer still lives outside Typhon.
@@ -153,6 +126,12 @@ The integrated test binary initially exposed a zero-timeout syncobj wait in the
 test itself; the corrected test uses an absolute monotonic deadline. Final
 GPU qualification used an isolated harness of the real consumer, DMA-BUF
 importer and fence code; the running desktop is unchanged.
+After removing the display SDK, the native session was qualified again with
+40 sampled frames across two pools, 40 direct release fences, no finish
+fallbacks, and ten discarded leases. This run used the actual Session owner
+and consumer code in a standalone test harness linked without the SDK.
+The root Cargo dependency tree no longer contains the SDK, and both default
+and no-default-features release checks pass offline.
 
     TYPHON_WALLPAPER_TEST_SWITCH=/path/to/waywallen-switch \
     TYPHON_WALLPAPER_TEST_WALLPAPER_ID=ANIMATED_ID \
@@ -160,6 +139,5 @@ importer and fence code; the running desktop is unchanged.
     cargo test --release --bin oblivion-one native_wallframe_gpu_stream -- --ignored --nocapture
 
 The rebind ID is optional. Run only against a daemon with a suitable test
-wallpaper; the test creates and removes its own registration. Native is still
-opt-in until the live compositor path is qualified and the legacy dependency
-can be removed.
+wallpaper; the test creates and removes its own registration. The live compositor should be restarted normally to use the new build.
+Use TYPHON_WALLPAPER_RUNTIME=0 to disable native wallpaper if needed.
