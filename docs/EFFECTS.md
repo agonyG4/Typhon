@@ -168,6 +168,12 @@ retained. Simple regions use the original path. Disable with
 `blurDependencyCacheHits`, `blurDependencyCacheMisses`,
 `blurDependencyCacheBypasses`, and `blurDependencyCacheAdmissions`. Counters
 measure actual graph compilation work, not whole-graph memo hits.
+Sustained geometry changes bypass dependency lookup after three consecutive
+changed admission hints; stable effects retain their entries. A repeated hint
+resumes exact lookup immediately. Region expansion preserves insertion order
+and checks duplicates only for output-edge rectangles when the input contains
+at least eight rectangles. Interior expansion is linear; clipped rectangles
+retain the original duplicate and bounded-region semantics.
 
 
 ## Shared window blur

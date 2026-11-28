@@ -573,12 +573,39 @@ impl EffectRegion {
         if self.conservative_full {
             return Self::from_rect(bounds);
         }
-        let mut result = Self::empty();
-        result.extend_rects(
-            self.rects
-                .iter()
-                .filter_map(|rect| rect.expanded(radius_x, radius_y, bounds)),
-        );
+        if self.rects.len() < 8 {
+            let mut result = Self::empty();
+            result.extend_rects(
+                self.rects
+                    .iter()
+                    .filter_map(|rect| rect.expanded(radius_x, radius_y, bounds)),
+            );
+            return result;
+        }
+        // EffectRegion stores unique rectangles, in insertion order, and
+        // expansion never increases their count. Fixed-radius expansion is
+        // injective until clamping. A strictly interior result cannot equal
+        // any clamped result, which must touch an output edge. Therefore only
+        // boundary rectangles require the original duplicate check.
+        debug_assert!(self.rects.len() <= MAX_EFFECT_REGION_RECTS);
+        let mut result = Self {
+            rects: Vec::with_capacity(self.rects.len()),
+            conservative_full: false,
+        };
+        for rect in &self.rects {
+            let Some(expanded) = rect.expanded(radius_x, radius_y, bounds) else {
+                continue;
+            };
+            if expanded.x > bounds.x
+                && expanded.y > bounds.y
+                && expanded.right() < bounds.right()
+                && expanded.bottom() < bounds.bottom()
+            {
+                result.rects.push(expanded);
+            } else {
+                result.push(expanded);
+            }
+        }
         result
     }
 
@@ -854,7 +881,6 @@ struct DependencyCacheEntry {
     output_bounds: EffectRect,
     visible_region: EffectRegion,
     geometry: EffectDependencyGeometry,
-    last_used: u64,
 }
 
 // A cheap admission hint, not a correctness key. Actual reuse always
@@ -868,9 +894,16 @@ struct DependencyAdmissionHint {
     samples: [Option<EffectRect>; 3],
 }
 
+#[derive(Clone, Copy)]
+struct DependencyCacheActivity {
+    hint: DependencyAdmissionHint,
+    last_used: u64,
+    moving_streak: u8,
+}
+
 struct EffectDependencyCache {
     entries: [Option<DependencyCacheEntry>; DEPENDENCY_CACHE_SLOTS],
-    hints: [Option<(DependencyAdmissionHint, u64)>; DEPENDENCY_CACHE_SLOTS],
+    activity: [Option<DependencyCacheActivity>; DEPENDENCY_CACHE_SLOTS],
     clock: u64,
     stats: EffectDependencyCacheStats,
 }
@@ -879,7 +912,7 @@ impl Default for EffectDependencyCache {
     fn default() -> Self {
         Self {
             entries: std::array::from_fn(|_| None),
-            hints: [None; DEPENDENCY_CACHE_SLOTS],
+            activity: [None; DEPENDENCY_CACHE_SLOTS],
             clock: 0,
             stats: EffectDependencyCacheStats::default(),
         }
@@ -896,21 +929,6 @@ impl EffectDependencyCache {
     ) -> (EffectDependencyGeometry, bool) {
         self.clock = self.clock.saturating_add(1);
         let now = self.clock;
-        // Fully associative bounded LRU: 16 metadata comparisons avoid
-        // adversarial slot collisions and preserve independent output keys.
-        for entry in self.entries.iter_mut().flatten() {
-            if entry.instance_id == instance_id
-                && entry.footprint == footprint
-                && entry.output_bounds == output_bounds
-                && entry.visible_region == *visible_region
-            {
-                entry.last_used = now;
-                self.stats.hits += 1;
-                return (entry.geometry.clone(), true);
-            }
-        }
-        self.stats.misses += 1;
-        let geometry = EffectDependencyGeometry::new(footprint, visible_region, output_bounds);
         let rects = visible_region.rects();
         let hint = DependencyAdmissionHint {
             instance_id,
@@ -923,45 +941,62 @@ impl EffectDependencyCache {
                 rects.last().copied(),
             ],
         };
-        let existing = self.hints.iter().position(|entry| {
-            entry.is_some_and(|(h, _)| {
-                h.instance_id == instance_id && h.output_bounds == output_bounds
-            })
+        // The activity and geometry arrays share a slot. One metadata scan
+        // handles both LRU lookup and admission, including moving effects.
+        let mut existing = None;
+        let mut victim = 0;
+        let mut oldest = u64::MAX;
+        for (i, activity) in self.activity.iter().enumerate() {
+            if let Some(activity) = activity {
+                if activity.hint.instance_id == instance_id
+                    && activity.hint.output_bounds == output_bounds
+                {
+                    existing = Some(i);
+                    break;
+                }
+            }
+            let age = activity.map_or(0, |a| a.last_used);
+            if age < oldest {
+                oldest = age;
+                victim = i;
+            }
+        }
+        let slot = existing.unwrap_or(victim);
+        let previous = existing.and_then(|i| self.activity[i]);
+        let repeated = previous.is_some_and(|p| p.hint == hint);
+        let moving_streak = previous
+            .filter(|p| p.hint != hint)
+            .map_or(0, |p| p.moving_streak.saturating_add(1));
+        self.activity[slot] = Some(DependencyCacheActivity {
+            hint,
+            last_used: now,
+            moving_streak,
         });
-        let admit = existing.is_some_and(|i| self.hints[i].is_some_and(|(h, _)| h == hint));
-        let hint_slot = existing
-            .or_else(|| self.hints.iter().position(Option::is_none))
-            .unwrap_or_else(|| {
-                self.hints
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, h)| h.map_or(0, |(_, age)| age))
-                    .unwrap()
-                    .0
-            });
-        self.hints[hint_slot] = Some((hint, now));
-        if !admit {
+        if moving_streak >= 3 {
+            // Do not even compare or copy retained regions during sustained
+            // motion. A repeated hint immediately resumes exact lookup.
+            self.stats.bypasses += 1;
+            return (
+                EffectDependencyGeometry::new(footprint, visible_region, output_bounds),
+                false,
+            );
+        }
+        if existing.is_some() {
+            if let Some(entry) = self.entries[slot].as_ref().filter(|entry| {
+                entry.instance_id == instance_id
+                    && entry.footprint == footprint
+                    && entry.output_bounds == output_bounds
+                    && entry.visible_region == *visible_region
+            }) {
+                self.stats.hits += 1;
+                return (entry.geometry.clone(), true);
+            }
+        }
+        self.stats.misses += 1;
+        let geometry = EffectDependencyGeometry::new(footprint, visible_region, output_bounds);
+        if !repeated {
             return (geometry, false);
         }
-        // Prefer replacing a stale geometry for this same output/instance,
-        // then an empty slot, then the least recently used entry.
-        let slot = self
-            .entries
-            .iter()
-            .position(|e| {
-                e.as_ref().is_some_and(|e| {
-                    e.instance_id == instance_id && e.output_bounds == output_bounds
-                })
-            })
-            .or_else(|| self.entries.iter().position(Option::is_none))
-            .unwrap_or_else(|| {
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.as_ref().map_or(0, |e| e.last_used))
-                    .unwrap()
-                    .0
-            });
         let entry = &mut self.entries[slot];
         let copy_region = |dst: &mut EffectRegion, src: &EffectRegion| {
             dst.rects.clear();
@@ -972,7 +1007,6 @@ impl EffectDependencyCache {
             entry.instance_id = instance_id;
             entry.footprint = footprint;
             entry.output_bounds = output_bounds;
-            entry.last_used = now;
             copy_region(&mut entry.visible_region, visible_region);
             copy_region(&mut entry.geometry.capture_region, &geometry.capture_region);
             copy_region(
@@ -988,7 +1022,6 @@ impl EffectDependencyCache {
                 output_bounds,
                 visible_region: key_region,
                 geometry: geometry.clone(),
-                last_used: now,
             });
         }
         self.stats.admissions += 1;
@@ -1272,6 +1305,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn linear_expansion_matches_ordered_reference_with_clipping() {
+        let mut seed = 0x1984a7c1u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        let reference = |region: &EffectRegion, rx, ry, bounds| {
+            if region.conservative_full {
+                return EffectRegion::from_rect(bounds);
+            }
+            let mut result = EffectRegion::empty();
+            for rect in &region.rects {
+                if let Some(expanded) = rect.expanded(rx, ry, bounds) {
+                    result.push(expanded);
+                }
+            }
+            result
+        };
+        for i in 0..8192 {
+            let bounds = EffectRect::new(-100, -50, 1920, 1080).unwrap();
+            let mut region = EffectRegion::empty();
+            let count = next() % 129;
+            for _ in 0..count {
+                region.push(
+                    EffectRect::new(
+                        (next() % 2400) as i32 - 350,
+                        (next() % 1500) as i32 - 250,
+                        1 + next() % 400,
+                        1 + next() % 300,
+                    )
+                    .unwrap(),
+                );
+            }
+            let rx = if i % 31 == 0 { u32::MAX } else { next() % 512 };
+            let ry = if i % 17 == 0 { u32::MAX } else { next() % 512 };
+            assert_eq!(
+                region.expand_clamped_xy(rx, ry, bounds),
+                reference(&region, rx, ry, bounds)
+            );
+        }
+        // Distinct inputs can collapse onto the same clipped boundary rect.
+        // Interleave interior rectangles to verify the exact insertion order.
+        let bounds = EffectRect::new(0, 0, 100, 100).unwrap();
+        let mut region = EffectRegion::empty();
+        for i in 0..16 {
+            region.push(EffectRect::new(-i, 10, 20 + i as u32, 10).unwrap());
+            region.push(EffectRect::new(30 + i, 40, 10, 10).unwrap());
+        }
+        assert_eq!(
+            region.expand_clamped_xy(2, 3, bounds),
+            reference(&region, 2, 3, bounds)
+        );
+        let full = EffectRegion {
+            rects: Vec::new(),
+            conservative_full: true,
+        };
+        assert_eq!(
+            full.expand_clamped_xy(100, 100, bounds),
+            EffectRegion::from_rect(bounds)
+        );
+    }
+
+    #[test]
+    fn motion_bypass_preserves_stable_neighbors_and_resumes_on_stop() {
+        let mut cache = EffectDependencyCache::default();
+        let bounds = EffectRect::new(0, 0, 1920, 1080).unwrap();
+        let fp = EffectFootprint::symmetric(24);
+        let make = |shift: i32| {
+            let mut r = EffectRegion::empty();
+            for row in 0..32 {
+                r.push(EffectRect::new(100 + shift, 100 + row * 4, 300, 4).unwrap());
+            }
+            r
+        };
+        let stable = make(0);
+        for frame in 0..128 {
+            let moving = make(frame);
+            let (g, hit) = cache.geometry(1, fp, &moving, bounds);
+            assert!(!hit);
+            assert_eq!(g, EffectDependencyGeometry::new(fp, &moving, bounds));
+            let (g, hit) = cache.geometry(2, fp, &stable, bounds);
+            assert_eq!(g, EffectDependencyGeometry::new(fp, &stable, bounds));
+            assert_eq!(hit, frame >= 2);
+        }
+        assert_eq!(cache.stats.bypasses, 125);
+        assert_eq!(cache.stats.admissions, 1);
+        let stopped = make(127);
+        assert!(!cache.geometry(1, fp, &stopped, bounds).1);
+        assert!(cache.geometry(1, fp, &stopped, bounds).1);
+        assert!(cache.geometry(2, fp, &stable, bounds).1);
     }
 
     #[test]
