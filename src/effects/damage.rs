@@ -799,29 +799,171 @@ pub fn plan_effect_output_damage(
     effect_output_damage_from_expanded_source(footprint, visible_region, &expanded, output_bounds)
 }
 
+/// Geometry-only portion of the effect damage plan. It contains no frame
+/// damage, texture identity, checkpoint or GPU resources.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct EffectDependencyGeometry {
+    capture_region: EffectRegion,
+    influence_region: EffectRegion,
+}
+
+impl EffectDependencyGeometry {
+    fn new(
+        footprint: EffectFootprint,
+        visible_region: &EffectRegion,
+        output_bounds: EffectRect,
+    ) -> Self {
+        let capture_region = visible_region.expand_clamped_xy(
+            footprint.sample_radius_x.saturating_add(
+                footprint
+                    .output_outsets
+                    .left
+                    .max(footprint.output_outsets.right),
+            ),
+            footprint.sample_radius_y.saturating_add(
+                footprint
+                    .output_outsets
+                    .top
+                    .max(footprint.output_outsets.bottom),
+            ),
+            output_bounds,
+        );
+        let influence_region =
+            effect_output_influence_region(footprint, visible_region, output_bounds);
+        Self {
+            capture_region,
+            influence_region,
+        }
+    }
+}
+
+const DEPENDENCY_CACHE_SLOTS: usize = 16;
+const MIN_DEPENDENCY_CACHE_RECTS: usize = 8;
+
+struct DependencyCacheEntry {
+    instance_id: u64,
+    footprint: EffectFootprint,
+    output_bounds: EffectRect,
+    visible_region: EffectRegion,
+    geometry: EffectDependencyGeometry,
+}
+
+struct EffectDependencyCache {
+    entries: [Option<DependencyCacheEntry>; DEPENDENCY_CACHE_SLOTS],
+}
+
+impl Default for EffectDependencyCache {
+    fn default() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl EffectDependencyCache {
+    fn geometry(
+        &mut self,
+        instance_id: u64,
+        footprint: EffectFootprint,
+        visible_region: &EffectRegion,
+        output_bounds: EffectRect,
+    ) -> (EffectDependencyGeometry, bool) {
+        let slot = (instance_id.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize;
+        let entry = &mut self.entries[slot];
+        if let Some(entry) = entry.as_ref().filter(|e| {
+            e.instance_id == instance_id
+                && e.footprint == footprint
+                && e.output_bounds == output_bounds
+                && e.visible_region == *visible_region
+        }) {
+            return (entry.geometry.clone(), true);
+        }
+        let geometry = EffectDependencyGeometry::new(footprint, visible_region, output_bounds);
+        // Recycle bounded arenas on a miss instead of reallocating the
+        // three retained regions on every animated geometry change.
+        let copy_region = |dst: &mut EffectRegion, src: &EffectRegion| {
+            dst.rects.clear();
+            dst.rects.extend_from_slice(src.rects());
+            dst.conservative_full = src.conservative_full;
+        };
+        if let Some(entry) = entry.as_mut() {
+            entry.instance_id = instance_id;
+            entry.footprint = footprint;
+            entry.output_bounds = output_bounds;
+            copy_region(&mut entry.visible_region, visible_region);
+            copy_region(&mut entry.geometry.capture_region, &geometry.capture_region);
+            copy_region(
+                &mut entry.geometry.influence_region,
+                &geometry.influence_region,
+            );
+        } else {
+            // Never retain oversized capacity borrowed from another subsystem.
+            let mut key_region = EffectRegion::empty();
+            copy_region(&mut key_region, visible_region);
+            *entry = Some(DependencyCacheEntry {
+                instance_id,
+                footprint,
+                output_bounds,
+                visible_region: key_region,
+                geometry: geometry.clone(),
+            });
+        }
+        (geometry, false)
+    }
+}
+
+thread_local! {
+    static EFFECT_DEPENDENCY_CACHE:std::cell::RefCell<EffectDependencyCache>=std::cell::RefCell::new(EffectDependencyCache::default());
+}
+
+fn dependency_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TYPHON_BLUR_DEPENDENCY_CACHE").as_deref()
+            != Some(std::ffi::OsStr::new("0"))
+    })
+}
+
+pub(crate) fn plan_cached_effect_damage(
+    instance_id: u64,
+    footprint: EffectFootprint,
+    visible_region: &EffectRegion,
+    source_damage: &EffectRegion,
+    output_bounds: EffectRect,
+) -> EffectDamagePlan {
+    // Native damage is already coarsened; simple regions are cheaper to
+    // expand directly than to retain in a cache.
+    if visible_region.rects().len() < MIN_DEPENDENCY_CACHE_RECTS || !dependency_cache_enabled() {
+        return plan_effect_damage(footprint, visible_region, source_damage, output_bounds);
+    }
+    let (geometry, _hit) = EFFECT_DEPENDENCY_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .geometry(instance_id, footprint, visible_region, output_bounds)
+    });
+    plan_effect_damage_with_geometry(footprint, source_damage, output_bounds, geometry)
+}
+
 pub fn plan_effect_damage(
     footprint: EffectFootprint,
     visible_region: &EffectRegion,
     source_damage: &EffectRegion,
     output_bounds: EffectRect,
 ) -> EffectDamagePlan {
-    let capture_region = visible_region.expand_clamped_xy(
-        footprint.sample_radius_x.saturating_add(
-            footprint
-                .output_outsets
-                .left
-                .max(footprint.output_outsets.right),
-        ),
-        footprint.sample_radius_y.saturating_add(
-            footprint
-                .output_outsets
-                .top
-                .max(footprint.output_outsets.bottom),
-        ),
-        output_bounds,
-    );
-    let output_influence_region =
-        effect_output_influence_region(footprint, visible_region, output_bounds);
+    let geometry = EffectDependencyGeometry::new(footprint, visible_region, output_bounds);
+    plan_effect_damage_with_geometry(footprint, source_damage, output_bounds, geometry)
+}
+
+fn plan_effect_damage_with_geometry(
+    footprint: EffectFootprint,
+    source_damage: &EffectRegion,
+    output_bounds: EffectRect,
+    geometry: EffectDependencyGeometry,
+) -> EffectDamagePlan {
+    let EffectDependencyGeometry {
+        capture_region,
+        influence_region: output_influence_region,
+    } = geometry;
     let output_damage_result = source_damage
         .expand_clamped_xy(
             footprint.sample_radius_x,
@@ -1013,6 +1155,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn dependency_geometry_cache_matches_uncached_plans_across_changes() {
+        let mut cache = EffectDependencyCache::default();
+        let mut hits = 0;
+        let mut comparisons = 0;
+        for frame in 0..256 {
+            let bounds =
+                EffectRect::new(0, 0, if frame < 128 { 1920 } else { 1280 }, 1080).unwrap();
+            for id in 1..=8u64 {
+                let footprint = EffectFootprint::symmetric(if frame < 192 { 12 } else { 24 });
+                let mut visible = EffectRegion::empty();
+                for row in 0..32 {
+                    visible.push(
+                        EffectRect::new(id as i32 * 70 + row % 8, 100 + row * 4, 400, 4).unwrap(),
+                    );
+                }
+                if frame % 11 == 0 {
+                    visible.push(EffectRect::new(500, 500, 40, 40).unwrap());
+                }
+                let source = EffectRegion::from_rect(
+                    EffectRect::new(frame * 3 % 1000, 100, 50, 50).unwrap(),
+                );
+                let (geometry, hit) = cache.geometry(id, footprint, &visible, bounds);
+                let cached = plan_effect_damage_with_geometry(footprint, &source, bounds, geometry);
+                assert_eq!(
+                    cached,
+                    plan_effect_damage(footprint, &visible, &source, bounds)
+                );
+                hits += usize::from(hit);
+                comparisons += 1;
+            }
+        }
+        assert_eq!(comparisons, 2048);
+        assert!(hits > 1000);
+    }
+
+    #[test]
+    fn dependency_geometry_cache_rejects_slot_collisions_and_changed_footprints() {
+        let mut cache = EffectDependencyCache::default();
+        let bounds = EffectRect::new(0, 0, 100, 100).unwrap();
+        let visible = EffectRegion::from_rect(EffectRect::new(10, 10, 20, 20).unwrap());
+        let a = EffectFootprint::symmetric(3);
+        let b = EffectFootprint::symmetric(8);
+        assert!(!cache.geometry(1, a, &visible, bounds).1);
+        assert!(cache.geometry(1, a, &visible, bounds).1);
+        assert!(!cache.geometry(1, b, &visible, bounds).1);
+        let other = (2..1000)
+            .find(|id: &u64| {
+                ((id.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize)
+                    == ((1u64.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize)
+            })
+            .unwrap();
+        assert!(!cache.geometry(other, b, &visible, bounds).1);
+        assert!(!cache.geometry(1, b, &visible, bounds).1);
     }
 
     #[test]

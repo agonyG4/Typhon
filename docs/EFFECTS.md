@@ -156,6 +156,12 @@ Complex UV extent, aperture geometry and wallpaper echo use the original
 path. Low hit rates suspend population with adaptive 4/8/16-rebuild backoff. Disable with
 `TYPHON_INCREMENTAL_DRAW_COMMANDS=0`. The perf log and performance snapshot distinguish hits, eligible misses,
 bypassed surfaces and surfaces drawn during adaptive suspension.
+Graph compilation reuses the static capture and output influence regions of
+fragmented effects (at least eight rectangles), independently of current
+source damage. A 16-slot, thread-local exact-key cache matches instance,
+footprint, output bounds and full ordered visible region; it retains no GPU
+resources or frame damage. Simple regions use the original path. Disable
+with `TYPHON_BLUR_DEPENDENCY_CACHE=0`.
 
 
 ## Shared window blur

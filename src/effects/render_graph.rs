@@ -19,7 +19,7 @@ use super::{
     EffectNodeId, EffectNodeKind, EffectOutsets, EffectProgram, EffectProgramId, EffectRect,
     EffectRegion, EffectRegionClipFallback, EffectSource, EffectValidationError,
     EffectWorkingSpace, MAX_EFFECT_PROGRAM_NODES, NoiseKind, NoiseSpec, ValidatedEffectProgram,
-    plan_effect_damage, validate_effect_program,
+    plan_cached_effect_damage, validate_effect_program,
 };
 
 pub const MAX_GRAPH_TEXTURES: usize = 4096;
@@ -3216,7 +3216,8 @@ fn compile_frame_execution_graph(
         let program = registry
             .get(instance.program)
             .ok_or(RenderGraphCompileError::MissingProgram(instance.program))?;
-        let mut effect_damage = plan_effect_damage(
+        let mut effect_damage = plan_cached_effect_damage(
+            instance.id.get(),
             program.aggregate_footprint,
             &instance.region,
             source_damage,
