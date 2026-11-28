@@ -63,6 +63,7 @@ fn published_visibility(output: u64) -> Option<bool> {
 pub(crate) struct SocketObservation {
     pub(crate) fd: std::sync::Arc<OwnedFd>,
     pub(crate) writable: bool,
+    pub(crate) sample_not_before: Option<Instant>,
 }
 
 impl SocketObservation {
@@ -99,6 +100,33 @@ pub(crate) fn socket_observation(output: u64) -> Option<SocketObservation> {
         .cloned()
 }
 
+fn retry_map() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Instant>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Instant>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+pub(crate) fn retry_deadline(output: u64) -> Option<Instant> {
+    retry_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&output)
+        .copied()
+}
+
+fn publish_retry(output: Option<u64>, deadline: Option<Instant>) {
+    if let Some(output) = output {
+        let mut map = retry_map()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(deadline) = deadline {
+            map.insert(output, deadline);
+        } else {
+            map.remove(&output);
+        }
+    }
+}
+
 pub(crate) fn event_driven_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED
@@ -117,8 +145,21 @@ pub(crate) fn frame_interval_ns() -> u64 {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(30)
             .clamp(1, 60);
-        1_000_000_000 / fps
+        1_000_000_000u64.div_ceil(fps)
     })
+}
+
+#[derive(Default)]
+struct FrameGate {
+    next: Option<Instant>,
+}
+impl FrameGate {
+    fn allows(&self, now: Instant) -> bool {
+        self.next.is_none_or(|next| now >= next)
+    }
+    fn sampled(&mut self, now: Instant, interval: Duration) {
+        self.next = Some(now + interval);
+    }
 }
 
 #[derive(Default)]
@@ -473,8 +514,11 @@ struct Session {
     connected: bool,
     deadline: Instant,
     metrics: (u32, u32),
+    refresh_millihz: u32,
+    gate: FrameGate,
     fence: NativeFenceFunctions,
     observer: Option<std::sync::Arc<OwnedFd>>,
+    published_interest: Option<(bool, Option<Instant>)>,
     output: Option<u64>,
 }
 
@@ -494,11 +538,11 @@ fn socket_path() -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn metrics(size: (u32, u32)) -> ww::waywallen_display_metrics_t {
+fn metrics(size: (u32, u32), refresh_millihz: u32) -> ww::waywallen_display_metrics_t {
     ww::waywallen_display_metrics_t {
         width: size.0,
         height: size.1,
-        refresh_mhz: 60_000,
+        refresh_mhz: refresh_millihz.max(1_000),
     }
 }
 
@@ -508,6 +552,7 @@ impl Session {
         display: egl::Display,
         size: (u32, u32),
         output: Option<u64>,
+        refresh_millihz: u32,
     ) -> Result<Self, String> {
         let path = socket_path().map_err(|e| e.to_string())?;
         let path = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
@@ -554,7 +599,7 @@ impl Session {
                     path.as_ptr(),
                     name.as_ptr(),
                     ptr::null(),
-                    &metrics(size),
+                    &metrics(size, refresh_millihz),
                 )
             }
         } else {
@@ -572,8 +617,11 @@ impl Session {
             connected: false,
             deadline: Instant::now() + Duration::from_secs(5),
             metrics: size,
+            refresh_millihz,
+            gate: FrameGate::default(),
             fence,
             observer: None,
+            published_interest: None,
             output,
         })
     }
@@ -584,6 +632,7 @@ impl Session {
         display: egl::Display,
         gl: &glow::Context,
         size: (u32, u32),
+        refresh_millihz: u32,
     ) -> bool {
         self.state.changed = false;
         // The borrowed scope only exists during synchronous callbacks. No
@@ -618,16 +667,25 @@ impl Session {
             }
         }
         if self.connected && !self.state.failed {
-            if size != self.metrics {
-                self.state.failed =
-                    unsafe { ww::waywallen_display_set_metrics(self.raw, &metrics(size)) }
-                        != ww::WAYWALLEN_OK;
+            if size != self.metrics || refresh_millihz != self.refresh_millihz {
+                self.state.failed = unsafe {
+                    ww::waywallen_display_set_metrics(self.raw, &metrics(size, refresh_millihz))
+                } != ww::WAYWALLEN_OK;
                 self.metrics = size;
+                self.refresh_millihz = refresh_millihz;
             }
             // One protocol message per dispatch. Bound the burst and
             // sample only the latest frame after dispatch.
             let started = Instant::now();
-            for _ in 0..16 {
+            // Other clients can request a draw at the monitor refresh rate.
+            // Enforce the wallpaper cap on the actual sampling path, not
+            // merely on the reactor timer. Hidden frames still get released.
+            let budget = if self.state.hidden || self.gate.allows(started) {
+                16
+            } else {
+                0
+            };
+            for _ in 0..budget {
                 let mut poll = libc::pollfd {
                     fd: unsafe { ww::waywallen_display_get_fd(self.raw) },
                     events: libc::POLLIN,
@@ -650,6 +708,10 @@ impl Session {
                 }
             }
             consume_latest(&mut self.state, &scope);
+            if self.state.changed {
+                self.gate
+                    .sampled(Instant::now(), Duration::from_nanos(frame_interval_ns()));
+            }
             if !self.state.failed && unsafe { ww::waywallen_display_wants_writable(self.raw) } {
                 let rc = unsafe { ww::waywallen_display_handle_writable(self.raw) };
                 self.state.failed |= rc < 0;
@@ -683,6 +745,11 @@ impl Session {
         }
         if let Some(fd) = self.observer.as_ref() {
             let writable = unsafe { ww::waywallen_display_wants_writable(self.raw) };
+            let interest = (writable, self.gate.next);
+            if self.published_interest == Some(interest) {
+                return;
+            }
+            self.published_interest = Some(interest);
             socket_map()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -691,6 +758,7 @@ impl Session {
                     SocketObservation {
                         fd: fd.clone(),
                         writable,
+                        sample_not_before: self.gate.next,
                     },
                 );
         }
@@ -730,6 +798,7 @@ pub(super) struct NativeWallpaper {
     retry_at: Option<Instant>,
     output: Option<u64>,
     visible: bool,
+    refresh_millihz: u32,
     visibility_check_at: Option<Instant>,
 }
 impl NativeWallpaper {
@@ -740,13 +809,15 @@ impl NativeWallpaper {
             retry_at: None,
             output: None,
             visible: true,
+            refresh_millihz: 60_000,
             visibility_check_at: None,
         }
     }
 
-    pub(super) fn set_output(&mut self, output: u64, visible: bool) {
+    pub(super) fn set_output(&mut self, output: u64, visible: bool, refresh_millihz: u32) {
         self.output = Some(output);
         self.visible = visible;
+        self.refresh_millihz = refresh_millihz;
     }
 
     pub(super) fn pump(
@@ -759,6 +830,14 @@ impl NativeWallpaper {
         if !self.enabled {
             return false;
         }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.output != self.output)
+        {
+            self.destroy(gl);
+            self.retry_at = None;
+        }
         if self.session.is_none() {
             if self.retry_at.is_some_and(|retry| retry > Instant::now()) {
                 return false;
@@ -766,11 +845,16 @@ impl NativeWallpaper {
             if !self.visible {
                 return false;
             }
-            match Session::new(egl, display, size, self.output) {
-                Ok(session) => self.session = Some(session),
+            match Session::new(egl, display, size, self.output, self.refresh_millihz) {
+                Ok(session) => {
+                    self.retry_at = None;
+                    publish_retry(self.output, None);
+                    self.session = Some(session);
+                }
                 Err(error) => {
                     eprintln!("wallpaper runtime: {error}");
                     self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                    publish_retry(self.output, self.retry_at);
                     return false;
                 }
             }
@@ -788,7 +872,7 @@ impl NativeWallpaper {
             let rc = unsafe { ww::waywallen_display_set_window_state(session.raw, flags) };
             session.state.failed |= rc != ww::WAYWALLEN_OK;
         }
-        let mut changed = session.pump(egl, display, gl, size);
+        let mut changed = session.pump(egl, display, gl, size, self.refresh_millihz);
         // Unbind without a replacement is a stop, not a valid animated frame.
         if session.state.generation == 0
             && let Some(texture) = session.state.retained.take()
@@ -803,6 +887,7 @@ impl NativeWallpaper {
             let had_texture = session.state.retained.is_some();
             self.destroy(gl);
             self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+            publish_retry(self.output, self.retry_at);
             return changed || had_texture;
         }
         changed
@@ -875,12 +960,27 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     #[test]
+    fn wallpaper_frame_gate_caps_sampling_even_for_unrelated_draws() {
+        let start = Instant::now();
+        let interval = Duration::from_nanos(33_333_334);
+        let mut gate = FrameGate::default();
+        assert!(gate.allows(start));
+        gate.sampled(start, interval);
+        assert!(!gate.allows(start + Duration::from_millis(6)));
+        assert!(!gate.allows(start + interval - Duration::from_nanos(1)));
+        assert!(gate.allows(start + interval));
+        gate.sampled(start + interval, interval);
+        assert!(!gate.allows(start + interval + Duration::from_millis(6)));
+    }
+
+    #[test]
     fn wallpaper_socket_observation_reports_data_and_hup_but_not_idle() {
         let (reader, mut writer) = UnixStream::pair().unwrap();
         let fd = std::sync::Arc::new(OwnedFd::from(reader));
         let mut watch = SocketObservation {
             fd: fd.clone(),
             writable: false,
+            sample_not_before: None,
         };
         assert!(!watch.ready());
         watch.writable = true;

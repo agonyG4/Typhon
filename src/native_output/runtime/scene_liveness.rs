@@ -50,6 +50,7 @@ impl NativeRuntime {
         if let (Some(watch), Some(next)) = (&mut self.head.wallpaper_watch, next.as_ref()) {
             if std::sync::Arc::ptr_eq(&watch.observation.fd, &next.fd) {
                 if watch.observation.writable == next.writable {
+                    watch.observation.sample_not_before = next.sample_not_before;
                     return true;
                 }
                 if self
@@ -89,6 +90,21 @@ impl NativeRuntime {
         }
     }
 
+    #[cfg(feature = "wallpaper-runtime")]
+    fn wallpaper_render_not_before_ns(&self, now_ns: u64) -> Option<u64> {
+        let deadline = self
+            .head
+            .wallpaper_watch
+            .as_ref()
+            .and_then(|watch| watch.observation.sample_not_before)
+            .or_else(|| {
+                crate::egl_renderer::wallpaper::retry_deadline(self.head.output_id.get())
+            })?;
+        let now = std::time::Instant::now();
+        (deadline > now)
+            .then(|| super::wake_plan::instant_deadline_to_monotonic_ns(deadline, now, now_ns))
+    }
+
     pub(super) fn service_wallpaper_tick(&mut self, now_ns: u64) -> bool {
         let interval = self.wallpaper_tick_interval();
         #[cfg(feature = "wallpaper-runtime")]
@@ -105,6 +121,11 @@ impl NativeRuntime {
                 .as_ref()
                 .is_some_and(|w| !w.observation.ready())
         {
+            return false;
+        }
+        #[cfg(feature = "wallpaper-runtime")]
+        if let Some(next) = self.wallpaper_render_not_before_ns(now_ns) {
+            self.head.wallpaper_next_tick_ns = Some(next);
             return false;
         }
         if self
@@ -146,6 +167,10 @@ impl NativeRuntime {
             // Edge-triggered readiness will wake the reactor for the next
             // message. No timer or repaint while the producer is idle.
             return None;
+        }
+        #[cfg(feature = "wallpaper-runtime")]
+        if let Some(next) = self.wallpaper_render_not_before_ns(now_ns) {
+            return Some(next.max(now_ns.saturating_add(1_000_000)));
         }
         let next = *self
             .head

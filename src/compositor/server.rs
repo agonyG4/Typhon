@@ -2396,7 +2396,7 @@ impl OwnCompositorServer {
     /// The Paper root for the current output; retain its geometry and its
     /// committed buffer as the fallback for the optional animated backend.
     pub fn paper_wallpaper_surface_id(&self) -> Option<u32> {
-        let output = self.native_output_id();
+        let output = self.presenting_output_id();
         self.state
             .layer_surfaces
             .iter()
@@ -2742,6 +2742,15 @@ impl OwnCompositorServer {
         let output = self.state.logical_output(output_id)?;
         let (width, height) = output.logical_size();
         Some((output.position.0, output.position.1, width, height))
+    }
+
+    pub fn logical_output_refresh_millihz(&self, output_id: OutputId) -> Option<u32> {
+        Some(
+            self.state
+                .logical_output(output_id)?
+                .refresh
+                .refresh_millihz(),
+        )
     }
 
     pub fn set_output_refresh_hz(&mut self, refresh_hz: u32) -> bool {

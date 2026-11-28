@@ -1215,11 +1215,11 @@ impl GlesSceneRenderer {
         #[cfg(feature = "wallpaper-runtime")]
         let request = {
             let mut request = request;
-            if let Some((output, paper, visible)) = request.wallpaper_output
+            if let Some((output, paper, visible, refresh_millihz)) = request.wallpaper_output
                 && request.window_preview.is_none()
                 && !self.effect_runtime.capture_in_progress
             {
-                self.wallpaper.set_output(output, visible);
+                self.wallpaper.set_output(output, visible, refresh_millihz);
                 self.resources.set_wallpaper_surface(paper);
                 let changed = self.wallpaper.pump(
                     egl,

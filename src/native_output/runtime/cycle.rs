@@ -1123,7 +1123,12 @@ impl NativeRuntime {
             cursor_temporal_work,
         ) || self.server.has_pending_resize_configure_lead()
             || cycle.wakeup.reasons.wallpaper()
-            || (cycle.wakeup.reasons.timer() && self.head.wallpaper_next_tick_ns.is_some())
+            || (cycle.wakeup.reasons.timer()
+                && (self.head.wallpaper_next_tick_ns.is_some()
+                    || self
+                        .parked_heads
+                        .iter()
+                        .any(|head| head.wallpaper_next_tick_ns.is_some())))
         {
             self.arm_runtime_deadline()?;
         }

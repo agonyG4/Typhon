@@ -251,7 +251,7 @@ pub(crate) enum CaptureCursorOverlay<'a> {
 pub struct EglSceneDrawRequest<'a> {
     pub window_preview: Option<compositor::WindowPreviewImage>,
     #[cfg(feature = "wallpaper-runtime")]
-    pub(crate) wallpaper_output: Option<(u64, Option<u32>, bool)>,
+    pub(crate) wallpaper_output: Option<(u64, Option<u32>, bool, u32)>,
     pub width: u32,
     pub height: u32,
     pub surfaces: &'a [RenderableSurface],

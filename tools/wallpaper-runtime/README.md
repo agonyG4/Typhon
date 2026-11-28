@@ -78,3 +78,9 @@ released without GPU waits or copies. The compositor-owned texture and GPU
 release fence still preserve presentation lifetime, including rebinds.
 Zero-copy sampling across compositor frames remains a separate lifetime
 optimization.
+
+The render-thread sampler enforces the FPS ceiling even on unrelated client
+repaints. Its next eligible sample and reconnect backoff are published to the
+reactor, so a pending message cannot force premature wallpaper-only rendering.
+Display registration and mode updates use the presenting output's actual
+refresh in millihertz rather than a fixed 60 Hz.
