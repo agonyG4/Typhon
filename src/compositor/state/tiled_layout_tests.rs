@@ -12,6 +12,7 @@ pub(super) fn test_renderable_surface(
         .allocate()
         .expect("test buffer identity");
     RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id,
         x: 0,
         y: 0,
@@ -1049,6 +1050,7 @@ fn active_tiled_resize_migration_commits_inside_one_outer_layout_batch() {
         .allocate()
         .expect("test buffer identity");
     state.append_renderable_surface(RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id: 330,
         x: 0,
         y: 0,

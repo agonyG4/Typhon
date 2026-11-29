@@ -412,6 +412,7 @@ fn lifecycle_marker_between_surface_anchors_stays_inside_the_composed_range() {
         )
         .expect("lifecycle identity");
     let command = |layer| EglDrawCommand {
+        surface_alpha: 1.0,
         layer,
         visual_group: None,
         bounds: EglRect::new(0.0, 0.0, 80.0, 60.0),
@@ -455,6 +456,7 @@ fn lifecycle_marker_between_surface_anchors_stays_inside_the_composed_range() {
 #[test]
 fn checkpoint_backdrop_capture_preserves_before_surface_exclusion() {
     let command = |layer| EglDrawCommand {
+        surface_alpha: 1.0,
         layer,
         visual_group: None,
         bounds: EglRect::new(0.0, 0.0, 80.0, 60.0),
@@ -505,6 +507,7 @@ fn checkpoint_backdrop_capture_preserves_before_surface_exclusion() {
 fn effect_anchor_scope_selects_exact_surface_or_complete_visual_group_range() {
     let group = oblivion_one::compositor::VisualGroupId::new(7).unwrap();
     let command = |layer| EglDrawCommand {
+        surface_alpha: 1.0,
         layer,
         visual_group: Some(group),
         bounds: EglRect::new(0.0, 0.0, 80.0, 60.0),
@@ -585,6 +588,7 @@ fn effect_anchor_scope_selects_exact_surface_or_complete_visual_group_range() {
 fn before_surface_visual_group_execution_keeps_root_and_decoration_commands() {
     let group = oblivion_one::compositor::VisualGroupId::new(8).unwrap();
     let command = |layer| EglDrawCommand {
+        surface_alpha: 1.0,
         layer,
         visual_group: Some(group),
         bounds: EglRect::new(0.0, 0.0, 80.0, 60.0),

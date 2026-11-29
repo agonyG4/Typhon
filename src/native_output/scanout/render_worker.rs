@@ -272,6 +272,7 @@ pub(crate) struct AtomicRenderWorkerCompletion {
 pub(crate) struct AtomicRenderWorkerCapture {
     pub(crate) job_id: RenderWorkerJobId,
     pub(crate) frozen_frame: FrozenNativeRenderFrame,
+    pub(crate) dmabuf: Option<crate::native_output::screen_capture::WindowCaptureDmabuf>,
     pub(crate) required_control_epoch: u64,
     pub(crate) controls_before: Vec<SequencedRenderControl>,
 }
@@ -396,7 +397,7 @@ pub(crate) enum AtomicRenderWorkerEvent {
     Captured {
         job_id: RenderWorkerJobId,
         control_epoch: u64,
-        result: io::Result<Vec<u8>>,
+        result: io::Result<crate::native_output::screen_capture::ScreenCapturePayload>,
     },
     EffectsReloaded {
         job_id: RenderWorkerJobId,
@@ -1849,7 +1850,8 @@ fn render_worker_loop(
             }
             RenderWorkerCommand::Capture(mut capture) => {
                 let captured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || -> io::Result<Vec<u8>> {
+                    || -> io::Result<crate::native_output::screen_capture::ScreenCapturePayload> {
+                        use crate::native_output::screen_capture::ScreenCapturePayload;
                         let domain = domain.as_mut().ok_or_else(|| {
                             io::Error::other("render worker received capture before initialization")
                         })?;
@@ -1867,7 +1869,13 @@ fn render_worker_loop(
                             applied_control_epoch = control.epoch;
                         }
                         control_storage.recycle(std::mem::take(&mut capture.controls_before));
-                        match domain.capture_scene(&mut capture.frozen_frame) {
+                        let result = match capture.dmabuf.as_ref() {
+                            Some(target) => domain.capture_window_dmabuf(&mut capture.frozen_frame, target)
+                                .map(|()| ScreenCapturePayload::Dmabuf),
+                            None => domain.capture_scene(&mut capture.frozen_frame)
+                                .map(ScreenCapturePayload::Rgba),
+                        };
+                        match result {
                             Ok(payload) => Ok(payload),
                             Err(error) => {
                                 // Capture may have sampled client buffers before

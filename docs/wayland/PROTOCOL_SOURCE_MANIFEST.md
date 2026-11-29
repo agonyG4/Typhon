@@ -58,6 +58,7 @@ paths; the locked crate version and XML SHA-256 identify the exact input.
 ### Stable, staging, and already-advertised extension XML
 
 - `xdg-shell`: `wayland-protocols-0.32.13/protocols/stable/xdg-shell/xdg-shell.xml`
+- `xdg-dialog`: `wayland-protocols-0.32.13/protocols/staging/xdg-dialog/xdg-dialog-v1.xml`
 - `viewporter`: `wayland-protocols-0.32.13/protocols/stable/viewporter/viewporter.xml`
 - `presentation-time`: `wayland-protocols-0.32.13/protocols/stable/presentation-time/presentation-time.xml`
 - `linux-dmabuf`: `wayland-protocols-0.32.13/protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml`
@@ -160,6 +161,8 @@ The target contract is:
 | `zwp_input_method_manager_v2` | 1 | always |
 | `zwp_virtual_keyboard_manager_v1` | 1 | always |
 | `wp_single_pixel_buffer_manager_v1` | 1 | always |
+| `wp_alpha_modifier_v1` | 1 | always |
+| `wp_color_representation_manager_v1` | 1 | always; RGB-only capability set |
 | `zxdg_exporter_v2` | 1 | always |
 | `zxdg_importer_v2` | 1 | always |
 | `zxdg_exporter_v1` | 1 | always |
@@ -179,6 +182,7 @@ The target contract is:
 | `astrea_toplevel_manager_v1` | 5 | always |
 | `ext_workspace_manager_v1` | 1 | always |
 | `xdg_wm_base` | 7 | always |
+| `xdg_wm_dialog_v1` | 1 | always |
 | `xdg_toplevel_icon_manager_v1` | 1 | always |
 | `wl_output` | 4 | always |
 | `zxdg_output_manager_v1` | 3 | always |

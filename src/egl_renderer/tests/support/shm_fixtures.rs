@@ -7,6 +7,7 @@ pub(in crate::egl_renderer::tests) fn test_shm_surface(
         .allocate()
         .expect("test buffer identity");
     RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id: 7,
         x: 0,
         y: 0,

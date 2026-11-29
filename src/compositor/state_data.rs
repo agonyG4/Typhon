@@ -8,7 +8,7 @@ use std::{
 use wayland_protocols::xdg::shell::server::{xdg_popup, xdg_surface, xdg_toplevel};
 use wayland_server::{
     Resource, WEnum,
-    backend::ClientId,
+    backend::{ClientId, ObjectId},
     protocol::{wl_buffer, wl_callback, wl_output, wl_surface},
 };
 
@@ -451,8 +451,24 @@ pub(super) struct SurfaceData {
     buffer_transform: Mutex<SurfaceBufferTransformState>,
     input_region: Mutex<SurfaceInputRegionState>,
     opaque_region: Mutex<SurfaceInputRegionState>,
+    pub(super) alpha_modifier: Mutex<SurfaceAlphaModifierState>,
+    pub(super) color_representation: std::sync::OnceLock<Mutex<super::color_representation::ColorRepresentationState>>,
+    pub(super) submitted_color_format: std::sync::atomic::AtomicU8,
     background_effect: Mutex<BackgroundEffectState>,
     background_effect_coverage: Mutex<BackgroundEffectCoverageState>,
+}
+
+#[derive(Debug)]
+pub(super) struct SurfaceAlphaModifierState {
+    pub(super) owner: Option<ObjectId>,
+    pub(super) pending: Option<u32>,
+    pub(super) committed: u32,
+}
+
+impl Default for SurfaceAlphaModifierState {
+    fn default() -> Self {
+        Self { owner: None, pending: None, committed: u32::MAX }
+    }
 }
 
 #[cfg(test)]
@@ -514,6 +530,8 @@ impl SurfaceData {
             Some(resource) => {
                 if let Some(data) = resource.data::<ShmBufferData>().cloned() {
                     Some(PendingSurfaceAttachment::Buffer(PendingSurfaceBuffer {
+                        alpha_multiplier: u32::MAX,
+                        color_conversion: None,
                         resource,
                         data: PendingBufferData::Shm(data),
                         x,
@@ -533,6 +551,8 @@ impl SurfaceData {
                 } else {
                     resource.data::<DmabufBufferData>().cloned().map(|data| {
                         PendingSurfaceAttachment::Buffer(PendingSurfaceBuffer {
+                            alpha_multiplier: u32::MAX,
+                            color_conversion: None,
                             resource,
                             data: PendingBufferData::Dmabuf(data),
                             x,
@@ -952,6 +972,17 @@ impl SurfaceData {
             .lock()
             .ok()
             .and_then(|state| state.committed.clone())
+    }
+
+    pub(super) fn take_pending_alpha_multiplier(&self) -> Option<u32> {
+        self.alpha_modifier.lock().unwrap_or_else(|e| e.into_inner()).pending.take()
+    }
+
+    pub(super) fn apply_alpha_multiplier(&self, pending: Option<u32>) -> (u32, bool) {
+        let mut state = self.alpha_modifier.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = state.committed;
+        if let Some(value) = pending { state.committed = value; }
+        (state.committed, previous != state.committed)
     }
 
     pub(super) fn take_pending_opaque_region(&self) -> Option<SurfaceInputRegion> {
@@ -1804,6 +1835,8 @@ pub(super) enum PendingSurfaceAttachment {
 
 #[derive(Debug, Clone)]
 pub(super) struct PendingSurfaceBuffer {
+    pub(super) alpha_multiplier: u32,
+    pub(super) color_conversion: Option<crate::render_backend::yuv::Yuv420Conversion>,
     pub(super) resource: wl_buffer::WlBuffer,
     pub(super) data: PendingBufferData,
     pub(super) x: i32,
@@ -1826,6 +1859,7 @@ pub(super) struct PendingSurfaceBuffer {
 
 #[derive(Debug, Clone)]
 pub(in crate::compositor) struct MaterializedSurfaceBuffer {
+    pub(super) alpha_multiplier: u32,
     pub(super) resource: wl_buffer::WlBuffer,
     pub(super) data: CommittedSurfaceBuffer,
     pub(super) x: i32,
@@ -1847,6 +1881,27 @@ pub(in crate::compositor) enum CurrentSurfaceBuffer {
 }
 
 impl CurrentSurfaceBuffer {
+    pub(super) fn set_alpha_multiplier(&mut self, factor: u32) {
+        match self {
+            Self::Unmaterialized(buffer) => buffer.alpha_multiplier = factor,
+            Self::Materialized(buffer) => buffer.alpha_multiplier = factor,
+        }
+    }
+
+    pub(super) fn color_conversion(&self) -> Option<crate::render_backend::yuv::Yuv420Conversion> {
+        match self {
+            Self::Unmaterialized(buffer) => buffer.color_conversion,
+            Self::Materialized(buffer) => buffer.data.yuv_conversion(),
+        }
+    }
+
+    pub(super) fn set_color_conversion(&mut self, conversion: Option<crate::render_backend::yuv::Yuv420Conversion>) {
+        match self {
+            Self::Unmaterialized(buffer) => buffer.color_conversion = conversion,
+            Self::Materialized(buffer) => buffer.data.set_yuv_conversion(conversion),
+        }
+    }
+
     pub(super) fn buffer_id(&self) -> BufferId {
         match self {
             Self::Unmaterialized(buffer) => buffer.data.buffer_id(),
@@ -2099,7 +2154,7 @@ impl PendingSurfaceBuffer {
         let width = self.data.width()?;
         let height = self.data.height()?;
         let size = BufferSize::new(width, height).ok_or_else(invalid_shm_buffer)?;
-        let (data, shm_release) = match &self.data {
+        let (mut data, shm_release) = match &self.data {
             PendingBufferData::Shm(shm) => {
                 let committed = materialize_shm_snapshot(shm, size, previous, damage)?;
                 (committed, Some(SafeShmRelease(self.resource.clone())))
@@ -2109,8 +2164,10 @@ impl PendingSurfaceBuffer {
                 None,
             ),
         };
+        data.set_yuv_conversion(self.color_conversion);
         Ok((
             MaterializedSurfaceBuffer {
+                alpha_multiplier: self.alpha_multiplier,
                 resource: self.resource.clone(),
                 data,
                 x: self.x,
@@ -2152,6 +2209,7 @@ impl MaterializedSurfaceBuffer {
         let buffer_size = self.data.size();
         let surface_size = self.surface_size.unwrap_or(buffer_size);
         RenderableSurface {
+            alpha_multiplier: self.alpha_multiplier,
             surface_id,
             x: self.x,
             y: self.y,

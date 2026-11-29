@@ -274,6 +274,39 @@ impl AtomicCrtcProperties {
     }
 }
 
+/// Exact kernel enum values, discovered by name rather than assuming that
+/// a driver's numeric enum values match DRM's conventional ordering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlaneColorEnums {
+    matrices: [Option<u64>; 3],
+    ranges: [Option<u64>; 2],
+}
+impl PlaneColorEnums {
+    fn discover(properties: &[DrmProperty]) -> Self {
+        fn lookup(properties: &[DrmProperty], prop: &str, name: &str) -> Option<u64> {
+            let p = properties.iter().find(|p| p.name() == prop)?;
+            p.enums
+                .iter()
+                .find(|v| v.name.eq_ignore_ascii_case(name))
+                .map(|v| v.value)
+        }
+        Self {
+            matrices: [
+                "ITU-R BT.601 YCbCr",
+                "ITU-R BT.709 YCbCr",
+                "ITU-R BT.2020 YCbCr",
+            ]
+            .map(|n| lookup(properties, "COLOR_ENCODING", n)),
+            ranges: ["YCbCr limited range", "YCbCr full range"]
+                .map(|n| lookup(properties, "COLOR_RANGE", n)),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PlaneYuvColorAssignment {
+    pub encoding: (PlanePropertyId, u64),
+    pub range: (PlanePropertyId, u64),
+}
 #[derive(Debug, Clone)]
 pub struct AtomicPlaneProperties {
     pub fb_id: PlanePropertyId,
@@ -296,10 +329,37 @@ pub struct AtomicPlaneProperties {
     pub pixel_blend_mode: Option<PlanePropertyId>,
     pub color_encoding: Option<PlanePropertyId>,
     pub color_range: Option<PlanePropertyId>,
+    pub color_enums: PlaneColorEnums,
     pub zpos: Option<PlanePropertyId>,
 }
 
 impl AtomicPlaneProperties {
+    /// Only the matrix and range are represented by these legacy KMS
+    /// properties. The caller must independently prove format/modifier,
+    /// chroma siting, geometry, color pipeline, and TEST_ONLY validity.
+    pub fn yuv_color_assignment(
+        &self,
+        conversion: crate::render_backend::yuv::Yuv420Conversion,
+    ) -> Option<PlaneYuvColorAssignment> {
+        use crate::render_backend::egl_gles::{EglYuvMatrix, EglYuvRange};
+        let matrix = match conversion.matrix {
+            EglYuvMatrix::Bt601 => 0,
+            EglYuvMatrix::Bt709 => 1,
+            EglYuvMatrix::Bt2020 => 2,
+        };
+        let range = match conversion.range {
+            EglYuvRange::Limited => 0,
+            EglYuvRange::Full => 1,
+        };
+        Some(PlaneYuvColorAssignment {
+            encoding: (self.color_encoding?, self.color_enums.matrices[matrix]?),
+            range: (self.color_range?, self.color_enums.ranges[range]?),
+        })
+    }
+    pub fn rgb_full_range_assignment(&self) -> Option<(PlanePropertyId, u64)> {
+        Some((self.color_range?, self.color_enums.ranges[1]?))
+    }
+
     pub fn discover(properties: &[DrmProperty]) -> Result<Self, AtomicKmsError> {
         Self::discover_for_role(properties, AtomicPlaneRole::Primary)
     }
@@ -343,6 +403,7 @@ impl AtomicPlaneProperties {
             pixel_blend_mode: set.optional("pixel blend mode").map(PlanePropertyId),
             color_encoding: set.optional("COLOR_ENCODING").map(PlanePropertyId),
             color_range: set.optional("COLOR_RANGE").map(PlanePropertyId),
+            color_enums: PlaneColorEnums::discover(properties),
             zpos: set.optional("zpos").map(PlanePropertyId),
         })
     }

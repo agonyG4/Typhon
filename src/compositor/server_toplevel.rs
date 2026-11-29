@@ -14,16 +14,25 @@ impl CompositorState {
         if !self.astrea_toplevel_publisher.should_reconcile() {
             return self.astrea_toplevel_publisher.clean_summary();
         }
-        self.sync_wlr_foreign_toplevels(display);
-        self.sync_ext_foreign_toplevels(display);
         let needs_full = self.astrea_toplevel_publisher.needs_full_reconciliation();
+        let needs_foreign = !self.wlr_toplevel_managers.is_empty()
+            || !self.ext_toplevel_lists.is_empty()
+            || self.has_ext_toplevel_capture_sessions();
+        // All three consumers observe the same bounded snapshot. Avoid a
+        // full collection when only the incremental Astrea path needs work.
+        let shared_collection = (needs_full || needs_foreign)
+            .then(|| self.collect_astrea_toplevels());
+        if let Some(Ok(collection)) = &shared_collection {
+            self.sync_wlr_foreign_toplevels(display, &collection.snapshots);
+            self.sync_ext_foreign_toplevels(display, &collection.snapshots);
+        }
         let dirty_ids = self.astrea_toplevel_publisher.dirty_window_ids();
         let dirty_snapshots = dirty_ids
             .into_iter()
             .map(|window_id| (window_id, self.astrea_toplevel_snapshot(window_id)))
             .collect();
         let collection = if needs_full {
-            match self.collect_astrea_toplevels() {
+            match shared_collection.expect("full reconciliation requires a collection") {
                 Ok(collection) => Some(collection),
                 Err(()) => {
                     if self.astrea_toplevel_publisher.has_active_transaction() {

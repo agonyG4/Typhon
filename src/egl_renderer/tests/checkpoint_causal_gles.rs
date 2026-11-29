@@ -1750,6 +1750,7 @@ fn moving_lifecycle_marker_stops_checkpoint_prefix_reuse_above_it() {
     );
     let marker_index = commands.len();
     commands.push(EglDrawCommand {
+        surface_alpha: 1.0,
         layer: EglDrawLayer::LifecycleOverlay(identity),
         visual_group: None,
         bounds: EglRect::new(4.0, 4.0, 12.0, 12.0),

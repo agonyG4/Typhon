@@ -1759,6 +1759,8 @@ pub(crate) fn apply_native_input_effect(
                     .map(|(x, y)| CompositorOutputPosition { x, y }),
                 relative: effect.relative_motion.map(Into::into),
             });
+        // An SSD drag can cross its threshold during this ordinary motion sample.
+        application.redraw_requested |= context.server.window_interaction_active();
     }
     for event in effect.pointer_buttons {
         if context.server.workspace_overview_owns_input() {
@@ -1799,10 +1801,14 @@ pub(crate) fn apply_native_input_effect(
                     NativePointerButtonDelivery::Compositor
                 }
             };
-            debug_assert_eq!(
-                event.delivery, expected_event_delivery,
-                "pointer sequence delivery disagrees with its active window interaction"
-            );
+            // SSD presses arrive through the client-bound input route, but
+            // the decoration consumes the entire sequence before client delivery.
+            if !active.is_some_and(|snapshot| snapshot.decoration_owned) {
+                debug_assert_eq!(
+                    event.delivery, expected_event_delivery,
+                    "pointer sequence delivery disagrees with its active window interaction"
+                );
+            }
         }
         input_trace_log(|| {
             format!(
@@ -1846,7 +1852,10 @@ pub(crate) fn apply_native_input_effect(
             continue;
         }
         if compositor_release_consumed {
-            debug_assert_eq!(event.delivery, NativePointerButtonDelivery::Compositor);
+            debug_assert!(
+                event.delivery == NativePointerButtonDelivery::Compositor
+                    || active.is_some_and(|snapshot| snapshot.decoration_owned)
+            );
             context.resize_perf.observe_action(
                 NativeWindowAction::EndInteraction,
                 true,

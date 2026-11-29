@@ -606,6 +606,24 @@ impl CompositorState {
             .effective_xdg_window_geometry(root_surface_id)
             .map(|geometry| geometry.geometry);
         let authoritative = self.surface_placement(root_surface_id);
+        // Animation handoff may retain a placement-only visual. Its geometry
+        // must follow committed XDG state whenever no preview or mode transition
+        // owns it; otherwise client-led resize leaves SSD and hit testing stale.
+        // Retain the entry used by interactive moves, but synchronize placement
+        // as well (e.g. a left-edge resize anchors the right edge).
+        if self.xdg_surface_lifecycles.contains_key(&root_surface_id)
+            && !self.active_toplevel_resizes.contains_key(&root_surface_id)
+            && !self.pending_normal_restores.contains_key(&root_surface_id)
+            && let Some(geometry) = geometry
+            && let Some(visual) = self.toplevel_visual_geometries.get_mut(&root_surface_id)
+            && visual.active_resize.is_none()
+            && !visual.mode_transition
+            && visual.xdg_mode_transition_fence.is_none()
+        {
+            visual.placement = authoritative;
+            visual.width = geometry.width as u32;
+            visual.height = geometry.height as u32;
+        }
         let visual = self
             .toplevel_visual_geometries
             .get(&root_surface_id)

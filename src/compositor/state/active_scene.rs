@@ -1703,6 +1703,7 @@ fn effect_scene_surface_geometry_changed(
         || previous.viewport_destination != updated.viewport_destination
         || previous.buffer_scale != updated.buffer_scale
         || previous.buffer_transform != updated.buffer_transform
+        || previous.alpha_multiplier != updated.alpha_multiplier
         || previous.opaque_region() != updated.opaque_region()
         || previous.buffer.alpha_capability() != updated.buffer.alpha_capability()
 }

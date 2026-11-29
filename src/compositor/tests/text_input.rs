@@ -393,8 +393,8 @@ fn keyboard_grab_takes_keys_only_while_a_text_input_is_active() {
     let virtual_keyboard = im
         .virtual_keyboards
         .create_virtual_keyboard(&im.seat, &qh, ());
-    let keymap = File::open("/dev/null").unwrap();
-    virtual_keyboard.keymap(1, keymap.as_fd(), 0);
+    let (keymap, size, _, _) = test_virtual_keymap("us");
+    virtual_keyboard.keymap(1, keymap.as_fd(), size);
     virtual_keyboard.key(0, 32, 1);
     virtual_keyboard.key(0, 32, 0);
     im.peer.sync();
@@ -420,6 +420,81 @@ fn keyboard_grab_takes_keys_only_while_a_text_input_is_active() {
 
     let server = stop_controllable_test_server(commands, server_thread);
     assert_eq!(server.state.compliance_metrics.protocol_errors_total, 0);
+}
+
+fn test_virtual_keymap(layout: &str) -> (File, u32, Vec<u8>, u32) {
+    use xkbcommon::xkb;
+    let context = xkb::Context::new(xkb::CONTEXT_NO_ENVIRONMENT_NAMES);
+    let keymap = xkb::Keymap::new_from_names(
+        &context,
+        "",
+        "",
+        layout,
+        "",
+        None,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .unwrap();
+    let text = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+    let shift = 1u32 << keymap.mod_get_index("Shift");
+    let (file, size) = super::super::keyboard::virtual_keymap_file(&text).unwrap();
+    let mut bytes = text.into_bytes();
+    bytes.push(0);
+    (file, size, bytes, shift)
+}
+
+#[test]
+fn virtual_keyboard_uses_own_map_modifiers_and_restores_physical_state() {
+    let (commands, server_thread, socket_path) = spawn_server();
+    let mut field = TextField::connect(&socket_path, &commands);
+    let physical = field.peer.state.keyboard_keymap_bytes.clone();
+    let mut im = InputMethod::connect(&socket_path);
+    let qh = im.peer.queue.handle();
+    let vk = im
+        .virtual_keyboards
+        .create_virtual_keyboard(&im.seat, &qh, ());
+    let (keymap, size, expected, shift) = test_virtual_keymap("us");
+    vk.keymap(1, keymap.as_fd(), size);
+    vk.modifiers(shift, 0, 0, 0);
+    vk.key(20, 30, 1);
+    im.peer.sync();
+    field.peer.sync();
+    assert_eq!(field.peer.state.keyboard_keymap_bytes, expected);
+    assert_eq!(
+        field.peer.state.keyboard_mods_depressed.last(),
+        Some(&shift)
+    );
+    assert_eq!(field.peer.state.keyboard_keys, vec![30]);
+
+    // Destruction releases a held virtual key and restores the seat map.
+    vk.destroy();
+    im.peer.sync();
+    field.peer.sync();
+    assert_eq!(field.peer.state.keyboard_keymap_bytes, physical);
+    assert_eq!(field.peer.state.keyboard_mods_depressed.last(), Some(&0));
+    assert_eq!(field.peer.state.keyboard_keys, vec![30, 30]);
+
+    key(&commands, 31, true);
+    key(&commands, 31, false);
+    field.peer.sync();
+    assert_eq!(field.peer.state.keyboard_keys, vec![30, 30, 31, 31]);
+    let server = stop_controllable_test_server(commands, server_thread);
+    assert_eq!(server.state.compliance_metrics.protocol_errors_total, 0);
+}
+
+#[test]
+fn virtual_keyboard_rejects_empty_keymap() {
+    let (commands, server_thread, socket_path) = spawn_server();
+    let mut im = InputMethod::connect(&socket_path);
+    let qh = im.peer.queue.handle();
+    let vk = im
+        .virtual_keyboards
+        .create_virtual_keyboard(&im.seat, &qh, ());
+    let file = File::open("/dev/null").unwrap();
+    vk.keymap(1, file.as_fd(), 0);
+    im.peer.connection.flush().unwrap();
+    assert!(im.peer.queue.roundtrip(&mut im.peer.state).is_err());
+    let _ = stop_controllable_test_server(commands, server_thread);
 }
 
 #[test]

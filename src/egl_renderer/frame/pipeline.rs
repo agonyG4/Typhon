@@ -64,6 +64,9 @@ impl<'a> FramePipeline<'a> {
         buffer_age: super::super::damage::BufferAge,
         framebuffer_origin: super::super::OutputFramebufferOrigin,
     ) -> RendererResult<super::types::EglFrameOutcome> {
+        #[cfg(feature = "vulkan-yuv")]
+        self.resources
+            .begin_external_yuv_frame(self.gl, egl, egl_display);
         self.effects.effect_resources.begin_checkpoint_frame();
 
         self.scene.current_scene_damage = None;
@@ -105,7 +108,13 @@ impl<'a> FramePipeline<'a> {
 
         self.plan_effect_demand(&request, &mut planned);
         let consumers = self.plan_consumers(&request, &mut planned);
-        self.realize_consumers(egl, egl_display, &request, &planned, &consumers)?;
+        let realization = self.realize_consumers(egl, egl_display, &request, &planned, &consumers);
+        if realization.is_err() {
+            #[cfg(feature = "vulkan-yuv")]
+            self.resources
+                .finish_external_yuv_frame(self.gl, egl, egl_display);
+        }
+        realization?;
         let timing_slot = if request.frame_id.is_some()
             && !self.effects.capture_in_progress
             && request.window_preview.is_none()
@@ -122,6 +131,9 @@ impl<'a> FramePipeline<'a> {
         };
         let draws_before = self.scene.frame_stats.draw_calls;
         let draw_result = self.execute_frame(&request, &planned, framebuffer_origin);
+        #[cfg(feature = "vulkan-yuv")]
+        self.resources
+            .finish_external_yuv_frame(self.gl, egl, egl_display);
         if timing_slot.is_some() {
             let sample = super::super::repaint_feedback::RepaintGpuSample {
                 key: feedback_key,

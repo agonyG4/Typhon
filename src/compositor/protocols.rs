@@ -1,4 +1,5 @@
 mod activation;
+mod alpha_modifier;
 mod advanced;
 mod background_effect;
 mod background_effect_coverage;
@@ -29,5 +30,6 @@ pub(crate) mod versions;
 mod viewport;
 mod workspace;
 mod xdg;
+mod xdg_dialog;
 mod xdg_output;
 mod xwayland;

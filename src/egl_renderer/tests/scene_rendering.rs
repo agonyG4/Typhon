@@ -203,6 +203,7 @@ mod checkpoint_causal_snapshot_tests {
                 },
             ]);
             commands.push(EglDrawCommand {
+                surface_alpha: 1.0,
                 layer: EglDrawLayer::Surface(index + 1),
                 visual_group: Some(VisualGroupId::new(index + 1).unwrap()),
                 bounds: EglRect::new(index as f32, 0.0, 1.0, 1.0),
@@ -2110,12 +2111,26 @@ fn wallpaper_echo_draws_a_second_copy_one_cell_away() {
 
 #[test]
 fn window_preview_renders_selected_pixels_without_the_occluding_window() {
+    assert_window_preview_alpha(u32::MAX, [255, 0, 0, 255]);
+}
+
+#[test]
+fn alpha_modifier_window_preview_preserves_premultiplied_pixels() {
+    assert_window_preview_alpha(u32::MAX / 2, [128, 0, 0, 128]);
+    assert_window_preview_alpha(0, [0, 0, 0, 0]);
+}
+
+fn assert_window_preview_alpha(alpha_multiplier: u32, expected: [u8; 4]) {
     let mut harness = GlesEffectTestHarness::new(32, 32);
     let mut buffer_ids = BufferIdAllocator::default();
-    let selected = lifecycle_test_surface(9201, 100, 80, 18, 12, 0xffff_0000, &mut buffer_ids);
+    let mut selected = lifecycle_test_surface(9201, 100, 80, 18, 12, 0xffff_0000, &mut buffer_ids);
+    selected.alpha_multiplier = alpha_multiplier;
     let occluder = lifecycle_test_surface(9202, 100, 80, 18, 12, 0xff00_00ff, &mut buffer_ids);
     let window_id = oblivion_one::compositor::WindowId::from_raw(9201).unwrap();
-    let socket_name = format!("typhon-window-preview-pixels-{}", std::process::id());
+    let socket_name = format!(
+        "typhon-window-preview-pixels-{}-{alpha_multiplier}",
+        std::process::id()
+    );
     let mut server =
         oblivion_one::compositor::OwnCompositorServer::bind_cpu_composition(&socket_name).unwrap();
     server.install_native_frame_test_scene(vec![selected, occluder], &[(9201, window_id)], None);
@@ -2147,8 +2162,51 @@ fn window_preview_renders_selected_pixels_without_the_occluding_window() {
     for y in 0..6 {
         for x in 0..9 {
             let start = (y * 9 + x) * 4;
-            assert_eq!(&pixels[start..start + 4], &[255, 0, 0, 255]);
+            assert_eq!(&pixels[start..start + 4], &expected);
         }
+    }
+
+    // Exercise the GPU destination path with a regular framebuffer, then
+    // read only in the test to compare the result against SHM capture.
+    let texture = create_effect_test_texture(&harness.gl, 9, 6, &[0; 9 * 6 * 4]);
+    let target = unsafe { harness.gl.create_framebuffer().unwrap() };
+    unsafe {
+        harness.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target));
+        harness.gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(texture),
+            0,
+        );
+        assert_eq!(
+            harness.gl.check_framebuffer_status(glow::FRAMEBUFFER),
+            glow::FRAMEBUFFER_COMPLETE
+        );
+        harness.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+    }
+    let request = frame_renderer.egl_scene_draw_request(
+        32,
+        32,
+        &scene,
+        &server,
+        &input,
+        crate::native_output::NativeCursorRenderMode::Hardware,
+        Some(OutputDamage::Full),
+    );
+    harness
+        .renderer
+        .capture_window_to_framebuffer(&harness.egl, harness.display, request, target)
+        .unwrap();
+    unsafe {
+        harness.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target));
+    }
+    let gpu_pixels = read_effect_test_pixels(&harness.gl, 9, 6);
+    assert_eq!(gpu_pixels, pixels);
+    unsafe {
+        harness.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        harness.gl.delete_framebuffer(target);
+        harness.gl.delete_texture(texture);
     }
 }
 
@@ -2474,13 +2532,24 @@ fn native_wallpaper_texture_is_composed_as_output_background() {
     use crate::egl_renderer::wallpaper_color::{Active, Adjustment};
     harness.renderer.scene_state.wallpaper_color = Some(Active {
         layer: EglDrawLayer::Solid(compositor::ServerFrameColor::OutputBackground),
-        value: Adjustment { saturation: 0, ..Default::default() },
+        value: Adjustment {
+            saturation: 0,
+            ..Default::default()
+        },
     });
-    harness.renderer.effect_execution_context().draw_scene_region_plan().expect("color-adjusted wallpaper draws");
+    harness
+        .renderer
+        .effect_execution_context()
+        .draw_scene_region_plan()
+        .expect("color-adjusted wallpaper draws");
     let pixels = read_effect_test_pixels(&harness.gl, 4, 4);
     assert_effect_test_pixel(&pixels, 4, 1, 1, [85, 85, 85, 255]);
     harness.renderer.scene_state.wallpaper_color = None;
-    harness.renderer.effect_execution_context().draw_scene_region_plan().expect("neutral wallpaper draws");
+    harness
+        .renderer
+        .effect_execution_context()
+        .draw_scene_region_plan()
+        .expect("neutral wallpaper draws");
     let pixels = read_effect_test_pixels(&harness.gl, 4, 4);
     assert_effect_test_pixel(&pixels, 4, 1, 1, [41, 92, 143, 255]);
     harness.renderer.resources.set_wallpaper_texture(None);
@@ -2551,4 +2620,174 @@ fn native_wallpaper_live_dma_buf_composition() {
         "wallpaper produced non-black pixels"
     );
     eprintln!("wallpaper live composition: {frames} frames");
+}
+
+#[cfg(feature = "vulkan-yuv-qualification")]
+#[test]
+#[ignore = "real NVIDIA DMA-BUF external texture qualification"]
+fn external_yuv_mixed_rgb_scene_region_and_legacy_preserve_pixels() {
+    use oblivion_one::render_backend::{
+        buffer::CommittedSurfaceBuffer,
+        vulkan_yuv::{VulkanYuvBackend, qualification},
+        yuv::{Chroma420Location, Yuv420Conversion, Yuv420Format},
+    };
+    use std::os::unix::fs::MetadataExt;
+    let mut h = GlesEffectTestHarness::new(128, 64);
+    h.install_texture_backed_output();
+    let node = std::fs::metadata("/dev/dri/renderD128").unwrap().rdev();
+    let producer =
+        VulkanYuvBackend::new(libc::major(node).into(), libc::minor(node).into()).unwrap();
+    let source = qualification::exported_source_sized(
+        &producer,
+        Yuv420Format::Nv12,
+        0,
+        oblivion_one::render_backend::buffer::BufferSize::new(64, 64).unwrap(),
+        [126, 128, 128],
+    )
+    .unwrap();
+    let mut ids = BufferIdAllocator::default();
+    let mut yuv = lifecycle_test_surface_fixture(9910, 0, 0, 64, 64, 0xff000000, &mut ids);
+    yuv.buffer = CommittedSurfaceBuffer::dmabuf_handle(ids.allocate().unwrap(), source);
+    let conversion = Yuv420Conversion {
+        chroma_location: Chroma420Location::Type1,
+        ..Yuv420Conversion::default_for(Yuv420Format::Nv12)
+    };
+    yuv.buffer.set_yuv_conversion(Some(conversion));
+    let rgb = rgba_to_pixel([0, 0, 255, 255]);
+    let red = rgba_to_pixel([255, 0, 0, 255]);
+    let blue_tex = create_effect_test_texture(&h.gl, 1, 1, &[0, 0, 255, 255]);
+    let red_tex = create_effect_test_texture(&h.gl, 1, 1, &[255, 0, 0, 255]);
+    h.renderer
+        .resources
+        .test_install_decoration_texture(EglDrawLayer::SolidRgba(rgb), blue_tex);
+    h.renderer
+        .resources
+        .test_install_decoration_texture(EglDrawLayer::SolidRgba(red), red_tex);
+    let scene = &mut h.renderer.scene_state;
+    scene.vertices.clear();
+    scene.commands.clear();
+    for (layer, x, width) in [
+        (EglDrawLayer::SolidRgba(red), 0.0, 32.0),
+        (EglDrawLayer::Surface(9910), 32.0, 64.0),
+        (EglDrawLayer::SolidRgba(rgb), 96.0, 32.0),
+    ] {
+        push_draw_command(
+            &mut scene.vertices,
+            &mut scene.commands,
+            layer,
+            EglRect::new(x, 0.0, width, 64.0),
+            128,
+            64,
+            OutputFramebufferOrigin::BottomLeft,
+        );
+    }
+    scene.presentation_opacities = vec![1.0; 3];
+    scene
+        .scene_region_plan
+        .build(&scene.commands, &[OutputRect::new(0, 0, 128, 64)]);
+    scene.scene_geometry_dirty = true;
+    let mut reference = None;
+    for region in [false, true] {
+        assert!(
+            h.renderer
+                .resources
+                .test_prepare_external_yuv(&h.gl, &h.egl, h.display, &yuv)
+                .unwrap(),
+            "qualified external texture must be selected"
+        );
+        h.renderer.establish_ordinary_scene_state();
+        unsafe {
+            h.gl.disable(glow::SCISSOR_TEST);
+            h.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            h.gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        if region {
+            h.renderer
+                .effect_execution_context()
+                .draw_scene_region_plan()
+                .unwrap();
+        } else {
+            h.renderer.draw_command_batch(true, None).unwrap();
+        }
+        h.renderer
+            .resources
+            .finish_external_yuv_frame(&h.gl, &h.egl, h.display);
+        assert!(
+            h.renderer
+                .resources
+                .texture_view()
+                .external_yuv_for_surface(9910)
+                .is_none()
+        );
+        let pixels = read_effect_test_pixels(&h.gl, 128, 64);
+        assert_effect_test_pixel(&pixels, 128, 10, 32, [255, 0, 0, 255]);
+        assert_effect_test_pixel(&pixels, 128, 110, 32, [0, 0, 255, 255]);
+        let middle = &pixels[(32 * 128 + 64) * 4..][..4];
+        assert!(
+            middle[..3].iter().all(|p| p.abs_diff(128) <= 2) && middle[3] == 255,
+            "{middle:?}"
+        );
+        assert_eq!(unsafe { h.gl.get_error() }, glow::NO_ERROR);
+        if let Some(reference) = reference.as_ref() {
+            assert_eq!(reference, &pixels);
+        } else {
+            reference = Some(pixels);
+        }
+    }
+
+    let first = yuv.clone();
+    let source2 = qualification::exported_source_sized(
+        &producer,
+        Yuv420Format::Nv12,
+        0,
+        oblivion_one::render_backend::buffer::BufferSize::new(64, 64).unwrap(),
+        [81, 128, 128],
+    )
+    .unwrap();
+    yuv.buffer = CommittedSurfaceBuffer::dmabuf_handle(ids.allocate().unwrap(), source2);
+    yuv.buffer.set_yuv_conversion(Some(conversion));
+    let mut first_texture = None;
+    let mut second_texture = None;
+    for source in [&first, &yuv, &first, &yuv] {
+        assert!(
+            h.renderer
+                .resources
+                .test_prepare_external_yuv(&h.gl, &h.egl, h.display, source)
+                .unwrap()
+        );
+        let tex = h
+            .renderer
+            .resources
+            .texture_view()
+            .external_yuv_for_surface(9910)
+            .unwrap()
+            .texture;
+        let slot = if source.buffer_id() == first.buffer_id() {
+            &mut first_texture
+        } else {
+            &mut second_texture
+        };
+        if let Some(previous) = slot {
+            assert_eq!(
+                *previous, tex,
+                "rotating DMA-BUF should reuse cached import"
+            );
+        } else {
+            *slot = Some(tex);
+        }
+        h.renderer
+            .resources
+            .finish_external_yuv_frame(&h.gl, &h.egl, h.display);
+    }
+    assert_ne!(first_texture, second_texture);
+    yuv.buffer.set_yuv_conversion(Some(Yuv420Conversion {
+        range: oblivion_one::render_backend::egl_gles::EglYuvRange::Full,
+        ..conversion
+    }));
+    assert!(
+        !h.renderer
+            .resources
+            .test_prepare_external_yuv(&h.gl, &h.egl, h.display, &yuv)
+            .unwrap()
+    );
 }

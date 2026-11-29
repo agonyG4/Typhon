@@ -861,6 +861,24 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn send_pointer_button(&mut self, button: u32, pressed: bool) {
+        if !pressed
+            && self
+                .pending_titlebar_move
+                .is_some_and(|begin| begin.trigger_button == Some(button))
+        {
+            self.handle_decoration_button_with_hit(None, button, false);
+            return;
+        }
+        if !pressed
+            && self
+                .window_interaction_debug_snapshot()
+                .is_some_and(|interaction| {
+                    interaction.decoration_owned && interaction.trigger_button == Some(button)
+                })
+        {
+            self.end_window_interaction_for_button(button);
+            return;
+        }
         if self.workspace_overview_button(button, pressed) {
             return;
         }

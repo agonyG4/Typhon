@@ -8,8 +8,8 @@
 //! previous copy.
 //!
 //! Toplevel sources (ext-foreign-toplevel-list handles) are rendered alone
-//! through the window-preview path and accept wl_shm buffers only; their
-//! constraints follow the window size.
+//! through the window-preview path. Atomic GLES supports DMA-BUF destinations;
+//! other backends retain the SHM path. Constraints follow the window size.
 //!
 //! Cursor sessions report enter/leave/position/hotspot; their image capture
 //! session is stopped at once because cursor images are not exported.
@@ -29,7 +29,7 @@ use wayland_server::{
     protocol::{wl_buffer, wl_shm},
 };
 
-use super::screencopy::{ScreencopyFrame, ScreencopySource, capture_target_for_buffer};
+use super::screencopy::{ScreencopyFrame, ScreencopySource, ScreencopyTarget, capture_target_for_buffer};
 use super::window_preview::MAX_WINDOW_PREVIEW_EDGE;
 use super::*;
 
@@ -42,7 +42,7 @@ const FRACTIONAL_SCALE_DENOMINATOR: f64 = 120.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ImageCaptureSourceData {
     Output(Option<OutputId>),
-    /// Rendered alone through the window-preview path; wl_shm only.
+    /// Rendered alone through the window-preview path.
     Toplevel(Option<WindowId>),
 }
 
@@ -167,7 +167,6 @@ impl CompositorState {
             }
         };
         let device = self.dmabuf_main_device;
-        let formats = self.gpu_protocol_capabilities.dmabuf_formats().to_vec();
         let Some(session) = self.image_copy_capture.sessions.get_mut(session_id) else {
             return;
         };
@@ -179,8 +178,11 @@ impl CompositorState {
         resource.buffer_size(size.0, size.1);
         resource.shm_format(wl_shm::Format::Xrgb8888);
         resource.shm_format(wl_shm::Format::Argb8888);
-        // Toplevel captures are re-rendered on the CPU-readback path only.
-        if device != 0 && matches!(target, ImageCaptureSourceData::Output(_)) {
+        let formats = match target {
+            ImageCaptureSourceData::Output(_) => self.gpu_protocol_capabilities.dmabuf_formats(),
+            ImageCaptureSourceData::Toplevel(_) => &self.window_capture_dmabuf_formats,
+        };
+        if device != 0 && !formats.is_empty() {
             resource.dmabuf_device(device.to_ne_bytes().to_vec());
             for fourcc in [DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888] {
                 let modifiers: Vec<u8> = formats
@@ -194,6 +196,12 @@ impl CompositorState {
             }
         }
         resource.done();
+    }
+
+    pub(super) fn ext_capture_frame_is_current(&self, session_id: &ObjectId, frame_id: &ObjectId) -> bool {
+        self.image_copy_capture.sessions.get(session_id).is_some_and(|session| {
+            !session.stopped && session.resource.is_alive() && session.frame.as_ref() == Some(frame_id)
+        })
     }
 
     pub(in crate::compositor) fn has_ext_toplevel_capture_sessions(&self) -> bool {
@@ -387,7 +395,21 @@ impl CompositorState {
             }
         };
         let target_buffer = capture_target_for_buffer(&buffer, size.0, size.1)
-            .filter(|target| toplevel.is_none() || !target.is_dmabuf());
+            .filter(|target| {
+                if toplevel.is_none() {
+                    return true;
+                }
+                match target {
+                    ScreencopyTarget::Shm(_) => true,
+                    ScreencopyTarget::Dmabuf { handle, .. } => {
+                        self.dmabuf_main_device != 0 && handle.planes().iter().all(|plane| {
+                            self.window_capture_dmabuf_formats.contains(
+                                &super::gpu_protocol_capabilities::GpuFormat::new(
+                                    handle.format().as_fourcc(), plane.descriptor().modifier.0))
+                        })
+                    }
+                }
+            });
         let Some(target_buffer) = target_buffer else {
             frame.failed(ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints);
             return;

@@ -20,6 +20,7 @@ struct PublishedToplevel {
     title: String,
     app_id: String,
     states: AstreaToplevelStates,
+    parent: Option<WindowId>,
 }
 
 impl PublishedToplevel {
@@ -28,6 +29,7 @@ impl PublishedToplevel {
             title: snapshot.title.clone(),
             app_id: snapshot.app_id.clone(),
             states: snapshot.states,
+            parent: None,
         }
     }
 }
@@ -50,7 +52,7 @@ pub struct WlrToplevelHandleData {
     window_id: WindowId,
 }
 
-fn wire_states(states: AstreaToplevelStates) -> Vec<u8> {
+fn wire_states(states: AstreaToplevelStates, version: u32) -> Vec<u8> {
     use zwlr_foreign_toplevel_handle_v1::State;
     [
         (AstreaToplevelStates::MAXIMIZED, State::Maximized),
@@ -59,7 +61,9 @@ fn wire_states(states: AstreaToplevelStates) -> Vec<u8> {
         (AstreaToplevelStates::FULLSCREEN, State::Fullscreen),
     ]
     .into_iter()
-    .filter(|(flag, _)| states.contains(*flag))
+    .filter(|(flag, _)| {
+        states.contains(*flag) && (*flag != AstreaToplevelStates::FULLSCREEN || version >= 2)
+    })
     .flat_map(|(_, state)| (state as u32).to_ne_bytes())
     .collect()
 }
@@ -76,12 +80,9 @@ fn send_published(
         handle.app_id(next.app_id.clone());
     }
     if previous.is_none_or(|previous| previous.states != next.states) {
-        handle.state(wire_states(next.states));
+        handle.state(wire_states(next.states, handle.version()));
     }
-    if previous.is_none() && handle.version() >= HANDLE_PARENT_SINCE {
-        handle.parent(None);
-    }
-    handle.done();
+
 }
 
 impl GlobalDispatch<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, ()>
@@ -145,8 +146,8 @@ impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, WlrT
 {
     fn request(
         state: &mut Self,
-        _client: &Client,
-        _resource: &zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
+        client: &Client,
+        resource: &zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
         request: zwlr_foreign_toplevel_handle_v1::Request,
         data: &WlrToplevelHandleData,
         _handle: &DisplayHandle,
@@ -178,14 +179,76 @@ impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, WlrT
             Request::UnsetMaximized if maximized() => {
                 state.toggle_maximize_desktop_window(window_id);
             }
-            // Fullscreen and minimize-rectangle hints are optional for
-            // foreign clients; Typhon keeps those under its own policy.
+            Request::SetFullscreen { .. } => {
+                state.set_foreign_toplevel_fullscreen(window_id, true);
+            }
+            Request::UnsetFullscreen => {
+                state.set_foreign_toplevel_fullscreen(window_id, false);
+            }
+            Request::SetRectangle { surface, x, y, width, height } => {
+                if width < 0 || height < 0 {
+                    state.post_protocol_error(client, resource,
+                        zwlr_foreign_toplevel_handle_v1::Error::InvalidRectangle,
+                        "negative toplevel rectangle dimensions");
+                    return;
+                }
+                if width == 0 && height == 0 {
+                    state.clear_wlr_minimize_hint(window_id, &resource.id());
+                } else if width > 0 && height > 0
+                    && width as u32 <= super::toplevel_publication::MAX_MINIMIZE_ANCHOR_DIMENSION
+                    && height as u32 <= super::toplevel_publication::MAX_MINIMIZE_ANCHOR_DIMENSION
+                    && state.window(window_id).is_some()
+                {
+                    state.wlr_minimize_hints.insert(window_id, WlrMinimizeHint {
+                        owner: resource.id(), surface: surface.downgrade(),
+                        x, y, width, height,
+                    });
+                }
+            }
             _ => {}
         }
     }
+
+    fn destroyed(state: &mut Self, _: ClientId,
+        resource: &zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
+        data: &WlrToplevelHandleData,
+    ) {
+        state.clear_wlr_minimize_hint(data.window_id, &resource.id());
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct WlrMinimizeHint {
+    owner: ObjectId,
+    surface: wayland_server::Weak<wl_surface::WlSurface>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
 }
 
 impl CompositorState {
+    fn clear_wlr_minimize_hint(&mut self, window_id: WindowId, owner: &ObjectId) {
+        if self.wlr_minimize_hints.get(&window_id).is_some_and(|hint| &hint.owner == owner) {
+            self.wlr_minimize_hints.remove(&window_id);
+        }
+    }
+
+    pub(in crate::compositor) fn wlr_minimize_anchor(&self, window_id: WindowId)
+        -> Option<crate::presentation_animation::PresentationRect>
+    {
+        let hint = self.wlr_minimize_hints.get(&window_id)?;
+        let surface = hint.surface.upgrade().ok()?;
+        let surface_id = compositor_surface_id(&surface);
+        let index = self.active_scene_surfaces().iter().position(|s| s.surface_id == surface_id)?;
+        let (x, y) = *self.active_scene_surface_origins().get(index)?;
+        crate::presentation_animation::PresentationRect::new(
+            f64::from(x) + f64::from(hint.x),
+            f64::from(y) + f64::from(hint.y),
+            f64::from(hint.width), f64::from(hint.height),
+        )
+    }
+
     fn sync_wlr_toplevel_binding(
         &self,
         display: &DisplayHandle,
@@ -195,20 +258,29 @@ impl CompositorState {
     ) {
         binding.handles.retain(|window_id, (handle, _)| {
             let keep = snapshots.contains_key(window_id);
-            if !keep {
+            if !keep && handle.is_alive() {
                 handle.closed();
             }
             keep
         });
+        let mut changed = std::collections::BTreeSet::new();
         for (window_id, snapshot) in snapshots {
-            let next = PublishedToplevel::from_snapshot(snapshot);
             if let Some((handle, previous)) = binding.handles.get_mut(window_id) {
-                if *previous != next {
-                    send_published(handle, Some(previous), &next);
+                if previous.title != snapshot.title
+                    || previous.app_id != snapshot.app_id
+                    || previous.states != snapshot.states
+                {
+                    let mut next = PublishedToplevel::from_snapshot(snapshot);
+                    next.parent = previous.parent;
+                    if handle.is_alive() {
+                        send_published(handle, Some(previous), &next);
+                        changed.insert(*window_id);
+                    }
                     *previous = next;
                 }
                 continue;
             }
+            let next = PublishedToplevel::from_snapshot(snapshot);
             let Ok(handle) = client
                 .create_resource::<
                     zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
@@ -232,24 +304,49 @@ impl CompositorState {
             }
             send_published(&handle, None, &next);
             binding.handles.insert(*window_id, (handle, next));
+            changed.insert(*window_id);
+        }
+        // Publish relations after creating every handle: a parent can be
+        // announced after its child, and all events use this manager's objects.
+        if binding.manager.version() >= HANDLE_PARENT_SINCE {
+            for window_id in snapshots.keys() {
+                let parent = self.window(*window_id)
+                    .and_then(|window| window.relationships.parent.or(window.relationships.transient_for))
+                    .filter(|id| snapshots.contains_key(id));
+                let parent_handle = parent.and_then(|id| binding.handles.get(&id))
+                    .filter(|(handle, _)| handle.is_alive())
+                    .map(|(handle, _)| handle.clone());
+                if let Some((handle, previous)) = binding.handles.get_mut(window_id)
+                    && handle.is_alive() && previous.parent != parent {
+                    handle.parent(parent_handle.as_ref());
+                    previous.parent = parent;
+                    changed.insert(*window_id);
+                }
+            }
+        }
+        for window_id in changed {
+            if let Some((handle, _)) = binding.handles.get(&window_id) && handle.is_alive() {
+                handle.done();
+            }
         }
     }
 
     /// Bring every bound manager up to date with the current toplevel set.
-    pub(in crate::compositor) fn sync_wlr_foreign_toplevels(&mut self, display: &DisplayHandle) {
+    pub(in crate::compositor) fn sync_wlr_foreign_toplevels(
+        &mut self,
+        display: &DisplayHandle,
+        snapshots: &BTreeMap<WindowId, AstreaToplevelSnapshot>,
+    ) {
         if self.wlr_toplevel_managers.is_empty() {
             return;
         }
-        let Ok(collection) = self.collect_astrea_toplevels() else {
-            return;
-        };
         let mut managers = std::mem::take(&mut self.wlr_toplevel_managers);
         managers.retain(|binding| binding.manager.is_alive());
         for binding in &mut managers {
             let Some(client) = binding.manager.client() else {
                 continue;
             };
-            self.sync_wlr_toplevel_binding(display, &client, binding, &collection.snapshots);
+            self.sync_wlr_toplevel_binding(display, &client, binding, snapshots);
         }
         self.wlr_toplevel_managers = managers;
     }

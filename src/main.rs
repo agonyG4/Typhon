@@ -22,7 +22,7 @@ use oblivion_one::{
     compositor::{
         CompositorPlan, FramePacingProtocolCapabilities, InputProtocolCapabilities,
         OwnCompositorServer, RendererProtocolCapabilities, SelectionProtocolCapabilities,
-        client_protocols_for_capabilities_with_frame_pacing,
+        PresentationProtocolCapabilities, client_protocols_for_capabilities_with_presentation,
     },
     default_state_dir, discover_tools, gpu_residency,
     portal::{DesktopIntegration, PortalRuntime},
@@ -290,11 +290,12 @@ fn parse_compositor_args(args: &[String]) -> Result<CompositorCliOptions, io::Er
 }
 
 fn native_protocol_names() -> Vec<&'static str> {
-    client_protocols_for_capabilities_with_frame_pacing(
+    client_protocols_for_capabilities_with_presentation(
         InputProtocolCapabilities::native_libinput(),
         SelectionProtocolCapabilities::core_clipboard(),
         RendererProtocolCapabilities::qualified_native(),
         FramePacingProtocolCapabilities::qualified_native(),
+        PresentationProtocolCapabilities::qualified_native(),
     )
     .into_iter()
     .map(|protocol| protocol.name())
@@ -342,14 +343,7 @@ fn own_compositor(options: CompositorCliOptions) -> AppResult<()> {
     println!("protocols: {}", protocol_names.join(", "));
     println!("command: {}", plan.command_preview());
 
-    let server = OwnCompositorServer::bind_with_capabilities_and_frame_pacing(
-        &options.socket_name,
-        false,
-        InputProtocolCapabilities::native_libinput(),
-        SelectionProtocolCapabilities::core_clipboard(),
-        RendererProtocolCapabilities::qualified_native(),
-        FramePacingProtocolCapabilities::qualified_native(),
-    )?;
+    let server = OwnCompositorServer::bind_native_base(&options.socket_name)?;
     println!("Wayland socket bound: {}", server.socket_name());
 
     if options.check_only {
@@ -540,6 +534,13 @@ mod tests {
     use std::fmt;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn native_protocol_inventory_includes_presentation_modes() {
+        let protocols = super::native_protocol_names();
+        assert!(protocols.contains(&"wp_tearing_control_manager_v1"));
+        assert!(protocols.contains(&"wp_content_type_manager_v1"));
+    }
 
     #[derive(Debug)]
     struct TestError {

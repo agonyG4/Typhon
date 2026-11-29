@@ -45,6 +45,7 @@ pub(super) fn test_shm_surface(damage: RenderableSurfaceDamage) -> RenderableSur
         .allocate()
         .expect("test buffer identity");
     RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id: 7,
         x: 0,
         y: 0,

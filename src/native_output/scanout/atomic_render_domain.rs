@@ -761,6 +761,33 @@ impl AtomicRenderDomain {
             .map_err(native_egl_io_error)
     }
 
+    pub(super) fn capture_window_dmabuf(
+        &mut self,
+        frozen_frame: &mut FrozenNativeRenderFrame,
+        target: &crate::native_output::screen_capture::WindowCaptureDmabuf,
+    ) -> io::Result<()> {
+        self.activate_context()?;
+        let display = self.native_display.as_ref().ok_or_else(|| io::Error::other("capture display unavailable"))?;
+        let gl = self.gl.as_ref().ok_or_else(|| io::Error::other("capture GL context unavailable"))?;
+        let request = frozen_frame.draw_request(None)
+            .ok_or_else(|| io::Error::other("capture request already consumed"))?;
+        let size = target.buffer.size();
+        if (request.width, request.height) != (size.width, size.height) {
+            return Err(io::Error::other("window capture buffer size changed"));
+        }
+        let framebuffer = self.screencopy_destinations.import_target(
+            &display.egl, display.display, gl, self.image_target, &target.buffer, &target.identity)?;
+        let result = self.scene.as_mut()
+            .ok_or_else(|| io::Error::other("capture renderer unavailable"))?
+            .capture_window_to_framebuffer(&display.egl, display.display, request, framebuffer)
+            .map_err(native_egl_io_error);
+        // The private worker capture completion is the protocol release proof.
+        // Unlike read_pixels, blit is asynchronous: finish before ready or
+        // releasing the frozen scene, including on a partial failure.
+        self.finish_render_work();
+        result
+    }
+
     pub(super) fn teardown(&mut self) {
         if self.torn_down {
             return;

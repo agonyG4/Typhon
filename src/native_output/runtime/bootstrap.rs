@@ -1705,7 +1705,18 @@ impl NativeRuntime {
                     diagnostic.global, diagnostic.enabled, diagnostic.reason
                 );
             }
+            let window_capture_formats = if matches!(&scanout,
+                crate::native_output::scanout::NativeScanoutBackend::AtomicEglGbm(_)) {
+                scanout.dmabuf_feedback().formats().iter()
+                    .filter(|format| matches!(format.format.as_fourcc(), 0x34325258 | 0x34325241)
+                        && format.modifier != oblivion_one::render_backend::buffer::DrmModifier::INVALID)
+                    .map(|format| oblivion_one::compositor::gpu_protocol_capabilities::GpuFormat::new(
+                        format.format.as_fourcc(), format.modifier.0))
+                    .filter(|format| capabilities.dmabuf_formats().contains(format))
+                    .collect()
+            } else { Vec::new() };
             server.enable_gpu_buffer_protocols_with_capabilities(capabilities);
+            server.set_window_capture_dmabuf_formats(window_capture_formats);
         }
         println!("native app GPU preference: {}", app_gpu_preference.as_str());
         println!(

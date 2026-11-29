@@ -183,6 +183,7 @@ mod tests {
         let geometry = XdgWindowGeometry::new(16, 10, 64, 48);
         let identity = state.allocate_buffer_identity().expect("buffer identity");
         state.append_renderable_surface(RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id,
             x: 0,
             y: 0,

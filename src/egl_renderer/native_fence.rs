@@ -59,7 +59,7 @@ impl NativeFenceFunctions {
 
 /// Transfer an acquire sync-file to EGL and queue a GPU-side wait. EGL
 /// assumes FD ownership only after successful sync creation.
-#[cfg(feature = "wallpaper-runtime")]
+#[cfg(any(feature = "wallpaper-runtime", feature = "vulkan-yuv"))]
 pub(super) fn wait_native_acquire(
     egl: &EglInstance,
     display: egl::Display,

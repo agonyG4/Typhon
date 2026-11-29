@@ -799,6 +799,37 @@ fn presented_origin_rebase_cancels_animation_without_baking_presented_size() {
 }
 
 #[test]
+fn xdg_animation_handoff_does_not_pin_client_led_resize_dimensions() {
+    let root = 42;
+    let mut state = CompositorState::new(None);
+    state.resize_visual_override = Some(true);
+    let window_id = state.allocate_window_id().expect("window id");
+    state
+        .insert_desktop_window(DesktopWindow::new_xdg(window_id, root))
+        .unwrap();
+    state.set_test_effective_xdg_window_geometry(root, XdgWindowGeometry::new(0, 0, 1_000, 700));
+    state.append_renderable_surface(test_renderable_surface(root, 1_000, 700));
+    let origin = SurfacePlacement::absolute_root_at(150, 100);
+    state
+        .rebase_interaction_to_presented_origin(root, origin, RenderGenerationCause::WindowResize)
+        .unwrap();
+    // A client-led left-edge resize commits a new size and anchored placement.
+    let committed_origin = SurfacePlacement::absolute_root_at(312, 100);
+    state.store_surface_placement(root, committed_origin);
+    state.set_test_effective_xdg_window_geometry(root, XdgWindowGeometry::new(0, 0, 838, 600));
+    state.update_toplevel_visual_render_assignment(root);
+    assert_eq!(
+        state.current_root_window_geometry(root),
+        Some(WindowGeometry::new(committed_origin, 838, 600)),
+    );
+    assert_eq!(
+        state.current_visual_root_window_geometry(root),
+        state.current_root_window_geometry(root),
+    );
+    assert!(state.toplevel_visual_geometries[&root].active_resize.is_none());
+}
+
+#[test]
 fn interactive_move_takeover_keeps_xdg_frame_and_root_buffer_origins_separate() {
     fn scene_origin(state: &CompositorState, surface_id: u32) -> (i32, i32) {
         let index = state
@@ -1394,6 +1425,7 @@ fn test_renderable_surface(surface_id: u32, width: u32, height: u32) -> Renderab
         .allocate()
         .expect("test buffer identity");
     RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id,
         x: 0,
         y: 0,

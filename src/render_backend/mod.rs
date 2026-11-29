@@ -1,6 +1,9 @@
 pub mod buffer;
 pub mod egl_gles;
 pub mod native_egl_gbm;
+pub mod yuv;
+#[cfg(feature = "vulkan-yuv")]
+pub mod vulkan_yuv;
 
 #[cfg(test)]
 use wayland_server::protocol::wl_output;
@@ -357,6 +360,7 @@ mod tests {
         };
 
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,

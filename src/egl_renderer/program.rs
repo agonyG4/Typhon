@@ -10,6 +10,19 @@ pub(super) fn create_texture_program(gl: &glow::Context) -> RendererResult<GlPro
     create_program_from_sources(gl, EGL_VERTEX_SHADER, EGL_FRAGMENT_SHADER)
 }
 
+#[cfg(feature = "vulkan-yuv")]
+pub(super) fn create_external_texture_program(gl: &glow::Context) -> RendererResult<GlProgram> {
+    let fragment = EGL_FRAGMENT_SHADER
+        .replacen(
+            "#version 300 es",
+            "#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require",
+            1,
+        )
+        .replacen("sampler2D u_texture", "samplerExternalOES u_texture", 1);
+    create_program_from_sources(gl, EGL_VERTEX_SHADER, &fragment)
+}
+
 pub(super) fn create_lamp_program(gl: &glow::Context) -> RendererResult<GlProgram> {
     create_program_from_sources(gl, LAMP_VERTEX_SHADER, LAMP_FRAGMENT_SHADER)
 }
@@ -28,8 +41,35 @@ pub(super) fn create_program_from_sources(
     fragment_source: &str,
 ) -> RendererResult<GlProgram> {
     let vertex_shader = compile_shader(gl, glow::VERTEX_SHADER, vertex_source)?;
-    let fragment_shader = compile_shader(gl, glow::FRAGMENT_SHADER, fragment_source)?;
-    let program = unsafe { gl.create_program().map_err(io::Error::other)? };
+    let fragment_shader = match compile_shader(gl, glow::FRAGMENT_SHADER, fragment_source) {
+        Ok(shader) => shader,
+        Err(error) => {
+            unsafe {
+                gl.delete_shader(vertex_shader);
+            }
+            crate::gpu_residency::record_gpu_resource_retirement(
+                crate::gpu_residency::GpuResourceClass::ShaderObject,
+                None,
+            );
+            return Err(error);
+        }
+    };
+    let program = match unsafe { gl.create_program() } {
+        Ok(program) => program,
+        Err(error) => {
+            unsafe {
+                gl.delete_shader(vertex_shader);
+                gl.delete_shader(fragment_shader);
+            }
+            for _ in 0..2 {
+                crate::gpu_residency::record_gpu_resource_retirement(
+                    crate::gpu_residency::GpuResourceClass::ShaderObject,
+                    None,
+                );
+            }
+            return Err(io::Error::other(error).into());
+        }
+    };
     crate::gpu_residency::record_gpu_resource_allocation(
         crate::gpu_residency::GpuResourceClass::ShaderProgram,
         None,

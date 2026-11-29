@@ -72,8 +72,15 @@ pub(super) fn register_minimum_globals(
     crate::compositor::pointer_gestures::register_pointer_gestures_global(display);
     crate::compositor::text_input::register_text_input_globals(display);
     crate::compositor::single_pixel_buffer::register_single_pixel_buffer_global(display);
+    crate::compositor::color_representation::register_global(display);
+    display.create_global::<CompositorState,
+        wayland_protocols::wp::alpha_modifier::v1::server::wp_alpha_modifier_v1::WpAlphaModifierV1, _
+    >(versions::WP_ALPHA_MODIFIER_V1, ());
     crate::compositor::xdg_foreign::register_xdg_foreign_globals(display);
     crate::compositor::xdg_toplevel_drag::register_toplevel_drag_global(display);
+    display.create_global::<CompositorState,
+        wayland_protocols::xdg::dialog::v1::server::xdg_wm_dialog_v1::XdgWmDialogV1, _
+    >(versions::XDG_WM_DIALOG_V1, ());
     crate::compositor::security_context::register_security_context_global(display);
     display.create_global::<CompositorState, zxdg_output_manager_v1::ZxdgOutputManagerV1, _>(
         versions::ZXDG_OUTPUT_MANAGER_V1,

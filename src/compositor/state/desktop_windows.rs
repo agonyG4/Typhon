@@ -379,6 +379,7 @@ impl CompositorState {
             self.retire_xwayland_drag_target(handle);
         }
         let window = self.desktop_windows.remove(&id)?;
+        self.wlr_minimize_hints.remove(&id);
         if let Some(scene_node_id) = window_group_scene_node_id {
             self.presentation_animator.cancel_all(scene_node_id);
         }

@@ -5,6 +5,7 @@
 use super::{EglInstance, native_fence::NativeFenceFunctions};
 mod native;
 mod protocol;
+pub(crate) mod preview;
 mod wire;
 
 use glow::HasContext;
@@ -811,6 +812,7 @@ struct Session {
     pointer_presence: PointerPresence,
     held_buttons: [Option<PointerSample>; 8],
     pointer_generation: u64,
+    preview: preview::Readback,
 }
 
 fn socket_path() -> io::Result<PathBuf> {
@@ -864,6 +866,7 @@ impl Session {
             pointer_presence: PointerPresence::default(),
             held_buttons: [None; 8],
             pointer_generation: 0,
+            preview: Default::default(),
         })
     }
 
@@ -912,6 +915,9 @@ impl Session {
         }
         if self.native.ready() && !self.state.failed {
             self.publish_socket();
+            if let Some(texture) = self.state.texture() {
+                self.preview.pump(gl, self.output, texture, self.state.size, self.state.seq);
+            }
             if let Some(texture) = self.state.texture()
                 && let Some(path) = take_snapshot_request()
                 && let Err(error) = export_snapshot(gl, texture, self.state.size, path)
@@ -1125,6 +1131,7 @@ impl Session {
     }
 
     fn destroy(mut self, egl: &EglInstance, display: egl::Display, gl: &glow::Context) {
+        self.preview.destroy(gl);
         self.native.destroy(
             &mut self.state,
             &DispatchScope {

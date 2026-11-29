@@ -1123,7 +1123,14 @@ pub(crate) fn client_cursor_image(
         let source_y = y.saturating_mul(source_height) / target_height;
         for x in 0..target_width {
             let source_x = x.saturating_mul(source_width) / target_width;
-            normalized[y * target_width + x] = pixels[source_y * source_width + source_x];
+            let pixel = pixels[source_y * source_width + source_x];
+            normalized[y * target_width + x] = if surface.alpha_is_identity() { pixel } else {
+                let factor = u64::from(surface.alpha_multiplier);
+                [0, 8, 16, 24].into_iter().fold(0u32, |out, shift| {
+                    let component = u64::from((pixel >> shift) & 255);
+                    out | ((((component * factor + u64::from(u32::MAX) / 2) / u64::from(u32::MAX)) as u32) << shift)
+                })
+            };
         }
     }
     CompositorCursorImage::from_argb8888(

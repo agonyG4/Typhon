@@ -2055,8 +2055,9 @@ impl CompositorState {
         &mut self,
         reason: WindowInteractionEndReason,
     ) -> bool {
+        let pending_cancelled = self.pending_titlebar_move.take().is_some();
         if self.window_interaction.is_none() && self.interaction_cursor_override.is_none() {
-            return false;
+            return pending_cancelled;
         }
         if let Some(interaction) = self.window_interaction {
             return self.end_window_interaction_by_id_with_reason(interaction.id, reason);
@@ -2277,12 +2278,21 @@ impl CompositorState {
     pub(in crate::compositor) fn active_window_interaction_trigger_button(&self) -> Option<u32> {
         self.window_interaction
             .and_then(|interaction| interaction.trigger_button)
+            .or_else(|| {
+                self.pending_titlebar_move
+                    .and_then(|begin| begin.trigger_button)
+            })
     }
 
     pub(in crate::compositor) fn reconcile_window_interaction_trigger(
         &mut self,
         trigger_pressed: bool,
     ) -> bool {
+        if !trigger_pressed && self.pending_titlebar_move.take().is_some() {
+            self.decoration_last_titlebar_click = None;
+            self.refresh_pointer_focus_at_last_position();
+            return true;
+        }
         let Some(interaction) = self.window_interaction else {
             return false;
         };

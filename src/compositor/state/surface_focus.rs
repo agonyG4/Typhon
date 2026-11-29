@@ -65,6 +65,13 @@ impl CompositorState {
         surface: wl_surface::WlSurface,
         reason: &'static str,
     ) {
+        let surface = self.window_id_for_focus_surface(compositor_surface_id(&surface))
+            .and_then(|window_id| {
+                let target = self.modal_focus_target(window_id);
+                (target != window_id).then(|| self.window(target)).flatten()
+            })
+            .and_then(|window| self.surface_resource_by_id(window.root_surface_id))
+            .unwrap_or(surface);
         let old_surface_id = self.focused_surface.as_ref().map(compositor_surface_id);
         let new_surface_id = compositor_surface_id(&surface);
         let old_window_id = self.focused_window_id;

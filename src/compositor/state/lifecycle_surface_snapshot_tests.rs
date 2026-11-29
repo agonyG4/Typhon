@@ -25,6 +25,7 @@ fn ssd_test_surface(surface_id: u32) -> RenderableSurface {
         .allocate()
         .expect("test buffer identity");
     RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id,
         x: 0,
         y: 0,
@@ -511,6 +512,7 @@ fn minimized_commit_keeps_the_admission_buffer_with_captured_lifecycle_topology(
         >(&display_handle, 2, buffer_data)
         .expect("test buffer resource");
     let materialized = crate::compositor::MaterializedSurfaceBuffer {
+        alpha_multiplier: u32::MAX,
         resource,
         data: CommittedSurfaceBuffer::shm_snapshot(
             buffer_identity.clone(),

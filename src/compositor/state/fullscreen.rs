@@ -416,7 +416,8 @@ impl CompositorState {
                     && buffer.size().height == self.output_size.height
             })
             && root.is_some_and(|surface| {
-                surface.visual_clip.is_none()
+                surface.alpha_is_identity()
+                    && surface.visual_clip.is_none()
                     && surface
                         .render_placement
                         .is_none_or(|placement| placement == surface.placement)

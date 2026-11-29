@@ -50,6 +50,9 @@ mod scene;
 mod scene_state;
 pub(crate) mod screencopy_blit;
 mod vertex_stream;
+// Not admitted to client feedback until the raw plane importer is qualified.
+#[allow(dead_code)]
+mod yuv;
 #[cfg(feature = "wallpaper-runtime")]
 pub(crate) mod wallpaper_color;
 #[cfg(feature = "wallpaper-runtime")]
@@ -793,10 +796,49 @@ impl GlesSceneRenderer {
         &mut self,
         egl: &EglInstance,
         egl_display: egl::Display,
-        mut request: EglSceneDrawRequest<'_>,
+        request: EglSceneDrawRequest<'_>,
         framebuffer_origin: OutputFramebufferOrigin,
         include_cursor: bool,
     ) -> RendererResult<Vec<u8>> {
+        self.capture_scene_with(egl, egl_display, request, framebuffer_origin, include_cursor,
+            |renderer, framebuffer, dimensions, origin, preserve_alpha| {
+                renderer.read_capture_pixels(framebuffer, dimensions, origin, preserve_alpha)
+            })
+    }
+
+    /// Render a window in isolation and copy it into an imported DMA-BUF
+    /// without CPU readback. Both targets use top-left storage.
+    pub(crate) fn capture_window_to_framebuffer(
+        &mut self,
+        egl: &EglInstance,
+        egl_display: egl::Display,
+        request: EglSceneDrawRequest<'_>,
+        destination: glow::Framebuffer,
+    ) -> RendererResult<()> {
+        if request.window_preview.is_none() {
+            return Err(io::Error::other("DMA-BUF window capture requires an isolated preview").into());
+        }
+        self.capture_scene_with(egl, egl_display, request,
+            OutputFramebufferOrigin::TopLeftScanout, false,
+            |renderer, framebuffer, dimensions, _, _| {
+                screencopy_blit::blit_framebuffer_region(&renderer.gl, framebuffer, destination,
+                    screencopy_blit::ScreencopyBlitRegion {
+                        x: 0, y: 0, width: dimensions.width, height: dimensions.height,
+                    }).map_err(Into::into)
+            })
+    }
+
+    fn capture_scene_with<T>(
+        &mut self,
+        egl: &EglInstance,
+        egl_display: egl::Display,
+        mut request: EglSceneDrawRequest<'_>,
+        framebuffer_origin: OutputFramebufferOrigin,
+        include_cursor: bool,
+        finish: impl Fn(&Self, glow::Framebuffer,
+            crate::native_output::screen_capture::CaptureDimensions,
+            OutputFramebufferOrigin, bool) -> RendererResult<T>,
+    ) -> RendererResult<T> {
         let dimensions = crate::native_output::screen_capture::CaptureDimensions::checked(
             request.width,
             request.height,
@@ -913,12 +955,7 @@ impl GlesSceneRenderer {
                         image.height,
                         framebuffer_origin,
                     )?;
-                    return self.read_capture_pixels(
-                        framebuffer,
-                        dimensions,
-                        framebuffer_origin,
-                        preserve_alpha,
-                    );
+                    return finish(self, framebuffer, dimensions, framebuffer_origin, preserve_alpha);
                 }
                 self.draw_scene_to_target(
                     egl,
@@ -948,12 +985,7 @@ impl GlesSceneRenderer {
                             )
                             .into());
                         }
-                        self.read_capture_pixels(
-                            framebuffer,
-                            dimensions,
-                            framebuffer_origin,
-                            preserve_alpha,
-                        )
+                        finish(self, framebuffer, dimensions, framebuffer_origin, preserve_alpha)
                     }
                     EglFrameOutcome::Skipped { .. } => {
                         Err(io::Error::other("screenshot scene render produced no frame").into())

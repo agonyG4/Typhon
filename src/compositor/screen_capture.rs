@@ -29,6 +29,28 @@ impl ScreenCaptureRequest {
         }
     }
 
+    pub fn is_current(&self, server: &OwnCompositorServer) -> bool {
+        match self {
+            Self::Astrea(pending) => pending.capture.is_alive(),
+            Self::Screencopy(pending) => pending.is_current(&server.state),
+        }
+    }
+
+    pub fn dmabuf_target(&self) -> Option<(&crate::render_backend::buffer::DmabufBufferHandle,
+        &crate::render_backend::buffer::BufferIdentity)> {
+        match self {
+            Self::Screencopy(pending) => pending.dmabuf_target(),
+            Self::Astrea(_) => None,
+        }
+    }
+
+    pub fn deliver_gpu_copy(self) {
+        match self {
+            Self::Screencopy(pending) if pending.dmabuf_target().is_some() => pending.deliver_gpu_copy(None),
+            other => other.fail("render_failed"),
+        }
+    }
+
     pub fn set_window_preview_size(&mut self, width: u32, height: u32, window: (u32, u32)) {
         if let Self::Astrea(pending) = self
             && let Some(target) = &mut pending.window_preview

@@ -118,10 +118,13 @@ fn execute_focus(
         .map(|snapshot| (snapshot.accepts_input, snapshot.supports_take_focus))
         .unwrap_or((None, false));
     let model = focus_model(accepts_input, supports_take_focus);
-    let timestamp = if timestamp != 0 {
-        timestamp
-    } else {
+    // A compositor-selected focus change is authoritative now. X11 can
+    // silently ignore SetInputFocus with an old _NET_WM_USER_TIME value.
+    // Only WM_TAKE_FOCUS needs the last known server timestamp in its payload.
+    let timestamp = if timestamp == 0 && matches!(model, FocusModel::TakeFocusOnly) {
         xwm.focus.current_focus_timestamp()
+    } else {
+        timestamp
     };
     let transition = if let Some(transition) = existing_transition {
         if !xwm.focus.update_pending_focus_model(transition, model) {

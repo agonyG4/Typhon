@@ -639,6 +639,167 @@ fn maximized_titlebar_move_restores_normal_window_under_pointer() {
 }
 
 #[test]
+fn maximized_titlebar_press_waits_for_intentional_drag() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let connection = Connection::from_socket(UnixStream::connect(&socket_path).unwrap()).unwrap();
+    let (globals, mut queue) = registry_queue_init::<RegistryTestState>(&connection).unwrap();
+    let qh = queue.handle();
+    let compositor: client_wl_compositor::WlCompositor = globals.bind(&qh, 1..=6, ()).unwrap();
+    let wm_base: client_xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ()).unwrap();
+    let shm: client_wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).unwrap();
+    let manager: client_zxdg_decoration_manager_v1::ZxdgDecorationManagerV1 =
+        globals.bind(&qh, 1..=1, ()).unwrap();
+    let (surface, xdg_surface, toplevel) =
+        create_test_buffered_toplevel(&compositor, &wm_base, &shm, &qh, 300, 200).unwrap();
+    let decoration = manager.get_toplevel_decoration(&toplevel, &qh, ());
+    decoration.set_mode(client_zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    surface.commit();
+    connection.flush().unwrap();
+
+    let mut client_state = RegistryTestState::default();
+    queue.roundtrip(&mut client_state).unwrap();
+    xdg_surface.set_window_geometry(0, 0, 300, 200);
+    commit_test_buffered_surface(&surface, &shm, &qh, 300, 200).unwrap();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut client_state).unwrap();
+    wait_for_server_commands(&commands);
+    assert_eq!(
+        capture_committed_window_geometry(&commands),
+        Some(XdgWindowGeometry::new(0, 0, 300, 200))
+    );
+
+    let root_surface_id = capture_renderable_surface_snapshot(&commands)
+        .into_iter()
+        .find(|surface| surface.parent_surface_id.is_none())
+        .expect("decorated root should be renderable")
+        .surface_id;
+    focus_root_window(&commands, root_surface_id);
+    set_focused_root_visual_geometry(
+        &commands,
+        SurfacePlacement::absolute_root_at(100, 100),
+        300,
+        200,
+    );
+    settle_window_open_presentation(&commands);
+    commands.send(ServerCommand::ToggleMaximizeFocused).unwrap();
+    wait_for_server_commands(&commands);
+    assert_eq!(
+        capture_focused_toplevel_mode(&commands),
+        Some(ToplevelMode::Maximized)
+    );
+    assert_eq!(
+        capture_root_restore_geometry(&commands, root_surface_id),
+        Some(WindowGeometry::new(
+            SurfacePlacement::absolute_root_at(100, 100),
+            300,
+            200,
+        ))
+    );
+    commands.send(ServerCommand::PresentFrame).unwrap();
+    wait_for_server_commands(&commands);
+    let maximized_visual = capture_toplevel_visual_geometry(&commands);
+    assert!(
+        maximized_visual.is_some(),
+        "maximized visual should remain installed"
+    );
+    commands
+        .send(ServerCommand::PublishFocusedPresentationAfter {
+            frame_id: 2,
+            elapsed_nanos: 125_000_000,
+        })
+        .unwrap();
+    wait_for_server_commands(&commands);
+    let presented_before = capture_presented_presentation(&commands, root_surface_id);
+    assert_eq!(presented_before.0, 2);
+    assert!(presented_before.1.is_some());
+
+    let rect = presented_before
+        .1
+        .expect("presented maximized geometry")
+        .presented_rect();
+    let x = rect.x() + 40.0;
+    let y = rect.y() - 13.0;
+    commands
+        .send(ServerCommand::PointerMotion { x, y })
+        .unwrap();
+    commands
+        .send(ServerCommand::PointerButton {
+            button: 0x110,
+            pressed: true,
+        })
+        .unwrap();
+    wait_for_server_commands(&commands);
+    assert_eq!(
+        capture_focused_toplevel_mode(&commands),
+        Some(ToplevelMode::Maximized)
+    );
+    assert!(capture_window_interaction_debug_snapshot(&commands).is_none());
+    commands
+        .send(ServerCommand::PointerMotion { x: x + 2.0, y })
+        .unwrap();
+    wait_for_server_commands(&commands);
+    assert_eq!(
+        capture_focused_toplevel_mode(&commands),
+        Some(ToplevelMode::Maximized)
+    );
+    assert!(capture_window_interaction_debug_snapshot(&commands).is_none());
+    commands
+        .send(ServerCommand::PointerButton {
+            button: 0x110,
+            pressed: false,
+        })
+        .unwrap();
+    wait_for_server_commands(&commands);
+    assert_eq!(
+        capture_focused_toplevel_mode(&commands),
+        Some(ToplevelMode::Maximized)
+    );
+
+    // Start a second press outside the double-click distance, then drag.
+    let x = x + 20.0;
+    commands
+        .send(ServerCommand::PointerMotion { x, y })
+        .unwrap();
+    commands
+        .send(ServerCommand::PointerButton {
+            button: 0x110,
+            pressed: true,
+        })
+        .unwrap();
+    wait_for_server_commands(&commands);
+    assert_eq!(
+        capture_focused_toplevel_mode(&commands),
+        Some(ToplevelMode::Maximized)
+    );
+    commands
+        .send(ServerCommand::PointerMotion { x: x + 10.0, y })
+        .unwrap();
+    wait_for_server_commands(&commands);
+    assert_eq!(
+        capture_focused_toplevel_mode(&commands),
+        Some(ToplevelMode::Normal)
+    );
+    assert_eq!(
+        capture_window_interaction_debug_snapshot(&commands).map(|interaction| interaction.kind),
+        Some(WindowInteractionKind::Move)
+    );
+    commands
+        .send(ServerCommand::PointerButton {
+            button: 0x110,
+            pressed: false,
+        })
+        .unwrap();
+    wait_for_server_commands(&commands);
+    assert!(capture_window_interaction_debug_snapshot(&commands).is_none());
+    let _server = stop_controllable_test_server(commands, server_thread);
+    drop(decoration);
+}
+
+#[test]
 fn implicit_size_maximized_titlebar_move_keeps_a_stable_pointer_anchor() {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind(&socket_name).unwrap();

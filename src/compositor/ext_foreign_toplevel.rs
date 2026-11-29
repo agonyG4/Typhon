@@ -161,17 +161,23 @@ impl CompositorState {
             keep
         });
         for (window_id, snapshot) in snapshots {
-            let next = PublishedToplevel {
-                title: snapshot.title.clone(),
-                app_id: snapshot.app_id.clone(),
-            };
             if let Some((handle, previous)) = binding.handles.get_mut(window_id) {
-                if *previous != next && handle.is_alive() {
+                if handle.is_alive()
+                    && (previous.title != snapshot.title || previous.app_id != snapshot.app_id)
+                {
+                    let next = PublishedToplevel {
+                        title: snapshot.title.clone(),
+                        app_id: snapshot.app_id.clone(),
+                    };
                     send_published(handle, Some(previous), &next);
                     *previous = next;
                 }
                 continue;
             }
+            let next = PublishedToplevel {
+                title: snapshot.title.clone(),
+                app_id: snapshot.app_id.clone(),
+            };
             let Ok(handle) = client
                 .create_resource::<
                     ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1,
@@ -196,24 +202,25 @@ impl CompositorState {
 
     /// Bring every bound list up to date with the current toplevel set and
     /// stop capture sessions of toplevels that are gone.
-    pub(in crate::compositor) fn sync_ext_foreign_toplevels(&mut self, display: &DisplayHandle) {
+    pub(in crate::compositor) fn sync_ext_foreign_toplevels(
+        &mut self,
+        display: &DisplayHandle,
+        snapshots: &BTreeMap<WindowId, AstreaToplevelSnapshot>,
+    ) {
         if self.ext_toplevel_lists.is_empty() && !self.has_ext_toplevel_capture_sessions() {
             return;
         }
-        let Ok(collection) = self.collect_astrea_toplevels() else {
-            return;
-        };
         let mut lists = std::mem::take(&mut self.ext_toplevel_lists);
         lists.retain(|binding| binding.list.is_alive());
         for binding in &mut lists {
             let Some(client) = binding.list.client() else {
                 continue;
             };
-            self.sync_ext_toplevel_binding(display, &client, binding, &collection.snapshots);
+            self.sync_ext_toplevel_binding(display, &client, binding, snapshots);
         }
         self.ext_toplevel_lists = lists;
-        self.ext_toplevel_identifiers.retain(&collection.snapshots);
-        self.refresh_ext_toplevel_capture_sessions(&collection.snapshots);
+        self.ext_toplevel_identifiers.retain(snapshots);
+        self.refresh_ext_toplevel_capture_sessions(snapshots);
     }
 
     fn remove_ext_toplevel_list(&mut self, list_id: &ObjectId) {

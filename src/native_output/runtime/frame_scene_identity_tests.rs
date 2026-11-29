@@ -29,6 +29,7 @@ fn surface(surface_id: u32, width: u32, height: u32) -> RenderableSurface {
         .allocate()
         .expect("test buffer identity");
     RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id,
         x: 0,
         y: 0,

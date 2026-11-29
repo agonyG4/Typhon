@@ -846,6 +846,7 @@ impl SceneRenderState {
                 Some((
                     *insertion_group,
                     EglDrawCommand {
+                        surface_alpha: 1.0,
                         layer: EglDrawLayer::LifecycleOverlay(*identity),
                         visual_group: None,
                         bounds: EglRect::new(
@@ -990,7 +991,7 @@ impl SceneRenderState {
                 height,
                 framebuffer_origin,
             );
-            self.cursor_presentation_opacities.push(1.0);
+            self.cursor_presentation_opacities.push(quad.alpha);
         }
     }
 }
@@ -1000,6 +1001,7 @@ impl SceneRenderState {
 /// copy while the output shows the cursor on the hardware plane.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::egl_renderer) struct CursorQuad {
+    pub(in crate::egl_renderer) alpha: f32,
     pub(in crate::egl_renderer) layer: EglDrawLayer,
     pub(in crate::egl_renderer) rect: EglRect,
     pub(in crate::egl_renderer) uv: EglUvRect,
@@ -1015,6 +1017,7 @@ pub(in crate::egl_renderer) fn theme_cursor_quad(
     let cursor_size = cursor_size?;
     let (top_left_x, top_left_y) = cursor_image.top_left(cursor_x, cursor_y);
     Some(CursorQuad {
+        alpha: 1.0,
         layer: EglDrawLayer::Cursor,
         rect: EglRect::new(
             top_left_x as f32,
@@ -1047,6 +1050,7 @@ pub(in crate::egl_renderer) fn client_cursor_quad(
     let render_plan = compositor::surface_render_plan(cursor.surface, visual_target);
     let uv = EglUvRect::from_surface_uv_quad(render_plan.content_uv);
     CursorQuad {
+        alpha: cursor.surface.alpha_factor(),
         layer: EglDrawLayer::Surface(cursor.surface.surface_id),
         rect: EglRect::new(
             render_plan.content_target.x() as f32,

@@ -494,6 +494,7 @@ pub enum CommittedSurfaceBuffer {
     DmabufHandle {
         identity: BufferIdentity,
         handle: DmabufBufferHandle,
+        yuv_conversion: Option<super::yuv::Yuv420Conversion>,
     },
 }
 
@@ -543,7 +544,21 @@ impl CommittedSurfaceBuffer {
     }
 
     pub const fn dmabuf_handle(identity: BufferIdentity, handle: DmabufBufferHandle) -> Self {
-        Self::DmabufHandle { identity, handle }
+        Self::DmabufHandle { identity, handle, yuv_conversion: None }
+    }
+
+    pub const fn yuv_conversion(&self) -> Option<super::yuv::Yuv420Conversion> {
+        match self {
+            Self::DmabufHandle { yuv_conversion, .. } => *yuv_conversion,
+            _ => None,
+        }
+    }
+
+    pub fn set_yuv_conversion(&mut self, conversion: Option<super::yuv::Yuv420Conversion>) {
+        if let Self::DmabufHandle { handle, yuv_conversion, .. } = self {
+            *yuv_conversion = conversion.filter(|c|
+                super::yuv::Yuv420Format::from_fourcc(handle.format().as_fourcc()) == Some(c.format));
+        }
     }
 
     pub const fn buffer_id(&self) -> BufferId {

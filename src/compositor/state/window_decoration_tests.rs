@@ -31,6 +31,7 @@ fn test_surface(surface_id: u32) -> RenderableSurface {
         .allocate()
         .expect("test buffer identity");
     RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id,
         x: 0,
         y: 0,
@@ -62,6 +63,7 @@ fn test_surface_with_size(surface_id: u32, width: u32, height: u32) -> Renderabl
         .allocate()
         .expect("test buffer identity");
     RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id,
         x: 0,
         y: 0,
@@ -5895,6 +5897,7 @@ fn titlebar_double_click_requires_spatial_proximity() {
     state.decoration_last_titlebar_click = Some((window_id, Instant::now(), x + 100.0, y));
     assert!(state.handle_decoration_button(LEFT_BUTTON, true));
     assert!(state.decoration_titlebar_click_capture.is_none());
+    assert!(state.handle_decoration_button(LEFT_BUTTON, false));
 
     state.decoration_last_titlebar_click = Some((window_id, Instant::now(), x + 2.0, y + 2.0));
     assert!(state.handle_decoration_button(LEFT_BUTTON, true));

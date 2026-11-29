@@ -838,6 +838,7 @@ fn effect_surface_consumer_plan_keeps_capture_only_source() {
     );
     let selection = select_effect_execution(&graph, &demand);
     let command = |layer| EglDrawCommand {
+        surface_alpha: 1.0,
         layer,
         visual_group: None,
         bounds: EglRect::new(0.0, 0.0, 100.0, 100.0),
@@ -852,6 +853,7 @@ fn effect_surface_consumer_plan_keeps_capture_only_source() {
     let commands = vec![
         command(EglDrawLayer::Surface(1)),
         EglDrawCommand {
+            surface_alpha: 1.0,
             opaque_regions: vec![EglRect::new(0.0, 0.0, 100.0, 100.0)],
             ..command(EglDrawLayer::Surface(2))
         },
@@ -902,6 +904,7 @@ fn effect_surface_consumer_plan_uses_precise_capture_demand() {
     let demand = planned_demand(instance, demanded.clone(), vec![(pass.id, demanded)]);
     let selection = select_effect_execution(&graph, &demand);
     let command = |layer, x| EglDrawCommand {
+        surface_alpha: 1.0,
         layer,
         visual_group: None,
         bounds: EglRect::new(x, 0.0, 20.0, 20.0),
@@ -975,6 +978,7 @@ fn effect_surface_consumer_plan_framebuffer_scene_work_includes_upper_surface() 
     );
     let selection = select_effect_execution(&graph, &demand);
     let command = |layer, x, width| EglDrawCommand {
+        surface_alpha: 1.0,
         layer,
         visual_group: None,
         bounds: EglRect::new(x, 0.0, width, 20.0),
@@ -1051,6 +1055,7 @@ fn effect_surface_consumer_plan_replay_checkpoint_uses_checkpoint_scene_work() {
     );
     let selection = select_effect_execution(&graph, &demand);
     let command = |layer, x| EglDrawCommand {
+        surface_alpha: 1.0,
         layer,
         visual_group: None,
         bounds: EglRect::new(x, 0.0, 20.0, 20.0),

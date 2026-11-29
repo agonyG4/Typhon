@@ -1360,6 +1360,8 @@ pub(in crate::compositor::tests) fn spawn_controllable_test_server(
                                 .zip(origins)
                                 .map(
                                     |(surface, (origin_x, origin_y))| RenderableSurfaceSnapshot {
+                                        alpha_multiplier: surface.alpha_multiplier,
+                                        color_conversion: surface.buffer.yuv_conversion(),
                                         relationship_id: server
                                             .state
                                             .surface_transactions

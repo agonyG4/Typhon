@@ -90,6 +90,7 @@ fn test_cursor() -> NativeAtomicCursor {
                 pixel_blend_mode: None,
                 color_encoding: None,
                 color_range: None,
+                color_enums: Default::default(),
                 zpos: None,
             },
             format_modifier: DrmFormatModifierPair {

@@ -2693,6 +2693,7 @@ pub(super) fn test_renderable_surface(
 ) -> RenderableSurface {
     let size = BufferSize::new(width, height).expect("test surface size must be non-zero");
     RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id,
         x,
         y,

@@ -75,6 +75,7 @@ fn shm_surface(surface_id: u32) -> RenderableSurface {
         .allocate()
         .expect("test buffer id");
     RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id,
         x: 0,
         y: 0,

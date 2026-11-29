@@ -286,6 +286,7 @@ impl CompositorState {
     }
 
     fn apply_session_lock_visibility(&mut self) {
+        self.restore_physical_keyboard();
         self.close_workspace_overview();
         self.rebuild_active_scene_view();
         self.recompute_layer_keyboard_focus();
@@ -301,6 +302,7 @@ impl CompositorState {
         {
             self.ensure_keyboard_focus(&focused);
         }
+        self.text_input_focus_changed();
         self.reconcile_idle_inhibition();
         self.refresh_pointer_focus_at_last_position();
         self.mark_astrea_toplevel_structure_dirty();

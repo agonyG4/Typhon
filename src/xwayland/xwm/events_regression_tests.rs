@@ -2126,6 +2126,26 @@ fn focus_command_uses_pointer_root_and_remains_pending_until_focus_in() {
 }
 
 #[test]
+fn compositor_focus_does_not_reuse_stale_client_timestamp() {
+    let (mut xwm, mut peer) = test_fixture(generation(249));
+    let handle = prepare_managed_window(&mut xwm, 249, true, false, false);
+    xwm.focus.note_server_timestamp(77);
+    super::super::commands::execute(
+        &mut xwm,
+        XwmCommand::Focus {
+            window: Some(handle),
+            timestamp: 0,
+        },
+    )
+    .unwrap();
+    xwm.flush().unwrap();
+    let bytes = read_fixture_requests(&mut peer);
+    assert_eq!(bytes[0], 42);
+    assert_eq!(u32::from_ne_bytes(bytes[8..12].try_into().unwrap()), 0);
+    assert_eq!(xwm.focus.pending_focus().unwrap().timestamp, 0);
+}
+
+#[test]
 fn focus_command_respects_each_icccm_focus_model() {
     let cases = [
         (

@@ -2275,7 +2275,10 @@ fn overlay_plane_selection_is_compatible_ordered_and_excludes_primary_and_cursor
         PlaneId::new(5).unwrap(),
         Some(PlaneId::new(11).unwrap()),
     );
-    let ids: Vec<u32> = selected.iter().map(|candidate| candidate.id.get()).collect();
+    let ids: Vec<u32> = selected
+        .iter()
+        .map(|candidate| candidate.id.get())
+        .collect();
     // 9 is for another CRTC, 10 is bound to another CRTC, 11 aliases the
     // cursor plane, 5 is the primary plane.
     assert_eq!(ids, vec![8, 12]);
@@ -2478,4 +2481,77 @@ fn window_region_crops_the_source_and_places_it_on_the_crtc() {
     assert_eq!((geometry.src_w, geometry.src_h), (612 << 16, 452 << 16));
     assert_eq!((geometry.crtc_x, geometry.crtc_y), (114, 74));
     assert_eq!((geometry.crtc_w, geometry.crtc_h), (612, 452));
+}
+
+#[test]
+fn plane_yuv_color_uses_exact_driver_enums_and_rejects_missing_properties() {
+    use crate::render_backend::{
+        egl_gles::{EglYuvMatrix, EglYuvRange},
+        yuv::{Yuv420Conversion, Yuv420Format},
+    };
+    let plane = PlaneId::new(65).unwrap();
+    let mut conversion = Yuv420Conversion::default_for(Yuv420Format::Nv12);
+    conversion.matrix = EglYuvMatrix::Bt709;
+    let mut properties = complete_plane_properties();
+    let no_color = AtomicPlaneProperties::discover(&properties).unwrap();
+    let mut request = AtomicRequest::new();
+    assert!(
+        request
+            .append_plane_yuv_color(plane, AtomicPlaneRole::Primary, &no_color, conversion)
+            .is_err()
+    );
+    assert_eq!(request.assignment_count(), 0);
+    properties.push(DrmProperty::with_metadata(
+        PropertyId::new(80).unwrap(),
+        "COLOR_ENCODING",
+        0,
+        vec![],
+        vec![DrmPropertyEnum {
+            value: 42,
+            name: "ITU-R BT.709 YCbCr".into(),
+        }],
+    ));
+    properties.push(DrmProperty::with_metadata(
+        PropertyId::new(81).unwrap(),
+        "COLOR_RANGE",
+        0,
+        vec![],
+        vec![
+            DrmPropertyEnum {
+                value: 17,
+                name: "YCbCr limited range".into(),
+            },
+            DrmPropertyEnum {
+                value: 31,
+                name: "YCbCr full range".into(),
+            },
+        ],
+    ));
+    let props = AtomicPlaneProperties::discover(&properties).unwrap();
+    for role in [AtomicPlaneRole::Primary, AtomicPlaneRole::Overlay] {
+        let mut request = AtomicRequest::new();
+        request
+            .append_plane_yuv_color(plane, role, &props, conversion)
+            .unwrap();
+        assert_eq!(request.serialize().properties, vec![80, 81]);
+        assert_eq!(request.serialize().values, vec![42, 17]);
+        let previous = request.clone();
+        assert!(
+            request
+                .append_plane_yuv_color(plane, role, &props, conversion)
+                .is_err()
+        );
+        assert_eq!(request, previous);
+        let mut rgb = AtomicRequest::new();
+        assert!(
+            rgb.append_plane_rgb_full_range(plane, role, &props)
+                .unwrap()
+        );
+        assert_eq!(rgb.serialize().values, vec![31]);
+    }
+    conversion.matrix = EglYuvMatrix::Bt2020;
+    assert!(props.yuv_color_assignment(conversion).is_none());
+    conversion.matrix = EglYuvMatrix::Bt709;
+    conversion.range = EglYuvRange::Full;
+    assert_eq!(props.yuv_color_assignment(conversion).unwrap().range.1, 31);
 }

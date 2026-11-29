@@ -569,6 +569,7 @@ impl FramePipeline<'_> {
                     client_cursor: Some(cursor),
                 },
                 &cursor_consumers,
+                false,
                 &request.surface_resource_sync_states,
                 &mut telemetry,
             )?;
@@ -1625,6 +1626,19 @@ impl FramePipeline<'_> {
                 client_cursor: request.client_cursor.map(|cursor| cursor.surface),
             },
             consumer_plan,
+            cfg!(feature = "vulkan-yuv")
+                && !self.effects.capture_in_progress
+                && request.output_scale == 1.0
+                && request.window_preview.is_none()
+                && request.effects.instances.is_empty()
+                && request.lifecycle.samples.is_empty()
+                && request.lifecycle_surfaces.is_empty()
+                && request.lifecycle_marker_insertions.is_empty()
+                && !self.lifecycle.has_active_samples()
+                && matches!(
+                    _planned.execution_plan.as_ref(),
+                    FrameExecutionPlan::LegacyScene
+                ),
             &request.surface_resource_sync_states,
             &mut telemetry,
         )

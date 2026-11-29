@@ -30,6 +30,29 @@ pub(super) struct ScreencopyDestinationCache {
 }
 
 impl ScreencopyDestinationCache {
+    pub(super) fn import_target(
+        &mut self,
+        egl: &EglInstance,
+        display: egl::Display,
+        gl: &glow::Context,
+        image_target: GlEglImageTargetTexture2DOes,
+        buffer: &oblivion_one::render_backend::buffer::DmabufBufferHandle,
+        identity: &WeakBufferIdentity,
+    ) -> std::io::Result<glow::Framebuffer> {
+        self.frame = self.frame.wrapping_add(1);
+        self.evict(gl, egl, display);
+        let id = identity.id().get();
+        if !self.entries.contains_key(&id) {
+            let target = DmabufRenderTarget::import(egl, display, gl, image_target, buffer)?;
+            self.entries.insert(id, ScreencopyDestination {
+                identity: identity.clone(), target, last_used_frame: self.frame,
+            });
+        }
+        let entry = self.entries.get_mut(&id).expect("capture destination was imported");
+        entry.last_used_frame = self.frame;
+        Ok(entry.target.framebuffer())
+    }
+
     /// Blit `source` into every target; failures stay unblitted and fail.
     /// `draw_cursor` adds the cursor to each `overlay_cursor` copy after its
     /// blit; it draws nothing when the source already composited the cursor.

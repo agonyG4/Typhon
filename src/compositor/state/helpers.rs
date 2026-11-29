@@ -58,6 +58,7 @@ pub(in crate::compositor) fn update_renderable_surface_buffer(
 ) -> io::Result<()> {
     debug_assert_eq!(materialized.data.size(), buffer_size);
     surface.buffer = materialized.data.clone();
+    surface.alpha_multiplier = materialized.alpha_multiplier;
     surface.x = materialized.x;
     surface.y = materialized.y;
     surface.width = width;

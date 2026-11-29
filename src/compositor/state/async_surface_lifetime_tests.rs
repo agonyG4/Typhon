@@ -131,6 +131,8 @@ fn terminal_buffer_surface_tree_transaction_releases_owned_buffer_once() {
     node.commit_id = SurfaceCommitId::for_tests(406);
     node.commit_sequence = SurfaceCommitSequence(1);
     node.attachment = Some(PendingSurfaceAttachment::Buffer(PendingSurfaceBuffer {
+        alpha_multiplier: u32::MAX,
+        color_conversion: None,
         resource: buffer.clone(),
         data: PendingBufferData::Shm(buffer_data),
         x: 0,

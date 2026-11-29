@@ -2867,15 +2867,28 @@ impl AtomicEglGbmScanout {
         .with_capture_cursor(include_cursor)
     }
 
+    pub(crate) fn capture_window_dmabuf(
+        &mut self,
+        mut frozen_frame: FrozenNativeRenderFrame,
+        target: &crate::native_output::screen_capture::WindowCaptureDmabuf,
+    ) -> io::Result<()> {
+        match &mut self.render_transport {
+            AtomicRenderTransport::Synchronous(domain) => domain.capture_window_dmabuf(&mut frozen_frame, target),
+            AtomicRenderTransport::Worker(_) => Err(io::Error::other("capture requires render worker admission")),
+        }
+    }
+
     pub(crate) fn dispatch_capture(
         &mut self,
         job_id: RenderWorkerJobId,
         frozen_frame: FrozenNativeRenderFrame,
+        dmabuf: Option<crate::native_output::screen_capture::WindowCaptureDmabuf>,
     ) -> io::Result<u64> {
         let (controls_before, required_control_epoch) = self.take_render_controls_for_job()?;
         let capture = AtomicRenderWorkerCapture {
             job_id,
             frozen_frame,
+            dmabuf,
             required_control_epoch,
             controls_before,
         };

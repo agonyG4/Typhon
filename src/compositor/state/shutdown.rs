@@ -63,6 +63,8 @@ pub(in crate::compositor) fn empty_cached_subsurface_commit() -> CachedSubsurfac
         buffer_scale: None,
         buffer_transform: None,
         opaque_region: None,
+        alpha_multiplier: None,
+        color_conversion: None,
         input_region: None,
         background_effect: None,
         background_effect_coverage: None,

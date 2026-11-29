@@ -97,6 +97,59 @@ pub(in crate::compositor) fn client_is_sandboxed(client: &Client) -> bool {
         .is_some_and(|data| data.security_context.is_some())
 }
 
+/// Raw keyboard injection and input-method grabs require an explicitly trusted
+/// local executable, not merely an ordinary unsandboxed Wayland connection.
+/// This is desktop policy, not a security boundary against hostile same-UID code.
+pub(super) fn trusted_input_client(client: &Client, handle: &DisplayHandle) -> bool {
+    if client_is_sandboxed(client) {
+        return false;
+    }
+    let Ok(credentials) = client.get_credentials(handle) else {
+        return false;
+    };
+    // SAFETY: geteuid only reads the calling process identity.
+    if credentials.uid != unsafe { libc::geteuid() } || credentials.pid <= 0 {
+        return false;
+    }
+    #[cfg(test)]
+    if credentials.pid as u32 == std::process::id() {
+        return true;
+    }
+    let Ok(executable) = std::fs::read_link(format!("/proc/{}/exe", credentials.pid)) else {
+        return false;
+    };
+    trusted_input_executable(&executable)
+}
+
+fn trusted_input_executable(executable: &std::path::Path) -> bool {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+    static TRUSTED: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    let paths = TRUSTED.get_or_init(|| {
+        let defaults = [
+            "/usr/bin/fcitx5",
+            "/usr/bin/ibus-daemon",
+            "/usr/lib/ibus/ibus-wayland",
+            "/usr/libexec/ibus-wayland",
+            "/usr/lib/ibus/ibus-ui-gtk3",
+            "/usr/libexec/ibus-ui-gtk3",
+            "/usr/bin/maliit-keyboard",
+            "/usr/bin/squeekboard",
+            "/usr/bin/wvkbd-mobintl",
+            "/usr/bin/wvkbd-deskintl",
+        ];
+        let extra = std::env::var_os("TYPHON_TRUSTED_INPUT_EXECUTABLES").unwrap_or_default();
+        defaults
+            .into_iter()
+            .map(PathBuf::from)
+            .chain(std::env::split_paths(&extra))
+            .filter(|path| path.is_absolute())
+            .filter_map(|path| path.canonicalize().ok())
+            .collect()
+    });
+    paths.iter().any(|path| path == executable)
+}
+
 pub(super) fn register_security_context_global(display: &DisplayHandle) {
     display.create_global::<
         CompositorState,

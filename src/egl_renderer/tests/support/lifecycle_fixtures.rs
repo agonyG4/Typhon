@@ -186,6 +186,7 @@ pub(in crate::egl_renderer::tests) fn lifecycle_test_surface(
     buffer_ids: &mut BufferIdAllocator,
 ) -> RenderableSurface {
     RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id,
         x,
         y,

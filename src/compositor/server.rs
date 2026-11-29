@@ -676,6 +676,17 @@ impl OwnCompositorServer {
         self.gpu_buffer_protocols_enabled = capabilities.any_global_enabled();
     }
 
+    pub fn set_window_capture_dmabuf_formats(
+        &mut self,
+        formats: Vec<super::gpu_protocol_capabilities::GpuFormat>,
+    ) {
+        self.state.window_capture_dmabuf_formats = formats;
+    }
+
+    pub fn window_capture_is_allowed(&self) -> bool {
+        !self.state.session_lock.hides_content()
+    }
+
     #[cfg(test)]
     pub fn enable_gpu_buffer_protocols(&mut self) {
         let capabilities =

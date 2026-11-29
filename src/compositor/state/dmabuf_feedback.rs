@@ -46,7 +46,7 @@ impl CompositorState {
     fn update_dmabuf_feedback_resource(
         &mut self,
         resource_id: ObjectId,
-        snapshot: DmabufFeedbackSnapshot,
+        snapshot: &DmabufFeedbackSnapshot,
     ) {
         let Some(resource) = self.dmabuf_feedback_resources.get(&resource_id) else {
             return;
@@ -65,9 +65,13 @@ impl CompositorState {
         if binding.scope() == DmabufFeedbackScope::InertSurface {
             return;
         }
-        let changed = match binding.replace_snapshot(snapshot) {
-            Ok(changed) => changed,
-            Err(_) => return,
+        let changed = if binding.last_snapshot() == Some(snapshot) {
+            false
+        } else {
+            match binding.replace_snapshot(snapshot.clone()) {
+                Ok(changed) => changed,
+                Err(_) => return,
+            }
         };
         if changed {
             self.dmabuf_feedback_updates = self.dmabuf_feedback_updates.saturating_add(1);
@@ -79,7 +83,11 @@ impl CompositorState {
         }
     }
 
-    fn reconcile_dmabuf_feedback_resource(&mut self, resource_id: ObjectId) {
+    fn reconcile_dmabuf_feedback_resource(
+        &mut self,
+        resource_id: ObjectId,
+        snapshots: &mut [Option<Option<DmabufFeedbackSnapshot>>; 2],
+    ) {
         let Some(resource) = self.dmabuf_feedback_resources.get(&resource_id) else {
             return;
         };
@@ -96,10 +104,19 @@ impl CompositorState {
         };
         let scope = binding.scope();
         drop(binding);
-        let Ok(Some(snapshot)) = self.dmabuf_feedback_snapshot_for_scope(scope) else {
-            return;
+        let index = match scope {
+            DmabufFeedbackScope::InertSurface => return,
+            DmabufFeedbackScope::Surface(surface_id)
+                if self.dmabuf_surface_scanout_hints.contains(&surface_id) => 1,
+            _ => 0,
         };
-        self.update_dmabuf_feedback_resource(resource_id, snapshot);
+        // Only two feedback variants exist for a given reconciliation pass.
+        // Keep the cache local so capability and scanout changes cannot stale it.
+        let snapshot = snapshots[index]
+            .get_or_insert_with(|| self.dmabuf_feedback_snapshot_for_scope(scope).ok().flatten());
+        if let Some(snapshot) = snapshot {
+            self.update_dmabuf_feedback_resource(resource_id, snapshot);
+        }
     }
 
     pub(in crate::compositor) fn reconcile_all_dmabuf_feedback(&mut self) {
@@ -108,8 +125,9 @@ impl CompositorState {
             .keys()
             .cloned()
             .collect::<Vec<_>>();
+        let mut snapshots = [None, None];
         for resource_id in resource_ids {
-            self.reconcile_dmabuf_feedback_resource(resource_id);
+            self.reconcile_dmabuf_feedback_resource(resource_id, &mut snapshots);
         }
     }
 
@@ -158,8 +176,9 @@ impl CompositorState {
                     .then_some(resource_id.clone())
             })
             .collect::<Vec<_>>();
+        let mut snapshots = [None, None];
         for resource_id in resource_ids {
-            self.reconcile_dmabuf_feedback_resource(resource_id);
+            self.reconcile_dmabuf_feedback_resource(resource_id, &mut snapshots);
         }
     }
 

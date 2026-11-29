@@ -3719,6 +3719,8 @@ fn blit_surface_with_plan(
     presentation_opacity: f32,
     clip: Option<OutputRect>,
 ) {
+    let presentation_opacity = presentation_opacity * surface.alpha_factor();
+    if presentation_opacity <= 0.0 { return; }
     let Some(surface_pixels) = surface.cpu_pixels() else {
         return;
     };
@@ -4018,6 +4020,7 @@ mod tests {
 
     fn absolute_test_surface(surface_id: u32, x: i32, y: i32) -> RenderableSurface {
         RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id,
             x: 0,
             y: 0,
@@ -4049,6 +4052,7 @@ mod tests {
         pixel: u32,
     ) -> RenderableSurface {
         RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id,
             x: 0,
             y: 0,
@@ -4620,6 +4624,7 @@ mod tests {
     #[test]
     fn desktop_scene_renderer_reuses_composed_scene_when_only_cursor_moves() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -4715,6 +4720,7 @@ mod tests {
     #[test]
     fn task_05_8_interactive_render_uses_full_uv_and_real_surface_size() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -4749,6 +4755,7 @@ mod tests {
     #[test]
     fn xwayland_grow_preview_renders_black_backing_without_scaling() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -4801,6 +4808,7 @@ mod tests {
     #[test]
     fn native_absolute_root_preview_does_not_get_xwayland_backing() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 11,
             x: 0,
             y: 0,
@@ -4848,6 +4856,7 @@ mod tests {
     #[test]
     fn non_absolute_root_preview_does_not_get_xwayland_backing() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 8,
             x: 0,
             y: 0,
@@ -4880,6 +4889,7 @@ mod tests {
     #[test]
     fn ordinary_xdg_and_managed_x11_surfaces_emit_no_server_frame_primitives() {
         let xdg = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 9,
             x: 0,
             y: 0,
@@ -4901,6 +4911,7 @@ mod tests {
             damage: crate::compositor::RenderableSurfaceDamage::full(),
         };
         let x11 = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 10,
             placement: SurfacePlacement::absolute_root_at(48, 40),
             render_backend: SurfaceRenderBackend::NativeWayland,
@@ -4920,6 +4931,7 @@ mod tests {
     #[test]
     fn content_uv_extent_crops_and_edge_extends_from_the_top_left() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -4961,6 +4973,7 @@ mod tests {
     #[test]
     fn content_uv_extent_never_samples_past_a_viewport_source() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -5004,6 +5017,7 @@ mod tests {
     #[test]
     fn viewport_source_selects_source_uv_without_changing_target() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -5097,6 +5111,7 @@ mod tests {
     #[test]
     fn task_05_8_shrink_clips_without_scaling() {
         let near_surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -5151,6 +5166,7 @@ mod tests {
     #[test]
     fn active_resize_clip_uses_default_root_render_space_origin() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -5191,6 +5207,7 @@ mod tests {
     #[test]
     fn active_resize_clip_uses_cascaded_root_render_space_origin() {
         let first = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -5212,6 +5229,7 @@ mod tests {
             damage: crate::compositor::RenderableSurfaceDamage::full(),
         };
         let second = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 8,
             width: 300,
             height: 200,
@@ -5306,6 +5324,7 @@ mod tests {
     #[test]
     fn active_resize_clip_preserves_csd_window_geometry_offset() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -5351,6 +5370,7 @@ mod tests {
     #[test]
     fn active_resize_clip_uses_same_output_scale_rounding_as_target() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 1,
             y: 1,
@@ -5391,6 +5411,7 @@ mod tests {
             SurfaceTargetRect::new(0, 0, 300, 170),
         ] {
             let surface = RenderableSurface {
+                alpha_multiplier: u32::MAX,
                 surface_id: 7,
                 x: 0,
                 y: 0,
@@ -5431,6 +5452,7 @@ mod tests {
     #[test]
     fn active_resize_clip_applies_to_subsurface_in_root_render_space() {
         let root = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -5454,6 +5476,7 @@ mod tests {
             damage: crate::compositor::RenderableSurfaceDamage::full(),
         };
         let child = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 8,
             x: 0,
             y: 0,
@@ -5494,6 +5517,7 @@ mod tests {
     #[test]
     fn task_05_8_scene_snapshot_tracks_visual_clip_changes() {
         let previous = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -5549,6 +5573,7 @@ mod tests {
     #[test]
     fn xwayland_visual_backing_damage_covers_grow_preview_bounds() {
         let previous = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 17,
             x: 0,
             y: 0,
@@ -5610,6 +5635,7 @@ mod tests {
             SurfaceTargetRect::new(100, 80, 300, 200),
         );
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 17,
             x: 0,
             y: 0,
@@ -5693,6 +5719,7 @@ mod tests {
             SurfaceTargetRect::new(516, 410, 300, 200),
         );
         let previous = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 17,
             x: 0,
             y: 0,
@@ -5749,6 +5776,7 @@ mod tests {
         let mut renderer = DesktopSceneRenderer::default();
         let mut frame = vec![0; 96 * 96];
         let initial_surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -5830,6 +5858,7 @@ mod tests {
         let mut renderer = DesktopSceneRenderer::default();
         let mut frame = vec![0; 96 * 96];
         let initial_surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -5863,6 +5892,7 @@ mod tests {
         let mut updated_pixels = vec![0xff00_00ff; 4 * 4];
         updated_pixels[5] = 0xff00_ff00;
         let updated_surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -5970,6 +6000,7 @@ mod tests {
         let mut renderer = DesktopSceneRenderer::default();
         let mut frame = vec![0; 96 * 96];
         let initial_surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -6008,6 +6039,7 @@ mod tests {
         let mut updated_pixels = vec![0xffff_0000; 4 * 4];
         updated_pixels[5] = 0xff00_ff00;
         let updated_surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -6373,6 +6405,7 @@ mod tests {
     #[test]
     fn render_scene_elements_for_surfaces_preserve_damage_and_buffer_source() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -6422,6 +6455,7 @@ mod tests {
     #[test]
     fn partial_damage_projects_through_buffer_transform() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -6479,6 +6513,7 @@ mod tests {
     #[test]
     fn partial_damage_outside_viewport_source_has_no_output_projection() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -6805,6 +6840,7 @@ mod tests {
         let mut renderer = DesktopSceneRenderer::default();
         let mut frame = vec![0; 96 * 96];
         let initial_surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -6879,6 +6915,7 @@ mod tests {
         let mut renderer = DesktopSceneRenderer::default();
         let mut frame = vec![0; 96 * 96];
         let bottom = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -6900,6 +6937,7 @@ mod tests {
             damage: crate::compositor::RenderableSurfaceDamage::full(),
         };
         let top = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 8,
             x: 0,
             y: 0,
@@ -6933,6 +6971,7 @@ mod tests {
         let mut updated_pixels = vec![0xffff_0000; 4 * 4];
         updated_pixels[5] = 0xff00_00ff;
         let updated_bottom = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -6978,6 +7017,7 @@ mod tests {
         let mut renderer = DesktopSceneRenderer::default();
         let mut frame = vec![0; 96 * 96];
         let initial_surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -7009,6 +7049,7 @@ mod tests {
         );
 
         let moved_surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 2,
             y: 0,
@@ -7118,6 +7159,7 @@ mod tests {
     #[test]
     fn compose_output_draws_surface_pixels() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -7262,6 +7304,7 @@ mod tests {
 
         for (transform, expected, (width, height)) in transforms {
             let surface = RenderableSurface {
+                alpha_multiplier: u32::MAX,
                 surface_id: 7,
                 x: 0,
                 y: 0,
@@ -7318,6 +7361,7 @@ mod tests {
     #[test]
     fn compose_output_interprets_viewport_source_after_transform() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -7371,6 +7415,7 @@ mod tests {
     #[test]
     fn scaled_client_surfaces_are_drawn_in_physical_output_space() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -7408,6 +7453,7 @@ mod tests {
     #[test]
     fn compose_output_keeps_server_frame_hidden() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -7443,8 +7489,25 @@ mod tests {
     }
 
     #[test]
+    fn alpha_modifier_scales_premultiplied_color_and_alpha_on_cpu() {
+        let mut surface = absolute_test_surface(7, 0, 0);
+        surface.buffer = shm_buffer(1, 1, vec![0xffff_0000]);
+        surface.alpha_multiplier = u32::MAX / 2;
+        let mut frame = vec![0xff00_00ff];
+        blit_surface_to_rect_clipped(&mut frame, 1, 1, &surface,
+            SurfaceTargetRect::new(0, 0, 1, 1), None);
+        assert_eq!(frame[0], 0xff80_007f);
+        surface.alpha_multiplier = 0;
+        frame[0] = 0xff00_00ff;
+        blit_surface_to_rect_clipped(&mut frame, 1, 1, &surface,
+            SurfaceTargetRect::new(0, 0, 1, 1), None);
+        assert_eq!(frame[0], 0xff00_00ff);
+    }
+
+    #[test]
     fn compose_output_preserves_scene_under_transparent_surface_pixels() {
         let transparent_surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -7482,6 +7545,7 @@ mod tests {
     #[test]
     fn compose_output_blends_premultiplied_alpha_surface_pixels() {
         let half_red_premultiplied = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
             y: 0,
@@ -7527,6 +7591,7 @@ mod tests {
     #[test]
     fn desktop_scene_renderer_draws_client_cursor_last_without_motion_trails() {
         let cursor_surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 99,
             x: 0,
             y: 0,
@@ -7620,6 +7685,7 @@ mod tests {
     #[test]
     fn surface_local_point_subtracts_visual_surface_origin() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 4,
             y: 6,
@@ -7655,6 +7721,7 @@ mod tests {
     #[test]
     fn surface_local_point_maps_render_target_to_committed_logical_extent() {
         let mut surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 70,
             x: 0,
             y: 0,
@@ -7692,6 +7759,7 @@ mod tests {
     #[test]
     fn surface_local_point_uses_viewport_destination_logical_extent() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 71,
             x: 0,
             y: 0,
@@ -7728,6 +7796,7 @@ mod tests {
     #[test]
     fn surface_local_point_rejects_visual_clip_and_maps_visible_content() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 72,
             x: 0,
             y: 0,
@@ -7770,6 +7839,7 @@ mod tests {
     #[test]
     fn surface_input_mapping_composes_with_presented_window_inverse_transform() {
         let surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 73,
             x: 0,
             y: 0,
@@ -7818,6 +7888,7 @@ mod tests {
     #[test]
     fn subsurface_origin_uses_parent_origin_without_surface_cascade() {
         let parent = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 1,
             x: 0,
             y: 0,
@@ -7839,6 +7910,7 @@ mod tests {
             damage: crate::compositor::RenderableSurfaceDamage::full(),
         };
         let child = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 2,
             x: 0,
             y: 0,
@@ -7868,6 +7940,7 @@ mod tests {
     #[test]
     fn surface_origins_fast_path_keeps_root_cascade_and_placements() {
         let first = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 1,
             x: 3,
             y: 4,
@@ -7889,6 +7962,7 @@ mod tests {
             damage: crate::compositor::RenderableSurfaceDamage::full(),
         };
         let second = RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id: 2,
             x: 7,
             y: 8,

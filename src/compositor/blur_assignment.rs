@@ -485,7 +485,7 @@ impl super::CompositorState {
                 &opaque_region,
                 full_opaque,
                 &layer.namespace,
-                surface.buffer.alpha_capability(),
+                surface.effective_alpha_capability(),
                 fullscreen,
                 client_request_committed,
             );
@@ -533,7 +533,7 @@ impl super::CompositorState {
             window.metadata.app_id.as_deref(),
             window.metadata.title.as_deref(),
             backend,
-            surface.buffer.alpha_capability(),
+            surface.effective_alpha_capability(),
             fullscreen,
             client_request_committed,
         )

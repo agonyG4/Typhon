@@ -389,8 +389,13 @@ impl FocusTracker {
         if now_ns < deadline {
             return None;
         }
-        let timestamp = self.current_focus_timestamp();
+        let server_timestamp = self.current_focus_timestamp();
         let pending = self.pending_focus.as_mut()?;
+        let timestamp = if matches!(pending.model, FocusModel::Input) {
+            x11rb::CURRENT_TIME
+        } else {
+            server_timestamp
+        };
         pending.repair_attempted = true;
         let elapsed_us = now_ns.saturating_sub(pending.issued_at_ns) / 1_000;
         let repair = FocusRepair {

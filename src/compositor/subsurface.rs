@@ -404,6 +404,8 @@ pub(super) struct CachedSubsurfaceCommit {
     pub(super) buffer_scale: Option<u32>,
     pub(super) buffer_transform: Option<wl_output::Transform>,
     pub(super) opaque_region: Option<SurfaceInputRegion>,
+    pub(super) alpha_multiplier: Option<u32>,
+    pub(super) color_conversion: Option<Option<crate::render_backend::yuv::Yuv420Conversion>>,
     pub(super) input_region: Option<SurfaceInputRegion>,
     pub(super) background_effect: Option<BackgroundEffectRegion>,
     /// Outer `None` is no mutation; `Some(None)` queues a coverage clear.
@@ -477,6 +479,8 @@ impl CachedSubsurfaceCommit {
             buffer_scale,
             buffer_transform,
             opaque_region,
+            alpha_multiplier,
+            color_conversion,
             input_region,
             background_effect,
             background_effect_coverage,
@@ -535,6 +539,8 @@ impl CachedSubsurfaceCommit {
         if buffer_transform.is_some() {
             self.buffer_transform = buffer_transform;
         }
+        if alpha_multiplier.is_some() { self.alpha_multiplier = alpha_multiplier; }
+        if color_conversion.is_some() { self.color_conversion = color_conversion; }
         if opaque_region.is_some() {
             self.opaque_region = opaque_region;
         }
@@ -1089,6 +1095,8 @@ mod window_geometry_tests {
             buffer_scale: None,
             buffer_transform: None,
             opaque_region: None,
+            alpha_multiplier: None,
+            color_conversion: None,
             input_region: None,
             background_effect: None,
             background_effect_coverage: None,

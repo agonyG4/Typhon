@@ -49,6 +49,7 @@
       <entry name="highlighted" value="2" summary="under the pointer or the drop target"/>
       <entry name="new" value="4" summary="an empty workspace offered as a new desktop"/>
       <entry name="fullscreen" value="8" summary="a Space holding one fullscreen window; name is its identifier"/>
+      <entry name="lifted" value="16" summary="card raised above other cards during pickup and drop"/>
     </enum>
 
     <enum name="style">

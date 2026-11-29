@@ -83,6 +83,7 @@ mod astrea_shell_capability;
 pub mod blur_assignment;
 mod clipboard_bridge;
 mod color;
+mod color_representation;
 mod commit_debug;
 mod decoration;
 mod desktop_window;
@@ -938,6 +939,7 @@ pub struct CompositorState {
     decoration_button_capture: Option<DecorationButtonCapture>,
     decoration_button_hover: Option<(WindowId, DecorationButtonKind)>,
     decoration_titlebar_click_capture: Option<(WindowId, u32)>,
+    pending_titlebar_move: Option<state::BeginWindowInteraction>,
     decoration_last_titlebar_click: Option<(WindowId, Instant, f64, f64)>,
     decoration_theme: DecorationThemeSnapshot,
     decoration_theme_error: Option<String>,
@@ -1130,14 +1132,17 @@ pub struct CompositorState {
     astrea_shortcut_registry: AstreaShortcutRegistry,
     astrea_toplevel_publisher: AstreaToplevelPublisher,
     toplevel_icons: toplevel_icon::ToplevelIcons,
+    xdg_dialogs: HashMap<u32, (ObjectId, bool)>,
     pub(in crate::compositor) workspace_presence_dirty: bool,
     astrea_toplevel_authorized_clients: HashSet<ClientId>,
     astrea_shell_authenticated_clients: HashSet<ClientId>,
     astrea_screen_captures: HashMap<ClientId, AstreaScreenCapturePending>,
     screencopy_pending: VecDeque<ScreencopyPending>,
+    window_capture_dmabuf_formats: Vec<gpu_protocol_capabilities::GpuFormat>,
     /// Last copy taken per screencopy stream, for `copy_with_damage`.
     screencopy_baselines: HashMap<screencopy::ScreencopyStreamKey, screencopy::ScreencopyBaseline>,
     wlr_toplevel_managers: Vec<wlr_foreign_toplevel::WlrToplevelManagerBinding>,
+    wlr_minimize_hints: HashMap<WindowId, wlr_foreign_toplevel::WlrMinimizeHint>,
     astrea_shell_client_pids: HashSet<u32>,
     // Start-time identity for the selection exception; PID alone is reusable.
     astrea_shell_registered_process_start_times: HashMap<u32, u64>,

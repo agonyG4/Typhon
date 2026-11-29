@@ -26,6 +26,9 @@ pub enum ProtocolGlobal {
     LinuxDrmSyncobj,
     WlDrm,
     XdgWmBase,
+    XdgWmDialog,
+    WpAlphaModifier,
+    WpColorRepresentation,
     WlOutput,
     WlSeat,
 }
@@ -59,6 +62,9 @@ impl ProtocolGlobal {
             Self::LinuxDrmSyncobj => "wp_linux_drm_syncobj_manager_v1",
             Self::WlDrm => "wl_drm",
             Self::XdgWmBase => "xdg_wm_base",
+            Self::XdgWmDialog => "xdg_wm_dialog_v1",
+            Self::WpAlphaModifier => "wp_alpha_modifier_v1",
+            Self::WpColorRepresentation => "wp_color_representation_manager_v1",
             Self::WlOutput => "wl_output",
             Self::WlSeat => "wl_seat",
         }
@@ -236,7 +242,7 @@ impl RendererProtocolCapabilities {
     }
 }
 
-pub const BASE_CLIENT_PROTOCOLS: [ProtocolGlobal; 13] = [
+pub const BASE_CLIENT_PROTOCOLS: [ProtocolGlobal; 16] = [
     ProtocolGlobal::WlCompositor,
     ProtocolGlobal::WlSubcompositor,
     ProtocolGlobal::WlShm,
@@ -248,6 +254,9 @@ pub const BASE_CLIENT_PROTOCOLS: [ProtocolGlobal; 13] = [
     ProtocolGlobal::LinuxDrmSyncobj,
     ProtocolGlobal::WlDrm,
     ProtocolGlobal::XdgWmBase,
+    ProtocolGlobal::XdgWmDialog,
+    ProtocolGlobal::WpAlphaModifier,
+    ProtocolGlobal::WpColorRepresentation,
     ProtocolGlobal::WlOutput,
     ProtocolGlobal::WlSeat,
 ];

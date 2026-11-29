@@ -280,6 +280,17 @@ impl RendererResourceState {
         telemetry: &mut ResourceTelemetry<'_>,
     ) -> RendererResult<()> {
         self.dmabuf.evict_dead(gl, egl, egl_display, telemetry);
+        #[cfg(feature = "vulkan-yuv")]
+        if let Some(bridge) = self.yuv_vulkan.as_mut() {
+            bridge.retire_stale(
+                gl,
+                egl,
+                egl_display,
+                surfaces,
+                lifecycle_surfaces,
+                client_cursor,
+            )?;
+        }
         self.surfaces.active_surface_ids.clear();
         self.surfaces
             .active_surface_ids
@@ -350,6 +361,7 @@ impl RendererResourceState {
         egl_display: egl::Display,
         inputs: SurfaceResourceInputs<'_>,
         consumers: &SurfaceConsumerPlan,
+        _allow_external_yuv: bool,
         sync_states: &[SurfaceResourceSyncState],
         telemetry: &mut ResourceTelemetry<'_>,
     ) -> RendererResult<()> {
@@ -380,6 +392,65 @@ impl RendererResourceState {
                     current_commit: SurfaceCommitCounter::default(),
                     authoritative: false,
                 });
+            #[cfg(feature = "vulkan-yuv")]
+            if _allow_external_yuv
+                // Qualification covers native-size sampling, not fractional
+                // scale, crop or transformed video planes.
+                && surface.buffer_scale == 1
+                && surface.buffer_transform == wayland_server::protocol::wl_output::Transform::Normal
+                && surface.viewport_source.is_none()
+                && surface.viewport_destination.is_none()
+                && surface.render_target_size.is_none()
+                && surface.content_uv_extent.is_none()
+                && surface.render_placement.is_none_or(|p|p==surface.placement)
+                && (surface.width,surface.height)==(surface.buffer_size().width,surface.buffer_size().height)
+                && !self.yuv_external_unavailable
+                && super::yuv_external::enabled()
+                && super::yuv_vulkan::experimental_enabled()
+                && surface
+                    .buffer
+                    .yuv_conversion()
+                    .zip(surface.dmabuf_handle())
+                    .is_some_and(|(c, h)| super::yuv_external::qualified_metadata(c, h))
+                && inputs
+                    .client_cursor
+                    .is_none_or(|cursor| cursor.surface_id != surface.surface_id)
+            {
+                if self.yuv_external.is_none() {
+                    match super::yuv_external::ExternalYuvStore::new(gl, egl, egl_display) {
+                        Ok(store) => self.yuv_external = Some(Box::new(store)),
+                        Err(error) => {
+                            self.yuv_external_unavailable = true;
+                            eprintln!("Typhon direct YUV unavailable: {error}");
+                        }
+                    }
+                }
+                if let Some(store) = self.yuv_external.as_mut() {
+                    let previous_context = egl.get_current_context();
+                    match store.prepare(gl, egl, egl_display, surface) {
+                        Ok(true) => {
+                            if let Some(bridge) = self.yuv_vulkan.as_mut() {
+                                bridge.retire_surface(gl, egl, egl_display, surface.surface_id)?;
+                            }
+                            if let Some(old) = self.surfaces.resources.remove(&surface.surface_id) {
+                                destroy_surface_resource(gl, egl, egl_display, old);
+                            }
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            if egl.get_current_context() != previous_context
+                                || egl.get_current_display() != Some(egl_display)
+                            {
+                                return Err(error);
+                            }
+                            eprintln!(
+                                "Typhon direct YUV import rejected: {error}; using Vulkan fallback"
+                            );
+                        }
+                    }
+                }
+            }
             self.realize_surface_resource(gl, egl, egl_display, surface, sync_state, telemetry)?;
         }
         self.publish_current_dmabuf_owner_metrics(telemetry);
@@ -395,6 +466,25 @@ impl RendererResourceState {
         sync_state: SurfaceResourceSyncState,
         telemetry: &mut ResourceTelemetry<'_>,
     ) -> RendererResult<()> {
+        #[cfg(feature = "vulkan-yuv")]
+        if super::yuv_vulkan::qualified_experimental_surface(surface)
+            && super::yuv_vulkan::experimental_enabled()
+        {
+            if self.yuv_vulkan.is_none() {
+                self.yuv_vulkan = Some(Box::new(super::yuv_vulkan::YuvRenderBridge::new(
+                    egl,
+                    egl_display,
+                )?));
+            }
+            self.yuv_vulkan
+                .as_mut()
+                .unwrap()
+                .prepare_committed_surface(gl, egl, egl_display, surface)?;
+            if let Some(old) = self.surfaces.resources.remove(&surface.surface_id) {
+                destroy_surface_resource(gl, egl, egl_display, old);
+            }
+            return Ok(());
+        }
         let update = self
             .surfaces
             .resources

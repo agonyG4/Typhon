@@ -19,6 +19,9 @@ fn compositor_plan_advertises_minimum_real_client_protocols() {
         "wp_linux_drm_syncobj_manager_v1",
         "wl_drm",
         "xdg_wm_base",
+        "xdg_wm_dialog_v1",
+        "wp_alpha_modifier_v1",
+        "wp_color_representation_manager_v1",
         "wl_output",
         "wl_seat",
     ];

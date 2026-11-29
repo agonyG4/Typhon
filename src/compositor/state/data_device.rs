@@ -158,6 +158,7 @@ impl CompositorState {
             .allocate_buffer_identity()
             .expect("test buffer identity");
         self.append_renderable_surface(RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id,
             x: 0,
             y: 0,

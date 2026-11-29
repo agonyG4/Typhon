@@ -1754,6 +1754,7 @@ pub(super) enum SurfaceSampling {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct EglDrawCommand {
+    pub(super) surface_alpha: f32,
     pub(super) layer: EglDrawLayer,
     pub(super) visual_group: Option<oblivion_one::compositor::VisualGroupId>,
     pub(super) bounds: EglRect,
@@ -2089,6 +2090,7 @@ pub(super) fn push_draw_command_with_quad(
     let vertex_count = vertices.len() as u32 - vertex_start;
     if vertex_count > 0 {
         commands.push(EglDrawCommand {
+            surface_alpha: 1.0,
             layer,
             visual_group: None,
             bounds: rect,
@@ -2504,6 +2506,7 @@ mod tests {
 
     fn test_command(bounds: EglRect, opaque_regions: Vec<EglRect>) -> EglDrawCommand {
         EglDrawCommand {
+            surface_alpha: 1.0,
             layer: EglDrawLayer::Solid(ServerFrameColor::OutputBackground),
             visual_group: None,
             bounds,
@@ -3874,6 +3877,7 @@ mod tests {
     fn surface_consumer_plan_excludes_occluded_and_outside_surfaces() {
         let commands = vec![
             EglDrawCommand {
+                surface_alpha: 1.0,
                 layer: EglDrawLayer::Surface(1),
                 visual_group: None,
                 bounds: EglRect::new(0.0, 0.0, 100.0, 100.0),
@@ -3886,6 +3890,7 @@ mod tests {
                 sampling: SurfaceSampling::ScaledLinear,
             },
             EglDrawCommand {
+                surface_alpha: 1.0,
                 layer: EglDrawLayer::Surface(2),
                 visual_group: None,
                 bounds: EglRect::new(0.0, 0.0, 100.0, 100.0),
@@ -3898,6 +3903,7 @@ mod tests {
                 sampling: SurfaceSampling::ScaledLinear,
             },
             EglDrawCommand {
+                surface_alpha: 1.0,
                 layer: EglDrawLayer::Surface(3),
                 visual_group: None,
                 bounds: EglRect::new(200.0, 0.0, 10.0, 10.0),
@@ -3920,6 +3926,7 @@ mod tests {
     fn surface_consumer_plan_keeps_partially_visible_surface() {
         let commands = vec![
             EglDrawCommand {
+                surface_alpha: 1.0,
                 layer: EglDrawLayer::Surface(1),
                 visual_group: None,
                 bounds: EglRect::new(0.0, 0.0, 100.0, 100.0),
@@ -3932,6 +3939,7 @@ mod tests {
                 sampling: SurfaceSampling::ScaledLinear,
             },
             EglDrawCommand {
+                surface_alpha: 1.0,
                 layer: EglDrawLayer::Surface(2),
                 visual_group: None,
                 bounds: EglRect::new(0.0, 0.0, 50.0, 100.0),
@@ -3965,6 +3973,7 @@ mod tests {
         }
         let commands = vec![
             EglDrawCommand {
+                surface_alpha: 1.0,
                 layer: EglDrawLayer::Surface(1),
                 visual_group: None,
                 bounds: EglRect::new(0.0, 0.0, 100.0, 100.0),
@@ -3977,6 +3986,7 @@ mod tests {
                 sampling: SurfaceSampling::ScaledLinear,
             },
             EglDrawCommand {
+                surface_alpha: 1.0,
                 layer: EglDrawLayer::Surface(2),
                 visual_group: None,
                 bounds: EglRect::new(0.0, 0.0, 100.0, 100.0),

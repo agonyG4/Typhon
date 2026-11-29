@@ -99,6 +99,7 @@ impl CompositorState {
         &mut self,
         keyboard: &wl_keyboard::WlKeyboard,
     ) -> bool {
+        self.restore_physical_keyboard_for_new_resource(keyboard);
         self.ensure_keyboard_state() && self.keyboard_state.send_initial_state(keyboard)
     }
 
@@ -302,6 +303,7 @@ impl CompositorState {
     }
 
     pub(crate) fn publish_keyboard_keymap(&mut self) {
+        self.restore_physical_keyboard();
         if !self.ensure_keyboard_state() {
             return;
         }
@@ -636,6 +638,7 @@ impl CompositorState {
         if !self.ensure_keyboard_state() {
             return false;
         }
+        self.restore_physical_keyboard();
         self.keyboard_state.update_physical_key(key, pressed)
     }
 
@@ -648,6 +651,7 @@ impl CompositorState {
         if !self.ensure_keyboard_state() {
             return;
         }
+        self.restore_physical_keyboard();
         if self.workspace_overview_key(key, pressed) {
             return;
         }
@@ -708,6 +712,7 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn send_keyboard_modifiers_without_key(&mut self) {
+        self.restore_physical_keyboard();
         if !self.ensure_keyboard_state() {
             return;
         }
@@ -843,6 +848,7 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn clear_keyboard_focus(&mut self) {
+        self.restore_physical_keyboard();
         let Some(surface) = self.keyboard_surface.take() else {
             return;
         };
@@ -911,6 +917,10 @@ impl CompositorState {
         }
         if self.active_confined_pointer_binding().is_some() {
             self.send_confined_pointer_motion(x, y);
+            return;
+        }
+        if self.handle_pending_titlebar_motion(x, y) {
+            self.update_interaction_pointer_position_without_client_dispatch(x, y);
             return;
         }
         if self.window_interaction_active() {

@@ -364,8 +364,9 @@ impl NativeRuntime {
         &mut self,
         job_id: crate::native_output::scanout::RenderWorkerJobId,
         control_epoch: u64,
-        result: io::Result<Vec<u8>>,
+        result: io::Result<crate::native_output::screen_capture::ScreenCapturePayload>,
     ) -> NativeResult<()> {
+        use crate::native_output::screen_capture::ScreenCapturePayload;
         let Some(pending) = self.head.pending_render_worker_capture.take() else {
             return Err(io::Error::other(
                 "render worker capture completed without reactor ownership",
@@ -379,20 +380,28 @@ impl NativeRuntime {
             )
             .into());
         }
-        if pending.cancelled {
+        if pending.cancelled || !pending.pending.is_current(&self.server) {
+            return Ok(());
+        }
+        if !self.server.screen_capture_output_is_current(pending.pending.output_id()) {
+            pending.pending.fail("output_gone");
             return Ok(());
         }
         if let Some(target) = pending.pending.window_preview_target()
-            && self
-                .server
-                .control_window_snapshot(target.window_id)
-                .is_none()
+            && (!self.server.window_capture_is_allowed()
+                || self.server.control_window_snapshot(target.window_id).is_none())
         {
             pending.pending.fail("window_gone");
             return Ok(());
         }
         let payload = match result {
-            Ok(payload) if payload.len() == pending.dimensions.payload_len => payload,
+            Ok(ScreenCapturePayload::Dmabuf) if pending.pending.dmabuf_target().is_some() => {
+                pending.pending.deliver_gpu_copy();
+                return Ok(());
+            }
+            Ok(ScreenCapturePayload::Rgba(payload))
+                if pending.pending.dmabuf_target().is_none()
+                    && payload.len() == pending.dimensions.payload_len => payload,
             Ok(_) => {
                 pending.pending.fail("render_failed");
                 return Ok(());

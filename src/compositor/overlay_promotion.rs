@@ -337,6 +337,7 @@ mod tests {
             .allocate()
             .expect("test buffer identity");
         RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id,
             x: 0,
             y: 0,

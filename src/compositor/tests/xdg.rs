@@ -595,7 +595,7 @@ fn xdg_toplevel_v5_receives_capabilities_before_initial_configure() {
 
     let state = state.unwrap();
     assert_eq!(state.toplevel_wm_capabilities_count, 1);
-    assert_eq!(state.toplevel_wm_capabilities, vec![2, 3]);
+    assert_eq!(state.toplevel_wm_capabilities, vec![2, 3, 4]);
     assert_eq!(
         state.toplevel_event_log.first().copied(),
         Some("wm_capabilities")

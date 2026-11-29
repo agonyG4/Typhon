@@ -48,8 +48,10 @@ Core/XDG request matrix, but they must remain synchronized with
 | `zwp_pointer_gestures_v1` | 3 | Implemented |
 | `zwp_text_input_manager_v3` | 2 | Implemented |
 | `zwp_input_method_manager_v2` | 1 | Implemented |
-| `zwp_virtual_keyboard_manager_v1` | 1 | Partial |
+| `zwp_virtual_keyboard_manager_v1` | 1 | Implemented (independent XKB map, modifiers, physical handoff, trusted-client policy) |
 | `wp_single_pixel_buffer_manager_v1` | 1 | Implemented |
+| `wp_alpha_modifier_v1` | 1 | Implemented (double-buffered per-surface alpha multiplier) |
+| `wp_color_representation_manager_v1` | 1 | Partial (RGB identity/full range, electrical premultiplication; YCbCr not advertised) |
 | `zxdg_exporter_v2` | 1 | Implemented |
 | `zxdg_importer_v2` | 1 | Implemented |
 | `zxdg_exporter_v1` | 1 | Implemented |
@@ -80,10 +82,11 @@ Core/XDG request matrix, but they must remain synchronized with
 | `astrea_toplevel_manager_v1` | 5 | Partial |
 | `ext_workspace_manager_v1` | 1 | Partial |
 | `xdg_wm_base` | 7 | Implemented |
+| `xdg_wm_dialog_v1` | 1 | Implemented (modal hints and parent focus redirection) |
 | `xdg_toplevel_icon_manager_v1` | 1 | Implemented (named and buffer icons; applied on the next wl_surface commit) |
 | `wl_output` | 4 | Implemented |
 | `zxdg_output_manager_v1` | 3 | Implemented |
-| `zwlr_foreign_toplevel_manager_v1` | 3 | Implemented (title, app_id, state; activate, close, minimize, maximize; fullscreen and rectangle hints ignored) |
+| `zwlr_foreign_toplevel_manager_v1` | 3 | Implemented (title, app_id, state; activate, close, minimize, maximize, fullscreen; parent events and surface-local minimize hints) |
 | `zwlr_screencopy_manager_v1` | 3 | Implemented (output and region capture into wl_shm and DMA-BUF buffers) |
 | `wl_seat` | 11 | Implemented |
 | `wp_cursor_shape_manager_v1` | 2 | Implemented (pointer capability gated) |

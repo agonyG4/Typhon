@@ -87,6 +87,8 @@ fn test_pending_shm_buffer(
             )
             .expect("buffer resource");
     PendingSurfaceBuffer {
+        alpha_multiplier: u32::MAX,
+        color_conversion: None,
         resource,
         data: PendingBufferData::Shm(buffer_data),
         x: 0,
@@ -143,6 +145,8 @@ fn test_pending_dmabuf_buffer(
         >(display_handle, object_id, buffer_data.clone())
         .expect("buffer resource");
     PendingSurfaceBuffer {
+        alpha_multiplier: u32::MAX,
+        color_conversion: None,
         resource,
         data: PendingBufferData::Dmabuf(buffer_data),
         x: 0,

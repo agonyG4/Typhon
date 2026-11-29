@@ -73,6 +73,8 @@ impl CompositorState {
             buffer_scale,
             buffer_transform,
             opaque_region,
+            alpha_multiplier,
+            color_conversion,
             input_region,
             background_effect,
             background_effect_coverage,
@@ -145,6 +147,43 @@ impl CompositorState {
         data.apply_buffer_scale_change(buffer_scale);
         data.apply_buffer_transform_change(buffer_transform);
         let opaque_region_changed = data.apply_opaque_region_change(opaque_region);
+        let (alpha_multiplier, alpha_changed) = data.apply_alpha_multiplier(alpha_multiplier);
+        if alpha_changed {
+            if let Some(current) = self.current_surface_buffers.get_mut(&surface_id) {
+                current.set_alpha_multiplier(alpha_multiplier);
+            }
+            if let Some(cursor) = self.client_cursor_surfaces.get_mut(&surface_id) {
+                cursor.alpha_multiplier = alpha_multiplier;
+            }
+            if let Some(root) = self.minimized_root_surface_id_for_surface(surface_id)
+                .and_then(|root| self.window_id_for_surface(root))
+                && let Some(surface) = self.window_mut(root)
+                    .and_then(|window| window.state.minimized_surface_mut(surface_id)) {
+                surface.alpha_multiplier = alpha_multiplier;
+                surface.damage = RenderableSurfaceDamage::Full;
+            }
+        }
+        let color_changed = color_conversion.is_some_and(|conversion| {
+            self.current_surface_buffers.get(&surface_id).is_some_and(|current| current.color_conversion() != conversion)
+        });
+        // Retained mapping changes must update the published snapshot, not
+        // the immutable client DMA-BUF identity. Attachment changes carry
+        // their own representation into materialization below.
+        if let Some(conversion) = color_conversion && attachment.is_none() {
+            if let Some(current) = self.current_surface_buffers.get_mut(&surface_id) {
+                current.set_color_conversion(conversion);
+            }
+            if let Some(cursor) = self.client_cursor_surfaces.get_mut(&surface_id) {
+                cursor.buffer.set_yuv_conversion(conversion);
+            }
+            if let Some(root) = self.minimized_root_surface_id_for_surface(surface_id)
+                .and_then(|root| self.window_id_for_surface(root))
+                && let Some(surface) = self.window_mut(root)
+                    .and_then(|window| window.state.minimized_surface_mut(surface_id)) {
+                surface.buffer.set_yuv_conversion(conversion);
+                if color_changed { surface.damage = RenderableSurfaceDamage::Full; }
+            }
+        }
         let renderable_index = self.renderable_surface_index(surface_id);
         let (opaque_width, opaque_height) = retained_mapping
             .map(|mapping| (mapping.surface_size.width, mapping.surface_size.height))
@@ -161,6 +200,8 @@ impl CompositorState {
             renderable_index.and_then(|index| self.renderable_surfaces.get_mut(index))
         {
             renderable.set_opaque_region(opaque_region.clone());
+            renderable.alpha_multiplier = alpha_multiplier;
+            if let Some(conversion) = color_conversion && attachment.is_none() { renderable.buffer.set_yuv_conversion(conversion); }
         }
         let input_region_changed = data.apply_input_region_change(input_region);
         let background_effect_changed = data.apply_background_effect_change(background_effect);
@@ -179,7 +220,7 @@ impl CompositorState {
         let damage = damage.or(window_geometry
             .is_some()
             .then_some(RenderableSurfaceDamage::Full));
-        let damage = damage.or(opaque_region_changed.then_some(RenderableSurfaceDamage::Full));
+        let damage = if alpha_changed || color_changed { Some(RenderableSurfaceDamage::Full) } else { damage.or(opaque_region_changed.then_some(RenderableSurfaceDamage::Full)) };
         let pointer_hit_generation_before_publication = self.pointer_hit_generation;
         let render_generation_before_publication = self.render_generation;
         let inactive_subsurface = self.subsurface_content_is_inactive(surface_id);
@@ -187,6 +228,8 @@ impl CompositorState {
         match attachment {
             Some(PendingSurfaceAttachment::Buffer(mut pending)) => {
                 pending.opaque_region = opaque_region;
+                pending.alpha_multiplier = alpha_multiplier;
+                pending.color_conversion = color_conversion.flatten();
                 if let Some((x, y)) = offset {
                     pending.x = x;
                     pending.y = y;
@@ -327,7 +370,7 @@ impl CompositorState {
                 self.surface_is_visible_in_active_scene(surface_id),
             );
             self.refresh_effect_scene_summary();
-        } else if opaque_region_changed && self.blur_assignment.config().enabled {
+        } else if (opaque_region_changed || alpha_changed) && self.blur_assignment.config().enabled {
             // Automatic blur skips windows whose opaque region covers them,
             // so an opaque region change can add or drop a blur instance.
             let summary = self.resolved_effect_scene().summary;

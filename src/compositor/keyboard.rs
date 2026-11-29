@@ -67,6 +67,16 @@ mod xkb_compat {
 const WL_KEYBOARD_REPEAT_INFO_SINCE: u32 = 4;
 const XKB_EVDEV_OFFSET: u32 = 8;
 
+pub(super) fn virtual_keymap_file(text: &str) -> io::Result<(File, u32)> {
+    let path = unique_runtime_file_path("oblivion-one-virtual-keymap");
+    let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+    let _ = fs::remove_file(&path);
+    file.write_all(text.as_bytes())?;
+    file.write_all(&[0])?;
+    file.rewind()?;
+    Ok((file, u32::try_from(text.len() + 1).map_err(io::Error::other)?))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyboardConfig {
     pub rules: Option<String>,

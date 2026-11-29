@@ -96,6 +96,7 @@ pub(super) fn x11_scanout_surface(
         .expect("XWayland test dmabuf"),
     );
     RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id,
         x: 0,
         y: 0,

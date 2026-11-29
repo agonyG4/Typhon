@@ -310,7 +310,7 @@ impl super::GlesSceneRenderer {
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter);
             if let Some(location) = scene.presentation_opacity_location.as_ref() {
-                gl.uniform_1_f32(Some(location), 1.0);
+                gl.uniform_1_f32(Some(location), quad.alpha);
             }
             // The overlay geometry buffer is reused; the next frame re-uploads
             // its own cursor geometry.

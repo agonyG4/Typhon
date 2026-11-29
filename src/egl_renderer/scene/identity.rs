@@ -363,6 +363,8 @@ fn geometry_extension_signature(surface: &RenderableSurface) -> u64 {
         mix(p.root_mode as u64);
     }
     mix(surface.render_backend as u64);
+    mix(u64::from(surface.alpha_multiplier));
+    if let Some(conversion) = surface.buffer.yuv_conversion() { mix(conversion.signature()); }
     if let Some(size) = surface.render_target_size {
         mix(1);
         mix(u64::from(size.width));

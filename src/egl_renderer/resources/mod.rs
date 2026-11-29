@@ -6,6 +6,14 @@ pub(in crate::egl_renderer) mod surface;
 mod tests;
 mod ui;
 mod upload;
+#[cfg(feature = "vulkan-yuv")]
+pub(in crate::egl_renderer) mod yuv_external;
+#[cfg(feature = "vulkan-yuv")]
+#[allow(dead_code)] // Activated only after protocol and buffer admission qualification.
+mod yuv_vulkan;
+#[cfg(feature = "vulkan-yuv")]
+#[allow(unused_imports)]
+pub(in crate::egl_renderer) use yuv_vulkan::YuvTextureLease;
 
 pub(crate) use image::EglImageGuard;
 
@@ -61,6 +69,10 @@ impl WallpaperImportedImage {
 #[derive(Clone, Copy)]
 pub(in crate::egl_renderer) struct ResourceTextureView<'a> {
     surfaces: &'a HashMap<u32, EglSurfaceResource>,
+    #[cfg(feature = "vulkan-yuv")]
+    yuv_vulkan: Option<&'a yuv_vulkan::YuvRenderBridge>,
+    #[cfg(feature = "vulkan-yuv")]
+    yuv_external: Option<&'a yuv_external::ExternalYuvStore>,
     dmabuf_registry: &'a DmabufResourceState,
     frames: &'a HashMap<compositor::ServerFrameColor, EglImageResource>,
     decorations: &'a HashMap<DecorationResourceKey, EglImageResource>,
@@ -125,12 +137,27 @@ pub(crate) struct ResourceSurfaceDiagnosticIdentity {
 }
 
 impl ResourceTextureView<'_> {
+    #[cfg(feature = "vulkan-yuv")]
+    pub(in crate::egl_renderer) fn external_yuv_for_surface(
+        &self,
+        id: u32,
+    ) -> Option<yuv_external::ExternalDraw> {
+        self.yuv_external?.draw(id)
+    }
+
     pub(in crate::egl_renderer) fn texture_for_surface(
         &self,
         surface_id: u32,
     ) -> Option<glow::Texture> {
         if self.wallpaper_surface == Some(surface_id) && self.wallpaper_texture.is_some() {
             return self.wallpaper_texture;
+        }
+        #[cfg(feature = "vulkan-yuv")]
+        if let Some(texture) = self
+            .yuv_vulkan
+            .and_then(|bridge| bridge.surface_texture(surface_id))
+        {
+            return Some(texture);
         }
         match self.surfaces.get(&surface_id)? {
             EglSurfaceResource::Uploaded { image, .. } => Some(image.texture),
@@ -142,6 +169,20 @@ impl ResourceTextureView<'_> {
         &self,
         surface_id: u32,
     ) -> Option<ResourceSurfaceDiagnosticIdentity> {
+        #[cfg(feature = "vulkan-yuv")]
+        if let Some((buffer_id, generation)) = self
+            .yuv_vulkan
+            .and_then(|bridge| bridge.surface_identity(surface_id))
+        {
+            return Some(ResourceSurfaceDiagnosticIdentity {
+                resource_present: true,
+                resource_egl_image_backed: true,
+                resource_generation: generation,
+                resource_dmabuf_backed: true,
+                resource_dmabuf_buffer_id: buffer_id,
+                resource_shm_synced_commit: None,
+            });
+        }
         match self.surfaces.get(&surface_id)? {
             EglSurfaceResource::Uploaded {
                 image,
@@ -216,6 +257,12 @@ pub(super) struct RendererResourceState {
     dmabuf: DmabufResourceState,
     ui: UiResourceStore,
     upload: UploadScratch,
+    #[cfg(feature = "vulkan-yuv")]
+    yuv_vulkan: Option<Box<yuv_vulkan::YuvRenderBridge>>,
+    #[cfg(feature = "vulkan-yuv")]
+    yuv_external: Option<Box<yuv_external::ExternalYuvStore>>,
+    #[cfg(feature = "vulkan-yuv")]
+    yuv_external_unavailable: bool,
     wallpaper_texture: Option<glow::Texture>,
     wallpaper_surface: Option<u32>,
     #[cfg(feature = "wallpaper-runtime")]
@@ -229,6 +276,12 @@ impl RendererResourceState {
             dmabuf: DmabufResourceState::new(image_target_texture_2d),
             ui: UiResourceStore::default(),
             upload: UploadScratch::default(),
+            #[cfg(feature = "vulkan-yuv")]
+            yuv_vulkan: None,
+            #[cfg(feature = "vulkan-yuv")]
+            yuv_external: None,
+            #[cfg(feature = "vulkan-yuv")]
+            yuv_external_unavailable: false,
             wallpaper_texture: None,
             wallpaper_surface: None,
             #[cfg(feature = "wallpaper-runtime")]
@@ -236,9 +289,75 @@ impl RendererResourceState {
         }
     }
 
+    #[cfg(feature = "vulkan-yuv")]
+    pub(in crate::egl_renderer) fn begin_external_yuv_frame(
+        &mut self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        display: egl::Display,
+    ) {
+        if let Some(store) = self.yuv_external.as_mut() {
+            store.finish_frame(gl, egl, display);
+            store.begin_frame(gl, egl, display);
+        }
+    }
+    #[cfg(feature = "vulkan-yuv")]
+    pub(in crate::egl_renderer) fn finish_external_yuv_frame(
+        &mut self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        display: egl::Display,
+    ) {
+        if let Some(store) = self.yuv_external.as_mut() {
+            store.finish_frame(gl, egl, display);
+        }
+    }
+    /// Explicit auxiliary YUV entrypoint, deliberately outside ordinary
+    /// surface admission. Client acquire/release must be wired before use.
+    #[cfg(feature = "vulkan-yuv")]
+    #[allow(dead_code)]
+    pub(in crate::egl_renderer) fn prepare_yuv_texture(
+        &mut self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        display: egl::Display,
+        ids: &mut oblivion_one::render_backend::buffer::BufferIdAllocator,
+        source_id: &oblivion_one::render_backend::buffer::BufferIdentity,
+        source: &oblivion_one::render_backend::buffer::DmabufBufferHandle,
+        conversion: oblivion_one::render_backend::yuv::Yuv420Conversion,
+        acquire: Option<std::os::fd::OwnedFd>,
+    ) -> RendererResult<YuvTextureLease> {
+        if self.yuv_vulkan.is_none() {
+            self.yuv_vulkan = Some(Box::new(yuv_vulkan::YuvRenderBridge::new(egl, display)?));
+        }
+        self.yuv_vulkan.as_mut().unwrap().prepare(
+            gl, egl, display, ids, source_id, source, conversion, acquire,
+        )
+    }
+
+    #[cfg(feature = "vulkan-yuv")]
+    #[allow(dead_code)]
+    pub(in crate::egl_renderer) fn release_yuv_texture(
+        &mut self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        display: egl::Display,
+        lease: YuvTextureLease,
+    ) -> RendererResult<()> {
+        let bridge = self
+            .yuv_vulkan
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("YUV bridge not initialized"))?;
+        bridge.release(gl, egl, display, lease)
+    }
+
     pub(in crate::egl_renderer) fn texture_view(&self) -> ResourceTextureView<'_> {
         ResourceTextureView {
             surfaces: &self.surfaces.resources,
+            #[cfg(feature = "vulkan-yuv")]
+            yuv_vulkan: self.yuv_vulkan.as_deref(),
+            #[cfg(feature = "vulkan-yuv")]
+            yuv_external: self.yuv_external.as_deref(),
             dmabuf_registry: &self.dmabuf,
             frames: &self.ui.frames,
             decorations: &self.ui.decorations,
@@ -343,6 +462,14 @@ impl RendererResourceState {
         egl: &EglInstance,
         egl_display: egl::Display,
     ) {
+        #[cfg(feature = "vulkan-yuv")]
+        if let Some(bridge) = self.yuv_vulkan.take() {
+            bridge.destroy(gl, egl, egl_display);
+        }
+        #[cfg(feature = "vulkan-yuv")]
+        if let Some(store) = self.yuv_external.take() {
+            store.destroy(gl, egl, egl_display);
+        }
         self.ui.destroy_cursor(gl, egl, egl_display);
         self.ui.destroy_frames(gl, egl, egl_display);
         self.ui.destroy_decorations(gl, egl, egl_display);
@@ -350,6 +477,26 @@ impl RendererResourceState {
         self.dmabuf.destroy_all(gl, egl, egl_display);
     }
 
+    #[cfg(all(test, feature = "vulkan-yuv-qualification"))]
+    pub(super) fn test_prepare_external_yuv(
+        &mut self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        display: egl::Display,
+        surface: &compositor::RenderableSurface,
+    ) -> RendererResult<bool> {
+        if self.yuv_external.is_none() {
+            self.yuv_external = Some(Box::new(yuv_external::ExternalYuvStore::new(
+                gl, egl, display,
+            )?));
+        }
+        let store = self.yuv_external.as_mut().unwrap();
+        if store.prepare(gl, egl, display, surface)? {
+            return Ok(true);
+        }
+        store.test_wait_qualification();
+        store.prepare(gl, egl, display, surface)
+    }
     #[cfg(test)]
     pub(super) fn test_configure_texture(gl: &glow::Context) {
         image::configure_texture(gl);

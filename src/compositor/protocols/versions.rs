@@ -600,11 +600,14 @@ pub(crate) const ZWP_TEXT_INPUT_MANAGER_V3: u32 = 2;
 pub(crate) const ZWP_INPUT_METHOD_MANAGER_V2: u32 = 1;
 pub(crate) const ZWP_VIRTUAL_KEYBOARD_MANAGER_V1: u32 = 1;
 pub(crate) const WP_SINGLE_PIXEL_BUFFER_MANAGER_V1: u32 = 1;
+pub(crate) const WP_ALPHA_MODIFIER_V1: u32 = 1;
+pub(crate) const WP_COLOR_REPRESENTATION_MANAGER_V1: u32 = 1;
 pub(crate) const ZXDG_EXPORTER_V2: u32 = 1;
 pub(crate) const ZXDG_IMPORTER_V2: u32 = 1;
 pub(crate) const ZXDG_EXPORTER_V1: u32 = 1;
 pub(crate) const ZXDG_IMPORTER_V1: u32 = 1;
 pub(crate) const XDG_TOPLEVEL_DRAG_MANAGER_V1: u32 = 1;
+pub(crate) const XDG_WM_DIALOG_V1: u32 = 1;
 pub(crate) const WP_SECURITY_CONTEXT_MANAGER_V1: u32 = 1;
 pub(crate) const EXT_FOREIGN_TOPLEVEL_IMAGE_CAPTURE_SOURCE_MANAGER_V1: u32 = 1;
 pub(crate) const XWAYLAND_SHELL_V1: u32 = crate::xwayland::XWAYLAND_SHELL_V1_VERSION;
@@ -676,6 +679,9 @@ pub(crate) const ALL_GLOBALS: &[GlobalAdvertisement] = &[
     ),
     GlobalAdvertisement::new("astrea_toplevel_manager_v1", ASTREA_TOPLEVEL_MANAGER_V1),
     GlobalAdvertisement::new("xdg_wm_base", XDG_WM_BASE),
+    GlobalAdvertisement::new("xdg_wm_dialog_v1", XDG_WM_DIALOG_V1),
+    GlobalAdvertisement::new("wp_alpha_modifier_v1", WP_ALPHA_MODIFIER_V1),
+    GlobalAdvertisement::new("wp_color_representation_manager_v1", WP_COLOR_REPRESENTATION_MANAGER_V1),
     GlobalAdvertisement::new("xdg_toplevel_icon_manager_v1", 1),
     GlobalAdvertisement::new("wl_output", WL_OUTPUT),
     GlobalAdvertisement::new("zxdg_output_manager_v1", ZXDG_OUTPUT_MANAGER_V1),

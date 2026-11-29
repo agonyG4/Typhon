@@ -242,6 +242,7 @@ pub struct ContentUvExtent {
 #[derive(Debug, Clone)]
 pub struct RenderableSurface {
     pub surface_id: u32,
+    pub alpha_multiplier: u32,
     pub x: i32,
     pub y: i32,
     // Logical extent of the currently committed wl_surface content.
@@ -277,6 +278,19 @@ pub struct RenderableSurface {
 }
 
 impl RenderableSurface {
+    pub fn alpha_factor(&self) -> f32 {
+        (f64::from(self.alpha_multiplier) / f64::from(u32::MAX)) as f32
+    }
+
+    pub fn alpha_is_identity(&self) -> bool {
+        self.alpha_multiplier == u32::MAX
+    }
+
+    pub fn effective_alpha_capability(&self) -> crate::blur_policy::SurfaceAlphaCapability {
+        if self.alpha_is_identity() { self.buffer.alpha_capability() }
+        else { crate::blur_policy::SurfaceAlphaCapability::AlphaCapable }
+    }
+
     #[allow(dead_code)]
     pub fn opaque_region(&self) -> SurfaceOpaqueRegion {
         self.opaque_region_ref().clone()
@@ -284,6 +298,9 @@ impl RenderableSurface {
 
     /// Borrow the committed opacity proof without cloning its rectangles.
     pub fn opaque_region_ref(&self) -> &SurfaceOpaqueRegion {
+        if !self.alpha_is_identity() {
+            return &SurfaceOpaqueRegion::None;
+        }
         #[cfg(not(test))]
         {
             &self.opaque_region

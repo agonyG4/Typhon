@@ -2345,6 +2345,7 @@ mod tests {
 
         let size = BufferSize::new(80, 40).unwrap();
         RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id,
             x: 0,
             y: 0,

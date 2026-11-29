@@ -10,8 +10,11 @@ path = "src/bin/astreactl.rs"
 [features]
 default = ["wallpaper-runtime"]
 wallpaper-runtime = []
+vulkan-yuv = ["dep:ash"]
+vulkan-yuv-qualification = ["vulkan-yuv"]
 
 [dependencies]
+ash = { version = "0.38", optional = true }
 ab_glyph = "0.2.32"
 bitflags = "2.13.0"
 bytemuck = "1.25.0"

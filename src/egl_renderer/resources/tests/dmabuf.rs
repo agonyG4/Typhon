@@ -1140,6 +1140,7 @@ fn test_dmabuf_surface(
 ) -> RenderableSurface {
     let size = handle.size();
     RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id,
         x: 0,
         y: 0,

@@ -18,7 +18,8 @@
 
 use std::collections::HashSet;
 use std::os::fd::AsFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{fs::File, io, os::unix::fs::FileExt, sync::Mutex};
+use xkbcommon::xkb;
 
 use wayland_protocols::wp::text_input::zv3::server::{
     zwp_text_input_manager_v3, zwp_text_input_v3,
@@ -154,8 +155,7 @@ pub(super) struct TextInputRuntime {
     /// The enabled text input on the keyboard-focused surface.
     active: Option<ObjectId>,
     input_method: Option<InputMethodRecord>,
-    /// Set while a virtual-keyboard key is delivered.
-    virtual_key_bypass: bool,
+    virtual_keyboard: Option<ActiveVirtualKeyboard>,
 }
 
 impl TextInputRuntime {
@@ -178,9 +178,98 @@ impl TextInputRuntime {
     }
 }
 
+const MAX_VIRTUAL_KEYMAP_BYTES: u32 = 1024 * 1024;
+
+#[derive(Debug)]
+struct VirtualKeymap {
+    text: Arc<str>,
+    min_key: u32,
+    max_key: u32,
+    modifier_mask: u32,
+    groups: u32,
+}
+
+impl VirtualKeymap {
+    fn read(format: u32, fd: std::os::fd::OwnedFd, size: u32) -> io::Result<Self> {
+        let file = File::from(fd);
+        let metadata = file.metadata()?;
+        if format != 1
+            || !(2..=MAX_VIRTUAL_KEYMAP_BYTES).contains(&size)
+            || !metadata.is_file()
+            || metadata.len() < u64::from(size)
+        {
+            return Err(io::Error::other(
+                "invalid virtual keyboard keymap descriptor",
+            ));
+        }
+        let mut bytes = vec![0; size as usize];
+        file.read_exact_at(&mut bytes, 0)?;
+        let text = std::ffi::CStr::from_bytes_with_nul(&bytes)
+            .map_err(io::Error::other)?
+            .to_str()
+            .map_err(io::Error::other)?;
+        // A wire keymap must be self-contained, not resolve user-controlled
+        // includes or inherit XKB environment settings in the compositor.
+        let context =
+            xkb::Context::new(xkb::CONTEXT_NO_DEFAULT_INCLUDES | xkb::CONTEXT_NO_ENVIRONMENT_NAMES);
+        let keymap = xkb::Keymap::new_from_string(
+            &context,
+            text.to_owned(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .ok_or_else(|| io::Error::other("invalid XKB keymap"))?;
+        let groups = keymap.num_layouts();
+        if groups == 0 {
+            return Err(io::Error::other("virtual keymap has no layouts"));
+        }
+        let modifier_mask = if keymap.num_mods() >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << keymap.num_mods()) - 1
+        };
+        let min_key = keymap.min_keycode().raw().saturating_sub(8);
+        let max_key = keymap.max_keycode().raw().saturating_sub(8);
+        if max_key > 65535 || max_key < min_key {
+            return Err(io::Error::other("virtual keymap keycode range unsupported"));
+        }
+        let serialized = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        if serialized.len() >= MAX_VIRTUAL_KEYMAP_BYTES as usize {
+            return Err(io::Error::other("serialized virtual keymap is too large"));
+        }
+        Ok(Self {
+            text: Arc::from(serialized),
+            min_key,
+            max_key,
+            modifier_mask,
+            groups,
+        })
+    }
+
+    fn valid_modifiers(&self, mods: KeyboardSerializedState) -> bool {
+        (mods.depressed | mods.latched | mods.locked) & !self.modifier_mask == 0
+            && mods.group < self.groups
+    }
+}
+
+#[derive(Debug, Default)]
+struct VirtualKeyboardState {
+    keymap: Option<VirtualKeymap>,
+    modifiers: KeyboardSerializedState,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct VirtualKeyboardData {
-    keymap_set: AtomicBool,
+    state: Mutex<VirtualKeyboardState>,
+}
+
+#[derive(Debug)]
+struct ActiveVirtualKeyboard {
+    owner: ObjectId,
+    surface: wl_surface::WlSurface,
+    keymap: Arc<str>,
+    pressed: HashSet<u32>,
+    modifiers: KeyboardSerializedState,
 }
 
 pub(super) fn register_text_input_globals(display: &DisplayHandle) {
@@ -211,7 +300,11 @@ impl CompositorState {
     /// Follow keyboard focus: leave the old surface (deactivating the input
     /// method if its text input was active) and enter the new one.
     pub(in crate::compositor) fn text_input_focus_changed(&mut self) {
-        let focus = self.keyboard_surface.clone().filter(Resource::is_alive);
+        let focus = self
+            .keyboard_surface
+            .clone()
+            .filter(Resource::is_alive)
+            .filter(|_| !self.session_lock.hides_content());
         self.text_input
             .text_inputs
             .retain(|record| record.resource.is_alive());
@@ -253,10 +346,15 @@ impl CompositorState {
 
     fn text_input_commit(&mut self, id: &ObjectId) {
         let active = self.text_input.active.clone();
+        let locked = self.session_lock.hides_content();
         let Some(record) = self.text_input.record_mut(id) else {
             return;
         };
         record.commits = record.commits.wrapping_add(1);
+        if locked {
+            record.pending = TextFieldPending::default();
+            return;
+        }
         let pending = std::mem::take(&mut record.pending);
         let mut enabled_now = false;
         if let Some(enable) = pending.enable {
@@ -311,6 +409,9 @@ impl CompositorState {
     }
 
     fn active_text_field_state(&self) -> Option<TextFieldState> {
+        if self.session_lock.hides_content() {
+            return None;
+        }
         let active = self.text_input.active.as_ref()?;
         self.text_input
             .text_inputs
@@ -337,7 +438,10 @@ impl CompositorState {
     }
 
     fn input_method_deactivate(&mut self) {
-        if let Some(input_method) = self.text_input.input_method() {
+        if let Some(input_method) = self.text_input.input_method.as_mut()
+            && input_method.resource.is_alive()
+        {
+            input_method.pending = InputMethodPending::default();
             input_method.resource.deactivate();
             input_method.resource.done();
         }
@@ -493,6 +597,9 @@ impl CompositorState {
             return;
         };
         let pending = std::mem::take(&mut input_method.pending);
+        if self.session_lock.hides_content() {
+            return;
+        }
         let Some(active) = self.text_input.active.clone() else {
             return;
         };
@@ -547,7 +654,15 @@ impl CompositorState {
         pressed: bool,
         modifiers_changed: bool,
     ) -> bool {
-        if self.text_input.virtual_key_bypass {
+        if self.session_lock.hides_content() {
+            if let Some(grab) = self
+                .text_input
+                .input_method
+                .as_mut()
+                .and_then(|im| im.grab.as_mut())
+            {
+                grab.pressed.clear();
+            }
             return false;
         }
         let active = self.text_input.active.is_some();
@@ -617,10 +732,166 @@ impl CompositorState {
             .filter(|grab| grab.resource.is_alive())
     }
 
-    fn send_virtual_keyboard_key(&mut self, key: u32, pressed: bool) {
-        self.text_input.virtual_key_bypass = true;
-        self.send_keyboard_key_after_state_update(key, pressed, false);
-        self.text_input.virtual_key_bypass = false;
+    fn virtual_keyboard_target(&mut self) -> Option<wl_surface::WlSurface> {
+        if self.session_lock.hides_content() || self.workspace_overview_owns_input() {
+            return None;
+        }
+        let surface = self.focused_surface.clone().filter(Resource::is_alive)?;
+        self.ensure_keyboard_focus(&surface);
+        self.keyboard_surface
+            .clone()
+            .filter(|focused| same_surface_resource(focused, &surface))
+    }
+
+    fn activate_virtual_keyboard(
+        &mut self,
+        owner: &ObjectId,
+        map: &VirtualKeymap,
+        modifiers: KeyboardSerializedState,
+    ) -> bool {
+        // A physical key already delivered to the application must keep its
+        // original mapping until released. Forwarded IM-grab keys are exempt:
+        // they have not yet been delivered to the application.
+        let grab = self.input_method_grab();
+        if self.pressed_keys.iter().any(|key| {
+            !grab.is_some_and(|grab| {
+                grab.pressed.contains(key) && owner.same_client_as(&grab.resource.id())
+            })
+        }) {
+            return false;
+        }
+        let Some(surface) = self.virtual_keyboard_target() else {
+            return false;
+        };
+        let same = self
+            .text_input
+            .virtual_keyboard
+            .as_ref()
+            .is_some_and(|active| {
+                active.owner == *owner
+                    && same_surface_resource(&active.surface, &surface)
+                    && Arc::ptr_eq(&active.keymap, &map.text)
+            });
+        if !same {
+            self.restore_physical_keyboard();
+            let Ok((file, size)) = super::keyboard::virtual_keymap_file(&map.text) else {
+                return false;
+            };
+            for keyboard in self.keyboard_resources.iter().filter(|keyboard| {
+                keyboard.is_alive() && resource_belongs_to_surface_client(*keyboard, &surface)
+            }) {
+                keyboard.keymap(wl_keyboard::KeymapFormat::XkbV1, file.as_fd(), size);
+            }
+            self.text_input.virtual_keyboard = Some(ActiveVirtualKeyboard {
+                owner: owner.clone(),
+                surface: surface.clone(),
+                keymap: map.text.clone(),
+                pressed: HashSet::new(),
+                modifiers,
+            });
+            let serial = self.next_configure_serial();
+            self.send_keyboard_modifiers(&surface, serial, modifiers);
+        } else if let Some(active) = self.text_input.virtual_keyboard.as_mut()
+            && active.modifiers != modifiers
+        {
+            active.modifiers = modifiers;
+            let serial = self.next_configure_serial();
+            self.send_keyboard_modifiers(&surface, serial, modifiers);
+        }
+        true
+    }
+
+    fn send_virtual_keyboard_key(
+        &mut self,
+        owner: &ObjectId,
+        map: &VirtualKeymap,
+        modifiers: KeyboardSerializedState,
+        time: u32,
+        key: u32,
+        pressed: bool,
+    ) {
+        // Late releases from a superseded virtual keyboard must never land in
+        // another client's focus or release a physical key.
+        if !pressed
+            && !self
+                .text_input
+                .virtual_keyboard
+                .as_ref()
+                .is_some_and(|active| active.owner == *owner && active.pressed.contains(&key))
+        {
+            return;
+        }
+        if !self.activate_virtual_keyboard(owner, map, modifiers) {
+            return;
+        }
+        let Some(active) = self.text_input.virtual_keyboard.as_mut() else {
+            return;
+        };
+        let changed = if pressed {
+            active.pressed.insert(key)
+        } else {
+            active.pressed.remove(&key)
+        };
+        if !changed {
+            return;
+        }
+        let surface = active.surface.clone();
+        let serial = self.next_configure_serial();
+        let key_state = if pressed {
+            wl_keyboard::KeyState::Pressed
+        } else {
+            wl_keyboard::KeyState::Released
+        };
+        // Deliver only to the focused application. No shortcut processing,
+        // physical pressed-key mutation, input-method loop or activation grant.
+        for keyboard in self.keyboard_resources.iter().filter(|keyboard| {
+            keyboard.is_alive() && resource_belongs_to_surface_client(*keyboard, &surface)
+        }) {
+            keyboard.key(serial, time, key, key_state);
+        }
+    }
+
+    pub(in crate::compositor) fn restore_physical_keyboard_for_new_resource(
+        &mut self,
+        keyboard: &wl_keyboard::WlKeyboard,
+    ) {
+        if self
+            .text_input
+            .virtual_keyboard
+            .as_ref()
+            .is_some_and(|active| resource_belongs_to_surface_client(keyboard, &active.surface))
+        {
+            self.restore_physical_keyboard();
+        }
+    }
+
+    pub(in crate::compositor) fn restore_physical_keyboard(&mut self) {
+        let Some(active) = self.text_input.virtual_keyboard.take() else {
+            return;
+        };
+        let serial = self.next_configure_serial();
+        let time = wayland_event_time();
+        let surface = active.surface;
+        for keyboard in self.keyboard_resources.iter().filter(|keyboard| {
+            keyboard.is_alive() && resource_belongs_to_surface_client(*keyboard, &surface)
+        }) {
+            for key in &active.pressed {
+                keyboard.key(serial, time, *key, wl_keyboard::KeyState::Released);
+            }
+            let _ = self.keyboard_state.send_keymap(keyboard);
+        }
+        self.send_keyboard_modifiers(&surface, serial, self.keyboard_serialized_state());
+    }
+
+    fn retire_virtual_keyboard(&mut self, owner: &ObjectId) {
+        if self
+            .text_input
+            .virtual_keyboard
+            .as_ref()
+            .is_some_and(|active| active.owner == *owner)
+        {
+            self.restore_physical_keyboard();
+        }
     }
 }
 
@@ -770,11 +1041,11 @@ impl GlobalDispatch<zwp_input_method_manager_v2::ZwpInputMethodManagerV2, ()> fo
 impl Dispatch<zwp_input_method_manager_v2::ZwpInputMethodManagerV2, ()> for CompositorState {
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         _resource: &zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
         request: zwp_input_method_manager_v2::Request,
         _data: &(),
-        _handle: &DisplayHandle,
+        handle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
         let zwp_input_method_manager_v2::Request::GetInputMethod {
@@ -785,7 +1056,11 @@ impl Dispatch<zwp_input_method_manager_v2::ZwpInputMethodManagerV2, ()> for Comp
             return;
         };
         let resource = data_init.init(input_method, ());
-        if state.text_input.input_method().is_some() {
+        if !super::security_context::trusted_input_client(client, handle)
+            && !(state.astrea_shell_mutation_allowed(client)
+                && !super::security_context::client_is_sandboxed(client))
+            || state.text_input.input_method().is_some()
+        {
             resource.unavailable();
             return;
         }
@@ -815,15 +1090,15 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for CompositorState {
         match request {
             zwp_input_method_v2::Request::GetInputPopupSurface { id, surface } => {
                 let popup = data_init.init(id, ());
+                if !primary {
+                    return;
+                }
                 let surface_id = compositor_surface_id(&surface);
                 if state
                     .assign_surface_role(surface_id, SurfaceRole::InputPopup)
                     .is_err()
                 {
                     resource.post_error(0u32, "input popup surface already has a role");
-                    return;
-                }
-                if !primary {
                     return;
                 }
                 if let Some(input_method) = state.text_input.input_method.as_mut() {
@@ -1010,17 +1285,30 @@ impl Dispatch<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, ()>
     for CompositorState
 {
     fn request(
-        _state: &mut Self,
-        _client: &Client,
-        _resource: &zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
+        state: &mut Self,
+        client: &Client,
+        resource: &zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
         request: zwp_virtual_keyboard_manager_v1::Request,
         _data: &(),
-        _handle: &DisplayHandle,
+        handle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
         if let zwp_virtual_keyboard_manager_v1::Request::CreateVirtualKeyboard { seat: _, id } =
             request
         {
+            if !super::security_context::trusted_input_client(client, handle)
+                && !(state.astrea_shell_mutation_allowed(client)
+                    && !super::security_context::client_is_sandboxed(client))
+            {
+                data_init.init(id, VirtualKeyboardData::default());
+                state.post_protocol_error(
+                    client,
+                    resource,
+                    zwp_virtual_keyboard_manager_v1::Error::Unauthorized,
+                    "virtual keyboard requires a trusted input executable or authenticated shell",
+                );
+                return;
+            }
             data_init.init(id, VirtualKeyboardData::default());
         }
     }
@@ -1031,44 +1319,98 @@ impl Dispatch<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1, VirtualKeyboardData
 {
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         resource: &zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
         request: zwp_virtual_keyboard_v1::Request,
         data: &VirtualKeyboardData,
         _handle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        let mut record = data.state.lock().unwrap_or_else(|e| e.into_inner());
         match request {
-            // The keymap is not applied: keys are delivered with the seat
-            // keymap, which is what an input method forwarding grabbed keys
-            // sends back.
-            zwp_virtual_keyboard_v1::Request::Keymap { .. } => {
-                data.keymap_set.store(true, Ordering::Relaxed);
+            zwp_virtual_keyboard_v1::Request::Keymap { format, fd, size } => {
+                match VirtualKeymap::read(format, fd, size) {
+                    Ok(map) => {
+                        state.retire_virtual_keyboard(&resource.id());
+                        record.keymap = Some(map);
+                        record.modifiers = KeyboardSerializedState::default();
+                    }
+                    Err(error) => {
+                        state.retire_virtual_keyboard(&resource.id());
+                        record.keymap = None;
+                        state.post_protocol_error(
+                            client,
+                            resource,
+                            zwp_virtual_keyboard_v1::Error::NoKeymap,
+                            error.to_string(),
+                        );
+                    }
+                }
             }
             zwp_virtual_keyboard_v1::Request::Key {
+                time,
                 key,
                 state: key_state,
-                ..
             } => {
-                if !data.keymap_set.load(Ordering::Relaxed) {
-                    resource.post_error(
+                let Some(map) = record.keymap.as_ref() else {
+                    state.post_protocol_error(
+                        client,
+                        resource,
                         zwp_virtual_keyboard_v1::Error::NoKeymap,
                         "key sent before keymap",
                     );
                     return;
-                }
-                state.send_virtual_keyboard_key(key, key_state != 0);
-            }
-            zwp_virtual_keyboard_v1::Request::Modifiers { .. } => {
-                // Modifiers follow the physical keyboard state.
-                if !data.keymap_set.load(Ordering::Relaxed) {
-                    resource.post_error(
-                        zwp_virtual_keyboard_v1::Error::NoKeymap,
-                        "modifiers sent before keymap",
+                };
+                if key_state <= 1 && (map.min_key..=map.max_key).contains(&key) {
+                    state.send_virtual_keyboard_key(
+                        &resource.id(),
+                        map,
+                        record.modifiers,
+                        time,
+                        key,
+                        key_state == 1,
                     );
                 }
             }
+            zwp_virtual_keyboard_v1::Request::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            } => {
+                let Some(map) = record.keymap.as_ref() else {
+                    state.post_protocol_error(
+                        client,
+                        resource,
+                        zwp_virtual_keyboard_v1::Error::NoKeymap,
+                        "modifiers sent before keymap",
+                    );
+                    return;
+                };
+                let mods = KeyboardSerializedState {
+                    depressed: mods_depressed,
+                    latched: mods_latched,
+                    locked: mods_locked,
+                    group,
+                };
+                if map.valid_modifiers(mods) {
+                    state.activate_virtual_keyboard(&resource.id(), map, mods);
+                    record.modifiers = mods;
+                }
+            }
+            zwp_virtual_keyboard_v1::Request::Destroy => {
+                state.retire_virtual_keyboard(&resource.id())
+            }
             _ => {}
         }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _: ClientId,
+        resource: &zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+        _: &VirtualKeyboardData,
+    ) {
+        state.retire_virtual_keyboard(&resource.id());
     }
 }

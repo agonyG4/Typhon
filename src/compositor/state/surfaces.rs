@@ -1816,6 +1816,7 @@ mod ordered_publication_tests {
             .allocate()
             .expect("cursor buffer identity");
         RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id,
             x: 0,
             y: 0,

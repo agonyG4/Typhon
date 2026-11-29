@@ -1,0 +1,58 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(constant_id=0) const bool hardware_chroma = false;
+layout(binding=0) uniform sampler2D luma;
+layout(binding=1) uniform sampler2D chroma;
+layout(binding=2, rgba8) writeonly uniform image2D output_image;
+layout(push_constant) uniform Conversion {
+    float sample_to_code;
+    float y_offset;
+    float y_scale;
+    float chroma_offset;
+    float chroma_scale;
+    float kr;
+    float kb;
+    float chroma_x;
+    float chroma_y;
+} c;
+
+vec2 chroma_at(ivec2 p) {
+    return texelFetch(chroma, clamp(p, ivec2(0), textureSize(chroma, 0)-1), 0).rg;
+}
+
+void convert_pixel(ivec2 p, ivec2 extent, vec2 inv_chroma, vec4 coeff, vec4 scale) {
+    if (any(greaterThanEqual(p,extent))) return;
+    float y = fma(texelFetch(luma,p,0).r,scale.x,scale.y);
+    vec2 q = (vec2(p)-vec2(c.chroma_x,c.chroma_y))*0.5;
+    vec2 uv;
+    if (hardware_chroma) {
+        // Normalized texel-center coordinates with clamp-to-edge filtering.
+        uv = textureLod(chroma, (q+vec2(0.5))*inv_chroma, 0.0).rg;
+    } else {
+        ivec2 b = ivec2(floor(q));
+        vec2 f = fract(q);
+        uv = mix(mix(chroma_at(b),chroma_at(b+ivec2(1,0)),f.x),
+                 mix(chroma_at(b+ivec2(0,1)),chroma_at(b+ivec2(1,1)),f.x),f.y);
+    }
+    vec2 cbcr = fma(uv,vec2(scale.z),vec2(scale.w));
+    float r = fma(coeff.x,cbcr.y,y);
+    float b_rgb = fma(coeff.y,cbcr.x,y);
+    float g = fma(coeff.z,cbcr.x,fma(coeff.w,cbcr.y,y));
+    imageStore(output_image,p,vec4(clamp(vec3(r,g,b_rgb),0.0,1.0),1.0));
+}
+
+void main(){
+    ivec2 base=ivec2(gl_GlobalInvocationID.xy)*(hardware_chroma ? 2 : 1);
+    ivec2 extent=imageSize(output_image);
+    vec2 inv_chroma=1.0/vec2(textureSize(chroma,0));
+    float r=2.0*(1.0-c.kr), b=2.0*(1.0-c.kb);
+    float inv_g=1.0/(1.0-c.kr-c.kb);
+    vec4 coeff=vec4(r,b,-c.kb*b*inv_g,-c.kr*r*inv_g);
+    vec4 scale=vec4(c.sample_to_code*c.y_scale,-c.y_offset*c.y_scale,c.sample_to_code*c.chroma_scale,-c.chroma_offset*c.chroma_scale);
+    convert_pixel(base,extent,inv_chroma,coeff,scale);
+    if (hardware_chroma) {
+        convert_pixel(base+ivec2(1,0),extent,inv_chroma,coeff,scale);
+        convert_pixel(base+ivec2(0,1),extent,inv_chroma,coeff,scale);
+        convert_pixel(base+ivec2(1,1),extent,inv_chroma,coeff,scale);
+    }
+}

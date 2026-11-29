@@ -77,8 +77,8 @@ fn egl_test_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 pub(super) struct GlesEffectTestHarness {
-    egl: EglInstance,
-    display: egl::Display,
+    pub(in crate::egl_renderer) egl: EglInstance,
+    pub(in crate::egl_renderer) display: egl::Display,
     context: egl::Context,
     surface: egl::Surface,
     pub(super) gl: glow::Context,

@@ -9,7 +9,7 @@ portal stack. This page covers the operator setup and the current limits.
 app (OBS, browser, Discord, Steam)
   -> xdg-desktop-portal (shared frontend, systemd user service)
   -> xdg-desktop-portal-hyprland (XDPH)
-  -> wlr-screencopy (zwlr_screencopy_manager_v1, v3, SHM buffers)
+  -> wlr-screencopy (zwlr_screencopy_manager_v1, v3, SHM or DMA-BUF)
   -> PipeWire stream -> app
 ```
 
@@ -52,10 +52,15 @@ systemctl --user restart xdg-desktop-portal.service
 
 ## Current limits
 
-- Frames are copied from the GPU to CPU memory on every capture (SHM buffers).
-  This costs CPU and can cap the frame rate of high-resolution captures.
-- Output capture only. Window capture is not supported.
-- No DMA-BUF buffers yet, so zero-copy capture paths are unavailable.
-- Typhon is single-output, so the picker always selects `Oblivion-1`.
+- SHM capture retains GPU readback; Atomic GLES output capture can instead blit
+  to a client DMA-BUF and deliver after its render fence completes.
+- ext-image-copy-capture supports isolated window capture. On Atomic GLES,
+  explicitly supported RGB DMA-BUF formats are advertised; the isolated
+  capture framebuffer is blitted into a cached imported client destination.
+  GPU completion is synchronized before the private capture worker returns.
+  Other backends retain SHM. This avoids CPU pixel transfers, but still
+  renders the isolated window and performs a GPU copy.
+- The portal must support the window-capture protocol to use this path.
+  Runtime qualification with actual clients and hardware remains pending.
 
 See also [known issues](KNOWN_ISSUES.md).

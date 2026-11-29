@@ -91,24 +91,30 @@ for the implemented scope and qualification boundary.
 
 Typhon is a single-output compositor. A typed `OutputId` foundation is in
 place, but there is no collection of independent output runtimes, no hotplug
-lifecycle, and no multi-output desktop layout. Color management is advertised
-through `wp_color_manager_v1` with sRGB primaries and the sRGB/gamma 2.2
-transfer functions only; HDR is not supported.
+lifecycle, and no multi-output desktop layout. The color-management implementation supports sRGB primaries and sRGB/gamma 2.2
+transfer functions only, and the native profile does not advertise it yet.
+HDR is not supported.
 
 ## Protocol and input scope
 
-The Wayland protocols below are not implemented and not advertised, so clients
-that depend on them fall back or lose that feature: tablet input
-(`zwp_tablet_v2`), text input and input-method protocols, pointer gestures,
-`ext-session-lock`, the ext image-copy-capture screencopy protocol
-(`ext-image-copy-capture-v1`), and the foreign toplevel protocols. Toplevel
-management is provided by Typhon's own `astrea-toplevel-management-v1` protocol
-instead. `zwlr_screencopy_manager_v1` (v3) and `xdg-output` are advertised.
-wlr-screencopy is SHM-only: frames are copied to CPU memory and there is no
-DMA-BUF path yet. Only whole-output capture is supported; window capture is
-not. Screen sharing through portals is described in
-[screen capture](screen-capture.md). See [the protocol source manifest](wayland/PROTOCOL_SOURCE_MANIFEST.md)
-for the advertised set.
+The native profile exposes pointer gestures, text-input-v3, input-method-v2,
+virtual keyboard, session lock, ext image-copy-capture, ext foreign toplevel
+list, and wlr foreign toplevel management alongside the Astrea protocols.
+Tablet input remains unsupported. Virtual keyboards use a validated independent
+XKB keymap and modifiers, with physical keymap restoration on handoff, focus
+changes and destruction. Input-method and virtual-keyboard creation requires
+an authenticated Astrea shell or a trusted same-UID executable; virtual
+injection and input-method grabs are disabled on the lock screen.
+See [privileged protocol policy](wayland/PRIVILEGED_PROTOCOLS.md). WLR foreign toplevel parent events and surface-local minimize hints are supported.
+The authenticated Astrea Dock anchor takes precedence. XDG dialog modal hints
+redirect focus from the parent to a visible modal child; client-side filtering
+of pointer events remains the application's responsibility.
+
+wlr-screencopy supports output and region capture, including DMA-BUF where
+qualified. ext image-copy-capture supports output capture and window capture;
+window capture supports DMA-BUF on Atomic GLES, with SHM fallback on other
+backends. Real client/hardware qualification is pending. See [screen capture](screen-capture.md)
+and [the protocol source manifest](wayland/PROTOCOL_SOURCE_MANIFEST.md).
 
 ## Application-specific graphics warnings
 

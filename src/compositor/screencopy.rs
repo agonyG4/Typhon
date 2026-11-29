@@ -136,13 +136,15 @@ pub struct ScreencopyPending {
     baseline: Option<ScreencopyBaseline>,
 }
 
-impl ScreencopyTarget {
-    pub(super) const fn is_dmabuf(&self) -> bool {
-        matches!(self, Self::Dmabuf { .. })
-    }
-}
-
 impl ScreencopyPending {
+    pub(super) fn is_current(&self, state: &CompositorState) -> bool {
+        match &self.frame {
+            ScreencopyFrame::Wlr(frame) => frame.is_alive(),
+            ScreencopyFrame::Ext { frame, session } => frame.is_alive()
+                && state.ext_capture_frame_is_current(session, &frame.id()),
+        }
+    }
+
     pub fn output_id(&self) -> OutputId {
         self.source.output_id
     }
@@ -190,6 +192,10 @@ impl ScreencopyPending {
 
     fn is_gpu_copy(&self) -> bool {
         matches!(self.target, ScreencopyTarget::Dmabuf { .. })
+    }
+
+    fn is_output_gpu_copy(&self) -> bool {
+        self.is_gpu_copy() && self.source.toplevel.is_none()
     }
 
     /// The client DMA-BUF of a GPU copy request.
@@ -647,11 +653,11 @@ impl CompositorState {
         }
     }
 
-    /// Ready wl_shm requests, served by the private re-render capture path.
+    /// Ready isolated captures (SHM and window DMA-BUF).
     pub(in crate::compositor) fn has_ready_screencopy(&self) -> bool {
         let pointer = (self.last_pointer_x, self.last_pointer_y);
         self.screencopy_pending.iter().any(|pending| {
-            !pending.is_gpu_copy() && pending.is_ready(self.scene_render_generation, pointer)
+            !pending.is_output_gpu_copy() && pending.is_ready(self.scene_render_generation, pointer)
         })
     }
 
@@ -661,7 +667,7 @@ impl CompositorState {
         let index = self
             .screencopy_pending
             .iter()
-            .position(|pending| !pending.is_gpu_copy() && pending.is_ready(generation, pointer))?;
+            .position(|pending| !pending.is_output_gpu_copy() && pending.is_ready(generation, pointer))?;
         let pending = self.screencopy_pending.remove(index)?;
         self.note_screencopy_taken(&pending);
         Some(pending)
@@ -683,7 +689,7 @@ impl CompositorState {
     pub(in crate::compositor) fn has_pending_gpu_screencopy(&self) -> bool {
         let pointer = (self.last_pointer_x, self.last_pointer_y);
         self.screencopy_pending.iter().any(|pending| {
-            pending.is_gpu_copy() && pending.is_ready(self.scene_render_generation, pointer)
+            pending.is_output_gpu_copy() && pending.is_ready(self.scene_render_generation, pointer)
         })
     }
 
@@ -692,7 +698,7 @@ impl CompositorState {
         let pointer = (self.last_pointer_x, self.last_pointer_y);
         let (ready, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.screencopy_pending)
             .into_iter()
-            .partition(|pending| pending.is_gpu_copy() && pending.is_ready(generation, pointer));
+            .partition(|pending| pending.is_output_gpu_copy() && pending.is_ready(generation, pointer));
         self.screencopy_pending = kept.into();
         for pending in &ready {
             self.note_screencopy_taken(pending);

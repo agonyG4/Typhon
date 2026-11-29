@@ -279,7 +279,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompositorState {
                         ("explicit_sync", explicit_sync.is_some().to_string()),
                     ],
                 );
-                let commit = CachedSubsurfaceCommit {
+                let mut commit = CachedSubsurfaceCommit {
                     commit_id,
                     commit_sequence,
                     lineage,
@@ -293,6 +293,8 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompositorState {
                     buffer_scale: buffer_scale_change,
                     buffer_transform: buffer_transform_change,
                     opaque_region: opaque_region_change,
+                    alpha_multiplier: data.take_pending_alpha_multiplier(),
+                    color_conversion: None,
                     input_region: input_region_change,
                     background_effect: background_effect_change,
                     background_effect_coverage: background_effect_coverage_change,
@@ -306,6 +308,18 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompositorState {
                     pointer_constraint_state,
                     commit_context: CapturedSurfaceCommitContext::default(),
                 };
+                match super::super::color_representation::capture_color_representation(data, commit.attachment.as_ref()) {
+                    Ok(conversion) => commit.color_conversion = conversion,
+                    Err(owner) => {
+                    state.release_unpublished_surface_tree_nodes(vec![(surface_id, commit)]);
+                    if owner.is_alive() {
+                        state.post_protocol_error(client, &owner,
+                            wayland_protocols::wp::color_representation::v1::server::wp_color_representation_surface_v1::Error::PixelFormat,
+                            "color representation does not match the committed buffer format");
+                    }
+                    return;
+                    }
+                }
                 state.commit_surface_tree_request(surface_id, commit);
                 // This root commit applied the acked configure and consumed
                 // the child commits held for it.

@@ -15,6 +15,17 @@ use crate::egl_renderer::OutputFramebufferOrigin;
 pub(crate) const MAX_CAPTURE_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 pub(crate) const RGBA8888_FORMAT: u32 = 0x3432_4152;
 
+pub(crate) struct WindowCaptureDmabuf {
+    pub(crate) buffer: oblivion_one::render_backend::buffer::DmabufBufferHandle,
+    pub(crate) identity: oblivion_one::render_backend::buffer::WeakBufferIdentity,
+}
+
+pub(crate) enum ScreenCapturePayload {
+    Rgba(Vec<u8>),
+    Dmabuf,
+}
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CaptureDimensions {
     pub(crate) width: u32,

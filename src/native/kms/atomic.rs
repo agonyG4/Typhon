@@ -578,6 +578,61 @@ impl AtomicRequest {
         )
     }
 
+    /// Set a complete, resolved YCbCr plane color state. Never guess absent
+    /// enum values, and leave the transaction unchanged if either property
+    /// cannot be assigned. Shared by future TEST_ONLY and real submissions.
+    pub fn append_plane_yuv_color(
+        &mut self,
+        plane: PlaneId,
+        role: AtomicPlaneRole,
+        props: &AtomicPlaneProperties,
+        conversion: crate::render_backend::yuv::Yuv420Conversion,
+    ) -> Result<(), AtomicKmsError> {
+        if role == AtomicPlaneRole::Cursor {
+            return Err(AtomicKmsError::new(
+                AtomicKmsErrorKind::Unsupported,
+                "cursor plane cannot use YUV color state",
+            ));
+        }
+        let color = props.yuv_color_assignment(conversion).ok_or_else(|| {
+            AtomicKmsError::new(
+                AtomicKmsErrorKind::Unsupported,
+                "plane lacks exact YUV matrix/range enum values",
+            )
+        })?;
+        let object = AtomicObjectId::Plane(plane, role);
+        let pairs = [color.encoding, color.range];
+        if pairs[0].0 == pairs[1].0
+            || pairs
+                .iter()
+                .any(|(p, _)| self.assignments.contains_key(&(object, p.0.get())))
+        {
+            return Err(AtomicKmsError::new(
+                AtomicKmsErrorKind::DuplicateAssignment,
+                "duplicate YUV plane color assignment",
+            ));
+        }
+        for (property, value) in pairs {
+            self.set(object, property.0.get(), value)?;
+        }
+        Ok(())
+    }
+
+    /// Restore full-range RGB on a plane after using YUV or inheriting state
+    /// from another DRM master. No write when the driver lacks the enum.
+    pub fn append_plane_rgb_full_range(
+        &mut self,
+        plane: PlaneId,
+        role: AtomicPlaneRole,
+        props: &AtomicPlaneProperties,
+    ) -> Result<bool, AtomicKmsError> {
+        let Some((property, value)) = props.rgb_full_range_assignment() else {
+            return Ok(false);
+        };
+        self.set(AtomicObjectId::Plane(plane, role), property.0.get(), value)?;
+        Ok(true)
+    }
+
     /// Scan `framebuffer` out on an overlay plane at `geometry`. Does not touch
     /// the primary plane; combine with a primary flip in the same commit.
     pub fn append_overlay_plane(
@@ -638,10 +693,7 @@ impl AtomicRequest {
             .ok_or_else(|| {
                 AtomicKmsError::new(
                     AtomicKmsErrorKind::MissingObject,
-                    format!(
-                        "pipeline has no overlay plane {}",
-                        update.plane_id().get()
-                    ),
+                    format!("pipeline has no overlay plane {}", update.plane_id().get()),
                 )
             })?;
         match update {

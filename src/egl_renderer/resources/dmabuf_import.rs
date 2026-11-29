@@ -282,6 +282,47 @@ impl DmabufImporter {
         egl_display: egl::Display,
         handle: &oblivion_one::render_backend::buffer::DmabufBufferHandle,
     ) -> RendererResult<EglImageResource> {
+        let attributes = EglGlesDmabufImportAttributes::from_handle(handle)
+            .map_err(DmabufTextureImportError::InvalidAttributes)?;
+        self.create_resource_with_attributes(
+            gl,
+            egl,
+            egl_display,
+            handle,
+            attributes,
+            glow::TEXTURE_2D,
+        )
+    }
+
+    #[cfg(feature = "vulkan-yuv")]
+    pub(super) fn create_external_yuv_resource(
+        &self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        display: egl::Display,
+        handle: &oblivion_one::render_backend::buffer::DmabufBufferHandle,
+        hints: oblivion_one::render_backend::egl_gles::EglYuvImportHints,
+    ) -> RendererResult<EglImageResource> {
+        let attributes = EglGlesDmabufImportAttributes::from_yuv_handle(handle, hints)
+            .map_err(DmabufTextureImportError::InvalidAttributes)?;
+        let previous = unsafe { gl.get_parameter_texture(0x8D67) };
+        let result =
+            self.create_resource_with_attributes(gl, egl, display, handle, attributes, 0x8D65);
+        unsafe {
+            gl.bind_texture(0x8D65, previous);
+        }
+        result
+    }
+
+    fn create_resource_with_attributes(
+        &self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        egl_display: egl::Display,
+        handle: &oblivion_one::render_backend::buffer::DmabufBufferHandle,
+        attributes: EglGlesDmabufImportAttributes,
+        target: u32,
+    ) -> RendererResult<EglImageResource> {
         let preexisting_gl_error = drain_gl_errors(gl);
         if native_egl_debug_enabled()
             && let Some(error) = preexisting_gl_error
@@ -293,8 +334,6 @@ impl DmabufImporter {
         let Some(image_target_texture_2d) = self.image_target_texture_2d else {
             return Err(io::Error::other("GL_OES_EGL_image is unavailable").into());
         };
-        let attributes = EglGlesDmabufImportAttributes::from_handle(handle)
-            .map_err(DmabufTextureImportError::InvalidAttributes)?;
         let no_context = unsafe { egl::Context::from_ptr(egl::NO_CONTEXT) };
         let null_client_buffer = unsafe { egl::ClientBuffer::from_ptr(ptr::null_mut()) };
         let image = egl
@@ -322,17 +361,26 @@ impl DmabufImporter {
             return Err(error.into());
         }
         unsafe {
-            gl.bind_texture(glow::TEXTURE_2D, Some(texture.texture()));
+            gl.bind_texture(target, Some(texture.texture()));
         }
         if let Err(error) = check_dmabuf_gl_stage(gl, DmabufImportGlStage::Bind) {
             return Err(error.into());
         }
-        configure_texture(gl);
+        if target == glow::TEXTURE_2D {
+            configure_texture(gl);
+        } else {
+            unsafe {
+                gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+                gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+                gl.tex_parameter_i32(target, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+                gl.tex_parameter_i32(target, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            }
+        }
         if let Err(error) = check_dmabuf_gl_stage(gl, DmabufImportGlStage::TextureConfiguration) {
             return Err(error.into());
         }
         unsafe {
-            image_target_texture_2d(glow::TEXTURE_2D, image_guard.image().as_ptr());
+            image_target_texture_2d(target, image_guard.image().as_ptr());
         }
         if let Err(error) = check_dmabuf_gl_stage(gl, DmabufImportGlStage::ImageTarget) {
             return Err(error.into());

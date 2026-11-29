@@ -63,6 +63,7 @@ impl CompositorState {
     ) -> PresentationCoverageOpacity {
         let output_target = SurfaceTargetRect::new(0, 0, output_size.width, output_size.height);
         let proven = target.intersection(output_target) == Some(output_target)
+            && surface.alpha_is_identity()
             && surface.buffer_source() == SurfaceBufferSource::Dmabuf
             && surface
                 .dmabuf_handle()

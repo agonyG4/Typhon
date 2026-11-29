@@ -191,6 +191,8 @@ mod wlr_foreign_toplevel;
 mod workspace;
 mod xdg;
 mod xdg_decoration;
+mod xdg_dialog;
+mod color_representation;
 mod xdg_foreign;
 mod xdg_output;
 mod xdg_toplevel_drag;

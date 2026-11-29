@@ -577,6 +577,9 @@ impl super::super::CompositorState {
         self.decoration_button_hover = self
             .decoration_button_hover
             .filter(|(hover_window_id, _)| *hover_window_id != window_id);
+        self.pending_titlebar_move = self
+            .pending_titlebar_move
+            .filter(|begin| begin.root_surface_id != root_surface_id);
         self.decoration_titlebar_click_capture = self
             .decoration_titlebar_click_capture
             .filter(|(captured_window_id, _)| *captured_window_id != window_id);
@@ -631,6 +634,9 @@ impl super::super::CompositorState {
         self.decoration_button_hover = self
             .decoration_button_hover
             .filter(|(hover_window_id, _)| *hover_window_id != window_id);
+        self.pending_titlebar_move = self
+            .pending_titlebar_move
+            .filter(|begin| begin.root_surface_id != root_surface_id);
         self.decoration_titlebar_click_capture = self
             .decoration_titlebar_click_capture
             .filter(|(captured_window_id, _)| *captured_window_id != window_id);
@@ -1077,6 +1083,26 @@ impl super::super::CompositorState {
         self.handle_decoration_button_with_hit(Some(&hit), button, pressed)
     }
 
+    /// A titlebar press owns the pointer sequence, but does not change geometry
+    /// until the pointer has moved far enough to indicate an intentional drag.
+    pub(in crate::compositor) fn handle_pending_titlebar_motion(&mut self, x: f64, y: f64) -> bool {
+        const DRAG_THRESHOLD: f64 = 6.0;
+        let Some(begin) = self.pending_titlebar_move else {
+            return false;
+        };
+        if (x - begin.x).hypot(y - begin.y) < DRAG_THRESHOLD {
+            return true;
+        }
+        self.pending_titlebar_move = None;
+        self.decoration_last_titlebar_click = None;
+        if self.begin_window_interaction_for_root(begin) {
+            self.update_window_interaction(x, y);
+        } else if let (Some(window_id), Some(button)) = (begin.window_id, begin.trigger_button) {
+            self.decoration_titlebar_click_capture = Some((window_id, button));
+        }
+        true
+    }
+
     pub(in crate::compositor) fn handle_decoration_button_with_hit(
         &mut self,
         scene_hit: Option<&PointerSceneHit>,
@@ -1084,6 +1110,15 @@ impl super::super::CompositorState {
         pressed: bool,
     ) -> bool {
         const LEFT_BUTTON: u32 = 0x110;
+        if !pressed
+            && self
+                .pending_titlebar_move
+                .is_some_and(|begin| begin.trigger_button == Some(button))
+        {
+            self.pending_titlebar_move = None;
+            self.refresh_pointer_focus_at_last_position();
+            return true;
+        }
         if !pressed
             && self
                 .decoration_titlebar_click_capture
@@ -1126,9 +1161,10 @@ impl super::super::CompositorState {
                     self.advance_render_generation(RenderGenerationCause::WindowDecoration);
                     return true;
                 }
+                let _ = self.activate_desktop_window(*window_id, WindowFocusReason::PointerPress);
                 self.decoration_last_titlebar_click =
                     Some((*window_id, now, self.last_pointer_x, self.last_pointer_y));
-                let _ = self.begin_window_interaction_for_root(BeginWindowInteraction {
+                self.pending_titlebar_move = Some(BeginWindowInteraction {
                     window_id: Some(*window_id),
                     root_surface_id: *root_surface_id,
                     x: self.last_pointer_x,

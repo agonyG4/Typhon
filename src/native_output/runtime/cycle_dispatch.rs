@@ -192,6 +192,10 @@ struct EffectsPassesArgs {
 #[serde(deny_unknown_fields)]
 struct WallframeSnapshotArgs {
     path: String,
+    #[serde(default)]
+    preview: bool,
+    #[serde(default)]
+    stop: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1499,6 +1503,17 @@ impl NativeRuntime {
             return Some(ControlResponse::success(request.id,serde_json::json!(value)));
         }
         if command == ControlCommand::WallframeSnapshot {
+            if let Ok(args) = serde_json::from_value::<WallframeSnapshotArgs>(request.args.clone()) {
+                if args.preview {
+                    let path = std::path::PathBuf::from(args.path);
+                    if !crate::egl_renderer::wallpaper::preview::valid_path(&path) {
+                        return Some(ControlResponse::failure(request.id, ControlError::new(ControlErrorCode::InvalidArgument, "Preview requires a private runtime BMP path")));
+                    }
+                    let active = crate::egl_renderer::wallpaper::preview::request(path.clone(), args.stop);
+                    self.queued_redraw_requested = true;
+                    return Some(ControlResponse::success(request.id, serde_json::json!({"active":active,"path":path.to_string_lossy()})));
+                }
+            }
             let path = serde_json::from_value::<WallframeSnapshotArgs>(request.args)
                 .ok()
                 .map(|args| std::path::PathBuf::from(args.path))
@@ -3408,7 +3423,7 @@ mod tests {
             click_wallpaper_reveals_desktop: args.click_wallpaper_reveals_desktop,
             follow_moved_window: args.follow_moved_window,
             window_slide_back: args.window_slide_back,
-                fullscreen_workspace: args.fullscreen_workspace,
+            fullscreen_workspace: args.fullscreen_workspace,
             preset: args.preset,
             speed: args.speed,
             overrides: args.overrides,
@@ -5164,7 +5179,12 @@ fn reconcile_trigger_liveness(
     point: TriggerLivenessPoint,
 ) -> bool {
     let Some(snapshot) = server.window_interaction_debug_snapshot() else {
-        return false;
+        return server
+            .active_window_interaction_trigger_button()
+            .is_some_and(|button| {
+                !input_state.is_pointer_button_pressed(button)
+                    && server.reconcile_window_interaction_trigger(false)
+            });
     };
     let trigger_pressed = snapshot
         .trigger_button

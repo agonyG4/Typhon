@@ -1724,6 +1724,7 @@ fn draw_scene_reconciles_canonical_and_empty_lifecycle_decoration_resources_toge
         oblivion_one::compositor::OwnCompositorServer::bind_cpu_composition(&socket_name)
             .expect("bind compositor for decoration reconciliation regression");
     let surface = RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id: 603,
         x: 0,
         y: 0,
@@ -3555,6 +3556,7 @@ fn egl_decoration_commands_emit_titlebar_and_button_primitives() {
     let width = 320;
     let height = 200;
     let surface = RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id: 603,
         x: 0,
         y: 0,

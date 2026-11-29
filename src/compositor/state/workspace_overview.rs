@@ -441,9 +441,10 @@ impl CompositorState {
             // Reversing into the same layout needs no cross-fade: the open
             // and bar springs keep their velocity, so every window (and the
             // shell's cards) simply turns around on the same tracks.
-            let same_layout = self.workspace_overview.as_ref().is_some_and(|overview| {
-                overview.mode == mode && overview.workspace == workspace
-            });
+            let same_layout = self
+                .workspace_overview
+                .as_ref()
+                .is_some_and(|overview| overview.mode == mode && overview.workspace == workspace);
             let transition = (!same_layout).then(|| {
                 let windows = self.workspace_overview_visuals_at(now);
                 let mut progress = OverviewMotion::at_rest(0.0, now);
@@ -620,10 +621,11 @@ impl CompositorState {
             .iter()
             .all(|slot| slot.slot_sample(curve, now).2);
         let lift_settled = overview.lift.sample(curve, now).2;
-        if lift_settled && overview.lift.target == 0.0 {
-            overview.lifted = None;
-        }
-        if !slots_settled || !lift_settled {
+        let lift_ended = lift_settled
+            && overview.lift.target == 0.0
+            && slots_settled
+            && overview.lifted.take().is_some();
+        if !slots_settled || !lift_settled || (lift_ended && overview.exit.is_none()) {
             // The shell draws the cards where Typhon draws their windows.
             overview.settle_frame_pending = true;
             self.publish_workspace_overview();
@@ -1144,10 +1146,31 @@ impl CompositorState {
         let bar = overview.bar.value(overview.curve, at);
         let geometry = self.workspace_overview_geometry(overview);
         let drag = self.workspace_overview_drag();
+        let lifted_card = overview.lifted.and_then(|workspace| {
+            if overview.exit.is_some() {
+                return None;
+            }
+            let index = overview
+                .spaces
+                .iter()
+                .position(|space| space.workspace == workspace)?;
+            let mut rect = self.overview_card_rect(overview, &geometry, index, at);
+            if overview.style == OverviewStyle::Motion {
+                rect = PresentationRect::new(
+                    rect.x(),
+                    rect.y() + geometry.bar_slide_offset(open),
+                    rect.width(),
+                    rect.height(),
+                )
+                .unwrap_or(rect);
+            }
+            Some((index, rect))
+        });
 
         let mut transforms = Vec::new();
         let mut opacities = Vec::new();
         let mut clips = Vec::new();
+        let mut occluded_card_roots = Vec::new();
         for (target, fade, rect) in
             self.workspace_overview_layout(overview, &geometry, targets, bar)
         {
@@ -1188,8 +1211,20 @@ impl CompositorState {
                     };
                     if let Some(rect) = geometry.thumbnail(card, canonical) {
                         transforms.push(overview_transform(target, rect));
-                        opacities.push((target, opacity));
-                        clips.push((target, card));
+                        // Cards share one backdrop layer, but inactive desktop
+                        // thumbnails are live surfaces above it. Remove the part
+                        // of their clip covered by the raised card's wallpaper.
+                        let exposed = match lifted_card {
+                            Some((raised, front)) if raised != index => {
+                                overview_card_exposed_strip(card, front)
+                            }
+                            _ => Some(card),
+                        };
+                        if exposed.is_none() {
+                            occluded_card_roots.push(target.root_surface_id());
+                        }
+                        opacities.push((target, if exposed.is_some() { opacity } else { 0.0 }));
+                        clips.push((target, exposed.unwrap_or(card)));
                     }
                 }
                 Some(OverviewRole::Zoom(index)) => {
@@ -1319,14 +1354,25 @@ impl CompositorState {
             else {
                 continue;
             };
-            let Some(presented) =
-                PresentationClipRect::new(card.x(), card.y(), card.width(), card.height())
-            else {
-                continue;
+            // An explicit empty clip also masks independently opaque blur
+            // composites; zero window opacity alone is not sufficient.
+            let occluded = occluded_card_roots.contains(&target.root_surface_id());
+            let (presented, canonical) = if occluded {
+                (
+                    PresentationClipRect::new(card.x(), card.y(), 0.0, 0.0).unwrap(),
+                    PresentationClipRect::new(0.0, 0.0, 0.0, 0.0),
+                )
+            } else {
+                let Some(presented) =
+                    PresentationClipRect::new(card.x(), card.y(), card.width(), card.height())
+                else {
+                    continue;
+                };
+                let canonical = inverse_map_rect(transform, card).and_then(|rect| {
+                    PresentationClipRect::new(rect.x(), rect.y(), rect.width(), rect.height())
+                });
+                (presented, canonical)
             };
-            let canonical = inverse_map_rect(transform, card).and_then(|rect| {
-                PresentationClipRect::new(rect.x(), rect.y(), rect.width(), rect.height())
-            });
             if let Some(existing) = presentation
                 .clips
                 .iter_mut()
@@ -1547,6 +1593,18 @@ impl CompositorState {
             overview.settle_frame_pending = true;
         }
         changed
+    }
+
+    pub(in crate::compositor) fn workspace_overview_raised_card_root(&self, root: u32) -> bool {
+        let Some(overview) = self.workspace_overview.as_ref() else {
+            return false;
+        };
+        if overview.exit.is_some() {
+            return false;
+        }
+        matches!(self.workspace_overview_role(overview, root),
+            Some(OverviewRole::Card(index))
+                if overview.spaces.get(index).is_some_and(|space| Some(space.workspace) == overview.lifted))
     }
 
     pub(in crate::compositor) fn workspace_overview_dragged_root(&self) -> Option<u32> {
@@ -1985,6 +2043,9 @@ impl CompositorState {
             if space.new {
                 flags |= astrea_overview_v1::SpaceFlags::New;
             }
+            if overview.lifted == Some(space.workspace) && !closing {
+                flags |= astrea_overview_v1::SpaceFlags::Lifted;
+            }
             // A fullscreen Space is labelled with its app, like on macOS.
             let fullscreen_window = self
                 .fullscreen_workspaces
@@ -2141,6 +2202,34 @@ fn intersect_clip(
     let x2 = (left.x() + left.width()).min(right.x() + right.width());
     let y2 = (left.y() + left.height()).min(right.y() + right.height());
     PresentationClipRect::new(x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0))
+}
+
+// Cards slide horizontally, and the picked-up card is at least as tall
+// and wide as its neighbours. The visible remainder is a single side strip.
+fn overview_card_exposed_strip(
+    card: PresentationRect,
+    front: PresentationRect,
+) -> Option<PresentationRect> {
+    let right = card.x() + card.width();
+    let front_right = front.x() + front.width();
+    if front_right <= card.x()
+        || front.x() >= right
+        || front.y() >= card.y() + card.height()
+        || front.y() + front.height() <= card.y()
+    {
+        return Some(card);
+    }
+    if card.x() + card.width() / 2.0 < front.x() + front.width() / 2.0 {
+        PresentationRect::new(
+            card.x(),
+            card.y(),
+            front.x().min(right) - card.x(),
+            card.height(),
+        )
+    } else {
+        let left = front_right.max(card.x());
+        PresentationRect::new(left, card.y(), right - left, card.height())
+    }
 }
 
 fn contains(rect: PresentationRect, x: f64, y: f64) -> bool {
@@ -2559,7 +2648,12 @@ mod tests {
         for offset in [0, 100_000_000] {
             let at = AnimationTime::from_nanos(started.as_nanos() + offset);
             let blended = project(&state, &targets, at);
-            let transition = state.workspace_overview.as_mut().unwrap().mode_transition.take();
+            let transition = state
+                .workspace_overview
+                .as_mut()
+                .unwrap()
+                .mode_transition
+                .take();
             let plain = project(&state, &targets, at);
             state.workspace_overview.as_mut().unwrap().mode_transition = transition;
             assert_eq!(
@@ -3008,6 +3102,50 @@ mod tests {
         assert_eq!(location(&state, 301), Some(workspace(2)));
         assert_eq!(location(&state, 302), Some(workspace(2)));
         assert_eq!(state.active_workspace(), workspace(2));
+    }
+
+    #[test]
+    fn workspace_overview_raised_card_occludes_neighbour_thumbnails() {
+        let card = PresentationRect::new(100.0, 40.0, 160.0, 100.0).unwrap();
+        let front = |x| PresentationRect::new(x, 35.0, 176.0, 110.0).unwrap();
+        assert_eq!(
+            overview_card_exposed_strip(card, front(200.0)),
+            PresentationRect::new(100.0, 40.0, 100.0, 100.0)
+        );
+        assert_eq!(
+            overview_card_exposed_strip(card, front(0.0)),
+            PresentationRect::new(176.0, 40.0, 84.0, 100.0)
+        );
+        assert_eq!(overview_card_exposed_strip(card, front(92.0)), None);
+        assert_eq!(overview_card_exposed_strip(card, front(270.0)), Some(card));
+    }
+
+    #[test]
+    fn workspace_overview_covered_thumbnail_has_empty_clip_for_blur() {
+        let mut state = overview_fixture();
+        state.ensure_native_output_id().unwrap();
+        let second = state.window_id_for_surface(302).unwrap();
+        assert!(state.move_window_family_to_workspace(second, workspace(2)));
+        assert!(state.toggle_workspace_overview(false));
+        finish_animation(&mut state);
+        let from = center(card(&state, 0));
+        let to = center(card(&state, 1));
+        let at = AnimationTime::from_nanos(0);
+        let overview = state.workspace_overview.as_mut().unwrap();
+        overview.pressed = Some((OverviewTarget::Workspace(workspace(1)), from));
+        overview.lifted = Some(workspace(1));
+        overview.lift = OverviewMotion::at_rest(1.0, at);
+        state.last_pointer_x = to.0;
+        state.last_pointer_y = to.1;
+        let sample = project(&state, &state.workspace_overview_targets(), at);
+        assert_eq!(opacity_of(&sample, 302), 0.0);
+        let clip = sample
+            .clips
+            .iter()
+            .find(|clip| clip.root_surface_id == 302)
+            .unwrap();
+        assert!(clip.presented_clip.unwrap().is_empty());
+        assert!(clip.clip.rect().unwrap().is_empty());
     }
 
     #[test]

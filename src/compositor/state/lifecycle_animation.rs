@@ -484,7 +484,9 @@ impl CompositorState {
     }
 
     fn published_lifecycle_anchor_rect(&self, window_id: WindowId) -> Option<PresentationRect> {
-        let anchor = self.astrea_toplevel_publisher.minimize_anchor(window_id)?;
+        let Some(anchor) = self.astrea_toplevel_publisher.minimize_anchor(window_id) else {
+            return self.wlr_minimize_anchor(window_id);
+        };
         PresentationRect::new(
             f64::from(anchor.x),
             f64::from(anchor.y),

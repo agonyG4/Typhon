@@ -431,7 +431,7 @@ impl SquashRenderState {
                     if let Some(location) = &opacity_location {
                         context
                             .gl
-                            .uniform_1_f32(Some(location), sample.effect_opacity as f32);
+                            .uniform_1_f32(Some(location), sample.effect_opacity as f32 * command.surface_alpha);
                     }
                     context.gl.draw_arrays(
                         glow::TRIANGLES,

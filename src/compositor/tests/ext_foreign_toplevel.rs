@@ -339,7 +339,25 @@ fn stop_sends_finished() {
 
 #[test]
 fn toplevel_capture_session_advertises_the_window_size_and_shm_only() {
-    let (commands, server_thread, socket_path) = spawn_server();
+    exercise_toplevel_capture_buffers(false);
+}
+
+#[test]
+fn toplevel_capture_dmabuf_is_routed_to_isolated_capture_not_output_blit() {
+    exercise_toplevel_capture_buffers(true);
+}
+
+fn exercise_toplevel_capture_buffers(gpu: bool) {
+    let socket_name = unique_socket_name();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    if gpu {
+        server.set_window_capture_dmabuf_formats(vec![
+            crate::compositor::gpu_protocol_capabilities::GpuFormat::new(
+                DrmFormat::XRGB8888_FOURCC, 0),
+        ]);
+    }
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
     let window = Window::map(&socket_path, "captured");
     let mut client = Client::connect(&socket_path);
     let _list = bind_list(&mut client);
@@ -361,11 +379,11 @@ fn toplevel_capture_session_advertises_the_window_size_and_shm_only() {
         let log = session_log.lock().unwrap();
         let (width, height) = log.buffer_size.expect("constraints for a mapped window");
         assert!(width > 0 && height > 0);
-        assert_eq!(log.dmabuf_formats, 0, "toplevel captures are wl_shm only");
+        assert_eq!(log.dmabuf_formats, usize::from(gpu));
         assert_eq!(log.done, 1);
     }
 
-    // A DMA-BUF of the right size still violates the shm-only constraints.
+    // Only a qualified backend permits a DMA-BUF of the advertised format.
     let (width, height) = session_log.lock().unwrap().buffer_size.unwrap();
     let dmabuf: client_zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 =
         client.globals.bind(&client.qh, 3..=4, ()).unwrap();
@@ -388,8 +406,14 @@ fn toplevel_capture_session_advertises_the_window_size_and_shm_only() {
     client.roundtrips(2);
     assert_eq!(
         frame_log.lock().unwrap().failed,
-        Some(client_frame::FailureReason::BufferConstraints as u32)
+        (!gpu).then_some(client_frame::FailureReason::BufferConstraints as u32)
     );
+    if gpu {
+        let (reply, receiver) = mpsc::channel();
+        commands.send(ServerCommand::CapturePendingGpuScreencopy(reply)).unwrap();
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(), (true, false),
+            "window capture must never enter the output framebuffer blit queue");
+    }
 
     // A wl_shm buffer of the window size is queued for the re-render path.
     frame.destroy();

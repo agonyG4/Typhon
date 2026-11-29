@@ -11,8 +11,6 @@ mod direct;
 mod direct_lease;
 mod overlay_client_probe;
 // Consumed by the overlay presentation path (multiplane phase 2b).
-#[allow(dead_code)]
-mod overlay_ownership;
 mod direct_policy;
 mod direct_transition;
 mod direct_validation;
@@ -28,6 +26,8 @@ mod kms_preferred;
 mod output_slot;
 #[allow(dead_code)] // Ownership primitives are wired into the explicit backend in Tasks 4 and 8.
 mod output_swapchain;
+#[allow(dead_code)]
+mod overlay_ownership;
 mod render_worker;
 mod render_worker_panic;
 mod scaled_probe;
@@ -41,9 +41,6 @@ pub(crate) use atomic_render_domain::{AtomicRenderDomainInfo, VirtualOutputRende
 pub(crate) use backend::*;
 pub(crate) use direct::*;
 pub(crate) use direct_lease::*;
-pub(crate) use overlay_client_probe::*;
-#[allow(unused_imports)]
-pub(crate) use overlay_ownership::*;
 pub(crate) use direct_policy::*;
 pub(crate) use direct_validation::*;
 pub(crate) use dumb::*;
@@ -58,6 +55,9 @@ pub(crate) use kms_preferred::*;
 pub(crate) use output_slot::*;
 #[allow(unused_imports)]
 pub(crate) use output_swapchain::*;
+pub(crate) use overlay_client_probe::*;
+#[allow(unused_imports)]
+pub(crate) use overlay_ownership::*;
 pub(crate) use render_worker::{
     AtomicRenderCandidateIdentity, AtomicRenderWorkerCompletion, AtomicRenderWorkerEvent,
     AtomicRenderWorkerIdentity, PreparedWorkerEffectReload, RenderWorkerJobId,
@@ -372,9 +372,10 @@ impl NativeScanoutBackend {
         &mut self,
         job_id: RenderWorkerJobId,
         frozen_frame: crate::native_output::runtime::FrozenNativeRenderFrame,
+        dmabuf: Option<crate::native_output::screen_capture::WindowCaptureDmabuf>,
     ) -> std::io::Result<u64> {
         match self {
-            Self::AtomicEglGbm(scanout) => scanout.dispatch_capture(job_id, frozen_frame),
+            Self::AtomicEglGbm(scanout) => scanout.dispatch_capture(job_id, frozen_frame, dmabuf),
             Self::NativeEglGbm(_) | Self::Gbm(_) | Self::Dumb(_) => Err(std::io::Error::other(
                 "render-worker capture requires explicit Atomic scanout",
             )),

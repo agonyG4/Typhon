@@ -1985,6 +1985,7 @@ fn state_with_preview_resize(
     };
 
     state.append_renderable_surface(RenderableSurface {
+        alpha_multiplier: u32::MAX,
         surface_id,
         x: 0,
         y: 0,

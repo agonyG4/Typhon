@@ -421,6 +421,8 @@ pub(in crate::compositor::tests) struct DmabufSubsurfaceOwnershipSnapshots {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::compositor::tests) struct RenderableSurfaceSnapshot {
+    pub(in crate::compositor::tests) alpha_multiplier: u32,
+    pub(in crate::compositor::tests) color_conversion: Option<crate::render_backend::yuv::Yuv420Conversion>,
     pub(in crate::compositor::tests) surface_id: u32,
     pub(in crate::compositor::tests) width: u32,
     pub(in crate::compositor::tests) height: u32,

@@ -347,6 +347,7 @@ impl SurfaceQuadCache {
                 let vertex_start = vertices.len() as u32;
                 vertices.extend_from_slice(&entry.vertices);
                 commands.push(EglDrawCommand {
+                    surface_alpha: surface.alpha_factor(),
                     layer: EglDrawLayer::Surface(surface.surface_id),
                     visual_group,
                     bounds: entry.bounds,
@@ -466,6 +467,8 @@ pub(in crate::egl_renderer) fn push_egl_surface_commands(
     }
     for command in &mut commands[command_start..] {
         command.visual_group = visual_group;
+        command.surface_alpha = surface.alpha_factor();
+        if !surface.alpha_is_identity() { command.opaque_regions.clear(); }
     }
 }
 

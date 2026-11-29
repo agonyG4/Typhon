@@ -541,6 +541,13 @@ impl crate::compositor::CompositorState {
             .map(|(_, surface)| surface)
             .collect::<Vec<_>>();
         if overview {
+            // Raise every live surface belonging to the lifted desktop card,
+            // preserving the stacking order of windows within that workspace.
+            surfaces.sort_by_key(|surface| {
+                self.workspace_overview_raised_card_root(
+                    self.presentation_owner_root_for_surface(surface.surface_id),
+                )
+            });
             if let Some(root) = self.workspace_overview_dragged_root() {
                 // Paint the dragged window above workspace cards.
                 surfaces.sort_by_key(|surface| {

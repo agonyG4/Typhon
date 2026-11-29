@@ -1871,6 +1871,9 @@ impl NativeRuntime {
         let Some(mut pending) = self.server.take_pending_screen_capture() else {
             return Ok(());
         };
+        if !pending.is_current(&self.server) {
+            return Ok(());
+        }
         if !self
             .server
             .screen_capture_output_is_current(pending.output_id())
@@ -1891,7 +1894,16 @@ impl NativeRuntime {
                 return Ok(());
             }
         };
+        let dmabuf = pending.dmabuf_target().map(|(buffer, identity)| {
+            crate::native_output::screen_capture::WindowCaptureDmabuf {
+                buffer: buffer.clone(), identity: identity.downgrade(),
+            }
+        });
         let resolved_scene = if let Some(target) = pending.window_preview_target() {
+            if !self.server.window_capture_is_allowed() {
+                pending.fail("session_locked");
+                return Ok(());
+            }
             let source = match self.server.window_preview_source(
                 target.window_id,
                 target.max_width.min(width),
@@ -1903,6 +1915,13 @@ impl NativeRuntime {
                     return Ok(());
                 }
             };
+            if dmabuf.as_ref().is_some_and(|target| {
+                let size = target.buffer.size();
+                (size.width, size.height) != (source.width, source.height)
+            }) {
+                pending.fail("buffer_constraints");
+                return Ok(());
+            }
             pending.set_window_preview_size(
                 source.width,
                 source.height,
@@ -1938,7 +1957,7 @@ impl NativeRuntime {
             let control_epoch = match self
                 .head
                 .scanout
-                .dispatch_render_worker_capture(job_id, frozen_frame)
+                .dispatch_render_worker_capture(job_id, frozen_frame, dmabuf)
             {
                 Ok(epoch) => epoch,
                 Err(error) => {
@@ -1962,6 +1981,24 @@ impl NativeRuntime {
                     dimensions,
                     cancelled: false,
                 });
+            return Ok(());
+        }
+        if let Some(target) = dmabuf {
+            let result = match &mut *self.head.scanout {
+                crate::native_output::scanout::NativeScanoutBackend::AtomicEglGbm(scanout) => {
+                    let frozen_frame = scanout.freeze_capture_frame(resolved_scene, &self.server,
+                        &self.input_state, cursor_mode, false);
+                    scanout.capture_window_dmabuf(frozen_frame, &target)
+                }
+                _ => Err(io::Error::other("window DMA-BUF capture requires Atomic GLES")),
+            };
+            match result {
+                Ok(()) => pending.deliver_gpu_copy(),
+                Err(error) => {
+                    eprintln!("native window DMA-BUF capture failed: {error}");
+                    pending.fail("render_failed");
+                }
+            }
             return Ok(());
         }
         let payload = match self.head.scanout.capture_scene(

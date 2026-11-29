@@ -250,10 +250,10 @@ impl EglCheckpointSceneCausalSnapshot {
                 vertex_start: command.vertex_start,
                 vertex_count: command.vertex_count,
                 sampling: command.sampling,
-                presentation_opacity_bits: presentation_opacities
+                presentation_opacity_bits: (presentation_opacities
                     .get(command_index)
                     .copied()
-                    .unwrap_or(1.0)
+                    .unwrap_or(1.0) * command.surface_alpha)
                     .to_bits(),
                 presentation_owner_root: command
                     .visual_group

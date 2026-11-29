@@ -596,6 +596,7 @@ fn surface_consumer_plan_matches_scene_replay_work_state() {
     };
     let commands = vec![
         EglDrawCommand {
+            surface_alpha: 1.0,
             layer: EglDrawLayer::SolidRgba(0xff10_2030),
             visual_group: None,
             bounds: EglRect::new(0.0, 0.0, 10.0, 10.0),
@@ -608,6 +609,7 @@ fn surface_consumer_plan_matches_scene_replay_work_state() {
             sampling: SurfaceSampling::ExactNearest,
         },
         EglDrawCommand {
+            surface_alpha: 1.0,
             layer: EglDrawLayer::Surface(20),
             visual_group: None,
             bounds: EglRect::new(20.0, 0.0, 10.0, 10.0),
@@ -620,6 +622,7 @@ fn surface_consumer_plan_matches_scene_replay_work_state() {
             sampling: SurfaceSampling::ExactNearest,
         },
         EglDrawCommand {
+            surface_alpha: 1.0,
             layer: EglDrawLayer::Surface(30),
             visual_group: None,
             bounds: EglRect::new(40.0, 0.0, 10.0, 10.0),
@@ -710,6 +713,7 @@ fn surface_consumer_plan_trailing_pending_requirements_use_baseline_work() {
     assert_same_output_region(&trailing, &[presentation, checkpoint_a, checkpoint_b]);
 
     let command = |surface_id, rect: OutputRect| EglDrawCommand {
+        surface_alpha: 1.0,
         layer: EglDrawLayer::Surface(surface_id),
         visual_group: None,
         bounds: EglRect::new(

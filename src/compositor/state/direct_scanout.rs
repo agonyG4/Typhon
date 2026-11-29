@@ -495,7 +495,7 @@ impl CompositorState {
             blockers.push(DirectScanoutSceneRejection::OwnerRootBufferMissing);
         }
         if let Some(buffer) = buffer.as_ref() {
-            if !buffer.format().is_opaque_rgb8888() {
+            if !source.alpha_is_identity() || !buffer.format().is_opaque_rgb8888() {
                 blockers.push(DirectScanoutSceneRejection::FormatNotProvenOpaque);
             }
             if buffer.size() != output_size {

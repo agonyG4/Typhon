@@ -835,6 +835,10 @@ fn parse_wallframe_command(
             let args = serde_json::from_str(json).map_err(|_| AstreactlError::Usage("wallframe color needs adjustment JSON".into()))?;
             Ok(("wallframe","wallpaper.color.set",args))
         }
+        [subcommand, path] if subcommand == "preview" || subcommand == "preview-stop" => {
+            let path = std::path::absolute(path).map_err(|_| AstreactlError::Usage("wallframe preview requires a path".into()))?;
+            Ok(("wallframe", "wallframe.snapshot", serde_json::json!({"path":path.to_string_lossy(),"preview":true,"stop":subcommand=="preview-stop"})))
+        }
         [subcommand, path] if subcommand == "snapshot" => {
             let path = std::path::absolute(path).map_err(|_| {
                 AstreactlError::Usage("wallframe snapshot needs a file path".to_string())

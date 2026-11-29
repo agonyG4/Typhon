@@ -352,6 +352,7 @@ impl CompositorState {
         if matches!(reason, WindowFocusReason::InitialMap) && !self.map_focus_allowed() {
             return WindowFocusOutcome::Unavailable;
         }
+        let window_id = self.modal_focus_target(window_id);
         let Some(window) = self.window(window_id) else {
             return WindowFocusOutcome::Unavailable;
         };
@@ -443,6 +444,7 @@ impl CompositorState {
         defer_raise: bool,
     ) -> WindowActivationOutcome {
         self.restore_desktop_reveal("activate");
+        let window_id = self.modal_focus_target(window_id);
         self.bring_minimized_window_to_active_workspace(window_id);
         let Some(target_location) = self
             .window(window_id)
@@ -801,6 +803,7 @@ impl CompositorState {
                     && self.prepare_window_exit(surface_id)));
         self.unmap_xdg_role_surfaces(surface_id);
         self.toplevel_surfaces.remove(&surface_id);
+        self.xdg_dialogs.remove(&surface_id);
         let removed_window = window_id
             .and_then(|window_id| self.remove_desktop_window(window_id))
             .is_some();
@@ -869,7 +872,10 @@ impl CompositorState {
         let parent = parent_surface_id
             .and_then(|parent_surface_id| self.window_id_for_surface(parent_surface_id));
         if let Some(window) = self.window_mut(window_id) {
-            window.relationships.parent = parent;
+            if window.relationships.parent != parent {
+                window.relationships.parent = parent;
+                self.mark_astrea_toplevel_dirty(window_id);
+            }
         }
         self.reconcile_workspace_inheritance();
         Ok(())
@@ -906,6 +912,9 @@ impl CompositorState {
         {
             self.decoration_button_hover = None;
         }
+        self.pending_titlebar_move = self
+            .pending_titlebar_move
+            .filter(|begin| begin.root_surface_id != surface_id);
         if self
             .decoration_titlebar_click_capture
             .is_some_and(|(captured_window_id, _)| Some(captured_window_id) == window_id)
@@ -1819,10 +1828,11 @@ impl CompositorState {
             return;
         }
 
-        let mut capabilities = Vec::with_capacity(2 * std::mem::size_of::<u32>());
+        let mut capabilities = Vec::with_capacity(3 * std::mem::size_of::<u32>());
         for capability in [
             xdg_toplevel::WmCapabilities::Maximize,
             xdg_toplevel::WmCapabilities::Fullscreen,
+            xdg_toplevel::WmCapabilities::Minimize,
         ] {
             capabilities.extend_from_slice(&(capability as u32).to_ne_bytes());
         }
@@ -1972,6 +1982,28 @@ impl CompositorState {
             surface_id,
             ToplevelMode::Maximized,
             WindowModeRequestSource::Decoration,
+        )
+    }
+
+    pub(in crate::compositor) fn set_foreign_toplevel_fullscreen(
+        &mut self,
+        window_id: WindowId,
+        fullscreen: bool,
+    ) -> bool {
+        let Some(window) = self.window(window_id) else {
+            return false;
+        };
+        if (window.state.mode() == ToplevelMode::Fullscreen) == fullscreen {
+            return false;
+        }
+        let surface_id = window.root_surface_id;
+        if !fullscreen && let Some(window) = self.toplevel_window_state_mut(surface_id) {
+            window.override_client_fullscreen_request();
+        }
+        self.toggle_root_window_mode(
+            surface_id,
+            ToplevelMode::Fullscreen,
+            WindowModeRequestSource::ControlPlane,
         )
     }
 
@@ -3940,6 +3972,7 @@ mod tests {
             .allocate()
             .expect("test buffer identity");
         RenderableSurface {
+            alpha_multiplier: u32::MAX,
             surface_id,
             x: 0,
             y: 0,
