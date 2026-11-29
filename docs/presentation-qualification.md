@@ -314,3 +314,19 @@ direct frame-batch capture; it is still cleared only by normal presentation
 settlement. Other visible FIFO debt, ready publication, resize/color work,
 missing identity and stale generations remain blockers. General preparation
 and wake accounting continue to include unowned FIFO work.
+
+### Direct output generation qualification
+
+A live NVIDIA EGL trace showed stable scanout feedback followed by one new
+buffer while older buffers remained attached. The mixed pool produced
+26.7/27.0 percent zero-copy at 60/120 FPS, with fixed refresh on direct
+frames and variable refresh on many composited frames. The direct policy
+incorrectly compared the surface's changing render generation to the DRM
+output epoch and looked up persistent VRR rejection under that content
+generation. Qualify against the physical epoch, capability generation and
+confirmed KMS state instead, and query persistent rejection by that same
+epoch. Keep format/modifier, allocation, explicit-sync and exact TEST_ONLY
+checks. This fixes mode selection only: direct transactions still own fixed
+reservations until the ledger, worker, pacing and pageflip paths support
+variable direct reservations together. Mixed-buffer admission and feedback
+renegotiation still require hardware evidence and separate qualification.

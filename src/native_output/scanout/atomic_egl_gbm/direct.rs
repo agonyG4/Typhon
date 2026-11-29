@@ -12,6 +12,17 @@ use crate::native_output::runtime::{
 };
 use crate::native_output::scanout::direct_validation::first_qualified_direct_presentation_state;
 
+// The scene's content generation advances on buffer/mapping commits. It
+// cannot qualify the lifetime of the physical DRM output or its capabilities.
+fn direct_output_generation_qualified(
+    output_epoch: OutputEpochId,
+    capability_generation: u64,
+    confirmed_state: OutputPresentationStateKey,
+) -> bool {
+    let generation = output_epoch.get();
+    capability_generation == generation && confirmed_state.output_generation == generation
+}
+
 struct DirectCandidatePresentationFlow {
     same_visual_assignment: bool,
     confirmed_state: OutputPresentationStateKey,
@@ -671,6 +682,12 @@ impl AtomicEglGbmScanout {
                 "scanout_allocation_unproven",
             ));
         }
+        let output_generation = self.direct.output_epoch.get();
+        let output_generation_qualified = direct_output_generation_qualified(
+            self.direct.output_epoch,
+            self.async_output_generation,
+            confirmed_presentation_state,
+        );
         let effective_presentation = EffectivePresentation::decide(
             TearingPolicy::configured(),
             vrr_policy,
@@ -695,7 +712,7 @@ impl AtomicEglGbmScanout {
                             },
                         )
                     }),
-                output_generation_qualified: candidate.generation == self.direct.output_epoch.get(),
+                output_generation_qualified,
                 explicit_sync_ready: matches!(
                     &sync_readiness,
                     DirectSyncReadiness::Qualified { .. }
@@ -716,8 +733,8 @@ impl AtomicEglGbmScanout {
                     == oblivion_one::native::kms::KmsBackendKind::Atomic,
                 connector_capable: kms.atomic_connector_vrr_capable(),
                 crtc_property_available: kms.atomic_crtc_vrr_property_available(),
-                output_generation_qualified: candidate.generation == self.direct.output_epoch.get(),
-                exact_kms_qualified: !self.vrr_generation_rejected(candidate.generation),
+                output_generation_qualified,
+                exact_kms_qualified: !self.vrr_generation_rejected(output_generation),
                 transition_supported: true,
                 cadence_unstable: self.desktop_vrr_cadence_unstable,
             },
@@ -1732,6 +1749,61 @@ mod tests {
             None,
             false,
         )
+    }
+
+    #[test]
+    fn direct_vrr_qualification_uses_physical_output_epoch_not_content_generation() {
+        use oblivion_one::compositor::{
+            AsyncEligibility, EffectivePresentation, SurfacePresentationMetadata, TearingPolicy,
+            VrrEligibility, VrrPolicy,
+        };
+        let epoch = crate::native_output::OutputEpochId::new(7).unwrap();
+        let confirmed = OutputPresentationStateKey {
+            mode: OutputPresentationMode::AdaptiveSync,
+            content_type: DrmContentType::Graphics,
+            output_generation: 7,
+        };
+        let qualify = |capability_generation, confirmed_state, exact_kms_qualified| {
+            let output_generation_qualified = super::direct_output_generation_qualified(
+                epoch,
+                capability_generation,
+                confirmed_state,
+            );
+            EffectivePresentation::decide(
+                TearingPolicy::configured(),
+                VrrPolicy::Auto,
+                SurfacePresentationMetadata::default(),
+                AsyncEligibility::default(),
+                VrrEligibility {
+                    auto_candidate: true,
+                    backend_capable: true,
+                    connector_capable: true,
+                    crtc_property_available: true,
+                    output_generation_qualified,
+                    exact_kms_qualified,
+                    transition_supported: true,
+                    cadence_unstable: false,
+                },
+            )
+            .mode
+        };
+        assert_eq!(
+            qualify(7, confirmed, true),
+            OutputPresentationMode::AdaptiveSync
+        );
+        assert_eq!(qualify(6, confirmed, true), OutputPresentationMode::Vsync);
+        assert_eq!(
+            qualify(
+                7,
+                OutputPresentationStateKey {
+                    output_generation: 6,
+                    ..confirmed
+                },
+                true
+            ),
+            OutputPresentationMode::Vsync
+        );
+        assert_eq!(qualify(7, confirmed, false), OutputPresentationMode::Vsync);
     }
 
     #[test]
