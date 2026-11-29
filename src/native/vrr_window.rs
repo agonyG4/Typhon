@@ -57,3 +57,148 @@ impl VrrWindowPlanner {
         })
     }
 }
+
+/// The exact submitted primary whose completion authorizes a prepared VRR
+/// successor. Output lifetime, clock generation and commit identity are
+/// deliberately independent: matching a logical sequence alone is insufficient.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VrrOverlapPredecessor {
+    pub output: crate::core::OutputId,
+    pub output_generation: u64,
+    pub transaction: std::num::NonZeroU64,
+    pub token: crate::native::kms::PageFlipToken,
+    pub opportunity: crate::native::buffering::PresentationOpportunityId,
+}
+
+/// Evidence for a speculative render, not a reservation or a submission permit.
+/// The runtime must establish these facts from its authoritative pipeline view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VrrOverlapAdmission {
+    pub confirmed_adaptive_sync: bool,
+    pub predecessor_is_variable_composited: bool,
+    pub worker_transport_healthy: bool,
+    pub triple_slots_available: bool,
+    pub new_owner_content: bool,
+    pub no_prepared_primary: bool,
+    pub no_queued_commit: bool,
+    pub no_interactive_or_timed_work: bool,
+    /// Stable, fresh owner cadence from commit observations, not pageflip cadence.
+    pub stable_owner_interval: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VrrOverlapRejection {
+    UnsafePipeline,
+    CadenceNotNearCeiling,
+    InvalidTiming,
+    PredecessorMismatch,
+    ClockOrSequenceMismatch,
+}
+
+/// Pure, unbound preparation contract. No fixed-vsync target, predicted
+/// pageflip timestamp, KMS deadline or permission to queue another ioctl.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VrrOverlapIntent {
+    predecessor: VrrOverlapPredecessor,
+    admitted_at: MonotonicTimestampNs,
+    shortest_interval: Duration,
+    longest_interval: Option<Duration>,
+}
+
+impl VrrOverlapIntent {
+    /// Initial conservative policy for qualification: only prepare a real
+    /// new owner frame near the mode ceiling (within 10% of its interval).
+    /// This threshold is provisional and does not alter the ordinary VRR path.
+    pub fn prepare(
+        predecessor: VrrOverlapPredecessor,
+        admitted_at: MonotonicTimestampNs,
+        shortest_interval: Duration,
+        longest_interval: Option<Duration>,
+        admission: VrrOverlapAdmission,
+    ) -> Result<Self, VrrOverlapRejection> {
+        use VrrOverlapRejection::*;
+        if !admission.confirmed_adaptive_sync
+            || !admission.predecessor_is_variable_composited
+            || !admission.worker_transport_healthy
+            || !admission.triple_slots_available
+            || !admission.new_owner_content
+            || !admission.no_prepared_primary
+            || !admission.no_queued_commit
+            || !admission.no_interactive_or_timed_work
+        {
+            return Err(UnsafePipeline);
+        }
+        let shortest = u64::try_from(shortest_interval.as_nanos()).map_err(|_| InvalidTiming)?;
+        if shortest == 0
+            || predecessor.output_generation == 0
+            || predecessor.opportunity.clock_generation() == 0
+            || predecessor.opportunity.sequence() == u64::MAX
+        {
+            return Err(InvalidTiming);
+        }
+        let owner = admission
+            .stable_owner_interval
+            .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
+            .filter(|interval| *interval > 0)
+            .ok_or(CadenceNotNearCeiling)?;
+        if owner.abs_diff(shortest) > shortest / 10 {
+            return Err(CadenceNotNearCeiling);
+        }
+        Ok(Self {
+            predecessor,
+            admitted_at,
+            shortest_interval,
+            longest_interval,
+        })
+    }
+
+    pub const fn predecessor(self) -> VrrOverlapPredecessor {
+        self.predecessor
+    }
+
+    /// Bind only after the exact predecessor physically completed and the
+    /// authoritative clock advanced. The render may complete before or after
+    /// that pageflip. Binding creates a fresh continuous VRR opportunity, not
+    /// a grid successor of a predicted timestamp. Any intervening physical
+    /// opportunity invalidates this intent rather than silently rebasing it.
+    pub fn bind_after_pageflip(
+        self,
+        completed: VrrOverlapPredecessor,
+        actual_presented_at: MonotonicTimestampNs,
+        rendered_at: MonotonicTimestampNs,
+        now: MonotonicTimestampNs,
+        clock: &crate::native::presentation_deadline::PresentationDeadlinePlanner,
+    ) -> Result<crate::native::buffering::PresentationOpportunity, VrrOverlapRejection> {
+        use VrrOverlapRejection::*;
+        if completed != self.predecessor {
+            return Err(PredecessorMismatch);
+        }
+        if rendered_at < self.admitted_at || now < rendered_at || now < actual_presented_at {
+            return Err(InvalidTiming);
+        }
+        let expected = crate::native::buffering::PresentationOpportunityId::new(
+            completed.opportunity.clock_generation(),
+            completed
+                .opportunity
+                .sequence()
+                .checked_add(1)
+                .ok_or(InvalidTiming)?,
+        );
+        if clock.next_variable_opportunity_id() != Some(expected)
+            || clock.last_presented_at() != Some(actual_presented_at)
+        {
+            return Err(ClockOrSequenceMismatch);
+        }
+        let timing = VrrWindowPlanner::plan(VrrWindowPlanInput {
+            anchor: actual_presented_at,
+            now,
+            not_before: None,
+            shortest_interval: self.shortest_interval,
+            longest_interval: self.longest_interval,
+        })
+        .ok_or(InvalidTiming)?;
+        Ok(crate::native::buffering::PresentationOpportunity::new(
+            expected, timing,
+        ))
+    }
+}

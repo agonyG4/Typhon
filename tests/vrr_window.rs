@@ -275,3 +275,254 @@ fn vrr_window_does_not_synthesize_service_below_the_edid_floor() {
         assert_eq!(longest, Some(floor));
     }
 }
+
+mod vrr_overlap {
+    use super::*;
+    use oblivion_one::core::OutputId;
+    use oblivion_one::native::buffering::PresentationOpportunityId;
+    use oblivion_one::native::kms::PageFlipToken;
+    use oblivion_one::native::vrr_window::{
+        VrrOverlapAdmission, VrrOverlapIntent, VrrOverlapPredecessor, VrrOverlapRejection,
+    };
+    use std::num::NonZeroU64;
+
+    fn eligible() -> VrrOverlapAdmission {
+        VrrOverlapAdmission {
+            confirmed_adaptive_sync: true,
+            predecessor_is_variable_composited: true,
+            worker_transport_healthy: true,
+            triple_slots_available: true,
+            new_owner_content: true,
+            no_prepared_primary: true,
+            no_queued_commit: true,
+            no_interactive_or_timed_work: true,
+            stable_owner_interval: Some(Duration::from_nanos(REFRESH_165_HZ_NS)),
+        }
+    }
+
+    fn clock_and_predecessor() -> (PresentationDeadlinePlanner, VrrOverlapPredecessor) {
+        let mut clock = PresentationDeadlinePlanner::new(Duration::from_nanos(REFRESH_165_HZ_NS));
+        clock.note_presented(MonotonicTimestampNs::new(ANCHOR_NS));
+        let predecessor = VrrOverlapPredecessor {
+            output: OutputId::from_raw(1).unwrap(),
+            output_generation: 3,
+            transaction: NonZeroU64::new(42).unwrap(),
+            token: PageFlipToken::new(23).unwrap(),
+            opportunity: clock.next_variable_opportunity_id().unwrap(),
+        };
+        (clock, predecessor)
+    }
+
+    fn prepare(
+        predecessor: VrrOverlapPredecessor,
+        admission: VrrOverlapAdmission,
+    ) -> Result<VrrOverlapIntent, VrrOverlapRejection> {
+        VrrOverlapIntent::prepare(
+            predecessor,
+            MonotonicTimestampNs::new(ANCHOR_NS + 2_000_000),
+            Duration::from_nanos(REFRESH_165_HZ_NS),
+            Some(Duration::from_nanos(20_833_333)),
+            admission,
+        )
+    }
+
+    fn settle(clock: &mut PresentationDeadlinePlanner, at: u64) {
+        let presented = clock
+            .prepare_variable_presented(MonotonicTimestampNs::new(at))
+            .unwrap();
+        clock.commit_presented(presented);
+    }
+
+    #[test]
+    fn overlap_admission_only_accepts_near_ceiling_stable_demand() {
+        let (_, predecessor) = clock_and_predecessor();
+        for fps in [20, 30, 48, 60, 90, 120, 150, 165, 240] {
+            let admission = VrrOverlapAdmission {
+                stable_owner_interval: Some(Duration::from_nanos(1_000_000_000 / fps)),
+                ..eligible()
+            };
+            assert_eq!(
+                prepare(predecessor, admission).is_ok(),
+                fps == 150 || fps == 165,
+                "fps {fps}"
+            );
+        }
+        assert_eq!(
+            prepare(
+                predecessor,
+                VrrOverlapAdmission {
+                    stable_owner_interval: None,
+                    ..eligible()
+                }
+            ),
+            Err(VrrOverlapRejection::CadenceNotNearCeiling)
+        );
+    }
+
+    #[test]
+    fn overlap_admission_fails_closed_for_every_pipeline_guard() {
+        let (_, predecessor) = clock_and_predecessor();
+        let a = eligible();
+        for invalid in [
+            VrrOverlapAdmission {
+                confirmed_adaptive_sync: false,
+                ..a
+            },
+            VrrOverlapAdmission {
+                predecessor_is_variable_composited: false,
+                ..a
+            },
+            VrrOverlapAdmission {
+                worker_transport_healthy: false,
+                ..a
+            },
+            VrrOverlapAdmission {
+                triple_slots_available: false,
+                ..a
+            },
+            VrrOverlapAdmission {
+                new_owner_content: false,
+                ..a
+            },
+            VrrOverlapAdmission {
+                no_prepared_primary: false,
+                ..a
+            },
+            VrrOverlapAdmission {
+                no_queued_commit: false,
+                ..a
+            },
+            VrrOverlapAdmission {
+                no_interactive_or_timed_work: false,
+                ..a
+            },
+        ] {
+            assert_eq!(
+                prepare(predecessor, invalid),
+                Err(VrrOverlapRejection::UnsafePipeline)
+            );
+        }
+    }
+
+    #[test]
+    fn overlap_binds_only_after_actual_predecessor_completion() {
+        let (mut clock, predecessor) = clock_and_predecessor();
+        let intent = prepare(predecessor, eligible()).unwrap();
+        let actual = MonotonicTimestampNs::new(ANCHOR_NS + 7_425_000);
+        let rendered = MonotonicTimestampNs::new(ANCHOR_NS + 4_000_000);
+        let now = MonotonicTimestampNs::new(ANCHOR_NS + 7_600_000);
+        assert_eq!(
+            intent.bind_after_pageflip(predecessor, actual, rendered, now, &clock),
+            Err(VrrOverlapRejection::ClockOrSequenceMismatch)
+        );
+        settle(&mut clock, actual.get());
+        let opportunity = intent
+            .bind_after_pageflip(predecessor, actual, rendered, now, &clock)
+            .unwrap();
+        assert_eq!(
+            opportunity.id(),
+            PresentationOpportunityId::new(
+                predecessor.opportunity.clock_generation(),
+                predecessor.opportunity.sequence() + 1
+            )
+        );
+        assert_eq!(
+            vrr_fields(opportunity.timing()).0.get(),
+            actual.get() + REFRESH_165_HZ_NS
+        );
+        assert_eq!(
+            vrr_fields(opportunity.timing()).1.get(),
+            actual.get() + REFRESH_165_HZ_NS
+        );
+        assert_eq!(vrr_fields(opportunity.timing()).2, None);
+        assert_eq!(clock.next_variable_opportunity_id(), Some(opportunity.id()));
+    }
+
+    #[test]
+    fn overlap_late_render_remains_continuously_eligible_without_grid_rounding() {
+        let (mut clock, predecessor) = clock_and_predecessor();
+        let intent = prepare(predecessor, eligible()).unwrap();
+        let actual = MonotonicTimestampNs::new(ANCHOR_NS + 8_000_000);
+        settle(&mut clock, actual.get());
+        let rendered = MonotonicTimestampNs::new(ANCHOR_NS + 16_300_000);
+        let now = MonotonicTimestampNs::new(ANCHOR_NS + 16_500_000);
+        let opportunity = intent
+            .bind_after_pageflip(predecessor, actual, rendered, now, &clock)
+            .unwrap();
+        assert_eq!(vrr_fields(opportunity.timing()).1, now);
+    }
+
+    #[test]
+    fn overlap_rejects_foreign_completion_and_overtaken_clock() {
+        let (mut clock, predecessor) = clock_and_predecessor();
+        let intent = prepare(predecessor, eligible()).unwrap();
+        let actual = MonotonicTimestampNs::new(ANCHOR_NS + 7_000_000);
+        let rendered = MonotonicTimestampNs::new(ANCHOR_NS + 4_000_000);
+        settle(&mut clock, actual.get());
+        for completed in [
+            VrrOverlapPredecessor {
+                output: OutputId::from_raw(2).unwrap(),
+                ..predecessor
+            },
+            VrrOverlapPredecessor {
+                output_generation: 4,
+                ..predecessor
+            },
+            VrrOverlapPredecessor {
+                transaction: NonZeroU64::new(43).unwrap(),
+                ..predecessor
+            },
+            VrrOverlapPredecessor {
+                token: PageFlipToken::new(24).unwrap(),
+                ..predecessor
+            },
+            VrrOverlapPredecessor {
+                opportunity: PresentationOpportunityId::new(
+                    predecessor.opportunity.clock_generation() + 1,
+                    predecessor.opportunity.sequence(),
+                ),
+                ..predecessor
+            },
+        ] {
+            assert_eq!(
+                intent.bind_after_pageflip(completed, actual, rendered, actual, &clock),
+                Err(VrrOverlapRejection::PredecessorMismatch)
+            );
+        }
+        settle(&mut clock, actual.get() + REFRESH_165_HZ_NS);
+        assert_eq!(
+            intent.bind_after_pageflip(
+                predecessor,
+                actual,
+                rendered,
+                MonotonicTimestampNs::new(actual.get() + REFRESH_165_HZ_NS),
+                &clock
+            ),
+            Err(VrrOverlapRejection::ClockOrSequenceMismatch)
+        );
+    }
+
+    #[test]
+    fn overlap_rejects_non_monotonic_render_or_bind_time() {
+        let (mut clock, predecessor) = clock_and_predecessor();
+        let intent = prepare(predecessor, eligible()).unwrap();
+        let actual = MonotonicTimestampNs::new(ANCHOR_NS + 7_000_000);
+        settle(&mut clock, actual.get());
+        for (rendered, now) in [
+            (ANCHOR_NS, actual.get()),
+            (actual.get() + 1, actual.get()),
+            (ANCHOR_NS + 4_000_000, actual.get() - 1),
+        ] {
+            assert_eq!(
+                intent.bind_after_pageflip(
+                    predecessor,
+                    actual,
+                    MonotonicTimestampNs::new(rendered),
+                    MonotonicTimestampNs::new(now),
+                    &clock
+                ),
+                Err(VrrOverlapRejection::InvalidTiming)
+            );
+        }
+    }
+}

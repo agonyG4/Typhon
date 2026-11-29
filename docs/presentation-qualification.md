@@ -122,6 +122,40 @@ Steam UI/popups/fullscreen launch, Firefox, Kitty move/resize, and one
 additional Vulkan game. Unit tests and `--dry-run` output are not real hardware
 qualification.
 
+## Near-ceiling VRR preparation overlap (pre-integration)
+
+The traced 165 fps workload spent up to 5.756 ms (p95) between
+surface publication and render start, while the 120 fps workload spent
+0.144 ms. This motivates overlapping preparation with one submitted primary,
+not queuing two KMS primary commits. The existing fixed-target O1 path
+must not be reused for VRR.
+
+The pure `VrrOverlapIntent` contract is implemented in `native/vrr_window.rs`.
+Its provisional admission band is a fresh stable owner interval within 10%
+of the mode period; admission additionally requires confirmed AdaptiveSync,
+a submitted variable composited predecessor, healthy worker, an available
+third slot, a new owner frame, no prepared or queued successor, and no
+interactive or timed work. An intent owns no physical target or KMS permit.
+It can only bind after the exact predecessor (output, output generation,
+transaction, pageflip token, clock generation and opportunity) completed
+and the authoritative presentation clock identifies its next opportunity.
+It uses the actual pageflip timestamp as the VRR anchor, never a prediction
+or fixed-grid successor. An intervening opportunity invalidates the intent.
+
+This is a planner contract only: the runtime is **not** enabled to admit
+these renders yet. Integration must add exact prepared-slot and transaction
+ledger ownership, revalidate mode/policy/epoch and timing at handoff, make
+binding atomic with ready ownership, preserve callback/fence/release debt on
+cancellation, and keep the KMS primary lane at depth one. Do not increase
+runtime primary credit or use fixed O1 scheduling to bypass these checks.
+
+Before enabling by default, run A/B captures at 60, 120, 150, 155, 160 and
+165 fps with stable and varying cadence, policy changes, cursor motion,
+GPU load and output lifecycle changes. Compare publish-to-render latency,
+commit-to-present p95/p99, frame drops, CPU/GPU cost, and actual primary
+queue depth. The lower-rate VRR path should not change. No added periodic
+wake or synthetic frame is authorized by the intent.
+
 ## Below-range VRR and LFC qualification
 
 The compositor does not generate repeated primary commits merely because a
