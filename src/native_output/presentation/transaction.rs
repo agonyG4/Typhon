@@ -116,6 +116,7 @@ pub(crate) enum OutputTransactionBuildError {
     VrrCannotUseDeferredO1,
     InvalidDeferredVrrIdentity,
     VariableRequiresAdaptiveSync,
+    UnboundDirectReservation,
     PresentationFeedbackBatchForCompatibilityImmediate,
     /// Two overlay assignments name the same hardware plane.
     DuplicateOverlayPlane,
@@ -776,12 +777,48 @@ impl OutputTransaction {
         direct_surface_id: u32,
         release: OutputReleasePlan,
     ) -> Result<Self, OutputTransactionBuildError> {
-        Self::build(
+        Self::direct_with_bound_reservation(
             output_id,
             id,
             output_generation,
             created_at,
             FramePresentationReservation::Fixed(target),
+            pacing_mode,
+            frame_id,
+            key,
+            framebuffer_id,
+            cursor,
+            frame_batch_id,
+            direct_surface_id,
+            release,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn direct_with_bound_reservation(
+        output_id: OutputId,
+        id: OutputTransactionId,
+        output_generation: u64,
+        created_at: MonotonicTimestampNs,
+        reservation: FramePresentationReservation,
+        pacing_mode: NativeOutputPacingMode,
+        frame_id: u64,
+        key: DirectScanoutCandidateKey,
+        framebuffer_id: u32,
+        cursor: Option<CursorPlaneAssignment>,
+        frame_batch_id: CompositorFrameBatchId,
+        direct_surface_id: u32,
+        release: OutputReleasePlan,
+    ) -> Result<Self, OutputTransactionBuildError> {
+        if reservation.is_unbound() {
+            return Err(OutputTransactionBuildError::UnboundDirectReservation);
+        }
+        Self::build(
+            output_id,
+            id,
+            output_generation,
+            created_at,
+            reservation,
             pacing_mode,
             OutputTransactionContent::Direct { frame_id, key },
             OutputPlanePlan::new(
@@ -795,6 +832,16 @@ impl OutputTransaction {
             OutputSynchronizationPlan::new(OutputAcquirePlan::ClientContentAlreadyReady, release),
             OutputProtocolObligations::direct(frame_batch_id, direct_surface_id),
         )
+        .and_then(|transaction| {
+            if reservation.variable().is_some() {
+                transaction.with_presentation_state(
+                    OutputPresentationMode::AdaptiveSync,
+                    DrmContentType::Graphics,
+                )
+            } else {
+                Ok(transaction)
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1978,6 +2025,52 @@ mod tests {
             FramePresentationReservation::Fixed(direct_target)
         );
         assert!(transaction.reservation().variable().is_none());
+        let variable = VariablePresentationReservation::try_new(
+            vrr_opportunity(),
+            PresentationTargetReason::ReactiveDouble,
+        )
+        .unwrap();
+        let build = |reservation| {
+            OutputTransaction::direct_with_bound_reservation(
+                output_id,
+                OutputTransactionId::new(NonZeroU64::new(34).unwrap()),
+                7,
+                MonotonicTimestampNs::new(1),
+                reservation,
+                NativeOutputPacingMode::PredictiveTriple,
+                35,
+                key,
+                32,
+                None,
+                CompositorFrameBatchId::new(NonZeroU64::new(36).unwrap()),
+                7,
+                OutputReleasePlan::Pageflip,
+            )
+        };
+        let adaptive = build(FramePresentationReservation::Variable(variable)).unwrap();
+        assert_eq!(
+            adaptive.reservation(),
+            FramePresentationReservation::Variable(variable)
+        );
+        assert_eq!(
+            adaptive.presentation_mode(),
+            OutputPresentationMode::AdaptiveSync
+        );
+        assert_eq!(
+            adaptive.pacing_mode(),
+            NativeOutputPacingMode::ReactiveDouble
+        );
+        assert_eq!(
+            adaptive
+                .clone()
+                .with_presentation_state(OutputPresentationMode::Vsync, DrmContentType::Graphics)
+                .unwrap_err(),
+            OutputTransactionBuildError::VariableRequiresAdaptiveSync
+        );
+        assert_eq!(
+            build(test_deferred_o1_reservation()).unwrap_err(),
+            OutputTransactionBuildError::UnboundDirectReservation
+        );
 
         let with_overlay = transaction
             .with_overlays(vec![overlay(8, 70)])

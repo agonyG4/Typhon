@@ -1347,7 +1347,7 @@ impl NativeRuntime {
                         out_fence,
                         frame_id,
                         protocol_batch_id,
-                        target,
+                        reservation: FramePresentationReservation::Fixed(target),
                     };
                     if let Err(error) = self.head.scanout.accept_direct_submitted(submitted) {
                         let SubmittedDirectPrimaryError { error, submitted } = *error;

@@ -101,7 +101,7 @@ fn test_submitted(token: u64, lease: DirectPrimaryLease) -> SubmittedDirectPrima
         protocol_batch_id: CompositorFrameBatchId::new(
             std::num::NonZeroU64::new(token).expect("test batch ID"),
         ),
-        target: test_target(),
+        reservation: FramePresentationReservation::Fixed(test_target()),
     }
 }
 
@@ -120,6 +120,60 @@ fn presented_ownership_for_release_test() -> DirectPrimaryOwnership {
         )
         .expect("present direct resource");
     ownership
+}
+
+#[test]
+fn direct_ownership_preserves_exact_variable_reservation_through_pageflip() {
+    use crate::native_output::presentation::transaction::VariablePresentationReservation;
+    use oblivion_one::native::buffering::{PresentationOpportunity, PresentationOpportunityId};
+    use oblivion_one::native::presentation_timing::PresentationTiming;
+    let anchor = MonotonicTimestampNs::new(1_000_000);
+    let earliest = MonotonicTimestampNs::new(7_000_000);
+    let reservation = FramePresentationReservation::Variable(
+        VariablePresentationReservation::try_new(
+            PresentationOpportunity::new(
+                PresentationOpportunityId::new(1, 2),
+                PresentationTiming::VrrWindow {
+                    anchor,
+                    earliest_present: earliest,
+                    preferred_present: earliest,
+                    presentation_not_before: None,
+                    service_deadline: None,
+                    shortest_interval: std::time::Duration::from_millis(6),
+                    longest_interval: Some(std::time::Duration::from_millis(20)),
+                },
+            ),
+            PresentationTargetReason::ReactiveDouble,
+        )
+        .unwrap(),
+    );
+    let (lease, _) = DirectPrimaryLease::test_fixture_with_probe(test_key(), 43);
+    let mut submitted = test_submitted(143, lease);
+    submitted.reservation = reservation;
+    let (transaction, token) = (submitted.transaction_id, submitted.token);
+    let mut ownership = DirectPrimaryOwnership::default();
+    ownership.accept_submitted(submitted).unwrap();
+    assert_eq!(
+        ownership
+            .submitted_pageflip_info(transaction, token)
+            .unwrap()
+            .reservation,
+        reservation
+    );
+    let (presented, replaced) = ownership
+        .complete_pageflip(transaction, token, earliest)
+        .unwrap();
+    assert_eq!(presented.reservation, reservation);
+    assert!(presented.reservation.fixed_target().is_none());
+    assert!(replaced.is_none());
+
+    let (lease, _) = DirectPrimaryLease::test_fixture_with_probe(test_key(), 44);
+    let mut invalid = test_submitted(144, lease);
+    invalid.reservation =
+        crate::native_output::presentation::transaction::test_deferred_o1_reservation();
+    let error = ownership.accept_submitted(invalid).unwrap_err();
+    assert!(error.submitted.reservation.is_unbound());
+    assert!(ownership.submitted.is_none());
 }
 
 #[test]
@@ -1097,7 +1151,9 @@ fn direct_physical_ownership_rejects_second_submission() {
 fn overlay_promotion_is_off_unless_requested_and_suspend_forgets_it() {
     let mut control = direct_control_for_transition_test();
     // Opt-in: the environment variable is not set in the test environment.
-    assert!(!control.overlay_promotion_enabled || std::env::var("TYPHON_OVERLAY_PROMOTION").is_ok());
+    assert!(
+        !control.overlay_promotion_enabled || std::env::var("TYPHON_OVERLAY_PROMOTION").is_ok()
+    );
 
     control.overlay_attached_plane = Some(8);
     control.overlay_promotion_last = Some(((1, 0, 0, 640, 480), 2));

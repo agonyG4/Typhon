@@ -337,3 +337,12 @@ transactions retain Fixed reservations. Keep real ioctl and submit-to-flip
 service observations, and break fixed-target/client continuity at a nonfixed
 direct presentation. Generic physical pageflip interval accounting is
 unchanged; variable direct reservation ownership remains a separate step.
+
+Direct reservation migration, ownership phase: the direct transaction
+constructor accepts only bound Fixed/Variable reservations, with Variable
+requiring AdaptiveSync and reactive pacing. Submitted/presented direct
+ownership and pageflip evidence retain the exact reservation instead of a
+mandatory fixed target. Unbound ownership is rejected without consuming the
+lease. The runtime worker admission and physical clock settlement remain
+fixed-only at this stage; variable jobs must not be enabled before the
+planner and physical validation/recovery are wired together.

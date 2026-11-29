@@ -52,6 +52,11 @@ pub(super) fn settle_direct_pageflip(
     scheduled_presentation_target: &mut Option<PresentationTarget>,
 ) -> NativeResult<()> {
     let direct_info = scanout.direct_pageflip_info(transaction_id, pageflip_token)?;
+    // Phase one still admits only fixed direct jobs. Check before consuming
+    // any logical or physical owner rather than fabricating a fixed target.
+    let target = direct_info.reservation.fixed_target().ok_or_else(|| {
+        io::Error::other("variable direct pageflip requires variable physical clock settlement")
+    })?;
     let prepared_physical =
         scanout.prepare_direct_pageflip(transaction_id, pageflip_token, presented_at)?;
     let prepared_cursor =
@@ -158,7 +163,6 @@ pub(super) fn settle_direct_pageflip(
     );
     scanout.note_direct_callback_owner_leaks(callback_owner_leaks);
     drop(completion.replaced);
-    let target = direct_info.target;
     let submit_started_at = direct_info.submit_started_at;
     let submit_returned_at = direct_info.submit_returned_at;
     frame_pacing.note_direct_present(

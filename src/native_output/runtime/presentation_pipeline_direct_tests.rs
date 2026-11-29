@@ -85,7 +85,7 @@ fn presented_direct_with_generations(
             protocol_batch_id: oblivion_one::compositor::CompositorFrameBatchId::new(
                 NonZeroU64::new(143).unwrap(),
             ),
-            target: target(),
+            reservation: crate::native_output::presentation::transaction::FramePresentationReservation::Fixed(target()),
         })
         .unwrap();
     ownership

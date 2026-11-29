@@ -8,6 +8,7 @@ use oblivion_one::compositor::{
 use oblivion_one::native::OutputEpochId;
 
 use super::*;
+use crate::native_output::presentation::transaction::FramePresentationReservation;
 
 #[derive(Debug)]
 pub(crate) struct SubmittedDirectPrimary {
@@ -19,7 +20,7 @@ pub(crate) struct SubmittedDirectPrimary {
     pub(crate) out_fence: Option<OwnedFd>,
     pub(crate) frame_id: u64,
     pub(crate) protocol_batch_id: CompositorFrameBatchId,
-    pub(crate) target: PresentationTarget,
+    pub(crate) reservation: FramePresentationReservation,
 }
 
 #[derive(Debug)]
@@ -30,7 +31,7 @@ pub(crate) struct PresentedDirectPrimary {
     pub(crate) presented_at: MonotonicTimestampNs,
     pub(crate) frame_id: u64,
     pub(crate) protocol_batch_id: CompositorFrameBatchId,
-    pub(crate) target: PresentationTarget,
+    pub(crate) reservation: FramePresentationReservation,
     pub(crate) submit_started_at: MonotonicTimestampNs,
     pub(crate) submit_returned_at: MonotonicTimestampNs,
 }
@@ -73,7 +74,7 @@ pub(crate) struct DirectPageflipInfo {
     pub(crate) commit_sequence: oblivion_one::compositor::SurfaceCommitSequence,
     pub(crate) candidate_key: DirectScanoutCandidateKey,
     pub(crate) protocol_batch_id: CompositorFrameBatchId,
-    pub(crate) target: PresentationTarget,
+    pub(crate) reservation: FramePresentationReservation,
     pub(crate) submit_started_at: MonotonicTimestampNs,
     pub(crate) submit_returned_at: MonotonicTimestampNs,
 }
@@ -182,7 +183,7 @@ pub(crate) struct DirectPageflipCompletion {
     pub(crate) framebuffer_id: u32,
     pub(crate) candidate_key: DirectScanoutCandidateKey,
     pub(crate) protocol_batch_id: CompositorFrameBatchId,
-    pub(crate) target: PresentationTarget,
+    pub(crate) reservation: FramePresentationReservation,
     pub(crate) presented_at: MonotonicTimestampNs,
     pub(crate) submit_started_at: MonotonicTimestampNs,
     pub(crate) submit_returned_at: MonotonicTimestampNs,
@@ -547,6 +548,12 @@ impl DirectPrimaryOwnership {
         &mut self,
         submitted: SubmittedDirectPrimary,
     ) -> Result<(), Box<SubmittedDirectPrimaryError>> {
+        if submitted.reservation.is_unbound() {
+            return Err(Box::new(SubmittedDirectPrimaryError {
+                error: io::Error::other("direct submitted ownership has an unbound reservation"),
+                submitted,
+            }));
+        }
         if self.submitted.is_some() {
             return Err(Box::new(SubmittedDirectPrimaryError {
                 error: io::Error::other("direct submitted ownership already exists"),
@@ -577,7 +584,7 @@ impl DirectPrimaryOwnership {
             presented_at,
             frame_id: submitted.frame_id,
             protocol_batch_id: submitted.protocol_batch_id,
-            target: submitted.target,
+            reservation: submitted.reservation,
             submit_started_at: submitted.submit_started_at,
             submit_returned_at: submitted.submit_returned_at,
         };
@@ -632,7 +639,7 @@ impl DirectPrimaryOwnership {
             presented_at: prepared.presented_at,
             frame_id: submitted.frame_id,
             protocol_batch_id: submitted.protocol_batch_id,
-            target: submitted.target,
+            reservation: submitted.reservation,
             submit_started_at: submitted.submit_started_at,
             submit_returned_at: submitted.submit_returned_at,
         };
@@ -709,7 +716,7 @@ impl SubmittedDirectPrimary {
             commit_sequence: self.lease.commit_sequence(),
             candidate_key: self.lease.key(),
             protocol_batch_id: self.protocol_batch_id,
-            target: self.target,
+            reservation: self.reservation,
             submit_started_at: self.submit_started_at,
             submit_returned_at: self.submit_returned_at,
         }
@@ -734,7 +741,7 @@ impl PresentedDirectPrimary {
             commit_sequence: self.lease.commit_sequence(),
             candidate_key: self.lease.key(),
             protocol_batch_id: self.protocol_batch_id,
-            target: self.target,
+            reservation: self.reservation,
             submit_started_at: self.submit_started_at,
             submit_returned_at: self.submit_returned_at,
         }
