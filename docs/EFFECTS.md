@@ -182,6 +182,12 @@ one scene-state transition. They avoid an intermediate default framebuffer
 bind, repeated viewport setup and redundant scissor/blend resets. The final
 output pass retains its explicit cleanup; capture failure restoration and
 texture/VAO cleanup remain unchanged.
+Scene command batches (region-native and legacy) track only the immediately
+established texture binding, sampling filters, alpha swizzle and exact opacity,
+corner and shadow uniform bits. Repeated state is not uploaded again. Each
+batch begins unknown and lifecycle/adjusted-wallpaper draws invalidate its
+state. Texture bind counters count actual command binds, not draws. Program
+selection is queried once for the ordinary uniform locations in each batch.
 Single-rectangle clipping now uses the same interior-uniqueness invariant.
 A fully contained fragmented region is copied directly; partial clipping
 checks duplicates only at the clip boundary. Zero-radius expansion uses

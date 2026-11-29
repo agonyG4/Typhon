@@ -54,6 +54,41 @@ fn capture_target_gl_scissor_for_output_clip(
     })
 }
 
+/// State proven by this batch only. Nested draws invalidate it; no state is
+/// assumed to survive an independent scene/capture/overlay batch.
+#[derive(Default)]
+struct SceneBatchGlState {
+    texture: Option<(glow::Texture, i32, bool)>,
+    opacity: Option<u32>,
+    corner: Option<Option<[u32; 5]>>,
+    shadow: Option<Option<[u32; 11]>>,
+}
+
+impl SceneBatchGlState {
+    fn invalidate(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Texture parameters belong to the texture object, not the draw. Only
+    /// consecutive uses are trusted, so no texture-lifetime cache is needed.
+    fn texture_changes(&mut self, texture: glow::Texture, filter: i32, opaque: bool) -> (bool, bool, bool) {
+        let bind = self.texture.is_none_or(|old| old.0 != texture);
+        let filter_changed = bind || self.texture.is_some_and(|old| old.1 != filter);
+        let alpha_changed = bind || self.texture.is_some_and(|old| old.2 != opaque);
+        self.texture = Some((texture, filter, opaque));
+        (bind, filter_changed, alpha_changed)
+    }
+
+    fn changed<T: Eq>(cached: &mut Option<T>, value: T) -> bool {
+        if cached.as_ref() == Some(&value) {
+            false
+        } else {
+            *cached = Some(value);
+            true
+        }
+    }
+}
+
 /// Temporary borrowed access to the renderer's authoritative scene and effect
 /// owners. It never owns or clones GL resources, scene commands, or caches.
 pub(in crate::egl_renderer) struct EffectExecutionContext<'a> {
@@ -282,8 +317,9 @@ impl<'a> EffectExecutionContext<'a> {
     /// scene draw is currently using.
     fn corner_uniform_locations(
         &mut self,
+        capture: bool,
     ) -> (Option<glow::UniformLocation>, Option<glow::UniformLocation>) {
-        if self.capture_program_bound() {
+        if capture {
             (
                 self.capture_uniform_location("u_corner_rect"),
                 self.capture_uniform_location("u_corner_radius"),
@@ -321,8 +357,8 @@ impl<'a> EffectExecutionContext<'a> {
 
     /// Uniform locations for the window drop shadow in whichever program the
     /// scene draw is currently using: shadow box, shadow window, parameters.
-    fn shadow_uniform_locations(&mut self) -> [Option<glow::UniformLocation>; 3] {
-        if self.capture_program_bound() {
+    fn shadow_uniform_locations(&mut self, capture: bool) -> [Option<glow::UniformLocation>; 3] {
+        if capture {
             [
                 self.capture_uniform_location("u_shadow_box"),
                 self.capture_uniform_location("u_shadow_window"),
@@ -337,8 +373,8 @@ impl<'a> EffectExecutionContext<'a> {
         }
     }
 
-    /// Sets the shadow uniforms for one command. Every command resets the
-    /// enable flag, so a shadow never leaks into the next draw.
+    /// Sets the complete shadow state on a batch cache miss, including the
+    /// disabled state, so a shadow never leaks into the next draw.
     fn set_shadow_uniforms(
         &self,
         locations: &[Option<glow::UniformLocation>; 3],
@@ -695,13 +731,15 @@ impl EffectExecutionContext<'_> {
         } else {
             self.scene.scene_region_plan.commands.len()
         };
-        let opacity_location = if self.capture_program_bound() {
+        let capture = self.capture_program_bound();
+        let opacity_location = if capture {
             self.capture_uniform_location("u_opacity")
         } else {
             self.scene.presentation_opacity_location
         };
-        let corner_locations = self.corner_uniform_locations();
-        let shadow_locations = self.shadow_uniform_locations();
+        let corner_locations = self.corner_uniform_locations(capture);
+        let shadow_locations = self.shadow_uniform_locations(capture);
+        let mut batch_state = SceneBatchGlState::default();
         let (outer_commands_visited, command_repair_tests, planned_commands, clip_pieces) =
             if effect_plan {
                 let stats = &self.scene.effect_region_plan.stats;
@@ -941,6 +979,7 @@ impl EffectExecutionContext<'_> {
                 if let Some(error) = dispatch_error {
                     return Err(error);
                 }
+                batch_state.invalidate();
                 continue;
             }
             let Some(texture) = self.texture_for_layer(command.layer) else {
@@ -961,22 +1000,23 @@ impl EffectExecutionContext<'_> {
             let mut command_draw_calls = 0usize;
 
             unsafe {
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                texture_binds += 1;
                 let filter = match command.sampling {
                     SurfaceSampling::ExactNearest => glow::NEAREST,
                     SurfaceSampling::ScaledLinear => glow::LINEAR,
                 } as i32;
-                // Texture min/mag filters belong to the bound texture, so set
-                // them for every command binding.
-                self.gl
-                    .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter);
-                self.gl
-                    .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter);
-                crate::egl_renderer::geometry::set_bound_texture_opaque_alpha(
-                    &self.gl,
-                    command.opaque_region_covers_bounds(),
-                );
+                let opaque = command.opaque_region_covers_bounds();
+                let (bind, filter_changed, alpha_changed) = batch_state.texture_changes(texture, filter, opaque);
+                if bind {
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    texture_binds += 1;
+                }
+                if filter_changed {
+                    self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter);
+                    self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter);
+                }
+                if alpha_changed {
+                    crate::egl_renderer::geometry::set_bound_texture_opaque_alpha(self.gl, opaque);
+                }
                 if let Some(location) = opacity_location.as_ref() {
                     let presentation_opacity =
                         if self.scene.capture_unattenuated_visual_group == command.visual_group {
@@ -988,10 +1028,16 @@ impl EffectExecutionContext<'_> {
                                 .copied()
                                 .unwrap_or(1.0)
                         };
-                    self.gl.uniform_1_f32(Some(location), presentation_opacity);
+                    if SceneBatchGlState::changed(&mut batch_state.opacity, presentation_opacity.to_bits()) {
+                        self.gl.uniform_1_f32(Some(location), presentation_opacity);
+                    }
                 }
-                self.set_corner_mask_uniforms(&corner_locations, command.corner_mask);
-                self.set_shadow_uniforms(&shadow_locations, command.shadow_mask);
+                if SceneBatchGlState::changed(&mut batch_state.corner, command.corner_mask.map(|mask| mask.bits())) {
+                    self.set_corner_mask_uniforms(&corner_locations, command.corner_mask);
+                }
+                if SceneBatchGlState::changed(&mut batch_state.shadow, command.shadow_mask.map(|mask| mask.bits())) {
+                    self.set_shadow_uniforms(&shadow_locations, command.shadow_mask);
+                }
             }
 
             for clip_offset in 0..planned.clips_len {
@@ -1022,9 +1068,13 @@ impl EffectExecutionContext<'_> {
                     else { self.scene.presentation_opacities.get(planned.command_index).copied().unwrap_or(1.0) }, target_space)?;
                 #[cfg(not(feature = "wallpaper-runtime"))]
                 let adjusted = false;
-                if !adjusted { unsafe {
-                    self.gl.draw_arrays(glow::TRIANGLES,command.vertex_start as i32,command.vertex_count as i32);
-                }}
+                if adjusted {
+                    batch_state.invalidate();
+                } else {
+                    unsafe {
+                        self.gl.draw_arrays(glow::TRIANGLES, command.vertex_start as i32, command.vertex_count as i32);
+                    }
+                }
                 commands_executed += 1;
                 draw_calls += 1;
                 command_draw_calls = command_draw_calls.saturating_add(1);
@@ -1033,8 +1083,12 @@ impl EffectExecutionContext<'_> {
                 self.end_checkpoint_command_timing(command_span, command_draw_calls);
             }
         }
-        self.set_corner_mask_uniforms(&corner_locations, None);
-        self.set_shadow_uniforms(&shadow_locations, None);
+        if batch_state.corner != Some(None) {
+            self.set_corner_mask_uniforms(&corner_locations, None);
+        }
+        if batch_state.shadow != Some(None) {
+            self.set_shadow_uniforms(&shadow_locations, None);
+        }
         self.set_scissor_for_target_space(None, target_space);
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, None);
@@ -1503,13 +1557,15 @@ impl EffectExecutionContext<'_> {
         if scene && plan_scene_visibility {
             self.plan_scene_visibility(scissor);
         }
-        let opacity_location = if self.capture_program_bound() {
+        let capture = self.capture_program_bound();
+        let opacity_location = if capture {
             self.capture_uniform_location("u_opacity")
         } else {
             self.scene.presentation_opacity_location
         };
-        let corner_locations = self.corner_uniform_locations();
-        let shadow_locations = self.shadow_uniform_locations();
+        let corner_locations = self.corner_uniform_locations(capture);
+        let shadow_locations = self.shadow_uniform_locations(capture);
+        let mut batch_state = SceneBatchGlState::default();
         let (vertices_len, commands_len) = if scene {
             (self.scene.vertices.len(), self.scene.commands.len())
         } else {
@@ -1645,6 +1701,7 @@ impl EffectExecutionContext<'_> {
                     target_space,
                     false,
                 )?;
+                batch_state.invalidate();
                 continue;
             }
             let Some(texture) = self.texture_for_layer(command.layer) else {
@@ -1669,20 +1726,23 @@ impl EffectExecutionContext<'_> {
                 log.push(format!("{surface_id}:drawn@{opacity:.3}"));
             }
             unsafe {
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                texture_binds += 1;
                 let filter = match command.sampling {
                     SurfaceSampling::ExactNearest => glow::NEAREST,
                     SurfaceSampling::ScaledLinear => glow::LINEAR,
                 } as i32;
-                self.gl
-                    .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter);
-                self.gl
-                    .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter);
-                crate::egl_renderer::geometry::set_bound_texture_opaque_alpha(
-                    &self.gl,
-                    command.opaque_region_covers_bounds(),
-                );
+                let opaque = command.opaque_region_covers_bounds();
+                let (bind, filter_changed, alpha_changed) = batch_state.texture_changes(texture, filter, opaque);
+                if bind {
+                    self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    texture_binds += 1;
+                }
+                if filter_changed {
+                    self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter);
+                    self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter);
+                }
+                if alpha_changed {
+                    crate::egl_renderer::geometry::set_bound_texture_opaque_alpha(self.gl, opaque);
+                }
                 if let Some(location) = opacity_location.as_ref() {
                     let presentation_opacity =
                         if self.scene.capture_unattenuated_visual_group == command.visual_group {
@@ -1696,10 +1756,16 @@ impl EffectExecutionContext<'_> {
                             .copied()
                             .unwrap_or(1.0)
                         };
-                    self.gl.uniform_1_f32(Some(location), presentation_opacity);
+                    if SceneBatchGlState::changed(&mut batch_state.opacity, presentation_opacity.to_bits()) {
+                        self.gl.uniform_1_f32(Some(location), presentation_opacity);
+                    }
                 }
-                self.set_corner_mask_uniforms(&corner_locations, command.corner_mask);
-                self.set_shadow_uniforms(&shadow_locations, command.shadow_mask);
+                if SceneBatchGlState::changed(&mut batch_state.corner, command.corner_mask.map(|mask| mask.bits())) {
+                    self.set_corner_mask_uniforms(&corner_locations, command.corner_mask);
+                }
+                if SceneBatchGlState::changed(&mut batch_state.shadow, command.shadow_mask.map(|mask| mask.bits())) {
+                    self.set_shadow_uniforms(&shadow_locations, command.shadow_mask);
+                }
             }
             #[cfg(feature = "wallpaper-runtime")]
             let adjusted = scene && self.scene.wallpaper_color.is_some() && self.draw_adjusted_wallpaper(&command,
@@ -1707,14 +1773,22 @@ impl EffectExecutionContext<'_> {
                 else { self.scene.presentation_opacities.get(command_index).copied().unwrap_or(1.0) }, target_space)?;
             #[cfg(not(feature = "wallpaper-runtime"))]
             let adjusted = false;
-            if !adjusted { unsafe {
-                self.gl.draw_arrays(glow::TRIANGLES,command.vertex_start as i32,command.vertex_count as i32);
-            }}
+            if adjusted {
+                batch_state.invalidate();
+            } else {
+                unsafe {
+                    self.gl.draw_arrays(glow::TRIANGLES, command.vertex_start as i32, command.vertex_count as i32);
+                }
+            }
             commands_executed += 1;
             draw_calls += 1;
         }
-        self.set_corner_mask_uniforms(&corner_locations, None);
-        self.set_shadow_uniforms(&shadow_locations, None);
+        if batch_state.corner != Some(None) {
+            self.set_corner_mask_uniforms(&corner_locations, None);
+        }
+        if batch_state.shadow != Some(None) {
+            self.set_shadow_uniforms(&shadow_locations, None);
+        }
         if current_scissor != initial_scissor {
             self.set_scissor_for_target_space(initial_scissor, target_space);
         }
@@ -2121,6 +2195,33 @@ fn special_workspace_render_debug_enabled() -> bool {
 #[cfg(test)]
 mod capture_target_scissor_tests {
     use super::*;
+
+    #[test]
+    fn scene_batch_state_reestablishes_unknown_and_changed_values() {
+        use std::num::NonZeroU32;
+        let a = glow::NativeTexture(NonZeroU32::new(1).unwrap());
+        let b = glow::NativeTexture(NonZeroU32::new(2).unwrap());
+        let mut state = SceneBatchGlState::default();
+        assert_eq!(state.texture_changes(a, 1, false), (true, true, true));
+        assert_eq!(state.texture_changes(a, 1, false), (false, false, false));
+        assert_eq!(state.texture_changes(a, 2, false), (false, true, false));
+        assert_eq!(state.texture_changes(a, 2, true), (false, false, true));
+        assert_eq!(state.texture_changes(b, 2, true), (true, true, true));
+        assert_eq!(state.texture_changes(a, 2, true), (true, true, true));
+        assert!(SceneBatchGlState::changed(&mut state.corner, None));
+        assert!(!SceneBatchGlState::changed(&mut state.corner, None));
+        assert!(SceneBatchGlState::changed(&mut state.corner, Some([1; 5])));
+        assert!(SceneBatchGlState::changed(&mut state.corner, None));
+        assert!(SceneBatchGlState::changed(&mut state.shadow, Some([1; 11])));
+        assert!(!SceneBatchGlState::changed(&mut state.shadow, Some([1; 11])));
+        assert!(SceneBatchGlState::changed(&mut state.opacity, 0.0f32.to_bits()));
+        assert!(SceneBatchGlState::changed(&mut state.opacity, (-0.0f32).to_bits()));
+        state.invalidate();
+        assert_eq!(state.texture_changes(a, 2, true), (true, true, true));
+        assert!(SceneBatchGlState::changed(&mut state.corner, None));
+        assert!(SceneBatchGlState::changed(&mut state.shadow, Some([1; 11])));
+        assert!(SceneBatchGlState::changed(&mut state.opacity, (-0.0f32).to_bits()));
+    }
 
     #[test]
     fn capture_target_scissor_maps_origin_and_translated_full_domains() {

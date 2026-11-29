@@ -138,6 +138,45 @@ fn real_gles_clip_intersects_frame_damage_scissor() {
 }
 
 #[test]
+fn real_gles_scene_batch_reuses_texture_state_and_preserves_opacity() {
+    let mut harness = GlesEffectTestHarness::new(4, 1);
+    harness.install_texture_backed_output();
+    let pixel = rgba_to_pixel([128, 0, 0, 128]);
+    let texture = create_effect_test_texture(&harness.gl, 1, 1, &[128, 0, 0, 128]);
+    let layer = EglDrawLayer::SolidRgba(pixel);
+    harness.renderer.resources.test_install_decoration_texture(layer, texture);
+    let scene = &mut harness.renderer.scene_state;
+    scene.vertices.clear();
+    scene.commands.clear();
+    for x in 0..4 {
+        push_draw_command(&mut scene.vertices, &mut scene.commands, layer,
+            EglRect::new(x as f32, 0.0, 1.0, 1.0), 4, 1, OutputFramebufferOrigin::BottomLeft);
+        let command = scene.commands.last_mut().unwrap();
+        command.visual_group = oblivion_one::compositor::VisualGroupId::new(1);
+        command.sampling = if x < 2 { SurfaceSampling::ExactNearest } else { SurfaceSampling::ScaledLinear };
+    }
+    scene.presentation_opacities = vec![1.0, 1.0, 0.5, 0.5];
+    scene.scene_region_plan.build(&scene.commands, &[OutputRect::new(0, 0, 4, 1)]);
+    clear_pbuffer(&harness);
+    harness.renderer.effect_execution_context().draw_scene_region_plan().unwrap();
+    let candidate = read_effect_test_pixels(&harness.gl, 4, 1);
+    assert_eq!(harness.renderer.scene_state.frame_stats.base_region_texture_binds, 1);
+    assert_eq!(harness.renderer.scene_state.frame_stats.base_region_draw_calls, 4);
+    // Independent one-command batches must always re-establish state.
+    clear_pbuffer(&harness);
+    for x in 0..4 {
+        harness.renderer.draw_command_batch_with_visibility_and_range(true, None, false, Some((x, x + 1)), false).unwrap();
+    }
+    let reference = read_effect_test_pixels(&harness.gl, 4, 1);
+    assert_eq!(candidate, reference);
+    assert_effect_test_pixel(&candidate, 4, 0, 0, [128, 0, 0, 128]);
+    assert_effect_test_pixel(&candidate, 4, 1, 0, [128, 0, 0, 128]);
+    assert_effect_test_pixel(&candidate, 4, 2, 0, [64, 0, 0, 64]);
+    assert_effect_test_pixel(&candidate, 4, 3, 0, [64, 0, 0, 64]);
+    unsafe { assert_eq!(harness.gl.get_error(), glow::NO_ERROR); harness.gl.delete_texture(texture); }
+}
+
+#[test]
 fn real_gles_region_scene_draw_matches_legacy_inside_disjoint_repairs() {
     let mut harness = GlesEffectTestHarness::new(4, 1);
     harness.install_texture_backed_output();
