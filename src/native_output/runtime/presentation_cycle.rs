@@ -3148,7 +3148,7 @@ impl NativeRuntime {
                                     }
                                     if !worker_queued
                                         && output_render_fence_token.is_none()
-                                        && let Some(fd) = explicit.pending_timing_fd()
+                                        && let Some(fd) = super::presentation_ready::pending_timing_wake_fd(explicit)
                                     {
                                         *output_render_fence_token =
                                             Some(event_loop.register(

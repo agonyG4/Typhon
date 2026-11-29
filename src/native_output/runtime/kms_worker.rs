@@ -1693,7 +1693,7 @@ impl NativeRuntime {
                 if matches!(kind, AtomicCommitKind::CompositedPrimary { .. })
                     && self.head.output_render_fence_token.is_none()
                     && let NativeScanoutBackend::AtomicEglGbm(explicit) = &*self.head.scanout
-                    && let Some(fd) = explicit.pending_timing_fd()
+                    && let Some(fd) = super::presentation_ready::pending_timing_wake_fd(explicit)
                 {
                     self.head.output_render_fence_token = Some(
                         self.event_loop

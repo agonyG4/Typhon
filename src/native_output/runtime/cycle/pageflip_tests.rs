@@ -559,6 +559,49 @@ fn late_anchor_timestamp_excuses_a_lower_bound_violation_spanning_two_refreshes(
 }
 
 #[test]
+fn deferred_variable_fence_keeps_exact_evidence_without_training_on_display_wait() {
+    let rendered = MonotonicTimestampNs::new(1_001_000_000);
+    let signaled = MonotonicTimestampNs::new(1_002_000_000);
+    let observed = MonotonicTimestampNs::new(1_016_000_000);
+    assert_eq!(
+        super::deferred_variable_render_sample_at(
+            rendered,
+            Some((signaled, FenceTimestampQuality::ExactSyncFile)),
+        ),
+        signaled
+    );
+    assert_eq!(
+        super::deferred_variable_render_sample_at(
+            rendered,
+            Some((observed, FenceTimestampQuality::ObservedApproximate)),
+        ),
+        rendered
+    );
+    assert_eq!(
+        super::deferred_variable_render_sample_at(rendered, None),
+        rendered
+    );
+}
+
+#[test]
+fn only_fixed_pending_render_timing_requires_a_dedicated_wake() {
+    use crate::native_output::presentation::transaction::FramePresentationReservation;
+    let anchor = MonotonicTimestampNs::new(1_000_000_000);
+    let variable = FramePresentationReservation::Variable(variable_reservation(
+        oblivion_one::native::buffering::PresentationOpportunityId::new(1, 2),
+        anchor,
+        MonotonicTimestampNs::new(anchor.get() + 6_060_606),
+        None,
+    ));
+    assert!(!super::super::presentation_ready::pending_timing_wake_required(variable));
+    assert!(
+        super::super::presentation_ready::pending_timing_wake_required(
+            FramePresentationReservation::Fixed(reactive_test_target()),
+        )
+    );
+}
+
+#[test]
 fn variable_render_fence_timing_never_produces_a_fixed_deadline_miss() {
     let reservation =
         crate::native_output::presentation::transaction::VariablePresentationReservation::try_new(

@@ -208,8 +208,15 @@ pageflip uncertainty and physical validation status. A missing fence or
 unbounded timestamp is JSON null, not a synthesized zero. Use only exact fence
 timestamps and valid bounded pageflips for GPU/KMS latency decomposition.
 Fence completion measures output readiness, not isolated GPU execution time.
-No fixed target/deadline is invented, and no new fence polling or scheduling
-decision is introduced. The event is emitted only with presentation tracing.
+No fixed target/deadline is invented. The event is emitted only with
+presentation tracing. Submitted variable primaries retain the timing FD but
+do not register a dedicated timing wake: confirmed pageflip settlement
+samples it nonblocking and accounts for exact sync-file evidence once.
+Without an exact timestamp, the estimator uses render-return timing rather
+than training on the late observation's display wait; trace quality remains
+approximate or unavailable. Fixed pending deadline observation, READY async
+readiness, acquire/release and suspended-ownership recovery keep their
+existing wake registrations. No submission fence or buffer ownership changes.
 
 Before enabling by default, run A/B captures at 60, 120, 150, 155, 160 and
 165 fps with stable and varying cadence, policy changes, cursor motion,

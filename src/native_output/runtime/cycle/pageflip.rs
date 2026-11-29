@@ -375,6 +375,19 @@ fn record_variable_composited_pageflip(
     Ok(())
 }
 
+/// A late approximate observation (e.g. without SYNC_IOC_FILE_INFO)
+/// includes display wait. Preserve its quality in telemetry, but use the
+/// existing render-return fallback for the service-cost estimator.
+fn deferred_variable_render_sample_at(
+    rendered_at: MonotonicTimestampNs,
+    fence_signal: Option<(MonotonicTimestampNs, FenceTimestampQuality)>,
+) -> MonotonicTimestampNs {
+    match fence_signal {
+        Some((at, FenceTimestampQuality::ExactSyncFile)) => at,
+        _ => rendered_at,
+    }
+}
+
 fn record_composited_service_costs(
     frame: &crate::native_output::scanout::PresentedOutputFrame,
     transport: crate::native_output::kms_worker::KmsCommitWorkerTransport,
@@ -390,18 +403,14 @@ fn record_composited_service_costs(
         );
     }
     if !frame.fence_timing_accounted {
-        if let Some((signaled_at, quality)) = frame.fence_signal {
+        if let Some((_, quality)) = frame.fence_signal {
             frame_pacing.note_fence_timestamp_quality(quality);
-            render_journal.record_render_sample(
-                render_sample_duration_ns(frame.composite_started_at, signaled_at),
-                signaled_at,
-            );
-        } else {
-            render_journal.record_render_sample(
-                render_sample_duration_ns(frame.composite_started_at, frame.rendered_at),
-                frame.rendered_at,
-            );
         }
+        let sample_at = deferred_variable_render_sample_at(frame.rendered_at, frame.fence_signal);
+        render_journal.record_render_sample(
+            render_sample_duration_ns(frame.composite_started_at, sample_at),
+            sample_at,
+        );
     }
 }
 

@@ -182,6 +182,24 @@ pub(super) fn pull_ready_frame_into_reachable_opportunity_on_swapchain(
     Ok(ReadyPullInResult::PulledIn)
 }
 
+/// Once KMS owns a variable primary, its timing FD is observation-only.
+/// Keep the FD on the frame for pageflip sampling, but do not register it
+/// with the reactor. Fixed pacing still needs early deadline evidence.
+pub(super) fn pending_timing_wake_required(
+    reservation: crate::native_output::presentation::transaction::FramePresentationReservation,
+) -> bool {
+    reservation.variable().is_none()
+}
+
+pub(super) fn pending_timing_wake_fd(explicit: &AtomicEglGbmScanout) -> Option<std::os::fd::RawFd> {
+    let pending = explicit.swapchain().ok()?.pending_identity()?;
+    if pending_timing_wake_required(pending.frame.reservation) {
+        explicit.pending_timing_fd()
+    } else {
+        None
+    }
+}
+
 pub(super) fn ensure_async_render_fence_ready(
     explicit: &AtomicEglGbmScanout,
     output_transactions: &OutputTransactionLedger,
@@ -697,7 +715,7 @@ pub(super) fn submit_ready_frame(
                 && !worker_mode
                 && output_render_fence_token.is_none()
                 && let NativeScanoutBackend::AtomicEglGbm(explicit) = &*scanout
-                && let Some(fd) = explicit.pending_timing_fd()
+                && let Some(fd) = pending_timing_wake_fd(explicit)
             {
                 *output_render_fence_token =
                     Some(event_loop.register(fd, NativeEventSource::OutputRenderFence)?);
