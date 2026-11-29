@@ -727,7 +727,10 @@ pub struct AdaptiveRenderJournal {
     worker_submit_wake_lateness_samples_ns: RankedHistory<95>,
     worker_pre_submit_samples_ns: RankedHistory<95>,
     worker_dispatch_samples_ns: RankedHistory<95>,
-    fixed_submission_budget_samples_ns: VecDeque<u64>,
+    // The KMS budget is already filtered by its authoritative producer. Only
+    // its latest value and the number of observations affect prediction.
+    fixed_submission_budget_ns: u64,
+    fixed_submission_budget_count: usize,
     target_slip_samples_ns: RankedHistory<95>,
     exact_parallel: ExactParallelRiskJournal,
     ewma_render_ns: u64,
@@ -748,7 +751,8 @@ impl Default for AdaptiveRenderJournal {
             worker_submit_wake_lateness_samples_ns: RankedHistory::new(),
             worker_pre_submit_samples_ns: RankedHistory::new(),
             worker_dispatch_samples_ns: RankedHistory::new(),
-            fixed_submission_budget_samples_ns: VecDeque::with_capacity(SAMPLE_CAPACITY),
+            fixed_submission_budget_ns: 250_000,
+            fixed_submission_budget_count: 0,
             target_slip_samples_ns: RankedHistory::new(),
             exact_parallel: ExactParallelRiskJournal::default(),
             ewma_render_ns: 0,
@@ -820,8 +824,15 @@ impl AdaptiveRenderJournal {
 
     pub fn record_fixed_submission_budget(&mut self, sample_ns: u64) {
         if sample_ns > 0 {
-            self.invalidate_prediction();
-            push_bounded(&mut self.fixed_submission_budget_samples_ns, sample_ns);
+            let previous_count = self.fixed_submission_budget_count;
+            self.fixed_submission_budget_count = (previous_count + 1).min(SAMPLE_CAPACITY);
+            if self.fixed_submission_budget_ns != sample_ns
+                || self.fixed_submission_budget_count == WARM_PARALLEL_MIN_SAMPLES
+                    && previous_count < WARM_PARALLEL_MIN_SAMPLES
+            {
+                self.fixed_submission_budget_ns = sample_ns;
+                self.invalidate_prediction();
+            }
         }
     }
 
@@ -903,7 +914,7 @@ impl AdaptiveRenderJournal {
         if self.miss_recovery_remaining > 0 {
             PredictionEstimatorMode::MissRecovery
         } else if self.exact_parallel.samples() >= WARM_PARALLEL_MIN_SAMPLES
-            && self.fixed_submission_budget_samples_ns.len() >= WARM_PARALLEL_MIN_SAMPLES
+            && self.fixed_submission_budget_count >= WARM_PARALLEL_MIN_SAMPLES
         {
             PredictionEstimatorMode::WarmParallel
         } else {
@@ -1016,19 +1027,12 @@ impl AdaptiveRenderJournal {
         let p95_worker_pre_submit = self.worker_pre_submit_samples_ns.rank();
         let p95_worker_dispatch = self.worker_dispatch_samples_ns.rank();
         let p95_queue_residency = self.worker_queue_residency_samples_ns.rank();
-        let kms_dispatch_budget = if self.fixed_submission_budget_samples_ns.is_empty() {
-            250_000
-        } else {
-            self.fixed_submission_budget_samples_ns
-                .back()
-                .copied()
-                .unwrap_or(250_000)
-        };
+        let kms_dispatch_budget = self.fixed_submission_budget_ns;
         let ceiling = 2_000_000_u64.min(refresh_ns / 4).max(500_000);
         let dynamic_margin = p95_wake.saturating_add(250_000).clamp(500_000, ceiling);
         let main_event_loop_wake_guard = if self.wake_lateness_samples_ns.len()
             < WARM_PARALLEL_MIN_SAMPLES
-            || self.fixed_submission_budget_samples_ns.len() < WARM_PARALLEL_MIN_SAMPLES
+            || self.fixed_submission_budget_count < WARM_PARALLEL_MIN_SAMPLES
         {
             dynamic_margin.max(1_000_000)
         } else {
@@ -2823,6 +2827,34 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_fixed_budget_keeps_prediction_cached_except_at_warm_threshold() {
+        let mut journal = AdaptiveRenderJournal::default();
+        let refresh = Duration::from_millis(10);
+        for _ in 0..WARM_PARALLEL_MIN_SAMPLES - 1 {
+            journal.record_fixed_submission_budget(250_000);
+        }
+        let before = journal.prediction(refresh);
+        assert!(journal.prediction_cache[0].get().is_some());
+        journal.record_fixed_submission_budget(0);
+        assert_eq!(
+            journal.fixed_submission_budget_count,
+            WARM_PARALLEL_MIN_SAMPLES - 1
+        );
+        assert!(journal.prediction_cache[0].get().is_some());
+        journal.record_fixed_submission_budget(250_000);
+        assert!(journal.prediction_cache[0].get().is_none());
+        assert_eq!(
+            journal.prediction(refresh).kms_dispatch_budget_ns,
+            before.kms_dispatch_budget_ns
+        );
+        journal.record_fixed_submission_budget(250_000);
+        assert!(journal.prediction_cache[0].get().is_some());
+        journal.record_fixed_submission_budget(350_000);
+        assert!(journal.prediction_cache[0].get().is_none());
+        assert_eq!(journal.prediction(refresh).kms_dispatch_budget_ns, 350_000);
+    }
+
+    #[test]
     fn timing_dimensions_are_independently_bounded() {
         let mut journal = AdaptiveRenderJournal::default();
         for sample in 1..=121 {
@@ -2847,10 +2879,7 @@ mod tests {
             SAMPLE_CAPACITY
         );
         assert_eq!(journal.atomic_submit_samples_ns.len(), SAMPLE_CAPACITY);
-        assert_eq!(
-            journal.fixed_submission_budget_samples_ns.len(),
-            SAMPLE_CAPACITY
-        );
+        assert_eq!(journal.fixed_submission_budget_count, SAMPLE_CAPACITY);
         assert_eq!(journal.target_slip_samples_ns.len(), SAMPLE_CAPACITY);
 
         let prediction = journal.prediction(Duration::from_millis(10));
