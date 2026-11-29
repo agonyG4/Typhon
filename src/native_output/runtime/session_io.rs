@@ -312,7 +312,7 @@ impl NativeSessionIo for NativeRuntime {
                 if ready == 0 {
                     continue;
                 }
-                self.process_render_worker_events()?;
+                self.process_render_worker_events(false)?;
                 let mut cycle =
                     NativeCycleState::for_worker_quiescence(self.head.scanout.page_flip_pending());
                 self.settle_pending_render_worker_completion(&mut cycle)?;

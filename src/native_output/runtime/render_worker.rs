@@ -690,24 +690,26 @@ impl NativeRuntime {
                         self.bind_completed_worker_vrr_successor()?;
                     }
                 }
-                self.head.frame_pacing.log(
-                    "render_complete",
-                    vec![
-                        PacingField::u64("frame_id", frame_id),
-                        PacingField::u64("output_frame_id", frame_id),
-                        PacingField::u64("render_generation", outer.render_generation),
-                        PacingField::u64("render_observed_at_ns", outer.render_observed_at_ns),
-                        PacingField::option_u64(
-                            "target_vblank_sequence",
-                            outer.frame_target_sequence,
-                        ),
-                        PacingField::option_u64(
-                            "target_presentation_ns",
-                            outer.frame_target_presentation_ns,
-                        ),
-                        PacingField::bool("render_ahead", outer.render_ahead),
-                    ],
-                );
+                if self.head.frame_pacing.trace_active() {
+                    self.head.frame_pacing.log(
+                        "render_complete",
+                        vec![
+                            PacingField::u64("frame_id", frame_id),
+                            PacingField::u64("output_frame_id", frame_id),
+                            PacingField::u64("render_generation", outer.render_generation),
+                            PacingField::u64("render_observed_at_ns", outer.render_observed_at_ns),
+                            PacingField::option_u64(
+                                "target_vblank_sequence",
+                                outer.frame_target_sequence,
+                            ),
+                            PacingField::option_u64(
+                                "target_presentation_ns",
+                                outer.frame_target_presentation_ns,
+                            ),
+                            PacingField::bool("render_ahead", outer.render_ahead),
+                        ],
+                    );
+                }
                 self.head.last_rendered_scene_generation = outer.scene_generation;
                 let _ = (
                     outer.output_epoch.get(),
@@ -717,9 +719,14 @@ impl NativeRuntime {
             }
         }
         cycle.record_presentation_result(frame_completed, frame_rendered, frame_submitted);
-        self.event_loop.request_continuation(
-            oblivion_one::native::event_loop::NativeContinuationReason::FrameScheduler,
-        )?;
+        // Normal completion is settled before work-domain classification;
+        // RenderWorker readiness admits presentation planning in this cycle.
+        // Its tail wake plan retains authority over any remaining READY/debt.
+        if !cycle.wakeup.reasons.render_worker() {
+            self.event_loop.request_continuation(
+                oblivion_one::native::event_loop::NativeContinuationReason::FrameScheduler,
+            )?;
+        }
         Ok(())
     }
 
@@ -854,7 +861,10 @@ impl NativeRuntime {
         self.head.pending_render_worker_completion.take();
     }
 
-    pub(super) fn process_render_worker_events(&mut self) -> NativeResult<()> {
+    pub(super) fn process_render_worker_events(
+        &mut self,
+        presentation_wake_owned: bool,
+    ) -> NativeResult<()> {
         loop {
             let event = self.head.scanout.try_take_render_worker_event()?;
             let Some(event) = event else {
@@ -1010,9 +1020,14 @@ impl NativeRuntime {
                         ]
                     });
                     self.head.pending_render_worker_completion = Some(completion);
-                    self.event_loop.request_continuation(
-                        oblivion_one::native::event_loop::NativeContinuationReason::FrameScheduler,
-                    )?;
+                    // A normal RenderWorker event already owns the current
+                    // cycle's settlement and planning. Non-reactor drains
+                    // (quiescence/configuration) keep their fallback wake.
+                    if !presentation_wake_owned {
+                        self.event_loop.request_continuation(
+                            oblivion_one::native::event_loop::NativeContinuationReason::FrameScheduler,
+                        )?;
+                    }
                 }
                 crate::native_output::scanout::AtomicRenderWorkerEvent::CandidatePrepared {
                     identity,

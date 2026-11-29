@@ -2671,20 +2671,22 @@ impl NativeRuntime {
                         frame_pacing
                             .begin_render_attempt(pacing_mode, fixed_render_ahead)
                             .map_err(io::Error::other)?;
-                        let render_begin_fields = build_render_begin_fields(
-                            frame_pacing.active,
-                            frame_pacing.active_predictive_attempt_id(),
-                            render_generation,
-                            render_observed_at_ns,
-                            render_ahead,
-                            adaptive_buffering,
-                            overlap_required_ns,
-                            presentation_deadline.pre_render_abandoned(),
-                            &prediction,
-                            refresh_interval,
-                            render_buffer_snapshot,
-                        );
-                        frame_pacing.log("render_begin", render_begin_fields);
+                        if frame_pacing.trace_active() {
+                            let render_begin_fields = build_render_begin_fields(
+                                frame_pacing.active,
+                                frame_pacing.active_predictive_attempt_id(),
+                                render_generation,
+                                render_observed_at_ns,
+                                render_ahead,
+                                adaptive_buffering,
+                                overlap_required_ns,
+                                presentation_deadline.pre_render_abandoned(),
+                                &prediction,
+                                refresh_interval,
+                                render_buffer_snapshot,
+                            );
+                            frame_pacing.log("render_begin", render_begin_fields);
+                        }
                         let mut cursor_damage =
                             Some((current_client_cursor_damage, current_software_cursor_damage));
                         let mut worker_outer_continuation = Some(AtomicRenderOuterContinuation {
@@ -3215,20 +3217,22 @@ impl NativeRuntime {
                         frame_pacing
                             .begin_render_attempt(pacing_mode, render_ahead)
                             .map_err(io::Error::other)?;
-                        let render_begin_fields = build_render_begin_fields(
-                            frame_pacing.active,
-                            frame_pacing.active_predictive_attempt_id(),
-                            render_generation,
-                            render_observed_at_ns,
-                            render_ahead,
-                            adaptive_buffering,
-                            overlap_required_ns,
-                            presentation_deadline.pre_render_abandoned(),
-                            &prediction,
-                            refresh_interval,
-                            render_buffer_snapshot,
-                        );
-                        frame_pacing.log("render_begin", render_begin_fields);
+                        if frame_pacing.trace_active() {
+                            let render_begin_fields = build_render_begin_fields(
+                                frame_pacing.active,
+                                frame_pacing.active_predictive_attempt_id(),
+                                render_generation,
+                                render_observed_at_ns,
+                                render_ahead,
+                                adaptive_buffering,
+                                overlap_required_ns,
+                                presentation_deadline.pre_render_abandoned(),
+                                &prediction,
+                                refresh_interval,
+                                render_buffer_snapshot,
+                            );
+                            frame_pacing.log("render_begin", render_begin_fields);
+                        }
                         let cpu_before = perf
                             .enabled()
                             .then(NativeProcessCpuSample::read_current)

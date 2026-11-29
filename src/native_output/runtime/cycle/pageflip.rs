@@ -2309,7 +2309,7 @@ impl NativeRuntime {
             self.process_kms_worker_events()?;
         }
         if wakeup.reasons.render_worker() {
-            self.process_render_worker_events()?;
+            self.process_render_worker_events(true)?;
         }
         self.termination.set_phase(RuntimePhase::RuntimeCycle);
         self.retire_settled_output_terminals();

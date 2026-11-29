@@ -2102,7 +2102,7 @@ impl NativeRuntime {
             | CandidateScanoutState::WorkerCancelAfterPrepare { .. }
             | CandidateScanoutState::WorkerDiscarding { .. }
             | CandidateScanoutState::WorkerPromoting { .. } => {
-                self.process_render_worker_events()?;
+                self.process_render_worker_events(false)?;
                 Ok(true)
             }
             CandidateScanoutState::WorkerRenderingFence { .. }
