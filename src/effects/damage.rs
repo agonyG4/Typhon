@@ -320,9 +320,40 @@ impl EffectRegion {
         if self.conservative_full {
             return Self::from_rect(bounds);
         }
-        let mut result = Self::empty();
-        result.extend_rects(self.rects.iter().filter_map(|rect| rect.intersect(bounds)));
-        result
+        self.intersect_single_rect(bounds).0
+    }
+
+    /// Single-rectangle clipping cannot increase the rectangle count. Interior
+    /// results retain their original identity; only results touching the clip
+    /// boundary can collide. Keep the original order and duplicate count.
+    fn intersect_single_rect(&self, bounds: EffectRect) -> (Self, usize) {
+        if self.rects.len() >= 8 && self.rects.iter().all(|rect| bounds.contains_rect(*rect)) {
+            return (self.clone(), 0);
+        }
+        let mut rects = Vec::new();
+        let mut duplicates = 0;
+        for rect in &self.rects {
+            let Some(clipped) = rect.intersect(bounds) else {
+                continue;
+            };
+            if (clipped.x == bounds.x
+                || clipped.y == bounds.y
+                || clipped.right() == bounds.right()
+                || clipped.bottom() == bounds.bottom())
+                && rects.contains(&clipped)
+            {
+                duplicates += 1;
+            } else {
+                rects.push(clipped);
+            }
+        }
+        (
+            Self {
+                rects,
+                conservative_full: false,
+            },
+            duplicates,
+        )
     }
 
     pub fn intersect(&self, other: &Self) -> Self {
@@ -370,6 +401,22 @@ impl EffectRegion {
                 input_rect_count,
                 clip_rect_count,
                 duplicate_rects_removed: 0,
+            };
+        }
+        // With one rectangle on either side, pairwise iteration visits the
+        // other region in its original order and cannot exceed the bound.
+        let single = match (self.rects.as_slice(), clip.rects.as_slice()) {
+            ([bounds], rects) if rects.len() >= 8 => Some(clip.intersect_single_rect(*bounds)),
+            (rects, [bounds]) if rects.len() >= 8 => Some(self.intersect_single_rect(*bounds)),
+            _ => None,
+        };
+        if let Some((region, duplicate_rects_removed)) = single {
+            return BoundedRegionIntersection {
+                region,
+                overflowed: false,
+                input_rect_count,
+                clip_rect_count,
+                duplicate_rects_removed,
             };
         }
         let mut rects = Vec::new();
@@ -572,6 +619,9 @@ impl EffectRegion {
     pub fn expand_clamped_xy(&self, radius_x: u32, radius_y: u32, bounds: EffectRect) -> Self {
         if self.conservative_full {
             return Self::from_rect(bounds);
+        }
+        if radius_x == 0 && radius_y == 0 {
+            return self.intersect_rect(bounds);
         }
         if self.rects.len() < 8 {
             let mut result = Self::empty();
@@ -1303,6 +1353,46 @@ mod tests {
                         footprint, &visible, &expanded, bounds
                     )
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn single_clip_matches_pairwise_order_and_duplicate_diagnostics() {
+        let bounds = EffectRect::new(0, 0, 1920, 1080).unwrap();
+        for frame in 0..256 {
+            let region = rounded_test_region(frame - 100, 80, 640, 400, 12, 12);
+            let mut fragmented = region;
+            for rect in lcg_rects(frame as u64, 64, 1000, 100) {
+                fragmented.push(rect);
+            }
+            // Different source rectangles that collapse onto the same boundary.
+            fragmented.push(EffectRect::new(-10, 20, 20, 10).unwrap());
+            fragmented.push(EffectRect::new(-20, 20, 30, 10).unwrap());
+            for clip in [
+                bounds,
+                EffectRect::new(0, 0, 800, 350).unwrap(),
+                EffectRect::new(2000, 0, 20, 20).unwrap(),
+            ] {
+                let mut expected = EffectRegion::empty();
+                let mut duplicates = 0;
+                for rect in fragmented.rects() {
+                    if let Some(clipped) = rect.intersect(clip) {
+                        duplicates += usize::from(expected.rects.contains(&clipped));
+                        expected.push(clipped);
+                    }
+                }
+                assert_eq!(fragmented.intersect_rect(clip), expected);
+                assert_eq!(fragmented.expand_clamped_xy(0, 0, clip), expected);
+                let single = EffectRegion::from_rect(clip);
+                for result in [
+                    fragmented.intersect_bounded_within_result(&single),
+                    single.intersect_bounded_within_result(&fragmented),
+                ] {
+                    assert_eq!(result.region, expected);
+                    assert_eq!(result.duplicate_rects_removed, duplicates);
+                    assert!(!result.overflowed);
+                }
             }
         }
     }

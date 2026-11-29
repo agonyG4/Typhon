@@ -174,6 +174,11 @@ resumes exact lookup immediately. Region expansion preserves insertion order
 and checks duplicates only for output-edge rectangles when the input contains
 at least eight rectangles. Interior expansion is linear; clipped rectangles
 retain the original duplicate and bounded-region semantics.
+Single-rectangle clipping now uses the same interior-uniqueness invariant.
+A fully contained fragmented region is copied directly; partial clipping
+checks duplicates only at the clip boundary. Zero-radius expansion uses
+this path. Bounded intersections preserve rectangle order, duplicate counts,
+and the authoritative clip fallback for general multi-rectangle intersections.
 Frame preparation reuses surface-signature storage, the checkpoint signature
 lookup and current causal snapshot command/vertex/opacity-region arenas.
 Retained checkpoint snapshots remain independent owned evidence. Presentation
