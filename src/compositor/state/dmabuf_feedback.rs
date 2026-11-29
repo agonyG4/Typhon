@@ -69,9 +69,12 @@ impl CompositorState {
     pub(in crate::compositor) fn send_and_note_dmabuf_feedback(
         &mut self,
         feedback: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
-    ) {
+    ) -> bool {
         if let Some((scope, scanout_offered)) = send_dmabuf_feedback_resource(feedback) {
             self.note_dmabuf_scanout_offer(scope, scanout_offered);
+            true
+        } else {
+            false
         }
     }
 
@@ -92,30 +95,30 @@ impl CompositorState {
         &mut self,
         resource_id: ObjectId,
         snapshot: &DmabufFeedbackSnapshot,
-    ) {
+    ) -> bool {
         let Some(resource) = self.dmabuf_feedback_resources.get(&resource_id) else {
-            return;
+            return false;
         };
         let Some(resource) = resource.resource.upgrade().ok() else {
             self.dmabuf_feedback_resources.remove(&resource_id);
-            return;
+            return false;
         };
         let Some(resource_data) = resource.data::<DmabufFeedbackResourceData>() else {
             self.dmabuf_feedback_resources.remove(&resource_id);
-            return;
+            return false;
         };
         let Ok(mut binding) = resource_data.binding.lock() else {
-            return;
+            return false;
         };
         if binding.scope() == DmabufFeedbackScope::InertSurface {
-            return;
+            return false;
         }
         let changed = if binding.last_snapshot() == Some(snapshot) {
             false
         } else {
             match binding.replace_snapshot(snapshot.clone()) {
                 Ok(changed) => changed,
-                Err(_) => return,
+                Err(_) => return false,
             }
         };
         // A new output lifetime can have identical advertised formats. In
@@ -131,10 +134,11 @@ impl CompositorState {
         if changed || needs_new_offer {
             self.dmabuf_feedback_updates = self.dmabuf_feedback_updates.saturating_add(1);
             drop(binding);
-            self.send_and_note_dmabuf_feedback(&resource);
+            self.send_and_note_dmabuf_feedback(&resource)
         } else {
             self.dmabuf_feedback_duplicate_suppressed =
                 self.dmabuf_feedback_duplicate_suppressed.saturating_add(1);
+            false
         }
     }
 
@@ -142,25 +146,25 @@ impl CompositorState {
         &mut self,
         resource_id: ObjectId,
         snapshots: &mut [Option<Option<DmabufFeedbackSnapshot>>; 2],
-    ) {
+    ) -> bool {
         let Some(resource) = self.dmabuf_feedback_resources.get(&resource_id) else {
-            return;
+            return false;
         };
         let Some(resource) = resource.resource.upgrade().ok() else {
             self.dmabuf_feedback_resources.remove(&resource_id);
-            return;
+            return false;
         };
         let Some(resource_data) = resource.data::<DmabufFeedbackResourceData>() else {
             self.dmabuf_feedback_resources.remove(&resource_id);
-            return;
+            return false;
         };
         let Ok(binding) = resource_data.binding.lock() else {
-            return;
+            return false;
         };
         let scope = binding.scope();
         drop(binding);
         let index = match scope {
-            DmabufFeedbackScope::InertSurface => return,
+            DmabufFeedbackScope::InertSurface => return false,
             DmabufFeedbackScope::Surface(surface_id)
                 if self.dmabuf_surface_scanout_hints.contains(&surface_id) =>
             {
@@ -176,7 +180,9 @@ impl CompositorState {
                 .flatten()
         });
         if let Some(snapshot) = snapshot {
-            self.update_dmabuf_feedback_resource(resource_id, snapshot);
+            self.update_dmabuf_feedback_resource(resource_id, snapshot)
+        } else {
+            false
         }
     }
 
@@ -192,18 +198,23 @@ impl CompositorState {
         }
     }
 
-    pub(in crate::compositor) fn activate_surface_scanout_hint(&mut self, surface_id: u32) {
+    /// Return whether this operation queued protocol feedback requiring a flush.
+    pub(in crate::compositor) fn activate_surface_scanout_hint(&mut self, surface_id: u32) -> bool {
         if self.dmabuf_surface_scanout_hints.insert(surface_id) {
             // The floor is established by the actual feedback emission,
             // including a later GetSurfaceFeedback request, not candidacy.
-            self.reconcile_all_dmabuf_feedback_for_surface(surface_id);
+            self.reconcile_all_dmabuf_feedback_for_surface(surface_id)
+        } else {
+            false
         }
     }
 
-    pub(in crate::compositor) fn clear_surface_scanout_hint(&mut self, surface_id: u32) {
+    pub(in crate::compositor) fn clear_surface_scanout_hint(&mut self, surface_id: u32) -> bool {
         self.dmabuf_scanout_buffer_floors.remove(&surface_id);
         if self.dmabuf_surface_scanout_hints.remove(&surface_id) {
-            self.reconcile_all_dmabuf_feedback_for_surface(surface_id);
+            self.reconcile_all_dmabuf_feedback_for_surface(surface_id)
+        } else {
+            false
         }
     }
 
@@ -224,7 +235,7 @@ impl CompositorState {
                 .is_some_and(|floor| buffer_id >= *floor)
     }
 
-    fn reconcile_all_dmabuf_feedback_for_surface(&mut self, surface_id: u32) {
+    fn reconcile_all_dmabuf_feedback_for_surface(&mut self, surface_id: u32) -> bool {
         let resource_ids = self
             .dmabuf_feedback_resources
             .iter()
@@ -237,23 +248,25 @@ impl CompositorState {
             })
             .collect::<Vec<_>>();
         let mut snapshots = [None, None];
+        let mut emitted = false;
         for resource_id in resource_ids {
-            self.reconcile_dmabuf_feedback_resource(resource_id, &mut snapshots);
+            emitted |= self.reconcile_dmabuf_feedback_resource(resource_id, &mut snapshots);
         }
+        emitted
     }
 
     pub(in crate::compositor) fn reconcile_surface_scanout_candidate(
         &mut self,
         candidate_surface_id: Option<u32>,
-    ) {
-        self.reconcile_surface_scanout_candidate_with_retention(candidate_surface_id, None);
+    ) -> bool {
+        self.reconcile_surface_scanout_candidate_with_retention(candidate_surface_id, None)
     }
 
     pub(in crate::compositor) fn reconcile_surface_scanout_candidate_with_retention(
         &mut self,
         candidate_surface_id: Option<u32>,
         retention_surface_id: Option<u32>,
-    ) {
+    ) -> bool {
         // Retention is not admission, nor a way to create an offer for a
         // different surface while it is obstructed.
         let candidate_surface_id = candidate_surface_id.or_else(|| {
@@ -263,19 +276,21 @@ impl CompositorState {
             })
         });
         if self.dmabuf_scanout_candidate_surface == candidate_surface_id {
-            return;
+            return false;
         }
+        let mut emitted = false;
         if let Some(previous_surface_id) = self.dmabuf_scanout_candidate_surface
             && Some(previous_surface_id) != candidate_surface_id
         {
-            self.clear_surface_scanout_hint(previous_surface_id);
+            emitted |= self.clear_surface_scanout_hint(previous_surface_id);
         }
         self.dmabuf_scanout_candidate_surface = candidate_surface_id;
         // Offer the scanout tranche as soon as a surface could be scanned out,
         // so the client reallocates before direct presentation is attempted.
         if let Some(surface_id) = candidate_surface_id {
-            self.activate_surface_scanout_hint(surface_id);
+            emitted |= self.activate_surface_scanout_hint(surface_id);
         }
+        emitted
     }
 
     pub(in crate::compositor) fn detach_dmabuf_surface(&mut self, surface_id: u32) {
@@ -546,6 +561,20 @@ mod tests {
     use super::*;
     use crate::compositor::gpu_protocol_capabilities::GpuFormat;
     use crate::render_backend::egl_gles::EglGlesDmabufFormat;
+
+    #[test]
+    fn scanout_hint_without_live_feedback_never_requests_flush() {
+        let mut state = CompositorState::default();
+        assert!(!state.reconcile_surface_scanout_candidate(Some(7)));
+        assert!(state.dmabuf_surface_scanout_hints.contains(&7));
+        assert!(!state.activate_surface_scanout_hint(7));
+        assert!(!state.reconcile_surface_scanout_candidate(Some(7)));
+        assert!(!state.reconcile_surface_scanout_candidate_with_retention(None, Some(7)));
+        assert!(state.dmabuf_surface_scanout_hints.contains(&7));
+        assert!(!state.reconcile_surface_scanout_candidate(None));
+        assert!(!state.dmabuf_surface_scanout_hints.contains(&7));
+        assert!(!state.clear_surface_scanout_hint(7));
+    }
 
     #[test]
     fn allocation_order_requires_an_emitted_surface_scanout_offer() {

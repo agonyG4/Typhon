@@ -175,9 +175,11 @@ impl CompositorState {
                 && barrier.surface_generation != 0
                 && commit_sequence == barrier.commit_sequence
                 // The standard frame-batch capture must be able to claim it.
-                && self.active_scene_surfaces().iter().any(|surface| {
-                    surface.surface_id == surface_id && surface.commit_sequence == commit_sequence
-                }))
+                && self.active_scene_surface_index(surface_id)
+                    .and_then(|index| self.active_scene_surfaces().get(index))
+                    .is_some_and(|surface| {
+                        surface.surface_id == surface_id && surface.commit_sequence == commit_sequence
+                    }))
                 .then_some(FifoBarrierClaim {
                     surface_id,
                     surface_generation: barrier.surface_generation,

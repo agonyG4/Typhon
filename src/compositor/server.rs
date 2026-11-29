@@ -2477,8 +2477,9 @@ impl OwnCompositorServer {
     }
 
     pub fn activate_surface_scanout_hint(&mut self, surface_id: u32) {
-        self.state.activate_surface_scanout_hint(surface_id);
-        let _ = self.display.flush_clients();
+        if self.state.activate_surface_scanout_hint(surface_id) {
+            let _ = self.display.flush_clients();
+        }
     }
 
     pub fn surface_buffer_allocated_for_scanout(&self, surface_id: u32, buffer_id: u64) -> bool {
@@ -2487,13 +2488,15 @@ impl OwnCompositorServer {
     }
 
     pub fn clear_surface_scanout_hint(&mut self, surface_id: u32) {
-        self.state.clear_surface_scanout_hint(surface_id);
-        let _ = self.display.flush_clients();
+        if self.state.clear_surface_scanout_hint(surface_id) {
+            let _ = self.display.flush_clients();
+        }
     }
 
     pub fn reconcile_surface_scanout_candidate(&mut self, surface_id: Option<u32>) {
-        self.state.reconcile_surface_scanout_candidate(surface_id);
-        let _ = self.display.flush_clients();
+        if self.state.reconcile_surface_scanout_candidate(surface_id) {
+            let _ = self.display.flush_clients();
+        }
     }
 
     pub fn reconcile_surface_scanout_candidate_with_retention(
@@ -2501,9 +2504,11 @@ impl OwnCompositorServer {
         surface_id: Option<u32>,
         retention_surface_id: Option<u32>,
     ) {
-        self.state
-            .reconcile_surface_scanout_candidate_with_retention(surface_id, retention_surface_id);
-        let _ = self.display.flush_clients();
+        if self.state
+            .reconcile_surface_scanout_candidate_with_retention(surface_id, retention_surface_id)
+        {
+            let _ = self.display.flush_clients();
+        }
     }
 
     pub fn dmabuf_feedback_doctor_state(
