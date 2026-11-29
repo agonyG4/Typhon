@@ -133,7 +133,7 @@ synthesized by the driver, so a plausible sequence delta is not proof of
 physical panel refreshes.
 
 On a real TTY, launch the current compositor with
-`OBLIVION_ONE_PERF_LOG=1 OBLIVION_ONE_PERF_LOG_EVENTS=native.vrr_cadence,native.output_presentation`.
+`OBLIVION_ONE_PERF_LOG=1 OBLIVION_ONE_PERF_LOG_EVENTS=native.vrr_cadence,native.output_presentation,native.finish_frame`.
 For a 48–165 Hz panel, use a fullscreen application with a controllable,
 stable limiter. Record 10–20 seconds each at 20, 30, 40, 45, 48, 60, 90,
 120 and 165 fps; repeat near 48 fps and with variable rate, a stationary
@@ -153,8 +153,17 @@ The `native.vrr_cadence` trace distinguishes:
   this is not the compositor's logical sequence.
 - `vrr_floor_evidence`: below-floor gaps with unknown, single, multiple
   in-range or inconsistent sequence evidence. The floor classification
-  uses a 100 µs tolerance, two steady AdaptiveSync observations in the same
-  output generation, and never asserts that LFC is active.
+  uses a 100 µs nominal tolerance plus bounded clock mapping uncertainty
+  (combined uncertainty at most 100 µs), two steady AdaptiveSync observations
+  in the same output generation, and never asserts that LFC is active.
+  Unbounded or non-forward timestamps break the evidence chain.
+- Gaps longer than 250 ms are classified as long gaps, not continuous LFC
+  samples. Four consecutive below-floor primary intervals constitute a
+  sustained below-floor streak (not proof of stable frame pacing).
+- `nominal_shortest_interval_ns` uses the smaller of the active refresh
+  and the EDID upper limit; the active-mode timing clock is unchanged.
+- Below-floor diagnostic counts are collected only when the cadence trace
+  is emitted; VRR off control uses `native.finish_frame` and policy traces.
 - `vrr_range_floor_events`, `vrr_floor_multi_sequence_events` and
   `vrr_primary_below_floor_events`: accumulated diagnostic counts, not
   missed deadlines. The legacy `service_due` is always false because there

@@ -2720,11 +2720,12 @@ impl NativeRuntime {
                 }) => Some(transaction_id),
                 _ => None,
             };
+            let mut cursor_timestamp_estimate = None;
             if cursor_commit {
                 let monotonic_before_sample_ns = monotonic_now_ns()?;
                 let compositor_receive_us = sample_clock_microseconds(*drm_timestamp_clock)?;
                 let monotonic_after_sample_ns = monotonic_now_ns()?;
-                let cursor_presented_at = estimate_pageflip_timestamp(
+                let estimate = estimate_pageflip_timestamp(
                     *drm_timestamp_clock,
                     pageflip.timestamp.seconds,
                     pageflip.timestamp.microseconds,
@@ -2732,8 +2733,9 @@ impl NativeRuntime {
                     monotonic_before_sample_ns,
                     monotonic_after_sample_ns,
                     compositor_receive_ns,
-                )
-                .presented_at;
+                );
+                cursor_timestamp_estimate = Some(estimate);
+                let cursor_presented_at = estimate.presented_at;
                 let prepared_cursor_presentation =
                     presentation_deadline.prepare_presented(cursor_presented_at);
                 let actual_logical_sequence = prepared_cursor_presentation.logical_sequence();
@@ -2990,13 +2992,19 @@ impl NativeRuntime {
                 matches!(completion, PageFlipCompletionResult::Completed { .. })
                     .then_some(super::super::vrr_cadence::VrrPresentKind::Primary)
             };
-            let vrr_observation = vrr_present_kind.map(|kind| {
+            let mut vrr_observation = vrr_present_kind.map(|kind| {
                 let pending_kind = atomic_commit_arbiter.pending_atomic_kind();
                 super::super::vrr_cadence::VrrPresentObservation {
                     kind,
-                    presented_at_ns: u64::from(pageflip.timestamp.seconds) * 1_000_000_000
-                        + u64::from(pageflip.timestamp.microseconds) * 1_000,
+                    presented_at_ns: cursor_timestamp_estimate
+                        .map_or(0, |estimate| estimate.presented_at.get()),
                     raw_sequence: pageflip.sequence,
+                    timestamp_uncertainty_ns: cursor_timestamp_estimate.and_then(|estimate| {
+                        match estimate.uncertainty {
+                            PageflipTimestampUncertainty::BoundedNs(value) => Some(value),
+                            PageflipTimestampUncertainty::Unbounded => None,
+                        }
+                    }),
                     confirmed_mode: confirmed_kms_presentation.mode,
                     capabilities: super::super::vrr_cadence::VrrCapabilities {
                         policy: *vrr_policy,
@@ -3008,8 +3016,8 @@ impl NativeRuntime {
                     cursor_pending: pending_kind.is_some_and(|kind| !kind.is_primary()),
                 }
             });
-            if let Some(observation) = vrr_observation {
-                vrr_cadence.observe_present(observation);
+            if let Some(observation) = vrr_observation.filter(|_| cursor_commit) {
+                vrr_cadence.observe_scheduler_present(observation);
                 if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout {
                     explicit
                         .set_desktop_vrr_cadence_unstable(vrr_cadence.desktop_cadence_unstable());
@@ -3090,6 +3098,19 @@ impl NativeRuntime {
                 );
                 let presented_at = timestamp_estimate.presented_at;
                 let presented_at_ns = presented_at.get();
+                if let Some(observation) = vrr_observation.as_mut() {
+                    observation.presented_at_ns = presented_at_ns;
+                    observation.timestamp_uncertainty_ns = match timestamp_estimate.uncertainty {
+                        PageflipTimestampUncertainty::BoundedNs(value) => Some(value),
+                        PageflipTimestampUncertainty::Unbounded => None,
+                    };
+                    vrr_cadence.observe_scheduler_present(*observation);
+                    if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout {
+                        explicit.set_desktop_vrr_cadence_unstable(
+                            vrr_cadence.desktop_cadence_unstable(),
+                        );
+                    }
+                }
                 *last_primary_presented_at_ns = Some(presented_at_ns);
                 let mut completed_physical_identity = None;
                 if direct_pending {
@@ -4550,6 +4571,7 @@ impl NativeRuntime {
                 vrr_observation.filter(|observation| observation.capabilities.relevant())
             {
                 perf.log("native.vrr_cadence", || {
+                    vrr_cadence.observe_floor_diagnostics(observation);
                     vrr_cadence.trace_fields(self.head.output_id.get(), &observation)
                 });
             }

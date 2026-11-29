@@ -39,6 +39,7 @@ impl VrrRangeSource {
 pub(crate) struct VrrRange {
     pub(crate) min_hz: Option<u32>,
     pub(crate) max_millihz: u32,
+    pub(crate) edid_max_millihz: Option<u32>,
     pub(crate) source: VrrRangeSource,
 }
 
@@ -48,9 +49,13 @@ impl VrrRange {
         edid: Option<EdidVrrRange>,
         override_min_hz: Option<u32>,
     ) -> Self {
-        // A minimum at or above the active refresh leaves no variable window.
-        let below_active =
-            |hz: u32| hz > 0 && u64::from(hz) * 1_000 < u64::from(active_mode_refresh_millihz);
+        let edid_max_millihz = edid
+            .and_then(|r| r.max_hz.checked_mul(1_000))
+            .filter(|max| *max > 0);
+        let nominal_max = edid_max_millihz.map_or(active_mode_refresh_millihz, |max| {
+            max.min(active_mode_refresh_millihz)
+        });
+        let below_active = |hz: u32| hz > 0 && u64::from(hz) * 1_000 < u64::from(nominal_max);
         let (min_hz, source) = if let Some(hz) = override_min_hz.filter(|hz| below_active(*hz)) {
             (Some(hz), VrrRangeSource::UserOverride)
         } else if let Some(edid) = edid.filter(|edid| below_active(edid.min_hz)) {
@@ -61,6 +66,7 @@ impl VrrRange {
         Self {
             min_hz,
             max_millihz: active_mode_refresh_millihz,
+            edid_max_millihz,
             source,
         }
     }
@@ -111,6 +117,7 @@ pub(crate) struct VrrPresentObservation {
     pub(crate) presented_at_ns: u64,
     /// Raw DRM vblank sequence, not the scheduler's synthesized sequence.
     pub(crate) raw_sequence: u32,
+    pub(crate) timestamp_uncertainty_ns: Option<u64>,
     /// Mode of the last confirmed primary presentation, after this flip.
     pub(crate) confirmed_mode: OutputPresentationMode,
     pub(crate) capabilities: VrrCapabilities,
@@ -313,6 +320,8 @@ enum VrrFloorEvidence {
     #[default]
     Unobserved,
     UnknownRange,
+    TimestampUncertain,
+    LongGap,
     AtOrAboveFloor,
     BelowFloorUnknownSequence,
     BelowFloorSingleSequence,
@@ -325,6 +334,8 @@ impl VrrFloorEvidence {
         match self {
             Self::Unobserved => "unobserved",
             Self::UnknownRange => "unknown_range",
+            Self::TimestampUncertain => "timestamp_uncertain",
+            Self::LongGap => "long_gap",
             Self::AtOrAboveFloor => "at_or_above_floor",
             Self::BelowFloorUnknownSequence => "below_floor_unknown_sequence",
             Self::BelowFloorSingleSequence => "below_floor_single_sequence",
@@ -389,7 +400,19 @@ impl VrrPageflipEvidence {
             evidence.floor = VrrFloorEvidence::UnknownRange;
             return evidence;
         };
-        evidence.floor = if interval <= longest.saturating_add(VRR_FLOOR_TOLERANCE_NS) {
+        let Some(uncertainty) = previous
+            .timestamp_uncertainty_ns
+            .zip(current.timestamp_uncertainty_ns)
+            .map(|(a, b)| a.saturating_add(b))
+            .filter(|u| *u <= VRR_FLOOR_TOLERANCE_NS)
+        else {
+            evidence.floor = VrrFloorEvidence::TimestampUncertain;
+            return evidence;
+        };
+        let tolerance = VRR_FLOOR_TOLERANCE_NS.saturating_add(uncertainty);
+        evidence.floor = if interval > GATE_IDLE_GAP_NS {
+            VrrFloorEvidence::LongGap
+        } else if interval <= longest.saturating_add(tolerance) {
             VrrFloorEvidence::AtOrAboveFloor
         } else {
             match sequence_delta {
@@ -397,8 +420,8 @@ impl VrrPageflipEvidence {
                 Some(1) => VrrFloorEvidence::BelowFloorSingleSequence,
                 Some(delta) => {
                     let average = interval / u64::from(delta);
-                    if average.saturating_add(VRR_FLOOR_TOLERANCE_NS) >= shortest
-                        && average <= longest.saturating_add(VRR_FLOOR_TOLERANCE_NS)
+                    if average.saturating_add(tolerance) >= shortest
+                        && average <= longest.saturating_add(tolerance)
                     {
                         VrrFloorEvidence::BelowFloorMultipleSequencesInRange
                     } else {
@@ -428,16 +451,24 @@ pub(crate) struct VrrCadenceCounters {
     pub(crate) vrr_range_floor_events: u64,
     pub(crate) vrr_floor_multi_sequence_events: u64,
     pub(crate) vrr_primary_below_floor_events: u64,
+    pub(crate) vrr_primary_sustained_below_floor_events: u64,
+    pub(crate) vrr_long_gap_events: u64,
+    pub(crate) vrr_primary_long_gap_events: u64,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct VrrCadenceRecorder {
     range: VrrRange,
+    active_shortest_ns: Option<u64>,
+    nominal_shortest_ns: Option<u64>,
+    nominal_longest_ns: Option<u64>,
     last_physical_present_ns: Option<u64>,
     last_observation: Option<VrrPresentObservation>,
     last_pageflip_evidence: VrrPageflipEvidence,
     last_primary_observation: Option<VrrPresentObservation>,
     primary_gap_below_floor: bool,
+    primary_below_floor_streak: u32,
+    primary_long_gap: bool,
     /// Latest physical presents, newest last; feeds late-anchor checks.
     recent_presents_ns: [Option<u64>; RECENT_PRESENTS],
     last_primary_present_ns: Option<u64>,
@@ -461,11 +492,25 @@ impl VrrCadenceRecorder {
     pub(crate) fn new(range: VrrRange) -> Self {
         Self {
             range,
+            active_shortest_ns: (range.max_millihz > 0)
+                .then(|| 1_000_000_000_000 / u64::from(range.max_millihz)),
+            nominal_shortest_ns: {
+                let max = range
+                    .edid_max_millihz
+                    .map_or(range.max_millihz, |max| max.min(range.max_millihz));
+                (max > 0).then(|| 1_000_000_000_000 / u64::from(max))
+            },
+            nominal_longest_ns: range
+                .min_hz
+                .filter(|hz| *hz > 0)
+                .map(|hz| 1_000_000_000 / u64::from(hz)),
             last_physical_present_ns: None,
             last_observation: None,
             last_pageflip_evidence: VrrPageflipEvidence::default(),
             last_primary_observation: None,
             primary_gap_below_floor: false,
+            primary_below_floor_streak: 0,
+            primary_long_gap: false,
             recent_presents_ns: [None; RECENT_PRESENTS],
             last_primary_present_ns: None,
             last_cursor_present_ns: None,
@@ -489,15 +534,12 @@ impl VrrCadenceRecorder {
 
     /// Shortest physical interval the panel allows (1 / max refresh).
     fn shortest_interval_ns(&self) -> Option<u64> {
-        (self.range.max_millihz > 0).then(|| 1_000_000_000_000 / u64::from(self.range.max_millihz))
+        self.active_shortest_ns
     }
 
     /// Longest physical interval before the panel drops below its VRR floor.
     fn longest_interval_ns(&self) -> Option<u64> {
-        self.range
-            .min_hz
-            .filter(|hz| *hz > 0)
-            .map(|hz| 1_000_000_000 / u64::from(hz))
+        self.nominal_longest_ns
     }
 
     /// Longest physical interval as a VRR window bound (1 / min refresh).
@@ -536,6 +578,7 @@ impl VrrCadenceRecorder {
             *self = Self::new(range);
         } else {
             self.reset_desktop_gate();
+            self.reset_floor_evidence();
         }
         self.desktop_cadence_unstable()
     }
@@ -594,75 +637,38 @@ impl VrrCadenceRecorder {
         }
     }
 
-    /// Records one confirmed physical presentation. Out-of-order timestamps
-    /// are recorded as presents but never produce intervals.
-    pub(crate) fn observe_present(&mut self, observation: VrrPresentObservation) {
+    #[cfg(test)]
+    fn observe_present(&mut self, observation: VrrPresentObservation) {
+        self.observe_floor_diagnostics(observation);
+        self.observe_scheduler_present(observation);
+    }
+
+    /// Confirmed presentation bookkeeping, independent of trace enablement.
+    pub(crate) fn observe_scheduler_present(&mut self, observation: VrrPresentObservation) {
         let now = observation.presented_at_ns;
         let vrr_active = observation.confirmed_mode.uses_vrr();
-        let previous_observation = self.last_observation;
-        self.last_pageflip_evidence = VrrPageflipEvidence::classify(
-            previous_observation,
-            observation,
-            self.shortest_interval_ns(),
-            self.longest_interval_ns(),
-        );
-        self.primary_gap_below_floor = false;
-        // The floor diagnostic only uses monotonic, same-generation evidence.
-        // Keep the existing scheduling/settlement bookkeeping independent.
-        let valid_diagnostic_timestamp = previous_observation.is_none_or(|previous| {
-            previous.output_generation != observation.output_generation
-                || now > previous.presented_at_ns
-        });
-        if valid_diagnostic_timestamp {
-            self.last_observation = Some(observation);
-        }
-        if observation.kind == VrrPresentKind::Primary && valid_diagnostic_timestamp {
-            self.primary_gap_below_floor = self.last_primary_observation.is_some_and(|previous| {
-                previous.output_generation == observation.output_generation
-                    && previous.confirmed_mode == OutputPresentationMode::AdaptiveSync
-                    && observation.confirmed_mode == OutputPresentationMode::AdaptiveSync
-                    && previous_observation.is_some_and(|previous| {
-                        previous.confirmed_mode == OutputPresentationMode::AdaptiveSync
-                    })
-                    && self.longest_interval_ns().is_some_and(|longest| {
-                        now.saturating_sub(previous.presented_at_ns)
-                            > longest.saturating_add(VRR_FLOOR_TOLERANCE_NS)
-                    })
-            });
-            self.last_primary_observation = Some(observation);
-            if self.primary_gap_below_floor {
-                self.counters.vrr_primary_below_floor_events = self
-                    .counters
-                    .vrr_primary_below_floor_events
-                    .saturating_add(1);
+        // Only bounded, forward observations may train or anchor the scheduler.
+        // Transaction/cursor settlement must still happen for an uncertain event.
+        let valid_time = observation.timestamp_uncertainty_ns.is_some()
+            && self
+                .last_physical_present_ns
+                .is_none_or(|previous| now > previous);
+        if valid_time {
+            if let Some(previous) = self.last_physical_present_ns {
+                self.recent_physical_intervals.push(now - previous);
             }
-        } else if observation.confirmed_mode != OutputPresentationMode::AdaptiveSync {
-            self.last_primary_observation = None;
+            self.last_physical_present_ns = Some(now);
+            self.recent_presents_ns.rotate_left(1);
+            self.recent_presents_ns[RECENT_PRESENTS - 1] = Some(now);
         }
-        if self.last_pageflip_evidence.floor.below_floor() {
-            self.counters.vrr_range_floor_events =
-                self.counters.vrr_range_floor_events.saturating_add(1);
-        }
-        if self.last_pageflip_evidence.floor == VrrFloorEvidence::BelowFloorMultipleSequencesInRange
-        {
-            self.counters.vrr_floor_multi_sequence_events = self
-                .counters
-                .vrr_floor_multi_sequence_events
-                .saturating_add(1);
-        }
-        if let Some(previous) = self.last_physical_present_ns
-            && now > previous
-        {
-            let interval = now - previous;
-            self.recent_physical_intervals.push(interval);
-        }
-        self.last_physical_present_ns = Some(now);
-        self.recent_presents_ns.rotate_left(1);
-        self.recent_presents_ns[RECENT_PRESENTS - 1] = Some(now);
         match observation.kind {
             VrrPresentKind::Primary => {
                 // Auto is driven by the fullscreen owner. Only On trains the desktop gate.
-                if matches!(observation.capabilities.policy, VrrPolicy::On)
+                if observation.timestamp_uncertainty_ns.is_none() {
+                    self.reset_desktop_gate();
+                }
+                if valid_time
+                    && matches!(observation.capabilities.policy, VrrPolicy::On)
                     && observation.capabilities.relevant()
                     && let Some(refresh_ns) = self.shortest_interval_ns()
                 {
@@ -675,12 +681,12 @@ impl VrrCadenceRecorder {
                         None => {}
                     }
                 }
-                if let Some(previous) = self.last_primary_present_ns
-                    && now > previous
-                {
-                    self.recent_content_intervals.push(now - previous);
+                if valid_time {
+                    if let Some(previous) = self.last_primary_present_ns {
+                        self.recent_content_intervals.push(now - previous);
+                    }
+                    self.last_primary_present_ns = Some(now);
                 }
-                self.last_primary_present_ns = Some(now);
                 self.quiescent_since_ns = None;
                 if self
                     .last_confirmed_vrr
@@ -691,10 +697,12 @@ impl VrrCadenceRecorder {
                 self.last_confirmed_vrr = Some(vrr_active);
             }
             VrrPresentKind::CursorOnly => {
-                self.last_cursor_present_ns = Some(now);
-                self.last_cursor_age_ns = self
-                    .cursor_submitted_pending_since_ns
-                    .take()
+                let pending_since = self.cursor_submitted_pending_since_ns.take();
+                if valid_time {
+                    self.last_cursor_present_ns = Some(now);
+                }
+                self.last_cursor_age_ns = pending_since
+                    .filter(|_| valid_time)
                     .map(|since| now.saturating_sub(since));
                 if self.quiescent_since_ns.is_none() {
                     self.quiescent_since_ns = self.last_primary_present_ns;
@@ -702,6 +710,107 @@ impl VrrCadenceRecorder {
                 if vrr_active {
                     self.counters.vrr_cursor_intermediate_updates += 1;
                 }
+            }
+        }
+    }
+
+    fn reset_floor_evidence(&mut self) {
+        self.last_observation = None;
+        self.last_pageflip_evidence = VrrPageflipEvidence::default();
+        self.last_primary_observation = None;
+        self.primary_gap_below_floor = false;
+        self.primary_long_gap = false;
+        self.primary_below_floor_streak = 0;
+    }
+
+    /// Trace-only evidence, never used by scheduler or KMS admission.
+    pub(crate) fn observe_floor_diagnostics(&mut self, observation: VrrPresentObservation) {
+        if !observation.capabilities.relevant() {
+            self.reset_floor_evidence();
+            return;
+        }
+        if self
+            .last_observation
+            .is_some_and(|prev| prev.output_generation != observation.output_generation)
+        {
+            self.reset_floor_evidence();
+        }
+        let previous = self.last_observation;
+        let evidence = VrrPageflipEvidence::classify(
+            previous,
+            observation,
+            self.nominal_shortest_ns,
+            self.nominal_longest_ns,
+        );
+        self.last_pageflip_evidence = evidence;
+        self.primary_gap_below_floor = false;
+        self.primary_long_gap = false;
+        if previous.is_some_and(|prev| observation.presented_at_ns <= prev.presented_at_ns)
+            || observation
+                .timestamp_uncertainty_ns
+                .is_none_or(|u| u > VRR_FLOOR_TOLERANCE_NS)
+        {
+            self.reset_floor_evidence();
+            self.last_pageflip_evidence = if observation
+                .timestamp_uncertainty_ns
+                .is_none_or(|u| u > VRR_FLOOR_TOLERANCE_NS)
+            {
+                VrrPageflipEvidence {
+                    floor: VrrFloorEvidence::TimestampUncertain,
+                    ..evidence
+                }
+            } else {
+                evidence
+            };
+            return;
+        }
+        self.last_observation = Some(observation);
+        if observation.confirmed_mode != OutputPresentationMode::AdaptiveSync {
+            self.last_primary_observation = None;
+            self.primary_below_floor_streak = 0;
+            return;
+        }
+        if evidence.floor == VrrFloorEvidence::LongGap {
+            self.counters.vrr_long_gap_events = self.counters.vrr_long_gap_events.saturating_add(1);
+        }
+        if evidence.floor.below_floor() {
+            self.counters.vrr_range_floor_events =
+                self.counters.vrr_range_floor_events.saturating_add(1);
+        }
+        if evidence.floor == VrrFloorEvidence::BelowFloorMultipleSequencesInRange {
+            self.counters.vrr_floor_multi_sequence_events = self
+                .counters
+                .vrr_floor_multi_sequence_events
+                .saturating_add(1);
+        }
+        if observation.kind == VrrPresentKind::Primary {
+            let primary = VrrPageflipEvidence::classify(
+                self.last_primary_observation,
+                observation,
+                self.nominal_shortest_ns,
+                self.nominal_longest_ns,
+            );
+            self.last_primary_observation = Some(observation);
+            self.primary_gap_below_floor = primary.floor.below_floor();
+            self.primary_long_gap = primary.floor == VrrFloorEvidence::LongGap;
+            if self.primary_long_gap {
+                self.counters.vrr_primary_long_gap_events =
+                    self.counters.vrr_primary_long_gap_events.saturating_add(1);
+            }
+            if self.primary_gap_below_floor {
+                self.counters.vrr_primary_below_floor_events = self
+                    .counters
+                    .vrr_primary_below_floor_events
+                    .saturating_add(1);
+                self.primary_below_floor_streak = self.primary_below_floor_streak.saturating_add(1);
+                if self.primary_below_floor_streak >= 4 {
+                    self.counters.vrr_primary_sustained_below_floor_events = self
+                        .counters
+                        .vrr_primary_sustained_below_floor_events
+                        .saturating_add(1);
+                }
+            } else {
+                self.primary_below_floor_streak = 0;
             }
         }
     }
@@ -749,6 +858,14 @@ impl VrrCadenceRecorder {
             ),
             NativePerfField::u64("min_hz", self.range.min_hz.map_or(0, u64::from)),
             NativePerfField::u64("max_millihz", u64::from(self.range.max_millihz)),
+            NativePerfField::u64(
+                "edid_max_millihz",
+                self.range.edid_max_millihz.map_or(0, u64::from),
+            ),
+            NativePerfField::u64(
+                "nominal_shortest_interval_ns",
+                self.nominal_shortest_ns.unwrap_or(0),
+            ),
             NativePerfField::str("range_source", self.range.source.as_str()),
             NativePerfField::u64(
                 "last_physical_interval_ns",
@@ -809,6 +926,28 @@ impl VrrCadenceRecorder {
                 self.primary_gap_below_floor,
             ),
             NativePerfField::str("vrr_floor_evidence", evidence.floor.as_str()),
+            NativePerfField::bool("primary_long_gap", self.primary_long_gap),
+            NativePerfField::u64(
+                "primary_below_floor_streak",
+                u64::from(self.primary_below_floor_streak),
+            ),
+            NativePerfField::bool(
+                "timestamp_uncertainty_bounded",
+                observation.timestamp_uncertainty_ns.is_some(),
+            ),
+            NativePerfField::u64(
+                "timestamp_uncertainty_ns",
+                observation.timestamp_uncertainty_ns.unwrap_or(0),
+            ),
+            NativePerfField::u64("vrr_long_gap_events", counters.vrr_long_gap_events),
+            NativePerfField::u64(
+                "vrr_primary_long_gap_events",
+                counters.vrr_primary_long_gap_events,
+            ),
+            NativePerfField::u64(
+                "vrr_primary_sustained_below_floor_events",
+                counters.vrr_primary_sustained_below_floor_events,
+            ),
             NativePerfField::str("action", observation.kind.action()),
             NativePerfField::str("reason", Self::reason(observation)),
             NativePerfField::u64(
@@ -915,6 +1054,7 @@ mod tests {
             kind,
             presented_at_ns,
             raw_sequence: 0,
+            timestamp_uncertainty_ns: Some(0),
             confirmed_mode,
             capabilities: VRR_CAPABLE,
             output_generation: 1,
@@ -997,7 +1137,8 @@ mod tests {
         recorder.observe_present(present(VrrPresentKind::Primary, 100_000_000, vrr));
         assert_eq!(recorder.counters().vrr_range_floor_events, 0);
 
-        recorder.range.min_hz = Some(48);
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, Some(48)));
+        recorder.observe_present(present(VrrPresentKind::Primary, 100_000_000, vrr));
         recorder.observe_present(present(VrrPresentKind::Primary, 200_000_000, vrr));
         assert_eq!(recorder.counters().vrr_range_floor_events, 1);
         let observation = present(VrrPresentKind::Primary, 200_000_000, vrr);
@@ -1167,6 +1308,92 @@ mod tests {
         assert_eq!(
             evidence.floor,
             VrrFloorEvidence::BelowFloorMultipleSequencesInRange
+        );
+    }
+
+    #[test]
+    fn vrr_diagnostics_distinguish_sustained_below_floor_and_long_gaps() {
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, Some(48)));
+        let mode = OutputPresentationMode::AdaptiveSync;
+        for i in 0..5 {
+            recorder.observe_present(present(
+                VrrPresentKind::Primary,
+                1_000_000_000 + i * 33_333_333,
+                mode,
+            ));
+        }
+        assert_eq!(recorder.primary_below_floor_streak, 4);
+        assert_eq!(
+            recorder.counters().vrr_primary_sustained_below_floor_events,
+            1
+        );
+        recorder.observe_present(present(VrrPresentKind::Primary, 6_000_000_000, mode));
+        assert_eq!(
+            recorder.last_pageflip_evidence.floor,
+            VrrFloorEvidence::LongGap
+        );
+        assert_eq!(recorder.primary_below_floor_streak, 0);
+        assert_eq!(recorder.counters().vrr_long_gap_events, 1);
+        assert_eq!(recorder.counters().vrr_primary_long_gap_events, 1);
+        assert_eq!(recorder.counters().vrr_range_floor_events, 4);
+    }
+
+    #[test]
+    fn vrr_diagnostics_are_optional_and_uncertain_clocks_do_not_train_scheduler() {
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, Some(48)));
+        let first = present(
+            VrrPresentKind::Primary,
+            1_000_000_000,
+            OutputPresentationMode::AdaptiveSync,
+        );
+        let second = VrrPresentObservation {
+            presented_at_ns: 1_033_333_333,
+            ..first
+        };
+        recorder.observe_scheduler_present(first);
+        recorder.observe_scheduler_present(second);
+        assert_eq!(recorder.counters().vrr_range_floor_events, 0);
+        assert_eq!(
+            recorder.latest_present_before(u64::MAX),
+            Some(second.presented_at_ns)
+        );
+        recorder.observe_floor_diagnostics(second);
+        let uncertain = VrrPresentObservation {
+            presented_at_ns: 9_000_000_000,
+            timestamp_uncertainty_ns: None,
+            ..second
+        };
+        recorder.observe_present(uncertain);
+        assert_eq!(
+            recorder.last_pageflip_evidence.floor,
+            VrrFloorEvidence::TimestampUncertain
+        );
+        assert_eq!(
+            recorder.latest_present_before(u64::MAX),
+            Some(second.presented_at_ns)
+        );
+        recorder.observe_present(VrrPresentObservation {
+            presented_at_ns: second.presented_at_ns + 33_333_333,
+            ..second
+        });
+        assert_eq!(recorder.counters().vrr_range_floor_events, 0);
+        assert_eq!(recorder.primary_below_floor_streak, 0);
+    }
+
+    #[test]
+    fn vrr_edid_max_bounds_diagnostics_without_changing_the_active_mode_clock() {
+        let edid = EdidVrrRange {
+            min_hz: 48,
+            max_hz: 120,
+            source: EdidVrrRangeSource::FreeSyncVsdb,
+        };
+        let recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, Some(edid), None));
+        assert_eq!(recorder.shortest_interval_ns(), Some(6_060_606));
+        assert_eq!(recorder.nominal_shortest_ns, Some(8_333_333));
+        assert_eq!(recorder.longest_interval_ns(), Some(20_833_333));
+        assert_eq!(
+            VrrRange::discover(165_000, Some(edid), Some(140)).min_hz,
+            Some(48)
         );
     }
 
