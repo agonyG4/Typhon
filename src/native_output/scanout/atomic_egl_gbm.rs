@@ -1842,7 +1842,7 @@ impl AtomicEglGbmScanout {
         let metrics = server.fullscreen_render_plan_metrics();
         let content_type = self.resolve_connector_content_type(metadata.content_type.drm_value());
         let effective = EffectivePresentation::decide(
-            TearingPolicy::from_environment(std::env::var("OBLIVION_ONE_TEARING").ok().as_deref()),
+            TearingPolicy::configured(),
             vrr_policy,
             metadata,
             AsyncEligibility {

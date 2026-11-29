@@ -198,13 +198,22 @@ impl VrrPolicy {
         }
     }
 
-    /// Phase 1's shared policy predicate for scheduler and transaction
-    /// eligibility. Auto is limited to its caller's solitary-fullscreen hint.
+    /// Policy-only predicate; use cadence_blocker when cadence is known.
     pub const fn allows_adaptive_sync(self, auto_candidate: bool) -> bool {
+        self.cadence_blocker(auto_candidate, false).is_none()
+    }
+
+    /// Shared policy and desktop cadence decision before KMS qualification.
+    pub const fn cadence_blocker(
+        self,
+        auto_candidate: bool,
+        cadence_unstable: bool,
+    ) -> Option<VrrBlocker> {
         match self {
-            Self::Off => false,
-            Self::Auto => auto_candidate,
-            Self::On => true,
+            Self::Off => Some(VrrBlocker::PolicyDisabled),
+            Self::Auto if !auto_candidate => Some(VrrBlocker::AutoCandidateIneligible),
+            Self::On if !auto_candidate && cadence_unstable => Some(VrrBlocker::UnstableCadence),
+            _ => None,
         }
     }
 }
@@ -219,6 +228,14 @@ impl TearingPolicy {
             None | Some("auto") => Self::Auto,
             _ => Self::Off,
         }
+    }
+
+    /// Startup tearing configuration shared by all presentation paths.
+    pub fn configured() -> Self {
+        static POLICY: std::sync::OnceLock<TearingPolicy> = std::sync::OnceLock::new();
+        *POLICY.get_or_init(|| {
+            Self::from_environment(std::env::var("OBLIVION_ONE_TEARING").ok().as_deref())
+        })
     }
 
     pub const fn allows_async_request(self) -> bool {
@@ -317,7 +334,7 @@ pub struct AsyncEligibility {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VrrEligibility {
-    /// Phase 1's conservative Auto candidate: a solitary fullscreen tree.
+    /// Fullscreen cadence owner; secondary overlays may coexist.
     pub auto_candidate: bool,
     pub backend_capable: bool,
     pub connector_capable: bool,
@@ -382,12 +399,11 @@ impl EffectivePresentation {
         eligibility: AsyncEligibility,
         vrr_eligibility: VrrEligibility,
     ) -> Self {
-        let vrr_blocker = if matches!(vrr_policy, VrrPolicy::Off) {
-            Some(VrrBlocker::PolicyDisabled)
-        } else if matches!(vrr_policy, VrrPolicy::Auto) && !vrr_eligibility.auto_candidate {
-            Some(VrrBlocker::AutoCandidateIneligible)
-        } else if !vrr_eligibility.auto_candidate && vrr_eligibility.cadence_unstable {
-            Some(VrrBlocker::UnstableCadence)
+        let vrr_blocker = if let Some(blocker) = vrr_policy.cadence_blocker(
+            vrr_eligibility.auto_candidate,
+            vrr_eligibility.cadence_unstable,
+        ) {
+            Some(blocker)
         } else if !vrr_eligibility.backend_capable {
             Some(VrrBlocker::BackendCapabilityUnavailable)
         } else if !vrr_eligibility.connector_capable {
@@ -797,6 +813,36 @@ mod vrr_phase1_regression_tests {
         assert_eq!(both_failed.mode, OutputPresentationMode::Vsync);
         assert!(both_failed.vrr_blocker.is_some());
         assert!(both_failed.async_blocker.is_some());
+    }
+
+    #[test]
+    fn shared_cadence_policy_matches_transaction_decision() {
+        for policy in [VrrPolicy::Off, VrrPolicy::Auto, VrrPolicy::On] {
+            for owner in [false, true] {
+                for unstable in [false, true] {
+                    let eligibility = VrrEligibility {
+                        auto_candidate: owner,
+                        cadence_unstable: unstable,
+                        ..vrr_eligible()
+                    };
+                    let effective = EffectivePresentation::decide(
+                        TearingPolicy::Off,
+                        policy,
+                        SurfacePresentationMetadata::default(),
+                        AsyncEligibility::default(),
+                        eligibility,
+                    );
+                    assert_eq!(
+                        effective.vrr_blocker,
+                        policy.cadence_blocker(owner, unstable)
+                    );
+                    assert_eq!(
+                        effective.mode.uses_vrr(),
+                        policy.cadence_blocker(owner, unstable).is_none()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

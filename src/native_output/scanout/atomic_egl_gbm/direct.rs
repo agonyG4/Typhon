@@ -555,13 +555,14 @@ impl AtomicEglGbmScanout {
             key,
             overlay.supports(fourcc, modifier),
             || {
-                let geometry = oblivion_one::native::kms::AtomicPlaneGeometry::full_source_to_output(
-                    key.source_width,
-                    key.source_height,
-                    key.output_width,
-                    key.output_height,
-                )
-                .map_err(|error| error.to_string())?;
+                let geometry =
+                    oblivion_one::native::kms::AtomicPlaneGeometry::full_source_to_output(
+                        key.source_width,
+                        key.source_height,
+                        key.output_width,
+                        key.output_height,
+                    )
+                    .map_err(|error| error.to_string())?;
                 atomic
                     .commit_submitter()
                     .test_primary_with_overlay(framebuffer, 0, framebuffer, geometry)
@@ -671,7 +672,7 @@ impl AtomicEglGbmScanout {
             ));
         }
         let effective_presentation = EffectivePresentation::decide(
-            TearingPolicy::from_environment(std::env::var("OBLIVION_ONE_TEARING").ok().as_deref()),
+            TearingPolicy::configured(),
             vrr_policy,
             candidate.presentation,
             AsyncEligibility {
@@ -2070,7 +2071,6 @@ mod tests {
         assert_eq!(counters.blocker_set, (1 << 6) | (1 << 8));
     }
 }
-
 
 /// Granularity, in pixels, the promoted crop is aligned to. The overlay shows
 /// the window's interior; the primary keeps drawing everything the crop gives

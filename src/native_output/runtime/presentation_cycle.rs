@@ -634,6 +634,8 @@ impl NativeRuntime {
             && !server.fullscreen_render_plan_metrics().solitary_tree_active
             && confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
             && !cursor_work_pending
+            && !server.has_pending_interactive_visual_work()
+            && !matches!(*vrr_policy, VrrPolicy::Off)
             && !effect_demand.continuous_visible
             && !server.workspace_presentation_active()
             && !frame_scheduler.visual_work_queued();
@@ -698,14 +700,7 @@ impl NativeRuntime {
             frame_scheduler.queue_protocol_work(monotonic_now_ns()?);
         }
         let vrr_policy = *vrr_policy;
-        // Read once: this runs on every presented frame.
-        static TEARING_POLICY: std::sync::OnceLock<oblivion_one::compositor::TearingPolicy> =
-            std::sync::OnceLock::new();
-        let tearing_policy = *TEARING_POLICY.get_or_init(|| {
-            oblivion_one::compositor::TearingPolicy::from_environment(
-                std::env::var("OBLIVION_ONE_TEARING").ok().as_deref(),
-            )
-        });
+        let tearing_policy = oblivion_one::compositor::TearingPolicy::configured();
         let fullscreen_metrics = server.fullscreen_render_plan_metrics();
         log_fullscreen_plan_change(server);
         let solitary_fullscreen = fullscreen_metrics.solitary_tree_active;
@@ -715,11 +710,27 @@ impl NativeRuntime {
         // VRR follows the cadence owner (secondary overlays allowed); tearing
         // still needs a solitary tree.
         let adaptive_sync_candidate = kms_backend.atomic_vrr_capable()
-            && vrr_policy.allows_adaptive_sync(fullscreen_metrics.cadence_owner_active);
+            && vrr_policy
+                .cadence_blocker(
+                    fullscreen_metrics.cadence_owner_active,
+                    vrr_cadence.desktop_cadence_unstable(),
+                )
+                .is_none();
+        // Keep reactive pacing until the adaptive primary has transitioned out.
+        let adaptive_sync_in_flight = confirmed_kms_presentation
+            .vrr_request_confirmed_for(output_epoch.get())
+            || (atomic_commit_arbiter.pending_atomic_kind().is_some()
+                && output_transactions
+                    .submitted_presentation_state()
+                    .is_some_and(|state| {
+                        state.output_generation == output_epoch.get() && state.mode.uses_vrr()
+                    }));
         let async_candidate =
             tearing_policy.allows_async_request() && solitary_fullscreen && surface_async_hint;
-        let reactive_presentation_candidate =
-            phase1_reactive_pacing_candidate(adaptive_sync_candidate, async_candidate);
+        let reactive_presentation_candidate = phase1_reactive_pacing_candidate(
+            adaptive_sync_candidate || adaptive_sync_in_flight,
+            async_candidate,
+        );
         let triple_capability = match scanout.explicit_output_swapchain() {
             Some(swapchain) => derive_triple_capability(TripleCapabilityInputs {
                 atomic_kms: kms_backend.effective_kind() == KmsBackendKind::Atomic,

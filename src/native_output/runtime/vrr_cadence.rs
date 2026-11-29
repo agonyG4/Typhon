@@ -462,7 +462,11 @@ impl VrrCadenceRecorder {
         self.recent_presents_ns[RECENT_PRESENTS - 1] = Some(now);
         match observation.kind {
             VrrPresentKind::Primary => {
-                if let Some(refresh_ns) = self.shortest_interval_ns() {
+                // Auto is driven by the fullscreen owner. Only On trains the desktop gate.
+                if matches!(observation.capabilities.policy, VrrPolicy::On)
+                    && observation.capabilities.relevant()
+                    && let Some(refresh_ns) = self.shortest_interval_ns()
+                {
                     match self
                         .desktop_gate
                         .observe_primary(now, vrr_active, refresh_ns)
@@ -874,6 +878,29 @@ mod tests {
             }
         }
         (now, flips)
+    }
+
+    #[test]
+    fn recorder_only_trains_desktop_gate_for_capable_on_policy() {
+        for (policy, capable, expected_open) in [
+            (VrrPolicy::Auto, true, false),
+            (VrrPolicy::Off, true, false),
+            (VrrPolicy::On, false, false),
+            (VrrPolicy::On, true, true),
+        ] {
+            let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, None));
+            for i in 0..20 {
+                let mut observation = present(
+                    VrrPresentKind::Primary,
+                    1_000_000_000 + i * 16_666_667,
+                    OutputPresentationMode::Vsync,
+                );
+                observation.capabilities.policy = policy;
+                observation.capabilities.connector_capable = capable;
+                recorder.observe_present(observation);
+            }
+            assert_eq!(!recorder.desktop_cadence_unstable(), expected_open);
+        }
     }
 
     #[test]

@@ -38,7 +38,7 @@ pub(crate) fn effective_output_presentation(
         .unwrap_or_default();
     let metrics = server.fullscreen_render_plan_metrics();
     let effective = EffectivePresentation::decide(
-        TearingPolicy::from_environment(std::env::var("OBLIVION_ONE_TEARING").ok().as_deref()),
+        TearingPolicy::configured(),
         vrr_policy,
         metadata,
         AsyncEligibility {
