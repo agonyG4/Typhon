@@ -191,6 +191,86 @@ fn fresh_composited_reactive_gate_defers_infeasible_n_plus_one_once() {
 }
 
 #[test]
+fn expired_reactive_submit_window_is_skipped_even_without_render_history() {
+    let planner = fresh_reactive_planner();
+    let target_ns = FRESH_REACTIVE_ANCHOR_NS + FRESH_REACTIVE_REFRESH_NS;
+    let deadline_ns = target_ns - FRESH_REACTIVE_APPLY_GUARD_NS;
+    for now_ns in [deadline_ns + 1, target_ns - 1] {
+        let now = MonotonicTimestampNs::new(now_ns);
+        let stale = planner.reactive_target(now, Duration::ZERO).unwrap();
+        assert_eq!(stale.sequence, 2);
+        let chosen = fresh_composited_reactive_target(
+            &planner,
+            None,
+            now,
+            Duration::ZERO,
+            0,
+            FRESH_REACTIVE_APPLY_GUARD_NS,
+        )
+        .unwrap();
+        assert_eq!(chosen.sequence, 3);
+        assert!(
+            chosen.submit_not_before().get()
+                <= chosen.presentation_time.get() - FRESH_REACTIVE_APPLY_GUARD_NS
+        );
+    }
+    let exact = fresh_composited_reactive_target(
+        &planner,
+        None,
+        MonotonicTimestampNs::new(deadline_ns),
+        Duration::ZERO,
+        0,
+        FRESH_REACTIVE_APPLY_GUARD_NS,
+    )
+    .unwrap();
+    assert_eq!(exact.sequence, 2);
+}
+
+#[test]
+fn oversized_submit_guard_advances_multiple_refreshes_without_delaying_render() {
+    let planner = fresh_reactive_planner();
+    let now = MonotonicTimestampNs::new(FRESH_REACTIVE_ANCHOR_NS + FRESH_REACTIVE_REFRESH_NS - 1);
+    let guard = 3 * FRESH_REACTIVE_REFRESH_NS;
+    let chosen =
+        fresh_composited_reactive_target(&planner, None, now, Duration::ZERO, 0, guard).unwrap();
+    assert_eq!(chosen.sequence, 5);
+    assert_eq!(chosen.submit_not_before(), now);
+    assert_eq!(chosen.render_start_deadline, now);
+    assert_eq!(chosen.physical_claim().sequence, chosen.sequence);
+    assert!(chosen.presentation_time.get() - guard >= now.get());
+    assert!(chosen.presentation_time.get() - FRESH_REACTIVE_REFRESH_NS - guard < now.get());
+}
+
+#[test]
+fn expired_ordered_reactive_submit_window_skips_past_the_frontier() {
+    let planner = fresh_reactive_planner();
+    let pending = planner
+        .reactive_target(
+            MonotonicTimestampNs::new(FRESH_REACTIVE_ANCHOR_NS + 1),
+            Duration::ZERO,
+        )
+        .unwrap();
+    let now = MonotonicTimestampNs::new(
+        FRESH_REACTIVE_ANCHOR_NS + 2 * FRESH_REACTIVE_REFRESH_NS - FRESH_REACTIVE_APPLY_GUARD_NS
+            + 1,
+    );
+    let chosen = fresh_composited_reactive_target(
+        &planner,
+        Some(pending),
+        now,
+        Duration::ZERO,
+        0,
+        FRESH_REACTIVE_APPLY_GUARD_NS,
+    )
+    .unwrap();
+    assert_eq!(chosen.sequence, 4);
+    assert!(
+        chosen.submit_not_before().get()
+            <= chosen.presentation_time.get() - FRESH_REACTIVE_APPLY_GUARD_NS
+    );
+}
+
+#[test]
 fn fresh_composited_reactive_gate_keeps_exact_deadline_boundary() {
     let planner = fresh_reactive_planner();
     let target =

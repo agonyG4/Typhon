@@ -40,6 +40,15 @@ pub(super) fn observe_current_o1_opportunity(
     }
 }
 
+/// Held credit is permission, not evidence that the next frame needs overlap.
+pub(super) const fn new_render_ahead_required(
+    desired_credit: u8,
+    forced: bool,
+    overlap_required_ns: u64,
+) -> bool {
+    desired_credit > 1 && (forced || overlap_required_ns > 0)
+}
+
 pub(super) fn admission_observation_for_frame(
     target: PresentationTarget,
     desired_credit: u8,
@@ -124,6 +133,15 @@ mod tests {
             },
             selection_evidence: Default::default(),
         }
+    }
+
+    #[test]
+    fn held_credit_without_pressure_does_not_arm_new_render_ahead() {
+        use super::new_render_ahead_required;
+        assert!(!new_render_ahead_required(2, false, 0));
+        assert!(new_render_ahead_required(2, false, 1));
+        assert!(new_render_ahead_required(2, true, 0));
+        assert!(!new_render_ahead_required(1, true, 1));
     }
 
     #[test]

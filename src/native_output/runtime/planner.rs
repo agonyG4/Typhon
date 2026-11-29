@@ -366,28 +366,66 @@ pub(super) fn fresh_composited_reactive_target(
     recent_render_floor_ns: u64,
     apply_guard_ns: u64,
 ) -> Option<PresentationTarget> {
-    if let Some(lower_bound) = lower_bound {
-        return reactive_or_commit_timing_target(
-            planner,
-            None,
-            Some(lower_bound),
-            now,
-            predicted_total_cost,
+    let candidate =
+        reactive_or_commit_timing_target(planner, None, lower_bound, now, predicted_total_cost)?;
+    let commit_complete_deadline_ns = candidate
+        .presentation_time
+        .get()
+        .saturating_sub(apply_guard_ns);
+    // The physical submit window is mandatory even with no render samples,
+    // a predecessor, or an advisory/estimated target. Never retry a vblank
+    // whose deadline has already passed.
+    if candidate.submit_not_before().get() > commit_complete_deadline_ns {
+        // A guard can span multiple refreshes at very high refresh rates.
+        // Select the first legal boundary directly, rather than retrying
+        // successive expired windows. The render still starts at real now.
+        let eligible_at = now.get().checked_add(apply_guard_ns)?;
+        let refresh_ns = u64::try_from(candidate.refresh_interval.as_nanos())
+            .ok()?
+            .max(1);
+        let steps = eligible_at
+            .saturating_sub(candidate.presentation_time.get())
+            .div_ceil(refresh_ns);
+        let sequence = candidate.sequence.checked_add(steps)?;
+        let presentation_time = MonotonicTimestampNs::new(
+            candidate
+                .presentation_time
+                .get()
+                .checked_add(steps.checked_mul(refresh_ns)?)?,
         );
+        let ready_at = MonotonicTimestampNs::new(
+            now.get()
+                .checked_add(u64::try_from(predicted_total_cost.as_nanos()).ok()?)?,
+        );
+        return Some(PresentationTarget {
+            sequence,
+            presentation_time,
+            physical_claim: oblivion_one::native::presentation_deadline::PrimaryRefreshClaim {
+                sequence,
+                presentation_time,
+                clock_generation: candidate.clock_generation,
+            },
+            predicted_unreachable: ready_at > presentation_time,
+            selection_evidence:
+                oblivion_one::native::presentation_deadline::TargetSelectionEvidence {
+                    earliest_feasible_sequence: candidate
+                        .selection_evidence
+                        .earliest_feasible_sequence
+                        .max(sequence),
+                    binding: false,
+                },
+            ..candidate
+        });
     }
-
-    let candidate = planner.reactive_target(now, predicted_total_cost)?;
-    if candidate.reason != PresentationTargetReason::ReactiveDouble
+    // Keep the existing single-refresh render-risk gate for fresh fixed
+    // composition only; lower-bound and estimated targets retain ordering.
+    if lower_bound.is_some()
+        || candidate.reason != PresentationTargetReason::ReactiveDouble
         || candidate.estimated
         || recent_render_floor_ns == 0
     {
         return Some(candidate);
     }
-
-    let commit_complete_deadline_ns = candidate
-        .presentation_time
-        .get()
-        .saturating_sub(apply_guard_ns);
     let expected_ready_at_ns = now.get().saturating_add(recent_render_floor_ns);
     if expected_ready_at_ns <= commit_complete_deadline_ns {
         Some(candidate)

@@ -27,7 +27,7 @@ use super::presentation_metrics::{
     log_native_frame, log_output_pipeline_snapshot, note_same_buffer_suppressed,
 };
 use super::presentation_o1::{
-    admission_observation_for_frame, observe_current_o1_opportunity,
+    admission_observation_for_frame, new_render_ahead_required, observe_current_o1_opportunity,
     overlap_and_slack_for_current_opportunity, pipeline_service_estimate_for_prediction,
 };
 use super::presentation_pipeline::build_output_pipeline_snapshot_with_presented;
@@ -840,6 +840,32 @@ impl NativeRuntime {
             o1_demand.desired_credit_after,
         );
         let render_ahead_allowed = desired_credit > 1;
+        // Capacity is not a demand to consume it. Keep already-owned ready
+        // frames eligible for handoff while only arming new render-ahead
+        // work when its current sustained pressure warrants overlap.
+        let forced_triple = *triple_buffer_policy == AdaptiveTripleBufferPolicy::Force;
+        let overlap_cost = Duration::from_nanos(estimate.end_to_end_service_ns());
+        let render_ahead_cost = if forced_triple
+            || scheduled_presentation_target.is_some_and(|target| target.reason == PresentationTargetReason::CommitTiming)
+        {
+            predicted_total_cost
+        } else {
+            overlap_cost
+        };
+        let can_arm_render_ahead = new_render_ahead_required(desired_credit, forced_triple, overlap_required_ns)
+            && pending_target.is_some()
+            && scanout.render_target_available_for_limit(desired_credit)
+            && !scanout.render_worker_busy()
+            && pending_render_worker_completion.is_none()
+            && !*render_worker_admission_stopped
+            && !matches!(
+                presented_planes.primary,
+                Some(
+                    crate::native_output::presentation::pipeline::PresentedPrimaryState::Direct { .. }
+                )
+            )
+            && super::presentation_direct::direct_primary_in_flight_phase(atomic_commit_arbiter)
+                .is_none();
         *scheduled_presentation_target =
             prepare_presentation_target(*scheduled_presentation_target);
         #[rustfmt::skip] let (render_generation, _scene_generation, scene_changed, pending_frame_work) = refreshed_published_state(server, *last_rendered_scene_generation);
@@ -848,13 +874,13 @@ impl NativeRuntime {
         let abandoned_before = presentation_deadline.pre_render_abandoned();
         *scheduled_presentation_target = plan_visual_target_for_budget(
             presentation_deadline,
-            render_ahead_allowed,
+            can_arm_render_ahead,
             pending_target,
             scheduler_now,
-            predicted_total_cost,
+            render_ahead_cost,
             explicit_output,
             frame_scheduler.visual_work_queued(),
-            *triple_buffer_policy == AdaptiveTripleBufferPolicy::Force,
+            forced_triple,
             *scheduled_presentation_target,
         );
         if presentation_trace.enabled()
@@ -1561,24 +1587,18 @@ impl NativeRuntime {
                     .take()
                     .or_else(|| {
                         let now = MonotonicTimestampNs::new(monotonic_now_ns().ok()?);
-                        if reactive_presentation_candidate {
-                            reactive_or_commit_timing_target(
-                                presentation_deadline,
-                                None,
-                                pending_target,
-                                now,
-                                predicted_total_cost,
-                            )
-                        } else {
-                            fresh_composited_reactive_target(
-                                presentation_deadline,
-                                pending_target,
-                                now,
-                                predicted_total_cost,
-                                prediction.p90_recent_render_ns,
-                                presentation_timing.apply_guard_ns(),
-                            )
-                        }
+                        fresh_composited_reactive_target(
+                            presentation_deadline,
+                            pending_target,
+                            now,
+                            predicted_total_cost,
+                            if reactive_presentation_candidate {
+                                0
+                            } else {
+                                prediction.p90_recent_render_ns
+                            },
+                            presentation_timing.apply_guard_ns(),
+                        )
                     })
                     .ok_or_else(|| {
                         frame_pacing.cancel_unsubmitted_render();
@@ -2046,24 +2066,18 @@ impl NativeRuntime {
                                     .take()
                                     .or_else(|| {
                                         let now = MonotonicTimestampNs::new(monotonic_now_ns().ok()?);
-                                        if reactive_presentation_candidate {
-                                            reactive_or_commit_timing_target(
-                                                presentation_deadline,
-                                                None,
-                                                pending_target,
-                                                now,
-                                                predicted_total_cost,
-                                            )
-                                        } else {
-                                            fresh_composited_reactive_target(
-                                                presentation_deadline,
-                                                pending_target,
-                                                now,
-                                                predicted_total_cost,
-                                                prediction.p90_recent_render_ns,
-                                                presentation_timing.apply_guard_ns(),
-                                            )
-                                        }
+                                        fresh_composited_reactive_target(
+                                            presentation_deadline,
+                                            pending_target,
+                                            now,
+                                            predicted_total_cost,
+                                            if reactive_presentation_candidate {
+                                                0
+                                            } else {
+                                                prediction.p90_recent_render_ns
+                                            },
+                                            presentation_timing.apply_guard_ns(),
+                                        )
                                     })
                                     .ok_or_else(|| {
                                         frame_pacing.cancel_unsubmitted_render();
