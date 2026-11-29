@@ -76,6 +76,27 @@ class PackageTests(unittest.TestCase):
                 plugin.uninstall(root, unit)
                 self.assertFalse((root / plugin.NATIVE).exists())
 
+    def test_explicit_apply_disables_recall_only_for_that_start(self):
+        with tempfile.TemporaryDirectory() as path:
+            base = Path(path)
+            root = base / "plugin"
+            unit = base / plugin.UNIT
+            unit.write_text(plugin.unit_text(root / "AppRun"))
+            override = base / "systemd/user" / (plugin.UNIT + ".d") / "90-astrea-explicit-apply.conf"
+            calls = []
+            def systemctl(*args, **kwargs):
+                calls.append(args[0])
+                if args[0] == "is-active":
+                    return 3
+                if args[0] == "start":
+                    self.assertIn("--no-restore", override.read_text())
+                return 0
+            with patch.dict(plugin.os.environ, {"XDG_RUNTIME_DIR": path}), patch.object(plugin, "systemctl", side_effect=systemctl):
+                plugin.start_for_apply(root, unit)
+            self.assertFalse(override.exists())
+            self.assertNotIn("--no-restore", unit.read_text())
+            self.assertEqual(calls, ["is-active", "daemon-reload", "start", "daemon-reload"])
+
     def test_refuses_unrecognized_installation(self):
         with tempfile.TemporaryDirectory() as path:
             root = Path(path) / "unmanaged"

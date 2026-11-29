@@ -146,6 +146,31 @@ def start_provider(root):
     set_enabled(root, True)
 
 
+def start_for_apply(root, unit):
+    if systemctl("is-active", "--quiet", UNIT, check=False) == 0:
+        set_enabled(root, True)
+        return
+    command = next((line for line in unit.read_text().splitlines()
+                    if line.startswith("ExecStart=")), None)
+    if not command or not command.endswith(" --no-ui --no-display --no-tray"):
+        raise ValueError("Unexpected managed service command")
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+    if not runtime.is_absolute():
+        raise ValueError("Invalid runtime directory")
+    override = runtime / "systemd/user" / (UNIT + ".d") / "90-astrea-explicit-apply.conf"
+    marker = "# Managed by astrea-wallpaper-plugin: explicit apply\n"
+    if override.exists() and not override.read_text().startswith(marker):
+        raise ValueError("Refusing to overwrite unmanaged service override")
+    atomic_write(override, (marker + "[Service]\nExecStart=\n" + command + " --no-restore\n").encode())
+    try:
+        systemctl("daemon-reload")
+        systemctl("start", UNIT)
+        set_enabled(root, True)
+    finally:
+        override.unlink(missing_ok=True)
+        systemctl("daemon-reload")
+
+
 def stop_provider(root):
     set_enabled(root, False)
     systemctl("stop", UNIT)
@@ -225,7 +250,7 @@ def main():
     parser.add_argument("--json", action="store_true", help="Return a JSON result for control commands")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("install").add_argument("appimage", type=Path)
-    for command in ("start", "stop", "status", "uninstall", "sync-control", "use-native", "use-appimage"):
+    for command in ("start", "start-for-apply", "stop", "status", "uninstall", "sync-control", "use-native", "use-appimage"):
         commands.add_parser(command)
     args = parser.parse_args()
     root, unit = paths()
@@ -239,6 +264,8 @@ def main():
             raise ValueError("Plugin is not installed")
         if args.command == "start":
             start_provider(root)
+        elif args.command == "start-for-apply":
+            start_for_apply(root, unit)
         elif args.command == "stop":
             stop_provider(root)
         elif args.command == "sync-control":
@@ -247,7 +274,7 @@ def main():
             switch_native(root, unit, args.command == "use-native")
         else:
             systemctl(args.command, UNIT)
-        if args.json and args.command in ("start", "stop", "sync-control"):
+        if args.json and args.command in ("start", "start-for-apply", "stop", "sync-control"):
             print(json.dumps({"ok": True}))
 
 
