@@ -1263,11 +1263,24 @@ impl AdaptiveBufferingController {
         slack_ns: u64,
         release_band_ns: u64,
     ) {
-        let target_identity = predecessor.map(|target| target.physical_claim().opportunity_id());
-        if self.last_overlap_target == target_identity {
+        let Some(target_identity) =
+            predecessor.map(|target| target.physical_claim().opportunity_id())
+        else {
+            // No pending fixed refresh is not evidence of a clean opportunity.
+            // Keep the high-water mark across idle or variable-refresh gaps.
+            self.sync_o1_mode();
+            return;
+        };
+        if self.last_overlap_target.is_some_and(|last| {
+            last.clock_generation() == target_identity.clock_generation()
+                && last.sequence() >= target_identity.sequence()
+        }) {
+            // A cancelled worker successor can expose its older predecessor.
+            // Neither that fallback nor repeated wakeups are new evidence.
+            self.sync_o1_mode();
             return;
         }
-        self.last_overlap_target = target_identity;
+        self.last_overlap_target = Some(target_identity);
         self.last_overlap_required_ns = overlap_required_ns;
         if overlap_required_ns > 0 {
             self.positive_overlap_observations =
@@ -1289,16 +1302,12 @@ impl AdaptiveBufferingController {
             AdaptiveTripleBufferPolicy::Auto => {
                 if self.capability == TripleCapability::Capable {
                     let before = self.o1_credit.effective();
-                    if let Some(target_identity) = target_identity {
-                        self.o1_credit.observe_opportunity_with_slack(
-                            target_identity,
-                            overlap_required_ns,
-                            slack_ns,
-                            release_band_ns,
-                        );
-                    } else {
-                        self.o1_credit.observe_overlap(overlap_required_ns);
-                    }
+                    self.o1_credit.observe_opportunity_with_slack(
+                        target_identity,
+                        overlap_required_ns,
+                        slack_ns,
+                        release_band_ns,
+                    );
                     self.note_overlap_transition(before);
                 } else {
                     self.o1_credit.set_ceiling(1);
@@ -2547,7 +2556,12 @@ mod tests {
         assert_eq!(policy.extra_credit_grants(), 1);
         assert_eq!(policy.future_primary_credit(), 2);
 
-        policy.observe_overlap_for_target(None, 0);
+        for _ in 0..10 {
+            policy.observe_overlap_for_target(None, 0);
+            policy.observe_overlap_for_target(Some(target), 0);
+        }
+        assert_eq!(policy.clean_release_progress(), 0);
+        assert_eq!(policy.nonpositive_overlap_observations(), 0);
         for sequence in 11..=20 {
             let target = crate::native::presentation_deadline::PresentationTarget {
                 sequence,
@@ -2559,9 +2573,33 @@ mod tests {
                 ..target
             };
             policy.observe_overlap_for_target(Some(target), 0);
+            policy.observe_overlap_for_target(None, 0);
+            let mut older = target;
+            older.physical_claim.sequence -= 1;
+            policy.observe_overlap_for_target(Some(older), 0);
+            policy.observe_overlap_for_target(Some(target), 0);
+            if sequence < 20 {
+                assert_eq!(policy.future_primary_credit(), 2);
+                assert_eq!(policy.clean_release_progress(), (sequence - 10) as u8);
+            }
         }
         assert_eq!(policy.future_primary_credit(), 1);
         assert_eq!(policy.extra_credit_revokes(), 1);
+        assert_eq!(policy.nonpositive_overlap_observations(), 10);
+
+        // Generation changes may restart physical sequence numbers.
+        let mut next_generation = target;
+        next_generation.physical_claim.clock_generation += 1;
+        next_generation.physical_claim.sequence = 1;
+        policy.observe_overlap_for_target(Some(next_generation), 1);
+        assert_eq!(policy.future_primary_credit(), 2);
+        assert_eq!(policy.extra_credit_grants(), 2);
+        policy.apply_capability(TripleCapability::Unavailable(
+            TripleCapabilityBlocker::SubmissionTransportUnhealthy,
+        ));
+        policy.observe_overlap_for_target(Some(next_generation), 1);
+        assert_eq!(policy.future_primary_credit(), 1);
+        assert_eq!(policy.mode(), AdaptiveBufferingMode::Double);
     }
 
     #[test]
