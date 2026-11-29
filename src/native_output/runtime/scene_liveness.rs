@@ -356,11 +356,16 @@ impl NativeRuntime {
         }
         #[cfg(feature = "wallpaper-runtime")]
         if event_driven
-            && self
-                .head
-                .wallpaper_watch
-                .as_ref()
-                .is_some_and(|w| !w.observation.ready())
+            && self.head.wallpaper_watch.as_ref().is_some_and(|w| {
+                !w.observation.ready()
+                    && !w.publication.pointer_pending(|| {
+                        super::frame::wallpaper_pointer_sample(
+                            &self.server,
+                            &self.input_state,
+                            self.head.output_id,
+                        )
+                    })
+            })
         {
             return false;
         }
@@ -410,11 +415,16 @@ impl NativeRuntime {
         }
         #[cfg(feature = "wallpaper-runtime")]
         if event_driven
-            && self
-                .head
-                .wallpaper_watch
-                .as_ref()
-                .is_some_and(|w| !w.observation.ready())
+            && self.head.wallpaper_watch.as_ref().is_some_and(|w| {
+                !w.observation.ready()
+                    && !w.publication.pointer_pending(|| {
+                        super::frame::wallpaper_pointer_sample(
+                            &self.server,
+                            &self.input_state,
+                            self.head.output_id,
+                        )
+                    })
+            })
         {
             // Edge-triggered readiness will wake the reactor for the next
             // message. No timer or repaint while the producer is idle.

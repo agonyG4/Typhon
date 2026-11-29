@@ -132,6 +132,18 @@ impl Wire {
         self.tx.push_back(Send { bytes, offset: 0 });
         Ok(())
     }
+    /// Replace only a wholly unsent tail message; preserve framing and control order.
+    pub(super) fn queue_latest(&mut self, opcode: u16, body: &[u8]) -> io::Result<()> {
+        if let Some(last) = self.tx.back_mut()
+            && last.offset == 0
+            && last.bytes[..2] == opcode.to_le_bytes()
+            && last.bytes.len() == HEADER + body.len()
+        {
+            last.bytes[HEADER..].copy_from_slice(body);
+            return Ok(());
+        }
+        self.queue(opcode, body)
+    }
     /// Bounded nonblocking write, preserving order and partial frames.
     pub(super) fn flush(&mut self) -> io::Result<()> {
         for _ in 0..16 {
@@ -329,6 +341,27 @@ mod tests {
         assert!(wire.tx.front().unwrap().bytes.spilled());
     }
 
+    #[test]
+    fn motion_coalescing_preserves_partial_and_control_messages() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut wire = Wire::new(a).unwrap();
+        wire.queue_latest(8, &[1; 20]).unwrap();
+        wire.queue_latest(8, &[2; 20]).unwrap();
+        assert_eq!(wire.tx.len(), 1);
+        assert_eq!(wire.queued_bytes, 24);
+        assert_eq!(&wire.tx[0].bytes[4..], &[2; 20]);
+        assert!(!wire.tx[0].bytes.spilled());
+        wire.tx[0].offset = 1;
+        wire.queue_latest(8, &[3; 20]).unwrap();
+        wire.queue(13, &[0; 16]).unwrap();
+        wire.queue_latest(8, &[4; 20]).unwrap();
+        wire.queue_latest(8, &[5; 20]).unwrap();
+        assert_eq!(wire.tx.len(), 4);
+        assert_eq!(&wire.tx[0].bytes[4..], &[2; 20]);
+        assert_eq!(&wire.tx[1].bytes[4..], &[3; 20]);
+        assert_eq!(&wire.tx[2].bytes[..2], &13u16.to_le_bytes());
+        assert_eq!(&wire.tx[3].bytes[4..], &[5; 20]);
+    }
     #[test]
     fn bounded_outbox_preserves_order() {
         let (a, mut b) = UnixStream::pair().unwrap();

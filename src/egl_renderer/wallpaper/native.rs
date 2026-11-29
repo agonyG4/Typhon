@@ -127,6 +127,35 @@ impl NativeConsumer {
     pub(super) fn window_state(&mut self, hidden: bool) -> io::Result<()> {
         self.client.window_state(if hidden { 8 } else { 0 })
     }
+    pub(super) fn pointer_motion(
+        &mut self,
+        x: f32,
+        y: f32,
+        timestamp_us: u64,
+        modifiers: u32,
+    ) -> io::Result<()> {
+        self.client.pointer_motion(x, y, timestamp_us, modifiers)?;
+        self.client.flush()
+    }
+    pub(super) fn pointer_event(
+        &mut self,
+        event: super::PointerEvent,
+        size: (u32, u32),
+        timestamp: u64,
+    ) -> io::Result<()> {
+        let (x, y, modifiers) = event.sample.pixels(size);
+        // Scene engines use the last motion position for click scripts.
+        self.client.pointer_motion(x, y, timestamp, modifiers)?;
+        match event.kind {
+            super::PointerEventKind::Button { button, pressed } => self
+                .client
+                .pointer_button(x, y, button, pressed, timestamp, modifiers)?,
+            super::PointerEventKind::Axis { dx, dy, source } => self
+                .client
+                .pointer_axis(x, y, dx, dy, source, timestamp, modifiers)?,
+        }
+        self.client.flush()
+    }
     pub(super) fn metrics(&mut self, size: (u32, u32), refresh: u32) -> io::Result<()> {
         self.client.metrics(metrics(size, refresh))
     }

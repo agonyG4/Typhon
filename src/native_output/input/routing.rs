@@ -1641,6 +1641,26 @@ pub(crate) fn hot_corner_effect(
     effect
 }
 
+#[cfg(feature = "wallpaper-runtime")]
+fn forward_wallpaper_desktop_event(
+    server: &oblivion_one::compositor::OwnCompositorServer,
+    kind: crate::egl_renderer::wallpaper::PointerEventKind,
+) {
+    use crate::egl_renderer::wallpaper::{self, PointerEvent, PointerSample};
+    if !wallpaper::has_native_sessions() {
+        return;
+    }
+    let Some(output) = server.wallpaper_pointer_target() else {
+        return;
+    };
+    let Some(rect) = server.logical_output_rect(output) else {
+        return;
+    };
+    let sample =
+        PointerSample::from_logical(server.last_pointer_position(), rect, 0).with_focus(true);
+    wallpaper::enqueue_pointer_event(output.get(), PointerEvent { sample, kind });
+}
+
 pub(crate) fn apply_native_input_effect(
     mut effect: NativeInputEffect,
     mut context: NativeInputApplyContext<'_>,
@@ -1836,12 +1856,42 @@ pub(crate) fn apply_native_input_effect(
             continue;
         }
         if client_dispatch {
+            #[cfg(feature = "wallpaper-runtime")]
+            forward_wallpaper_desktop_event(
+                context.server,
+                crate::egl_renderer::wallpaper::PointerEventKind::Button {
+                    button: event.button,
+                    pressed: event.pressed,
+                },
+            );
             context
                 .server
                 .send_pointer_button_without_publication(event.button, event.pressed);
         }
     }
     if let Some(frame) = effect.pointer_axis {
+        #[cfg(feature = "wallpaper-runtime")]
+        {
+            use oblivion_one::compositor::{PointerAxisComponent, PointerAxisSource};
+            let notch = |axis: PointerAxisComponent| {
+                axis.value120
+                    .map(|v| v as f32 / 120.0)
+                    .or_else(|| axis.discrete.map(|v| v as f32))
+                    .unwrap_or_else(|| (axis.continuous.unwrap_or(0.0) / 10.0) as f32)
+            };
+            let (dx, dy) = (notch(frame.horizontal), notch(frame.vertical));
+            let source = match frame.source {
+                PointerAxisSource::Finger => 1,
+                PointerAxisSource::Continuous | PointerAxisSource::Unknown => 2,
+                _ => 0,
+            };
+            if dx.is_finite() && dy.is_finite() && (dx != 0.0 || dy != 0.0) {
+                forward_wallpaper_desktop_event(
+                    context.server,
+                    crate::egl_renderer::wallpaper::PointerEventKind::Axis { dx, dy, source },
+                );
+            }
+        }
         context.server.send_pointer_axis_frame(frame);
     }
     for gesture in effect.pointer_gestures {

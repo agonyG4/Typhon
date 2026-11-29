@@ -85,6 +85,20 @@ dependent effects, without discarding unrelated caches or the causal arena.
 Full output damage remains conservative because producer dirty rectangles
 are unavailable.
 
+### Pointer interaction
+
+The native consumer forwards Wallframe v9 pointer motion, button, and axis
+requests. Motion is sampled in output-local physical pixel coordinates, with
+a leave sample outside the logical output; it is deduplicated and capped at
+the wallpaper cadence. A changed sample can wake the existing wallpaper
+scheduler even when the producer is idle (hardware cursor updates alone do
+not otherwise cause a composited frame). Unsent consecutive motion messages
+are coalesced without crossing ordered control messages. Buttons and scroll
+are forwarded only when the Paper background owns pointer focus, through a
+bounded, generation-scoped event queue. Inactive/hidden providers receive no
+ongoing input; held buttons are released on focus loss. No input polling
+thread or separate display SDK dependency is introduced.
+
 ## Independent wallpaper provider package
 
 The standard Typhon Release includes the versioned WallFrame consumer, not

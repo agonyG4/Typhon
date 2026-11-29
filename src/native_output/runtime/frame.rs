@@ -2802,7 +2802,7 @@ impl NativeFrameRenderer {
         );
         #[cfg(feature = "wallpaper-runtime")]
         {
-            request.wallpaper_output = wallpaper_output_for_server(server);
+            request.wallpaper_output = wallpaper_output_for_server(server, input_state);
         }
         request
     }
@@ -2811,7 +2811,14 @@ impl NativeFrameRenderer {
 #[cfg(feature = "wallpaper-runtime")]
 fn wallpaper_output_for_server(
     server: &OwnCompositorServer,
-) -> Option<(u64, Option<u32>, bool, u32)> {
+    input_state: &NativeInputState,
+) -> Option<(
+    u64,
+    Option<u32>,
+    bool,
+    u32,
+    crate::egl_renderer::wallpaper::PointerSample,
+)> {
     if !crate::egl_renderer::wallpaper::provider_may_render() {
         return None;
     }
@@ -2823,7 +2830,39 @@ fn wallpaper_output_for_server(
         server
             .logical_output_refresh_millihz(output)
             .unwrap_or(60_000),
+        wallpaper_pointer_sample(server, input_state, output),
     ))
+}
+
+#[cfg(feature = "wallpaper-runtime")]
+pub(super) fn wallpaper_pointer_sample(
+    server: &OwnCompositorServer,
+    input: &NativeInputState,
+    output: OutputId,
+) -> crate::egl_renderer::wallpaper::PointerSample {
+    use crate::native_output::input::ModifierMask;
+    // Position is global to support parallax behind windows. Keyboard state is
+    // only relevant while Paper owns pointer focus.
+    let focused = server.wallpaper_pointer_target() == Some(output);
+    let mask = if focused {
+        input.active_modifier_mask()
+    } else {
+        ModifierMask::EMPTY
+    };
+    let modifiers = u32::from(mask.contains(ModifierMask::SHIFT))
+        | (u32::from(mask.contains(ModifierMask::CTRL)) << 1)
+        | (u32::from(mask.contains(ModifierMask::ALT)) << 2)
+        | (u32::from(mask.contains(ModifierMask::SUPER)) << 3);
+    server
+        .logical_output_rect(output)
+        .map_or_else(Default::default, |rect| {
+            crate::egl_renderer::wallpaper::PointerSample::from_logical(
+                server.last_pointer_position(),
+                rect,
+                modifiers,
+            )
+            .with_focus(focused)
+        })
 }
 
 /// The renderer-facing identity of one frozen native frame. These are the
@@ -2923,7 +2962,13 @@ pub(crate) struct FrozenNativeRenderFrame {
     projection_consumed: bool,
     capture_cursor: bool,
     #[cfg(feature = "wallpaper-runtime")]
-    wallpaper_output: Option<(u64, Option<u32>, bool, u32)>,
+    wallpaper_output: Option<(
+        u64,
+        Option<u32>,
+        bool,
+        u32,
+        crate::egl_renderer::wallpaper::PointerSample,
+    )>,
     /// Client DMA-BUFs to fill from this frame once it is composited.
     pub(crate) screencopy_targets: Vec<crate::native_output::gpu_screencopy::GpuScreencopyTarget>,
     /// Cursor the `overlay_cursor` screencopy targets add to their copies.
@@ -2992,7 +3037,7 @@ impl FrozenNativeRenderFrame {
         );
         #[cfg(feature = "wallpaper-runtime")]
         {
-            frozen.wallpaper_output = wallpaper_output_for_server(server);
+            frozen.wallpaper_output = wallpaper_output_for_server(server, input_state);
         }
         frozen
     }

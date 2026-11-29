@@ -232,6 +232,85 @@ impl SocketObservation {
     }
 }
 
+/// Packed output-relative pointer; zero means leave, including outside the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PointerSample(u64);
+impl PointerSample {
+    pub(crate) fn from_logical(
+        position: (f64, f64),
+        rect: (i32, i32, i32, i32),
+        modifiers: u32,
+    ) -> Self {
+        let (x, y) = (
+            position.0 - f64::from(rect.0),
+            position.1 - f64::from(rect.1),
+        );
+        let (w, h) = (f64::from(rect.2), f64::from(rect.3));
+        if !(x >= 0.0 && y >= 0.0 && x < w && y < h) {
+            return Self::default();
+        }
+        let quantize = |v: f64, extent: f64| ((v / extent * 65536.0).floor() as u64).min(65535);
+        Self(
+            (1 << 36) | (u64::from(modifiers & 15) << 32) | (quantize(y, h) << 16) | quantize(x, w),
+        )
+    }
+    pub(crate) fn with_focus(mut self, focused: bool) -> Self {
+        if focused && self.0 != 0 {
+            self.0 |= 1 << 37;
+        }
+        self
+    }
+    fn focused(self) -> bool {
+        self.0 & (1 << 37) != 0
+    }
+    fn pixels(self, size: (u32, u32)) -> (f32, f32, u32) {
+        if self.0 == 0 {
+            return (-1.0, -1.0, 0);
+        }
+        let x = (self.0 & 65535) as f32 * size.0 as f32 / 65536.0;
+        let y = ((self.0 >> 16) & 65535) as f32 * size.1 as f32 / 65536.0;
+        (x, y, ((self.0 >> 32) & 15) as u32)
+    }
+}
+const POINTER_INACTIVE: u64 = u64::MAX;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PointerEventKind {
+    Button { button: u32, pressed: bool },
+    Axis { dx: f32, dy: f32, source: u32 },
+}
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PointerEvent {
+    pub(crate) sample: PointerSample,
+    pub(crate) kind: PointerEventKind,
+}
+#[derive(Default)]
+struct PointerEvents {
+    generation: u64,
+    events: smallvec::SmallVec<[PointerEvent; 8]>,
+    overflow: bool,
+}
+
+pub(crate) fn enqueue_pointer_event(output: u64, event: PointerEvent) {
+    if !event.sample.focused() {
+        return;
+    }
+    if let Some((_, publication)) = socket_publication(output) {
+        publication.enqueue_event(event);
+    }
+}
+fn pointer_timestamp() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
+        ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+    } else {
+        0
+    }
+}
+
 /// Session-local publication: only connection/disconnection takes the registry
 /// mutex on the render thread. A single atomic word publishes coherent
 /// write interest and the sampling gate without allocating per frame.
@@ -239,6 +318,10 @@ pub(crate) struct SocketPublication {
     fd: std::sync::Arc<OwnedFd>,
     epoch: Instant,
     interest: AtomicU64,
+    pointer: AtomicU64,
+    pointer_generation: AtomicU64,
+    pointer_events: std::sync::Mutex<PointerEvents>,
+    events_pending: std::sync::atomic::AtomicBool,
 }
 impl SocketPublication {
     fn new(fd: OwnedFd) -> Self {
@@ -246,6 +329,10 @@ impl SocketPublication {
             fd: std::sync::Arc::new(fd),
             epoch: Instant::now(),
             interest: AtomicU64::new(0),
+            pointer: AtomicU64::new(POINTER_INACTIVE),
+            pointer_generation: AtomicU64::new(0),
+            pointer_events: Default::default(),
+            events_pending: std::sync::atomic::AtomicBool::new(false),
         }
     }
     fn publish(&self, writable: bool, deadline: Option<Instant>) {
@@ -266,6 +353,52 @@ impl SocketPublication {
             interest & 1 != 0,
             (ticks != 0).then(|| self.epoch + Duration::from_nanos(ticks - 1)),
         )
+    }
+    pub(crate) fn pointer_pending(&self, sample: impl FnOnce() -> PointerSample) -> bool {
+        let sent = self.pointer.load(Ordering::Acquire);
+        self.events_pending.load(Ordering::Acquire)
+            || (sent != POINTER_INACTIVE && sent != sample().0)
+    }
+    fn enqueue_event(&self, event: PointerEvent) {
+        let generation = self.pointer_generation.load(Ordering::Acquire);
+        if generation == 0 {
+            return;
+        }
+        let mut queue = self
+            .pointer_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.pointer_generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        if queue.generation != generation {
+            *queue = PointerEvents {
+                generation,
+                ..Default::default()
+            };
+        }
+        // No unbounded input backlog. Overflow cancels held buttons on the
+        // render owner, rather than risking an unmatched press.
+        if queue.events.len() >= 32 {
+            queue.events.clear();
+            queue.overflow = true;
+        }
+        if !queue.overflow {
+            queue.events.push(event);
+        }
+        self.events_pending.store(true, Ordering::Release);
+    }
+    fn take_events(&self) -> PointerEvents {
+        if !self.events_pending.load(Ordering::Acquire) {
+            return PointerEvents::default();
+        }
+        let mut queue = self
+            .pointer_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let events = std::mem::take(&mut *queue);
+        self.events_pending.store(false, Ordering::Release);
+        events
     }
     pub(crate) fn observation(&self) -> SocketObservation {
         let (writable, sample_not_before) = self.interest();
@@ -577,6 +710,10 @@ struct Session {
     published_interest: Option<(bool, Option<Instant>)>,
     output: Option<u64>,
     _presence: NativeSessionPresence,
+    pointer: Option<(u64, PointerSample, (u32, u32))>,
+    pointer_sent_at: Option<Instant>,
+    held_buttons: [Option<PointerSample>; 8],
+    pointer_generation: u64,
 }
 
 fn socket_path() -> io::Result<PathBuf> {
@@ -626,6 +763,10 @@ impl Session {
             published_interest: None,
             output,
             _presence: NativeSessionPresence::new(output.is_some()),
+            pointer: None,
+            pointer_sent_at: None,
+            held_buttons: [None; 8],
+            pointer_generation: 0,
         })
     }
 
@@ -678,6 +819,139 @@ impl Session {
         self.state.changed
     }
 
+    fn release_pointer_buttons(&mut self) -> io::Result<()> {
+        for (index, held) in self.held_buttons.iter_mut().enumerate() {
+            if let Some(sample) = held.take() {
+                self.native.pointer_event(
+                    PointerEvent {
+                        sample,
+                        kind: PointerEventKind::Button {
+                            button: 0x110 + index as u32,
+                            pressed: false,
+                        },
+                    },
+                    self.metrics,
+                    pointer_timestamp(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+    fn forward_pointer_events(&mut self, sample: PointerSample, active: bool) -> io::Result<bool> {
+        let generation = if active { self.state.generation } else { 0 };
+        if self.pointer_generation != generation {
+            if self.pointer_generation == self.state.generation {
+                self.release_pointer_buttons()?;
+            }
+            self.held_buttons = [None; 8];
+            self.pointer_generation = generation;
+            if let Some(publication) = &self.observer {
+                publication
+                    .pointer_generation
+                    .store(generation, Ordering::Release);
+            }
+        }
+        let events = self
+            .observer
+            .as_ref()
+            .map_or_else(PointerEvents::default, |p| p.take_events());
+        let mut changed = false;
+        if active && events.generation == generation {
+            if events.overflow {
+                self.release_pointer_buttons()?;
+                changed = true;
+            }
+            for event in events.events {
+                if let PointerEventKind::Button { button, pressed } = event.kind {
+                    let Some(index) = button.checked_sub(0x110).filter(|i| *i < 8) else {
+                        continue;
+                    };
+                    let slot = &mut self.held_buttons[index as usize];
+                    if pressed == slot.is_some() {
+                        continue;
+                    }
+                    *slot = pressed.then_some(event.sample);
+                }
+                self.native
+                    .pointer_event(event, self.metrics, pointer_timestamp())?;
+                changed = true;
+            }
+        }
+        if !sample.focused() && self.held_buttons.iter().any(Option::is_some) {
+            self.release_pointer_buttons()?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    fn forward_pointer(&mut self, sample: PointerSample) {
+        let active = self.native.ready() && self.state.generation != 0 && !self.state.hidden;
+        let event_changed = match self.forward_pointer_events(sample, active) {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.state.failed = true;
+                eprintln!("wallpaper pointer event: {error}");
+                return;
+            }
+        };
+        if event_changed {
+            self.pointer = None;
+        }
+        let sample = if active {
+            sample
+        } else {
+            PointerSample::default()
+        };
+        let next = (self.state.generation, sample, self.metrics);
+        if !active && self.pointer.is_none() && !event_changed {
+            return;
+        }
+        if active && self.pointer == Some(next) {
+            return;
+        }
+        let now = Instant::now();
+        // Repaint traffic from unrelated clients must not raise the input rate
+        // above the wallpaper's own frame cadence. Leave/rebind bypass the cap.
+        if active
+            && sample.0 != 0
+            && self.pointer.is_some_and(|(generation, previous, size)| {
+                generation == next.0 && previous.0 != 0 && size == next.2
+            })
+            && self.pointer_sent_at.is_some_and(|at| {
+                now.duration_since(at) < Duration::from_nanos(frame_interval_ns())
+            })
+        {
+            return;
+        }
+        if self.native.ready() {
+            let (x, y, modifiers) = sample.pixels(self.metrics);
+            let timestamp = pointer_timestamp();
+            match self.native.pointer_motion(x, y, timestamp, modifiers) {
+                Ok(()) => {
+                    self.pointer = Some(next);
+                    self.pointer_sent_at = Some(now);
+                }
+                Err(error) => {
+                    self.state.failed = true;
+                    eprintln!("wallpaper pointer: {error}");
+                }
+            }
+        }
+        if !active {
+            self.pointer = None;
+            self.pointer_sent_at = None;
+        }
+        if let Some(publication) = &self.observer {
+            publication.pointer.store(
+                if active { sample.0 } else { POINTER_INACTIVE },
+                Ordering::Release,
+            );
+        }
+        if self.native.ready() && !self.state.failed {
+            self.publish_socket();
+        }
+    }
+
     fn wants_writable(&self) -> bool {
         self.native.wants_write()
     }
@@ -690,9 +964,6 @@ impl Session {
         let Some(output) = self.output else {
             return;
         };
-        if !event_driven_enabled() {
-            return;
-        }
         if self.observer.is_none() {
             let fd = self.native.fd();
             if fd < 0 {
@@ -705,6 +976,9 @@ impl Session {
             let publication =
                 std::sync::Arc::new(SocketPublication::new(unsafe { OwnedFd::from_raw_fd(dup) }));
             publication.publish(self.wants_writable(), self.gate.next);
+            publication
+                .pointer_generation
+                .store(self.pointer_generation, Ordering::Release);
             {
                 let mut map = socket_map()
                     .lock()
@@ -767,6 +1041,7 @@ pub(super) struct NativeWallpaper {
     refresh_millihz: u32,
     visibility_check_at: Option<Instant>,
     hidden_drain_until: Option<Instant>,
+    pointer: PointerSample,
 }
 impl NativeWallpaper {
     pub(super) fn new() -> Self {
@@ -779,10 +1054,18 @@ impl NativeWallpaper {
             refresh_millihz: 60_000,
             visibility_check_at: None,
             hidden_drain_until: None,
+            pointer: PointerSample::default(),
         }
     }
 
-    pub(super) fn set_output(&mut self, output: u64, visible: bool, refresh_millihz: u32) {
+    pub(super) fn set_output(
+        &mut self,
+        output: u64,
+        visible: bool,
+        refresh_millihz: u32,
+        pointer: PointerSample,
+    ) {
+        self.pointer = pointer;
         self.output = Some(output);
         self.visible = visible;
         self.refresh_millihz = refresh_millihz;
@@ -847,6 +1130,9 @@ impl NativeWallpaper {
                 (!self.visible).then(|| Instant::now() + Duration::from_secs(2));
         }
         let mut changed = session.pump(egl, display, gl, size, self.refresh_millihz);
+        if !session.state.failed {
+            session.forward_pointer(self.pointer);
+        }
         // Unbind without a replacement is a stop, not a valid animated frame.
         if session.state.generation == 0
             && let Some(texture) = session.state.retained.take()
@@ -957,6 +1243,63 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn desktop_pointer_event_queue_is_bounded_and_generation_scoped() {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let publication = SocketPublication::new(socket.into());
+        let event = PointerEvent {
+            sample: PointerSample::from_logical((10.0, 20.0), (0, 0, 100, 100), 0).with_focus(true),
+            kind: PointerEventKind::Button {
+                button: 0x110,
+                pressed: true,
+            },
+        };
+        publication.enqueue_event(event);
+        assert!(!publication.pointer_pending(|| event.sample));
+        publication.pointer_generation.store(7, Ordering::Release);
+        publication.enqueue_event(event);
+        assert!(publication.pointer_pending(|| event.sample));
+        let queued = publication.take_events();
+        assert_eq!(queued.generation, 7);
+        assert_eq!(queued.events.len(), 1);
+        assert!(!queued.overflow);
+        assert!(!publication.pointer_pending(|| event.sample));
+        for _ in 0..40 {
+            publication.enqueue_event(event);
+        }
+        let queued = publication.take_events();
+        assert!(queued.overflow);
+        assert!(queued.events.is_empty());
+        publication.enqueue_event(event);
+        publication.pointer_generation.store(8, Ordering::Release);
+        publication.enqueue_event(event);
+        let queued = publication.take_events();
+        assert_eq!(queued.generation, 8);
+        assert_eq!(queued.events.len(), 1);
+    }
+
+    #[test]
+    fn pointer_sample_maps_fractional_output_and_leave() {
+        let rect = (-1920, 120, 1280, 720);
+        let sample = PointerSample::from_logical((-1280.0, 480.0), rect, 5);
+        assert_eq!(sample.pixels((1920, 1080)), (960.0, 540.0, 5));
+        assert_eq!(
+            PointerSample::from_logical((-1920.0, 120.0), rect, 0).pixels((1920, 1080)),
+            (0.0, 0.0, 0)
+        );
+        for pos in [
+            (-1920.1, 120.0),
+            (-640.0, 120.0),
+            (-1920.0, 840.0),
+            (f64::NAN, 120.0),
+        ] {
+            assert_eq!(
+                PointerSample::from_logical(pos, rect, 15).pixels((1920, 1080)),
+                (-1.0, -1.0, 0)
+            );
+        }
+    }
 
     #[test]
     fn wallpaper_policy_dormant_without_provider_and_explicit_override() {

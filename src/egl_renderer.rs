@@ -1235,11 +1235,13 @@ impl GlesSceneRenderer {
         let (request, wallpaper_revision, wallpaper_dirty) = {
             let mut revision = None;
             let mut dirty = false;
-            if let Some((output, paper, visible, refresh_millihz)) = request.wallpaper_output
+            if let Some((output, paper, visible, refresh_millihz, pointer)) =
+                request.wallpaper_output
                 && request.window_preview.is_none()
                 && !self.effect_runtime.capture_in_progress
             {
-                self.wallpaper.set_output(output, visible, refresh_millihz);
+                self.wallpaper
+                    .set_output(output, visible, refresh_millihz, pointer);
                 let surface_changed = self.resources.set_wallpaper_surface(paper);
                 let changed = self.wallpaper.pump(
                     egl,

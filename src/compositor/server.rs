@@ -2413,8 +2413,24 @@ impl OwnCompositorServer {
             })
             .map(|(id, _)| *id)
             .min();
-        self.state.paper_wallpaper_cache.set(Some((output, surface)));
+        self.state
+            .paper_wallpaper_cache
+            .set(Some((output, surface)));
         surface
+    }
+
+    /// Desktop-only pointer interaction target. Never forwards clicks made
+    /// on application windows, panels, or compositor overlays.
+    pub fn wallpaper_pointer_target(&self) -> Option<OutputId> {
+        let surface = self.pointer_focus_surface_id()?;
+        let role = self.state.layer_surfaces.get(&surface)?;
+        if !role.mapped
+            || role.namespace != "astrea-paper-wallpaper"
+            || role.committed.layer != super::layer_shell::Layer::Background
+        {
+            return None;
+        }
+        role.output.or_else(|| self.native_output_id())
     }
 
     pub fn wallpaper_fullscreen_dominant(&self) -> bool {

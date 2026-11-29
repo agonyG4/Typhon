@@ -10,6 +10,9 @@ const HELLO: u16 = 1;
 const REGISTER: u16 = 2;
 const METRICS: u16 = 3;
 const IMPORT_FAILED: u16 = 7;
+const POINTER_MOTION: u16 = 8;
+const POINTER_BUTTON: u16 = 9;
+const POINTER_AXIS: u16 = 10;
 const ACK_UNBIND: u16 = 11;
 const WINDOW_STATE: u16 = 12;
 const RELEASE_ARMED: u16 = 13;
@@ -496,6 +499,60 @@ impl Client {
         }
         Ok(())
     }
+    pub(super) fn pointer_motion(
+        &mut self,
+        x: f32,
+        y: f32,
+        timestamp_us: u64,
+        modifiers: u32,
+    ) -> io::Result<()> {
+        if !self.ready() {
+            return Ok(());
+        }
+        let mut bytes = [0; 20];
+        bytes[..4].copy_from_slice(&x.to_le_bytes());
+        bytes[4..8].copy_from_slice(&y.to_le_bytes());
+        bytes[8..16].copy_from_slice(&timestamp_us.to_le_bytes());
+        bytes[16..].copy_from_slice(&modifiers.to_le_bytes());
+        self.wire.queue_latest(POINTER_MOTION, &bytes)
+    }
+    pub(super) fn pointer_button(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: u32,
+        pressed: bool,
+        timestamp_us: u64,
+        modifiers: u32,
+    ) -> io::Result<()> {
+        let mut body = [0; 28];
+        body[..4].copy_from_slice(&x.to_le_bytes());
+        body[4..8].copy_from_slice(&y.to_le_bytes());
+        body[8..12].copy_from_slice(&button.to_le_bytes());
+        body[12..16].copy_from_slice(&u32::from(pressed).to_le_bytes());
+        body[16..24].copy_from_slice(&timestamp_us.to_le_bytes());
+        body[24..].copy_from_slice(&modifiers.to_le_bytes());
+        self.wire.queue(POINTER_BUTTON, &body)
+    }
+    pub(super) fn pointer_axis(
+        &mut self,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        source: u32,
+        timestamp_us: u64,
+        modifiers: u32,
+    ) -> io::Result<()> {
+        let mut body = [0; 32];
+        for (i, value) in [x, y, dx, dy].into_iter().enumerate() {
+            body[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        body[16..20].copy_from_slice(&source.to_le_bytes());
+        body[20..28].copy_from_slice(&timestamp_us.to_le_bytes());
+        body[28..].copy_from_slice(&modifiers.to_le_bytes());
+        self.wire.queue(POINTER_AXIS, &body)
+    }
     pub(super) fn ack_unbind(&mut self, generation: u64) -> io::Result<()> {
         self.wire.queue(ACK_UNBIND, &generation.to_le_bytes())
     }
@@ -585,6 +642,47 @@ mod tests {
         w.u64(8);
         assert_eq!(recv(&mut b), (13, w.0));
         assert_eq!(recv(&mut b), (11, 7u64.to_le_bytes().to_vec()));
+        c.pointer_motion(2.0, 3.0, 44, 0).unwrap();
+        c.pointer_motion(100.5, 50.25, 123_456, 5).unwrap();
+        c.flush().unwrap();
+        let (opcode, body) = recv(&mut b);
+        assert_eq!(opcode, 8);
+        assert_eq!(body.len(), 20);
+        let mut r = Reader(&body);
+        assert_eq!(r.f32().unwrap(), 100.5);
+        assert_eq!(r.f32().unwrap(), 50.25);
+        assert_eq!(r.u64().unwrap(), 123_456);
+        assert_eq!(r.u32().unwrap(), 5);
+        r.finish().unwrap();
+        c.pointer_button(100.5, 50.25, 0x110, true, 123_457, 5)
+            .unwrap();
+        c.pointer_axis(100.5, 50.25, -1.0, 2.0, 1, 123_458, 5)
+            .unwrap();
+        c.flush().unwrap();
+        let (op, body) = recv(&mut b);
+        assert_eq!(op, 9);
+        let mut r = Reader(&body);
+        assert_eq!((r.f32().unwrap(), r.f32().unwrap()), (100.5, 50.25));
+        assert_eq!((r.u32().unwrap(), r.u32().unwrap()), (0x110, 1));
+        assert_eq!((r.u64().unwrap(), r.u32().unwrap()), (123_457, 5));
+        r.finish().unwrap();
+        let (op, body) = recv(&mut b);
+        assert_eq!(op, 10);
+        let mut r = Reader(&body);
+        assert_eq!(
+            (
+                r.f32().unwrap(),
+                r.f32().unwrap(),
+                r.f32().unwrap(),
+                r.f32().unwrap()
+            ),
+            (100.5, 50.25, -1.0, 2.0)
+        );
+        assert_eq!(
+            (r.u32().unwrap(), r.u64().unwrap(), r.u32().unwrap()),
+            (1, 123_458, 5)
+        );
+        r.finish().unwrap();
     }
     #[test]
     fn pool_and_frame_messages_own_descriptors_and_validate_identity() {
