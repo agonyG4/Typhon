@@ -581,9 +581,8 @@ impl<'a> EffectExecutionContext<'a> {
             self.scene.capture_unclipped_presentation_owner = None;
             draw_result.map(|_| ())
         })();
-        self.runtime.effect_resources.unbind_render_target(self.gl);
-        restore_output_viewport(self.gl, self.scene.current_size);
-        establish_effect_pass_blend_state(self.gl, EffectPassBlendMode::Replace);
+        // Restore both read/draw bindings even on capture failure, without
+        // transiently binding the default framebuffer or toggling blend twice.
         self.establish_scene_state_for_framebuffer(self.scene.active_output_framebuffer);
         self.end_precomputed_build_stage(capture_span);
         match capture_result {

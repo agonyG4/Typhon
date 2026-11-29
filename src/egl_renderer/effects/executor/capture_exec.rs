@@ -400,12 +400,7 @@ pub(super) fn execute_capture(
     renderer.scene.capture_unattenuated_visual_group = None;
     renderer.scene.capture_unclipped_presentation_owner = None;
     let mut detail = draw_result?;
-    renderer
-        .runtime
-        .effect_resources
-        .unbind_render_target(renderer.gl);
     renderer.establish_effect_composition_state(targets.composition_draw);
-    restore_output_viewport(renderer.gl, renderer.scene.current_size);
     establish_effect_pass_blend_state(renderer.gl, EffectPassBlendMode::Replace);
     detail.execution_pixels = physical_pixels;
     detail.selection_cpu_ns = selection_cpu_ns;

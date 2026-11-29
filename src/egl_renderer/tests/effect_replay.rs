@@ -3514,6 +3514,30 @@ fn precomputed_kawase_reuses_downsample_storage_on_the_way_up() {
         )
     }
     .unwrap();
+    // A direct transition from scratch to composition must restore both FBO
+    // bindings and ordinary scene state, including after repeated Kawase passes.
+    unsafe {
+        let expected = harness.renderer.scene_state.active_output_framebuffer;
+        assert!(expected.is_some());
+        assert_eq!(
+            harness.gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING),
+            expected
+        );
+        assert_eq!(
+            harness.gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING),
+            expected
+        );
+        let mut viewport = [0; 4];
+        harness.gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+        assert_eq!(viewport, [0, 0, 64, 64]);
+        assert!(!harness.gl.is_enabled(glow::SCISSOR_TEST));
+        assert!(harness.gl.is_enabled(glow::BLEND));
+        assert_eq!(
+            harness.gl.get_parameter_i32(glow::ACTIVE_TEXTURE),
+            glow::TEXTURE0 as i32
+        );
+        assert_eq!(harness.gl.get_error(), glow::NO_ERROR);
+    }
     let resources = &mut harness.renderer.effect_runtime.effect_resources;
     let after = resources.metrics();
     assert_eq!(stats.passes, 5);

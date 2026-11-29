@@ -387,15 +387,10 @@ pub(super) fn execute_kawase_texture_stage(
         }
         renderer.gl.bind_vertex_array(None);
         renderer.gl.bind_texture(glow::TEXTURE_2D, None);
-        renderer.gl.disable(glow::SCISSOR_TEST);
-        renderer.gl.disable(glow::BLEND);
     }
-    renderer
-        .runtime
-        .effect_resources
-        .unbind_render_target(renderer.gl);
+    // Establishing composition replaces both framebuffer bindings and restores
+    // viewport, scissor and blend state; no intermediate default FBO is needed.
     renderer.establish_effect_composition_state(targets.composition_draw);
-    restore_output_viewport(renderer.gl, renderer.scene.current_size);
     Ok(())
 }
 
@@ -888,15 +883,10 @@ pub(super) fn execute_fullscreen_stage(
             renderer.gl.active_texture(glow::TEXTURE0 + unit);
             renderer.gl.bind_texture(glow::TEXTURE_2D, None);
         }
-        renderer.gl.disable(glow::SCISSOR_TEST);
-        renderer.gl.disable(glow::BLEND);
     }
-    renderer
-        .runtime
-        .effect_resources
-        .unbind_render_target(renderer.gl);
+    // Establishing composition replaces both framebuffer bindings and restores
+    // viewport, scissor and blend state; no intermediate default FBO is needed.
     renderer.establish_effect_composition_state(targets.composition_draw);
-    restore_output_viewport(renderer.gl, renderer.scene.current_size);
     let _ = fragment_shader;
     Ok(())
 }
@@ -2147,24 +2137,16 @@ fn execute_fullscreen_pass_impl(
         );
         renderer.gl.bind_vertex_array(None);
         renderer.gl.bind_texture(glow::TEXTURE_2D, None);
-        renderer.gl.disable(glow::SCISSOR_TEST);
-        renderer.gl.disable(glow::BLEND);
+        if output_texture.is_none() {
+            // The terminal output pass has no subsequent scene-state restore.
+            renderer.gl.disable(glow::SCISSOR_TEST);
+            renderer.gl.disable(glow::BLEND);
+        }
     }
     if output_texture.is_some() {
-        renderer
-            .runtime
-            .effect_resources
-            .unbind_render_target(renderer.gl);
         renderer.establish_effect_composition_state(targets.composition_draw);
-        restore_output_viewport(renderer.gl, renderer.scene.current_size);
     }
     Ok(())
-}
-
-pub(super) fn restore_output_viewport(gl: &glow::Context, output_size: (u32, u32)) {
-    unsafe {
-        gl.viewport(0, 0, output_size.0 as i32, output_size.1 as i32);
-    }
 }
 
 pub(super) fn trusted_effect_output_size(

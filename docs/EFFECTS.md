@@ -177,6 +177,11 @@ resumes exact lookup immediately. Region expansion preserves insertion order
 and checks duplicates only for output-edge rectangles when the input contains
 at least eight rectangles. Interior expansion is linear; clipped rectangles
 retain the original duplicate and bounded-region semantics.
+Offscreen effect passes restore the composition framebuffer and viewport in
+one scene-state transition. They avoid an intermediate default framebuffer
+bind, repeated viewport setup and redundant scissor/blend resets. The final
+output pass retains its explicit cleanup; capture failure restoration and
+texture/VAO cleanup remain unchanged.
 Single-rectangle clipping now uses the same interior-uniqueness invariant.
 A fully contained fragmented region is copied directly; partial clipping
 checks duplicates only at the clip boundary. Zero-radius expansion uses
