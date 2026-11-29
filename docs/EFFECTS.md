@@ -145,7 +145,10 @@ within bounded coordinates; unsupported geometry, lifecycle markers and
 changing topology retain the ordinary path. Spatial and incremental reuse
 can coexist, preserving cached drawable decisions. Disable independently with
 `TYPHON_SCENE_SPATIAL_INDEX=0`. The base-region command and pair counters
-exclude spatially skipped work. Performance snapshots expose
+exclude spatially skipped work. Visible-region subtraction uses a dense,
+length-bounded rectangle prefix and a single-piece fast path, avoiding
+full-arena copies on simple coverage. Overflow still leaves the original
+region intact before the conservative fallback. Performance snapshots expose
 `baseRegionSpatialQueries`, `baseRegionSpatialIndexBuilds` (attempts),
 `baseRegionSpatialSkippedCommands`, and `baseRegionSpatialSkippedPairs`.
 On command rebuilds, ordinary unclipped single-quad surfaces can reuse raw

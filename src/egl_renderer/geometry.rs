@@ -92,6 +92,7 @@ impl EglRect {
     }
 }
 
+const EMPTY_EGL_RECT: EglRect = EglRect::new(0.0, 0.0, 0.0, 0.0);
 const MAX_OPAQUE_COVERAGE_PIECES: usize = 32;
 const MAX_VISIBLE_REGION_PIECES: usize = MAX_OPAQUE_COVERAGE_PIECES;
 const MAX_SCENE_REGION_REPAIRS: usize = 256;
@@ -125,7 +126,7 @@ pub(super) struct EglVisibilityPlanStats {
 
 #[derive(Debug, Clone, Copy)]
 struct EglVisibleRegion {
-    pieces: [Option<EglRect>; MAX_VISIBLE_REGION_PIECES],
+    pieces: [EglRect; MAX_VISIBLE_REGION_PIECES],
     len: usize,
     occlusion_disabled: bool,
 }
@@ -133,12 +134,12 @@ struct EglVisibleRegion {
 impl EglVisibleRegion {
     fn new(rect: EglRect) -> Self {
         let mut region = Self {
-            pieces: [None; MAX_VISIBLE_REGION_PIECES],
+            pieces: [EMPTY_EGL_RECT; MAX_VISIBLE_REGION_PIECES],
             len: 0,
             occlusion_disabled: false,
         };
         if rect.width > 0.0 && rect.height > 0.0 {
-            region.pieces[0] = Some(rect);
+            region.pieces[0] = rect;
             region.len = 1;
         }
         region
@@ -149,41 +150,44 @@ impl EglVisibleRegion {
     }
 
     fn intersects(&self, rect: EglRect) -> bool {
-        self.pieces
+        self.pieces[..self.len]
             .iter()
-            .take(self.len)
-            .flatten()
             .any(|piece| piece.intersection(rect).is_some())
     }
 
     fn subtract(&mut self, excluded: EglRect) -> bool {
-        if self.occlusion_disabled {
+        if self.occlusion_disabled || self.len == 0 {
             return true;
         }
-        let mut next = [None; MAX_VISIBLE_REGION_PIECES];
-        let mut next_len = 0;
-        for piece in self.pieces.iter().take(self.len).flatten() {
-            let mut residuals = [None; 4];
-            let residual_count = subtract_rect(*piece, excluded, &mut residuals);
-            for residual in residuals.iter().take(residual_count).flatten() {
-                if next_len == MAX_VISIBLE_REGION_PIECES {
-                    return false;
-                }
-                next[next_len] = Some(*residual);
-                next_len += 1;
-            }
+        let mut residuals = [EMPTY_EGL_RECT; 4];
+        if self.len == 1 {
+            // The common unfragmented case cannot overflow. Avoid rebuilding
+            // a 32-element scratch arena for an operation with at most four pieces.
+            let count = subtract_rect(self.pieces[0], excluded, &mut residuals);
+            self.pieces[..count].copy_from_slice(&residuals[..count]);
+            self.len = count;
+            return true;
         }
-        self.pieces = next;
+        let mut next = [EMPTY_EGL_RECT; MAX_VISIBLE_REGION_PIECES];
+        let mut next_len = 0;
+        for piece in &self.pieces[..self.len] {
+            let count = subtract_rect(*piece, excluded, &mut residuals);
+            if next_len + count > MAX_VISIBLE_REGION_PIECES {
+                return false;
+            }
+            next[next_len..next_len + count].copy_from_slice(&residuals[..count]);
+            next_len += count;
+        }
+        self.pieces[..next_len].copy_from_slice(&next[..next_len]);
         self.len = next_len;
         true
     }
 
     fn disable_occlusion(&mut self, repair: EglRect) {
         self.occlusion_disabled = true;
-        self.pieces = [None; MAX_VISIBLE_REGION_PIECES];
         self.len = 0;
         if repair.width > 0.0 && repair.height > 0.0 {
-            self.pieces[0] = Some(repair);
+            self.pieces[0] = repair;
             self.len = 1;
         }
     }
@@ -1398,19 +1402,14 @@ pub(super) fn wallpaper_exposed_damage(
     let damage = OutputDamage::rects(
         width,
         height,
-        exposed
-            .pieces
-            .iter()
-            .take(exposed.len)
-            .flatten()
-            .map(|rect| {
-                OutputRect::new(
-                    rect.x as i32,
-                    rect.y as i32,
-                    rect.width as u32,
-                    rect.height as u32,
-                )
-            }),
+        exposed.pieces[..exposed.len].iter().map(|rect| {
+            OutputRect::new(
+                rect.x as i32,
+                rect.y as i32,
+                rect.width as u32,
+                rect.height as u32,
+            )
+        }),
     );
     if damage.pixels(width, height) == Some(u64::from(width) * u64::from(height)) {
         OutputDamage::Full
@@ -1640,9 +1639,9 @@ pub(crate) fn add_surface_consumers_for_capture_indices(
     }
 }
 
-fn subtract_rect(source: EglRect, excluded: EglRect, pieces: &mut [Option<EglRect>; 4]) -> usize {
+fn subtract_rect(source: EglRect, excluded: EglRect, pieces: &mut [EglRect; 4]) -> usize {
     let Some(intersection) = source.intersection(excluded) else {
-        pieces[0] = Some(source);
+        pieces[0] = source;
         return 1;
     };
     let source_right = source.x + source.width;
@@ -1651,39 +1650,34 @@ fn subtract_rect(source: EglRect, excluded: EglRect, pieces: &mut [Option<EglRec
     let intersection_bottom = intersection.y + intersection.height;
     let mut count = 0;
     if source.y < intersection.y {
-        pieces[count] = Some(EglRect::new(
-            source.x,
-            source.y,
-            source.width,
-            intersection.y - source.y,
-        ));
+        pieces[count] = EglRect::new(source.x, source.y, source.width, intersection.y - source.y);
         count += 1;
     }
     if intersection_bottom < source_bottom {
-        pieces[count] = Some(EglRect::new(
+        pieces[count] = EglRect::new(
             source.x,
             intersection_bottom,
             source.width,
             source_bottom - intersection_bottom,
-        ));
+        );
         count += 1;
     }
     if source.x < intersection.x {
-        pieces[count] = Some(EglRect::new(
+        pieces[count] = EglRect::new(
             source.x,
             intersection.y,
             intersection.x - source.x,
             intersection.height,
-        ));
+        );
         count += 1;
     }
     if intersection_right < source_right {
-        pieces[count] = Some(EglRect::new(
+        pieces[count] = EglRect::new(
             intersection_right,
             intersection.y,
             source_right - intersection_right,
             intersection.height,
-        ));
+        );
         count += 1;
     }
     count
@@ -1943,9 +1937,9 @@ pub(super) fn subtract_corner_squares(regions: &mut Vec<EglRect>, frame: EglRect
     for square in squares {
         let mut next = Vec::with_capacity(regions.len() + 3);
         for region in regions.drain(..) {
-            let mut pieces = [None; 4];
+            let mut pieces = [EMPTY_EGL_RECT; 4];
             let count = subtract_rect(region, square, &mut pieces);
-            next.extend(pieces[..count].iter().flatten().copied());
+            next.extend_from_slice(&pieces[..count]);
         }
         *regions = next;
     }
@@ -2216,6 +2210,41 @@ fn push_textured_quad(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn visible_region_keeps_dense_prefix_and_overflow_is_atomic() {
+        let repair = EglRect::new(0.0, 0.0, 100.0, 100.0);
+        let mut region = EglVisibleRegion::new(repair);
+        assert!(region.subtract(EglRect::new(25.0, 25.0, 50.0, 50.0)));
+        assert_eq!(region.len, 4);
+        assert!(!region.intersects(EglRect::new(30.0, 30.0, 10.0, 10.0)));
+        assert!(region.subtract(repair));
+        assert!(region.is_empty());
+        assert!(!region.intersects(repair));
+        assert!(region.subtract(repair));
+
+        let mut region = EglVisibleRegion::new(repair);
+        let mut overflow = false;
+        for row in 0..6 {
+            for col in 0..6 {
+                let before = region;
+                if !region.subtract(EglRect::new(col as f32 * 16.0, row as f32 * 16.0, 8.0, 8.0)) {
+                    assert_eq!(region.len, before.len);
+                    assert_eq!(region.pieces[..region.len], before.pieces[..before.len]);
+                    region.disable_occlusion(repair);
+                    assert_eq!(region.len, 1);
+                    assert!(region.subtract(repair));
+                    assert_eq!(region.pieces[..region.len], [repair]);
+                    overflow = true;
+                    break;
+                }
+            }
+            if overflow {
+                break;
+            }
+        }
+        assert!(overflow);
+    }
+
     #[test]
     fn corner_squares_are_removed_from_opaque_regions() {
         let frame = EglRect::new(0.0, 0.0, 100.0, 60.0);
