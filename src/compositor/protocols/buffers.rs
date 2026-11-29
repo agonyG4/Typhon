@@ -479,7 +479,7 @@ fn create_dmabuf_feedback_resource(
         },
     );
     state.register_dmabuf_feedback_resource(&feedback);
-    send_dmabuf_feedback_resource(&feedback);
+    state.send_and_note_dmabuf_feedback(&feedback);
 }
 
 impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, DmabufFeedbackResourceData>
@@ -500,9 +500,9 @@ impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, DmabufFeed
         state: &mut CompositorState,
         _client: ClientId,
         resource: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
-        _data: &DmabufFeedbackResourceData,
+        data: &DmabufFeedbackResourceData,
     ) {
-        state.unregister_dmabuf_feedback_resource(resource);
+        state.unregister_dmabuf_feedback_resource(resource, data);
     }
 }
 

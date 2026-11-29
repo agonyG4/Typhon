@@ -39,8 +39,53 @@ impl CompositorState {
     pub(in crate::compositor) fn unregister_dmabuf_feedback_resource(
         &mut self,
         feedback: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+        data: &DmabufFeedbackResourceData,
     ) {
         self.dmabuf_feedback_resources.remove(&feedback.id());
+        let scope = data.binding.lock().ok().map(|binding| binding.scope());
+        if let Some(DmabufFeedbackScope::Surface(surface_id)) = scope {
+            let remaining_offer = self.dmabuf_feedback_resources.values().any(|resource| {
+                resource.resource.upgrade().ok().is_some_and(|resource| {
+                    resource
+                        .data::<DmabufFeedbackResourceData>()
+                        .is_some_and(|data| {
+                            data.binding.lock().ok().is_some_and(|binding| {
+                                binding.scope() == DmabufFeedbackScope::Surface(surface_id)
+                                    && binding
+                                        .last_snapshot()
+                                        .is_some_and(DmabufFeedbackSnapshot::has_scanout_tranche)
+                            })
+                        })
+                })
+            });
+            if !remaining_offer {
+                self.dmabuf_scanout_buffer_floors.remove(&surface_id);
+            }
+        }
+    }
+
+    // Only a completed server-side feedback emission establishes an offer.
+    // Wayland provides no acknowledgement that the client used the tranche.
+    pub(in crate::compositor) fn send_and_note_dmabuf_feedback(
+        &mut self,
+        feedback: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+    ) {
+        if let Some((scope, scanout_offered)) = send_dmabuf_feedback_resource(feedback) {
+            self.note_dmabuf_scanout_offer(scope, scanout_offered);
+        }
+    }
+
+    fn note_dmabuf_scanout_offer(&mut self, scope: DmabufFeedbackScope, scanout_offered: bool) {
+        let DmabufFeedbackScope::Surface(surface_id) = scope else {
+            return;
+        };
+        if scanout_offered && self.dmabuf_surface_scanout_hints.contains(&surface_id) {
+            self.dmabuf_scanout_buffer_floors
+                .entry(surface_id)
+                .or_insert_with(|| self.buffer_ids.next_id());
+        } else {
+            self.dmabuf_scanout_buffer_floors.remove(&surface_id);
+        }
     }
 
     fn update_dmabuf_feedback_resource(
@@ -73,10 +118,20 @@ impl CompositorState {
                 Err(_) => return,
             }
         };
-        if changed {
+        // A new output lifetime can have identical advertised formats. In
+        // that case re-emit the offer once to establish a new allocation floor.
+        let needs_new_offer = match binding.scope() {
+            DmabufFeedbackScope::Surface(surface_id) => {
+                snapshot.has_scanout_tranche()
+                    && self.dmabuf_surface_scanout_hints.contains(&surface_id)
+                    && !self.dmabuf_scanout_buffer_floors.contains_key(&surface_id)
+            }
+            _ => false,
+        };
+        if changed || needs_new_offer {
             self.dmabuf_feedback_updates = self.dmabuf_feedback_updates.saturating_add(1);
             drop(binding);
-            send_dmabuf_feedback_resource(&resource);
+            self.send_and_note_dmabuf_feedback(&resource);
         } else {
             self.dmabuf_feedback_duplicate_suppressed =
                 self.dmabuf_feedback_duplicate_suppressed.saturating_add(1);
@@ -107,13 +162,19 @@ impl CompositorState {
         let index = match scope {
             DmabufFeedbackScope::InertSurface => return,
             DmabufFeedbackScope::Surface(surface_id)
-                if self.dmabuf_surface_scanout_hints.contains(&surface_id) => 1,
+                if self.dmabuf_surface_scanout_hints.contains(&surface_id) =>
+            {
+                1
+            }
             _ => 0,
         };
         // Only two feedback variants exist for a given reconciliation pass.
         // Keep the cache local so capability and scanout changes cannot stale it.
-        let snapshot = snapshots[index]
-            .get_or_insert_with(|| self.dmabuf_feedback_snapshot_for_scope(scope).ok().flatten());
+        let snapshot = snapshots[index].get_or_insert_with(|| {
+            self.dmabuf_feedback_snapshot_for_scope(scope)
+                .ok()
+                .flatten()
+        });
         if let Some(snapshot) = snapshot {
             self.update_dmabuf_feedback_resource(resource_id, snapshot);
         }
@@ -133,10 +194,8 @@ impl CompositorState {
 
     pub(in crate::compositor) fn activate_surface_scanout_hint(&mut self, surface_id: u32) {
         if self.dmabuf_surface_scanout_hints.insert(surface_id) {
-            // Any buffer the client creates from here on can follow the
-            // scanout tranche sent below.
-            self.dmabuf_scanout_buffer_floors
-                .insert(surface_id, self.buffer_ids.next_id());
+            // The floor is established by the actual feedback emission,
+            // including a later GetSurfaceFeedback request, not candidacy.
             self.reconcile_all_dmabuf_feedback_for_surface(surface_id);
         }
     }
@@ -148,10 +207,11 @@ impl CompositorState {
         }
     }
 
-    /// Whether a surface's buffer was created after the surface was sent the
-    /// scanout tranche. A client only requests a scanout-capable allocation
-    /// (Xwayland's GBM_BO_USE_SCANOUT) once it sees that tranche; older
-    /// buffers can pass KMS validation and still scan out corrupted on NVIDIA.
+    /// Conservative allocation-order evidence: the buffer was registered
+    /// after a scanout offer was queued for this surface and output lifetime.
+    /// This is necessary but not proof of GBM allocation flags: the client can
+    /// ignore feedback or register a pre-existing allocation. Keep the exact
+    /// KMS and synchronization checks as independent admission requirements.
     pub(in crate::compositor) fn surface_buffer_allocated_for_scanout(
         &self,
         surface_id: u32,
@@ -374,12 +434,18 @@ impl CompositorState {
     ) -> bool {
         let main_device = main_device.filter(|device| *device != 0).unwrap_or(0);
         let main_device_path = main_device_path.filter(|path| !path.is_empty());
-        let changed = self.dmabuf_feedback != feedback
+        let allocation_contract_changed = self.dmabuf_feedback != feedback
             || self.dmabuf_main_device != main_device
             || self.dmabuf_main_device_path != main_device_path
             || self.dmabuf_scanout_capabilities != scanout_capabilities
-            || self.dmabuf_scanout_target_device_override != scanout_target_device_override
+            || self.dmabuf_scanout_target_device_override != scanout_target_device_override;
+        let changed = allocation_contract_changed
             || self.dmabuf_kms_preferred_state != dmabuf_kms_preferred_state;
+        if allocation_contract_changed {
+            // Include output_generation even when the wire tranche bytes
+            // are identical. Do not re-use evidence from a retired output.
+            self.dmabuf_scanout_buffer_floors.clear();
+        }
         self.dmabuf_feedback = feedback;
         self.dmabuf_main_device = main_device;
         self.dmabuf_main_device_path = main_device_path;
@@ -466,31 +532,89 @@ mod tests {
     use crate::render_backend::egl_gles::EglGlesDmabufFormat;
 
     #[test]
-    fn only_buffers_created_after_the_scanout_tranche_are_scanout_allocations() {
+    fn allocation_order_requires_an_emitted_surface_scanout_offer() {
         let mut state = CompositorState::default();
         let before = state.allocate_buffer_identity().unwrap().id().get();
-        assert!(!state.surface_buffer_allocated_for_scanout(7, before));
-
-        // Becoming the scanout candidate offers the tranche; buffers the
-        // client already had were allocated for rendering only.
         state.reconcile_surface_scanout_candidate(Some(7));
+        let before_offer = state.allocate_buffer_identity().unwrap().id().get();
         assert!(!state.surface_buffer_allocated_for_scanout(7, before));
+        assert!(!state.surface_buffer_allocated_for_scanout(7, before_offer));
+
+        // Default and renderer-only feedback must not qualify allocations.
+        state.note_dmabuf_scanout_offer(DmabufFeedbackScope::Default, true);
+        state.note_dmabuf_scanout_offer(DmabufFeedbackScope::Surface(7), false);
+        let no_offer = state.allocate_buffer_identity().unwrap().id().get();
+        assert!(!state.surface_buffer_allocated_for_scanout(7, no_offer));
+
+        state.note_dmabuf_scanout_offer(DmabufFeedbackScope::Surface(7), true);
         let after = state.allocate_buffer_identity().unwrap().id().get();
         assert!(state.surface_buffer_allocated_for_scanout(7, after));
+        assert!(!state.surface_buffer_allocated_for_scanout(7, before_offer));
         assert!(!state.surface_buffer_allocated_for_scanout(8, after));
-
-        // Re-activating an active hint keeps the original floor.
         state.activate_surface_scanout_hint(7);
+        state.note_dmabuf_scanout_offer(DmabufFeedbackScope::Surface(7), true);
         assert!(state.surface_buffer_allocated_for_scanout(7, after));
 
-        // Losing candidacy withdraws the tranche, so the client falls back to
-        // render-only buffers and a later candidacy starts a new floor.
         state.reconcile_surface_scanout_candidate(None);
+        state.note_dmabuf_scanout_offer(DmabufFeedbackScope::Surface(7), true);
         assert!(!state.surface_buffer_allocated_for_scanout(7, after));
         state.reconcile_surface_scanout_candidate(Some(7));
+        state.note_dmabuf_scanout_offer(DmabufFeedbackScope::Surface(7), true);
         assert!(!state.surface_buffer_allocated_for_scanout(7, after));
         let reallocated = state.allocate_buffer_identity().unwrap().id().get();
         assert!(state.surface_buffer_allocated_for_scanout(7, reallocated));
+        state.note_dmabuf_scanout_offer(DmabufFeedbackScope::Surface(7), false);
+        assert!(!state.surface_buffer_allocated_for_scanout(7, reallocated));
+    }
+
+    #[test]
+    fn output_epoch_change_revokes_allocation_evidence_even_with_identical_formats() {
+        let mut state = CompositorState::default();
+        let format = EglGlesDmabufFormat::new(DrmFormat::Xrgb8888, DrmModifier::LINEAR);
+        let feedback = EglGlesDmabufFeedback::with_scanout_tranche([format], [format]);
+        let caps = |generation| {
+            Some(DirectScanoutFeedbackCapabilities::new(
+                0x200,
+                generation,
+                42,
+                vec![DirectScanoutFormatCapability {
+                    format: DrmFormat::Xrgb8888.as_fourcc(),
+                    modifier: DrmModifier::LINEAR.0,
+                }],
+            ))
+        };
+        assert!(state.set_dmabuf_feedback_with_scanout_capabilities(
+            feedback.clone(),
+            Some(0x100),
+            None,
+            caps(1)
+        ));
+        state.activate_surface_scanout_hint(7);
+        state.note_dmabuf_scanout_offer(DmabufFeedbackScope::Surface(7), true);
+        let before = state.allocate_buffer_identity().unwrap().id().get();
+        assert!(state.surface_buffer_allocated_for_scanout(7, before));
+        assert!(!state.set_dmabuf_feedback_with_scanout_capabilities(
+            feedback.clone(),
+            Some(0x100),
+            None,
+            caps(1)
+        ));
+        assert!(state.surface_buffer_allocated_for_scanout(7, before));
+        assert!(state.set_dmabuf_feedback_with_scanout_capabilities(
+            feedback,
+            Some(0x100),
+            None,
+            caps(2)
+        ));
+        assert!(!state.surface_buffer_allocated_for_scanout(7, before));
+        let between = state.allocate_buffer_identity().unwrap().id().get();
+        assert!(!state.surface_buffer_allocated_for_scanout(7, between));
+        state.note_dmabuf_scanout_offer(DmabufFeedbackScope::Surface(7), true);
+        let after = state.allocate_buffer_identity().unwrap().id().get();
+        assert!(!state.surface_buffer_allocated_for_scanout(7, between));
+        assert!(state.surface_buffer_allocated_for_scanout(7, after));
+        state.detach_dmabuf_surface(7);
+        assert!(!state.surface_buffer_allocated_for_scanout(7, after));
     }
 
     #[test]

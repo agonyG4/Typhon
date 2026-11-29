@@ -363,3 +363,18 @@ cannot travel with a variable reservation. The trace event
 `vrr_direct_timing` records the window, exact transaction, submission
 timestamps, opportunity sequences and validity without fabricating a
 compositor render or fence sample. DMA-BUF allocation policy is unchanged.
+
+### DMA-BUF scanout offer lifetime
+
+A candidate hint alone is not allocation-order evidence. Establish the
+buffer-id floor only after a live surface feedback resource has queued a
+scanout tranche and its done event. Renderer-only/default feedback does not
+qualify a surface. Withdraw the floor on hint/surface destruction, loss of
+the last scanout feedback resource, or a change of allocation contract
+(including physical output generation, plane/device, modifiers and
+target-device override). Re-emit an identical wire snapshot once when a
+new output lifetime needs a new floor. Keep the floor on duplicate offers
+within the same contract, and keep the admission lookup O(1). This is
+conservative registration-order evidence, not proof of client allocation
+flags or receipt; linux-dmabuf does not acknowledge allocation intent.
+Exact mode/layout/import and synchronization gates remain mandatory.

@@ -525,19 +525,21 @@ const DMABUF_FEEDBACK_SAMPLING_SINCE: u32 = 6;
 /// Version 5 requires every plane of one buffer to share a modifier.
 const DMABUF_UNIFORM_MODIFIER_SINCE: u32 = 5;
 
+/// Return the scope and tranche actually queued, not an allocation ACK.
 pub(super) fn send_dmabuf_feedback_resource(
     feedback: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
-) {
-    let Some(resource_data) = feedback.data::<DmabufFeedbackResourceData>() else {
-        return;
-    };
-    let Ok(binding) = resource_data.binding.lock() else {
-        return;
-    };
-    let Some(data) = binding.payload.as_ref() else {
-        return;
-    };
+) -> Option<(DmabufFeedbackScope, bool)> {
+    if !feedback.is_alive() {
+        return None;
+    }
+    let resource_data = feedback.data::<DmabufFeedbackResourceData>()?;
+    let binding = resource_data.binding.lock().ok()?;
+    let data = binding.payload.as_ref()?;
     send_dmabuf_feedback_payload(feedback, data, resource_data.legacy_main_device);
+    Some((
+        binding.scope(),
+        data.tranches.iter().any(|tranche| tranche.scanout),
+    ))
 }
 
 fn send_dmabuf_feedback_payload(
