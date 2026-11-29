@@ -11,7 +11,10 @@ pub(super) fn create_texture_program(gl: &glow::Context) -> RendererResult<GlPro
 }
 
 #[cfg(feature = "vulkan-yuv")]
-pub(super) fn create_external_texture_program(gl: &glow::Context) -> RendererResult<GlProgram> {
+pub(super) fn create_external_texture_program(
+    gl: &glow::Context,
+    capture: bool,
+) -> RendererResult<GlProgram> {
     let fragment = EGL_FRAGMENT_SHADER
         .replacen(
             "#version 300 es",
@@ -20,7 +23,15 @@ pub(super) fn create_external_texture_program(gl: &glow::Context) -> RendererRes
             1,
         )
         .replacen("sampler2D u_texture", "samplerExternalOES u_texture", 1);
-    create_program_from_sources(gl, EGL_VERTEX_SHADER, &fragment)
+    create_program_from_sources(
+        gl,
+        if capture {
+            CAPTURE_VERTEX_SHADER
+        } else {
+            EGL_VERTEX_SHADER
+        },
+        &fragment,
+    )
 }
 
 pub(super) fn create_lamp_program(gl: &glow::Context) -> RendererResult<GlProgram> {

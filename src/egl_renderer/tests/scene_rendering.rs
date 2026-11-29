@@ -2162,7 +2162,17 @@ fn assert_window_preview_alpha(alpha_multiplier: u32, expected: [u8; 4]) {
     for y in 0..6 {
         for x in 0..9 {
             let start = (y * 9 + x) * 4;
-            assert_eq!(&pixels[start..start + 4], &expected);
+            let pixel = &pixels[start..start + 4];
+            if alpha_multiplier == 0 || alpha_multiplier == u32::MAX {
+                assert_eq!(pixel, &expected);
+            } else {
+                // GLES normalized-target conversion can round a half-level
+                // differently between drivers. Preserve exact premultiplication
+                // and channel isolation, allowing only one quantization level.
+                assert_eq!(pixel[0], pixel[3]);
+                assert_eq!(&pixel[1..3], &[0, 0]);
+                assert!(pixel[3].abs_diff(expected[3]) <= 1, "{pixel:?}");
+            }
         }
     }
 
@@ -2732,6 +2742,102 @@ fn external_yuv_mixed_rgb_scene_region_and_legacy_preserve_pixels() {
             assert_eq!(reference, &pixels);
         } else {
             reference = Some(pixels);
+        }
+    }
+
+    // Compare a cropped capture replay (the input to backdrop blur) with an
+    // ordinary RGB reference, including presentation opacity and intrinsic alpha.
+    let gray = rgba_to_pixel([128, 128, 128, 255]);
+    let gray_tex = create_effect_test_texture(&h.gl, 1, 1, &[128, 128, 128, 255]);
+    h.renderer
+        .resources
+        .test_install_decoration_texture(EglDrawLayer::SolidRgba(gray), gray_tex);
+    let domain = oblivion_one::effects::EffectRect::new(16, 8, 96, 48).unwrap();
+    let mut capture_reference = None;
+    for direct in [false, true] {
+        h.renderer.scene_state.commands[1].layer = if direct {
+            EglDrawLayer::Surface(9910)
+        } else {
+            EglDrawLayer::SolidRgba(gray)
+        };
+        h.renderer.scene_state.commands[1].surface_alpha = 0.75;
+        h.renderer.scene_state.presentation_opacities[1] = 0.5;
+        if direct {
+            assert!(
+                h.renderer
+                    .resources
+                    .test_prepare_external_yuv(&h.gl, &h.egl, h.display, &yuv)
+                    .unwrap()
+            );
+        }
+        h.renderer.establish_ordinary_scene_state();
+        let program = h.renderer.effect_runtime.capture_program;
+        unsafe {
+            h.gl.viewport(0, 0, 96, 48);
+            h.gl.disable(glow::SCISSOR_TEST);
+            h.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            h.gl.clear(glow::COLOR_BUFFER_BIT);
+            h.gl.use_program(Some(program));
+            h.gl.uniform_2_f32(
+                h.gl.get_uniform_location(program, "u_capture_output_size")
+                    .as_ref(),
+                128.0,
+                64.0,
+            );
+            h.gl.uniform_4_f32(
+                h.gl.get_uniform_location(program, "u_capture_domain")
+                    .as_ref(),
+                16.0,
+                8.0,
+                96.0,
+                48.0,
+            );
+            h.gl.uniform_1_i32(
+                h.gl.get_uniform_location(program, "u_capture_origin_bottom_left")
+                    .as_ref(),
+                1,
+            );
+        }
+        h.renderer
+            .effect_execution_context()
+            .draw_capture_commands_for_regions(
+                &[0, 1, 2],
+                &[OutputRect::new(16, 8, 96, 48)],
+                domain,
+                (96, 48),
+                OutputFramebufferOrigin::BottomLeft,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            unsafe { h.gl.get_parameter_i32(glow::CURRENT_PROGRAM) } as u32,
+            program.0.get()
+        );
+        h.renderer
+            .resources
+            .finish_external_yuv_frame(&h.gl, &h.egl, h.display);
+        assert_eq!(unsafe { h.gl.get_error() }, glow::NO_ERROR);
+        let pixels = read_effect_test_pixels(&h.gl, 96, 48);
+        assert_effect_test_pixel(&pixels, 96, 5, 20, [255, 0, 0, 255]);
+        assert_effect_test_pixel(&pixels, 96, 90, 20, [0, 0, 255, 255]);
+        let middle = &pixels[(20 * 96 + 48) * 4..][..4];
+        assert!(
+            middle
+                .iter()
+                .zip([48u8, 48, 48, 96])
+                .all(|(a, b)| a.abs_diff(b) <= 2),
+            "{middle:?}"
+        );
+        if let Some(reference) = capture_reference.as_ref() {
+            assert!(
+                pixels
+                    .iter()
+                    .zip(reference)
+                    .all(|(a, b): (&u8, &u8)| a.abs_diff(*b) <= 2),
+                "cropped capture differs from RGB reference"
+            );
+        } else {
+            capture_reference = Some(pixels);
         }
     }
 

@@ -1615,6 +1615,34 @@ impl FramePipeline<'_> {
         _planned: &PlannedFrame,
         consumer_plan: &SurfaceConsumerPlan,
     ) -> RendererResult<()> {
+        // External YUV was qualified at native sample centers. Scaled replay
+        // targets may interpolate YUV before clamping, unlike RGB sampling.
+        // Keep both the optimized and exact fallback graph on the RGB path
+        // when any scene/surface capture has a different physical extent.
+        let native_capture_sampling = |plan: &FrameExecutionPlan| match plan {
+            FrameExecutionPlan::LegacyScene => true,
+            FrameExecutionPlan::EffectGraph(graph) => graph
+                .passes
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p.kind,
+                        oblivion_one::effects::RenderPassKind::SceneCapture
+                            | oblivion_one::effects::RenderPassKind::SurfaceCapture
+                    )
+                })
+                .all(|p| {
+                    p.output
+                        .and_then(|id| graph.textures.iter().find(|t| t.id == id))
+                        .is_some_and(|t| t.width == t.domain.width && t.height == t.domain.height)
+                }),
+        };
+        let allow_external = cfg!(feature = "vulkan-yuv")
+            && native_capture_sampling(_planned.execution_plan.as_ref())
+            && _planned
+                .exact_execution_plan
+                .as_deref()
+                .is_none_or(native_capture_sampling);
         let mut telemetry = ResourceTelemetry::new(&mut self.scene.frame_stats);
         self.resources.realize_surface_resources_for_consumers(
             self.gl,
@@ -1626,19 +1654,14 @@ impl FramePipeline<'_> {
                 client_cursor: request.client_cursor.map(|cursor| cursor.surface),
             },
             consumer_plan,
-            cfg!(feature = "vulkan-yuv")
+            allow_external
                 && !self.effects.capture_in_progress
                 && request.output_scale == 1.0
                 && request.window_preview.is_none()
-                && request.effects.instances.is_empty()
                 && request.lifecycle.samples.is_empty()
                 && request.lifecycle_surfaces.is_empty()
                 && request.lifecycle_marker_insertions.is_empty()
-                && !self.lifecycle.has_active_samples()
-                && matches!(
-                    _planned.execution_plan.as_ref(),
-                    FrameExecutionPlan::LegacyScene
-                ),
+                && !self.lifecycle.has_active_samples(),
             &request.surface_resource_sync_states,
             &mut telemetry,
         )

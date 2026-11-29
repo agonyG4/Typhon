@@ -761,27 +761,65 @@ impl EffectExecutionContext<'_> {
         draw: &crate::egl_renderer::resources::yuv_external::ExternalDraw,
         command: &SceneDrawSnapshot,
         opacity: f32,
+        capture: bool,
+        target: crate::egl_renderer::lifecycle::LifecycleRenderTargetSpace,
     ) {
+        use crate::egl_renderer::lifecycle::LifecycleRenderTargetSpace;
+        let program = if capture { draw.capture } else { draw.scene };
         unsafe {
-            self.gl.use_program(Some(draw.program));
+            self.gl.use_program(Some(program.program));
             self.gl.bind_texture(
                 crate::egl_renderer::resources::yuv_external::EXTERNAL_TARGET,
                 Some(draw.texture),
             );
+            self.gl.uniform_1_i32(program.sampler.as_ref(), 0);
             self.gl
-                .uniform_1_f32(draw.opacity.as_ref(), opacity * command.surface_alpha);
+                .uniform_1_f32(program.opacity.as_ref(), opacity * command.surface_alpha);
+            if capture {
+                let size = target.output_size();
+                let domain = match target {
+                    LifecycleRenderTargetSpace::Capture { capture_domain, .. } => capture_domain,
+                    LifecycleRenderTargetSpace::Output { .. } => {
+                        OutputRect::new(0, 0, size.0, size.1)
+                    }
+                };
+                self.gl.uniform_2_f32(
+                    program.capture[0].as_ref(),
+                    size.0.max(1) as f32,
+                    size.1.max(1) as f32,
+                );
+                self.gl.uniform_4_f32(
+                    program.capture[1].as_ref(),
+                    domain.x as f32,
+                    domain.y as f32,
+                    domain.width.max(1) as f32,
+                    domain.height.max(1) as f32,
+                );
+                self.gl.uniform_1_i32(
+                    program.capture[2].as_ref(),
+                    i32::from(matches!(
+                        target.framebuffer_origin(),
+                        OutputFramebufferOrigin::BottomLeft
+                    )),
+                );
+            }
         }
-        self.set_corner_mask_uniforms(&draw.corner, command.corner_mask);
-        self.set_shadow_uniforms(&draw.shadow, command.shadow_mask);
+        self.set_corner_mask_uniforms(&program.corner, command.corner_mask);
+        self.set_shadow_uniforms(&program.shadow, command.shadow_mask);
     }
+
     #[cfg(feature = "vulkan-yuv")]
-    fn unbind_external_yuv(&self) {
+    fn unbind_external_yuv(&self, capture: bool) {
         unsafe {
             self.gl.bind_texture(
                 crate::egl_renderer::resources::yuv_external::EXTERNAL_TARGET,
                 None,
             );
-            self.gl.use_program(Some(self.scene.program));
+            self.gl.use_program(Some(if capture {
+                self.runtime.capture_program
+            } else {
+                self.scene.program
+            }));
         }
     }
 
@@ -1114,19 +1152,19 @@ impl EffectExecutionContext<'_> {
 
             #[cfg(feature = "vulkan-yuv")]
             if let Some(draw) = external.as_ref() {
-                if capture {
-                    return Err(std::io::Error::other(
-                        "external YUV reached unsupported capture program",
-                    )
-                    .into());
-                }
-                let opacity = self
-                    .scene
-                    .presentation_opacities
-                    .get(planned.command_index)
-                    .copied()
-                    .unwrap_or(1.0);
-                self.bind_external_yuv(draw, &command, opacity);
+                let opacity = if capture
+                    && self.scene.capture_unattenuated_visual_group.is_some()
+                    && self.scene.capture_unattenuated_visual_group == command.visual_group
+                {
+                    1.0
+                } else {
+                    self.scene
+                        .presentation_opacities
+                        .get(planned.command_index)
+                        .copied()
+                        .unwrap_or(1.0)
+                };
+                self.bind_external_yuv(draw, &command, opacity, capture, target_space);
                 batch_state.invalidate();
                 texture_binds += 1;
             }
@@ -1161,17 +1199,19 @@ impl EffectExecutionContext<'_> {
                         );
                     }
                     if let Some(location) = opacity_location.as_ref() {
-                        let presentation_opacity = if self.scene.capture_unattenuated_visual_group
-                            == command.visual_group
-                        {
-                            1.0
-                        } else {
-                            self.scene
-                                .presentation_opacities
-                                .get(planned.command_index)
-                                .copied()
-                                .unwrap_or(1.0)
-                        };
+                        let presentation_opacity =
+                            if self.scene.capture_unattenuated_visual_group.is_some()
+                                && self.scene.capture_unattenuated_visual_group
+                                    == command.visual_group
+                            {
+                                1.0
+                            } else {
+                                self.scene
+                                    .presentation_opacities
+                                    .get(planned.command_index)
+                                    .copied()
+                                    .unwrap_or(1.0)
+                            };
                         let presentation_opacity = presentation_opacity * command.surface_alpha;
                         if SceneBatchGlState::changed(
                             &mut batch_state.opacity,
@@ -1221,7 +1261,9 @@ impl EffectExecutionContext<'_> {
                     && self.scene.wallpaper_color.is_some()
                     && self.draw_adjusted_wallpaper(
                         &command,
-                        if self.scene.capture_unattenuated_visual_group == command.visual_group {
+                        if self.scene.capture_unattenuated_visual_group.is_some()
+                            && self.scene.capture_unattenuated_visual_group == command.visual_group
+                        {
                             command.surface_alpha
                         } else {
                             self.scene
@@ -1252,7 +1294,7 @@ impl EffectExecutionContext<'_> {
             }
             #[cfg(feature = "vulkan-yuv")]
             if direct_yuv {
-                self.unbind_external_yuv();
+                self.unbind_external_yuv(capture);
                 batch_state.invalidate();
             }
             if let Some(command_span) = command_span {
@@ -1914,19 +1956,19 @@ impl EffectExecutionContext<'_> {
             }
             #[cfg(feature = "vulkan-yuv")]
             if let Some(draw) = external.as_ref() {
-                if capture {
-                    return Err(std::io::Error::other(
-                        "external YUV reached unsupported capture program",
-                    )
-                    .into());
-                }
-                let opacity = self
-                    .scene
-                    .presentation_opacities
-                    .get(command_index)
-                    .copied()
-                    .unwrap_or(1.0);
-                self.bind_external_yuv(draw, &command, opacity);
+                let opacity = if capture
+                    && self.scene.capture_unattenuated_visual_group.is_some()
+                    && self.scene.capture_unattenuated_visual_group == command.visual_group
+                {
+                    1.0
+                } else {
+                    self.scene
+                        .presentation_opacities
+                        .get(command_index)
+                        .copied()
+                        .unwrap_or(1.0)
+                };
+                self.bind_external_yuv(draw, &command, opacity, capture, target_space);
                 batch_state.invalidate();
                 texture_binds += 1;
             }
@@ -1961,19 +2003,21 @@ impl EffectExecutionContext<'_> {
                         );
                     }
                     if let Some(location) = opacity_location.as_ref() {
-                        let presentation_opacity = if self.scene.capture_unattenuated_visual_group
-                            == command.visual_group
-                        {
-                            1.0
-                        } else {
-                            if scene {
-                                self.scene.presentation_opacities.get(command_index)
+                        let presentation_opacity =
+                            if self.scene.capture_unattenuated_visual_group.is_some()
+                                && self.scene.capture_unattenuated_visual_group
+                                    == command.visual_group
+                            {
+                                1.0
                             } else {
-                                self.scene.cursor_presentation_opacities.get(command_index)
-                            }
-                            .copied()
-                            .unwrap_or(1.0)
-                        };
+                                if scene {
+                                    self.scene.presentation_opacities.get(command_index)
+                                } else {
+                                    self.scene.cursor_presentation_opacities.get(command_index)
+                                }
+                                .copied()
+                                .unwrap_or(1.0)
+                            };
                         let presentation_opacity = presentation_opacity * command.surface_alpha;
                         if SceneBatchGlState::changed(
                             &mut batch_state.opacity,
@@ -2002,7 +2046,9 @@ impl EffectExecutionContext<'_> {
                 && self.scene.wallpaper_color.is_some()
                 && self.draw_adjusted_wallpaper(
                     &command,
-                    if self.scene.capture_unattenuated_visual_group == command.visual_group {
+                    if self.scene.capture_unattenuated_visual_group.is_some()
+                        && self.scene.capture_unattenuated_visual_group == command.visual_group
+                    {
                         command.surface_alpha
                     } else {
                         self.scene
@@ -2029,7 +2075,7 @@ impl EffectExecutionContext<'_> {
             }
             #[cfg(feature = "vulkan-yuv")]
             if direct_yuv {
-                self.unbind_external_yuv();
+                self.unbind_external_yuv(capture);
                 batch_state.invalidate();
             }
             commands_executed += 1;

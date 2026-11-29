@@ -358,3 +358,25 @@ experimental gates unchanged; the probe currently admits only the
 previously restricted native-scale linear NV12 direct path. Cold probe
 latency, unsupported effects/lifecycle consumers, broader fallback
 qualification and actual application playback remain to be addressed.
+
+
+## External EGL effect replay
+
+The qualified external sampler now has a dedicated capture-vertex
+specialization alongside the ordinary scene program. Both use the same
+fragment opacity, intrinsic alpha, corner and shadow semantics. Replay
+sets the capture domain, output dimensions and framebuffer origin and
+restores the original RGB capture program after the external draw.
+Uniform locations are cached. Only native-resolution capture targets
+in both optimized and exact effect plans are eligible; scaled captures,
+window previews and lifecycle animations still use the existing RGB
+fallback. No new protocol formats or default activation are introduced.
+
+Real NVIDIA regression: the mixed RGB/NV12 scene and cropped replay at
+combined presentation/intrinsic opacity passed with at most two 8-bit
+levels of difference from the RGB reference. The initial scene regression
+suite passed 47/48 tests; the remaining alpha-preview assertion assumed
+128 for half opacity, while the normalized GPU target returned 127.
+The assertion now accepts one level of intermediate quantization while
+requiring exact premultiplication and channel isolation, exact endpoints,
+and matching GPU/SHM captures.

@@ -344,13 +344,51 @@ struct Entry {
     last_used: u64,
     active_source: Option<DmabufBufferHandle>,
 }
-pub(in crate::egl_renderer) struct ExternalDraw {
+#[derive(Clone, Copy)]
+pub(in crate::egl_renderer) struct ExternalProgram {
     pub(in crate::egl_renderer) program: GlProgram,
-    pub(in crate::egl_renderer) texture: glow::Texture,
+    pub(in crate::egl_renderer) sampler: Option<glow::UniformLocation>,
     pub(in crate::egl_renderer) opacity: Option<glow::UniformLocation>,
     pub(in crate::egl_renderer) corner:
         (Option<glow::UniformLocation>, Option<glow::UniformLocation>),
     pub(in crate::egl_renderer) shadow: [Option<glow::UniformLocation>; 3],
+    pub(in crate::egl_renderer) capture: [Option<glow::UniformLocation>; 3],
+}
+impl ExternalProgram {
+    fn new(gl: &glow::Context, capture: bool) -> RendererResult<Self> {
+        let program = super::super::program::create_external_texture_program(gl, capture)?;
+        let loc = |name| unsafe { gl.get_uniform_location(program, name) };
+        Ok(Self {
+            program,
+            sampler: loc("u_texture"),
+            opacity: loc("u_opacity"),
+            corner: (loc("u_corner_rect"), loc("u_corner_radius")),
+            shadow: [
+                loc("u_shadow_box"),
+                loc("u_shadow_window"),
+                loc("u_shadow_params"),
+            ],
+            capture: [
+                loc("u_capture_output_size"),
+                loc("u_capture_domain"),
+                loc("u_capture_origin_bottom_left"),
+            ],
+        })
+    }
+    fn destroy(self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_program(self.program);
+        }
+        crate::gpu_residency::record_gpu_resource_retirement(
+            crate::gpu_residency::GpuResourceClass::ShaderProgram,
+            None,
+        );
+    }
+}
+pub(in crate::egl_renderer) struct ExternalDraw {
+    pub(in crate::egl_renderer) texture: glow::Texture,
+    pub(in crate::egl_renderer) scene: ExternalProgram,
+    pub(in crate::egl_renderer) capture: ExternalProgram,
 }
 pub(super) struct ExternalYuvStore {
     entries: HashMap<ImportKey, Entry>,
@@ -359,10 +397,8 @@ pub(super) struct ExternalYuvStore {
     qualifications: HashMap<QualificationKey, bool>,
     probe_device: Option<ProbeDevice>,
     probe_job: Option<ProbeJob>,
-    program: GlProgram,
-    opacity: Option<glow::UniformLocation>,
-    corner: (Option<glow::UniformLocation>, Option<glow::UniformLocation>),
-    shadow: [Option<glow::UniformLocation>; 3],
+    scene_program: ExternalProgram,
+    capture_program: ExternalProgram,
     fences: NativeFenceFunctions,
 }
 impl ExternalYuvStore {
@@ -378,8 +414,14 @@ impl ExternalYuvStore {
             return Err(std::io::Error::other("EGL driver not qualified for direct YUV").into());
         }
         let fences = NativeFenceFunctions::load(egl, display)?;
-        let program = super::super::program::create_external_texture_program(gl)?;
-        let loc = |n| unsafe { gl.get_uniform_location(program, n) };
+        let scene_program = ExternalProgram::new(gl, false)?;
+        let capture_program = match ExternalProgram::new(gl, true) {
+            Ok(program) => program,
+            Err(error) => {
+                scene_program.destroy(gl);
+                return Err(error);
+            }
+        };
         Ok(Self {
             entries: HashMap::new(),
             active: HashMap::new(),
@@ -387,14 +429,8 @@ impl ExternalYuvStore {
             qualifications: HashMap::new(),
             probe_device: ProbeDevice::discover(gl, egl, display),
             probe_job: None,
-            program,
-            opacity: loc("u_opacity"),
-            corner: (loc("u_corner_rect"), loc("u_corner_radius")),
-            shadow: [
-                loc("u_shadow_box"),
-                loc("u_shadow_window"),
-                loc("u_shadow_params"),
-            ],
+            scene_program,
+            capture_program,
             fences,
         })
     }
@@ -541,11 +577,9 @@ impl ExternalYuvStore {
         let e = self.entries.get(self.active.get(&id)?)?;
         e.active_source.as_ref()?;
         Some(ExternalDraw {
-            program: self.program,
             texture: e.image.texture,
-            opacity: self.opacity,
-            corner: self.corner,
-            shadow: self.shadow,
+            scene: self.scene_program,
+            capture: self.capture_program,
         })
     }
     pub(super) fn finish_frame(
@@ -583,13 +617,8 @@ impl ExternalYuvStore {
         for (_, e) in self.entries.drain() {
             destroy_image_resource(gl, egl, display, e.image);
         }
-        unsafe {
-            gl.delete_program(self.program);
-        }
-        crate::gpu_residency::record_gpu_resource_retirement(
-            crate::gpu_residency::GpuResourceClass::ShaderProgram,
-            None,
-        );
+        self.scene_program.destroy(gl);
+        self.capture_program.destroy(gl);
     }
 }
 
