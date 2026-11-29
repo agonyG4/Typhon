@@ -3844,7 +3844,10 @@ impl NativeRuntime {
                     if let Some(owner) = explicit.swapchain()?.ready_identity()
                         && matches!(owner.reservation, crate::native_output::presentation::transaction::FramePresentationReservation::DeferredVrr(_))
                     {
-                        let rejection = if variable_physical_violation.is_some() {
+                        let rejection = if variable_physical_violation.is_some()
+                            || !super::super::presentation_ready::vrr_overlap_predecessor_qualified(
+                                explicit.swapchain()?, vrr_cadence)
+                        {
                             Some("physical_timing_violation")
                         } else {
                             super::super::presentation_ready::vrr_overlap_rejection(

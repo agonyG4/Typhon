@@ -151,8 +151,10 @@ frame batch and transaction identity. The worker and synchronous submission
 paths reject unbound reservations.
 
 The experimental runtime path is opt-in with
-`OBLIVION_ONE_VRR_RENDER_AHEAD=on` and requires `OBLIVION_ONE_RENDER_WORKER=off`
-(synchronous render; KMS worker still enabled). It is disabled by default.
+`OBLIVION_ONE_VRR_RENDER_AHEAD=on`. Both synchronous rendering and the Atomic
+Render Worker can prepare an overlapping successor; KMS worker transport
+remains required. It is disabled by default. The Render Worker combination
+has not yet completed hardware qualification.
 A new owner commit with stable near-ceiling cadence can obtain preparation
 capacity of two, while ordinary adaptive buffering credit remains one.
 The scheduler never allows a second queued primary for the variable owner.
@@ -172,7 +174,19 @@ The bound variable reservation retains its overlap origin and is revalidated
 again immediately before worker admission. An invalid successor is abandoned
 through the existing safe READY retirement and fence recovery path.
 Demand evidence survives queued repaint admission until a synchronous render
-completes. Overlap trains on exact compositor-side commit receipt timestamps;
+completes or an asynchronous render is dispatched. Consume the dispatched
+owner receipt before returning to the reactor, not the newer owner receipt
+which might arrive while the worker is executing. If worker completion
+precedes the exact predecessor flip, its successor remains READY-unbound
+until pageflip settlement. If the predecessor flips first, worker settlement
+binds only after handing the physical frame to the READY pacing owner and
+checking the qualified predecessor anchor, generation, exact opportunity,
+current policy and ownership. A failed binding safely abandons the frame
+and recovers or arms the existing fence-backed suspended owner. The normal
+pre-submit revalidation still applies; no new KMS credit or fixed target
+is created. Worker VRR preparation does not increment fixed O1 unbound-ready
+counters. The late completion path emits bound_after_worker_completion or
+abandoned_after_worker_completion. Overlap trains on exact compositor-side commit receipt timestamps;
 if a delayed publication cannot be matched to its receipt, the estimator
 resets rather than using scene observation time. Secondary hold and cursor
 prediction retain their independent cadence. KMS worker events already reenter

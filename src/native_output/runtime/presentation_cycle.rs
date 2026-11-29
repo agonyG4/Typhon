@@ -958,8 +958,9 @@ impl NativeRuntime {
             && kms_commit_worker
                 .as_ref()
                 .is_some_and(|worker| worker.admission_available());
-        // VRR overlap is preparation capacity, not extra KMS credit. The
-        // first experimental path deliberately excludes the async render worker.
+        // VRR overlap is preparation capacity, not extra KMS credit.
+        // A worker may prepare a successor only with an idle render lane;
+        // the exact predecessor must still bind it before KMS admission.
         let vrr_overlap_intent = (|| {
             use oblivion_one::native::vrr_window::{
                 VrrOverlapAdmission, VrrOverlapCostInput, VrrOverlapIntent, VrrOverlapPredecessor,
@@ -973,7 +974,10 @@ impl NativeRuntime {
                 || !confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
                 || !worker_mode
                 || !worker_queue_available
-                || scanout.render_worker_active()
+                || scanout.render_worker_busy()
+                || pending_render_worker_identity.is_some()
+                || pending_render_worker_context.is_some()
+                || pending_render_worker_outer.is_some()
                 || pending_render_worker_completion.is_some()
                 || *render_worker_admission_stopped
                 || !session.permits_output()
@@ -2826,6 +2830,12 @@ impl NativeRuntime {
                                 *pending_render_worker_identity = Some(identity);
                                 *pending_render_worker_context = Some(context);
                                 *pending_render_worker_outer = Some(outer);
+                                // Consume the receipt of the scene dispatched,
+                                // not whichever owner commit is live when the
+                                // worker eventually returns.
+                                if vrr_overlap_enabled() {
+                                    vrr_cadence.secondary_hold_mut().note_owner_rendered();
+                                }
                                 *queued_redraw_requested = false;
                                 {
                                     super::busy_loop::note_cycle_exit(line!());

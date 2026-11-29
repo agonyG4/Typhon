@@ -3323,6 +3323,20 @@ mod tests {
 
     #[test]
     fn deferred_vrr_binding_preserves_exact_ready_owner_and_blocks_early_kms() {
+        exercise_deferred_vrr_binding(false, false);
+    }
+
+    #[test]
+    fn deferred_vrr_worker_finishes_after_predecessor_and_binds_same_owner() {
+        exercise_deferred_vrr_binding(true, true);
+    }
+
+    #[test]
+    fn deferred_vrr_worker_finishes_before_predecessor_and_waits_unbound() {
+        exercise_deferred_vrr_binding(false, true);
+    }
+
+    fn exercise_deferred_vrr_binding(predecessor_first: bool, worker: bool) {
         use crate::native_output::presentation::ledger::{
             OutputTransactionLedger, OutputTransactionStateKind,
         };
@@ -3434,7 +3448,28 @@ mod tests {
         );
         b.reservation = deferred;
         b.presentation_timing = KmsPresentationTiming::variable(1_004_000_000);
-        b.rendered_at = now(1_004_000_000);
+        let mut pacing = crate::native_output::pacing::NativeFramePacing::from_env();
+        pacing.enable_for_test();
+        pacing.queue_visual(1_003_000_000, b.render_generation);
+        pacing
+            .note_render_started(NativeOutputPacingMode::ReactiveDouble, false)
+            .unwrap();
+        if worker {
+            pacing.mark_render_worker_dispatched().unwrap();
+        }
+        let actual = now(1_007_000_000);
+        if predecessor_first {
+            let physical = clock.prepare_variable_presented(actual).unwrap();
+            complete_physical_predecessor(&mut swap, token, physical.claim());
+            clock.commit_presented(physical);
+            swap.validate_invariants().unwrap();
+        }
+        let completed_at = if predecessor_first {
+            now(1_008_000_000)
+        } else {
+            now(1_004_000_000)
+        };
+        b.rendered_at = completed_at;
         swap.finish_render_owned(b).unwrap();
         let before = swap.ready_identity().unwrap();
         let mut ledger = OutputTransactionLedger::new_for_output(before.output_id);
@@ -3476,40 +3511,65 @@ mod tests {
                 .is_err()
         );
         ledger
-            .mark_ready_unbound(before.transaction_id, now(1_004_000_000))
-            .unwrap();
-        let mut pacing = crate::native_output::pacing::NativeFramePacing::from_env();
-        pacing.enable_for_test();
-        pacing.queue_visual(1_003_000_000, before.render_generation);
-        pacing
-            .note_render_started(NativeOutputPacingMode::ReactiveDouble, false)
+            .mark_ready_unbound(before.transaction_id, completed_at)
             .unwrap();
         pacing.bind_physical_output_frame(before).unwrap();
-        pacing.note_ready_frame(1_004_000_000, true);
+        if worker {
+            pacing
+                .finish_render_worker_with_ready_frame(completed_at.get(), true)
+                .unwrap();
+        } else {
+            pacing.note_ready_frame(completed_at.get(), true);
+        }
         let mut scheduler = oblivion_one::native::scheduler::NativeFrameScheduler::new(165, 0);
-        scheduler.note_ready_frame(None);
+        if worker {
+            scheduler.note_untimed_ready_frame();
+        } else {
+            scheduler.note_ready_frame(None);
+        }
         assert!(
             swap.take_ready_for_worker(PageFlipToken::new(31).unwrap(), now(1_004_000_000))
                 .is_err()
         );
+        if !predecessor_first {
+            assert!(
+                !swap
+                    .bind_ready_deferred_vrr(
+                        &mut ledger,
+                        &mut pacing,
+                        &scheduler,
+                        1,
+                        &clock,
+                        completed_at,
+                        true,
+                    )
+                    .unwrap()
+            );
+            let physical = clock.prepare_variable_presented(actual).unwrap();
+            complete_physical_predecessor(&mut swap, token, physical.claim());
+            clock.commit_presented(physical);
+        }
+        let binding_at = actual.max(completed_at);
+        // An intervening cursor/physical opportunity cannot be silently
+        // turned into a different successor, even for a late worker result.
+        let mut overtaken_clock = clock;
+        let later = now(1_014_000_000);
+        let intervening = overtaken_clock.prepare_variable_presented(later).unwrap();
+        overtaken_clock.commit_presented(intervening);
         assert!(
-            !swap
-                .bind_ready_deferred_vrr(
-                    &mut ledger,
-                    &mut pacing,
-                    &scheduler,
-                    1,
-                    &clock,
-                    now(1_004_000_000),
-                    true
-                )
-                .unwrap()
+            swap.bind_ready_deferred_vrr(
+                &mut ledger,
+                &mut pacing,
+                &scheduler,
+                1,
+                &overtaken_clock,
+                later,
+                true,
+            )
+            .is_err()
         );
-        let actual = now(1_007_000_000);
-        let physical = clock.prepare_variable_presented(actual).unwrap();
-        let claim = physical.claim();
-        complete_physical_predecessor(&mut swap, token, claim);
-        clock.commit_presented(physical);
+        assert_eq!(swap.ready_identity(), Some(before));
+        assert!(pacing.validate_physical_ready_owner(before));
         assert!(
             swap.bind_ready_deferred_vrr(
                 &mut ledger,
@@ -3517,7 +3577,7 @@ mod tests {
                 &scheduler,
                 1,
                 &clock,
-                actual,
+                binding_at,
                 false
             )
             .is_err()
@@ -3532,7 +3592,7 @@ mod tests {
                 &scheduler_without_ready,
                 1,
                 &clock,
-                actual,
+                binding_at,
                 true
             )
             .is_err()
@@ -3554,7 +3614,7 @@ mod tests {
                 &scheduler,
                 1,
                 &clock,
-                actual,
+                binding_at,
                 true
             )
             .unwrap()
@@ -3596,7 +3656,7 @@ mod tests {
         assert_eq!(swap.ready_submit_window(), None);
         swap.validate_invariants().unwrap();
         assert!(
-            swap.take_ready_for_worker(PageFlipToken::new(31).unwrap(), actual)
+            swap.take_ready_for_worker(PageFlipToken::new(31).unwrap(), binding_at)
                 .is_ok()
         );
     }

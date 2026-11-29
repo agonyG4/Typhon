@@ -383,13 +383,19 @@ impl NativeRuntime {
         if pending.cancelled || !pending.pending.is_current(&self.server) {
             return Ok(());
         }
-        if !self.server.screen_capture_output_is_current(pending.pending.output_id()) {
+        if !self
+            .server
+            .screen_capture_output_is_current(pending.pending.output_id())
+        {
             pending.pending.fail("output_gone");
             return Ok(());
         }
         if let Some(target) = pending.pending.window_preview_target()
             && (!self.server.window_capture_is_allowed()
-                || self.server.control_window_snapshot(target.window_id).is_none())
+                || self
+                    .server
+                    .control_window_snapshot(target.window_id)
+                    .is_none())
         {
             pending.pending.fail("window_gone");
             return Ok(());
@@ -401,7 +407,10 @@ impl NativeRuntime {
             }
             Ok(ScreenCapturePayload::Rgba(payload))
                 if pending.pending.dmabuf_target().is_none()
-                    && payload.len() == pending.dimensions.payload_len => payload,
+                    && payload.len() == pending.dimensions.payload_len =>
+            {
+                payload
+            }
             Ok(_) => {
                 pending.pending.fail("render_failed");
                 return Ok(());
@@ -605,6 +614,10 @@ impl NativeRuntime {
                 let frame_id = settled.frame_id;
                 let protocol_batch_id = settled.protocol_batch_id;
                 let waits_for_target = settled.waits_for_target;
+                let deferred_vrr = self.head.scanout.explicit_output_swapchain()
+                    .and_then(|swapchain| swapchain.ready_identity())
+                    .is_some_and(|owner| matches!(owner.reservation,
+                        crate::native_output::presentation::transaction::FramePresentationReservation::DeferredVrr(_)));
                 if let Some(failure) = settled.deferred_o1_binding_failure {
                     if !outer.render_ahead || !waits_for_target {
                         return Err(io::Error::other(
@@ -670,9 +683,12 @@ impl NativeRuntime {
                         &mut self.head.frame_scheduler,
                         settled.ready_at_ns,
                         waits_for_target,
-                        outer.render_ahead,
+                        outer.render_ahead && !deferred_vrr,
                     )
                     .map_err(io::Error::other)?;
+                    if deferred_vrr {
+                        self.bind_completed_worker_vrr_successor()?;
+                    }
                 }
                 self.head.frame_pacing.log(
                     "render_complete",
@@ -704,6 +720,124 @@ impl NativeRuntime {
         self.event_loop.request_continuation(
             oblivion_one::native::event_loop::NativeContinuationReason::FrameScheduler,
         )?;
+        Ok(())
+    }
+
+    /// Worker completion can race the exact predecessor's pageflip in either
+    /// order. If it is still submitted, the pageflip path owns binding. If
+    /// the flip already settled, bind only after the READY handoff, using
+    /// the same ledger/swapchain/pacing preflight as synchronous preparation.
+    fn bind_completed_worker_vrr_successor(&mut self) -> NativeResult<()> {
+        use crate::native_output::presentation::transaction::FramePresentationReservation;
+        let crate::native_output::scanout::NativeScanoutBackend::AtomicEglGbm(explicit) =
+            &mut *self.head.scanout
+        else {
+            return Err(
+                io::Error::other("deferred VRR worker completion without Atomic scanout").into(),
+            );
+        };
+        let swapchain = explicit.swapchain()?;
+        let owner = swapchain.ready_identity().ok_or_else(|| {
+            io::Error::other("deferred VRR worker completion missing READY owner")
+        })?;
+        let FramePresentationReservation::DeferredVrr(intent) = owner.reservation else {
+            return Err(io::Error::other("worker VRR completion lost unbound intent").into());
+        };
+        let expected = intent.predecessor();
+        if swapchain.pending_identity().is_some_and(|pending| {
+            pending.frame.transaction_id.get() == expected.transaction.get()
+                && pending.token == expected.token
+                && pending
+                    .frame
+                    .reservation
+                    .variable()
+                    .is_some_and(|v| v.opportunity().id() == expected.opportunity)
+                && pending.frame.output_id == expected.output
+                && pending.frame.pool_generation == expected.output_generation
+        }) {
+            return Ok(());
+        }
+        let rejection = if !self.session.permits_output()
+            || self.head.render_worker_admission_stopped
+            || self.head.triple_buffer_policy == AdaptiveTripleBufferPolicy::Off
+            || self.head.kms_commit_worker_transport
+                != crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker
+            || self
+                .head
+                .kms_commit_worker
+                .as_ref()
+                .is_none_or(|worker| worker.fatal_reason().is_some())
+        {
+            Some("transport_or_buffer_policy_changed")
+        } else if swapchain.pending_identity().is_some()
+            || swapchain.worker_queued_identity().is_some()
+        {
+            Some("predecessor_changed")
+        } else if !super::presentation_ready::vrr_overlap_predecessor_qualified(
+            swapchain,
+            &self.head.vrr_cadence,
+        ) {
+            Some("physical_timing_violation")
+        } else {
+            super::presentation_ready::vrr_overlap_rejection(
+                explicit,
+                &self.head.output_transactions,
+                owner,
+                &self.server,
+                self.head.confirmed_kms_presentation,
+                self.head.output_epoch.get(),
+                self.vrr_policy,
+                self.head.vrr_cadence.desktop_cadence_unstable(),
+            )
+        };
+        let now = MonotonicTimestampNs::new(monotonic_now_ns()?);
+        let bound = explicit.swapchain_mut()?.bind_ready_deferred_vrr(
+            &mut self.head.output_transactions,
+            &mut self.head.frame_pacing,
+            &self.head.frame_scheduler,
+            self.head.output_epoch.get(),
+            &self.head.presentation_deadline,
+            now,
+            rejection.is_none(),
+        );
+        match bound {
+            Ok(true) => {
+                self.head.vrr_cadence.note_composited_reservation(Ok(()));
+                self.perf.log("native.vrr_render_ahead", || {
+                    vec![
+                        NativePerfField::str("action", "bound_after_worker_completion"),
+                        NativePerfField::u64("transaction_id", owner.transaction_id.get()),
+                    ]
+                });
+            }
+            failure => {
+                self.perf.log("native.vrr_render_ahead", || {
+                    vec![
+                        NativePerfField::str("action", "abandoned_after_worker_completion"),
+                        NativePerfField::str("reason", rejection.unwrap_or("binding_failed")),
+                        NativePerfField::str("binding_result", format!("{failure:?}")),
+                        NativePerfField::u64("transaction_id", owner.transaction_id.get()),
+                    ]
+                });
+                super::cycle::abandon_overtaken_ready(
+                    explicit,
+                    owner,
+                    self.head.output_epoch,
+                    &mut self.head.scene_history,
+                    &mut self.head.frame_pacing,
+                    &mut self.head.frame_scheduler,
+                    &mut self.server,
+                    &mut self.head.output_transactions,
+                    now,
+                )?;
+                super::cycle::recover_or_arm_suspended_output_ownership(
+                    explicit,
+                    &mut self.event_loop,
+                    &mut self.head.output_render_fence_token,
+                )?;
+                self.queued_redraw_requested = true;
+            }
+        }
         Ok(())
     }
 

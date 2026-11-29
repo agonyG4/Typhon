@@ -204,6 +204,16 @@ pub(super) fn ensure_async_render_fence_ready(
     Ok(false)
 }
 
+/// A receipt-time recovery claim is not sufficient evidence to bind overlap.
+pub(super) fn vrr_overlap_predecessor_qualified(
+    swapchain: &crate::native_output::scanout::AtomicOutputSwapchain,
+    recorder: &super::vrr_cadence::VrrCadenceRecorder,
+) -> bool {
+    swapchain
+        .last_presented_primary_claim()
+        .is_some_and(|claim| recorder.has_recorded_physical_anchor(claim.presentation_time.get()))
+}
+
 /// Shared last-mile policy for overlap binding and admission. Ordinary
 /// reactive VRR reservations retain their existing submission semantics.
 pub(super) fn vrr_overlap_rejection(
