@@ -251,9 +251,6 @@ pub(crate) struct SocketObservation {
 }
 
 impl SocketObservation {
-    pub(crate) fn ready(&self) -> bool {
-        self.frame_ready(false)
-    }
     pub(crate) fn frame_ready(&self, pointer_active: bool) -> bool {
         let mut p = libc::pollfd {
             fd: self.fd.as_raw_fd(),
@@ -1412,7 +1409,7 @@ mod tests {
         let publication = SocketPublication::new(socket.into());
         publication.pointer.store(0, Ordering::Release);
         publication.publish(true, None);
-        assert!(publication.observation().ready());
+        assert!(publication.observation().frame_ready(false));
         assert!(!publication.observation().frame_ready(true));
         assert!(publication.pointer_pending(PointerSample::default));
     }
