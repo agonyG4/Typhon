@@ -1751,6 +1751,97 @@ mod tests {
     }
 
     #[test]
+    fn vrr_cursor_piggyback_wait_is_bounded_and_does_not_slide_with_motion() {
+        const REFRESH_NS: u64 = 1_000_000_000 / 165;
+        let anchor = MonotonicTimestampNs::new(3_000_000_000);
+        let mut planner = PresentationDeadlinePlanner::new(Duration::from_nanos(REFRESH_NS));
+        planner.note_presented(anchor);
+        let timing = CursorTimingDomain::new(
+            KmsModeTiming::from_mode(&drm_mode_modeinfo::default(), REFRESH_NS),
+            7,
+        );
+        let opportunity =
+            plan_cursor_service_opportunity(&planner, &timing, anchor, None, 500_000).unwrap();
+        let deadline = opportunity.service_deadline_ns;
+        let expected = deadline + 1_000_000;
+        let until = expected + 500_000;
+        let mut arbitration = NativeCursorOutputArbitration::default();
+        arbitration.request_hardware_for_opportunity(1, anchor.get(), opportunity);
+        arbitration.update_vrr_piggyback_hold(deadline, true, Some(expected), false);
+        assert_eq!(arbitration.wake_deadline_ns(deadline), Some(until));
+        assert_eq!(arbitration.deadline_ns(), Some(deadline));
+        assert!(!arbitration.due(deadline));
+        assert!(arbitration.due(until));
+        let idle = NativeCursorPrimaryState {
+            independent_kms_admission: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            cursor_output_disposition_for_primary_state(
+                &mut arbitration,
+                NativeCursorSchedulingPolicy::Auto,
+                deadline,
+                idle,
+                true
+            ),
+            NativeCursorOutputDisposition::DeferForPrimary
+        );
+        arbitration.request_hardware_for_opportunity(2, deadline + 100_000, opportunity);
+        arbitration.update_vrr_piggyback_hold(
+            deadline + 100_000,
+            true,
+            Some(expected + 250_000),
+            true,
+        );
+        assert_eq!(arbitration.wake_deadline_ns(deadline), Some(until));
+        assert_eq!(arbitration.desired_epoch(), 2);
+        assert_eq!(
+            cursor_output_disposition_for_primary_state(
+                &mut arbitration,
+                NativeCursorSchedulingPolicy::Auto,
+                until,
+                idle,
+                true
+            ),
+            NativeCursorOutputDisposition::SubmitPlaneDelta
+        );
+        arbitration.consume(2);
+        assert!(!arbitration.pending());
+        assert_eq!(arbitration.wake_deadline_ns(deadline), None);
+    }
+
+    #[test]
+    fn vrr_cursor_piggyback_cancels_when_ineligible_or_prediction_is_missing() {
+        const REFRESH_NS: u64 = 1_000_000_000 / 165;
+        let anchor = MonotonicTimestampNs::new(3_000_000_000);
+        let mut planner = PresentationDeadlinePlanner::new(Duration::from_nanos(REFRESH_NS));
+        planner.note_presented(anchor);
+        let timing = CursorTimingDomain::new(
+            KmsModeTiming::from_mode(&drm_mode_modeinfo::default(), REFRESH_NS),
+            7,
+        );
+        let opportunity =
+            plan_cursor_service_opportunity(&planner, &timing, anchor, None, 500_000).unwrap();
+        let deadline = opportunity.service_deadline_ns;
+        for (eligible, expected) in [
+            (false, Some(deadline + 1_000_000)),
+            (true, None),
+            (true, Some(deadline + 20_000_000)),
+        ] {
+            let mut arbitration = NativeCursorOutputArbitration::default();
+            arbitration.request_hardware_for_opportunity(1, anchor.get(), opportunity);
+            arbitration.update_vrr_piggyback_hold(deadline, eligible, expected, false);
+            assert_eq!(arbitration.wake_deadline_ns(deadline), None);
+        }
+        let mut arbitration = NativeCursorOutputArbitration::default();
+        arbitration.request_hardware_for_opportunity(1, anchor.get(), opportunity);
+        arbitration.update_vrr_piggyback_hold(deadline, true, Some(deadline + 1_000_000), false);
+        assert!(arbitration.wake_deadline_ns(deadline).is_some());
+        arbitration.update_vrr_piggyback_hold(deadline + 100_000, true, None, false);
+        assert_eq!(arbitration.wake_deadline_ns(deadline + 100_000), None);
+    }
+
+    #[test]
     fn vrr_cursor_opportunity_leaves_the_fixed_grid_only_when_unordered() {
         const REFRESH_NS: u64 = 1_000_000_000 / 165;
         let anchor = MonotonicTimestampNs::new(3_000_000_000);

@@ -2696,6 +2696,7 @@ impl NativeRuntime {
         let frame_submitted = false;
         let mut pageflip_presentation: Option<FramePresentation> = None;
         if let Some(pageflip) = pageflip_event {
+            let cursor_before_pageflip = presented_planes.cursor;
             *last_refresh_sequence = u64::from(pageflip.sequence);
             if let Some(tracker) = direct_fallback_tracker.as_mut() {
                 tracker.observe_refresh(*last_refresh_sequence);
@@ -4539,6 +4540,13 @@ impl NativeRuntime {
                     submitted_worker_ownership
                         .retain(|ownership| ownership.job.token != pageflip_token);
                 }
+            }
+            if matches!(completion, PageFlipCompletionResult::Completed { .. }) && !cursor_commit {
+                vrr_cadence.note_primary_cursor_piggyback(
+                    confirmed_kms_presentation.mode,
+                    cursor_before_pageflip,
+                    presented_planes.cursor,
+                );
             }
         }
         if let Some(start_ns) = slow_post_wake_after_pageflip_start_ns {

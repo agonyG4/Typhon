@@ -1095,6 +1095,34 @@ impl NativeRuntime {
             || direct_candidate_changed
             || atomic_commit_blocks_cursor
             || scanout.ready_frame_queued();
+        // Prefer an imminent fullscreen owner frame for position-only
+        // cursor updates, but keep visibility/image changes on normal service.
+        let vrr_cursor_eligible = cursor_state_changed
+            && *cursor_scheduling_policy == super::frame::NativeCursorSchedulingPolicy::Auto
+            && confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
+            && adaptive_sync_candidate
+            && fullscreen_metrics.cadence_owner_active
+            && !pending_interactive_visual_work
+            && cursor_hardware_usable
+            && !client_cursor_software_work
+            && vrr_cursor_piggyback_enabled()
+            && atomic_cursor
+                .as_ref()
+                .zip(effective_cursor.as_ref())
+                .is_some_and(|(cursor, desired)| cursor_position_only(cursor.current(), desired));
+        let expected_owner_ns = if vrr_cursor_eligible {
+            vrr_cadence
+                .secondary_hold()
+                .next_stable_owner_commit_ns(scheduler_now.get())
+        } else {
+            None
+        };
+        cursor_output_arbitration.update_vrr_piggyback_hold(
+            scheduler_now.get(),
+            vrr_cursor_eligible,
+            expected_owner_ns,
+            primary_visual_work_pending || direct_candidate_changed,
+        );
         let cursor_disposition = if cursor_state_changed {
             let queued_kind = atomic_commit_arbiter.worker_queued_kind();
             let submitted_kind = atomic_commit_arbiter.kernel_submitted_kind();
@@ -3066,6 +3094,27 @@ impl NativeRuntime {
     }
 }
 
+pub(super) fn vrr_cursor_piggyback_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OBLIVION_ONE_VRR_CURSOR_PIGGYBACK").map_or(true, |value| value != "off")
+    })
+}
+
+pub(super) fn cursor_position_only(
+    current: &AtomicCursorVisualState,
+    desired: &AtomicCursorVisualState,
+) -> bool {
+    current.visible
+        && desired.visible
+        && (current.x != desired.x || current.y != desired.y)
+        && AtomicCursorVisualState {
+            x: desired.x,
+            y: desired.y,
+            ..*current
+        } == *desired
+}
+
 fn phase1_reactive_pacing_candidate(adaptive_sync_candidate: bool, async_candidate: bool) -> bool {
     adaptive_sync_candidate || async_candidate
 }
@@ -3081,6 +3130,39 @@ fn phase1_desired_primary_credit(reactive_candidate: bool, requested_credit: u8)
 #[cfg(test)]
 mod phase1_presentation_pacing_tests {
     use super::*;
+
+    #[test]
+    fn vrr_cursor_coalescing_only_delays_position_changes() {
+        let current = AtomicCursorVisualState {
+            visible: true,
+            framebuffer_id: Some(1),
+            ..AtomicCursorVisualState::hidden(32, 32)
+        };
+        let moved = AtomicCursorVisualState { x: 42, ..current };
+        assert!(cursor_position_only(&current, &moved));
+        assert!(!cursor_position_only(&current, &current));
+        assert!(!cursor_position_only(
+            &current,
+            &AtomicCursorVisualState {
+                visible: false,
+                ..moved
+            }
+        ));
+        assert!(!cursor_position_only(
+            &current,
+            &AtomicCursorVisualState {
+                image_generation: 2,
+                ..moved
+            }
+        ));
+        assert!(!cursor_position_only(
+            &current,
+            &AtomicCursorVisualState {
+                hotspot_x: 2,
+                ..moved
+            }
+        ));
+    }
 
     #[test]
     fn every_non_vsync_candidate_disables_render_ahead_in_phase_one() {

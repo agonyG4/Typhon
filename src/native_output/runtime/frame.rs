@@ -1774,6 +1774,8 @@ pub(crate) struct NativeCursorOutputArbitration {
     deadline_ns: Option<u64>,
     planning_retry_ns: Option<u64>,
     retry_not_before_ns: Option<u64>,
+    // Optional bounded VRR coalescing, independent of physical KMS authority.
+    vrr_piggyback_until_ns: Option<u64>,
     service_opportunity: Option<CursorServiceOpportunity>,
     desired_epoch: u64,
     primary_response_window_open: bool,
@@ -1971,6 +1973,7 @@ impl NativeCursorOutputArbitration {
             .deadline_ns
             .into_iter()
             .chain(self.retry_not_before_ns)
+            .chain(self.vrr_piggyback_until_ns)
             .max()?;
         (deadline_ns > now_ns).then_some(deadline_ns)
     }
@@ -1991,6 +1994,59 @@ impl NativeCursorOutputArbitration {
                 && self
                     .synchronous_physical_admission_wake_deadline_ns(now_ns)
                     .is_some())
+    }
+
+    /// Delay an independent plane delta only when a primary is imminent.
+    /// The original freshness deadline never slides with subsequent motion.
+    pub(crate) fn update_vrr_piggyback_hold(
+        &mut self,
+        now_ns: u64,
+        eligible: bool,
+        expected_owner_ns: Option<u64>,
+        primary_work_pending: bool,
+    ) {
+        const MAX_EXTRA_NS: u64 = 2_000_000;
+        const MAX_AGE_NS: u64 = 8_000_000;
+        const OWNER_SLACK_NS: u64 = 500_000;
+        if !eligible
+            || !self.hardware_cursor_pending
+            || self.software_overlay_pending
+            || self.planning_retry_ns.is_some()
+            || self.service_opportunity.is_none()
+        {
+            self.vrr_piggyback_until_ns = None;
+            return;
+        }
+        let (Some(since), Some(deadline)) = (self.pending_since_ns, self.deadline_ns) else {
+            self.vrr_piggyback_until_ns = None;
+            return;
+        };
+        let cap = deadline
+            .saturating_add(MAX_EXTRA_NS)
+            .min(since.saturating_add(MAX_AGE_NS));
+        if now_ns >= cap {
+            self.vrr_piggyback_until_ns = None;
+            return;
+        }
+        // Once armed, preserve the bound when the expected primary arrives.
+        // No new hold is opened for a newer coalesced cursor epoch.
+        if let Some(until) = self.vrr_piggyback_until_ns {
+            if now_ns < until && !primary_work_pending && expected_owner_ns.is_none() {
+                // Prediction was invalidated. Release immediately, and do not
+                // start a second hold for this pending response window.
+                self.vrr_piggyback_until_ns = Some(now_ns);
+            }
+            return;
+        }
+        self.vrr_piggyback_until_ns = expected_owner_ns
+            .filter(|expected| *expected >= now_ns)
+            .map(|expected| expected.saturating_add(OWNER_SLACK_NS))
+            .filter(|until| *until > deadline && *until <= cap);
+    }
+
+    fn vrr_piggyback_held(&self, now_ns: u64) -> bool {
+        self.vrr_piggyback_until_ns
+            .is_some_and(|until| now_ns < until)
     }
 
     pub(crate) const fn desired_epoch(&self) -> u64 {
@@ -2032,6 +2088,7 @@ impl NativeCursorOutputArbitration {
         // remains an independent gate.
         self.deadline_ns.is_some_and(|deadline| now_ns >= deadline)
             && self.retry_not_before_ns.is_none_or(|retry| now_ns >= retry)
+            && !self.vrr_piggyback_held(now_ns)
     }
 
     pub(crate) fn set_software_overlay_pending(&mut self, pending: bool) {
@@ -2187,6 +2244,7 @@ impl NativeCursorOutputArbitration {
         // in a new physical KMS target without moving this deadline.
         self.service_opportunity = None;
         self.retry_not_before_ns = None;
+        self.vrr_piggyback_until_ns = None;
         self.planning_retry_ns = Some(next_deadline_ns.max(now_ns.saturating_add(1)));
     }
 
@@ -2201,6 +2259,7 @@ impl NativeCursorOutputArbitration {
         self.deadline_ns = None;
         self.planning_retry_ns = None;
         self.retry_not_before_ns = None;
+        self.vrr_piggyback_until_ns = None;
         self.service_opportunity = None;
         self.desired_epoch = 0;
         self.primary_response_window_open = false;
@@ -2363,6 +2422,11 @@ pub(crate) fn cursor_output_disposition_for_primary_state(
         // never authority to submit a cursor plane transaction without a
         // real KMS service opportunity.
         NativeCursorOutputDisposition::Noop
+    } else if policy == NativeCursorSchedulingPolicy::Auto
+        && hardware_usable
+        && arbitration.vrr_piggyback_held(now_ns)
+    {
+        NativeCursorOutputDisposition::DeferForPrimary
     } else if !arbitration.due(now_ns) {
         if arbitration.primary_response_window_open {
             NativeCursorOutputDisposition::DeferForPrimary

@@ -309,6 +309,39 @@ impl NativeRuntime {
         let desired = cursor.desired().clone();
         let hardware_usable =
             !desired.visible || desired.framebuffer_id.is_some() || cursor.current().visible;
+        // This early cursor service must obey the same bounded VRR hold as
+        // the ordinary presentation path, before it can reserve the worker.
+        let vrr_eligible = self
+            .head
+            .confirmed_kms_presentation
+            .vrr_request_confirmed_for(self.head.output_epoch.get())
+            && self.head.kms_backend.atomic_vrr_capable()
+            && !matches!(self.vrr_policy, VrrPolicy::Off)
+            && !matches!(&*self.head.scanout, NativeScanoutBackend::AtomicEglGbm(explicit)
+                if explicit.vrr_generation_rejected(self.head.output_epoch.get()))
+            && !self.server.has_pending_interactive_visual_work()
+            && super::presentation_cycle::vrr_cursor_piggyback_enabled()
+            && super::presentation_cycle::cursor_position_only(cursor.current(), &desired);
+        let owner = if vrr_eligible {
+            self.server.fullscreen_cadence_owner_content()
+        } else {
+            None
+        };
+        let expected_owner_ns = if owner.is_some() {
+            let cadence = self.head.vrr_cadence.secondary_hold_mut();
+            cadence.observe_owner(now_ns, owner);
+            cadence.next_stable_owner_commit_ns(now_ns)
+        } else {
+            None
+        };
+        self.head
+            .cursor_output_arbitration
+            .update_vrr_piggyback_hold(
+                now_ns,
+                owner.is_some(),
+                expected_owner_ns,
+                primary_state.primary_scene_work_pending,
+            );
         let disposition = super::frame::cursor_output_disposition_for_primary_state(
             &mut self.head.cursor_output_arbitration,
             NativeCursorSchedulingPolicy::Auto,

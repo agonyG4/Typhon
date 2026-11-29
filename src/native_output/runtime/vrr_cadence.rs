@@ -428,6 +428,23 @@ impl VrrCadenceRecorder {
         &mut self.secondary_hold
     }
 
+    /// Count physical primary presentations that carried a changed hardware cursor.
+    pub(crate) fn note_primary_cursor_piggyback(
+        &mut self,
+        mode: OutputPresentationMode,
+        previous: crate::native_output::presentation::plane::PresentedCursorState,
+        current: crate::native_output::presentation::plane::PresentedCursorState,
+    ) {
+        use crate::native_output::presentation::plane::PresentedCursorDelivery;
+        if mode.uses_vrr()
+            && current.visible
+            && current.delivery == PresentedCursorDelivery::Hardware
+            && current != previous
+        {
+            self.counters.vrr_cursor_piggybacks += 1;
+        }
+    }
+
     /// Records when the cursor change carried by a submitted cursor-only
     /// plane delta first became pending.
     pub(crate) fn note_cursor_plane_delta_submitted(&mut self, pending_since_ns: Option<u64>) {

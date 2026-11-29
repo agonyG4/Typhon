@@ -176,6 +176,21 @@ impl SecondaryFrameHold {
     pub(crate) fn owner_interval_ns(&self) -> u64 {
         self.owner_interval_estimate_ns().unwrap_or(0)
     }
+
+    /// Predict the next owner commit only for a reasonably stable cadence.
+    /// Never extrapolate over a missed frame or paused owner.
+    pub(crate) fn next_stable_owner_commit_ns(&self, now_ns: u64) -> Option<u64> {
+        let interval = self.owner_interval_estimate_ns()?;
+        let tolerance = (interval / 5).max(500_000);
+        if self.intervals[..self.interval_count]
+            .iter()
+            .any(|sample| sample.abs_diff(interval) > tolerance)
+        {
+            return None;
+        }
+        let next = self.last_owner_change_ns?.saturating_add(interval);
+        (next >= now_ns).then_some(next)
+    }
 }
 
 #[cfg(test)]
@@ -196,6 +211,21 @@ mod tests {
             now += FRAME_60;
         }
         now - FRAME_60
+    }
+
+    #[test]
+    fn stable_owner_prediction_expires_and_rejects_jitter() {
+        let mut hold = SecondaryFrameHold::default();
+        let last = owner_at_60(&mut hold, 1_000 * MS, 8);
+        assert_eq!(
+            hold.next_stable_owner_commit_ns(last + MS),
+            Some(last + FRAME_60)
+        );
+        assert_eq!(hold.next_stable_owner_commit_ns(last + FRAME_60 + 1), None);
+        hold.observe_owner(last + 30 * MS, Some((7, 9)));
+        assert_eq!(hold.next_stable_owner_commit_ns(last + 30 * MS), None);
+        hold.observe_owner(last + 31 * MS, None);
+        assert_eq!(hold.next_stable_owner_commit_ns(last + 31 * MS), None);
     }
 
     #[test]
