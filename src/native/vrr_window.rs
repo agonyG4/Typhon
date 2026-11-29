@@ -64,6 +64,81 @@ impl VrrWindowPlanner {
     }
 }
 
+/// A soft admission estimate only. It never authorizes a KMS submission,
+/// reserves a physical opportunity, or arms a wake. Missing or stale
+/// evidence falls back to the ordinary reactive path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VrrOverlapCostInput {
+    pub now_ns: u64,
+    pub anchor_ns: u64,
+    pub shortest_interval_ns: u64,
+    pub observed_upper_interval_ns: u64,
+    pub preferred_present_ns: u64,
+    pub render_p90_ns: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VrrOverlapCostDecision {
+    pub remaining_ns: u64,
+    pub max_lead_ns: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VrrOverlapCostRejection {
+    InvalidEvidence,
+    PreparationTooCheap,
+    PredecessorAlreadyEligible,
+    TooEarly,
+}
+
+/// Avoid trading a pre-render wait for a long READY wait. Only overlap when
+/// measured preparation is material and the predecessor is close enough to
+/// its expected physical completion. All margins are deliberately provisional.
+pub fn qualify_overlap_cost(
+    input: VrrOverlapCostInput,
+) -> Result<VrrOverlapCostDecision, VrrOverlapCostRejection> {
+    use VrrOverlapCostRejection::*;
+    const MIN_USEFUL_RENDER_NS: u64 = 250_000;
+    const PREDICTION_MARGIN_NS: u64 = 250_000;
+    let period = input.shortest_interval_ns;
+    if period == 0
+        || input.now_ns < input.anchor_ns
+        || input.observed_upper_interval_ns < period
+        || input.observed_upper_interval_ns > period.saturating_add(period / 10)
+    {
+        return Err(InvalidEvidence);
+    }
+    if input.render_p90_ns < MIN_USEFUL_RENDER_NS {
+        return Err(PreparationTooCheap);
+    }
+    let earliest = input.anchor_ns.checked_add(period).ok_or(InvalidEvidence)?;
+    let upper = input
+        .anchor_ns
+        .checked_add(input.observed_upper_interval_ns)
+        .and_then(|ns| ns.checked_add(PREDICTION_MARGIN_NS))
+        .ok_or(InvalidEvidence)?;
+    if input.preferred_present_ns > upper {
+        return Err(InvalidEvidence);
+    }
+    // If the physical lower bound has passed, a DRM event may already be
+    // queued. Service that event normally instead of speculating.
+    if input.now_ns >= earliest {
+        return Err(PredecessorAlreadyEligible);
+    }
+    let remaining_ns = upper - input.now_ns;
+    let max_lead_ns = input
+        .render_p90_ns
+        .saturating_add(PREDICTION_MARGIN_NS)
+        .min(period / 3);
+    if remaining_ns > max_lead_ns {
+        return Err(TooEarly);
+    }
+    Ok(VrrOverlapCostDecision {
+        remaining_ns,
+        max_lead_ns,
+    })
+}
+
 /// The exact submitted primary whose completion authorizes a prepared VRR
 /// successor. Output lifetime, clock generation and commit identity are
 /// deliberately independent: matching a logical sequence alone is insufficient.

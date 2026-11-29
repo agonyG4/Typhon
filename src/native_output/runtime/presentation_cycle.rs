@@ -960,7 +960,8 @@ impl NativeRuntime {
         // first experimental path deliberately excludes the async render worker.
         let vrr_overlap_intent = (|| {
             use oblivion_one::native::vrr_window::{
-                VrrOverlapAdmission, VrrOverlapIntent, VrrOverlapPredecessor,
+                VrrOverlapAdmission, VrrOverlapCostInput, VrrOverlapIntent, VrrOverlapPredecessor,
+                qualify_overlap_cost,
             };
             let owner_interval = vrr_overlap_owner_interval?;
             if desired_credit != 1
@@ -1015,6 +1016,69 @@ impl NativeRuntime {
                 return None;
             }
             let variable = pending.frame.reservation.variable()?;
+            // The predecessor's VRR window is phase-free. Its exact physical
+            // anchor plus recent near-ceiling evidence is used only to limit
+            // speculative preparation, never as a deadline or KMS permit.
+            let oblivion_one::native::presentation_timing::PresentationTiming::VrrWindow {
+                anchor,
+                preferred_present,
+                ..
+            } = variable.timing()
+            else {
+                return None;
+            };
+            let claim = swapchain.last_presented_primary_claim()?;
+            if claim.presentation_time != anchor
+                || claim.clock_generation != variable.opportunity().id().clock_generation()
+                || claim.sequence.checked_add(1) != Some(variable.opportunity().id().sequence())
+            {
+                return None;
+            }
+            let shortest_ns = output_refresh_rate.interval_ns();
+            let upper_interval = vrr_cadence.overlap_upper_interval_ns(anchor.get(), shortest_ns);
+            let admission_now = MonotonicTimestampNs::new(monotonic_now_ns().ok()?);
+            let cost = upper_interval.ok_or("unstable_physical_cadence").and_then(|upper|
+                qualify_overlap_cost(VrrOverlapCostInput {
+                    now_ns: admission_now.get(),
+                    anchor_ns: anchor.get(),
+                    shortest_interval_ns: shortest_ns,
+                    observed_upper_interval_ns: upper,
+                    preferred_present_ns: preferred_present.get(),
+                    render_p90_ns: prediction.p90_recent_render_ns,
+                }).map_err(|reason| match reason {
+                    oblivion_one::native::vrr_window::VrrOverlapCostRejection::InvalidEvidence => "invalid_timing_evidence",
+                    oblivion_one::native::vrr_window::VrrOverlapCostRejection::PreparationTooCheap => "preparation_too_cheap",
+                    oblivion_one::native::vrr_window::VrrOverlapCostRejection::PredecessorAlreadyEligible => "predecessor_already_eligible",
+                    oblivion_one::native::vrr_window::VrrOverlapCostRejection::TooEarly => "too_early",
+                }));
+            match cost {
+                Ok(decision) => perf.log("native.vrr_render_ahead", || {
+                    vec![
+                        NativePerfField::str("action", "cost_qualified"),
+                        NativePerfField::u64(
+                            "predecessor_transaction_id",
+                            pending.frame.transaction_id.get(),
+                        ),
+                        NativePerfField::u64("remaining_ns", decision.remaining_ns),
+                        NativePerfField::u64("max_lead_ns", decision.max_lead_ns),
+                        NativePerfField::u64("render_p90_ns", prediction.p90_recent_render_ns),
+                    ]
+                }),
+                Err(reason) => {
+                    perf.log("native.vrr_render_ahead", || {
+                        vec![
+                            NativePerfField::str("action", "cost_rejected"),
+                            NativePerfField::str("reason", reason),
+                            NativePerfField::u64(
+                                "predecessor_transaction_id",
+                                pending.frame.transaction_id.get(),
+                            ),
+                            NativePerfField::u64("render_p90_ns", prediction.p90_recent_render_ns),
+                        ]
+                    });
+                    return None;
+                }
+            }
             let predecessor = VrrOverlapPredecessor {
                 output: pending.frame.output_id,
                 output_generation: output_epoch.get(),
@@ -1024,7 +1088,7 @@ impl NativeRuntime {
             };
             VrrOverlapIntent::prepare(
                 predecessor,
-                scheduler_now,
+                admission_now,
                 refresh_interval,
                 vrr_cadence.longest_interval(),
                 VrrOverlapAdmission {

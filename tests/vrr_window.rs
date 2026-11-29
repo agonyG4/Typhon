@@ -526,3 +526,81 @@ mod vrr_overlap {
         }
     }
 }
+
+mod overlap_cost {
+    use oblivion_one::native::vrr_window::{
+        VrrOverlapCostInput, VrrOverlapCostRejection, qualify_overlap_cost,
+    };
+    const A: u64 = 1_000_000_000;
+    const P: u64 = 6_060_606;
+
+    fn input(elapsed: u64, cost: u64) -> VrrOverlapCostInput {
+        VrrOverlapCostInput {
+            now_ns: A + elapsed,
+            anchor_ns: A,
+            shortest_interval_ns: P,
+            observed_upper_interval_ns: P + 50_000,
+            preferred_present_ns: A + P,
+            render_p90_ns: cost,
+        }
+    }
+
+    #[test]
+    fn cheap_render_does_not_create_a_ready_queue() {
+        assert_eq!(
+            qualify_overlap_cost(input(P - 100_000, 100_000)),
+            Err(VrrOverlapCostRejection::PreparationTooCheap)
+        );
+    }
+
+    #[test]
+    fn rejects_the_measured_five_ms_early_render_pattern() {
+        assert_eq!(
+            qualify_overlap_cost(input(600_000, 600_000)),
+            Err(VrrOverlapCostRejection::TooEarly)
+        );
+    }
+
+    #[test]
+    fn material_preparation_near_completion_can_overlap() {
+        let decision = qualify_overlap_cost(input(P - 400_000, 700_000)).unwrap();
+        assert_eq!(decision.remaining_ns, 700_000);
+        assert_eq!(decision.max_lead_ns, 950_000);
+    }
+
+    #[test]
+    fn very_expensive_render_does_not_expand_speculation_beyond_one_third_period() {
+        assert_eq!(
+            qualify_overlap_cost(input(P - 3_000_000, 8_000_000)),
+            Err(VrrOverlapCostRejection::TooEarly)
+        );
+        let decision = qualify_overlap_cost(input(P - 500_000, 8_000_000)).unwrap();
+        assert_eq!(decision.max_lead_ns, P / 3);
+    }
+
+    #[test]
+    fn stale_physical_bound_and_unstable_cadence_fail_closed() {
+        assert_eq!(
+            qualify_overlap_cost(input(P, 700_000)),
+            Err(VrrOverlapCostRejection::PredecessorAlreadyEligible)
+        );
+        let mut x = input(P - 400_000, 700_000);
+        x.observed_upper_interval_ns = 2 * P;
+        assert_eq!(
+            qualify_overlap_cost(x),
+            Err(VrrOverlapCostRejection::InvalidEvidence)
+        );
+        x = input(P - 400_000, 700_000);
+        x.preferred_present_ns = A + 2 * P;
+        assert_eq!(
+            qualify_overlap_cost(x),
+            Err(VrrOverlapCostRejection::InvalidEvidence)
+        );
+        x = input(P - 400_000, 700_000);
+        x.now_ns = A - 1;
+        assert_eq!(
+            qualify_overlap_cost(x),
+            Err(VrrOverlapCostRejection::InvalidEvidence)
+        );
+    }
+}

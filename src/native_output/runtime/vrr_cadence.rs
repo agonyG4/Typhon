@@ -472,6 +472,10 @@ pub(crate) struct VrrCadenceRecorder {
     /// Latest physical presents, newest last; feeds late-anchor checks.
     recent_presents_ns: [Option<u64>; RECENT_PRESENTS],
     last_primary_present_ns: Option<u64>,
+    // Consecutive exact-mode bounded primary observations for speculative
+    // overlap, reset by mode/generation changes or intermediate cursor flips.
+    overlap_primary_streak: usize,
+    overlap_generation: Option<u64>,
     last_cursor_present_ns: Option<u64>,
     recent_physical_intervals: IntervalRing,
     recent_content_intervals: IntervalRing,
@@ -513,6 +517,8 @@ impl VrrCadenceRecorder {
             primary_long_gap: false,
             recent_presents_ns: [None; RECENT_PRESENTS],
             last_primary_present_ns: None,
+            overlap_primary_streak: 0,
+            overlap_generation: None,
             last_cursor_present_ns: None,
             recent_physical_intervals: IntervalRing::default(),
             recent_content_intervals: IntervalRing::default(),
@@ -548,6 +554,36 @@ impl VrrCadenceRecorder {
             .map(std::time::Duration::from_nanos)
     }
 
+    /// Conservative upper period from four consecutive near-ceiling primary
+    /// intervals. Require the exact bounded physical anchor and no intervening
+    /// cursor-only refresh. No inference from the diagnostic-only floor path.
+    pub(crate) fn overlap_upper_interval_ns(
+        &self,
+        anchor_ns: u64,
+        shortest_ns: u64,
+    ) -> Option<u64> {
+        const REQUIRED: usize = 4;
+        if shortest_ns == 0
+            || self.last_primary_present_ns != Some(anchor_ns)
+            || self.last_physical_present_ns != Some(anchor_ns)
+            || self.last_confirmed_vrr != Some(true)
+            || self.overlap_primary_streak <= REQUIRED
+            || self.recent_content_intervals.len < REQUIRED
+        {
+            return None;
+        }
+        let ring = &self.recent_content_intervals;
+        let mut upper = shortest_ns;
+        for offset in 1..=REQUIRED {
+            let sample = ring.values[(ring.next + RECENT_INTERVALS - offset) % RECENT_INTERVALS];
+            if sample.abs_diff(shortest_ns) > shortest_ns / 10 {
+                return None;
+            }
+            upper = upper.max(sample);
+        }
+        Some(upper)
+    }
+
     /// Latest recorded physical presentation strictly before `before_ns`.
     pub(crate) fn latest_present_before(&self, before_ns: u64) -> Option<u64> {
         self.recent_presents_ns
@@ -579,6 +615,8 @@ impl VrrCadenceRecorder {
         } else {
             self.reset_desktop_gate();
             self.reset_floor_evidence();
+            self.overlap_primary_streak = 0;
+            self.overlap_generation = None;
         }
         self.desktop_cadence_unstable()
     }
@@ -653,6 +691,27 @@ impl VrrCadenceRecorder {
             && self
                 .last_physical_present_ns
                 .is_none_or(|previous| now > previous);
+        // The overlap gate needs contiguous near-ceiling physical primary
+        // evidence, not just a recent history that may include fixed/async
+        // presentations, cursor flips, or unknown timestamp quality.
+        if valid_time
+            && observation.kind == VrrPresentKind::Primary
+            && observation.confirmed_mode == OutputPresentationMode::AdaptiveSync
+            && observation
+                .timestamp_uncertainty_ns
+                .is_some_and(|ns| ns <= 100_000)
+        {
+            self.overlap_primary_streak =
+                if self.overlap_generation == Some(observation.output_generation) {
+                    self.overlap_primary_streak.saturating_add(1).min(5)
+                } else {
+                    1
+                };
+            self.overlap_generation = Some(observation.output_generation);
+        } else {
+            self.overlap_primary_streak = 0;
+            self.overlap_generation = None;
+        }
         if valid_time {
             if let Some(previous) = self.last_physical_present_ns {
                 self.recent_physical_intervals.push(now - previous);
@@ -1061,6 +1120,87 @@ mod tests {
             primary_pending: false,
             cursor_pending: false,
         }
+    }
+
+    #[test]
+    fn overlap_physical_evidence_requires_contiguous_bounded_adaptive_primaries() {
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, None));
+        let period = 6_060_606;
+        let start = 1_000_000_000;
+        for i in 0..4 {
+            recorder.observe_scheduler_present(present(
+                VrrPresentKind::Primary,
+                start + i * period,
+                OutputPresentationMode::AdaptiveSync,
+            ));
+        }
+        assert_eq!(
+            recorder.overlap_upper_interval_ns(start + 3 * period, period),
+            None
+        );
+        let anchor = start + 4 * period + 40_000;
+        recorder.observe_scheduler_present(present(
+            VrrPresentKind::Primary,
+            anchor,
+            OutputPresentationMode::AdaptiveSync,
+        ));
+        assert_eq!(
+            recorder.overlap_upper_interval_ns(anchor, period),
+            Some(period + 40_000)
+        );
+        assert_eq!(recorder.overlap_upper_interval_ns(anchor - 1, period), None);
+        recorder.observe_scheduler_present(present(
+            VrrPresentKind::CursorOnly,
+            anchor + period,
+            OutputPresentationMode::AdaptiveSync,
+        ));
+        assert_eq!(recorder.overlap_upper_interval_ns(anchor, period), None);
+        for i in 2..7 {
+            recorder.observe_scheduler_present(present(
+                VrrPresentKind::Primary,
+                anchor + i * period,
+                OutputPresentationMode::AdaptiveSync,
+            ));
+        }
+        let next = anchor + 6 * period;
+        assert_eq!(
+            recorder.overlap_upper_interval_ns(next, period),
+            Some(period)
+        );
+        let mut uncertain = present(
+            VrrPresentKind::Primary,
+            next + period,
+            OutputPresentationMode::AdaptiveSync,
+        );
+        uncertain.timestamp_uncertainty_ns = Some(100_001);
+        recorder.observe_scheduler_present(uncertain);
+        assert_eq!(
+            recorder.overlap_upper_interval_ns(next + period, period),
+            None
+        );
+        for i in 2..7 {
+            recorder.observe_scheduler_present(present(
+                VrrPresentKind::Primary,
+                next + i * period,
+                OutputPresentationMode::AdaptiveSync,
+            ));
+        }
+        let newest = next + 6 * period;
+        assert_eq!(
+            recorder.overlap_upper_interval_ns(newest, period),
+            Some(period)
+        );
+        let mut changed = present(
+            VrrPresentKind::Primary,
+            newest + period,
+            OutputPresentationMode::AdaptiveSync,
+        );
+        changed.output_generation = 2;
+        recorder.observe_scheduler_present(changed);
+        assert_eq!(
+            recorder.overlap_upper_interval_ns(newest + period, period),
+            None
+        );
     }
 
     fn field<'a>(fields: &'a [NativePerfField], key: &str) -> &'a str {

@@ -156,6 +156,16 @@ The experimental runtime path is opt-in with
 A new owner commit with stable near-ceiling cadence can obtain preparation
 capacity of two, while ordinary adaptive buffering credit remains one.
 The scheduler never allows a second queued primary for the variable owner.
+Hardware qualification showed that unconditionally preparing early at 165 Hz
+could move roughly 5.8 ms of waiting from before rendering to READY residency,
+without lowering end-to-end latency. Admission now also requires four
+near-ceiling physical primary intervals and the exact predecessor anchor.
+The recent measured render p90 must be at least 250 us; predicted remaining
+time (upper observed interval plus 250 us margin) must fit within render p90
+plus 250 us, capped at one third of a mode period. Expired/unstable anchors
+fall back to reactive pacing. These provisional bounds authorize preparation
+only, never a physical target or timer. Trace cost_qualified/cost_rejected
+to verify the gate and compare with the original experiment.
 The pageflip path rechecks confirmed mode, policy, exact qualification and
 commit timing before atomically binding swapchain, ledger and pacing metadata.
 The bound variable reservation retains its overlap origin and is revalidated
