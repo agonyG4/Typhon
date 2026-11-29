@@ -27,10 +27,35 @@ static NEXT_DISPLAY: AtomicU64 = AtomicU64::new(1);
 // render path admitted until their owned GPU resources have been retired.
 static DISCOVERY_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static NATIVE_SESSIONS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_POINTER_SESSIONS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn has_active_pointer_sessions() -> bool {
+    ACTIVE_POINTER_SESSIONS.load(Ordering::Acquire) != 0
+}
+
+#[derive(Default)]
+struct PointerPresence(bool);
+impl PointerPresence {
+    fn set(&mut self, active: bool) {
+        if self.0 == active {
+            return;
+        }
+        self.0 = active;
+        if active {
+            ACTIVE_POINTER_SESSIONS.fetch_add(1, Ordering::Release);
+        } else {
+            ACTIVE_POINTER_SESSIONS.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+impl Drop for PointerPresence {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
 
 /// A pending one-shot PNG export of the animated wallpaper frame.
-static SNAPSHOT_REQUEST: std::sync::Mutex<Option<std::path::PathBuf>> =
-    std::sync::Mutex::new(None);
+static SNAPSHOT_REQUEST: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
 /// Asks the next native wallpaper pump with a frame to write it to `path`
 /// as PNG (written to a temporary name, then renamed). Returns whether a
@@ -41,7 +66,10 @@ pub(crate) fn request_snapshot(path: std::path::PathBuf) -> bool {
 }
 
 fn take_snapshot_request() -> Option<std::path::PathBuf> {
-    SNAPSHOT_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take()
+    SNAPSHOT_REQUEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
 }
 
 /// Reads the texture back on the render thread; encoding and the file
@@ -103,7 +131,9 @@ fn export_snapshot(
                 encoder.set_depth(png::BitDepth::Eight);
                 encoder.set_compression(png::Compression::Fast);
                 let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-                writer.write_image_data(&pixels).map_err(|e| e.to_string())?;
+                writer
+                    .write_image_data(&pixels)
+                    .map_err(|e| e.to_string())?;
                 writer.finish().map_err(|e| e.to_string())?;
                 std::fs::rename(&temporary, &path).map_err(|e| e.to_string())
             })();
@@ -190,10 +220,17 @@ fn visibility_map() -> &'static std::sync::Mutex<std::collections::HashMap<u64, 
 }
 
 pub(crate) fn publish_visibility(output: u64, visible: bool) {
-    visibility_map()
+    let mut visibility = visibility_map()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(output, visible);
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    visibility.insert(output, visible);
+    if let Some((_, publication)) = socket_publication(output) {
+        publication.visible.store(visible, Ordering::Release);
+        if !visible {
+            publication.visibility_epoch.fetch_add(1, Ordering::Release);
+            let _ = publication.take_events();
+        }
+    }
 }
 
 fn published_visibility(output: u64) -> Option<bool> {
@@ -215,9 +252,17 @@ pub(crate) struct SocketObservation {
 
 impl SocketObservation {
     pub(crate) fn ready(&self) -> bool {
+        self.frame_ready(false)
+    }
+    pub(crate) fn frame_ready(&self, pointer_active: bool) -> bool {
         let mut p = libc::pollfd {
             fd: self.fd.as_raw_fd(),
-            events: libc::POLLIN | if self.writable { libc::POLLOUT } else { 0 },
+            events: libc::POLLIN
+                | if self.writable && !pointer_active {
+                    libc::POLLOUT
+                } else {
+                    0
+                },
             revents: 0,
         };
         (unsafe { libc::poll(&mut p, 1, 0) }) > 0
@@ -273,6 +318,7 @@ impl PointerSample {
     }
 }
 const POINTER_INACTIVE: u64 = u64::MAX;
+const POINTER_UNSENT: u64 = u64::MAX - 1;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PointerEventKind {
@@ -287,7 +333,7 @@ pub(crate) struct PointerEvent {
 #[derive(Default)]
 struct PointerEvents {
     generation: u64,
-    events: smallvec::SmallVec<[PointerEvent; 8]>,
+    events: smallvec::SmallVec<[PointerEvent; 32]>,
     overflow: bool,
 }
 
@@ -322,6 +368,9 @@ pub(crate) struct SocketPublication {
     pointer_generation: AtomicU64,
     pointer_events: std::sync::Mutex<PointerEvents>,
     events_pending: std::sync::atomic::AtomicBool,
+    dispatch_pending: std::sync::atomic::AtomicBool,
+    visible: std::sync::atomic::AtomicBool,
+    visibility_epoch: AtomicU64,
 }
 impl SocketPublication {
     fn new(fd: OwnedFd) -> Self {
@@ -333,6 +382,9 @@ impl SocketPublication {
             pointer_generation: AtomicU64::new(0),
             pointer_events: Default::default(),
             events_pending: std::sync::atomic::AtomicBool::new(false),
+            dispatch_pending: std::sync::atomic::AtomicBool::new(false),
+            visible: std::sync::atomic::AtomicBool::new(true),
+            visibility_epoch: AtomicU64::new(0),
         }
     }
     fn publish(&self, writable: bool, deadline: Option<Instant>) {
@@ -354,21 +406,54 @@ impl SocketPublication {
             (ticks != 0).then(|| self.epoch + Duration::from_nanos(ticks - 1)),
         )
     }
+    pub(crate) fn begin_pointer_dispatch(self: &std::sync::Arc<Self>) -> Option<PointerDispatch> {
+        if !self.pointer_active() || !self.visible.load(Ordering::Acquire) {
+            return None;
+        }
+        self.dispatch_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(PointerDispatch(
+            self.clone(),
+            self.visibility_epoch.load(Ordering::Acquire),
+        ))
+    }
+    pub(crate) fn pointer_active(&self) -> bool {
+        self.visible.load(Ordering::Acquire)
+            && self.pointer.load(Ordering::Acquire) != POINTER_INACTIVE
+    }
     pub(crate) fn pointer_pending(&self, sample: impl FnOnce() -> PointerSample) -> bool {
         let sent = self.pointer.load(Ordering::Acquire);
+        if sent == POINTER_INACTIVE || !self.visible.load(Ordering::Acquire) {
+            return false;
+        }
         self.events_pending.load(Ordering::Acquire)
-            || (sent != POINTER_INACTIVE && sent != sample().0)
+            || sent != sample().0
+            || self.pointer_write_ready()
+    }
+    fn pointer_write_ready(&self) -> bool {
+        if self.interest.load(Ordering::Acquire) & 1 == 0 {
+            return false;
+        }
+        let mut poll = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        (unsafe { libc::poll(&mut poll, 1, 0) }) > 0 && poll.revents & libc::POLLOUT != 0
     }
     fn enqueue_event(&self, event: PointerEvent) {
         let generation = self.pointer_generation.load(Ordering::Acquire);
-        if generation == 0 {
+        if generation == 0 || !self.visible.load(Ordering::Acquire) {
             return;
         }
         let mut queue = self
             .pointer_events
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if self.pointer_generation.load(Ordering::Acquire) != generation {
+        if self.pointer_generation.load(Ordering::Acquire) != generation
+            || !self.visible.load(Ordering::Acquire)
+        {
             return;
         }
         if queue.generation != generation {
@@ -388,9 +473,9 @@ impl SocketPublication {
         }
         self.events_pending.store(true, Ordering::Release);
     }
-    fn take_events(&self) -> PointerEvents {
+    fn take_events(&self) -> Option<PointerEvents> {
         if !self.events_pending.load(Ordering::Acquire) {
-            return PointerEvents::default();
+            return None;
         }
         let mut queue = self
             .pointer_events
@@ -398,7 +483,7 @@ impl SocketPublication {
             .unwrap_or_else(|e| e.into_inner());
         let events = std::mem::take(&mut *queue);
         self.events_pending.store(false, Ordering::Release);
-        events
+        Some(events)
     }
     pub(crate) fn observation(&self) -> SocketObservation {
         let (writable, sample_not_before) = self.interest();
@@ -407,6 +492,21 @@ impl SocketPublication {
             writable,
             sample_not_before,
         }
+    }
+}
+
+/// A single optional input command may be queued alongside the ordinary
+/// render command. Dropping the permit (including on rejected sends) reopens it.
+pub(crate) struct PointerDispatch(std::sync::Arc<SocketPublication>, u64);
+impl Drop for PointerDispatch {
+    fn drop(&mut self) {
+        self.0.dispatch_pending.store(false, Ordering::Release);
+    }
+}
+impl PointerDispatch {
+    fn matches(&self, publication: &SocketPublication) -> bool {
+        std::ptr::eq(self.0.as_ref(), publication)
+            && self.1 == publication.visibility_epoch.load(Ordering::Acquire)
     }
 }
 
@@ -711,7 +811,7 @@ struct Session {
     output: Option<u64>,
     _presence: NativeSessionPresence,
     pointer: Option<(u64, PointerSample, (u32, u32))>,
-    pointer_sent_at: Option<Instant>,
+    pointer_presence: PointerPresence,
     held_buttons: [Option<PointerSample>; 8],
     pointer_generation: u64,
 }
@@ -764,7 +864,7 @@ impl Session {
             output,
             _presence: NativeSessionPresence::new(output.is_some()),
             pointer: None,
-            pointer_sent_at: None,
+            pointer_presence: PointerPresence::default(),
             held_buttons: [None; 8],
             pointer_generation: 0,
         })
@@ -795,6 +895,12 @@ impl Session {
                 self.native
                     .metrics(size, refresh_millihz)
                     .map_err(|e| e.to_string())?;
+                if size != self.metrics && self.pointer_presence.0 {
+                    self.pointer = None;
+                    if let Some(publication) = &self.observer {
+                        publication.pointer.store(POINTER_UNSENT, Ordering::Release);
+                    }
+                }
                 self.metrics = size;
                 self.refresh_millihz = refresh_millihz;
             }
@@ -851,12 +957,12 @@ impl Session {
                     .store(generation, Ordering::Release);
             }
         }
-        let events = self
-            .observer
-            .as_ref()
-            .map_or_else(PointerEvents::default, |p| p.take_events());
+        let events = self.observer.as_ref().and_then(|p| p.take_events());
         let mut changed = false;
-        if active && events.generation == generation {
+        if active
+            && let Some(events) = events
+            && events.generation == generation
+        {
             if events.overflow {
                 self.release_pointer_buttons()?;
                 changed = true;
@@ -884,72 +990,79 @@ impl Session {
         Ok(changed)
     }
 
-    fn forward_pointer(&mut self, sample: PointerSample) {
-        let active = self.native.ready() && self.state.generation != 0 && !self.state.hidden;
-        let event_changed = match self.forward_pointer_events(sample, active) {
-            Ok(changed) => changed,
-            Err(error) => {
-                self.state.failed = true;
-                eprintln!("wallpaper pointer event: {error}");
-                return;
-            }
-        };
-        if event_changed {
-            self.pointer = None;
-        }
-        let sample = if active {
-            sample
-        } else {
-            PointerSample::default()
-        };
-        let next = (self.state.generation, sample, self.metrics);
-        if !active && self.pointer.is_none() && !event_changed {
-            return;
-        }
-        if active && self.pointer == Some(next) {
-            return;
-        }
-        let now = Instant::now();
-        // Repaint traffic from unrelated clients must not raise the input rate
-        // above the wallpaper's own frame cadence. Leave/rebind bypass the cap.
-        if active
-            && sample.0 != 0
-            && self.pointer.is_some_and(|(generation, previous, size)| {
-                generation == next.0 && previous.0 != 0 && size == next.2
-            })
-            && self.pointer_sent_at.is_some_and(|at| {
-                now.duration_since(at) < Duration::from_nanos(frame_interval_ns())
-            })
+    fn sync_pointer_presence(&mut self, active: bool) {
+        if self.pointer_presence.0 == active
+            && (!active || self.pointer_generation == self.state.generation)
         {
             return;
         }
-        if self.native.ready() {
-            let (x, y, modifiers) = sample.pixels(self.metrics);
-            let timestamp = pointer_timestamp();
-            match self.native.pointer_motion(x, y, timestamp, modifiers) {
-                Ok(()) => {
-                    self.pointer = Some(next);
-                    self.pointer_sent_at = Some(now);
+        // The generation is published only after the old state is retired.
+        if self.pointer_presence.0 {
+            let same_pool = self.pointer_generation == self.state.generation;
+            if same_pool {
+                let result = self.forward_pointer(PointerSample::default(), false);
+                if let Err(error) = result {
+                    self.fail_pointer(error);
                 }
-                Err(error) => {
-                    self.state.failed = true;
-                    eprintln!("wallpaper pointer: {error}");
+            } else {
+                self.held_buttons = [None; 8];
+                if let Some(p) = &self.observer {
+                    let _ = p.take_events();
                 }
             }
         }
-        if !active {
-            self.pointer = None;
-            self.pointer_sent_at = None;
-        }
-        if let Some(publication) = &self.observer {
-            publication.pointer.store(
-                if active { sample.0 } else { POINTER_INACTIVE },
+        self.pointer = None;
+        self.pointer_generation = if active { self.state.generation } else { 0 };
+        self.pointer_presence.set(active);
+        if let Some(p) = &self.observer {
+            p.pointer_generation
+                .store(self.pointer_generation, Ordering::Release);
+            p.pointer.store(
+                if active {
+                    POINTER_UNSENT
+                } else {
+                    POINTER_INACTIVE
+                },
                 Ordering::Release,
             );
         }
-        if self.native.ready() && !self.state.failed {
-            self.publish_socket();
+    }
+
+    fn fail_pointer(&mut self, error: io::Error) {
+        self.state.failed = true;
+        self.pointer_presence.set(false);
+        if let Some(p) = &self.observer {
+            p.pointer_generation.store(0, Ordering::Release);
+            p.pointer.store(POINTER_INACTIVE, Ordering::Release);
         }
+        // Wake the normal connection recovery path even without a frame.
+        unsafe {
+            libc::shutdown(self.native.fd(), libc::SHUT_RDWR);
+        }
+        eprintln!("wallpaper pointer: {error}");
+    }
+
+    fn forward_pointer(&mut self, sample: PointerSample, active: bool) -> io::Result<()> {
+        let changed = self.forward_pointer_events(sample, active)?;
+        if changed {
+            self.pointer = None;
+        }
+        let next = (self.state.generation, sample, self.metrics);
+        if self.native.ready() && (changed || self.pointer != Some(next)) {
+            let (x, y, modifiers) = sample.pixels(self.metrics);
+            self.native
+                .pointer_motion(x, y, pointer_timestamp(), modifiers)?;
+            self.pointer = Some(next);
+            if let Some(p) = &self.observer {
+                p.pointer.store(
+                    if active { sample.0 } else { POINTER_INACTIVE },
+                    Ordering::Release,
+                );
+            }
+        }
+        self.native.flush_pointer()?;
+        self.publish_socket();
+        Ok(())
     }
 
     fn wants_writable(&self) -> bool {
@@ -976,10 +1089,26 @@ impl Session {
             let publication =
                 std::sync::Arc::new(SocketPublication::new(unsafe { OwnedFd::from_raw_fd(dup) }));
             publication.publish(self.wants_writable(), self.gate.next);
+
             publication
                 .pointer_generation
                 .store(self.pointer_generation, Ordering::Release);
+            if self.pointer_presence.0 {
+                publication.pointer.store(POINTER_UNSENT, Ordering::Release);
+            }
             {
+                // Lock order matches publish_visibility; no stale visible
+                // state can escape registration racing a lock/VT transition.
+                let visibility = visibility_map()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                publication.visible.store(
+                    visibility
+                        .get(&output)
+                        .copied()
+                        .unwrap_or(!self.state.hidden),
+                    Ordering::Release,
+                );
                 let mut map = socket_map()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1009,6 +1138,9 @@ impl Session {
             },
         );
         if let Some(fd) = self.observer.take() {
+            fd.visible.store(false, Ordering::Release);
+            fd.pointer_generation.store(0, Ordering::Release);
+            fd.pointer.store(POINTER_INACTIVE, Ordering::Release);
             // A reactor duplicate must not extend a disconnected session.
             unsafe {
                 libc::shutdown(fd.fd.as_raw_fd(), libc::SHUT_RDWR);
@@ -1041,7 +1173,6 @@ pub(super) struct NativeWallpaper {
     refresh_millihz: u32,
     visibility_check_at: Option<Instant>,
     hidden_drain_until: Option<Instant>,
-    pointer: PointerSample,
 }
 impl NativeWallpaper {
     pub(super) fn new() -> Self {
@@ -1054,18 +1185,10 @@ impl NativeWallpaper {
             refresh_millihz: 60_000,
             visibility_check_at: None,
             hidden_drain_until: None,
-            pointer: PointerSample::default(),
         }
     }
 
-    pub(super) fn set_output(
-        &mut self,
-        output: u64,
-        visible: bool,
-        refresh_millihz: u32,
-        pointer: PointerSample,
-    ) {
-        self.pointer = pointer;
+    pub(super) fn set_output(&mut self, output: u64, visible: bool, refresh_millihz: u32) {
         self.output = Some(output);
         self.visible = visible;
         self.refresh_millihz = refresh_millihz;
@@ -1131,7 +1254,15 @@ impl NativeWallpaper {
         }
         let mut changed = session.pump(egl, display, gl, size, self.refresh_millihz);
         if !session.state.failed {
-            session.forward_pointer(self.pointer);
+            let active = session.native.ready()
+                && session.state.generation != 0
+                && !session.state.hidden
+                && session
+                    .observer
+                    .as_ref()
+                    .is_some_and(|p| p.visible.load(Ordering::Acquire))
+                && self.output.is_some();
+            session.sync_pointer_presence(active);
         }
         // Unbind without a replacement is a stop, not a valid animated frame.
         if session.state.generation == 0
@@ -1162,6 +1293,37 @@ impl NativeWallpaper {
             return changed || had_texture;
         }
         changed
+    }
+
+    /// Called on the existing render owner, without activating EGL or sampling a frame.
+    pub(super) fn service_pointer(
+        &mut self,
+        output: u64,
+        sample: PointerSample,
+        dispatch: PointerDispatch,
+    ) {
+        if self.output != Some(output) {
+            return;
+        }
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if !session.pointer_presence.0 || session.state.failed {
+            return;
+        }
+        let Some(publication) = session.observer.as_ref() else {
+            return;
+        };
+        if !dispatch.matches(publication) {
+            return;
+        }
+        if !publication.visible.load(Ordering::Acquire) {
+            session.sync_pointer_presence(false);
+            return;
+        }
+        if let Err(error) = session.forward_pointer(sample, true) {
+            session.fail_pointer(error);
+        }
     }
 
     pub(super) fn visibility_deadline(&self) -> Option<Instant> {
@@ -1245,6 +1407,35 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     #[test]
+    fn writable_only_socket_is_control_work_not_a_frame() {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let publication = SocketPublication::new(socket.into());
+        publication.pointer.store(0, Ordering::Release);
+        publication.publish(true, None);
+        assert!(publication.observation().ready());
+        assert!(!publication.observation().frame_ready(true));
+        assert!(publication.pointer_pending(PointerSample::default));
+    }
+
+    #[test]
+    fn inactive_pointer_never_samples_and_dispatch_has_one_permit() {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let publication = std::sync::Arc::new(SocketPublication::new(socket.into()));
+        assert!(!publication.pointer_pending(|| panic!("inactive sampled")));
+        assert!(publication.begin_pointer_dispatch().is_none());
+        publication.pointer.store(POINTER_UNSENT, Ordering::Release);
+        let dispatch = publication.begin_pointer_dispatch().unwrap();
+        assert!(publication.begin_pointer_dispatch().is_none());
+        assert!(dispatch.matches(&publication));
+        publication.visibility_epoch.fetch_add(1, Ordering::Release);
+        assert!(!dispatch.matches(&publication));
+        drop(dispatch);
+        assert!(publication.begin_pointer_dispatch().is_some());
+        publication.visible.store(false, Ordering::Release);
+        assert!(publication.begin_pointer_dispatch().is_none());
+    }
+
+    #[test]
     fn desktop_pointer_event_queue_is_bounded_and_generation_scoped() {
         let (socket, _peer) = UnixStream::pair().unwrap();
         let publication = SocketPublication::new(socket.into());
@@ -1258,23 +1449,25 @@ mod tests {
         publication.enqueue_event(event);
         assert!(!publication.pointer_pending(|| event.sample));
         publication.pointer_generation.store(7, Ordering::Release);
+        publication.pointer.store(event.sample.0, Ordering::Release);
         publication.enqueue_event(event);
         assert!(publication.pointer_pending(|| event.sample));
-        let queued = publication.take_events();
+        let queued = publication.take_events().unwrap();
         assert_eq!(queued.generation, 7);
         assert_eq!(queued.events.len(), 1);
+        assert!(!queued.events.spilled());
         assert!(!queued.overflow);
         assert!(!publication.pointer_pending(|| event.sample));
         for _ in 0..40 {
             publication.enqueue_event(event);
         }
-        let queued = publication.take_events();
+        let queued = publication.take_events().unwrap();
         assert!(queued.overflow);
         assert!(queued.events.is_empty());
         publication.enqueue_event(event);
         publication.pointer_generation.store(8, Ordering::Release);
         publication.enqueue_event(event);
-        let queued = publication.take_events();
+        let queued = publication.take_events().unwrap();
         assert_eq!(queued.generation, 8);
         assert_eq!(queued.events.len(), 1);
     }

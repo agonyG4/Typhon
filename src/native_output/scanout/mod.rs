@@ -995,6 +995,24 @@ impl NativeScanoutBackend {
         }
     }
 
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(crate) fn service_wallpaper_pointer(
+        &mut self,
+        output: u64,
+        sample: crate::egl_renderer::wallpaper::PointerSample,
+        dispatch: crate::egl_renderer::wallpaper::PointerDispatch,
+    ) -> bool {
+        match self {
+            Self::AtomicEglGbm(scanout) => {
+                scanout.service_wallpaper_pointer(output, sample, dispatch)
+            }
+            Self::NativeEglGbm(scanout) => {
+                scanout.service_wallpaper_pointer(output, sample, dispatch)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn next_effect_scratch_maintenance_deadline(&self) -> Option<std::time::Instant> {
         match self {
             Self::AtomicEglGbm(scanout) => scanout.next_effect_scratch_maintenance_deadline(),

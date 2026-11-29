@@ -134,8 +134,7 @@ impl NativeConsumer {
         timestamp_us: u64,
         modifiers: u32,
     ) -> io::Result<()> {
-        self.client.pointer_motion(x, y, timestamp_us, modifiers)?;
-        self.client.flush()
+        self.client.pointer_motion(x, y, timestamp_us, modifiers)
     }
     pub(super) fn pointer_event(
         &mut self,
@@ -154,6 +153,9 @@ impl NativeConsumer {
                 .client
                 .pointer_axis(x, y, dx, dy, source, timestamp, modifiers)?,
         }
+        Ok(())
+    }
+    pub(super) fn flush_pointer(&mut self) -> io::Result<()> {
         self.client.flush()
     }
     pub(super) fn metrics(&mut self, size: (u32, u32), refresh: u32) -> io::Result<()> {

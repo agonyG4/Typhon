@@ -1647,7 +1647,7 @@ fn forward_wallpaper_desktop_event(
     kind: crate::egl_renderer::wallpaper::PointerEventKind,
 ) {
     use crate::egl_renderer::wallpaper::{self, PointerEvent, PointerSample};
-    if !wallpaper::has_native_sessions() {
+    if !wallpaper::has_active_pointer_sessions() {
         return;
     }
     let Some(output) = server.wallpaper_pointer_target() else {
@@ -1871,7 +1871,7 @@ pub(crate) fn apply_native_input_effect(
     }
     if let Some(frame) = effect.pointer_axis {
         #[cfg(feature = "wallpaper-runtime")]
-        {
+        if crate::egl_renderer::wallpaper::has_active_pointer_sessions() {
             use oblivion_one::compositor::{PointerAxisComponent, PointerAxisSource};
             let notch = |axis: PointerAxisComponent| {
                 axis.value120

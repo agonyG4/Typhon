@@ -2422,6 +2422,9 @@ impl OwnCompositorServer {
     /// Desktop-only pointer interaction target. Never forwards clicks made
     /// on application windows, panels, or compositor overlays.
     pub fn wallpaper_pointer_target(&self) -> Option<OutputId> {
+        if self.state.session_lock.hides_content() || self.workspace_overview_owns_input() {
+            return None;
+        }
         let surface = self.pointer_focus_surface_id()?;
         let role = self.state.layer_surfaces.get(&surface)?;
         if !role.mapped
@@ -2434,7 +2437,7 @@ impl OwnCompositorServer {
     }
 
     pub fn wallpaper_fullscreen_dominant(&self) -> bool {
-        self.state.wallpaper_fullscreen_dominant()
+        self.state.session_lock.hides_content() || self.state.wallpaper_fullscreen_dominant()
     }
 
     pub fn fullscreen_render_plan_metrics(&self) -> FullscreenRenderPlanMetrics {

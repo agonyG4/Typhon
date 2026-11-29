@@ -2802,7 +2802,7 @@ impl NativeFrameRenderer {
         );
         #[cfg(feature = "wallpaper-runtime")]
         {
-            request.wallpaper_output = wallpaper_output_for_server(server, input_state);
+            request.wallpaper_output = wallpaper_output_for_server(server);
         }
         request
     }
@@ -2811,14 +2811,7 @@ impl NativeFrameRenderer {
 #[cfg(feature = "wallpaper-runtime")]
 fn wallpaper_output_for_server(
     server: &OwnCompositorServer,
-    input_state: &NativeInputState,
-) -> Option<(
-    u64,
-    Option<u32>,
-    bool,
-    u32,
-    crate::egl_renderer::wallpaper::PointerSample,
-)> {
+) -> Option<(u64, Option<u32>, bool, u32)> {
     if !crate::egl_renderer::wallpaper::provider_may_render() {
         return None;
     }
@@ -2830,7 +2823,6 @@ fn wallpaper_output_for_server(
         server
             .logical_output_refresh_millihz(output)
             .unwrap_or(60_000),
-        wallpaper_pointer_sample(server, input_state, output),
     ))
 }
 
@@ -2962,13 +2954,7 @@ pub(crate) struct FrozenNativeRenderFrame {
     projection_consumed: bool,
     capture_cursor: bool,
     #[cfg(feature = "wallpaper-runtime")]
-    wallpaper_output: Option<(
-        u64,
-        Option<u32>,
-        bool,
-        u32,
-        crate::egl_renderer::wallpaper::PointerSample,
-    )>,
+    wallpaper_output: Option<(u64, Option<u32>, bool, u32)>,
     /// Client DMA-BUFs to fill from this frame once it is composited.
     pub(crate) screencopy_targets: Vec<crate::native_output::gpu_screencopy::GpuScreencopyTarget>,
     /// Cursor the `overlay_cursor` screencopy targets add to their copies.
@@ -3037,7 +3023,7 @@ impl FrozenNativeRenderFrame {
         );
         #[cfg(feature = "wallpaper-runtime")]
         {
-            frozen.wallpaper_output = wallpaper_output_for_server(server, input_state);
+            frozen.wallpaper_output = wallpaper_output_for_server(server);
         }
         frozen
     }

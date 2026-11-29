@@ -321,6 +321,18 @@ impl AtomicRenderDomain {
         }
     }
 
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) fn service_wallpaper_pointer(
+        &mut self,
+        output: u64,
+        sample: crate::egl_renderer::wallpaper::PointerSample,
+        dispatch: crate::egl_renderer::wallpaper::PointerDispatch,
+    ) {
+        if let Some(scene) = self.scene.as_mut() {
+            scene.service_wallpaper_pointer(output, sample, dispatch);
+        }
+    }
+
     pub(super) fn next_scratch_maintenance_deadline(&self) -> Option<std::time::Instant> {
         self.scene
             .as_ref()

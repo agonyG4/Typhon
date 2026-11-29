@@ -1120,6 +1120,16 @@ impl NativeRuntime {
             visual_scene_debt |= debt;
             cursor_temporal_work |= cursor;
         }
+        #[cfg(feature = "wallpaper-runtime")]
+        let wallpaper_pointer_pending =
+            crate::egl_renderer::wallpaper::has_active_pointer_sessions()
+                && (self.head.wallpaper_pointer_next_ns.is_some()
+                    || self
+                        .parked_heads
+                        .iter()
+                        .any(|head| head.wallpaper_pointer_next_ns.is_some()));
+        #[cfg(not(feature = "wallpaper-runtime"))]
+        let wallpaper_pointer_pending = false;
         if super::wake_plan::cycle_tail_requires_runtime_wake_plan(
             presentation_work,
             self.input_epoch.backlog_pending(),
@@ -1127,6 +1137,7 @@ impl NativeRuntime {
             cursor_temporal_work,
         ) || self.server.has_pending_resize_configure_lead()
             || cycle.wakeup.reasons.wallpaper()
+            || wallpaper_pointer_pending
             || (cycle.wakeup.reasons.timer()
                 && (self.head.wallpaper_next_tick_ns.is_some()
                     || self

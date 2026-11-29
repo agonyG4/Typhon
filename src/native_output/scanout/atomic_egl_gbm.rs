@@ -1273,6 +1273,24 @@ impl AtomicEglGbmScanout {
         }
     }
 
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) fn service_wallpaper_pointer(
+        &mut self,
+        output: u64,
+        sample: crate::egl_renderer::wallpaper::PointerSample,
+        dispatch: crate::egl_renderer::wallpaper::PointerDispatch,
+    ) -> bool {
+        match &mut self.render_transport {
+            AtomicRenderTransport::Synchronous(domain) => {
+                domain.service_wallpaper_pointer(output, sample, dispatch);
+                true
+            }
+            AtomicRenderTransport::Worker(worker) => {
+                worker.try_wallpaper_pointer(output, sample, dispatch)
+            }
+        }
+    }
+
     pub(crate) fn next_effect_scratch_maintenance_deadline(&self) -> Option<std::time::Instant> {
         match &self.render_transport {
             AtomicRenderTransport::Synchronous(domain) => reactor_scratch_maintenance_deadline(

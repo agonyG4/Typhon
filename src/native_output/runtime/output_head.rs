@@ -69,6 +69,8 @@ pub(crate) struct OutputHead {
     pub(super) frame_scheduler: NativeFrameScheduler,
     pub(super) wallpaper_next_tick_ns: Option<u64>,
     #[cfg(feature = "wallpaper-runtime")]
+    pub(super) wallpaper_pointer_next_ns: Option<u64>,
+    #[cfg(feature = "wallpaper-runtime")]
     pub(super) wallpaper_visibility: Option<bool>,
     #[cfg(feature = "wallpaper-runtime")]
     pub(super) wallpaper_watch: Option<super::scene_liveness::WallpaperWatch>,

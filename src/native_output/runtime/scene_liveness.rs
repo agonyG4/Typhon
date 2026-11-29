@@ -345,6 +345,8 @@ impl NativeRuntime {
         let interval = self.wallpaper_tick_interval();
         #[cfg(feature = "wallpaper-runtime")]
         let event_driven = self.sync_wallpaper_watch(interval.is_some());
+        #[cfg(feature = "wallpaper-runtime")]
+        self.service_wallpaper_pointer(now_ns, interval.is_some());
         let Some(interval) = interval else {
             self.head.wallpaper_next_tick_ns = None;
             return false;
@@ -356,16 +358,11 @@ impl NativeRuntime {
         }
         #[cfg(feature = "wallpaper-runtime")]
         if event_driven
-            && self.head.wallpaper_watch.as_ref().is_some_and(|w| {
-                !w.observation.ready()
-                    && !w.publication.pointer_pending(|| {
-                        super::frame::wallpaper_pointer_sample(
-                            &self.server,
-                            &self.input_state,
-                            self.head.output_id,
-                        )
-                    })
-            })
+            && self
+                .head
+                .wallpaper_watch
+                .as_ref()
+                .is_some_and(|w| !w.observation.frame_ready(w.publication.pointer_active()))
         {
             return false;
         }
@@ -400,7 +397,7 @@ impl NativeRuntime {
         }
     }
 
-    fn wallpaper_wake_deadline(&mut self, now_ns: u64) -> Option<u64> {
+    fn wallpaper_frame_wake_deadline(&mut self, now_ns: u64) -> Option<u64> {
         let interval = self.wallpaper_tick_interval();
         #[cfg(feature = "wallpaper-runtime")]
         let event_driven = self.sync_wallpaper_watch(interval.is_some());
@@ -415,16 +412,11 @@ impl NativeRuntime {
         }
         #[cfg(feature = "wallpaper-runtime")]
         if event_driven
-            && self.head.wallpaper_watch.as_ref().is_some_and(|w| {
-                !w.observation.ready()
-                    && !w.publication.pointer_pending(|| {
-                        super::frame::wallpaper_pointer_sample(
-                            &self.server,
-                            &self.input_state,
-                            self.head.output_id,
-                        )
-                    })
-            })
+            && self
+                .head
+                .wallpaper_watch
+                .as_ref()
+                .is_some_and(|w| !w.observation.frame_ready(w.publication.pointer_active()))
         {
             // Edge-triggered readiness will wake the reactor for the next
             // message. No timer or repaint while the producer is idle.
@@ -454,6 +446,101 @@ impl NativeRuntime {
         Some(next.max(now_ns.saturating_add(1_000_000)))
     }
 
+    #[cfg(feature = "wallpaper-runtime")]
+    fn with_wallpaper_pointer_publication<R>(
+        &self,
+        f: impl FnOnce(&std::sync::Arc<crate::egl_renderer::wallpaper::SocketPublication>) -> R,
+    ) -> Option<R> {
+        use crate::egl_renderer::wallpaper;
+        if !wallpaper::has_active_pointer_sessions() || self.head.wallpaper_visibility != Some(true)
+        {
+            return None;
+        }
+        if let Some(watch) = &self.head.wallpaper_watch {
+            return watch
+                .publication
+                .pointer_active()
+                .then(|| f(&watch.publication));
+        }
+        let (_, publication) = wallpaper::socket_publication(self.head.output_id.get())?;
+        publication.pointer_active().then(|| f(&publication))
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    fn service_wallpaper_pointer(&mut self, now_ns: u64, visible: bool) {
+        if !visible {
+            self.head.wallpaper_pointer_next_ns = None;
+            return;
+        }
+        if !crate::egl_renderer::wallpaper::has_active_pointer_sessions() {
+            self.head.wallpaper_pointer_next_ns = None;
+            return;
+        }
+        if self
+            .head
+            .wallpaper_pointer_next_ns
+            .is_some_and(|deadline| deadline > now_ns)
+        {
+            return;
+        }
+        let pending = self
+            .with_wallpaper_pointer_publication(|publication| {
+                let sample = super::frame::wallpaper_pointer_sample(
+                    &self.server,
+                    &self.input_state,
+                    self.head.output_id,
+                );
+                publication
+                    .pointer_pending(|| sample)
+                    .then(|| (sample, publication.begin_pointer_dispatch()))
+            })
+            .flatten();
+        if let Some((sample, dispatch)) = pending {
+            let sent = dispatch.is_some_and(|dispatch| {
+                self.head.scanout.service_wallpaper_pointer(
+                    self.head.output_id.get(),
+                    sample,
+                    dispatch,
+                )
+            });
+            self.head.wallpaper_pointer_next_ns = Some(now_ns.saturating_add(if sent {
+                crate::egl_renderer::wallpaper::frame_interval_ns()
+            } else {
+                8_000_000
+            }));
+        } else {
+            self.head.wallpaper_pointer_next_ns = None;
+        }
+    }
+
+    fn wallpaper_wake_deadline(&mut self, now_ns: u64) -> Option<u64> {
+        let frame = self.wallpaper_frame_wake_deadline(now_ns);
+        #[cfg(feature = "wallpaper-runtime")]
+        {
+            let pointer = self
+                .with_wallpaper_pointer_publication(|publication| {
+                    publication
+                        .pointer_pending(|| {
+                            super::frame::wallpaper_pointer_sample(
+                                &self.server,
+                                &self.input_state,
+                                self.head.output_id,
+                            )
+                        })
+                        .then(|| {
+                            self.head
+                                .wallpaper_pointer_next_ns
+                                .unwrap_or(now_ns)
+                                .max(now_ns.saturating_add(1_000_000))
+                        })
+                })
+                .flatten();
+            return frame.into_iter().chain(pointer).min();
+        }
+        #[cfg(not(feature = "wallpaper-runtime"))]
+        frame
+    }
+
     pub(super) fn suspend_wallpaper_watches(&mut self) {
         #[cfg(feature = "wallpaper-runtime")]
         {
@@ -463,11 +550,13 @@ impl NativeRuntime {
             self.publish_wallpaper_visibility(false);
             self.sync_wallpaper_watch(false);
             self.head.wallpaper_next_tick_ns = None;
+            self.head.wallpaper_pointer_next_ns = None;
             for index in 0..self.parked_head_count() {
                 self.with_parked_head(index, |runtime| {
                     runtime.publish_wallpaper_visibility(false);
                     runtime.sync_wallpaper_watch(false);
                     runtime.head.wallpaper_next_tick_ns = None;
+                    runtime.head.wallpaper_pointer_next_ns = None;
                 });
             }
         }

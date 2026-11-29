@@ -447,11 +447,17 @@ enum RenderWorkerCommand {
         required_control_epoch: u64,
         response: SyncSender<io::Result<u64>>,
     },
+    #[cfg(feature = "wallpaper-runtime")]
+    WallpaperPointer {
+        output: u64,
+        sample: crate::egl_renderer::wallpaper::PointerSample,
+        dispatch: crate::egl_renderer::wallpaper::PointerDispatch,
+    },
     Shutdown,
 }
 
-/// Fixed-capacity, one-command transport. `try_dispatch_render` is the only
-/// normal reactor admission operation; it never waits on the worker.
+/// Fixed-capacity transport: one normal command, optionally one pointer
+/// command. Reactor admission never waits on the worker.
 pub(crate) struct AtomicRenderWorkerHandle {
     commands: SyncSender<RenderWorkerCommand>,
     events: Receiver<AtomicRenderWorkerEvent>,
@@ -502,7 +508,18 @@ impl AtomicRenderWorkerHandle {
         let scratch_residency_snapshot =
             Arc::new(crate::gpu_residency::AtomicEffectScratchResidencySnapshot::default());
         let worker_scratch_residency_snapshot = Arc::clone(&scratch_residency_snapshot);
-        let (command_tx, command_rx) = mpsc::sync_channel(1);
+        // The existing busy gate still admits at most one ordinary command.
+        // A publication permits only one optional pointer command; reserve its
+        // slot only for sessions with the wallpaper runtime enabled.
+        #[cfg(feature = "wallpaper-runtime")]
+        let command_capacity = if crate::egl_renderer::wallpaper::runtime_enabled() {
+            2
+        } else {
+            1
+        };
+        #[cfg(not(feature = "wallpaper-runtime"))]
+        let command_capacity = 1;
+        let (command_tx, command_rx) = mpsc::sync_channel(command_capacity);
         let (event_tx, event_rx) = mpsc::sync_channel(1);
         let (discovery_tx, discovery_rx) = mpsc::sync_channel(1);
         let rt_admission = Arc::new(Mutex::new(()));
@@ -645,6 +662,26 @@ impl AtomicRenderWorkerHandle {
 
     pub(crate) const fn busy(&self) -> bool {
         self.busy
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) fn try_wallpaper_pointer(
+        &self,
+        output: u64,
+        sample: crate::egl_renderer::wallpaper::PointerSample,
+        dispatch: crate::egl_renderer::wallpaper::PointerDispatch,
+    ) -> bool {
+        self.initialized
+            && !self.busy
+            && !self.fatal.load(Ordering::Acquire)
+            && self
+                .commands
+                .try_send(RenderWorkerCommand::WallpaperPointer {
+                    output,
+                    sample,
+                    dispatch,
+                })
+                .is_ok()
     }
 
     pub(crate) fn try_dispatch_render(
@@ -1238,6 +1275,8 @@ fn render_worker_loop(
                     None
                 }
             }
+            #[cfg(feature = "wallpaper-runtime")]
+            RenderWorkerCommand::WallpaperPointer { .. } => None,
             RenderWorkerCommand::Capture(_) => Some(RenderRtPhase::Capture),
             RenderWorkerCommand::ReloadEffects(_) => Some(RenderRtPhase::EffectReload),
             _ => Some(RenderRtPhase::Lifecycle),
@@ -2009,6 +2048,16 @@ fn render_worker_loop(
                         );
                         return;
                     }
+                }
+            }
+            #[cfg(feature = "wallpaper-runtime")]
+            RenderWorkerCommand::WallpaperPointer {
+                output,
+                sample,
+                dispatch,
+            } => {
+                if let Some(domain) = domain.as_mut() {
+                    domain.service_wallpaper_pointer(output, sample, dispatch);
                 }
             }
             RenderWorkerCommand::Shutdown => {
