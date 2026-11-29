@@ -115,6 +115,27 @@ pub(crate) struct OutputHead {
     pub(super) scaled_primary_probe: crate::native_output::scanout::ScaledPrimaryProbeCache,
 }
 
+impl OutputHead {
+    /// Reset cadence evidence and its scanout mirror at the same boundary.
+    /// A new physical output lifetime discards anchors as well as the gate;
+    /// a policy-only change preserves the presentation diagnostics.
+    pub(super) fn reset_vrr_cadence(&mut self, range: Option<super::vrr_cadence::VrrRange>) {
+        let unstable = self.vrr_cadence.reset_for_output_or_policy(range);
+        if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *self.scanout {
+            explicit.set_desktop_vrr_cadence_unstable(unstable);
+        }
+    }
+
+    pub(super) fn reset_vrr_output_lifetime(&mut self) {
+        let range = super::vrr_cadence::VrrRange::discover(
+            self.output_refresh_rate.refresh_millihz(),
+            self.output_capabilities.edid_vrr_range,
+            super::vrr_cadence::VrrRange::override_min_hz_from_environment(),
+        );
+        self.reset_vrr_cadence(Some(range));
+    }
+}
+
 impl NativeRuntime {
     pub(super) fn parked_head_count(&self) -> usize {
         self.parked_heads.len()

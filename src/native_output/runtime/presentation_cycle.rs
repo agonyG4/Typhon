@@ -710,6 +710,8 @@ impl NativeRuntime {
         // VRR follows the cadence owner (secondary overlays allowed); tearing
         // still needs a solitary tree.
         let adaptive_sync_candidate = kms_backend.atomic_vrr_capable()
+            && !matches!(&**scanout, NativeScanoutBackend::AtomicEglGbm(explicit)
+                if explicit.vrr_generation_rejected(output_epoch.get()))
             && vrr_policy
                 .cadence_blocker(
                     fullscreen_metrics.cadence_owner_active,
@@ -719,12 +721,12 @@ impl NativeRuntime {
         // Keep reactive pacing until the adaptive primary has transitioned out.
         let adaptive_sync_in_flight = confirmed_kms_presentation
             .vrr_request_confirmed_for(output_epoch.get())
-            || (atomic_commit_arbiter.pending_atomic_kind().is_some()
-                && output_transactions
-                    .submitted_presentation_state()
-                    .is_some_and(|state| {
-                        state.output_generation == output_epoch.get() && state.mode.uses_vrr()
-                    }));
+            || atomic_commit_arbiter.adaptive_primary_pending(output_epoch.get(), |id| {
+                output_transactions.transaction(id).is_some_and(|record| {
+                    let state = record.descriptor().presentation_state_key();
+                    state.output_generation == output_epoch.get() && state.mode.uses_vrr()
+                })
+            });
         let async_candidate =
             tearing_policy.allows_async_request() && solitary_fullscreen && surface_async_hint;
         let reactive_presentation_candidate = phase1_reactive_pacing_candidate(

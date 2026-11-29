@@ -696,6 +696,7 @@ impl NativeSessionIo for NativeRuntime {
         )?;
         self.settle_and_rebase_session_output_frame_lanes(monotonic_now_ns()?)?;
         self.head.output_epoch = output_epoch;
+        self.head.reset_vrr_output_lifetime();
         self.drm_session_generation = recovery.drm_session_generation;
         self.observe(NativeIoOperation::RenderWorkerRebindAcknowledged);
         Ok(())

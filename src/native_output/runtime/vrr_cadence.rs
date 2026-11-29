@@ -409,6 +409,17 @@ impl VrrCadenceRecorder {
         self.desktop_gate = DesktopCadenceGate::default();
     }
 
+    /// Reset the physical timeline on a new output lifetime, or only the
+    /// policy-dependent gate. Return the verdict to publish to scanout.
+    pub(crate) fn reset_for_output_or_policy(&mut self, range: Option<VrrRange>) -> bool {
+        if let Some(range) = range {
+            *self = Self::new(range);
+        } else {
+            self.reset_desktop_gate();
+        }
+        self.desktop_cadence_unstable()
+    }
+
     pub(crate) const fn secondary_hold(&self) -> &super::secondary_hold::SecondaryFrameHold {
         &self.secondary_hold
     }
@@ -943,6 +954,31 @@ mod tests {
         // The reset gate reopens only after proving the cadence again.
         let (_, flips) = feed(&mut recorder.desktop_gate, 2_000_000_000, &video, false);
         assert_eq!(flips, [true]);
+    }
+
+    #[test]
+    fn vrr_reset_distinguishes_policy_change_from_new_output_lifetime() {
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, None));
+        let mut now = 1_000_000_000;
+        for _ in 0..20 {
+            now += 16_666_667;
+            let mut observation =
+                present(VrrPresentKind::Primary, now, OutputPresentationMode::Vsync);
+            observation.capabilities.policy = VrrPolicy::On;
+            recorder.observe_present(observation);
+        }
+        assert!(!recorder.desktop_cadence_unstable());
+        assert_eq!(recorder.latest_present_before(now + 1), Some(now));
+        assert!(recorder.reset_for_output_or_policy(None));
+        assert_eq!(recorder.latest_present_before(now + 1), Some(now));
+        assert!(recorder.reset_for_output_or_policy(Some(VrrRange::discover(
+            120_000,
+            None,
+            Some(48)
+        ))));
+        assert_eq!(recorder.latest_present_before(now + 1), None);
+        assert_eq!(recorder.longest_interval_ns(), Some(20_833_333));
+        assert_eq!(recorder.shortest_interval_ns(), Some(8_333_333));
     }
 
     #[test]

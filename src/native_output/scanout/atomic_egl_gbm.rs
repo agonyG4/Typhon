@@ -1586,6 +1586,12 @@ impl AtomicEglGbmScanout {
         self.vrr_crtc_property_available = vrr_crtc_property_available;
     }
 
+    /// Persistent pageflip qualification, independent of per-frame TEST_ONLY.
+    pub(crate) fn vrr_generation_rejected(&self, generation: u64) -> bool {
+        self.variable_pageflip_qualification
+            .rejects_mode(OutputPresentationMode::AdaptiveSync, generation)
+    }
+
     pub(crate) fn set_desktop_vrr_cadence_unstable(&mut self, unstable: bool) {
         self.desktop_vrr_cadence_unstable = unstable;
     }
@@ -1869,7 +1875,7 @@ impl AtomicEglGbmScanout {
                 connector_capable: self.vrr_connector_capable,
                 crtc_property_available: self.vrr_crtc_property_available,
                 output_generation_qualified: self.async_output_generation == output_generation,
-                exact_kms_qualified: true,
+                exact_kms_qualified: !self.vrr_generation_rejected(output_generation),
                 transition_supported: true,
                 cadence_unstable: self.desktop_vrr_cadence_unstable,
             },
@@ -1917,13 +1923,6 @@ impl AtomicEglGbmScanout {
         let mut vrr_blocker = effective_presentation.vrr_blocker;
         let mut async_blocker = effective_presentation.async_blocker;
         let mut combination_blocker = None;
-        if self
-            .variable_pageflip_qualification
-            .rejects_mode(mode, output_generation)
-        {
-            mode = OutputPresentationMode::Vsync;
-            vrr_blocker = Some(VrrBlocker::ExactKmsQualificationRejected);
-        }
         if mode != OutputPresentationMode::Vsync
             && let Some(mut rejected_key) = self.composited_presentation_validation_key(
                 output_generation,

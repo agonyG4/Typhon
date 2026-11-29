@@ -145,7 +145,7 @@ impl NativeRuntime {
             edid_vrr_range,
             super::vrr_cadence::VrrRange::override_min_hz_from_environment(),
         );
-        self.head.vrr_cadence = super::vrr_cadence::VrrCadenceRecorder::new(range);
+        self.head.reset_vrr_cadence(Some(range));
         eprintln!(
             "native output hotplug ({reason}): VRR capability connector={} crtc={} (was {} {}), range {}..{} mHz from {}",
             after.0,

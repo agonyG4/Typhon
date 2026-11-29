@@ -88,9 +88,9 @@ impl NativeRuntime {
         self.vrr_policy = policy;
         // The desktop cadence gate's verdict was earned under the old policy;
         // start every head over as at startup (gate closed until proven).
-        reset_head_vrr_cadence(&mut self.head);
+        self.head.reset_vrr_cadence(None);
         for head in &mut self.parked_heads {
-            reset_head_vrr_cadence(head);
+            head.reset_vrr_cadence(None);
         }
         // Same scene, new physical state: every output must present again.
         self.server.note_output_presentation_policy_change();
@@ -106,13 +106,6 @@ impl NativeRuntime {
             ]
         });
         println!("native VRR policy: {} (source: saved)", policy.as_str());
-    }
-}
-
-fn reset_head_vrr_cadence(head: &mut output_head::OutputHead) {
-    head.vrr_cadence.reset_desktop_gate();
-    if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *head.scanout {
-        explicit.set_desktop_vrr_cadence_unstable(head.vrr_cadence.desktop_cadence_unstable());
     }
 }
 

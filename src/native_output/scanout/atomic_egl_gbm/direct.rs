@@ -717,7 +717,7 @@ impl AtomicEglGbmScanout {
                 connector_capable: kms.atomic_connector_vrr_capable(),
                 crtc_property_available: kms.atomic_crtc_vrr_property_available(),
                 output_generation_qualified: candidate.generation == self.direct.output_epoch.get(),
-                exact_kms_qualified: true,
+                exact_kms_qualified: !self.vrr_generation_rejected(candidate.generation),
                 transition_supported: true,
                 cadence_unstable: self.desktop_vrr_cadence_unstable,
             },

@@ -397,6 +397,23 @@ impl AtomicCommitArbiter {
             .map(|pending| pending.token)
     }
 
+    /// Check both lanes by their exact primary transaction, including the
+    /// period before a worker has acknowledged the kernel submission.
+    pub(crate) fn adaptive_primary_pending(
+        &self,
+        generation: u64,
+        mut uses_vrr: impl FnMut(OutputTransactionId) -> bool,
+    ) -> bool {
+        [self.kernel_submitted, self.worker_queued]
+            .into_iter()
+            .flatten()
+            .any(|commit| {
+                commit.generation == generation
+                    && commit.kind.is_primary()
+                    && uses_vrr(commit.kind.transaction_id())
+            })
+    }
+
     pub(crate) fn pending_atomic_kind(&self) -> Option<AtomicCommitKind> {
         self.kernel_submitted
             .or(self.worker_queued)
@@ -542,6 +559,36 @@ mod tests {
             cursor_epoch: 4,
             framebuffer_id: Some(91),
         }
+    }
+
+    #[test]
+    fn vrr_pending_primary_tracks_worker_queue_and_kernel_ack_by_identity() {
+        let mut arbiter = AtomicCommitArbiter::with_watchdog(10, 0);
+        let id = transaction_id(7);
+        let kind = AtomicCommitKind::CompositedPrimary {
+            transaction_id: id,
+            frame_id: 1,
+            framebuffer_id: 42,
+        };
+        let adaptive = |candidate| candidate == id;
+        assert!(!arbiter.adaptive_primary_pending(1, adaptive));
+        arbiter
+            .reserve_worker_queued(token(7), 1, 8, kind, 10)
+            .unwrap();
+        assert!(arbiter.adaptive_primary_pending(1, adaptive));
+        assert!(!arbiter.adaptive_primary_pending(2, adaptive));
+        assert!(!arbiter.adaptive_primary_pending(1, |_| false));
+        arbiter.mark_kernel_submitted(token(7), 20, 21).unwrap();
+        assert!(arbiter.adaptive_primary_pending(1, adaptive));
+        assert!(matches!(
+            arbiter.complete(token(7), 1, 8),
+            AtomicCommitCompletion::Completed { .. }
+        ));
+        assert!(!arbiter.adaptive_primary_pending(1, adaptive));
+        arbiter
+            .reserve_worker_queued(token(8), 1, 8, cursor_kind(), 30)
+            .unwrap();
+        assert!(!arbiter.adaptive_primary_pending(1, |_| true));
     }
 
     #[test]
