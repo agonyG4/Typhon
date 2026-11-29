@@ -188,6 +188,11 @@ corner and shadow uniform bits. Repeated state is not uploaded again. Each
 batch begins unknown and lifecycle/adjusted-wallpaper draws invalidate its
 state. Texture bind counters count actual command binds, not draws. Program
 selection is queried once for the ordinary uniform locations in each batch.
+Both draw loops borrow scene commands for rejection, then copy only the
+scalar draw state and the exact whole-quad opacity predicate before mutable
+execution. The opaque-region vectors remain with the scene; nested lifecycle
+rendering cannot invalidate the independent draw snapshot. No per-command
+region cloning or heap allocation is required in these loops.
 Single-rectangle clipping now uses the same interior-uniqueness invariant.
 A fully contained fragmented region is copied directly; partial clipping
 checks duplicates only at the clip boundary. Zero-radius expansion uses

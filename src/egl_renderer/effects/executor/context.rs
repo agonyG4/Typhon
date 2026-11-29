@@ -54,6 +54,38 @@ fn capture_target_gl_scissor_for_output_clip(
     })
 }
 
+/// Draw-only snapshot across mutable renderer calls (including nested lifecycle
+/// rendering). Opaque geometry stays owned by the scene; drawing only needs
+/// its whole-quad coverage predicate. No heap allocation or retained borrow.
+#[derive(Clone, Copy)]
+struct SceneDrawSnapshot {
+    layer: EglDrawLayer,
+    visual_group: Option<VisualGroupId>,
+    bounds: EglRect,
+    corner_mask: Option<crate::egl_renderer::geometry::EglCornerMask>,
+    shadow_mask: Option<crate::egl_renderer::geometry::EglShadowMask>,
+    vertex_start: u32,
+    vertex_count: u32,
+    sampling: SurfaceSampling,
+    opaque: bool,
+}
+
+impl From<&EglDrawCommand> for SceneDrawSnapshot {
+    fn from(command: &EglDrawCommand) -> Self {
+        Self {
+            layer: command.layer,
+            visual_group: command.visual_group,
+            bounds: command.bounds,
+            corner_mask: command.corner_mask,
+            shadow_mask: command.shadow_mask,
+            vertex_start: command.vertex_start,
+            vertex_count: command.vertex_count,
+            sampling: command.sampling,
+            opaque: command.opaque_region_covers_bounds(),
+        }
+    }
+}
+
 /// State proven by this batch only. Nested draws invalidate it; no state is
 /// assumed to survive an independent scene/capture/overlay batch.
 #[derive(Default)]
@@ -188,7 +220,7 @@ impl<'a> EffectExecutionContext<'a> {
     fn begin_checkpoint_command_timing(
         &mut self,
         context: &mut CheckpointReplayCommandTimingContext,
-        command: &EglDrawCommand,
+        command: &SceneDrawSnapshot,
         command_index: usize,
         planned_clip_count: usize,
     ) -> Option<CheckpointReplayCommandExecutionSpan> {
@@ -673,7 +705,7 @@ impl EffectExecutionContext<'_> {
     }
 
     #[cfg(feature = "wallpaper-runtime")]
-    fn draw_adjusted_wallpaper(&mut self, command: &EglDrawCommand,
+    fn draw_adjusted_wallpaper(&mut self, command: &SceneDrawSnapshot,
         opacity: f32, target_space: crate::egl_renderer::lifecycle::LifecycleRenderTargetSpace,
     ) -> RendererResult<bool> {
         let Some(active) = self.scene.wallpaper_color.filter(|active| active.layer == command.layer) else { return Ok(false); };
@@ -863,7 +895,7 @@ impl EffectExecutionContext<'_> {
             } else {
                 self.scene.scene_region_plan.commands[planned_index]
             };
-            let command = self.scene.commands[planned.command_index].clone();
+            let command = &self.scene.commands[planned.command_index];
             commands_considered += 1;
             if let Some(log) = special_debug.as_mut() {
                 let texture = if self.texture_for_layer(command.layer).is_some() {
@@ -921,6 +953,9 @@ impl EffectExecutionContext<'_> {
                 commands_rejected_outside_damage += planned.clips_len;
                 continue;
             }
+            // Snapshot only after clipping/visibility rejection, before mutable
+            // execution can temporarily replace the scene's command storage.
+            let command = SceneDrawSnapshot::from(command);
             if let EglDrawLayer::LifecycleOverlay(identity) = command.layer {
                 let command_span = if self.lifecycle_dispatch.is_some() {
                     command_timing.as_deref_mut().and_then(|context| {
@@ -1004,7 +1039,7 @@ impl EffectExecutionContext<'_> {
                     SurfaceSampling::ExactNearest => glow::NEAREST,
                     SurfaceSampling::ScaledLinear => glow::LINEAR,
                 } as i32;
-                let opaque = command.opaque_region_covers_bounds();
+                let opaque = command.opaque;
                 let (bind, filter_changed, alpha_changed) = batch_state.texture_changes(texture, filter, opaque);
                 if bind {
                     self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -1633,8 +1668,7 @@ impl EffectExecutionContext<'_> {
                 self.scene.commands.get(command_index)
             } else {
                 self.scene.cursor_commands.get(command_index)
-            })
-            .cloned() else {
+            }) else {
                 continue;
             };
             commands_considered += 1;
@@ -1694,6 +1728,9 @@ impl EffectExecutionContext<'_> {
                     }
                 }
             }
+            // Snapshot only after clipping/visibility rejection, before mutable
+            // execution can temporarily replace the scene's command storage.
+            let command = SceneDrawSnapshot::from(command);
             if let EglDrawLayer::LifecycleOverlay(identity) = command.layer {
                 let _ = self.dispatch_lifecycle_overlay(
                     identity,
@@ -1730,7 +1767,7 @@ impl EffectExecutionContext<'_> {
                     SurfaceSampling::ExactNearest => glow::NEAREST,
                     SurfaceSampling::ScaledLinear => glow::LINEAR,
                 } as i32;
-                let opaque = command.opaque_region_covers_bounds();
+                let opaque = command.opaque;
                 let (bind, filter_changed, alpha_changed) = batch_state.texture_changes(texture, filter, opaque);
                 if bind {
                     self.gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -2195,6 +2232,38 @@ fn special_workspace_render_debug_enabled() -> bool {
 #[cfg(test)]
 mod capture_target_scissor_tests {
     use super::*;
+
+    #[test]
+    fn draw_snapshot_preserves_opaque_predicate_without_owning_regions() {
+        let bounds = EglRect::new(10.0, 20.0, 100.0, 80.0);
+        let mut command = EglDrawCommand {
+            layer: EglDrawLayer::Surface(42),
+            visual_group: VisualGroupId::new(7),
+            bounds,
+            opaque_regions: vec![EglRect::new(10.0, 20.0, 50.0, 80.0)],
+            presentation_clip: Some(EglRect::new(10.0, 20.0, 20.0, 20.0)),
+            corner_mask: None,
+            shadow_mask: None,
+            vertex_start: 12,
+            vertex_count: 6,
+            sampling: SurfaceSampling::ScaledLinear,
+        };
+        let partial = SceneDrawSnapshot::from(&command);
+        assert!(!partial.opaque);
+        command.opaque_regions.push(bounds);
+        let full = SceneDrawSnapshot::from(&command);
+        assert!(full.opaque);
+        assert_eq!(full.layer, command.layer);
+        assert_eq!(full.visual_group, command.visual_group);
+        assert_eq!(full.bounds, command.bounds);
+        assert_eq!(full.sampling, command.sampling);
+        assert_eq!(full.vertex_start, 12);
+        assert_eq!(full.vertex_count, 6);
+        drop(command);
+        assert!(full.opaque);
+        assert!(!partial.opaque);
+        assert!(!std::mem::needs_drop::<SceneDrawSnapshot>());
+    }
 
     #[test]
     fn scene_batch_state_reestablishes_unknown_and_changed_values() {

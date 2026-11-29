@@ -153,6 +153,9 @@ fn real_gles_scene_batch_reuses_texture_state_and_preserves_opacity() {
             EglRect::new(x as f32, 0.0, 1.0, 1.0), 4, 1, OutputFramebufferOrigin::BottomLeft);
         let command = scene.commands.last_mut().unwrap();
         command.visual_group = oblivion_one::compositor::VisualGroupId::new(1);
+        if x == 1 || x == 2 {
+            command.opaque_regions.push(command.bounds);
+        }
         command.sampling = if x < 2 { SurfaceSampling::ExactNearest } else { SurfaceSampling::ScaledLinear };
     }
     scene.presentation_opacities = vec![1.0, 1.0, 0.5, 0.5];
@@ -170,8 +173,10 @@ fn real_gles_scene_batch_reuses_texture_state_and_preserves_opacity() {
     let reference = read_effect_test_pixels(&harness.gl, 4, 1);
     assert_eq!(candidate, reference);
     assert_effect_test_pixel(&candidate, 4, 0, 0, [128, 0, 0, 128]);
-    assert_effect_test_pixel(&candidate, 4, 1, 0, [128, 0, 0, 128]);
-    assert_effect_test_pixel(&candidate, 4, 2, 0, [64, 0, 0, 64]);
+    assert_effect_test_pixel(&candidate, 4, 1, 0, [128, 0, 0, 255]);
+    // Half of a swizzled alpha of 255 can quantize to either adjacent byte.
+    assert_eq!(&candidate[8..11], &[64, 0, 0]);
+    assert!((127..=128).contains(&candidate[11]));
     assert_effect_test_pixel(&candidate, 4, 3, 0, [64, 0, 0, 64]);
     unsafe { assert_eq!(harness.gl.get_error(), glow::NO_ERROR); harness.gl.delete_texture(texture); }
 }
