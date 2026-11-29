@@ -173,6 +173,28 @@ pub(crate) enum PresentationTransactionEvent {
         fence_signal_ns: Option<u64>,
         obligations_completed: usize,
     },
+    /// Variable-window timing evidence, not a fixed scheduling target. Retain
+    /// raw fence quality and clock uncertainty even when physical validation
+    /// rejected this presentation, so offline analysis can exclude it.
+    VrrFrameTiming {
+        output_id: OutputId,
+        transaction_id: OutputTransactionId,
+        timestamp_ns: u64,
+        frame_id: u64,
+        composite_started_ns: u64,
+        rendered_at_ns: u64,
+        fence_signal_ns: Option<u64>,
+        fence_exact: bool,
+        worker_queued_ns: Option<u64>,
+        submit_started_ns: u64,
+        submit_returned_ns: u64,
+        anchor_ns: u64,
+        earliest_present_ns: u64,
+        preferred_present_ns: u64,
+        pageflip_uncertainty_ns: Option<u64>,
+        physical_valid: bool,
+        prepared_with_overlap: bool,
+    },
     /// One composited primary's scheduling evidence, recorded at its pageflip.
     /// `timestamp_ns` is the presentation time.
     FrameTiming {
@@ -234,6 +256,7 @@ impl PresentationTransactionEvent {
             Self::BufferReleased { .. } => "buffer_released",
             Self::TargetRejected { .. } => "target_rejected",
             Self::GpuBufferRelease { .. } => "gpu_buffer_release",
+            Self::VrrFrameTiming { .. } => "vrr_frame_timing",
             Self::FrameTiming { .. } => "frame_timing",
         }
     }
@@ -264,6 +287,7 @@ impl PresentationTransactionEvent {
             | Self::FeedbackCompleted { transaction_id, .. }
             | Self::BufferReleased { transaction_id, .. }
             | Self::GpuBufferRelease { transaction_id, .. }
+            | Self::VrrFrameTiming { transaction_id, .. }
             | Self::FrameTiming { transaction_id, .. } => Some(transaction_id),
         }
     }
@@ -294,6 +318,7 @@ impl PresentationTransactionEvent {
             | Self::BufferReleased { timestamp_ns, .. }
             | Self::GpuBufferRelease { timestamp_ns, .. }
             | Self::TargetRejected { timestamp_ns, .. }
+            | Self::VrrFrameTiming { timestamp_ns, .. }
             | Self::FrameTiming { timestamp_ns, .. } => timestamp_ns,
         }
     }
@@ -818,6 +843,51 @@ fn append_event_jsonl(output: &mut String, record: PresentationTransactionTraceR
                 obligations_completed,
             );
         }
+        PresentationTransactionEvent::VrrFrameTiming {
+            output_id,
+            transaction_id,
+            timestamp_ns,
+            frame_id,
+            composite_started_ns,
+            rendered_at_ns,
+            fence_signal_ns,
+            fence_exact,
+            worker_queued_ns,
+            submit_started_ns,
+            submit_returned_ns,
+            anchor_ns,
+            earliest_present_ns,
+            preferred_present_ns,
+            pageflip_uncertainty_ns,
+            physical_valid,
+            prepared_with_overlap,
+        } => {
+            let _ = writeln!(
+                output,
+                "{{\"schema_version\":1,\"record\":\"event\",\"source\":\"native_reactor\",\"process_id\":{},\"source_id\":{},\"sequence\":{},\"event\":\"{}\",\"output_id\":{},\"transaction_id\":{},\"timestamp_clock\":\"CLOCK_MONOTONIC\",\"timestamp_ns\":{},\"frame_id\":{},\"composite_started_ns\":{},\"rendered_at_ns\":{},\"fence_signal_ns\":{},\"fence_exact\":{},\"worker_queued_ns\":{},\"submit_started_ns\":{},\"submit_returned_ns\":{},\"anchor_ns\":{},\"earliest_present_ns\":{},\"preferred_present_ns\":{},\"pageflip_uncertainty_ns\":{},\"physical_valid\":{},\"prepared_with_overlap\":{}}}",
+                record.process_id,
+                record.source_id,
+                record.sequence,
+                event.name(),
+                output_id.get(),
+                transaction_id.get(),
+                timestamp_ns,
+                frame_id,
+                composite_started_ns,
+                rendered_at_ns,
+                optional(fence_signal_ns),
+                fence_exact,
+                optional(worker_queued_ns),
+                submit_started_ns,
+                submit_returned_ns,
+                anchor_ns,
+                earliest_present_ns,
+                preferred_present_ns,
+                optional(pageflip_uncertainty_ns),
+                physical_valid,
+                prepared_with_overlap,
+            );
+        }
         PresentationTransactionEvent::FrameTiming {
             output_id,
             transaction_id,
@@ -1101,6 +1171,63 @@ mod tests {
         assert_eq!(value["timestamp_ns"], 10_000);
         assert_eq!(value["fence_signal_ns"], 9_000);
         assert_eq!(value["obligations_completed"], 2);
+    }
+
+    #[test]
+    fn vrr_frame_timing_exports_fence_and_physical_evidence_without_fixed_targets() {
+        let mut ring = PresentationTransactionTraceRing::new(4);
+        for (signal, exact, uncertainty, valid) in [
+            (Some(4_000), true, Some(1_000), true),
+            (Some(4_100), false, Some(1_000), true),
+            (None, false, None, false),
+        ] {
+            ring.push(PresentationTransactionEvent::VrrFrameTiming {
+                output_id: OutputId::from_raw(5).unwrap(),
+                transaction_id: OutputTransactionId::new(NonZeroU64::new(7).unwrap()),
+                timestamp_ns: 9_000,
+                frame_id: 3,
+                composite_started_ns: 1_000,
+                rendered_at_ns: 3_500,
+                fence_signal_ns: signal,
+                fence_exact: exact,
+                worker_queued_ns: Some(3_600),
+                submit_started_ns: 3_700,
+                submit_returned_ns: 3_800,
+                anchor_ns: 3_000,
+                earliest_present_ns: 8_000,
+                preferred_present_ns: 8_100,
+                pageflip_uncertainty_ns: uncertainty,
+                physical_valid: valid,
+                prepared_with_overlap: true,
+            });
+        }
+        let serialized = ring.export_jsonl();
+        let records: Vec<serde_json::Value> = serialized
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 3);
+        for record in &records {
+            assert_eq!(record["event"], "vrr_frame_timing");
+            assert_eq!(record["transaction_id"], 7);
+            assert_eq!(record["output_id"], 5);
+            assert_eq!(record["timestamp_ns"], 9_000);
+            assert_eq!(record["submit_returned_ns"], 3_800);
+            assert_eq!(record["anchor_ns"], 3_000);
+            assert_eq!(record["earliest_present_ns"], 8_000);
+            assert_eq!(record["prepared_with_overlap"], true);
+            assert!(record.get("target_sequence").is_none());
+            assert!(record.get("render_start_deadline_ns").is_none());
+        }
+        assert_eq!(records[0]["fence_signal_ns"], 4_000);
+        assert_eq!(records[0]["fence_exact"], true);
+        assert_eq!(records[0]["pageflip_uncertainty_ns"], 1_000);
+        assert_eq!(records[0]["physical_valid"], true);
+        assert_eq!(records[1]["fence_signal_ns"], 4_100);
+        assert_eq!(records[1]["fence_exact"], false);
+        assert!(records[2]["fence_signal_ns"].is_null());
+        assert!(records[2]["pageflip_uncertainty_ns"].is_null());
+        assert_eq!(records[2]["physical_valid"], false);
     }
 
     #[test]

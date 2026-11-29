@@ -3846,10 +3846,35 @@ impl NativeRuntime {
                             );
                         }
                     }
-                    if matches!(
-                        frame.reservation,
-                        crate::native_output::presentation::transaction::FramePresentationReservation::Variable(_)
-                    ) {
+                    if let crate::native_output::presentation::transaction::FramePresentationReservation::Variable(variable) = frame.reservation {
+                        if self.presentation_trace.enabled()
+                            && let oblivion_one::native::presentation_timing::PresentationTiming::VrrWindow {
+                                anchor, earliest_present, preferred_present, ..
+                            } = variable.timing()
+                        {
+                            self.presentation_trace.push(PresentationTransactionEvent::VrrFrameTiming {
+                                output_id: self.head.output_id,
+                                transaction_id: frame.transaction_id,
+                                timestamp_ns: timestamp_estimate.presented_at.get(),
+                                frame_id: frame.frame_id,
+                                composite_started_ns: frame.composite_started_at.get(),
+                                rendered_at_ns: frame.rendered_at.get(),
+                                fence_signal_ns: frame.fence_signal.map(|(at, _)| at.get()),
+                                fence_exact: matches!(frame.fence_signal, Some((_, FenceTimestampQuality::ExactSyncFile))),
+                                worker_queued_ns: frame.worker_queued_at.map(|at| at.get()),
+                                submit_started_ns: frame.submit_started_at.get(),
+                                submit_returned_ns: frame.submit_returned_at.get(),
+                                anchor_ns: anchor.get(),
+                                earliest_present_ns: earliest_present.get(),
+                                preferred_present_ns: preferred_present.get(),
+                                pageflip_uncertainty_ns: match timestamp_estimate.uncertainty {
+                                    PageflipTimestampUncertainty::BoundedNs(ns) => Some(ns),
+                                    PageflipTimestampUncertainty::Unbounded => None,
+                                },
+                                physical_valid: variable_physical_violation.is_none(),
+                                prepared_with_overlap: variable.prepared_with_overlap(),
+                            });
+                        }
                         // Variable presentation has no fixed target or commit deadline. Keep
                         // domain-neutral service evidence, and discard any stale fixed miss evidence.
                         pending_proven_deadline_miss.take();

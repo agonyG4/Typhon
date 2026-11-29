@@ -182,6 +182,17 @@ abandoned_before_submit) when perf logging is enabled. Overlapped render
 wall time is not a measured end-to-end latency saving. Do not enable by default
 until real hardware qualification, including cancellation and cursor cases.
 
+Live presentation traces also export `vrr_frame_timing` per composited
+variable primary, keyed by transaction and output. This event preserves actual
+render start/end, sync-file fence timestamp and exactness, worker queue and
+ioctl times, the phase-free VRR anchor/window, overlap provenance, bounded
+pageflip uncertainty and physical validation status. A missing fence or
+unbounded timestamp is JSON null, not a synthesized zero. Use only exact fence
+timestamps and valid bounded pageflips for GPU/KMS latency decomposition.
+Fence completion measures output readiness, not isolated GPU execution time.
+No fixed target/deadline is invented, and no new fence polling or scheduling
+decision is introduced. The event is emitted only with presentation tracing.
+
 Before enabling by default, run A/B captures at 60, 120, 150, 155, 160 and
 165 fps with stable and varying cadence, policy changes, cursor motion,
 GPU load and output lifecycle changes. Compare publish-to-render latency,
