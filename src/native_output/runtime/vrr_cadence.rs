@@ -118,6 +118,9 @@ pub(crate) struct VrrPresentObservation {
     /// Raw DRM vblank sequence, not the scheduler's synthesized sequence.
     pub(crate) raw_sequence: u32,
     pub(crate) timestamp_uncertainty_ns: Option<u64>,
+    /// The physical accounting path accepted this completion as an observation.
+    /// Preserve the raw timestamp and uncertainty for diagnostics regardless.
+    pub(crate) physical_qualified: bool,
     /// Mode of the last confirmed primary presentation, after this flip.
     pub(crate) confirmed_mode: OutputPresentationMode,
     pub(crate) capabilities: VrrCapabilities,
@@ -321,6 +324,7 @@ enum VrrFloorEvidence {
     Unobserved,
     UnknownRange,
     TimestampUncertain,
+    PhysicalUnqualified,
     LongGap,
     AtOrAboveFloor,
     BelowFloorUnknownSequence,
@@ -335,6 +339,7 @@ impl VrrFloorEvidence {
             Self::Unobserved => "unobserved",
             Self::UnknownRange => "unknown_range",
             Self::TimestampUncertain => "timestamp_uncertain",
+            Self::PhysicalUnqualified => "physical_unqualified",
             Self::LongGap => "long_gap",
             Self::AtOrAboveFloor => "at_or_above_floor",
             Self::BelowFloorUnknownSequence => "below_floor_unknown_sequence",
@@ -463,6 +468,7 @@ pub(crate) struct VrrCadenceRecorder {
     nominal_shortest_ns: Option<u64>,
     nominal_longest_ns: Option<u64>,
     last_physical_present_ns: Option<u64>,
+    physical_interval_interrupted: bool,
     last_observation: Option<VrrPresentObservation>,
     last_pageflip_evidence: VrrPageflipEvidence,
     last_primary_observation: Option<VrrPresentObservation>,
@@ -509,6 +515,7 @@ impl VrrCadenceRecorder {
                 .filter(|hz| *hz > 0)
                 .map(|hz| 1_000_000_000 / u64::from(hz)),
             last_physical_present_ns: None,
+            physical_interval_interrupted: false,
             last_observation: None,
             last_pageflip_evidence: VrrPageflipEvidence::default(),
             last_primary_observation: None,
@@ -694,7 +701,8 @@ impl VrrCadenceRecorder {
         let vrr_active = observation.confirmed_mode.uses_vrr();
         // Only bounded, forward observations may train or anchor the scheduler.
         // Transaction/cursor settlement must still happen for an uncertain event.
-        let valid_time = observation.timestamp_uncertainty_ns.is_some()
+        let valid_time = observation.physical_qualified
+            && observation.timestamp_uncertainty_ns.is_some()
             && self
                 .last_physical_present_ns
                 .is_none_or(|previous| now > previous);
@@ -720,18 +728,28 @@ impl VrrCadenceRecorder {
             self.overlap_generation = None;
         }
         if valid_time {
-            if let Some(previous) = self.last_physical_present_ns {
+            if !self.physical_interval_interrupted
+                && let Some(previous) = self.last_physical_present_ns
+            {
                 self.recent_physical_intervals.push(now - previous);
             }
+            self.physical_interval_interrupted = false;
             self.last_physical_present_ns = Some(now);
             self.recent_presents_ns.rotate_left(1);
             self.recent_presents_ns[RECENT_PRESENTS - 1] = Some(now);
+        } else {
+            // Keep the last qualified anchor for monotonicity and late-anchor
+            // evidence, but never train an interval across a rejected event.
+            self.physical_interval_interrupted = true;
+            self.recent_physical_intervals.clear();
         }
         match observation.kind {
             VrrPresentKind::Primary => {
                 // Auto is driven by the fullscreen owner. Only On trains the desktop gate.
-                if observation.timestamp_uncertainty_ns.is_none() {
+                if !valid_time {
                     self.reset_desktop_gate();
+                    self.last_primary_present_ns = None;
+                    self.recent_content_intervals.clear();
                 }
                 if valid_time
                     && matches!(observation.capabilities.policy, VrrPolicy::On)
@@ -800,6 +818,11 @@ impl VrrCadenceRecorder {
             .is_some_and(|prev| prev.output_generation != observation.output_generation)
         {
             self.reset_floor_evidence();
+        }
+        if !observation.physical_qualified {
+            self.reset_floor_evidence();
+            self.last_pageflip_evidence.floor = VrrFloorEvidence::PhysicalUnqualified;
+            return;
         }
         let previous = self.last_observation;
         let evidence = VrrPageflipEvidence::classify(
@@ -1001,6 +1024,7 @@ impl VrrCadenceRecorder {
                 "timestamp_uncertainty_bounded",
                 observation.timestamp_uncertainty_ns.is_some(),
             ),
+            NativePerfField::bool("physical_qualified", observation.physical_qualified),
             NativePerfField::u64(
                 "timestamp_uncertainty_ns",
                 observation.timestamp_uncertainty_ns.unwrap_or(0),
@@ -1121,6 +1145,7 @@ mod tests {
             presented_at_ns,
             raw_sequence: 0,
             timestamp_uncertainty_ns: Some(0),
+            physical_qualified: true,
             confirmed_mode,
             capabilities: VRR_CAPABLE,
             output_generation: 1,
@@ -1893,5 +1918,88 @@ mod tests {
         };
         let recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, Some(edid), None));
         assert_eq!(recorder.longest_interval_ns(), Some(20_833_333));
+    }
+}
+
+#[cfg(test)]
+mod qualified_observation_tests {
+    use super::*;
+    fn observation(kind: VrrPresentKind, now: u64, qualified: bool) -> VrrPresentObservation {
+        VrrPresentObservation {
+            kind,
+            presented_at_ns: now,
+            raw_sequence: 1,
+            timestamp_uncertainty_ns: Some(1_000),
+            physical_qualified: qualified,
+            confirmed_mode: OutputPresentationMode::AdaptiveSync,
+            capabilities: VrrCapabilities {
+                policy: VrrPolicy::On,
+                connector_capable: true,
+                crtc_property_available: true,
+            },
+            output_generation: 1,
+            primary_pending: false,
+            cursor_pending: false,
+        }
+    }
+
+    #[test]
+    fn rejected_primary_does_not_become_an_anchor_or_bridge_intervals() {
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, Some(48)));
+        let start = 1_000_000_000;
+        let period = 6_060_606;
+        for i in 0..6 {
+            recorder.observe_present(observation(
+                VrrPresentKind::Primary,
+                start + i * period,
+                true,
+            ));
+        }
+        let anchor = start + 5 * period;
+        assert!(recorder.overlap_upper_interval_ns(anchor, period).is_some());
+        let rejected = anchor + 2_000_000;
+        recorder.observe_present(observation(VrrPresentKind::Primary, rejected, false));
+        assert!(!recorder.has_recorded_physical_anchor(rejected));
+        assert!(recorder.has_recorded_physical_anchor(anchor));
+        assert_eq!(
+            recorder.last_pageflip_evidence.floor,
+            VrrFloorEvidence::PhysicalUnqualified
+        );
+        assert!(recorder.desktop_cadence_unstable());
+        assert!(recorder.overlap_upper_interval_ns(anchor, period).is_none());
+        let next = anchor + 2 * period;
+        recorder.observe_present(observation(VrrPresentKind::Primary, next, true));
+        assert!(recorder.has_recorded_physical_anchor(next));
+        assert_eq!(recorder.recent_content_intervals.len, 0);
+        assert_eq!(recorder.recent_physical_intervals.len, 0);
+        recorder.observe_present(observation(VrrPresentKind::Primary, next + period, true));
+        assert_eq!(recorder.recent_content_intervals.last(), Some(period));
+        assert_eq!(recorder.recent_physical_intervals.last(), Some(period));
+    }
+
+    #[test]
+    fn unqualified_cursor_retires_submission_without_training_physical_history() {
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, Some(48)));
+        let anchor = 1_000_000_000;
+        recorder.observe_present(observation(VrrPresentKind::Primary, anchor, true));
+        recorder.note_cursor_plane_delta_submitted(Some(anchor + 1000));
+        let rejected = anchor + 2_000_000;
+        recorder.observe_present(observation(VrrPresentKind::CursorOnly, rejected, false));
+        assert!(!recorder.has_recorded_physical_anchor(rejected));
+        assert_eq!(recorder.last_physical_present_ns, Some(anchor));
+        assert_eq!(recorder.cursor_submitted_pending_since_ns, None);
+        assert_eq!(recorder.last_cursor_age_ns, None);
+        assert_eq!(recorder.counters.vrr_cursor_intermediate_updates, 1);
+        assert_eq!(
+            recorder.last_pageflip_evidence.floor,
+            VrrFloorEvidence::PhysicalUnqualified
+        );
+        recorder.observe_present(observation(
+            VrrPresentKind::Primary,
+            anchor + 16_666_667,
+            true,
+        ));
+        assert_eq!(recorder.recent_physical_intervals.len, 0);
+        assert_eq!(recorder.recent_content_intervals.last(), Some(16_666_667));
     }
 }

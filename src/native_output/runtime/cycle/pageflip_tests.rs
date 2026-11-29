@@ -3773,3 +3773,25 @@ fn adaptive_cursor_does_not_round_gaps_or_count_duplicate_vblanks() {
         next.sequence() + 1
     );
 }
+
+#[test]
+fn variable_recovery_commits_one_opportunity_even_after_a_long_receipt_delay() {
+    let anchor = MonotonicTimestampNs::new(1_000_000_000);
+    let mut deadline = PresentationDeadlinePlanner::new(std::time::Duration::from_nanos(6_060_606));
+    deadline.note_presented(anchor);
+    let reserved = deadline.next_variable_opportunity_id().unwrap();
+    let variable = variable_reservation(
+        reserved,
+        anchor,
+        MonotonicTimestampNs::new(anchor.get() + 6_060_606),
+        None,
+    );
+    let receipt = MonotonicTimestampNs::new(anchor.get() + 100_000_000);
+    let claim = prepare_variable_physical_claim(&deadline, variable, receipt).unwrap();
+    deadline.commit_presented(claim);
+    assert_eq!(deadline.last_presented_at(), Some(receipt));
+    assert_eq!(
+        deadline.next_variable_opportunity_id().unwrap().sequence(),
+        reserved.sequence() + 1
+    );
+}

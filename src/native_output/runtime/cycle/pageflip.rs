@@ -435,6 +435,18 @@ fn prepare_adaptive_cursor_presentation(
     deadline.prepare_variable_presented(timestamp.presented_at)
 }
 
+/// Publish the verdict used by physical accounting, not a speculative sample.
+fn observe_qualified_pageflip_cadence(
+    recorder: &mut super::super::vrr_cadence::VrrCadenceRecorder,
+    observation: &mut Option<super::super::vrr_cadence::VrrPresentObservation>,
+    physical_qualified: bool,
+) {
+    if let Some(observation) = observation.as_mut() {
+        observation.physical_qualified = physical_qualified;
+        recorder.observe_scheduler_present(*observation);
+    }
+}
+
 /// Under VRR a cursor-only commit that completes between a primary's
 /// reservation and its pageflip is a physical refresh of its own and consumes
 /// the reserved opportunity, so the pageflip lands on a later one. Only an
@@ -2759,6 +2771,7 @@ impl NativeRuntime {
                 _ => None,
             };
             let mut cursor_timestamp_estimate = None;
+            let mut cursor_physical_qualified = false;
             if cursor_commit {
                 let monotonic_before_sample_ns = monotonic_now_ns()?;
                 let compositor_receive_us = sample_clock_microseconds(*drm_timestamp_clock)?;
@@ -2790,6 +2803,7 @@ impl NativeRuntime {
                 } else {
                     Some(presentation_deadline.prepare_presented(cursor_presented_at))
                 };
+                cursor_physical_qualified = prepared_cursor_presentation.is_some();
                 let cursor_kms_evidence = if *kms_commit_worker_transport
                     == crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker
                 {
@@ -3066,6 +3080,7 @@ impl NativeRuntime {
                             PageflipTimestampUncertainty::Unbounded => None,
                         }
                     }),
+                    physical_qualified: cursor_commit && cursor_physical_qualified,
                     confirmed_mode: confirmed_kms_presentation.mode,
                     capabilities: super::super::vrr_cadence::VrrCapabilities {
                         policy: *vrr_policy,
@@ -3165,12 +3180,6 @@ impl NativeRuntime {
                         PageflipTimestampUncertainty::BoundedNs(value) => Some(value),
                         PageflipTimestampUncertainty::Unbounded => None,
                     };
-                    vrr_cadence.observe_scheduler_present(*observation);
-                    if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout {
-                        explicit.set_desktop_vrr_cadence_unstable(
-                            vrr_cadence.desktop_cadence_unstable(),
-                        );
-                    }
                 }
                 *last_primary_presented_at_ns = Some(presented_at_ns);
                 let mut completed_physical_identity = None;
@@ -3355,6 +3364,17 @@ impl NativeRuntime {
                     )?;
                     let physical_claim = prepared_physical.claim();
                     presentation_deadline.commit_presented(prepared_physical);
+                    observe_qualified_pageflip_cadence(
+                        vrr_cadence,
+                        &mut vrr_observation,
+                        variable_violation.is_none()
+                            && physical_claim.presentation_time == presented_at,
+                    );
+                    if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout {
+                        explicit.set_desktop_vrr_cadence_unstable(
+                            vrr_cadence.desktop_cadence_unstable(),
+                        );
+                    }
                     if self.presentation_trace.enabled()
                         && let Some(variable) = reservation.variable()
                         && let oblivion_one::native::presentation_timing::PresentationTiming::VrrWindow {
@@ -3782,14 +3802,18 @@ impl NativeRuntime {
                             )?;
                         }
                     }
-                    if variable_physical_violation.is_some() {
-                        let conservative_anchor = presentation_deadline
-                            .prepare_presented(MonotonicTimestampNs::new(compositor_receive_ns))
-                            .no_earlier_than(physical_claim);
-                        presentation_deadline.commit_presented(conservative_anchor);
-                    } else {
-                        presentation_deadline.commit_presented(prepared_physical);
-                    }
+                    // The prepared claim already contains the conservative
+                    // receipt anchor on rejection and the exact variable
+                    // opportunity. Do not round the gap into fixed refreshes.
+                    presentation_deadline.commit_presented(prepared_physical);
+                    observe_qualified_pageflip_cadence(
+                        vrr_cadence,
+                        &mut vrr_observation,
+                        variable_physical_violation.is_none()
+                            && physical_claim.presentation_time == presented_at,
+                    );
+                    explicit
+                        .set_desktop_vrr_cadence_unstable(vrr_cadence.desktop_cadence_unstable());
                     self.presentation_trace.push(
                         PresentationTransactionEvent::PresentedTransition {
                             transaction_id,
@@ -4517,6 +4541,8 @@ impl NativeRuntime {
                     } else {
                         server.finish_frame_with_presentation(presentation);
                     }
+                    // Compatibility path has no explicit variable reservation.
+                    observe_qualified_pageflip_cadence(vrr_cadence, &mut vrr_observation, true);
                 }
                 frame_pacing.note_pageflip_exact(
                     completed_physical_identity,

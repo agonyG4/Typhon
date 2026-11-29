@@ -429,3 +429,20 @@ from adaptive cursor completion. The cursor KMS service deadlines and
 arbitration remain unchanged; this is accounting, not a new cursor
 submission policy. Hardware testing of cursor motion and policy transitions
 remains required.
+
+### Qualified cadence publication
+
+Publish the scheduler's VRR observation only after the corresponding
+physical claim has been validated and committed. For a rejected variable
+primary, the receipt-based recovery claim is still committed exactly
+once, but its raw timestamp cannot enter the cadence or late-anchor
+history. Reject a floored timestamp as cadence evidence as well. Cursor
+completion supplies the same qualification verdict as the adaptive clock;
+retire cursor service ownership even when there is no distinct refresh.
+Keep raw timestamp uncertainty separate from physical qualification in
+traces. Invalidate interrupted physical intervals and, for rejected primary
+observations, reset the content cadence and desktop gate. Do not bridge an
+unknown primary with an artificial long sample. The diagnostic floor
+classifier respects the same qualification verdict. Composited recovery
+commits the exact prepared physical claim, just as direct recovery does,
+without rounding receipt delay into extra fixed-refresh opportunities.
