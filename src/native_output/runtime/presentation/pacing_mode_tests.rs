@@ -1,7 +1,8 @@
 use super::super::planner::{
     fresh_composited_reactive_target, late_latched_render_target, plan_scheduled_target_for_budget,
     plan_scheduled_target_for_mode, plan_visual_target_for_budget,
-    reactive_or_commit_timing_target, visual_target_deadline_for_mode,
+    reactive_or_commit_timing_target, update_late_latched_render_target,
+    visual_target_deadline_for_mode,
 };
 use super::kms_worker::{
     ValidationBaseInvalidationDisposition, WorkerRejectionKind, direct_rejection_policy,
@@ -308,6 +309,43 @@ fn late_latch_starts_the_render_its_cost_before_the_same_refresh() {
         FRESH_REACTIVE_ANCHOR_NS + FRESH_REACTIVE_REFRESH_NS - 3_000_000 - 250_000
     );
     assert!(latched.render_start_deadline > now);
+}
+
+#[test]
+fn armed_late_latch_never_slides_later_on_prediction_changes() {
+    let planner = fresh_reactive_planner();
+    let now = MonotonicTimestampNs::new(FRESH_REACTIVE_ANCHOR_NS + 300_000);
+    let previous = late_latched_render_target(
+        &planner,
+        now,
+        Duration::from_millis(3),
+        2_000_000,
+        FRESH_REACTIVE_APPLY_GUARD_NS,
+        250_000,
+    )
+    .unwrap();
+    let retry_at = MonotonicTimestampNs::new(now.get() + 100_000);
+    let retry = |now, cost, floor| {
+        update_late_latched_render_target(
+            &planner,
+            Some(previous),
+            now,
+            Duration::from_micros(cost),
+            floor,
+            FRESH_REACTIVE_APPLY_GUARD_NS,
+            250_000,
+        )
+    };
+    let cheaper = retry(retry_at, 1000, 500_000).unwrap();
+    assert_eq!(cheaper.physical_claim(), previous.physical_claim());
+    assert_eq!(
+        cheaper.render_start_deadline,
+        previous.render_start_deadline
+    );
+    let costlier = retry(retry_at, 4000, 2_000_000).unwrap();
+    assert!(costlier.render_start_deadline < previous.render_start_deadline);
+    assert_eq!(retry(previous.render_start_deadline, 1000, 500_000), None);
+    assert_eq!(retry(retry_at, 1000, FRESH_REACTIVE_REFRESH_NS), None);
 }
 
 #[test]

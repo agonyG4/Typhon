@@ -10,10 +10,10 @@ use super::frame::{
 };
 use super::planner::{
     NativePresentationPath, NativePresentationPlanInput, cursor_primary_ordering_target,
-    fresh_composited_reactive_target, late_latched_render_target, pacing_mode_for_target,
-    pending_fixed_target_for_scanout, plan_native_presentation_path,
-    plan_runtime_cursor_service_opportunity, plan_visual_target_for_budget,
-    prepare_presentation_target, reactive_or_commit_timing_target, render_start_late_latch,
+    fresh_composited_reactive_target, pacing_mode_for_target, pending_fixed_target_for_scanout,
+    plan_native_presentation_path, plan_runtime_cursor_service_opportunity,
+    plan_visual_target_for_budget, prepare_presentation_target, reactive_or_commit_timing_target,
+    render_start_late_latch, update_late_latched_render_target,
 };
 use super::presentation_cursor::*;
 use super::presentation_direct::{
@@ -877,8 +877,9 @@ impl NativeRuntime {
             && pending_target.is_none()
             && frame_scheduler.visual_work_queued())
         .then(|| {
-            late_latched_render_target(
+            update_late_latched_render_target(
                 presentation_deadline,
+                *render_latch_target,
                 scheduler_now,
                 predicted_total_cost,
                 prediction.p90_recent_render_ns,
@@ -1533,6 +1534,9 @@ impl NativeRuntime {
                     return Ok(());
                 }
             }
+            // Admission consumes the latch, including a render forced earlier
+            // by another valid scheduler path.
+            *render_latch_target = None;
             let render_ahead = scheduler_decision == SchedulerDecision::RenderAhead;
             let mut direct_submitted = false;
             let mut direct_suppressed = false;

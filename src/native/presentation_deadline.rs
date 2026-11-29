@@ -420,9 +420,14 @@ impl PresentationDeadlinePlanner {
         predicted_total_cost: Duration,
     ) -> Option<PresentationTarget> {
         let ready_at = now.checked_add(predicted_total_cost)?;
-        let eligible_at = MonotonicTimestampNs::new(ready_at.get().max(requested_target.get()));
-        let earliest_feasible_sequence = self.earliest_reachable(ready_at)?.0;
-        let (sequence, presentation_time, estimated) = self.earliest_reachable(eligible_at)?;
+        let feasible = self.earliest_reachable(ready_at)?;
+        let earliest_feasible_sequence = feasible.0;
+        let (sequence, presentation_time, estimated) =
+            if requested_target <= ready_at || (!feasible.2 && requested_target <= feasible.1) {
+                feasible
+            } else {
+                self.earliest_reachable(requested_target)?
+            };
         let mut target = self.make_target(
             sequence,
             presentation_time,

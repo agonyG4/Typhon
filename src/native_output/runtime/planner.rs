@@ -458,6 +458,48 @@ pub(super) fn late_latched_render_target(
     Some(target)
 }
 
+/// Re-evaluate a not-yet-consumed render latch without sliding its wake-up
+/// later when the prediction becomes cheaper or the candidate slips a refresh.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn update_late_latched_render_target(
+    planner: &PresentationDeadlinePlanner,
+    previous: Option<PresentationTarget>,
+    now: MonotonicTimestampNs,
+    predicted_total_cost: Duration,
+    recent_render_floor_ns: u64,
+    apply_guard_ns: u64,
+    margin_ns: u64,
+) -> Option<PresentationTarget> {
+    let previous = previous.filter(|target| {
+        planner.is_current(*target)
+            && planner
+                .last_presented_at()
+                .is_none_or(|at| at < target.presentation_time)
+    });
+    if previous.is_some_and(|target| target.render_start_deadline <= now) {
+        return None;
+    }
+    let mut candidate = late_latched_render_target(
+        planner,
+        now,
+        predicted_total_cost,
+        recent_render_floor_ns,
+        apply_guard_ns,
+        margin_ns,
+    )?;
+    if let Some(previous) = previous {
+        if candidate.physical_claim().sequence > previous.physical_claim().sequence {
+            // Waiting for a later refresh would compound the missed opportunity.
+            // Let the regular render admission select the reachable target now.
+            return None;
+        }
+        candidate.render_start_deadline = candidate
+            .render_start_deadline
+            .min(previous.render_start_deadline);
+    }
+    Some(candidate)
+}
+
 #[cfg(test)]
 pub(super) fn plan_scheduled_target_for_mode(
     planner: &mut PresentationDeadlinePlanner,
