@@ -831,6 +831,10 @@ fn parse_wallframe_command(
     positionals: &[String],
 ) -> Result<(&'static str, &'static str, serde_json::Value), AstreactlError> {
     match positionals {
+        [subcommand, json] if subcommand == "color" => {
+            let args = serde_json::from_str(json).map_err(|_| AstreactlError::Usage("wallframe color needs adjustment JSON".into()))?;
+            Ok(("wallframe","wallpaper.color.set",args))
+        }
         [subcommand, path] if subcommand == "snapshot" => {
             let path = std::path::absolute(path).map_err(|_| {
                 AstreactlError::Usage("wallframe snapshot needs a file path".to_string())

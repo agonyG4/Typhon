@@ -169,6 +169,7 @@ fn decode_command_result(
             serde_json::from_value::<crate::control_snapshots::PresentationTraceSnapshot>(value)
                 .map(AstreactlResult::PresentationTrace)
         }
+        "wallpaper.color.set" => Ok(AstreactlResult::WallpaperColor(value)),
         "wallframe.snapshot" => {
             serde_json::from_value::<crate::control_snapshots::WallframeSnapshot>(value)
                 .map(AstreactlResult::WallframeSnapshot)

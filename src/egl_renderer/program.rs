@@ -89,7 +89,7 @@ fn compile_shader(
     Ok(shader)
 }
 
-const EGL_VERTEX_SHADER: &str = r#"#version 300 es
+pub(super) const EGL_VERTEX_SHADER: &str = r#"#version 300 es
 layout(location = 0) in vec2 a_position;
 layout(location = 1) in vec2 a_uv;
 out vec2 v_uv;
@@ -488,7 +488,7 @@ mod tests {
     }
 }
 
-const CAPTURE_VERTEX_SHADER: &str = r#"#version 300 es
+pub(super) const CAPTURE_VERTEX_SHADER: &str = r#"#version 300 es
 layout(location = 0) in vec2 a_position;
 layout(location = 1) in vec2 a_uv;
 uniform vec2 u_capture_output_size;

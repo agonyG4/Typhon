@@ -1295,6 +1295,7 @@ pub enum AstreactlResult {
     PresentationPolicy(PresentationPolicySnapshot),
     PresentationTrace(PresentationTraceSnapshot),
     WallframeSnapshot(WallframeSnapshot),
+    WallpaperColor(serde_json::Value),
     DisplayWhitepoint(DisplayWhitepointSnapshot),
     DisplayNightShift(DisplayNightShiftSnapshot),
     DisplayVrr(DisplayVrrSnapshot),

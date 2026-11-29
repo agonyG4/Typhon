@@ -1562,17 +1562,17 @@ mod tests {
             writable: false,
             sample_not_before: None,
         };
-        assert!(!watch.ready());
+        assert!(!watch.frame_ready(false));
         watch.writable = true;
-        assert!(watch.ready());
+        assert!(watch.frame_ready(false));
         watch.writable = false;
         writer.write_all(b"x").unwrap();
-        assert!(watch.ready());
+        assert!(watch.frame_ready(false));
         let mut reader = UnixStream::from(fd.try_clone().unwrap());
         let mut byte = [0];
         reader.read_exact(&mut byte).unwrap();
-        assert!(!watch.ready());
+        assert!(!watch.frame_ready(false));
         drop(writer);
-        assert!(watch.ready());
+        assert!(watch.frame_ready(false));
     }
 }

@@ -51,6 +51,8 @@ mod scene_state;
 pub(crate) mod screencopy_blit;
 mod vertex_stream;
 #[cfg(feature = "wallpaper-runtime")]
+pub(crate) mod wallpaper_color;
+#[cfg(feature = "wallpaper-runtime")]
 pub(crate) mod wallpaper;
 
 pub(in crate::egl_renderer) use checkpoint::{
@@ -462,6 +464,10 @@ impl GlesSceneRenderer {
             effect_runtime,
             scene_state: SceneRenderState {
                 program,
+                #[cfg(feature = "wallpaper-runtime")]
+                wallpaper_color: None,
+                #[cfg(feature = "wallpaper-runtime")]
+                wallpaper_color_programs: Default::default(),
                 presentation_opacity_location,
                 corner_rect_location,
                 corner_radius_location,
@@ -1242,10 +1248,11 @@ impl GlesSceneRenderer {
         framebuffer_origin: OutputFramebufferOrigin,
     ) -> RendererResult<EglFrameOutcome> {
         #[cfg(feature = "wallpaper-runtime")]
-        let (request, wallpaper_revision, wallpaper_dirty) = {
+        let (mut request, mut wallpaper_revision, mut wallpaper_dirty) = {
             let mut revision = None;
             let mut dirty = false;
             if let Some((output, paper, visible, refresh_millihz)) = request.wallpaper_output
+                && crate::egl_renderer::wallpaper::provider_may_render()
                 && request.window_preview.is_none()
                 && !self.effect_runtime.capture_in_progress
             {
@@ -1268,6 +1275,28 @@ impl GlesSceneRenderer {
             }
             (request, revision, dirty)
         };
+        #[cfg(feature = "wallpaper-runtime")]
+        if request.window_preview.is_none() && !self.effect_runtime.capture_in_progress
+            && (self.scene_state.wallpaper_color.is_some() || wallpaper_color::enabled()) {
+            let value = wallpaper_color::current();
+            let active = if value == wallpaper_color::Adjustment::default() { None } else {
+                request.wallpaper_output.and_then(|(_,paper,_,_)| {
+                    let layer = paper.map(EglDrawLayer::Surface).or_else(|| self.resources.wallpaper_pixel_source().map(|(layer,_)|layer))?;
+                    Some(wallpaper_color::Active { layer, value })
+                })
+            };
+            if self.scene_state.wallpaper_color != active {
+                self.scene_state.wallpaper_color = active;
+                self.invalidate_presented_damage_history();
+                request.current_damage = Some(OutputDamage::Full);
+                // Color changes alter causal pixels even without a client commit.
+                if self.resources.wallpaper_pixel_source().is_some() {
+                    self.note_wallpaper_content_changed();
+                    wallpaper_revision = Some(self.wallpaper_revision.current());
+                    wallpaper_dirty = true;
+                }
+            }
+        }
         // No EGL binding changes occur inside the frame pipeline.
         let _context_scope = gl_dedup::begin_frame_context();
         let Self {

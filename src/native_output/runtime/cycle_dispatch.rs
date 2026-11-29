@@ -1485,6 +1485,19 @@ impl NativeRuntime {
                 }),
             ));
         }
+        #[cfg(feature = "wallpaper-runtime")]
+        if command == ControlCommand::WallpaperColorSet {
+            let Ok(value) = serde_json::from_value::<crate::egl_renderer::wallpaper_color::Adjustment>(request.args) else {
+                return Some(ControlResponse::failure(request.id,ControlError::new(ControlErrorCode::InvalidArgument,"Invalid wallpaper color adjustment")));
+            };
+            if !value.valid() {
+                return Some(ControlResponse::failure(request.id,ControlError::new(ControlErrorCode::InvalidArgument,"Wallpaper color adjustment out of range")));
+            }
+            if crate::egl_renderer::wallpaper_color::set(value) {
+                self.queued_redraw_requested = true;
+            }
+            return Some(ControlResponse::success(request.id,serde_json::json!(value)));
+        }
         if command == ControlCommand::WallframeSnapshot {
             let path = serde_json::from_value::<WallframeSnapshotArgs>(request.args)
                 .ok()

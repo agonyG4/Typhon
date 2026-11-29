@@ -43,6 +43,10 @@ pub(in crate::egl_renderer) fn establish_scene_gl_state(
 /// Ordinary scene replay, composition, output, and checkpoint state.
 pub(crate) struct SceneRenderState {
     pub(in crate::egl_renderer) program: GlProgram,
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) wallpaper_color: Option<super::wallpaper_color::Active>,
+    #[cfg(feature = "wallpaper-runtime")]
+    pub(super) wallpaper_color_programs: super::wallpaper_color::Programs,
     pub(in crate::egl_renderer) presentation_opacity_location: Option<glow::UniformLocation>,
     pub(in crate::egl_renderer) corner_rect_location: Option<glow::UniformLocation>,
     pub(in crate::egl_renderer) corner_radius_location: Option<glow::UniformLocation>,
@@ -1151,6 +1155,8 @@ mod geometry_residency_tests {
 
 impl SceneRenderState {
     pub(in crate::egl_renderer) fn destroy_gl_resources(&mut self, gl: &glow::Context) {
+        #[cfg(feature = "wallpaper-runtime")]
+        self.wallpaper_color_programs.destroy(gl);
         self.repaint_gpu_timer.destroy(gl);
         self.scene_vertex_stream.destroy(gl);
         self.overlay_vertex_stream.destroy(gl);

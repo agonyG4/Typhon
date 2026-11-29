@@ -637,6 +637,18 @@ impl EffectExecutionContext<'_> {
         )
     }
 
+    #[cfg(feature = "wallpaper-runtime")]
+    fn draw_adjusted_wallpaper(&mut self, command: &EglDrawCommand,
+        opacity: f32, target_space: crate::egl_renderer::lifecycle::LifecycleRenderTargetSpace,
+    ) -> RendererResult<bool> {
+        let Some(active) = self.scene.wallpaper_color.filter(|active| active.layer == command.layer) else { return Ok(false); };
+        let capture = self.capture_program_bound();
+        let original = if capture { self.runtime.capture_program } else { self.scene.program };
+        self.scene.wallpaper_color_programs.draw(self.gl,active,original,capture,target_space,opacity,
+            command.vertex_start as i32,command.vertex_count as i32)?;
+        Ok(true)
+    }
+
     fn draw_command_region_plan(
         &mut self,
         effect_plan: bool,
@@ -1005,13 +1017,15 @@ impl EffectExecutionContext<'_> {
                     commands_rejected_outside_damage += 1;
                     continue;
                 }
-                unsafe {
-                    self.gl.draw_arrays(
-                        glow::TRIANGLES,
-                        command.vertex_start as i32,
-                        command.vertex_count as i32,
-                    );
-                }
+                #[cfg(feature = "wallpaper-runtime")]
+                let adjusted = self.scene.wallpaper_color.is_some() && self.draw_adjusted_wallpaper(&command,
+                    if self.scene.capture_unattenuated_visual_group == command.visual_group { 1.0 }
+                    else { self.scene.presentation_opacities.get(planned.command_index).copied().unwrap_or(1.0) }, target_space)?;
+                #[cfg(not(feature = "wallpaper-runtime"))]
+                let adjusted = false;
+                if !adjusted { unsafe {
+                    self.gl.draw_arrays(glow::TRIANGLES,command.vertex_start as i32,command.vertex_count as i32);
+                }}
                 commands_executed += 1;
                 draw_calls += 1;
                 command_draw_calls = command_draw_calls.saturating_add(1);
@@ -1687,12 +1701,16 @@ impl EffectExecutionContext<'_> {
                 }
                 self.set_corner_mask_uniforms(&corner_locations, command.corner_mask);
                 self.set_shadow_uniforms(&shadow_locations, command.shadow_mask);
-                self.gl.draw_arrays(
-                    glow::TRIANGLES,
-                    command.vertex_start as i32,
-                    command.vertex_count as i32,
-                );
             }
+            #[cfg(feature = "wallpaper-runtime")]
+            let adjusted = scene && self.scene.wallpaper_color.is_some() && self.draw_adjusted_wallpaper(&command,
+                if self.scene.capture_unattenuated_visual_group == command.visual_group { 1.0 }
+                else { self.scene.presentation_opacities.get(command_index).copied().unwrap_or(1.0) }, target_space)?;
+            #[cfg(not(feature = "wallpaper-runtime"))]
+            let adjusted = false;
+            if !adjusted { unsafe {
+                self.gl.draw_arrays(glow::TRIANGLES,command.vertex_start as i32,command.vertex_count as i32);
+            }}
             commands_executed += 1;
             draw_calls += 1;
         }
