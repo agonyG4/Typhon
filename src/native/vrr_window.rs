@@ -9,9 +9,31 @@ use crate::native::presentation_timing::PresentationTiming;
 use std::time::Duration;
 
 /// Shared immutable runtime flag for receipt capture and overlap admission.
+/// The default permits only the guarded preparation path, not extra KMS credit.
 pub fn experimental_render_overlap_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("OBLIVION_ONE_VRR_RENDER_AHEAD").is_ok_and(|v| v == "on"))
+    *ENABLED.get_or_init(|| {
+        render_overlap_flag(std::env::var_os("OBLIVION_ONE_VRR_RENDER_AHEAD").as_deref())
+    })
+}
+
+fn render_overlap_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|value| value == "on")
+}
+
+#[cfg(test)]
+mod overlap_flag_tests {
+    use super::render_overlap_flag;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn render_overlap_defaults_on_and_explicit_off_is_preserved() {
+        assert!(render_overlap_flag(None));
+        assert!(render_overlap_flag(Some(OsStr::new("on"))));
+        for value in ["off", "", "invalid", "force"] {
+            assert!(!render_overlap_flag(Some(OsStr::new(value))));
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

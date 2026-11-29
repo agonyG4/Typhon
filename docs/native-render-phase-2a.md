@@ -196,7 +196,7 @@ reactor demotion, and acknowledges render-pool generation rebind before the
 reactor is rearmed.
 
 `OBLIVION_ONE_RENDER_WORKER=off|auto|force` selects the explicit Atomic
-transport and defaults to `off`. `auto` may fall back to synchronous setup only
+transport and defaults to `auto`. `auto` may fall back to synchronous setup only
 before the worker has taken active renderer ownership; `force` reports startup
 failure instead. Once worker ownership is active, renderer failures enter
 controlled failure handling and never move EGL/GL state back to the reactor.

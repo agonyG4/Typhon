@@ -150,11 +150,14 @@ protocol ownership before changing either, retaining the framebuffer, fence,
 frame batch and transaction identity. The worker and synchronous submission
 paths reject unbound reservations.
 
-The experimental runtime path is opt-in with
-`OBLIVION_ONE_VRR_RENDER_AHEAD=on`. Both synchronous rendering and the Atomic
-Render Worker can prepare an overlapping successor; KMS worker transport
-remains required. It is disabled by default. The Render Worker combination
-has not yet completed hardware qualification.
+The guarded VRR render-ahead path is enabled by default
+(`OBLIVION_ONE_VRR_RENDER_AHEAD=off` restores reactive-only preparation).
+Both synchronous rendering and the Atomic Render Worker can prepare an
+overlapping successor; KMS worker transport remains required. NVIDIA
+165 Hz hardware qualification exercised 547 overlapping reservations,
+including 172 whose render worker completed after the predecessor pageflip.
+All 547 bound successfully. This qualifies the tested ownership path,
+not a universal latency improvement or every hardware configuration.
 A new owner commit with stable near-ceiling cadence can obtain preparation
 capacity of two, while ordinary adaptive buffering credit remains one.
 The scheduler never allows a second queued primary for the variable owner.
@@ -193,8 +196,9 @@ prediction retain their independent cadence. KMS worker events already reenter
 presentation planning; the wake planner deliberately does not poll speculative
 overlap. Collect `native.vrr_render_ahead` events (prepared, bound, abandoned,
 abandoned_before_submit) when perf logging is enabled. Overlapped render
-wall time is not a measured end-to-end latency saving. Do not enable by default
-until real hardware qualification, including cancellation and cursor cases.
+wall time is not a measured end-to-end latency saving. The default retains
+all admission and last-mile revalidation gates. Further cancellation,
+cursor, other-GPU and latency qualification remains useful.
 
 Live presentation traces also export `vrr_frame_timing` per composited
 variable primary, keyed by transaction and output. This event preserves actual
