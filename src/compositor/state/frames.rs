@@ -306,14 +306,16 @@ impl CompositorState {
         }
         for pending in feedbacks {
             if !pending.surface.is_alive() || presentation.clock != self.presentation_clock {
-                client_pacing_log(
-                    "presentation_feedback_completed",
-                    &[
-                        ("surface", pending.surface_id.to_string()),
-                        ("feedback", format!("{:?}", pending.feedback.id())),
-                        ("outcome", "discarded".to_string()),
-                    ],
-                );
+                if client_pacing_enabled() {
+                    client_pacing_log(
+                        "presentation_feedback_completed",
+                        &[
+                            ("surface", pending.surface_id.to_string()),
+                            ("feedback", format!("{:?}", pending.feedback.id())),
+                            ("outcome", "discarded".to_string()),
+                        ],
+                    );
+                }
                 pending.feedback.discarded();
                 continue;
             }
@@ -332,24 +334,26 @@ impl CompositorState {
                 sequence as u32,
                 flags,
             );
-            client_pacing_log(
-                "presentation_feedback_completed",
-                &[
-                    ("surface", pending.surface_id.to_string()),
-                    (
-                        "root",
-                        self.root_surface_id_for_surface(pending.surface_id)
-                            .to_string(),
-                    ),
-                    (
-                        "client",
-                        format!("{:?}", self.surface_client_ids.get(&pending.surface_id)),
-                    ),
-                    ("feedback", format!("{:?}", pending.feedback.id())),
-                    ("outcome", "presented".to_string()),
-                    ("sequence", sequence.to_string()),
-                ],
-            );
+            if client_pacing_enabled() {
+                client_pacing_log(
+                    "presentation_feedback_completed",
+                    &[
+                        ("surface", pending.surface_id.to_string()),
+                        (
+                            "root",
+                            self.root_surface_id_for_surface(pending.surface_id)
+                                .to_string(),
+                        ),
+                        (
+                            "client",
+                            format!("{:?}", self.surface_client_ids.get(&pending.surface_id)),
+                        ),
+                        ("feedback", format!("{:?}", pending.feedback.id())),
+                        ("outcome", "presented".to_string()),
+                        ("sequence", sequence.to_string()),
+                    ],
+                );
+            }
         }
     }
 
@@ -463,18 +467,20 @@ impl CompositorState {
                 .callbacks_captured
                 .saturating_add(callback_count as u64);
             self.frame_callback_metrics.last_callback_capture_batch_id = Some(batch_id.get());
-            client_pacing_log(
-                "frame_callbacks_captured",
-                &[
-                    ("frame_batch_id", batch_id.get().to_string()),
-                    ("frame_id", frame_id.to_string()),
-                    ("count", callback_count.to_string()),
-                    (
-                        "callback_commit_ns",
-                        callback_commit_ns.unwrap_or_default().to_string(),
-                    ),
-                ],
-            );
+            if client_pacing_enabled() {
+                client_pacing_log(
+                    "frame_callbacks_captured",
+                    &[
+                        ("frame_batch_id", batch_id.get().to_string()),
+                        ("frame_id", frame_id.to_string()),
+                        ("count", callback_count.to_string()),
+                        (
+                            "callback_commit_ns",
+                            callback_commit_ns.unwrap_or_default().to_string(),
+                        ),
+                    ],
+                );
+            }
         }
         let captured_releases = dmabuf_releases_to_complete_on_present.len();
         let active_scene_surface_ids = self
@@ -495,18 +501,20 @@ impl CompositorState {
             .buffer_release_metrics
             .buffer_releases_captured
             .saturating_add(captured_releases as u64);
-        client_pacing_log(
-            "buffer_releases_captured",
-            &[
-                ("frame_batch_id", batch_id.get().to_string()),
-                ("frame_id", frame_id.to_string()),
-                ("count", captured_releases.to_string()),
-                (
-                    "dmabuf_count",
-                    dmabuf_releases_to_complete_on_present.len().to_string(),
-                ),
-            ],
-        );
+        if client_pacing_enabled() {
+            client_pacing_log(
+                "buffer_releases_captured",
+                &[
+                    ("frame_batch_id", batch_id.get().to_string()),
+                    ("frame_id", frame_id.to_string()),
+                    ("count", captured_releases.to_string()),
+                    (
+                        "dmabuf_count",
+                        dmabuf_releases_to_complete_on_present.len().to_string(),
+                    ),
+                ],
+            );
+        }
         let previous = self.frame_batches.insert(
             batch_id,
             CompositorFrameBatch {
@@ -799,13 +807,15 @@ impl CompositorState {
             for obligation in deferred {
                 self.push_deferred_dmabuf_release(obligation);
             }
-            client_pacing_log(
-                "buffer_releases_deferred_without_gpu_proof",
-                &[
-                    ("frame_batch_id", batch_id.get().to_string()),
-                    ("count", deferred_count.to_string()),
-                ],
-            );
+            if client_pacing_enabled() {
+                client_pacing_log(
+                    "buffer_releases_deferred_without_gpu_proof",
+                    &[
+                        ("frame_batch_id", batch_id.get().to_string()),
+                        ("count", deferred_count.to_string()),
+                    ],
+                );
+            }
         }
         batch
     }
@@ -849,15 +859,17 @@ impl CompositorState {
         let release_count = batch.dmabuf_releases_to_complete_on_present.len();
         self.retired_frame_batches.insert(batch_id, batch);
         self.rebuild_scene_work_index();
-        client_pacing_log(
-            "buffer_releases_retired",
-            &[
-                ("frame_batch_id", batch_id.get().to_string()),
-                ("frame_id", frame_id.to_string()),
-                ("count", release_count.to_string()),
-                ("reason", format!("{reason:?}")),
-            ],
-        );
+        if client_pacing_enabled() {
+            client_pacing_log(
+                "buffer_releases_retired",
+                &[
+                    ("frame_batch_id", batch_id.get().to_string()),
+                    ("frame_id", frame_id.to_string()),
+                    ("count", release_count.to_string()),
+                    ("reason", format!("{reason:?}")),
+                ],
+            );
+        }
         self.clear_legacy_batch_reference(batch_id);
     }
 
@@ -894,14 +906,16 @@ impl CompositorState {
         self.complete_frame_callbacks(batch.callbacks);
         self.clear_legacy_batch_reference(batch_id);
         self.rebuild_scene_work_index();
-        client_pacing_log(
-            "buffer_releases_completed_after_abandonment",
-            &[
-                ("frame_batch_id", batch_id.get().to_string()),
-                ("frame_id", frame_id.to_string()),
-                ("reason", format!("{reason:?}")),
-            ],
-        );
+        if client_pacing_enabled() {
+            client_pacing_log(
+                "buffer_releases_completed_after_abandonment",
+                &[
+                    ("frame_batch_id", batch_id.get().to_string()),
+                    ("frame_id", frame_id.to_string()),
+                    ("reason", format!("{reason:?}")),
+                ],
+            );
+        }
     }
 
     pub(in crate::compositor) fn complete_presented_frame_batch(
@@ -918,7 +932,7 @@ impl CompositorState {
             .expect("missing compositor frame batch at presentation");
         self.note_frame_callbacks_at_pageflip(batch_id, render_completed_ns, callbacks_remaining);
         self.complete_frame_callbacks_at_presentation_fallback(batch_id);
-        let batch = self.take_presented_frame_batch(frame_id, batch_id);
+        let mut batch = self.take_presented_frame_batch(frame_id, batch_id);
         if !matches!(presentation.kind, PresentationKind::Tearing) {
             for claim in &batch.fifo_barrier_claims {
                 self.clear_fifo_barrier_claim(*claim, FifoBarrierClearReason::Presented);
@@ -927,7 +941,7 @@ impl CompositorState {
         for claim in &batch.commit_timing_target_claims {
             self.complete_commit_timing_claim(*claim, presentation);
         }
-        let surface_damage = batch.surface_damage.clone();
+        let surface_damage = batch.surface_damage.take();
         let batch = self.complete_frame_batch_releases(batch_id, batch);
         self.note_session_lock_frame_presented(batch_id);
         if let Some(surface_damage) = surface_damage {
@@ -1085,14 +1099,16 @@ impl CompositorState {
     ) -> CompositorFrameBatch {
         let frame_id = batch.frame_id;
         let dmabuf_releases = std::mem::take(&mut batch.dmabuf_releases_to_complete_on_present);
-        client_pacing_log(
-            "buffer_releases_completed_on_present",
-            &[
-                ("frame_batch_id", batch_id.get().to_string()),
-                ("frame_id", frame_id.to_string()),
-                ("count", dmabuf_releases.len().to_string()),
-            ],
-        );
+        if client_pacing_enabled() {
+            client_pacing_log(
+                "buffer_releases_completed_on_present",
+                &[
+                    ("frame_batch_id", batch_id.get().to_string()),
+                    ("frame_id", frame_id.to_string()),
+                    ("count", dmabuf_releases.len().to_string()),
+                ],
+            );
+        }
         for obligation in dmabuf_releases {
             let _ = self.complete_dmabuf_release_if_inactive(batch_id, frame_id, obligation);
         }
@@ -1112,13 +1128,15 @@ impl CompositorState {
                 .buffer_release_metrics
                 .buffer_releases_discarded
                 .saturating_add(1);
-            client_pacing_log(
-                "buffer_release_scrubbed",
-                &[
-                    ("buffer", format!("{:?}", buffer.id())),
-                    ("outcome", "dead_resource".to_string()),
-                ],
-            );
+            if client_pacing_enabled() {
+                client_pacing_log(
+                    "buffer_release_scrubbed",
+                    &[
+                        ("buffer", format!("{:?}", buffer.id())),
+                        ("outcome", "dead_resource".to_string()),
+                    ],
+                );
+            }
             return;
         }
         match buffer.send_event(wl_buffer::Event::Release) {
@@ -1127,26 +1145,30 @@ impl CompositorState {
                     .buffer_release_metrics
                     .buffer_releases_completed
                     .saturating_add(1);
-                client_pacing_log(
-                    "buffer_release_completed",
-                    &[
-                        ("buffer", format!("{:?}", buffer.id())),
-                        ("kind", "shm".to_string()),
-                    ],
-                );
+                if client_pacing_enabled() {
+                    client_pacing_log(
+                        "buffer_release_completed",
+                        &[
+                            ("buffer", format!("{:?}", buffer.id())),
+                            ("kind", "shm".to_string()),
+                        ],
+                    );
+                }
             }
             Err(_) => {
                 self.buffer_release_metrics.buffer_releases_discarded = self
                     .buffer_release_metrics
                     .buffer_releases_discarded
                     .saturating_add(1);
-                client_pacing_log(
-                    "buffer_release_scrubbed",
-                    &[
-                        ("buffer", format!("{:?}", buffer.id())),
-                        ("outcome", "send_failed".to_string()),
-                    ],
-                );
+                if client_pacing_enabled() {
+                    client_pacing_log(
+                        "buffer_release_scrubbed",
+                        &[
+                            ("buffer", format!("{:?}", buffer.id())),
+                            ("outcome", "send_failed".to_string()),
+                        ],
+                    );
+                }
             }
         }
     }
@@ -1174,15 +1196,17 @@ impl CompositorState {
                     Some(batch_id.get()),
                     Some(frame_id),
                 );
-                client_pacing_log(
-                    "buffer_release_completed",
-                    &[
-                        ("frame_batch_id", batch_id.get().to_string()),
-                        ("frame_id", frame_id.to_string()),
-                        ("buffer_id", buffer_id.get().to_string()),
-                        ("kind", "dmabuf".to_string()),
-                    ],
-                );
+                if client_pacing_enabled() {
+                    client_pacing_log(
+                        "buffer_release_completed",
+                        &[
+                            ("frame_batch_id", batch_id.get().to_string()),
+                            ("frame_id", frame_id.to_string()),
+                            ("buffer_id", buffer_id.get().to_string()),
+                            ("kind", "dmabuf".to_string()),
+                        ],
+                    );
+                }
                 DmabufReleaseCompletion::Completed
             }
             SurfaceBufferReleaseOutcome::Discarded => {
@@ -1190,16 +1214,18 @@ impl CompositorState {
                     .buffer_release_metrics
                     .buffer_releases_discarded
                     .saturating_add(1);
-                client_pacing_log(
-                    "buffer_release_scrubbed",
-                    &[
-                        ("frame_batch_id", batch_id.get().to_string()),
-                        ("frame_id", frame_id.to_string()),
-                        ("buffer_id", buffer_id.get().to_string()),
-                        ("kind", "dmabuf".to_string()),
-                        ("outcome", "terminal_resource_failure".to_string()),
-                    ],
-                );
+                if client_pacing_enabled() {
+                    client_pacing_log(
+                        "buffer_release_scrubbed",
+                        &[
+                            ("frame_batch_id", batch_id.get().to_string()),
+                            ("frame_id", frame_id.to_string()),
+                            ("buffer_id", buffer_id.get().to_string()),
+                            ("kind", "dmabuf".to_string()),
+                            ("outcome", "terminal_resource_failure".to_string()),
+                        ],
+                    );
+                }
                 DmabufReleaseCompletion::Discarded
             }
             SurfaceBufferReleaseOutcome::ExplicitSyncFailed(point) => {
@@ -1211,15 +1237,17 @@ impl CompositorState {
                     buffer_id,
                     release: SurfaceBufferRelease::ExplicitSync(point),
                 });
-                client_pacing_log(
-                    "buffer_release_signal_failed",
-                    &[
-                        ("frame_batch_id", batch_id.get().to_string()),
-                        ("frame_id", frame_id.to_string()),
-                        ("buffer_id", buffer_id.get().to_string()),
-                        ("kind", "dmabuf".to_string()),
-                    ],
-                );
+                if client_pacing_enabled() {
+                    client_pacing_log(
+                        "buffer_release_signal_failed",
+                        &[
+                            ("frame_batch_id", batch_id.get().to_string()),
+                            ("frame_id", frame_id.to_string()),
+                            ("buffer_id", buffer_id.get().to_string()),
+                            ("kind", "dmabuf".to_string()),
+                        ],
+                    );
+                }
                 DmabufReleaseCompletion::SignalRetry
             }
         }
@@ -1512,13 +1540,15 @@ impl CompositorState {
             .buffer_release_metrics
             .buffer_releases_restored
             .saturating_add(count as u64);
-        client_pacing_log(
-            "buffer_releases_restored",
-            &[
-                ("frame_batch_id", batch_id.get().to_string()),
-                ("count", count.to_string()),
-            ],
-        );
+        if client_pacing_enabled() {
+            client_pacing_log(
+                "buffer_releases_restored",
+                &[
+                    ("frame_batch_id", batch_id.get().to_string()),
+                    ("count", count.to_string()),
+                ],
+            );
+        }
     }
 
     pub(in crate::compositor) fn buffer_release_is_owned(
@@ -1560,10 +1590,12 @@ impl CompositorState {
             .buffer_release_metrics
             .buffer_release_duplicate_attempts
             .saturating_add(1);
-        client_pacing_log(
-            "buffer_release_duplicate_attempt",
-            &[("count", "1".to_string())],
-        );
+        if client_pacing_enabled() {
+            client_pacing_log(
+                "buffer_release_duplicate_attempt",
+                &[("count", "1".to_string())],
+            );
+        }
     }
 
     pub(in crate::compositor) fn scrub_dead_buffer_releases(&mut self) {
@@ -1643,10 +1675,12 @@ impl CompositorState {
             .buffer_releases_discarded
             .saturating_add(discarded);
         if discarded > 0 {
-            client_pacing_log(
-                "buffer_releases_scrubbed",
-                &[("count", discarded.to_string())],
-            );
+            if client_pacing_enabled() {
+                client_pacing_log(
+                    "buffer_releases_scrubbed",
+                    &[("count", discarded.to_string())],
+                );
+            }
         }
     }
 
@@ -1677,13 +1711,15 @@ impl CompositorState {
         }
         self.note_callbacks_completed(&callbacks);
         for callback in callbacks {
-            client_pacing_log(
-                "frame_callback_sent",
-                &[
-                    ("callback", format!("{:?}", callback.id())),
-                    ("callback_data_ms", time.to_string()),
-                ],
-            );
+            if client_pacing_enabled() {
+                client_pacing_log(
+                    "frame_callback_sent",
+                    &[
+                        ("callback", format!("{:?}", callback.id())),
+                        ("callback_data_ms", time.to_string()),
+                    ],
+                );
+            }
             let _ = callback.send_event(wl_callback::Event::Done {
                 callback_data: time,
             });
