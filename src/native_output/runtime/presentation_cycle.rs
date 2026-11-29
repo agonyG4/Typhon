@@ -1941,6 +1941,11 @@ impl NativeRuntime {
                 && !scanout.direct_scanout_inhibited()
                 && !pending_interactive_visual_work
                 && direct_candidate_changed
+                // A Some -> None transition requests composition, not a
+                // fresh direct attempt. The backend still revalidates the
+                // positive candidate before taking any ownership.
+                && direct_candidate_eligible
+                && direct_inspection.candidate_key.is_some()
             {
                 let direct_target = scheduled_presentation_target.or_else(|| {
                     reactive_or_commit_timing_target(

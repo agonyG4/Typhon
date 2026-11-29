@@ -144,14 +144,15 @@ fn direct_candidate_changed(
     direct_candidate_key: Option<DirectScanoutCandidateKey>,
     last_direct_candidate_key: Option<DirectScanoutCandidateKey>,
     scene_changed: bool,
-    primary_redraw_requested: bool,
     direct_active: bool,
     pending_frame_work: bool,
 ) -> bool {
     direct_candidate_key != last_direct_candidate_key
         || direct_candidate_key.is_some()
-            && ((scene_changed && !primary_redraw_requested)
-                || (direct_active && pending_frame_work))
+            // Merely observing a candidate while the primary lane is busy
+            // must not consume its visual demand. A queued redraw is commonly
+            // the reason we are here again after that pageflip.
+            && (scene_changed || (direct_active && pending_frame_work))
 }
 
 pub(super) fn inspect_direct_presentation(
@@ -237,7 +238,6 @@ pub(super) fn inspect_direct_presentation(
             direct_candidate_key,
             *inputs.last_direct_candidate_key,
             inputs.scene_changed,
-            inputs.primary_redraw_requested,
             inputs.direct_active,
             inputs.pending_frame_work,
         );
@@ -384,15 +384,65 @@ mod tests {
     }
 
     #[test]
-    fn pending_protocol_work_reenters_an_active_direct_assignment() {
+    fn observed_candidate_does_not_consume_unpresented_scene_demand() {
         let key = candidate_key();
-
-        let reconsidered = direct_candidate_changed(Some(key), Some(key), false, false, true, true);
-        assert!(reconsidered);
+        // Observed while a composed primary is pending, then reconsidered
+        // after its pageflip with the same key and still-unrendered scene.
+        assert!(direct_candidate_changed(
+            Some(key),
+            None,
+            true,
+            false,
+            false
+        ));
+        assert!(direct_candidate_changed(
+            Some(key),
+            Some(key),
+            true,
+            false,
+            false
+        ));
+        assert!(direct_candidate_changed(
+            Some(key),
+            Some(key),
+            true,
+            true,
+            false
+        ));
+        // No scene change or protocol work: don't create an idle redraw loop.
         assert!(!direct_candidate_changed(
             Some(key),
             Some(key),
             false,
+            false,
+            false
+        ));
+        assert!(!direct_candidate_changed(
+            Some(key),
+            Some(key),
+            false,
+            true,
+            false
+        ));
+        // Candidate loss remains a distinct transition for composition fallback.
+        assert!(direct_candidate_changed(
+            None,
+            Some(key),
+            false,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn pending_protocol_work_reenters_an_active_direct_assignment() {
+        let key = candidate_key();
+
+        let reconsidered = direct_candidate_changed(Some(key), Some(key), false, true, true);
+        assert!(reconsidered);
+        assert!(!direct_candidate_changed(
+            Some(key),
+            Some(key),
             false,
             false,
             true,

@@ -81,6 +81,42 @@ pub(crate) fn direct_blocker(reason: &str) -> (&'static str, u64) {
             ("primary_plane_format_modifier_unsupported", 1 << 11)
         }
         "scanout_allocation_unproven" => ("scanout_allocation_unproven", 1 << 12),
+        "presentation_test_only_rejected" => ("presentation_test_only_rejected", 1 << 13),
+        "owner_missing" => ("owner_missing", 1 << 14),
+        "owner_minimized" => ("owner_minimized", 1 << 15),
+        "owner_does_not_cover_output" => ("owner_does_not_cover_output", 1 << 16),
+        "owner_root_buffer_missing" => ("owner_root_buffer_missing", 1 << 17),
+        "owner_tree_has_additional_surface" => ("owner_tree_has_additional_surface", 1 << 18),
+        "owner_tree_content_above_source" => ("owner_tree_content_above_source", 1 << 19),
+        "no_output_covering_application" => ("no_output_covering_application", 1 << 20),
+        "effect_requires_composition" => ("effect_requires_composition", 1 << 21),
+        "overlay_visible" => ("overlay_visible", 1 << 22),
+        "fullscreen_underlay_visible" => ("fullscreen_underlay_visible", 1 << 23),
+        "application_content_above" => ("application_content_above", 1 << 24),
+        "server_side_decoration_visible" => ("server_side_decoration_visible", 1 << 25),
+        "popup_visible" => ("popup_visible", 1 << 26),
+        "non_dmabuf" => ("non_dmabuf", 1 << 27),
+        "format_not_proven_opaque" => ("format_not_proven_opaque", 1 << 28),
+        "buffer_size_mismatch" => ("buffer_size_mismatch", 1 << 29),
+        "buffer_scale_unsupported" => ("buffer_scale_unsupported", 1 << 30),
+        "buffer_transform_unsupported" => ("buffer_transform_unsupported", 1 << 31),
+        "viewport_source_non_identity" => ("viewport_source_non_identity", 1 << 32),
+        "viewport_destination_non_identity" => ("viewport_destination_non_identity", 1 << 33),
+        "visual_clip_present" => ("visual_clip_present", 1 << 34),
+        "presentation_clip" => ("presentation_clip", 1 << 35),
+        "placement_mismatch" => ("placement_mismatch", 1 << 36),
+        "resize_preview_active" => ("resize_preview_active", 1 << 37),
+        "animation_transform" => ("animation_transform", 1 << 38),
+        "presentation_opacity" => ("presentation_opacity", 1 << 39),
+        "lifecycle_animation" => ("lifecycle_animation", 1 << 40),
+        "window_exit_animation" => ("window_exit_animation", 1 << 41),
+        "workspace_presentation_transition" => ("workspace_presentation_transition", 1 << 42),
+        "workspace_overview" => ("workspace_overview", 1 << 43),
+        "special_workspace_presentation_transition" => {
+            ("special_workspace_presentation_transition", 1 << 44)
+        }
+        "special_workspace_dim" => ("special_workspace_dim", 1 << 45),
+        "pending_or_unpublished_work" => ("pending_or_unpublished_work", 1 << 46),
         _ => ("candidate_rejected", 1 << 9),
     }
 }
@@ -283,6 +319,56 @@ mod tests {
             direct_scanout_feature_state(true, false, false, true, true, true, true, true),
             FeatureState::Available,
         );
+    }
+
+    #[test]
+    fn direct_scene_rejections_remain_distinct_in_runtime_counters() {
+        use oblivion_one::compositor::DirectScanoutSceneRejection::*;
+        let rejections = [
+            OwnerMissing,
+            OwnerMinimized,
+            OwnerDoesNotCoverOutput,
+            OwnerRootBufferMissing,
+            OwnerTreeHasAdditionalSurface,
+            OwnerTreeContentAboveSource,
+            NoOutputCoveringApplication,
+            EffectRequiresComposition,
+            OverlayVisible,
+            FullscreenUnderlayVisible,
+            ApplicationContentAbove,
+            ServerSideDecorationVisible,
+            PopupVisible,
+            NonDmabuf,
+            FormatNotProvenOpaque,
+            BufferSizeMismatch,
+            BufferScaleUnsupported,
+            BufferTransformUnsupported,
+            ViewportSourceNonIdentity,
+            ViewportDestinationNonIdentity,
+            VisualClipPresent,
+            PresentationClip,
+            PlacementMismatch,
+            ResizePreviewActive,
+            AnimationTransform,
+            PresentationOpacity,
+            LifecycleAnimation,
+            WindowExitAnimation,
+            WorkspacePresentationTransition,
+            WorkspaceOverview,
+            SpecialWorkspacePresentationTransition,
+            SpecialWorkspaceDim,
+            PendingOrUnpublishedWork,
+        ];
+        let mut seen = (1_u64 << 14) - 1;
+        for rejection in rejections {
+            let name = rejection.as_str();
+            let (actual, bit) = direct_blocker(name);
+            assert_eq!(actual, name);
+            assert_eq!(bit.count_ones(), 1);
+            assert_eq!(seen & bit, 0, "duplicate blocker {name}");
+            seen |= bit;
+        }
+        assert_eq!(direct_blocker("unknown"), ("candidate_rejected", 1 << 9));
     }
 
     #[test]

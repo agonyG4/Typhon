@@ -279,3 +279,18 @@ has been visually exercised for basic and reverse switches, non-adjacent
 traversal, rapid retargeting, blur in both participating workspaces, stationary
 shell content, ordinary window motion, special workspaces, fullscreen fallback,
 and both Wayland and XWayland clients. Unit tests do not replace that run.
+
+### Direct scanout admission follow-up
+
+A fullscreen EGL probe at 60/120 FPS with VRR auto and 120 FPS with VRR off
+reported an eligible scene in nine doctor samples but zero accepted runtime
+candidates or framebuffer imports. The per-cycle change detector used to
+consume the observed key even while the KMS lane was occupied, and a queued
+redraw suppressed reconsideration of an unchanged key with outstanding scene
+demand. Reconsider real unpresented scene changes even under queued redraw,
+and do not attempt direct admission for a lost candidate. This is independent
+of VRR and does not bypass published-scene, allocation, modifier, sync, or
+TEST_ONLY validation. The first/last blocker and bitset now preserve individual
+scene rejection reasons; legacy bit assignments are unchanged. Hardware
+qualification is still required to establish whether this restores scanout
+for the probe and whether its VRR cadence improves.
