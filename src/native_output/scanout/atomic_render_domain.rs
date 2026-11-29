@@ -229,6 +229,55 @@ impl AtomicRenderDomainBootstrap {
                 .unwrap_or_else(|_| "unknown".to_string());
             let dmabuf_feedback =
                 crate::egl_renderer::dmabuf::query_egl_dmabuf_feedback(egl, display);
+            #[cfg(feature = "vulkan-yuv")]
+            let dmabuf_feedback =
+                if oblivion_one::render_backend::vulkan_yuv::experimental_wayland_yuv_enabled() {
+                    let output_modifiers = dmabuf_feedback
+                        .formats()
+                        .iter()
+                        .filter(|f| {
+                            f.format.as_fourcc() == u32::from_le_bytes(*b"AB24")
+                                && f.modifier
+                                    != oblivion_one::render_backend::buffer::DrmModifier::INVALID
+                        })
+                        .map(|f| f.modifier.0)
+                        .collect::<Vec<_>>();
+                    let qualified =
+                        crate::egl_renderer::dmabuf::query_egl_main_device(egl, display)
+                            .and_then(|(_, dev)| {
+                                oblivion_one::render_backend::vulkan_yuv::experimental_yuv_pairs(
+                                    libc::major(dev).into(),
+                                    libc::minor(dev).into(),
+                                    &output_modifiers,
+                                )
+                                .ok()
+                            })
+                            .unwrap_or_default();
+                    let pairs = qualified
+                        .into_iter()
+                        .map(|(fourcc, modifier)| {
+                            EglGlesDmabufFormat::new(
+                                oblivion_one::render_backend::buffer::DrmFormat::from_fourcc(
+                                    fourcc,
+                                ),
+                                oblivion_one::render_backend::buffer::DrmModifier(modifier),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let keep = |f: &&EglGlesDmabufFormat| {
+                        oblivion_one::render_backend::yuv::Yuv420Format::from_fourcc(
+                            f.format.as_fourcc(),
+                        )
+                        .is_none()
+                    };
+                    eprintln!("Typhon experimental Wayland YUV pairs: {pairs:?}");
+                    oblivion_one::render_backend::egl_gles::EglGlesDmabufFeedback::from_table_and_tranche_formats(
+                    dmabuf_feedback.format_table_formats().iter().filter(keep).copied().chain(pairs.iter().copied()),
+                    dmabuf_feedback.formats().iter().filter(keep).copied().chain(pairs.iter().copied()))
+                } else {
+                    dmabuf_feedback
+                };
+
             let (dmabuf_main_device_path, dmabuf_main_device) =
                 crate::egl_renderer::dmabuf::query_egl_main_device(egl, display)
                     .map_or((None, None), |(path, device)| (Some(path), Some(device)));
@@ -767,17 +816,32 @@ impl AtomicRenderDomain {
         target: &crate::native_output::screen_capture::WindowCaptureDmabuf,
     ) -> io::Result<()> {
         self.activate_context()?;
-        let display = self.native_display.as_ref().ok_or_else(|| io::Error::other("capture display unavailable"))?;
-        let gl = self.gl.as_ref().ok_or_else(|| io::Error::other("capture GL context unavailable"))?;
-        let request = frozen_frame.draw_request(None)
+        let display = self
+            .native_display
+            .as_ref()
+            .ok_or_else(|| io::Error::other("capture display unavailable"))?;
+        let gl = self
+            .gl
+            .as_ref()
+            .ok_or_else(|| io::Error::other("capture GL context unavailable"))?;
+        let request = frozen_frame
+            .draw_request(None)
             .ok_or_else(|| io::Error::other("capture request already consumed"))?;
         let size = target.buffer.size();
         if (request.width, request.height) != (size.width, size.height) {
             return Err(io::Error::other("window capture buffer size changed"));
         }
         let framebuffer = self.screencopy_destinations.import_target(
-            &display.egl, display.display, gl, self.image_target, &target.buffer, &target.identity)?;
-        let result = self.scene.as_mut()
+            &display.egl,
+            display.display,
+            gl,
+            self.image_target,
+            &target.buffer,
+            &target.identity,
+        )?;
+        let result = self
+            .scene
+            .as_mut()
             .ok_or_else(|| io::Error::other("capture renderer unavailable"))?
             .capture_window_to_framebuffer(&display.egl, display.display, request, framebuffer)
             .map_err(native_egl_io_error);

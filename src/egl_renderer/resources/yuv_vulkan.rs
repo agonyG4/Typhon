@@ -66,6 +66,13 @@ pub(super) fn experimental_enabled() -> bool {
 /// renderer pixel test. A Vulkan modifier feature bit alone is not proof of
 /// producer/consumer memory-layout compatibility.
 pub(super) fn qualified_experimental_surface(surface: &RenderableSurface) -> bool {
+    if oblivion_one::render_backend::vulkan_yuv::experimental_wayland_yuv_enabled() {
+        return surface.buffer.yuv_conversion().is_some()
+            && surface.dmabuf_handle().is_some_and(|h| {
+                oblivion_one::render_backend::vulkan_yuv::validate_experimental_yuv_handle(h)
+                    .is_ok()
+            });
+    }
     surface
         .buffer
         .yuv_conversion()
@@ -177,8 +184,11 @@ impl YuvRenderBridge {
             .buffer
             .yuv_conversion()
             .ok_or_else(|| io::Error::other("missing committed YUV metadata"))?;
-        if conversion.format != Yuv420Format::Nv12 {
-            return Err(io::Error::other("P010 is not hardware qualified").into());
+        if !qualified_experimental_surface(surface) {
+            return Err(io::Error::other(
+                "YUV surface outside the qualified experimental contract",
+            )
+            .into());
         }
         if self
             .surface_leases

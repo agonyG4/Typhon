@@ -444,3 +444,41 @@ software decode and CPU conversion: 41,472,000 pixels total, zero
 outside tolerance two, maximum absolute channel error one.
 This isolated fixture is not a direct KWin comparison or live compositor
 frame-pacing measurement. The Wayland admission gate remains unchanged.
+
+
+## Experimental Wayland admission
+
+Build with vulkan-yuv and set TYPHON_EXPERIMENTAL_VULKAN_YUV=1 and
+TYPHON_EXPERIMENTAL_WAYLAND_YUV=1. On atomic/headless EGL render-domain
+initialization, query the actual Vulkan render node and common EGL/Vulkan
+RGB output support; offer only qualified explicit NV12/P010 pairs from
+linear and NVIDIA modifier 0x0300000000606014. The experimental feedback
+replaces the legacy implicit YUV offers. Other renderer feedback and the
+default configuration remain unchanged. Color Representation advertises
+BT.601, BT.709 and non-constant-luminance BT.2020, full/limited range.
+P010 remains an 8-bit RGB intermediate path, not an HDR pipeline.
+
+At buffer creation, reject unsupported flags, inconsistent modifiers,
+wrong plane counts/strides, odd dimensions and extents beyond 3840x2160.
+An import-only Vulkan context on the protocol thread checks each actual
+allocation and reservation fence, including both independent objects.
+Failed async create reports failed; failed create_immed reports
+InvalidWlBuffer. The bridge now uses the same experimental admission
+predicate instead of the obsolete unconditional P010 rejection.
+
+Real Wayland client qualification, isolated headless Typhon on
+/dev/dri/renderD128, NVIDIA 620.73.04, 1920x1080, debug build:
+180 H.264/NV12 and 180 HEVC/P010 hardware-decoded frames, explicit
+BT.709 limited/Type0, actual decoder modifier 0x0300000000606014,
+frame callbacks and wl_buffer.release. The client retained AVFrame
+references until release, with at most two submitted buffers outstanding.
+Both clients exited successfully, all 360 buffers released, no observed
+protocol errors; average callback rate 55.42/58.61 fps, respectively.
+The initial P010 attempt exposed the stale bridge gate, fixed before
+the final successful run. Fixture sources: temporary
+/tmp/typhon-video-qualification/wayland-video.c and va-stream-hold.c.
+Headless uses synchronous GPU completion, so this does not qualify
+native asynchronous KMS presentation, explicit syncobj release, arbitrary
+layouts or sustained multi-video playback. Admission preflight currently
+duplicates import work at buffer creation; production activation remains
+blocked by performance and lifetime/failure-path qualification.

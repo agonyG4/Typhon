@@ -506,6 +506,36 @@ impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, DmabufFeed
     }
 }
 
+#[cfg(feature = "vulkan-yuv")]
+fn experimental_yuv_preflight(
+    state: &CompositorState,
+    data: &DmabufBufferData,
+    flags: WEnum<zwp_linux_buffer_params_v1::Flags>,
+) -> bool {
+    use crate::render_backend::{vulkan_yuv::*, yuv::Yuv420Format};
+    if !experimental_wayland_yuv_enabled()
+        || Yuv420Format::from_fourcc(data.handle.format().as_fourcc()).is_none()
+    {
+        return true;
+    }
+    if !matches!(flags,WEnum::Value(f) if f.is_empty()) {
+        return false;
+    }
+    let Some(dev) = state.gpu_protocol_capabilities.dmabuf_device() else {
+        return false;
+    };
+    match preflight_experimental_yuv(
+        libc::major(dev).into(),
+        libc::minor(dev).into(),
+        &data.handle,
+    ) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("Typhon experimental YUV admission rejected: {e}");
+            false
+        }
+    }
+}
 impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, DmabufParamsData>
     for CompositorState
 {
@@ -545,7 +575,7 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, DmabufParamsDa
                 width,
                 height,
                 format,
-                ..
+                flags: _flags,
             } => {
                 let Some(identity) = state.allocate_buffer_identity() else {
                     resource.failed();
@@ -566,6 +596,11 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, DmabufParamsDa
                     resource.failed();
                     return;
                 };
+                #[cfg(feature = "vulkan-yuv")]
+                if !experimental_yuv_preflight(state, &buffer_data, _flags) {
+                    resource.failed();
+                    return;
+                }
                 match client.create_resource::<wl_buffer::WlBuffer, DmabufBufferData, Self>(
                     dhandle,
                     1,
@@ -580,7 +615,7 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, DmabufParamsDa
                 width,
                 height,
                 format,
-                ..
+                flags: _flags,
             } => {
                 let Some(identity) = state.allocate_buffer_identity() else {
                     return;
@@ -597,6 +632,16 @@ impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, DmabufParamsDa
                     &mut state.terminal_client_ids,
                     identity,
                 ) {
+                    #[cfg(feature = "vulkan-yuv")]
+                    if !experimental_yuv_preflight(state, &buffer_data, _flags) {
+                        state.post_protocol_error(
+                            client,
+                            resource,
+                            zwp_linux_buffer_params_v1::Error::InvalidWlBuffer,
+                            "experimental YUV import preflight failed",
+                        );
+                        return;
+                    }
                     _data_init.init(buffer_id, buffer_data);
                 }
             }

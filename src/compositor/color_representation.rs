@@ -154,9 +154,35 @@ pub(super) fn capture_color_representation(
     Ok(conversion)
 }
 
+fn yuv_advertised(state: &CompositorState) -> bool {
+    #[cfg(feature = "vulkan-yuv")]
+    {
+        crate::render_backend::vulkan_yuv::experimental_wayland_yuv_enabled()
+            && state
+                .gpu_protocol_capabilities
+                .dmabuf_formats()
+                .iter()
+                .any(|f| {
+                    crate::render_backend::vulkan_yuv::experimental_yuv_pair(f.fourcc, f.modifier)
+                })
+    }
+    #[cfg(not(feature = "vulkan-yuv"))]
+    {
+        let _ = state;
+        false
+    }
+}
+fn yuv_matrix(coefficients: representation::Coefficients) -> Option<EglYuvMatrix> {
+    match coefficients {
+        representation::Coefficients::Bt601 => Some(EglYuvMatrix::Bt601),
+        representation::Coefficients::Bt709 => Some(EglYuvMatrix::Bt709),
+        representation::Coefficients::Bt2020 => Some(EglYuvMatrix::Bt2020),
+        _ => None,
+    }
+}
 impl GlobalDispatch<manager::WpColorRepresentationManagerV1, ()> for CompositorState {
     fn bind(
-        _: &mut Self,
+        state: &mut Self,
         _: &DisplayHandle,
         _: &Client,
         resource: New<manager::WpColorRepresentationManagerV1>,
@@ -169,6 +195,18 @@ impl GlobalDispatch<manager::WpColorRepresentationManagerV1, ()> for CompositorS
             representation::Coefficients::Identity,
             representation::Range::Full,
         );
+
+        if yuv_advertised(state) {
+            for coefficients in [
+                representation::Coefficients::Bt601,
+                representation::Coefficients::Bt709,
+                representation::Coefficients::Bt2020,
+            ] {
+                for range in [representation::Range::Full, representation::Range::Limited] {
+                    manager.supported_coefficients_and_ranges(coefficients, range);
+                }
+            }
+        }
         manager.done();
     }
 }
@@ -272,6 +310,26 @@ impl Dispatch<representation::WpColorRepresentationSurfaceV1, ColorRepresentatio
                     WEnum::Value(representation::Range::Full),
                 ) => {
                     pending.identity_full = true;
+                    pending.matrix_range = None;
+                    None
+                }
+                (WEnum::Value(coeff), WEnum::Value(range))
+                    if yuv_advertised(state)
+                        && yuv_matrix(coeff).is_some()
+                        && matches!(
+                            range,
+                            representation::Range::Full | representation::Range::Limited
+                        ) =>
+                {
+                    pending.identity_full = false;
+                    pending.matrix_range = Some((
+                        yuv_matrix(coeff).unwrap(),
+                        if range == representation::Range::Full {
+                            EglYuvRange::Full
+                        } else {
+                            EglYuvRange::Limited
+                        },
+                    ));
                     None
                 }
                 _ => Some(representation::Error::Coefficients),

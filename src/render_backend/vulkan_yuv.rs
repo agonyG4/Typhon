@@ -912,6 +912,124 @@ impl Pipeline {
     }
 }
 
+/// Explicit experimental Wayland contract. Keep the stable RGB path
+/// unchanged; require both the converter and the admission opt-ins.
+pub fn experimental_wayland_yuv_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        [
+            "TYPHON_EXPERIMENTAL_VULKAN_YUV",
+            "TYPHON_EXPERIMENTAL_WAYLAND_YUV",
+        ]
+        .iter()
+        .all(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
+    })
+}
+pub const EXPERIMENTAL_YUV_MODIFIERS: [u64; 2] = [0, 0x0300000000606014];
+
+pub fn experimental_yuv_pair(fourcc: u32, modifier: u64) -> bool {
+    Yuv420Format::from_fourcc(fourcc).is_some() && EXPERIMENTAL_YUV_MODIFIERS.contains(&modifier)
+}
+
+/// Probe on the actual renderer DRM device. A successful format query is
+/// necessary, but not sufficient: every client allocation is separately
+/// imported and checked before a wl_buffer is created.
+pub fn experimental_yuv_pairs(
+    major: i64,
+    minor: i64,
+    output_modifiers: &[u64],
+) -> Result<Vec<(u32, u64)>> {
+    let backend = VulkanYuvBackend::new(major, minor)?;
+    if !output_modifiers
+        .iter()
+        .any(|m| backend.output_modifier_supported(*m))
+    {
+        return Err(error("no common EGL/Vulkan RGB output format"));
+    }
+    let mut pairs = Vec::new();
+    for fourcc in [u32::from_le_bytes(*b"NV12"), u32::from_le_bytes(*b"P010")] {
+        let kind = ImageKind::Source(Yuv420Format::from_fourcc(fourcc).unwrap());
+        for modifier in EXPERIMENTAL_YUV_MODIFIERS {
+            let supported =
+                backend
+                    .ctx
+                    .supported(kind.format(), modifier, 2, kind.usage(), kind.flags());
+            let raw = kind.views().iter().all(|(f, _)| {
+                backend
+                    .ctx
+                    .supported(*f, modifier, 1, kind.usage(), vk::ImageCreateFlags::empty())
+            });
+            if supported && raw {
+                pairs.push((fourcc, modifier));
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+pub fn validate_experimental_yuv_handle(handle: &DmabufBufferHandle) -> Result<()> {
+    let size = handle.size();
+    let planes = handle.planes();
+    if size.width > 3840
+        || size.height > 2160
+        || size.width % 2 != 0
+        || size.height % 2 != 0
+        || planes.len() != 2
+    {
+        return Err(error(
+            "experimental YUV requires even dimensions up to 3840x2160 and two planes",
+        ));
+    }
+    let modifier = planes[0].descriptor().modifier.0;
+    if !experimental_yuv_pair(handle.format().as_fourcc(), modifier)
+        || planes.iter().any(|p| p.descriptor().modifier.0 != modifier)
+    {
+        return Err(error("YUV format/modifier not in experimental contract"));
+    }
+    let bytes =
+        if Yuv420Format::from_fourcc(handle.format().as_fourcc()) == Some(Yuv420Format::P010) {
+            2
+        } else {
+            1
+        };
+    if planes
+        .iter()
+        .any(|p| p.descriptor().stride < size.width * bytes)
+    {
+        return Err(error("YUV stride smaller than plane width"));
+    }
+    Ok(())
+}
+
+thread_local! {
+    // The protocol thread owns its own import-only device. No Vulkan object
+    // crosses into the renderer thread; no queue submission or read occurs.
+    static ADMISSION_CONTEXT:std::cell::RefCell<Option<((i64,i64),Rc<Context>)>>=const{std::cell::RefCell::new(None)};
+}
+pub fn preflight_experimental_yuv(
+    major: i64,
+    minor: i64,
+    handle: &DmabufBufferHandle,
+) -> Result<()> {
+    validate_experimental_yuv_handle(handle)?;
+    let format = Yuv420Format::from_fourcc(handle.format().as_fourcc())
+        .ok_or_else(|| error("invalid YUV format"))?;
+    ADMISSION_CONTEXT.with(|cell| {
+        let mut entry = cell.borrow_mut();
+        if entry
+            .as_ref()
+            .is_none_or(|(node, _)| *node != (major, minor))
+        {
+            *entry = Some(((major, minor), Context::new(major, minor)?));
+        }
+        let ctx = entry.as_ref().unwrap().1.clone();
+        let _image = Image::import(ctx, handle, ImageKind::Source(format))?;
+        // Reject non-DMA-BUF FDs that cannot supply reservation fences.
+        let _fence = export_dmabuf_read_acquire(handle)?;
+        Ok(())
+    })
+}
+
 struct CacheEntry {
     lifetime: WeakBufferIdentity,
     image: Rc<Image>,
@@ -2719,6 +2837,8 @@ mod tests {
                 fd_identity(source.planes()[0].fd()).unwrap(),
                 fd_identity(source.planes()[1].fd()).unwrap()
             );
+            validate_experimental_yuv_handle(&source).unwrap();
+            preflight_experimental_yuv(226, 128, &source).unwrap();
             let id = ids.allocate().unwrap();
             let lease = pool
                 .convert(
