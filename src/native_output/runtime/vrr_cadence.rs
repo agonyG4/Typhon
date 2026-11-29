@@ -584,6 +584,13 @@ impl VrrCadenceRecorder {
         Some(upper)
     }
 
+    /// Receipt-based recovery anchors are not bounded physical observations.
+    /// Require exact recent evidence before blaming the display for an early
+    /// flip relative to a reservation anchor.
+    pub(crate) fn has_recorded_physical_anchor(&self, anchor_ns: u64) -> bool {
+        self.recent_presents_ns.contains(&Some(anchor_ns))
+    }
+
     /// Latest recorded physical presentation strictly before `before_ns`.
     pub(crate) fn latest_present_before(&self, before_ns: u64) -> Option<u64> {
         self.recent_presents_ns
@@ -1628,6 +1635,9 @@ mod tests {
         assert_eq!(recorder.latest_present_before(400), Some(300));
         // Only the latest four presents are retained.
         assert_eq!(recorder.latest_present_before(200), None);
+        assert!(!recorder.has_recorded_physical_anchor(100));
+        assert!(!recorder.has_recorded_physical_anchor(401));
+        assert!(recorder.has_recorded_physical_anchor(400));
     }
 
     #[test]

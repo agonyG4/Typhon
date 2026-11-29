@@ -193,7 +193,7 @@ fn settle_no_visual_change_transaction(
     server: &mut OwnCompositorServer,
     output_transactions: &mut OutputTransactionLedger,
     output_generation: u64,
-    target: PresentationTarget,
+    reservation: FramePresentationReservation,
     pacing_mode: NativeOutputPacingMode,
     key: DirectScanoutCandidateKey,
     framebuffer_id: u32,
@@ -209,11 +209,19 @@ fn settle_no_visual_change_transaction(
     };
     let frame_batch_id =
         server.take_frame_batch_for_render_with_presentation_samples(frame_id, std::iter::empty());
-    if !server.commit_timing_submission_is_safe_for_batch(
-        frame_batch_id,
-        target.presentation_time,
-        target.clock_generation,
-    ) {
+    let timing_safe = match reservation {
+        FramePresentationReservation::Fixed(target) => server
+            .commit_timing_submission_is_safe_for_batch(
+                frame_batch_id,
+                target.presentation_time,
+                target.clock_generation,
+            ),
+        FramePresentationReservation::Variable(_) => {
+            !server.frame_batch_has_commit_timing_claims(frame_batch_id)
+        }
+        _ => false,
+    };
+    if !timing_safe {
         server.restore_frame_batch_after_render_failure(frame_batch_id);
         return Ok(false);
     }
@@ -231,12 +239,12 @@ fn settle_no_visual_change_transaction(
             return Err(io::Error::other(error));
         }
     };
-    let transaction = match OutputTransaction::direct(
+    let transaction = match OutputTransaction::direct_with_bound_reservation(
         scanout.direct.output_id,
         transaction_id,
         output_generation,
         created_at,
-        target,
+        reservation,
         pacing_mode,
         frame_id,
         key,
@@ -1018,9 +1026,13 @@ impl AtomicEglGbmScanout {
                     .counters
                     .same_buffer_suppressed
                     .saturating_add(1);
-                let Some((target, _)) = reservations.fixed else {
+                let Some(reservation) = reservations.select(
+                    state,
+                    confirmed_presentation_state,
+                    server.has_active_commit_timing_ownership(),
+                ) else {
                     return Ok(DirectScanoutAttempt::Fallback(
-                        "direct_no_change_fixed_target_unavailable",
+                        "direct_no_change_reservation_unavailable",
                     ));
                 };
                 if !settle_no_visual_change_transaction(
@@ -1028,7 +1040,7 @@ impl AtomicEglGbmScanout {
                     server,
                     output_transactions,
                     state.output_generation,
-                    target,
+                    reservation,
                     pacing_mode,
                     candidate_key,
                     0,

@@ -82,6 +82,9 @@ pub(crate) fn direct_blocker(reason: &str) -> (&'static str, u64) {
         }
         "scanout_allocation_unproven" => ("scanout_allocation_unproven", 1 << 12),
         "scanout_allocation_pool_unstable" => ("scanout_allocation_pool_unstable", 1 << 47),
+        "direct_no_change_reservation_unavailable" => {
+            ("direct_no_change_reservation_unavailable", 1 << 48)
+        }
         "presentation_test_only_rejected" => ("presentation_test_only_rejected", 1 << 13),
         "owner_missing" => ("owner_missing", 1 << 14),
         "owner_minimized" => ("owner_minimized", 1 << 15),

@@ -3683,3 +3683,93 @@ fn suspended_output_recovery_advances_one_fence_at_a_time() {
     assert!(swapchain.acquire_render_slot().is_ok());
     swapchain.validate_invariants().unwrap();
 }
+
+#[test]
+fn unknown_timestamp_is_not_an_early_physical_violation() {
+    let anchor = MonotonicTimestampNs::new(1_000_000_000);
+    let mut deadline = PresentationDeadlinePlanner::new(std::time::Duration::from_nanos(6_060_606));
+    deadline.note_presented(anchor);
+    let variable = variable_reservation(
+        deadline.next_variable_opportunity_id().unwrap(),
+        anchor,
+        MonotonicTimestampNs::new(anchor.get() + 6_060_606),
+        None,
+    );
+    let reservation =
+        crate::native_output::presentation::transaction::FramePresentationReservation::Variable(
+            variable,
+        );
+    let early = MonotonicTimestampNs::new(anchor.get() + 2_000_000);
+    let unavailable = validate_variable_physical_time(
+        reservation,
+        PageflipTimestampEstimate {
+            presented_at: early,
+            uncertainty: PageflipTimestampUncertainty::Unbounded,
+        },
+    )
+    .unwrap_err();
+    assert!(!unavailable.proves_early_presentation());
+    assert!(
+        validate_variable_physical_time(reservation, pageflip_timestamp(early, 1000))
+            .unwrap_err()
+            .proves_early_presentation()
+    );
+    assert!(!VariablePhysicalTimeViolation::MissingVrrWindow.proves_early_presentation());
+    // Unknown timing still retires actual ownership on the receipt anchor.
+    let receipt = MonotonicTimestampNs::new(anchor.get() + 8_000_000);
+    let prepared = prepare_variable_physical_claim(&deadline, variable, receipt).unwrap();
+    assert_eq!(
+        prepared.claim().opportunity_id(),
+        variable.opportunity().id()
+    );
+    assert_eq!(prepared.claim().presentation_time, receipt);
+}
+
+#[test]
+fn adaptive_cursor_does_not_round_gaps_or_count_duplicate_vblanks() {
+    let anchor = MonotonicTimestampNs::new(1_000_000_000);
+    let period = 6_060_606;
+    let mut deadline = PresentationDeadlinePlanner::new(std::time::Duration::from_nanos(period));
+    deadline.note_presented(anchor);
+    let next = deadline.next_variable_opportunity_id().unwrap();
+    for delta in [0, 1_000, 2_000_000] {
+        assert!(
+            prepare_adaptive_cursor_presentation(
+                &deadline,
+                pageflip_timestamp(MonotonicTimestampNs::new(anchor.get() + delta), 1000),
+                period
+            )
+            .is_none()
+        );
+    }
+    assert!(
+        prepare_adaptive_cursor_presentation(
+            &deadline,
+            PageflipTimestampEstimate {
+                presented_at: MonotonicTimestampNs::new(anchor.get() + period),
+                uncertainty: PageflipTimestampUncertainty::Unbounded,
+            },
+            period
+        )
+        .is_none()
+    );
+    assert!(
+        prepare_adaptive_cursor_presentation(
+            &deadline,
+            pageflip_timestamp(MonotonicTimestampNs::new(anchor.get() + period), 200_000),
+            period
+        )
+        .is_none()
+    );
+    let later = MonotonicTimestampNs::new(anchor.get() + 100_000_000);
+    let prepared =
+        prepare_adaptive_cursor_presentation(&deadline, pageflip_timestamp(later, 1000), period)
+            .unwrap();
+    assert_eq!(prepared.claim().opportunity_id(), next);
+    deadline.commit_presented(prepared);
+    assert_eq!(deadline.last_presented_at(), Some(later));
+    assert_eq!(
+        deadline.next_variable_opportunity_id().unwrap().sequence(),
+        next.sequence() + 1
+    );
+}

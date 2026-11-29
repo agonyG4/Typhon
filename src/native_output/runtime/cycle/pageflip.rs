@@ -163,6 +163,14 @@ enum VariablePhysicalTimeViolation {
     },
 }
 
+impl VariablePhysicalTimeViolation {
+    /// Missing clock evidence is not evidence that the panel violated its
+    /// minimum interval. Settlement must still use a conservative anchor.
+    const fn proves_early_presentation(self) -> bool {
+        matches!(self, Self::EarlierThanLowerBound { .. })
+    }
+}
+
 fn variable_presentation_lower_bound(
     reservation: crate::native_output::presentation::transaction::FramePresentationReservation,
 ) -> Option<MonotonicTimestampNs> {
@@ -395,6 +403,36 @@ fn record_composited_service_costs(
             );
         }
     }
+}
+
+/// Count only a distinct, bounded adaptive cursor refresh.
+fn prepare_adaptive_cursor_presentation(
+    deadline: &oblivion_one::native::presentation_deadline::PresentationDeadlinePlanner,
+    timestamp: PageflipTimestampEstimate,
+    shortest_interval_ns: u64,
+) -> Option<oblivion_one::native::presentation_deadline::PreparedPhysicalPresentation> {
+    let PageflipTimestampUncertainty::BoundedNs(uncertainty_ns) = timestamp.uncertainty else {
+        return None;
+    };
+    // A cursor event may refer to the previous vblank, notably on NVIDIA.
+    // Only count a distinct opportunity when the forward interval is
+    // consistent with a new refresh. Never infer N refreshes from elapsed
+    // time or use an uncertain event to advance the physical anchor.
+    if shortest_interval_ns == 0 || uncertainty_ns > 100_000 {
+        return None;
+    }
+    if let Some(previous) = deadline.last_presented_at() {
+        let elapsed = timestamp.presented_at.get().checked_sub(previous.get())?;
+        if elapsed == 0
+            || elapsed
+                .saturating_add(DRM_PAGEFLIP_TIMESTAMP_JITTER_NS)
+                .saturating_add(uncertainty_ns)
+                < shortest_interval_ns
+        {
+            return None;
+        }
+    }
+    deadline.prepare_variable_presented(timestamp.presented_at)
 }
 
 /// Under VRR a cursor-only commit that completes between a primary's
@@ -2736,9 +2774,22 @@ impl NativeRuntime {
                 );
                 cursor_timestamp_estimate = Some(estimate);
                 let cursor_presented_at = estimate.presented_at;
-                let prepared_cursor_presentation =
-                    presentation_deadline.prepare_presented(cursor_presented_at);
-                let actual_logical_sequence = prepared_cursor_presentation.logical_sequence();
+                let adaptive_cursor =
+                    confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get());
+                let prepared_cursor_presentation = if adaptive_cursor {
+                    if confirmed_kms_presentation.mode == OutputPresentationMode::AdaptiveSync {
+                        prepare_adaptive_cursor_presentation(
+                            presentation_deadline,
+                            estimate,
+                            output_refresh_rate.interval_ns(),
+                        )
+                    } else {
+                        // An asynchronous completion does not prove a new refresh.
+                        None
+                    }
+                } else {
+                    Some(presentation_deadline.prepare_presented(cursor_presented_at))
+                };
                 let cursor_kms_evidence = if *kms_commit_worker_transport
                     == crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker
                 {
@@ -2773,11 +2824,14 @@ impl NativeRuntime {
                         cursor_timing.take_synchronous_submission(token, output_epoch.get())
                     })
                 };
-                if let Some(evidence) = cursor_kms_evidence
+                if !adaptive_cursor
+                    && let Some(prepared) = prepared_cursor_presentation
+                    && let Some(evidence) = cursor_kms_evidence
                     && evidence.output_generation == output_epoch.get()
                     && cursor_timing.output_generation() == output_epoch.get()
                     && evidence.window.mode_key() == Some(cursor_timing.mode_key())
                 {
+                    let actual_logical_sequence = prepared.logical_sequence();
                     let outcome = evidence.classify(actual_logical_sequence);
                     cursor_timing.observe_kms(outcome, cursor_presented_at.get());
                     perf.log("native.cursor_kms_timing", || {
@@ -2916,7 +2970,14 @@ impl NativeRuntime {
                         presented_cursor,
                     );
                 }
-                presentation_deadline.commit_presented(prepared_cursor_presentation);
+                if let Some(prepared) = prepared_cursor_presentation {
+                    presentation_deadline.commit_presented(prepared);
+                } else {
+                    // The cursor commit is complete, but it supplied no
+                    // distinct physical opportunity. Retire any armed target
+                    // as before without manufacturing a clock advance.
+                    presentation_deadline.abandon_scheduled_target();
+                }
             }
             let direct_pending = matches!(
                 atomic_completion,
@@ -3135,16 +3196,26 @@ impl NativeRuntime {
                     });
                     let prepared_physical = if let Some(variable) = reservation.variable() {
                         if let Some(violation) = variable_violation {
-                            let late_anchor = variable_anchor(reservation).is_some_and(|anchor| {
-                                late_anchor_explains_violation(
-                                    reservation,
-                                    presented_at_ns,
-                                    vrr_cadence.latest_present_before(
-                                        anchor.get().saturating_sub(LATE_ANCHOR_SEARCH_MARGIN_NS),
-                                    ),
-                                )
-                            });
-                            let rejected = !late_anchor
+                            let early = violation.proves_early_presentation();
+                            let late_anchor = early
+                                && variable_anchor(reservation).is_some_and(|anchor| {
+                                    late_anchor_explains_violation(
+                                        reservation,
+                                        presented_at_ns,
+                                        vrr_cadence.latest_present_before(
+                                            anchor
+                                                .get()
+                                                .saturating_sub(LATE_ANCHOR_SEARCH_MARGIN_NS),
+                                        ),
+                                    )
+                                });
+                            let anchor_observed =
+                                variable_anchor(reservation).is_some_and(|anchor| {
+                                    vrr_cadence.has_recorded_physical_anchor(anchor.get())
+                                });
+                            let rejected = early
+                                && anchor_observed
+                                && !late_anchor
                                 && match &mut **scanout {
                                     NativeScanoutBackend::AtomicEglGbm(explicit) => explicit
                                         .note_variable_pageflip_violation(
@@ -3159,6 +3230,7 @@ impl NativeRuntime {
                                     PacingField::u64("transaction_id", transaction_id.get()),
                                     PacingField::str("reason", format!("{violation:?}")),
                                     PacingField::bool("late_anchor", late_anchor),
+                                    PacingField::bool("anchor_observed", anchor_observed),
                                     PacingField::bool("vrr_rejected", rejected),
                                 ],
                             );
@@ -3410,17 +3482,28 @@ impl NativeRuntime {
                             PageflipTimestampUncertainty::Unbounded => None,
                         };
                         let reason = format!("{violation:?}");
-                        let late_anchor = variable_anchor(pending_identity.frame.reservation)
+                        let early = violation.proves_early_presentation();
+                        let late_anchor = early
+                            && variable_anchor(pending_identity.frame.reservation).is_some_and(
+                                |anchor| {
+                                    late_anchor_explains_violation(
+                                        pending_identity.frame.reservation,
+                                        presented_at_ns,
+                                        vrr_cadence.latest_present_before(
+                                            anchor
+                                                .get()
+                                                .saturating_sub(LATE_ANCHOR_SEARCH_MARGIN_NS),
+                                        ),
+                                    )
+                                },
+                            );
+                        let anchor_observed = variable_anchor(pending_identity.frame.reservation)
                             .is_some_and(|anchor| {
-                                late_anchor_explains_violation(
-                                    pending_identity.frame.reservation,
-                                    presented_at_ns,
-                                    vrr_cadence.latest_present_before(
-                                        anchor.get().saturating_sub(LATE_ANCHOR_SEARCH_MARGIN_NS),
-                                    ),
-                                )
+                                vrr_cadence.has_recorded_physical_anchor(anchor.get())
                             });
-                        let vrr_rejected = !late_anchor
+                        let vrr_rejected = early
+                            && anchor_observed
+                            && !late_anchor
                             && explicit.note_variable_pageflip_violation(
                                 output_epoch.get(),
                                 compositor_receive_ns,
@@ -3441,6 +3524,7 @@ impl NativeRuntime {
                                 ),
                                 PacingField::str("reason", reason.clone()),
                                 PacingField::bool("late_anchor", late_anchor),
+                                PacingField::bool("anchor_observed", anchor_observed),
                                 PacingField::bool("vrr_rejected", vrr_rejected),
                             ],
                         );
@@ -3465,6 +3549,7 @@ impl NativeRuntime {
                                 ),
                                 NativePerfField::str("reason", reason),
                                 NativePerfField::bool("late_anchor", late_anchor),
+                                NativePerfField::bool("anchor_observed", anchor_observed),
                                 NativePerfField::bool("vrr_rejected", vrr_rejected),
                             ]
                         });

@@ -405,3 +405,27 @@ publication debt. Otherwise perform the original full analysis. This is
 not a persistent scene cache. The backend independently retains current
 allocation, sync, output generation, mode, import, TEST_ONLY and
 transaction ownership checks.
+
+### Adaptive completion recovery and no-change accounting
+
+A missing timestamp uncertainty bound does not prove an early physical
+presentation. Retain the conservative receipt-based recovery and exact
+transaction settlement, but only count a bounded earlier-than-lower-bound
+observation against VRR when its anchor is itself in the recent bounded
+physical history and the late-anchor exception does not apply. Keep the
+existing strike threshold and generation scope. The receipt anchor may
+be useful for conservative planning without qualifying as physical evidence.
+
+An already represented direct primary can settle a no-visual-change batch
+with the same qualified variable reservation selection as a real direct
+submission. No ioctl, physical opportunity consumption or synthetic
+presentation feedback is introduced; commit timing ownership still
+requires a safe fixed reservation. Cursor-only completion under confirmed
+AdaptiveSync advances at most one logical opportunity, and only with
+bounded, forward timing consistent with a distinct refresh. Duplicate,
+uncertain, too-short and asynchronous events settle ownership without
+advancing the physical clock. Do not train fixed target-hit/miss metrics
+from adaptive cursor completion. The cursor KMS service deadlines and
+arbitration remain unchanged; this is accounting, not a new cursor
+submission policy. Hardware testing of cursor motion and policy transitions
+remains required.

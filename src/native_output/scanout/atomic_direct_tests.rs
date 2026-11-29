@@ -1323,3 +1323,58 @@ fn mixed_allocation_pool_stays_composited_until_four_distinct_qualified_publicat
     assert!(!stability.allow(7, 2, 25, 2, false));
     assert!(stability.allow(8, 1, 26, 1, true));
 }
+
+#[test]
+fn unchanged_variable_direct_transaction_does_not_claim_a_physical_presentation() {
+    use crate::native_output::presentation::ledger::OutputTransactionLedger;
+    use crate::native_output::presentation::transaction::{OutputReleasePlan, OutputTransaction};
+    use crate::native_output::runtime::settle_no_visual_change_output_transaction;
+    let mut ledger = OutputTransactionLedger::with_capacities(8, 64);
+    let id = ledger.allocate_id().unwrap();
+    let reservation = test_variable_direct_reservation();
+    let batch = CompositorFrameBatchId::new(std::num::NonZeroU64::new(12).unwrap());
+    let key = test_key();
+    let transaction = OutputTransaction::direct_with_bound_reservation(
+        ledger.output_id(),
+        id,
+        1,
+        MonotonicTimestampNs::new(7_000_001),
+        reservation,
+        NativeOutputPacingMode::ReactiveDouble,
+        21,
+        key,
+        0,
+        None,
+        batch,
+        key.content.surface_id,
+        OutputReleasePlan::Pageflip,
+    )
+    .unwrap();
+    ledger.insert(transaction).unwrap();
+    let mut settled = 0;
+    settle_no_visual_change_output_transaction(
+        &mut ledger,
+        id,
+        MonotonicTimestampNs::new(7_000_002),
+        |obligations| {
+            assert_eq!(obligations.frame_batch_id(), Some(batch));
+            settled += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(settled, 1);
+    assert_eq!(ledger.active_count(), 0);
+    assert_eq!(ledger.counters().presented, 0);
+    assert_eq!(ledger.counters().submitted_direct, 0);
+    assert_eq!(ledger.counters().dropped, 1);
+    assert_eq!(
+        ledger
+            .recent_terminal()
+            .back()
+            .unwrap()
+            .descriptor()
+            .reservation(),
+        reservation
+    );
+}
