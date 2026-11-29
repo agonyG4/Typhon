@@ -167,6 +167,12 @@ in the order the Phase 0 profile ranks them.
 - **Change.** Profile the vkcube and Vesktop scenes for commit-path self time.
   Make every disabled trace a cached boolean check, and keep allocations out of
   the commit path (reuse vectors as the SHM pool did, `1e28d97f`).
+- **Implemented:** single-node submissions skip redundant pre-canonicalization
+  validation and do not rebuild the node vector. With an empty pending-tree
+  queue, mapping preparation projects one effective state directly, without
+  a hash map, dependency-prefix storage or a vector of mappings. Multi-node
+  candidates retain validation before coalescing; queued projections retain
+  their dependency ordering and error attribution.
 
 ## Phase 2: buffer throughput
 

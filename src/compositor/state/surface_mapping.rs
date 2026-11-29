@@ -118,6 +118,9 @@ impl CompositorState {
             Ok(state) => state,
             Err(error) => return Some(Err((error, data.committed_viewport_error_owner()))),
         };
+        if !self.surface_transactions.has_pending_trees() {
+            return Some(effective_state.apply_commit(commit));
+        }
         let mut references = Vec::new();
         if let Some(predecessor) = commit.lineage.predecessor {
             references.push(predecessor);
@@ -165,22 +168,70 @@ impl CompositorState {
         nodes: &mut [(u32, CachedSubsurfaceCommit)],
         external_content_update_dependencies: &[ContentUpdateRef],
     ) -> Result<(), (u32, SurfaceMappingError, Option<wp_viewport::WpViewport>)> {
+        // A lone node with no queued predecessors needs neither a state map
+        // nor an allocated vector of projected mappings. Queued/cross-tree
+        // dependencies still use the full ordered projection below.
+        if !self.surface_transactions.has_pending_trees()
+            && let [(surface_id, commit)] = nodes
+        {
+            let mapping = self.derive_unqueued_single_surface_mapping(*surface_id, commit)?;
+            Self::apply_prepared_surface_mapping(commit, mapping);
+            return Ok(());
+        }
         let mappings = self.derive_surface_tree_surface_state(
             root_surface_id,
             nodes,
             external_content_update_dependencies,
         )?;
         for ((_, commit), mapping) in nodes.iter_mut().zip(mappings) {
-            if let Some(mapping) = mapping {
-                let Some(PendingSurfaceAttachment::Buffer(pending)) = commit.attachment.as_mut()
-                else {
-                    debug_assert!(false, "mapping derived without a pending buffer");
-                    continue;
-                };
-                pending.apply_content_mapping(mapping);
-            }
+            Self::apply_prepared_surface_mapping(commit, mapping);
         }
         Ok(())
+    }
+
+    fn apply_prepared_surface_mapping(
+        commit: &mut CachedSubsurfaceCommit,
+        mapping: Option<SurfaceContentMapping>,
+    ) {
+        if let Some(mapping) = mapping {
+            let Some(PendingSurfaceAttachment::Buffer(pending)) = commit.attachment.as_mut() else {
+                debug_assert!(false, "mapping derived without a pending buffer");
+                return;
+            };
+            pending.apply_content_mapping(mapping);
+        }
+    }
+
+    fn derive_unqueued_single_surface_mapping(
+        &self,
+        surface_id: u32,
+        commit: &CachedSubsurfaceCommit,
+    ) -> Result<
+        Option<SurfaceContentMapping>,
+        (u32, SurfaceMappingError, Option<wp_viewport::WpViewport>),
+    > {
+        debug_assert!(!self.surface_transactions.has_pending_trees());
+        let invalid_initial_state = || {
+            (
+                surface_id,
+                SurfaceMappingError::InvalidBufferSize,
+                commit.viewport_error_owner.clone(),
+            )
+        };
+        let surface = self
+            .surface_resource_by_id(surface_id)
+            .ok_or_else(invalid_initial_state)?;
+        let data = surface
+            .data::<SurfaceData>()
+            .ok_or_else(invalid_initial_state)?;
+        let mut effective_state = EffectiveSurfaceMappingState::from_surface(
+            data,
+            self.current_surface_buffers.get(&surface_id),
+        )
+        .map_err(|_| invalid_initial_state())?;
+        effective_state
+            .apply_commit(commit)
+            .map_err(|(error, owner)| (surface_id, error, owner))
     }
 
     fn derive_surface_tree_surface_state(
@@ -255,6 +306,9 @@ impl CompositorState {
         root_surface_id: u32,
         candidate_references: &[ContentUpdateRef],
     ) -> Vec<&'a PendingSurfaceTreeTransaction> {
+        if !self.surface_transactions.has_pending_trees() {
+            return Vec::new();
+        }
         let transactions = self
             .surface_transactions
             .pending_trees()
@@ -431,6 +485,46 @@ impl CompositorState {
                 wl_surface::Error::InvalidSize,
                 "surface buffer mapping is invalid",
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compositor::state_data::ViewportSourceRect;
+
+    #[test]
+    fn unqueued_single_mapping_matches_general_projection() {
+        let mut state = CompositorState::default();
+        let display = wayland_server::Display::<CompositorState>::new().unwrap();
+        let mut handle = display.handle();
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let client = handle
+            .insert_client(socket, std::sync::Arc::new(()))
+            .unwrap();
+        let surface = state.test_create_unmapped_surface_resource_at_version(&client, &handle, 1);
+        let id = compositor_surface_id(&surface);
+        for mode in 0..5 {
+            let mut commit = crate::compositor::state::empty_cached_subsurface_commit();
+            if mode == 1 || mode == 2 {
+                commit.viewport_destination.source =
+                    Some(Some(ViewportSourceRect::new(0.0, 0.0, 2.5, 2.0).unwrap()));
+                if mode == 2 {
+                    commit.viewport_destination.destination =
+                        Some(Some(BufferSize::new(4, 4).unwrap()));
+                }
+            }
+            if mode == 3 {
+                commit.attachment = Some(PendingSurfaceAttachment::RemoveContent);
+            }
+            let id = if mode == 4 { u32::MAX } else { id };
+            let nodes = [(id, commit)];
+            let expected = state
+                .derive_surface_tree_surface_state(id, &nodes, &[])
+                .map(|mut mappings| mappings.pop().unwrap());
+            let actual = state.derive_unqueued_single_surface_mapping(id, &nodes[0].1);
+            assert_eq!(actual, expected, "mode {mode}");
         }
     }
 }

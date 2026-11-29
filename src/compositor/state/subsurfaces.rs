@@ -644,12 +644,16 @@ impl CompositorState {
         external_content_update_dependencies: Vec<ContentUpdateRef>,
         submission_kind: SurfaceTreeSubmissionKind,
     ) {
-        if let Err((error_surface_id, error, viewport_error_owner)) = self
-            .validate_surface_tree_surface_state(
-                surface_id,
-                &nodes,
-                &external_content_update_dependencies,
-            )
+        // Only multi-node candidates can change during canonicalization. A
+        // single node is validated by preparation before any publication or
+        // buffer-release side effect, so a separate projection is redundant.
+        if nodes.len() != 1
+            && let Err((error_surface_id, error, viewport_error_owner)) = self
+                .validate_surface_tree_surface_state(
+                    surface_id,
+                    &nodes,
+                    &external_content_update_dependencies,
+                )
         {
             if compositor_debug_surface_logging_enabled() {
                 eprintln!(
@@ -660,9 +664,10 @@ impl CompositorState {
             self.release_unpublished_surface_tree_nodes(nodes);
             return;
         }
-        if nodes
-            .iter()
-            .all(|(_, commit)| !commit.pacing.is_boundary() && !commit.lineage.merge_frozen)
+        if nodes.len() > 1
+            && nodes
+                .iter()
+                .all(|(_, commit)| !commit.pacing.is_boundary() && !commit.lineage.merge_frozen)
         {
             nodes = self.canonicalize_coalescible_surface_tree_nodes(nodes);
         }
