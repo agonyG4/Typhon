@@ -158,9 +158,18 @@ capacity of two, while ordinary adaptive buffering credit remains one.
 The scheduler never allows a second queued primary for the variable owner.
 The pageflip path rechecks confirmed mode, policy, exact qualification and
 commit timing before atomically binding swapchain, ledger and pacing metadata.
-An invalid successor is abandoned through the existing safe READY retirement
-and fence recovery path. Collect `native.vrr_render_ahead` events (prepared,
-bound, abandoned) when perf logging is enabled. Do not enable by default
+The bound variable reservation retains its overlap origin and is revalidated
+again immediately before worker admission. An invalid successor is abandoned
+through the existing safe READY retirement and fence recovery path.
+Demand evidence survives queued repaint admission until a synchronous render
+completes. Overlap trains on exact compositor-side commit receipt timestamps;
+if a delayed publication cannot be matched to its receipt, the estimator
+resets rather than using scene observation time. Secondary hold and cursor
+prediction retain their independent cadence. KMS worker events already reenter
+presentation planning; the wake planner deliberately does not poll speculative
+overlap. Collect `native.vrr_render_ahead` events (prepared, bound, abandoned,
+abandoned_before_submit) when perf logging is enabled. Overlapped render
+wall time is not a measured end-to-end latency saving. Do not enable by default
 until real hardware qualification, including cancellation and cursor cases.
 
 Before enabling by default, run A/B captures at 60, 120, 150, 155, 160 and

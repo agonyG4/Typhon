@@ -82,6 +82,9 @@ pub(in crate::compositor) enum SurfaceTreeSubmissionKind {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(in crate::compositor) struct SurfacePublicationState {
     pub(in crate::compositor) latest_received: SurfaceCommitSequence,
+    /// Exact server receipt evidence, captured only for experimental VRR overlap.
+    pub(in crate::compositor) latest_received_at_ns: Option<u64>,
+    pub(in crate::compositor) latest_published_received_at_ns: Option<u64>,
     pub(in crate::compositor) latest_attachment_received: Option<SurfaceCommitSequence>,
     pub(in crate::compositor) latest_published: Option<SurfaceCommitSequence>,
     pub(in crate::compositor) latest_published_buffer_id: Option<BufferId>,

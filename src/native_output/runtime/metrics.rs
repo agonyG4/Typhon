@@ -743,6 +743,9 @@ impl NativeRuntime {
                             .scheduled_presentation_target
                             .or(self.head.render_latch_target),
                         render_ahead_allowed,
+                        // Admission uses a fresh resolved scene in presentation_cycle.
+                        // KMS worker events and new visual debt reenter that cycle;
+                        // no speculative immediate wake on an unverified intent.
                         vrr_overlap_allowed: false,
                         worker_queue_available,
                     },

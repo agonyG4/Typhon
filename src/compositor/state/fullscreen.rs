@@ -979,6 +979,24 @@ impl CompositorState {
         Some((owner, sequence))
     }
 
+    /// Only return receipt evidence for the exact active owner content.
+    /// The caller already resolved the fullscreen cadence owner.
+    pub(in crate::compositor) fn fullscreen_owner_commit_receipt_ns(
+        &self,
+        root: u32,
+        sequence: u64,
+    ) -> Option<u64> {
+        let surface = self.active_scene_surfaces().iter().find(|surface| {
+            surface.commit_sequence.get() == sequence
+                && self.presentation_owner_root_for_surface(surface.surface_id) == root
+        })?;
+        let publication = self.surface_publications.get(&surface.surface_id)?;
+        if publication.latest_published != Some(surface.commit_sequence) {
+            return None;
+        }
+        publication.latest_published_received_at_ns
+    }
+
     pub(in crate::compositor) fn fullscreen_render_plan_metrics(
         &self,
     ) -> FullscreenRenderPlanMetrics {

@@ -204,6 +204,65 @@ pub(super) fn ensure_async_render_fence_ready(
     Ok(false)
 }
 
+/// Shared last-mile policy for overlap binding and admission. Ordinary
+/// reactive VRR reservations retain their existing submission semantics.
+pub(super) fn vrr_overlap_rejection(
+    explicit: &AtomicEglGbmScanout,
+    output_transactions: &OutputTransactionLedger,
+    owner: crate::native_output::scanout::OutputFrameIdentitySnapshot,
+    server: &OwnCompositorServer,
+    confirmed: ConfirmedKmsPresentationState,
+    output_generation: u64,
+    policy: VrrPolicy,
+    desktop_unstable: bool,
+) -> Option<&'static str> {
+    if confirmed.mode != OutputPresentationMode::AdaptiveSync
+        || !confirmed.vrr_request_confirmed_for(output_generation)
+    {
+        return Some("confirmed_state_changed");
+    }
+    if explicit.vrr_generation_rejected(output_generation) {
+        return Some("generation_rejected");
+    }
+    if policy
+        .cadence_blocker(
+            server.fullscreen_render_plan_metrics().cadence_owner_active,
+            desktop_unstable,
+        )
+        .is_some()
+    {
+        return Some("policy_or_scene_changed");
+    }
+    if server.has_pending_interactive_visual_work() || server.workspace_presentation_active() {
+        return Some("interactive_work");
+    }
+    if server.has_active_commit_timing_ownership()
+        || server.frame_batch_has_commit_timing_claims(owner.protocol_batch_id)
+    {
+        return Some("commit_timing");
+    }
+    if oblivion_one::compositor::TearingPolicy::configured().allows_async_request()
+        && server
+            .fullscreen_tree_presentation_metadata()
+            .is_some_and(|metadata| metadata.hint.is_async())
+    {
+        return Some("async_request");
+    }
+    if !output_transactions
+        .transaction(owner.transaction_id)
+        .is_some_and(|record| {
+            record.descriptor().presentation_state_key() == confirmed.presentation_state_key()
+                && record
+                    .descriptor()
+                    .presentation_validation_key()
+                    .is_some_and(|key| explicit.presentation_validation_is_accepted(key))
+        })
+    {
+        return Some("qualification_changed");
+    }
+    None
+}
+
 pub(super) enum ReadySubmissionResult {
     Submitted,
     Unavailable,

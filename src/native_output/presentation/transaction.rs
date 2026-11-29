@@ -210,6 +210,7 @@ impl O1PrepareIntent {
 pub(crate) struct VariablePresentationReservation {
     opportunity: PresentationOpportunity,
     reason: PresentationTargetReason,
+    prepared_with_overlap: bool,
 }
 
 impl VariablePresentationReservation {
@@ -221,11 +222,21 @@ impl VariablePresentationReservation {
             PresentationTiming::VrrWindow { .. } => Some(Self {
                 opportunity,
                 reason,
+                prepared_with_overlap: false,
             }),
             PresentationTiming::FixedVsync { .. } | PresentationTiming::AsyncImmediate { .. } => {
                 None
             }
         }
+    }
+
+    pub(crate) const fn with_overlap_origin(mut self) -> Self {
+        self.prepared_with_overlap = true;
+        self
+    }
+
+    pub(crate) const fn prepared_with_overlap(self) -> bool {
+        self.prepared_with_overlap
     }
 
     pub(crate) const fn opportunity(self) -> PresentationOpportunity {
@@ -1123,6 +1134,9 @@ impl OutputTransaction {
             || self.presentation_mode != OutputPresentationMode::AdaptiveSync
         {
             return Err(FramePresentationBindingError::GenerationMismatch);
+        }
+        if !bound.prepared_with_overlap() {
+            return Err(FramePresentationBindingError::PredecessorMismatch);
         }
         let id = bound.opportunity().id();
         if id.clock_generation() != predecessor.opportunity.clock_generation()

@@ -2332,7 +2332,7 @@ impl AtomicOutputSwapchain {
             .map_err(|error| io::Error::other(format!("deferred VRR bind rejected: {error:?}")))?;
         let reservation = crate::native_output::presentation::transaction::VariablePresentationReservation::try_new(
             opportunity, PresentationTargetReason::ReactiveDouble,
-        ).ok_or_else(|| io::Error::other("deferred VRR binding has no variable window"))?;
+        ).ok_or_else(|| io::Error::other("deferred VRR binding has no variable window"))?.with_overlap_origin();
         self.validate_later_primary_reservation(FramePresentationReservation::Variable(
             reservation,
         ))?;
@@ -3563,6 +3563,13 @@ mod tests {
         assert!(pacing.validate_physical_ready_owner(after));
         assert!(!pacing.validate_physical_ready_owner(before));
         assert_eq!(pacing.predictive_o1_active_entries_for_test(), 0);
+        assert!(
+            after
+                .reservation
+                .variable()
+                .unwrap()
+                .prepared_with_overlap()
+        );
         assert_eq!(after.transaction_id, before.transaction_id);
         assert_eq!(after.slot, before.slot);
         assert_eq!(after.protocol_batch_id, before.protocol_batch_id);

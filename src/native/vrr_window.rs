@@ -8,6 +8,12 @@ use crate::native::presentation_deadline::MonotonicTimestampNs;
 use crate::native::presentation_timing::PresentationTiming;
 use std::time::Duration;
 
+/// Shared immutable runtime flag for receipt capture and overlap admission.
+pub fn experimental_render_overlap_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OBLIVION_ONE_VRR_RENDER_AHEAD").is_ok_and(|v| v == "on"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VrrWindowPlanInput {
     /// Timestamp of the latest matching, confirmed physical pageflip.

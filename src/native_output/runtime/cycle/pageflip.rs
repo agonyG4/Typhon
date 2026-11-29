@@ -3648,36 +3648,39 @@ impl NativeRuntime {
                     if let Some(owner) = explicit.swapchain()?.ready_identity()
                         && matches!(owner.reservation, crate::native_output::presentation::transaction::FramePresentationReservation::DeferredVrr(_))
                     {
-                        let qualified = output_transactions.transaction(owner.transaction_id)
-                            .is_some_and(|record| record.descriptor().presentation_state_key() == confirmed_kms_presentation.presentation_state_key()
-                                && record.descriptor().presentation_validation_key().is_some_and(|key| explicit.presentation_validation_is_accepted(key)));
-                        let eligible = variable_physical_violation.is_none()
-                            && confirmed_kms_presentation.mode == OutputPresentationMode::AdaptiveSync
-                            && confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
-                            && !explicit.vrr_generation_rejected(output_epoch.get())
-                            && vrr_policy.cadence_blocker(
-                                server.fullscreen_render_plan_metrics().cadence_owner_active,
-                                vrr_cadence.desktop_cadence_unstable(),
-                            ).is_none()
-                            && !server.has_pending_interactive_visual_work()
-                            && !server.has_active_commit_timing_ownership()
-                            && !server.frame_batch_has_commit_timing_claims(owner.protocol_batch_id)
-                            && !(oblivion_one::compositor::TearingPolicy::configured().allows_async_request()
-                                && server.fullscreen_tree_presentation_metadata().is_some_and(|metadata| metadata.hint.is_async()))
-                            && qualified;
+                        let rejection = if variable_physical_violation.is_some() {
+                            Some("physical_timing_violation")
+                        } else {
+                            super::super::presentation_ready::vrr_overlap_rejection(
+                                explicit, output_transactions, owner, server, *confirmed_kms_presentation,
+                                output_epoch.get(), *vrr_policy, vrr_cadence.desktop_cadence_unstable())
+                        };
+                        let eligible = rejection.is_none();
+                        let render_times = explicit.swapchain()?.ready_render_timestamps();
                         let bound = explicit.swapchain_mut()?.bind_ready_deferred_vrr(
                             output_transactions, frame_pacing, frame_scheduler, output_epoch.get(),
                             presentation_deadline, MonotonicTimestampNs::new(monotonic_now_ns()?), eligible,
                         );
                         match bound {
-                            Ok(true) => perf.log("native.vrr_render_ahead", || vec![
-                                NativePerfField::str("action", "bound"),
-                                NativePerfField::u64("transaction_id", owner.transaction_id.get()),
-                            ]),
-                            _ => {
+                            Ok(true) => {
+                                vrr_cadence.note_composited_reservation(Ok(()));
+                                perf.log("native.vrr_render_ahead", || {
+                                    let overlap_ns = render_times.map_or(0, |(start, end)|
+                                        end.get().min(presented_at.get()).saturating_sub(start.get()));
+                                    vec![
+                                        NativePerfField::str("action", "bound"),
+                                        NativePerfField::u64("transaction_id", owner.transaction_id.get()),
+                                        NativePerfField::u64("overlapped_render_wall_ns", overlap_ns),
+                                    ]
+                                });
+                            },
+                            failure => {
                                 perf.log("native.vrr_render_ahead", || vec![
                                     NativePerfField::str("action", "abandoned"),
+                                    NativePerfField::str("reason", rejection.unwrap_or("binding_failed")),
+                                    NativePerfField::str("binding_result", format!("{failure:?}")),
                                     NativePerfField::u64("transaction_id", owner.transaction_id.get()),
+                                    NativePerfField::u64("abandoned_render_wall_ns", render_times.map_or(0, |(start,end)| end.get().saturating_sub(start.get()))),
                                 ]);
                                 abandon_overtaken_ready(explicit, owner, *output_epoch, scene_history,
                                     frame_pacing, frame_scheduler, server, output_transactions, presented_at)?;

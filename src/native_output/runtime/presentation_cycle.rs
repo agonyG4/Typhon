@@ -600,6 +600,15 @@ impl NativeRuntime {
             server.scene_render_generation(),
             owner,
         );
+        if vrr_overlap_enabled()
+            && let Some((root, sequence)) = owner
+            && vrr_cadence.secondary_hold().needs_overlap_receipt(sequence)
+        {
+            let receipt = server.fullscreen_owner_commit_receipt_ns(root, sequence);
+            vrr_cadence
+                .secondary_hold_mut()
+                .observe_overlap_receipt(sequence, receipt);
+        }
         let adaptive_sync_candidate = kms_backend.atomic_vrr_capable()
             && !matches!(&**scanout, NativeScanoutBackend::AtomicEglGbm(explicit)
                 if explicit.vrr_generation_rejected(output_epoch.get()))
@@ -1034,6 +1043,21 @@ impl NativeRuntime {
             )
             .ok()
         })();
+        if let Some(intent) = vrr_overlap_intent {
+            perf.log("native.vrr_render_ahead", || {
+                vec![
+                    NativePerfField::str("action", "eligible_attempt"),
+                    NativePerfField::u64(
+                        "predecessor_transaction_id",
+                        intent.predecessor().transaction.get(),
+                    ),
+                    NativePerfField::u64(
+                        "owner_sequence",
+                        owner.map_or(0, |(_, sequence)| sequence),
+                    ),
+                ]
+            });
+        }
         let preparation_credit = if vrr_overlap_intent.is_some() {
             2
         } else {
@@ -1544,6 +1568,72 @@ impl NativeRuntime {
             scheduler_decision,
             SchedulerDecision::SubmitReady | SchedulerDecision::SubmitReadyLate
         ) {
+            if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout
+                && let Some(owner) = explicit.swapchain()?.ready_identity()
+                && owner
+                    .reservation
+                    .variable()
+                    .is_some_and(|reservation| reservation.prepared_with_overlap())
+            {
+                let rejection =
+                    if !worker_mode || *triple_buffer_policy == AdaptiveTripleBufferPolicy::Off {
+                        Some("transport_or_buffer_policy_changed")
+                    } else if cursor_state_changed
+                        || cursor_work_pending
+                        || client_cursor_software_work
+                        || workspace_animation_work
+                        || effect_demand.continuous_visible
+                    {
+                        Some("new_interactive_or_animated_work")
+                    } else {
+                        super::presentation_ready::vrr_overlap_rejection(
+                            explicit,
+                            output_transactions,
+                            owner,
+                            server,
+                            *confirmed_kms_presentation,
+                            output_epoch.get(),
+                            vrr_policy,
+                            vrr_cadence.desktop_cadence_unstable(),
+                        )
+                    };
+                if let Some(reason) = rejection {
+                    let now = MonotonicTimestampNs::new(monotonic_now_ns()?);
+                    perf.log("native.vrr_render_ahead", || {
+                        vec![
+                            NativePerfField::str("action", "abandoned_before_submit"),
+                            NativePerfField::str("reason", reason),
+                            NativePerfField::u64("transaction_id", owner.transaction_id.get()),
+                        ]
+                    });
+                    super::cycle::abandon_overtaken_ready(
+                        explicit,
+                        owner,
+                        *output_epoch,
+                        scene_history,
+                        frame_pacing,
+                        frame_scheduler,
+                        server,
+                        output_transactions,
+                        now,
+                    )?;
+                    super::cycle::recover_or_arm_suspended_output_ownership(
+                        explicit,
+                        event_loop,
+                        output_render_fence_token,
+                    )?;
+                    queue_visual_work(
+                        frame_pacing,
+                        frame_scheduler,
+                        now.get(),
+                        render_generation,
+                        NativeVisualWorkQueueReason::OwnershipRecovery,
+                    )?;
+                    *queued_redraw_requested = true;
+                    super::busy_loop::note_cycle_exit(line!());
+                    return Ok(());
+                }
+            }
             // Explicit Atomic submission already owns its target. Planning a
             // compatibility window here can count a rejection for a window
             // that submit_ready_frame will never use.
@@ -2178,6 +2268,18 @@ impl NativeRuntime {
                                         || commit_timing_applies
                                         || fixed_target_already_owned
                                     {
+                                        perf.log("native.vrr_render_ahead", || {
+                                            vec![
+                                                NativePerfField::str(
+                                                    "action",
+                                                    "admission_rejected",
+                                                ),
+                                                NativePerfField::str(
+                                                    "reason",
+                                                    "resolved_presentation_changed",
+                                                ),
+                                            ]
+                                        });
                                         *queued_redraw_requested = true;
                                         super::busy_loop::note_cycle_exit(line!());
                                         return Ok(());
@@ -2557,6 +2659,9 @@ impl NativeRuntime {
                                 let deferred_o1_binding_failure =
                                     settled.deferred_o1_binding_failure;
                                 let ready_at_ns = settled.ready_at_ns;
+                                if vrr_overlap_enabled() {
+                                    vrr_cadence.secondary_hold_mut().note_owner_rendered();
+                                }
                                 let waits_for_target = settled.waits_for_target;
                                 if vrr_render_ahead {
                                     debug_assert!(waits_for_target);
@@ -3268,10 +3373,7 @@ impl NativeRuntime {
 
 /// Opt-in until the variable overlap path is qualified on real DRM hardware.
 fn vrr_overlap_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("OBLIVION_ONE_VRR_RENDER_AHEAD").is_ok_and(|value| value == "on")
-    })
+    oblivion_one::native::vrr_window::experimental_render_overlap_enabled()
 }
 
 pub(super) fn vrr_cursor_piggyback_enabled() -> bool {

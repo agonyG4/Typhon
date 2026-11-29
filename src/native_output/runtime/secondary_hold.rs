@@ -51,6 +51,14 @@ pub(crate) struct SecondaryFrameHold {
     owner_sequence: u64,
     /// Owner content commit included in the latest admitted repaint.
     admitted_sequence: u64,
+    /// Last owner content actually included in a completed render.
+    rendered_sequence: u64,
+    receipt_sequence: Option<u64>,
+    last_receipt_ns: Option<u64>,
+    receipt_intervals: [u64; OWNER_INTERVALS],
+    receipt_count: usize,
+    receipt_next: usize,
+    stable_receipt_interval_ns: Option<u64>,
     /// Scene render generation of the latest admitted repaint.
     admitted_generation: u64,
     last_owner_change_ns: Option<u64>,
@@ -77,6 +85,7 @@ impl SecondaryFrameHold {
                 owner_root: Some(root),
                 owner_sequence: sequence,
                 admitted_sequence: sequence,
+                rendered_sequence: sequence,
                 last_owner_change_ns: Some(now_ns),
                 ..Self::default()
             };
@@ -206,18 +215,65 @@ impl SecondaryFrameHold {
         self.last_owner_change_ns
     }
 
+    pub(crate) fn needs_overlap_receipt(&self, sequence: u64) -> bool {
+        self.receipt_sequence != Some(sequence)
+    }
+
+    /// Independent receipt-based cadence for overlap. Do not train from
+    /// scene observation timestamps or perturb cursor/secondary hold policy.
+    pub(crate) fn observe_overlap_receipt(&mut self, sequence: u64, receipt_ns: Option<u64>) {
+        if self.receipt_sequence == Some(sequence) {
+            return;
+        }
+        self.receipt_sequence = Some(sequence);
+        let prior = self.last_receipt_ns;
+        self.last_receipt_ns = receipt_ns;
+        let interval = receipt_ns
+            .zip(prior)
+            .and_then(|(now, last)| now.checked_sub(last))
+            .filter(|interval| *interval > 0 && *interval <= MAX_OWNER_INTERVAL_NS);
+        if let Some(interval) = interval {
+            self.receipt_intervals[self.receipt_next] = interval;
+            self.receipt_next = (self.receipt_next + 1) % OWNER_INTERVALS;
+            self.receipt_count = (self.receipt_count + 1).min(OWNER_INTERVALS);
+        } else {
+            self.receipt_count = 0;
+            self.receipt_next = 0;
+        }
+        self.stable_receipt_interval_ns = if self.receipt_count >= MIN_OWNER_INTERVALS {
+            let mut sorted = self.receipt_intervals;
+            let samples = &mut sorted[..self.receipt_count];
+            samples.sort_unstable();
+            let median = samples[samples.len() / 2];
+            let tolerance = (median / 5).max(500_000);
+            samples
+                .iter()
+                .all(|sample| sample.abs_diff(median) <= tolerance)
+                .then_some(median)
+        } else {
+            None
+        };
+    }
+
     /// A new, observed owner commit, with a stable and still fresh cadence.
-    /// Read before note_admitted consumes the owner sequence.
+    /// Queuing visual demand or holding it does not consume this evidence.
     pub(crate) fn fresh_new_owner_interval(&self, now_ns: u64) -> Option<std::time::Duration> {
-        if self.owner_sequence == self.admitted_sequence {
+        if self.owner_sequence == self.rendered_sequence {
             return None;
         }
-        let interval = self.stable_interval_ns?;
-        let last = self.last_owner_change_ns?;
+        if self.receipt_sequence != Some(self.owner_sequence) {
+            return None;
+        }
+        let interval = self.stable_receipt_interval_ns?;
+        let last = self.last_receipt_ns?;
         if now_ns < last || now_ns - last > interval {
             return None;
         }
         Some(std::time::Duration::from_nanos(interval))
+    }
+
+    pub(crate) fn note_owner_rendered(&mut self) {
+        self.rendered_sequence = self.owner_sequence;
     }
 
     pub(crate) fn owner_interval_ns(&self) -> u64 {
@@ -246,8 +302,10 @@ mod tests {
         let mut now = start;
         for sequence in 1..=frames {
             hold.observe_owner(now, Some((7, sequence)));
+            hold.observe_overlap_receipt(sequence, Some(now));
             assert_eq!(hold.hold_until_ns(now, true, now), None);
             hold.note_admitted(now);
+            hold.note_owner_rendered();
             now += FRAME_60;
         }
         now - FRAME_60
@@ -260,6 +318,7 @@ mod tests {
         assert_eq!(hold.fresh_new_owner_interval(last), None);
         let next = last + FRAME_60;
         hold.observe_owner(next, Some((7, 9)));
+        hold.observe_overlap_receipt(9, Some(next));
         assert_eq!(
             hold.fresh_new_owner_interval(next),
             Some(std::time::Duration::from_nanos(FRAME_60))
@@ -267,9 +326,40 @@ mod tests {
         assert_eq!(hold.fresh_new_owner_interval(next - 1), None);
         assert_eq!(hold.fresh_new_owner_interval(next + FRAME_60 + 1), None);
         hold.note_admitted(next);
+        assert_eq!(
+            hold.fresh_new_owner_interval(next),
+            Some(std::time::Duration::from_nanos(FRAME_60))
+        );
+        hold.note_owner_rendered();
         assert_eq!(hold.fresh_new_owner_interval(next), None);
         hold.observe_owner(next + 30 * MS, Some((7, 10)));
+        hold.observe_overlap_receipt(10, Some(next + 30 * MS));
         assert_eq!(hold.fresh_new_owner_interval(next + 30 * MS), None);
+    }
+
+    #[test]
+    fn overlap_uses_receipt_cadence_independent_of_dispatch_jitter() {
+        let mut hold = SecondaryFrameHold::default();
+        let start = 1_000 * MS;
+        for seq in 1..=8 {
+            let receipt = start + seq * FRAME_60;
+            let observed = receipt + if seq % 2 == 0 { 5 * MS } else { 0 };
+            hold.observe_owner(observed, Some((7, seq)));
+            hold.observe_overlap_receipt(seq, Some(receipt));
+        }
+        let latest = start + 8 * FRAME_60;
+        assert_eq!(
+            hold.fresh_new_owner_interval(latest + 5 * MS),
+            Some(std::time::Duration::from_nanos(FRAME_60))
+        );
+        assert!(hold.next_stable_owner_commit_ns(latest + 5 * MS).is_none());
+        let next = latest + FRAME_60;
+        hold.observe_owner(next, Some((7, 9)));
+        hold.observe_overlap_receipt(9, None);
+        assert_eq!(hold.fresh_new_owner_interval(next), None);
+        hold.observe_owner(next + FRAME_60, Some((7, 10)));
+        hold.observe_overlap_receipt(10, Some(next + FRAME_60));
+        assert_eq!(hold.fresh_new_owner_interval(next + FRAME_60), None);
     }
 
     #[test]

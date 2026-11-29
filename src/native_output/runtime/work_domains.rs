@@ -375,6 +375,7 @@ mod tests {
     const CHILD_SIGNAL: u32 = 1 << 6;
     const SEAT: u32 = 1 << 7;
     const XWAYLAND_XWM: u32 = 1 << 11;
+    const KMS_COMMIT_WORKER: u32 = 1 << 13;
     const CONTROL: u32 = 1 << 14;
     const DMABUF_GPU_RELEASE: u32 = 1 << 16;
     const CONTROLLER: u32 = 1 << 20;
@@ -603,6 +604,16 @@ mod tests {
         assert!(!domains.scene);
         assert!(plan.presentation_due);
         assert!(!plan.visual_scene_debt);
+        assert!(!plan.service_acquire_and_prepare);
+    }
+
+    #[test]
+    fn kms_worker_submission_wakeup_reenters_presentation_without_polling() {
+        let domains = NativeWorkDomains::classify(&wakeup(KMS_COMMIT_WORKER), &state());
+        let plan = domains.operation_plan();
+        assert!(domains.presentation);
+        assert!(plan.presentation_admitted(false, false, false));
+        assert!(!domains.scene);
         assert!(!plan.service_acquire_and_prepare);
     }
 

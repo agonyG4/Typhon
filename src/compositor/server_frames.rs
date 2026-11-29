@@ -11,6 +11,11 @@ pub struct PreparedDirectFrameBatch {
 }
 
 impl OwnCompositorServer {
+    pub fn fullscreen_owner_commit_receipt_ns(&self, root: u32, sequence: u64) -> Option<u64> {
+        self.state
+            .fullscreen_owner_commit_receipt_ns(root, sequence)
+    }
+
     pub fn popup_surface_ids(&self) -> &[u32] {
         self.state.active_scene_popup_surface_ids()
     }

@@ -360,6 +360,14 @@ impl CompositorState {
             });
         }
         let state = self.surface_publications.entry(surface_id).or_default();
+        if commit_sequence > state.latest_received {
+            state.latest_received_at_ns =
+                if crate::native::vrr_window::experimental_render_overlap_enabled() {
+                    crate::native::event_loop::monotonic_now_ns().ok()
+                } else {
+                    None
+                };
+        }
         state.latest_received = state.latest_received.max(commit_sequence);
         if has_attachment_change {
             state.latest_attachment_received = Some(
@@ -495,6 +503,13 @@ impl CompositorState {
                 .surface_publication_sequence_regressions
                 .saturating_add(1);
             return;
+        }
+        if previous_sequence != Some(commit_sequence) {
+            // A delayed ordered publication may no longer match the latest
+            // received commit. Do not invent a receipt time in that case.
+            state.latest_published_received_at_ns = (state.latest_received == commit_sequence)
+                .then_some(state.latest_received_at_ns)
+                .flatten();
         }
         state.latest_published = Some(commit_sequence);
         state.latest_published_buffer_id = buffer_id;
@@ -2140,6 +2155,71 @@ mod ordered_publication_tests {
                 .surface_locality_metrics_for_test()
                 .damage_history_lost_repairs,
             1
+        );
+    }
+
+    #[test]
+    fn vrr_overlap_receipt_requires_exact_publication_sequence() {
+        let mut state = CompositorState::default();
+        state.surface_publications.insert(
+            7,
+            SurfacePublicationState {
+                latest_received: SurfaceCommitSequence(10),
+                latest_received_at_ns: Some(123),
+                ..SurfacePublicationState::default()
+            },
+        );
+        let buffer_id = state.allocate_buffer_identity().unwrap().id();
+        state.record_surface_publication(
+            7,
+            7,
+            SurfaceCommitSequence(9),
+            Some(buffer_id),
+            SurfacePublicationSource::Immediate,
+            None,
+        );
+        assert_eq!(
+            state.surface_publications[&7].latest_published_received_at_ns,
+            None
+        );
+        state.record_surface_publication(
+            7,
+            7,
+            SurfaceCommitSequence(10),
+            Some(buffer_id),
+            SurfacePublicationSource::Immediate,
+            None,
+        );
+        assert_eq!(
+            state.surface_publications[&7].latest_published_received_at_ns,
+            Some(123)
+        );
+        let publication = state.surface_publications.get_mut(&7).unwrap();
+        publication.latest_received = SurfaceCommitSequence(11);
+        publication.latest_received_at_ns = Some(456);
+        state.record_surface_publication(
+            7,
+            7,
+            SurfaceCommitSequence(10),
+            Some(buffer_id),
+            SurfacePublicationSource::Immediate,
+            None,
+        );
+        assert_eq!(
+            state.surface_publications[&7].latest_published_received_at_ns,
+            Some(123)
+        );
+        state.record_surface_publication(
+            7,
+            7,
+            SurfaceCommitSequence(11),
+            Some(buffer_id),
+            SurfacePublicationSource::Immediate,
+            None,
+        );
+        assert_eq!(
+            state.surface_publications[&7].latest_published_received_at_ns,
+            Some(456)
         );
     }
 
