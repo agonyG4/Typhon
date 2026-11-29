@@ -96,6 +96,37 @@ impl NativeCycleOperationPlan {
     }
 }
 
+/// Restrict the fast path to a single synchronization domain. Any other
+/// readiness or continuation may carry independent presentation demand.
+pub(super) fn isolated_primary_sync_wake(wakeup: &NativeWakeup) -> bool {
+    let reasons = wakeup.reasons;
+    reasons.bits().count_ones() == 1
+        && (reasons.kms_commit_worker() || reasons.output_render_fence())
+        && wakeup.continuation.is_empty()
+}
+
+impl NativeRuntimeState {
+    pub(super) fn blocks_primary_sync_fast_path(self) -> bool {
+        self.scene_dirty
+            || self.visual_scene_debt
+            || self.callback_only_frame_work_pending
+            || self.visual_work_deadline_due
+            || self.cursor_only_due
+            || self.screen_capture_pending
+            || self.explicit_sync_service_due
+            || self.astrea_publication_due
+            || self.commit_timing_planning_due
+            || self.pacing_due
+            || self.xwayland_generation_changed
+            || self.xwayland_backend_commands_pending
+            || self.recovery_required
+            || self.shutdown_requested
+            || self.input_backlog_pending
+            || self.keyboard_repeat_due
+            || self.hot_corner_due
+    }
+}
+
 impl NativeWorkDomains {
     pub(super) const fn diagnostic_bits(self) -> u32 {
         let mut bits = 0;
@@ -554,6 +585,59 @@ mod tests {
         assert!(domains.input);
         assert!(domains.operation_plan().service_input);
         assert!(!domains.wayland_dispatch);
+    }
+
+    #[test]
+    fn isolated_sync_wake_excludes_mixed_and_continuation_events() {
+        assert!(isolated_primary_sync_wake(&wakeup(KMS_COMMIT_WORKER)));
+        assert!(isolated_primary_sync_wake(&wakeup(1 << 8)));
+        for bits in [
+            0,
+            INPUT,
+            TIMER,
+            RENDER_WORKER,
+            KMS_COMMIT_WORKER | WAYLAND_CLIENTS,
+            KMS_COMMIT_WORKER | (1 << 8),
+            (1 << 8) | INPUT,
+            (1 << 8) | 1,
+        ] {
+            assert!(!isolated_primary_sync_wake(&wakeup(bits)));
+        }
+        let mut event = wakeup(KMS_COMMIT_WORKER);
+        event.continuation = event
+            .continuation
+            .insert(NativeContinuationReason::FrameScheduler);
+        assert!(!isolated_primary_sync_wake(&event));
+    }
+
+    #[test]
+    fn sync_fast_path_never_ignores_independent_runtime_demand() {
+        assert!(!state().blocks_primary_sync_fast_path());
+        macro_rules! blocked {
+            ($($field:ident),+ $(,)?) => {$(
+                assert!(NativeRuntimeState { $field: true, ..state() }
+                    .blocks_primary_sync_fast_path(), stringify!($field));
+            )+}
+        }
+        blocked!(
+            scene_dirty,
+            visual_scene_debt,
+            callback_only_frame_work_pending,
+            visual_work_deadline_due,
+            cursor_only_due,
+            screen_capture_pending,
+            explicit_sync_service_due,
+            astrea_publication_due,
+            commit_timing_planning_due,
+            pacing_due,
+            xwayland_generation_changed,
+            xwayland_backend_commands_pending,
+            recovery_required,
+            shutdown_requested,
+            input_backlog_pending,
+            keyboard_repeat_due,
+            hot_corner_due
+        );
     }
 
     #[test]

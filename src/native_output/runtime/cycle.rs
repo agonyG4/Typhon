@@ -432,6 +432,119 @@ impl NativeRuntime {
         }
     }
 
+    /// A variable primary already owned by the kernel cannot accept another
+    /// primary until its flip. If the only event was a submit acknowledgement
+    /// or render-fence observation, and no independent demand exists, there
+    /// is nothing for the full scene/presentation planner to decide.
+    ///
+    /// This does not bypass event settlement, pipeline validation in the
+    /// tail wake planner, or any actual rendering/submission admission.
+    fn settled_primary_sync_only(
+        &mut self,
+        cycle: &NativeCycleState,
+        state: NativeRuntimeState,
+        visual_work_created: bool,
+        now_ns: u64,
+    ) -> bool {
+        if !super::work_domains::isolated_primary_sync_wake(&cycle.wakeup)
+            || state.blocks_primary_sync_fast_path()
+            || cycle.redraw_requested
+            || cycle.frame_completed
+            || cycle.frame_rendered
+            || cycle.frame_submitted
+            || cycle.pageflip_completed
+            || visual_work_created
+            || self.queued_redraw_requested
+            || !self.shutdown.is_running()
+            || !self.session.permits_output()
+            || self.parked_head_count() != 0
+            || self.head.pending_output_configuration.is_some()
+            || self.head.render_worker_admission_stopped
+            || self.head.pending_render_worker_completion.is_some()
+            || self.head.scanout.render_worker_busy()
+            || self.head.scanout.output_render_in_progress()
+            || self.head.scanout.ready_frame_queued()
+            || self.head.frame_scheduler.ready_frame_queued()
+            || self.head.frame_scheduler.visual_work_queued()
+            || self.head.frame_scheduler.protocol_work_queued()
+            || self.head.frame_scheduler.worker_submission_queued()
+            || self.head.atomic_commit_arbiter.worker_job_queued()
+            || self.head.scheduled_presentation_target.is_some()
+            || self.head.render_latch_target.is_some()
+            || self.head.vrr_cadence.secondary_hold().held()
+            || self.vrr_policy == VrrPolicy::Off
+            || !self
+                .head
+                .confirmed_kms_presentation
+                .vrr_request_confirmed_for(self.head.output_epoch.get())
+            || self.head.cursor_output_arbitration.pending()
+            || self.head.cursor_render_mode.is_software()
+            || self.server.client_cursor_request_active()
+            || self.server.client_cursor_surface_active()
+            || self.server.interaction_cursor_override_active()
+            || self.server.wayland_pointer_dnd_cursor_active()
+            || self.cursor_manager.next_animation_deadline().is_some()
+            || self.cursor_manager.retired_generation_count() != 0
+            || self.server.workspace_overview_active()
+            || self.server.workspace_presentation_active()
+        {
+            return false;
+        }
+        let Some(swapchain) = self.head.scanout.explicit_output_swapchain() else {
+            return false;
+        };
+        if swapchain.is_poisoned() || swapchain.has_suspended_ownership() {
+            return false;
+        }
+        let (Some(pending), Some(kernel)) = (
+            swapchain.pending_identity(),
+            self.head.atomic_commit_arbiter.kernel_submitted_commit(),
+        ) else {
+            return false;
+        };
+        if pending.frame.reservation.variable().is_none()
+            || pending.frame.output_id != self.head.output_id
+            || pending.frame.pool_generation != swapchain.pool_generation()
+            || kernel.generation != self.head.output_epoch.get()
+            || kernel.crtc_id != self.head.target.crtc_id
+            || kernel.token != pending.token
+            || self.head.frame_scheduler.pending_page_flip_token()
+                .is_some_and(|token| token != pending.token.get())
+            || self.head.frame_scheduler.page_flip_watchdog_deadline_ns()
+                .is_some_and(|deadline| deadline <= now_ns)
+            || kernel.watchdog_deadline_ns <= now_ns
+            || !matches!(kernel.kind, AtomicCommitKind::CompositedPrimary {
+                transaction_id, frame_id, framebuffer_id,
+            } if transaction_id == pending.frame.transaction_id
+                && frame_id == pending.frame.frame_id
+                && framebuffer_id == pending.frame.framebuffer_id.get())
+        {
+            return false;
+        }
+        let Some(cursor) = self.head.atomic_cursor.as_ref() else {
+            return false;
+        };
+        if cursor.desired_epoch() != self.head.last_submitted_cursor_epoch
+            || !std::sync::Arc::ptr_eq(
+                &self.cursor_image,
+                &self
+                    .cursor_manager
+                    .active_image_for_shape(self.server.compositor_cursor_shape()),
+            )
+        {
+            return false;
+        }
+        // This query also settles lifecycle no-visual-change work. Recheck
+        // publication afterwards in case that settlement changed the scene.
+        !self.server.has_unowned_frame_work()
+            && self.head.last_rendered_scene_generation == self.server.scene_render_generation()
+            && pending.frame.render_generation == self.server.render_generation()
+            && !self
+                .server
+                .effect_frame_demand_snapshot()
+                .continuous_visible
+    }
+
     fn native_runtime_state(&self, cycle: &NativeCycleState, now_ns: u64) -> NativeRuntimeState {
         let visual_scene_debt = super::commit_timing::logical_scene_changed(
             self.head.last_rendered_scene_generation,
@@ -1078,16 +1191,38 @@ impl NativeRuntime {
         self.stage_gpu_screencopy_requests(&mut cycle)?;
         self.release_superseded_dmabufs_at_last_use();
         cycle.redraw_requested |= self.service_wallpaper_tick(monotonic_now_ns()?);
-        let presentation_operation_plan = NativeWorkDomains::classify(
-            &cycle.wakeup,
-            &self.native_runtime_state(&cycle, monotonic_now_ns()?),
-        )
-        .operation_plan();
-        let presentation_work = presentation_operation_plan.presentation_admitted(
+        let presentation_now_ns = monotonic_now_ns()?;
+        let presentation_state = self.native_runtime_state(&cycle, presentation_now_ns);
+        let presentation_operation_plan =
+            NativeWorkDomains::classify(&cycle.wakeup, &presentation_state).operation_plan();
+        let presentation_requested = presentation_operation_plan.presentation_admitted(
             cycle.redraw_requested,
             cycle.frame_completed,
             prepare_outcome.visual_work_created,
         );
+        let settled_sync_only = presentation_requested
+            && !routing_guard.armed()
+            && self.settled_primary_sync_only(
+                &cycle,
+                presentation_state,
+                prepare_outcome.visual_work_created,
+                presentation_now_ns,
+            );
+        let presentation_work = presentation_requested && !settled_sync_only;
+        if settled_sync_only {
+            if self.head.frame_pacing.trace_active() {
+                self.head.frame_pacing.log("presentation_sync_fast_path", vec![
+                    PacingField::u64("wake_mask", u64::from(cycle.wakeup.reasons.bits())),
+                ]);
+            }
+            self.update_cycle_metrics(&cycle, SchedulerDecision::WaitForPageFlip)?;
+            self.perf.log("native.presentation_sync_fast_path", || {
+                vec![NativePerfField::u64(
+                    "wake_mask",
+                    u64::from(cycle.wakeup.reasons.bits()),
+                )]
+            });
+        }
         cycle.presentation_admitted = presentation_work;
         if presentation_work {
             let _ = self.service_input_at_routing_guard_checkpoint(
@@ -1160,7 +1295,7 @@ impl NativeRuntime {
         #[cfg(not(feature = "wallpaper-runtime"))]
         let wallpaper_pointer_pending = false;
         if super::wake_plan::cycle_tail_requires_runtime_wake_plan(
-            presentation_work,
+            presentation_work || settled_sync_only,
             self.input_epoch.backlog_pending(),
             visual_scene_debt,
             cursor_temporal_work,
