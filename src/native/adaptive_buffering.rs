@@ -1347,6 +1347,22 @@ impl AdaptiveBufferingController {
         }
     }
 
+    /// On a cold restart, reconsider extra capacity from fresh pressure.
+    /// This is not a clean-vblank observation and keeps the identity history.
+    /// Only call when no primary render or submission is owned.
+    pub fn expire_idle_credit(&mut self, idle_ns: u64, refresh_interval: Duration) -> bool {
+        let refresh_ns = u64::try_from(refresh_interval.as_nanos()).unwrap_or(u64::MAX);
+        if self.policy != AdaptiveTripleBufferPolicy::Auto
+            || refresh_ns == 0
+            || idle_ns < refresh_ns.saturating_mul(COLD_WAKE_REFRESH_INTERVALS)
+        {
+            return false;
+        }
+        let revoked = self.o1_credit.release_idle_credit();
+        self.sync_o1_mode();
+        revoked
+    }
+
     fn sync_o1_mode(&mut self) {
         self.mode = if self.o1_credit.effective() == 2
             && self.capability == TripleCapability::Capable
@@ -1354,6 +1370,7 @@ impl AdaptiveBufferingController {
         {
             AdaptiveBufferingMode::Triple
         } else {
+            self.entry_reason = None;
             AdaptiveBufferingMode::Double
         };
     }
@@ -3822,6 +3839,32 @@ mod o1_tests {
 
         assert_eq!(controller.future_primary_credit(), 2);
         assert_eq!(controller.mode(), AdaptiveBufferingMode::Triple);
+    }
+
+    #[test]
+    fn idle_expiration_revokes_only_auto_credit_without_counting_clean_opportunities() {
+        let interval = Duration::from_millis(10);
+        let mut auto = AdaptiveBufferingController::new(AdaptiveTripleBufferPolicy::Auto);
+        auto.apply_capability(TripleCapability::Capable);
+        auto.observe_overlap_required(1);
+        assert!(!auto.expire_idle_credit(999_999_999, interval));
+        assert_eq!(auto.desired_credit(), 2);
+        assert!(auto.expire_idle_credit(1_000_000_000, interval));
+        assert_eq!(auto.desired_credit(), 1);
+        assert_eq!(auto.mode(), AdaptiveBufferingMode::Double);
+        assert_eq!(auto.entry_reason(), None);
+        assert_eq!(auto.clean_release_progress(), 0);
+        assert_eq!(auto.nonpositive_overlap_observations(), 0);
+        assert_eq!(auto.extra_credit_revokes(), 1);
+        assert!(!auto.expire_idle_credit(2_000_000_000, interval));
+        auto.observe_overlap_required(1);
+        assert_eq!(auto.desired_credit(), 2);
+        assert_eq!(auto.extra_credit_grants(), 2);
+
+        let mut forced = AdaptiveBufferingController::new(AdaptiveTripleBufferPolicy::Force);
+        forced.apply_capability(TripleCapability::Capable);
+        assert!(!forced.expire_idle_credit(2_000_000_000, interval));
+        assert_eq!(forced.desired_credit(), 2);
     }
 
     #[test]

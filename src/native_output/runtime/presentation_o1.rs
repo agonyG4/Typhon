@@ -56,57 +56,29 @@ pub(super) fn admission_observation_for_frame(
     }
 }
 
-pub(super) fn overlap_required_for_current_opportunity(
+/// Measure both sides of the same physical successor deadline. Advisory
+/// target metadata is not the authority for the predecessor timestamp.
+pub(super) fn overlap_and_slack_for_current_opportunity(
     predecessor: Option<PresentationTarget>,
     refresh_interval: Duration,
     estimate: PipelineServiceEstimate,
-) -> u64 {
+) -> (u64, u64) {
     let Some(predecessor) = predecessor else {
-        return 0;
+        return (0, u64::MAX);
     };
+    let predecessor_ns = predecessor.physical_claim().presentation_time.get();
     let Ok(refresh_ns) = u64::try_from(refresh_interval.as_nanos()) else {
-        return 0;
+        return (0, u64::MAX);
     };
-    let Some(successor_ns) = predecessor
-        .physical_claim()
-        .presentation_time
-        .get()
-        .checked_add(refresh_ns)
-    else {
-        return 0;
+    let Some(successor_ns) = predecessor_ns.checked_add(refresh_ns) else {
+        return (0, u64::MAX);
     };
-    estimate.overlap_required_ns(
-        predecessor.presentation_time,
-        MonotonicTimestampNs::new(successor_ns),
-    )
-}
-
-/// Slack the successor opportunity has beyond the predecessor's presentation,
-/// mirroring `overlap_required_for_current_opportunity`.  `u64::MAX` means the
-/// slack is unbounded (no predecessor or arithmetic overflow), so it is never
-/// treated as marginal.
-pub(super) fn slack_for_current_opportunity(
-    predecessor: Option<PresentationTarget>,
-    refresh_interval: Duration,
-    estimate: PipelineServiceEstimate,
-) -> u64 {
-    let Some(predecessor) = predecessor else {
-        return u64::MAX;
-    };
-    let Ok(refresh_ns) = u64::try_from(refresh_interval.as_nanos()) else {
-        return u64::MAX;
-    };
-    let Some(successor_ns) = predecessor
-        .physical_claim()
-        .presentation_time
-        .get()
-        .checked_add(refresh_ns)
-    else {
-        return u64::MAX;
-    };
-    estimate.successor_slack_ns(
-        predecessor.presentation_time,
-        MonotonicTimestampNs::new(successor_ns),
+    let start_ns = estimate
+        .latest_successor_render_start(MonotonicTimestampNs::new(successor_ns))
+        .get();
+    (
+        predecessor_ns.saturating_sub(start_ns),
+        start_ns.saturating_sub(predecessor_ns),
     )
 }
 
@@ -124,10 +96,7 @@ pub(super) fn pipeline_service_estimate_for_prediction(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        observe_current_o1_opportunity, overlap_required_for_current_opportunity,
-        slack_for_current_opportunity,
-    };
+    use super::{observe_current_o1_opportunity, overlap_and_slack_for_current_opportunity};
     use oblivion_one::native::adaptive_buffering::{
         AdaptiveBufferingController, AdaptiveTripleBufferPolicy, PredictionEstimatorMode,
         RenderPrediction, TripleCapability,
@@ -198,9 +167,8 @@ mod tests {
         // 6.8 ms refresh: successor slack is 300us, below the 5% band (340us).
         let refresh = Duration::from_micros(6_800);
         let estimate = super::pipeline_service_estimate_for_prediction(&selected_prediction());
-        let overlap_required_ns =
-            overlap_required_for_current_opportunity(Some(predecessor()), refresh, estimate);
-        let slack_ns = slack_for_current_opportunity(Some(predecessor()), refresh, estimate);
+        let (overlap_required_ns, slack_ns) =
+            overlap_and_slack_for_current_opportunity(Some(predecessor()), refresh, estimate);
         assert_eq!(overlap_required_ns, 0);
         assert_eq!(slack_ns, 300_000);
 
@@ -226,6 +194,29 @@ mod tests {
         assert_eq!(decision.desired_credit_after, 2);
         assert!(!decision.revoked_extra_credit);
         assert_eq!(adaptive.extra_credit_revokes(), 0);
+    }
+
+    #[test]
+    fn overlap_uses_physical_claim_even_when_advisory_metadata_differs() {
+        let mut target = predecessor();
+        target.presentation_time = MonotonicTimestampNs::new(50_000_000);
+        let estimate = super::pipeline_service_estimate_for_prediction(&selected_prediction());
+        assert_eq!(
+            overlap_and_slack_for_current_opportunity(
+                Some(target),
+                Duration::from_millis(6),
+                estimate
+            ),
+            (500_000, 0),
+        );
+        assert_eq!(
+            overlap_and_slack_for_current_opportunity(
+                Some(target),
+                Duration::from_millis(7),
+                estimate
+            ),
+            (0, 500_000),
+        );
     }
 
     fn selected_prediction() -> RenderPrediction {
@@ -266,11 +257,12 @@ mod tests {
     fn o1_overlap_uses_selected_prediction_total_from_integration_boundary() {
         let prediction = selected_prediction();
         let estimate = super::pipeline_service_estimate_for_prediction(&prediction);
-        let overlap_required_ns = overlap_required_for_current_opportunity(
+        let (overlap_required_ns, slack_ns) = overlap_and_slack_for_current_opportunity(
             Some(predecessor()),
             Duration::from_millis(6),
             estimate,
         );
+        assert_eq!(slack_ns, 0);
 
         assert_eq!(estimate.end_to_end_service_ns(), 6_500_000);
         assert_eq!(

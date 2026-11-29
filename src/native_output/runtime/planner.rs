@@ -558,8 +558,10 @@ pub(super) fn plan_visual_target_for_budget(
         debug_assert_eq!(abandoned, Some(scheduled));
         return planner.plan_successor_after(pending, now, predicted_total_cost, scheduled.reason);
     }
-    if scheduled.is_some() {
-        return scheduled;
+    if let Some(target) = scheduled {
+        // Only pre-render reservations can move their start earlier; their
+        // physical presentation claim and submission window stay immutable.
+        return Some(planner.reschedule_earlier(target, predicted_total_cost));
     }
     if !render_ahead_allowed {
         return None;

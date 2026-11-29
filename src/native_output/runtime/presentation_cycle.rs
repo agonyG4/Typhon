@@ -28,8 +28,7 @@ use super::presentation_metrics::{
 };
 use super::presentation_o1::{
     admission_observation_for_frame, observe_current_o1_opportunity,
-    overlap_required_for_current_opportunity, pipeline_service_estimate_for_prediction,
-    slack_for_current_opportunity,
+    overlap_and_slack_for_current_opportunity, pipeline_service_estimate_for_prediction,
 };
 use super::presentation_pipeline::build_output_pipeline_snapshot_with_presented;
 use super::presentation_protocol::{
@@ -793,7 +792,7 @@ impl NativeRuntime {
                 pool_generation_stable: scanout
                     .explicit_output_pool_generation()
                     .is_some_and(|pool_generation| pool_generation == swapchain.pool_generation()),
-                ordinary_vsync: true,
+                ordinary_vsync: !reactive_presentation_candidate,
                 swapchain_poisoned: swapchain.is_poisoned(),
                 software_cursor_visible: cursor_visible && cursor_render_mode.is_software(),
             }),
@@ -804,16 +803,31 @@ impl NativeRuntime {
                 TripleCapability::Unavailable(TripleCapabilityBlocker::ExplicitSwapchainUnavailable)
             }
         };
+        let credit_before = adaptive_buffering.desired_credit();
         adaptive_buffering.apply_capability(triple_capability);
+        // Do not carry old pressure into a cold restart. No owned frame or
+        // scheduled reservation is discarded, and no idle wake-up is armed.
+        if pending_target.is_none()
+            && scheduled_presentation_target.is_none()
+            && !atomic_commit_arbiter.atomic_commit_pending()
+            && !scanout.page_flip_pending()
+            && !scanout.ready_frame_queued()
+            && !scanout.output_render_in_progress()
+            && let Some(last_presented) = *last_primary_presented_at_ns
+        {
+            adaptive_buffering.expire_idle_credit(
+                scheduler_now.get().saturating_sub(last_presented),
+                refresh_interval,
+            );
+        }
         // Credit 2 follows sustained overload; one slow render must not pin it
         // for the whole risk window. Planning below keeps the full estimate.
         let estimate = pipeline_service_estimate_for_prediction(&prediction)
             .with_selected_end_to_end_service_ns(
                 adaptive_buffering.overlap_grant_cost_ns(&prediction),
             );
-        let overlap_required_ns =
-            overlap_required_for_current_opportunity(pending_target, refresh_interval, estimate);
-        let slack_ns = slack_for_current_opportunity(pending_target, refresh_interval, estimate);
+        let (overlap_required_ns, slack_ns) =
+            overlap_and_slack_for_current_opportunity(pending_target, refresh_interval, estimate);
         let o1_demand = observe_current_o1_opportunity(
             adaptive_buffering,
             pending_target,
@@ -945,16 +959,17 @@ impl NativeRuntime {
             || scanout.render_target_available(),
             |pipeline| pipeline.free_compositor_slots > 0,
         );
-        if o1_demand.granted_extra_credit {
+        if credit_before == 1 && desired_credit == 2 {
             frame_pacing.note_o1_credit2_grant();
-        } else if o1_demand.revoked_extra_credit
-            && pipeline_snapshot
+        } else if credit_before == 2 && desired_credit == 1 {
+            frame_pacing.note_o1_credit2_granted_not_consumed();
+            if pipeline_snapshot
                 .as_ref()
                 .is_some_and(|pipeline| pipeline.future_primary_depth() > 0)
-        {
-            frame_pacing.note_o1_credit2_granted_not_consumed();
-            frame_pacing.note_o1_credit2_drain();
-            frame_pacing.note_o1_credit2_refill_suppressed_while_draining();
+            {
+                frame_pacing.note_o1_credit2_drain();
+                frame_pacing.note_o1_credit2_refill_suppressed_while_draining();
+            }
         }
         *direct_render_deferred = false;
         let mut scheduler_decision = if explicit_output {

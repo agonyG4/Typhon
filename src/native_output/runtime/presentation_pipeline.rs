@@ -756,13 +756,20 @@ impl NativeRuntime {
         let capability = if swapchain.is_poisoned() {
             TripleCapability::Unavailable(TripleCapabilityBlocker::SwapchainPoisoned)
         } else {
-            TripleCapability::Capable
+            self.head.adaptive_buffering.capability()
+        };
+        // The presentation cycle publishes the capability to the controller.
+        // Never reconstruct a more permissive admission policy for wake-ups.
+        let future_primary_limit = if capability == TripleCapability::Capable {
+            self.head.adaptive_buffering.desired_credit()
+        } else {
+            1
         };
         let snapshot = build_output_pipeline_snapshot_with_presented(
             self.head.output_epoch.get(),
             self.head.target.crtc_id,
             self.head.adaptive_buffering.pacing_mode(),
-            self.head.adaptive_buffering.desired_credit(),
+            future_primary_limit,
             swapchain,
             &self.head.output_transactions,
             &self.head.atomic_commit_arbiter,

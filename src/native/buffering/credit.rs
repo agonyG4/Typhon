@@ -143,6 +143,19 @@ impl O1CreditDemandController {
         }
     }
 
+    /// Expire held capacity without manufacturing a clean opportunity.
+    /// The caller must establish that the physical pipeline is quiescent.
+    pub(crate) fn release_idle_credit(&mut self) -> bool {
+        if self.desired_credit == 1 {
+            return false;
+        }
+        self.desired_credit = 1;
+        self.clean_release_streak = 0;
+        self.revokes = self.revokes.saturating_add(1);
+        self.demand_reason = None;
+        true
+    }
+
     fn observe_slack(
         &mut self,
         overlap_required_ns: u64,

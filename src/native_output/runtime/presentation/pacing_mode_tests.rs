@@ -499,6 +499,37 @@ fn advisory_predecessor_does_not_make_an_existing_o1_target_churn() {
 
     assert_eq!(repeated, scheduled);
     assert_eq!(planner.pre_render_abandoned(), 0);
+
+    let earlier = plan_visual_target_for_budget(
+        &mut planner,
+        true,
+        Some(reactive),
+        now,
+        Duration::from_millis(4),
+        true,
+        true,
+        false,
+        Some(repeated),
+    )
+    .unwrap();
+    assert_eq!(earlier.physical_claim(), scheduled.physical_claim());
+    assert_eq!(earlier.submit_not_before, scheduled.submit_not_before);
+    assert!(earlier.render_start_deadline < scheduled.render_start_deadline);
+    let cheaper = plan_visual_target_for_budget(
+        &mut planner,
+        true,
+        Some(reactive),
+        now,
+        Duration::from_millis(1),
+        true,
+        true,
+        false,
+        Some(earlier),
+    )
+    .unwrap();
+    assert_eq!(cheaper, earlier);
+    assert_eq!(planner.scheduled_target(), Some(earlier));
+    assert_eq!(planner.pre_render_abandoned(), 0);
 }
 
 #[test]

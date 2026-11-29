@@ -730,7 +730,7 @@ impl NativeRuntime {
                     .as_ref()
                     .is_some_and(|worker| worker.admission_available());
             let render_ahead_allowed =
-                self.head.adaptive_buffering.desired_credit() > 1 && pipeline.triple_capable();
+                pipeline.future_primary_limit > 1 && pipeline.triple_capable();
             let decision = self
                 .head
                 .frame_scheduler
