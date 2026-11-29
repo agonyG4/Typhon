@@ -569,13 +569,17 @@ impl CompositorState {
         {
             blockers.push(DirectScanoutSceneRejection::PlacementMismatch);
         }
-        if self.has_pending_frame_prepare_work() {
-            blockers.push(DirectScanoutSceneRejection::PendingOrUnpublishedWork);
-        }
         let surface_presentation_generation = self
             .surface_presentation_generations
             .get(&source.surface_id)
             .copied();
+        if self.has_pending_direct_scanout_prepare_work(
+            source.surface_id,
+            surface_presentation_generation,
+            source.commit_sequence,
+        ) {
+            blockers.push(DirectScanoutSceneRejection::PendingOrUnpublishedWork);
+        }
         if surface_presentation_generation.is_none() {
             blockers.push(DirectScanoutSceneRejection::PendingOrUnpublishedWork);
         }

@@ -304,3 +304,13 @@ has no transaction ID because the pre-admission observation does not own a
 transaction. Reasons reflect the existing short-circuit order; a blocked
 scheduler decision may not have evaluated later gates. Export only during
 explicit tracing, with no extra scene analysis or timing-window calculation.
+
+The instrumented 120 FPS run emitted one FIFO barrier per published frame,
+and all 1,847 render decisions across the three 60/120 FPS phases were
+blocked by pending/unpublished scene work. Separate unowned FIFO presentation
+debt from publication preparation in the scene-work index. An exact matching
+published surface/generation/commit may carry its own FIFO obligation through
+direct frame-batch capture; it is still cleared only by normal presentation
+settlement. Other visible FIFO debt, ready publication, resize/color work,
+missing identity and stale generations remain blockers. General preparation
+and wake accounting continue to include unowned FIFO work.

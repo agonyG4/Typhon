@@ -5,7 +5,7 @@ use wayland_server::Resource;
 use crate::wm::WorkspaceLocation;
 
 use super::{
-    ActiveFifoBarrier, ActiveSceneSelection, CompositorState, SceneWorkOwner,
+    ActiveFifoBarrier, ActiveSceneSelection, CompositorState, FifoBarrierClaim, SceneWorkOwner,
     advance_nonzero_serial,
 };
 
@@ -14,6 +14,9 @@ const EMPTY_COMMIT_TIMING_PLANNING_SIGNATURE: u64 = 0xcbf2_9ce4_8422_2325;
 #[derive(Debug, Default)]
 pub(in crate::compositor) struct SceneWorkIndex {
     prepare_by_owner: HashMap<SceneWorkOwner, usize>,
+    // Unowned barriers are presentation debt, not unpublished scene content.
+    // Preserve exact identity so direct admission can exempt only its own claim.
+    fifo_prepare: Vec<(SceneWorkOwner, FifoBarrierClaim)>,
     callbacks_by_owner: HashMap<SceneWorkOwner, usize>,
     feedback_by_owner: HashMap<SceneWorkOwner, usize>,
     unowned_callbacks_by_owner: HashMap<SceneWorkOwner, usize>,
@@ -22,6 +25,7 @@ pub(in crate::compositor) struct SceneWorkIndex {
 impl SceneWorkIndex {
     pub(in crate::compositor) fn clear(&mut self) {
         self.prepare_by_owner.clear();
+        self.fifo_prepare.clear();
         self.callbacks_by_owner.clear();
         self.feedback_by_owner.clear();
         self.unowned_callbacks_by_owner.clear();
@@ -75,24 +79,39 @@ impl SceneWorkIndex {
             .get(&owner)
             .copied()
             .unwrap_or_default()
+            + self
+                .fifo_prepare
+                .iter()
+                .filter(|(entry_owner, _)| *entry_owner == owner)
+                .count()
     }
 
     pub(in crate::compositor) fn has_visible_prepare_work(
         &self,
         selection: ActiveSceneSelection,
     ) -> bool {
-        self.prepare_by_owner.iter().any(|(owner, count)| {
-            *count > 0
-                && match owner {
-                    SceneWorkOwner::Global => true,
-                    SceneWorkOwner::Location(WorkspaceLocation::Regular(workspace)) => {
-                        selection.regular.contains(*workspace)
+        self.has_visible_prepare_work_except_fifo(selection, None)
+    }
+
+    /// Other unowned FIFO barriers and every ready publication still block.
+    pub(in crate::compositor) fn has_visible_prepare_work_except_fifo(
+        &self,
+        selection: ActiveSceneSelection,
+        sampled_fifo: Option<FifoBarrierClaim>,
+    ) -> bool {
+        self.has_visible_owner(&self.prepare_by_owner, selection)
+            || self.fifo_prepare.iter().any(|(owner, claim)| {
+                Some(*claim) != sampled_fifo
+                    && match owner {
+                        SceneWorkOwner::Global => true,
+                        SceneWorkOwner::Location(WorkspaceLocation::Regular(workspace)) => {
+                            selection.regular.contains(*workspace)
+                        }
+                        SceneWorkOwner::Location(WorkspaceLocation::Special(special)) => {
+                            selection.special == Some(*special)
+                        }
                     }
-                    SceneWorkOwner::Location(WorkspaceLocation::Special(special)) => {
-                        selection.special == Some(*special)
-                    }
-                }
-        })
+            })
     }
 }
 
@@ -117,7 +136,15 @@ impl CompositorState {
         index.clear();
         for (surface_id, barrier) in self.active_fifo_barriers.iter() {
             if !self.fifo_barrier_frame_owned(*surface_id, *barrier) {
-                index.add_prepare_work(self.scene_work_owner_for_surface(*surface_id));
+                index.fifo_prepare.push((
+                    self.scene_work_owner_for_surface(*surface_id),
+                    FifoBarrierClaim {
+                        surface_id: *surface_id,
+                        surface_generation: barrier.surface_generation,
+                        fifo_barrier_generation: barrier.fifo_barrier_generation,
+                        commit_sequence: barrier.commit_sequence,
+                    },
+                ));
             }
         }
         for transaction in self.surface_transactions.pending_trees() {

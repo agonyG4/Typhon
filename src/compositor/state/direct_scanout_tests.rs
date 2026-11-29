@@ -348,6 +348,113 @@ fn same_size_scene_stays_on_the_accepted_direct_candidate_path() {
 }
 
 #[test]
+fn published_fifo_barrier_is_direct_presentation_debt_not_unpublished_scene_work() {
+    let mut state = CompositorState::new(None);
+    let output_size = BufferSize::new(state.output_size.width, state.output_size.height).unwrap();
+    install_probe_scanout_surface(&mut state, 301, output_size);
+    let candidate = state.direct_scanout_scene_candidate().unwrap();
+    let barrier = ActiveFifoBarrier {
+        surface_generation: candidate.surface_presentation_generation,
+        fifo_barrier_generation: FifoBarrierGeneration::new(1),
+        commit_sequence: candidate.commit_sequence,
+        fallback_deadline_ns: u64::MAX,
+    };
+    state
+        .active_fifo_barriers
+        .insert(candidate.surface_id, barrier);
+    state.rebuild_scene_work_index();
+    assert!(state.has_pending_frame_prepare_work());
+    assert!(state.direct_scanout_scene_candidate().is_ok());
+
+    // The direct path uses this same batch capture. Only actual presentation
+    // clears the matching barrier; admission itself must not clear anything.
+    let sample = state.presentation_commit_key_for_surface_commit_with_generation(
+        candidate.surface_id,
+        candidate.surface_presentation_generation,
+        candidate.commit_sequence,
+    );
+    let batch = state.take_frame_batch_for_render_with_presentation_samples(1, sample);
+    assert_eq!(state.frame_batches[&batch].fifo_barrier_claims.len(), 1);
+    let claim = state.frame_batches[&batch].fifo_barrier_claims[0];
+    assert_eq!(claim.surface_id, candidate.surface_id);
+    assert_eq!(claim.commit_sequence, barrier.commit_sequence);
+    assert_eq!(
+        claim.fifo_barrier_generation,
+        barrier.fifo_barrier_generation
+    );
+    assert!(
+        state
+            .active_fifo_barriers
+            .contains_key(&candidate.surface_id)
+    );
+    let presentation = FramePresentation::software_now(state.presentation_clock).unwrap();
+    state.complete_presented_frame_batch(1, batch, presentation);
+    assert!(
+        !state
+            .active_fifo_barriers
+            .contains_key(&candidate.surface_id)
+    );
+}
+
+#[test]
+fn direct_fifo_exemption_does_not_hide_other_prepare_work_or_stale_claims() {
+    let mut state = CompositorState::new(None);
+    let output_size = BufferSize::new(state.output_size.width, state.output_size.height).unwrap();
+    install_probe_scanout_surface(&mut state, 302, output_size);
+    let candidate = state.direct_scanout_scene_candidate().unwrap();
+    let barrier = ActiveFifoBarrier {
+        surface_generation: candidate.surface_presentation_generation,
+        fifo_barrier_generation: FifoBarrierGeneration::new(1),
+        commit_sequence: candidate.commit_sequence,
+        fallback_deadline_ns: u64::MAX,
+    };
+    state.active_fifo_barriers.insert(
+        candidate.surface_id,
+        ActiveFifoBarrier {
+            commit_sequence: SurfaceCommitSequence(barrier.commit_sequence.get() + 1),
+            ..barrier
+        },
+    );
+    state.rebuild_scene_work_index();
+    assert_eq!(
+        state.direct_scanout_scene_candidate().unwrap_err(),
+        DirectScanoutSceneRejection::PendingOrUnpublishedWork
+    );
+    state.active_fifo_barriers.insert(
+        candidate.surface_id,
+        ActiveFifoBarrier {
+            surface_generation: barrier.surface_generation + 1,
+            ..barrier
+        },
+    );
+    state.rebuild_scene_work_index();
+    assert_eq!(
+        state.direct_scanout_scene_candidate().unwrap_err(),
+        DirectScanoutSceneRejection::PendingOrUnpublishedWork
+    );
+    state
+        .active_fifo_barriers
+        .insert(candidate.surface_id, barrier);
+    state.active_fifo_barriers.insert(999, barrier);
+    state.rebuild_scene_work_index();
+    assert_eq!(
+        state.direct_scanout_scene_candidate().unwrap_err(),
+        DirectScanoutSceneRejection::PendingOrUnpublishedWork
+    );
+    state.active_fifo_barriers.remove(&999);
+    state.rebuild_scene_work_index();
+    assert!(state.direct_scanout_scene_candidate().is_ok());
+    // A ready publication for the same scene owner is still distinct debt.
+    state
+        .scene_work_index
+        .add_prepare_work(state.scene_work_owner_for_surface(candidate.surface_id));
+    assert_eq!(
+        state.direct_scanout_scene_candidate().unwrap_err(),
+        DirectScanoutSceneRejection::PendingOrUnpublishedWork
+    );
+}
+
+#[test]
 fn active_workspace_presentation_transition_explicitly_blocks_direct_scanout() {
     let mut state = CompositorState::new(None);
     let target = crate::wm::WorkspaceId::new(2).expect("workspace id");

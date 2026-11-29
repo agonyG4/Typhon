@@ -158,6 +158,39 @@ impl CompositorState {
             || !self.pending_color_info.is_empty()
     }
 
+    /// A direct frame may own a FIFO barrier for the exact already-published
+    /// attachment it presents. Do not exempt stale generations, other visible
+    /// surfaces, or any ready/unpublished transaction, resize or color work.
+    pub(in crate::compositor) fn has_pending_direct_scanout_prepare_work(
+        &self,
+        surface_id: u32,
+        surface_generation: Option<u64>,
+        commit_sequence: SurfaceCommitSequence,
+    ) -> bool {
+        let sampled_fifo = self
+            .active_fifo_barriers
+            .get(&surface_id)
+            .and_then(|barrier| {
+                (surface_generation == Some(barrier.surface_generation)
+                && barrier.surface_generation != 0
+                && commit_sequence == barrier.commit_sequence
+                // The standard frame-batch capture must be able to claim it.
+                && self.active_scene_surfaces().iter().any(|surface| {
+                    surface.surface_id == surface_id && surface.commit_sequence == commit_sequence
+                }))
+                .then_some(FifoBarrierClaim {
+                    surface_id,
+                    surface_generation: barrier.surface_generation,
+                    fifo_barrier_generation: barrier.fifo_barrier_generation,
+                    commit_sequence: barrier.commit_sequence,
+                })
+            });
+        self.scene_work_index
+            .has_visible_prepare_work_except_fifo(self.active_scene_selection(), sampled_fifo)
+            || self.pending_resize_configure_is_flushable()
+            || !self.pending_color_info.is_empty()
+    }
+
     pub(in crate::compositor) fn has_pending_interactive_visual_work(&self) -> bool {
         self.pending_tiled_resize.is_some() || self.has_pending_floating_interaction_geometry()
     }
