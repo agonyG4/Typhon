@@ -3129,7 +3129,9 @@ impl NativeRuntime {
                     };
                     let pageflip_token = PageFlipToken::new(pageflip.user_data)
                         .ok_or_else(|| io::Error::other("direct pageflip token is zero"))?;
-                    if !presentation_mode.is_async()
+                    // A legacy fixed reservation does not make an adaptive
+                    // physical pageflip evidence of a fixed KMS deadline hit.
+                    if presentation_mode == OutputPresentationMode::Vsync
                         && let Some(ownership) = submitted_worker_ownership
                             .iter()
                             .find(|ownership| ownership.job.token == pageflip_token)

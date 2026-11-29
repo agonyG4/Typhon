@@ -330,3 +330,10 @@ checks. This fixes mode selection only: direct transactions still own fixed
 reservations until the ledger, worker, pacing and pageflip paths support
 variable direct reservations together. Mixed-buffer admission and feedback
 renegotiation still require hardware evidence and separate qualification.
+
+Direct AdaptiveSync and async completion must not train fixed KMS target
+outcomes or fixed-target pacing error histograms, even while legacy direct
+transactions retain Fixed reservations. Keep real ioctl and submit-to-flip
+service observations, and break fixed-target/client continuity at a nonfixed
+direct presentation. Generic physical pageflip interval accounting is
+unchanged; variable direct reservation ownership remains a separate step.

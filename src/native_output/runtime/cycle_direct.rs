@@ -161,29 +161,33 @@ pub(super) fn settle_direct_pageflip(
     let target = direct_info.target;
     let submit_started_at = direct_info.submit_started_at;
     let submit_returned_at = direct_info.submit_returned_at;
-    frame_pacing.note_explicit_present(ExplicitPresentationObservation {
-        planned_sequence: target.sequence,
-        actual_sequence: actual_logical_sequence,
-        target_ns: target.presentation_time.get(),
-        presented_ns: presented_at_ns,
-        composite_started_ns: submit_started_at.get(),
-        rendered_ns: submit_returned_at.get(),
-        submit_started_ns: submit_started_at.get(),
-        submit_returned_ns: submit_returned_at.get(),
-        reactive_double: target.reason == PresentationTargetReason::ReactiveDouble,
-        target_reason: target.reason,
-        target_selection: target.selection_evidence(),
-        previous_primary_sequence: None,
-        client_commit_ns: None,
-        callback_reaction_ns: None,
-        callback_admission_ns: None,
-        callback_surface_id: None,
-        callback_surface_is_exclusive: false,
-        refresh_interval_ns: u64::try_from(target.refresh_interval.as_nanos()).unwrap_or(u64::MAX),
-        render_missed: false,
-        submit_missed: false,
-        kms_slipped: false,
-    });
+    frame_pacing.note_direct_present(
+        presentation.presentation_mode,
+        ExplicitPresentationObservation {
+            planned_sequence: target.sequence,
+            actual_sequence: actual_logical_sequence,
+            target_ns: target.presentation_time.get(),
+            presented_ns: presented_at_ns,
+            composite_started_ns: submit_started_at.get(),
+            rendered_ns: submit_returned_at.get(),
+            submit_started_ns: submit_started_at.get(),
+            submit_returned_ns: submit_returned_at.get(),
+            reactive_double: target.reason == PresentationTargetReason::ReactiveDouble,
+            target_reason: target.reason,
+            target_selection: target.selection_evidence(),
+            previous_primary_sequence: None,
+            client_commit_ns: None,
+            callback_reaction_ns: None,
+            callback_admission_ns: None,
+            callback_surface_id: None,
+            callback_surface_is_exclusive: false,
+            refresh_interval_ns: u64::try_from(target.refresh_interval.as_nanos())
+                .unwrap_or(u64::MAX),
+            render_missed: false,
+            submit_missed: false,
+            kms_slipped: false,
+        },
+    );
     *scheduled_presentation_target = None;
     Ok(())
 }

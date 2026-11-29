@@ -1486,6 +1486,55 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_direct_pageflip_does_not_train_fixed_target_metrics() {
+        use oblivion_one::compositor::OutputPresentationMode;
+        let mut pacing = NativeFramePacing::from_env();
+        pacing.enabled = true;
+        let observation = ExplicitPresentationObservation {
+            planned_sequence: 2,
+            actual_sequence: 4,
+            target_ns: 10_000_000,
+            presented_ns: 22_000_000,
+            composite_started_ns: 17_000_000,
+            rendered_ns: 17_100_000,
+            submit_started_ns: 17_000_000,
+            submit_returned_ns: 17_100_000,
+            reactive_double: true,
+            target_reason: PresentationTargetReason::ReactiveDouble,
+            target_selection: Default::default(),
+            previous_primary_sequence: None,
+            client_commit_ns: None,
+            callback_reaction_ns: None,
+            callback_admission_ns: None,
+            callback_surface_id: None,
+            callback_surface_is_exclusive: false,
+            refresh_interval_ns: 6_060_637,
+            render_missed: false,
+            submit_missed: false,
+            kms_slipped: false,
+        };
+        pacing.last_primary_sequence = Some(1);
+        pacing.last_fast_client_surface_id = Some(7);
+        for mode in [
+            OutputPresentationMode::AdaptiveSync,
+            OutputPresentationMode::AdaptiveAsync,
+            OutputPresentationMode::Async,
+        ] {
+            pacing.note_direct_present(mode, observation);
+        }
+        assert_eq!(pacing.timing_metrics().target_error, (0, 0, 0));
+        assert_eq!(pacing.reactive_double_actual_misses, 0);
+        assert_eq!(pacing.last_primary_sequence, None);
+        assert_eq!(pacing.last_fast_client_surface_id, None);
+        assert_eq!(pacing.render_start_to_ready.percentiles(), (0, 0, 0));
+        assert_eq!(pacing.submit_to_pageflip.percentiles(), (4900, 4900, 4900));
+        assert_eq!(pacing.atomic_submit.percentiles(), (100, 100, 100));
+        pacing.note_direct_present(OutputPresentationMode::Vsync, observation);
+        assert_eq!(pacing.timing_metrics().target_error, (12000, 12000, 12000));
+        assert_eq!(pacing.reactive_double_actual_misses, 2);
+    }
+
+    #[test]
     fn content_clock_summary_exposes_bounded_stage_and_attribution_metrics() {
         let mut pacing = NativeFramePacing::from_env();
         pacing.enabled = true;
@@ -5461,6 +5510,39 @@ impl NativeFramePacing {
         } else {
             self.fast_continuity_sampled = self.fast_continuity_sampled.saturating_add(1);
         }
+    }
+
+    /// Direct primaries have no compositor render fence or render-ready
+    /// service time. Adaptive/async flips also have no periodic target miss.
+    pub(crate) fn note_direct_present(
+        &mut self,
+        mode: oblivion_one::compositor::OutputPresentationMode,
+        observation: ExplicitPresentationObservation,
+    ) {
+        if mode == oblivion_one::compositor::OutputPresentationMode::Vsync {
+            self.note_explicit_present(observation);
+            return;
+        }
+        if !self.enabled {
+            return;
+        }
+        // Don't join a later fixed observation to an adaptive/async sample.
+        self.last_primary_sequence = None;
+        self.last_fast_client_surface_id = None;
+        self.last_fast_client_commit_ns = None;
+        self.last_fast_client_presented_ns = None;
+        self.submit_to_pageflip.record(
+            observation
+                .presented_ns
+                .saturating_sub(observation.submit_returned_ns)
+                / 1_000,
+        );
+        self.atomic_submit.record(
+            observation
+                .submit_returned_ns
+                .saturating_sub(observation.submit_started_ns)
+                / 1_000,
+        );
     }
 
     pub(crate) fn note_explicit_present(&mut self, observation: ExplicitPresentationObservation) {
