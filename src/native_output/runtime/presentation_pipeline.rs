@@ -734,12 +734,10 @@ pub(super) fn build_output_pipeline_snapshot_with_presented(
         kernel_submitted,
         worker_queued_next,
         prepared,
-        free_compositor_slots: if swapchain.render_target_available_for_limit(future_primary_limit)
-        {
-            u8::try_from(swapchain.free_slot_count()).unwrap_or(u8::MAX)
-        } else {
-            0
-        },
+        free_compositor_slots: u8::try_from(
+            swapchain.admissible_free_slot_count(future_primary_limit),
+        )
+        .unwrap_or(u8::MAX),
         triple_capability,
     };
     snapshot

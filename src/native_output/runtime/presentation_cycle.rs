@@ -851,11 +851,6 @@ impl NativeRuntime {
         } else {
             pacing_mode_for_target(*scheduled_presentation_target)
         };
-        let effective_render_target_available = if explicit_output {
-            scanout.render_target_available_for_limit(desired_credit)
-        } else {
-            scanout.render_target_available()
-        };
         let worker_queue_available = worker_mode
             && atomic_commit_arbiter.worker_slot_available()
             && kms_commit_worker
@@ -903,6 +898,11 @@ impl NativeRuntime {
         } else {
             None
         };
+        // The validated snapshot already contains the admission-filtered count.
+        let effective_render_target_available = pipeline_snapshot.as_ref().map_or_else(
+            || scanout.render_target_available(),
+            |pipeline| pipeline.free_compositor_slots > 0,
+        );
         if o1_demand.granted_extra_credit {
             frame_pacing.note_o1_credit2_grant();
         } else if o1_demand.revoked_extra_credit

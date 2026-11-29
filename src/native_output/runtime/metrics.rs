@@ -707,17 +707,9 @@ impl NativeRuntime {
         &mut self,
         now_ns: u64,
     ) -> NativeResult<NativeSchedulerWakeRequirement> {
-        let predicted_total_cost = Duration::from_nanos(
-            self.head
-                .render_journal
-                .prediction_with_kms_guard(
-                    Duration::from_nanos(
-                        self.head.presentation_timing.mode().refresh_interval_ns(),
-                    ),
-                    self.head.presentation_timing.apply_guard_ns(),
-                )
-                .total_cost_ns,
-        );
+        // Wake decisions consume already planned deadlines, not the cost
+        // estimate used to construct them in the presentation cycle.
+        let predicted_total_cost = Duration::ZERO;
         let pageflip_timeout_owner: NativePageflipTimeoutOwner =
             self.head.kms_commit_worker_transport.into();
         let explicit_output = matches!(&*self.head.scanout, NativeScanoutBackend::AtomicEglGbm(_));

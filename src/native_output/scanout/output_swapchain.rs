@@ -715,14 +715,26 @@ impl AtomicOutputSwapchain {
         )
     }
 
-    pub(crate) fn render_target_available_for_limit(&self, future_primary_limit: u8) -> bool {
+    fn render_admission_open(&self, future_primary_limit: u8) -> bool {
         self.quarantine.is_none()
             && !self.has_suspended_ownership()
             && self.rendering.is_none()
             && self.ready.is_none()
             && !(future_primary_limit < 2
                 && (self.pending.is_some() || self.worker_queued.is_some()))
-            && self.free_slot_count() > 0
+    }
+
+    pub(crate) fn render_target_available_for_limit(&self, future_primary_limit: u8) -> bool {
+        self.render_admission_open(future_primary_limit)
+            && self.slots.iter().any(|slot| self.slot_is_free(slot))
+    }
+
+    pub(crate) fn admissible_free_slot_count(&self, future_primary_limit: u8) -> usize {
+        if self.render_admission_open(future_primary_limit) {
+            self.free_slot_count()
+        } else {
+            0
+        }
     }
 
     pub(crate) const fn next_frame_id(&self) -> u64 {
@@ -3830,6 +3842,55 @@ mod tests {
             },
             selection_evidence: Default::default(),
         }
+    }
+
+    #[test]
+    fn admission_count_matches_double_and_triple_across_primary_ownership() {
+        let slots = OutputSlotSet::new([
+            OutputSlotId::new(0).unwrap(),
+            OutputSlotId::new(1).unwrap(),
+            OutputSlotId::new(2).unwrap(),
+        ])
+        .unwrap();
+        let mut swapchain =
+            AtomicOutputSwapchain::from_presented_slots(slots, OutputSlotId::new(0).unwrap(), 1)
+                .unwrap();
+        let check = |swapchain: &AtomicOutputSwapchain, double, triple| {
+            for (limit, count) in [(1, double), (2, triple)] {
+                assert_eq!(swapchain.admissible_free_slot_count(limit), count);
+                assert_eq!(
+                    swapchain.render_target_available_for_limit(limit),
+                    count > 0
+                );
+            }
+        };
+        check(&swapchain, 2, 2);
+        let slot = swapchain.acquire_render_slot_for_limit(1).unwrap();
+        check(&swapchain, 0, 0);
+        let frame = test_frame(
+            &swapchain,
+            slot,
+            test_target(1, 10, PresentationTargetReason::ReactiveDouble),
+        );
+        swapchain.finish_render_owned(frame).unwrap();
+        check(&swapchain, 0, 0);
+        let token = PageFlipToken::new(41).unwrap();
+        let (fence, _) = swapchain
+            .take_ready_for_worker(token, MonotonicTimestampNs::new(2))
+            .unwrap();
+        drop(fence);
+        check(&swapchain, 0, 1);
+        swapchain
+            .promote_worker_queued(
+                token,
+                None,
+                MonotonicTimestampNs::new(3),
+                MonotonicTimestampNs::new(4),
+            )
+            .unwrap();
+        check(&swapchain, 0, 1);
+        swapchain.complete_pageflip(token, 1).unwrap();
+        check(&swapchain, 2, 2);
     }
 
     fn test_frame(
