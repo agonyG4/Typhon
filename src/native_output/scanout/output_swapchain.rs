@@ -2172,28 +2172,55 @@ impl AtomicOutputSwapchain {
         let mut claim = actual_claim
             .successor(intent.refresh_interval)
             .ok_or_else(|| io::Error::other("deferred O1 successor claim overflowed"))?;
-        loop {
-            let target = intent.bind_target(claim, earliest_submit);
-            if let Ok(window) = frame
-                .require_fixed_submit_window()?
-                .rebind(target.presentation_time.get(), earliest_submit_ns)
-            {
-                let advanced_intervals = target
-                    .physical_claim()
-                    .sequence
-                    .saturating_sub(actual_claim.sequence)
-                    .saturating_sub(1);
-                return Ok(Some((
-                    frame.transaction_id,
-                    target,
-                    window,
-                    advanced_intervals,
-                )));
-            }
-            claim = claim
-                .successor(intent.refresh_interval)
+        let original_window = frame.require_fixed_submit_window()?;
+        // Keep the common one-refresh path cheap. If the earliest submit
+        // already misses that window, jump directly to the first viable
+        // physical successor instead of walking every missed refresh.
+        if earliest_submit_ns
+            > claim
+                .presentation_time
+                .get()
+                .saturating_sub(original_window.apply_guard_ns())
+        {
+            let refresh_ns = u64::try_from(intent.refresh_interval.as_nanos())
+                .ok()
+                .filter(|interval| *interval > 0)
+                .ok_or_else(|| io::Error::other("invalid deferred O1 refresh interval"))?;
+            let minimum_presentation_ns = earliest_submit_ns
+                .checked_add(original_window.apply_guard_ns())
                 .ok_or_else(|| io::Error::other("deferred O1 feasible claim overflowed"))?;
+            let extra_intervals = minimum_presentation_ns
+                .saturating_sub(claim.presentation_time.get())
+                .div_ceil(refresh_ns);
+            let advance_ns = extra_intervals
+                .checked_mul(refresh_ns)
+                .ok_or_else(|| io::Error::other("deferred O1 feasible claim overflowed"))?;
+            claim.sequence = claim
+                .sequence
+                .checked_add(extra_intervals)
+                .ok_or_else(|| io::Error::other("deferred O1 feasible claim overflowed"))?;
+            claim.presentation_time = MonotonicTimestampNs::new(
+                claim
+                    .presentation_time
+                    .get()
+                    .checked_add(advance_ns)
+                    .ok_or_else(|| io::Error::other("deferred O1 feasible claim overflowed"))?,
+            );
         }
+        let target = intent.bind_target(claim, earliest_submit);
+        let window = original_window
+            .rebind(target.presentation_time.get(), earliest_submit_ns)
+            .map_err(|_| io::Error::other("deferred O1 successor submit window is unreachable"))?;
+        let advanced_intervals = claim
+            .sequence
+            .saturating_sub(actual_claim.sequence)
+            .saturating_sub(1);
+        Ok(Some((
+            frame.transaction_id,
+            target,
+            window,
+            advanced_intervals,
+        )))
     }
 
     pub(crate) fn commit_deferred_o1_binding(
@@ -4768,6 +4795,58 @@ mod tests {
             .expect("deferred frame should skip stale successor");
         assert_eq!(target.physical_claim().sequence, 4);
         assert_eq!(advanced_intervals, 1);
+    }
+
+    #[test]
+    fn deferred_o1_jumps_to_first_viable_successor_after_long_delay() {
+        let interval = 6_060_606_u64;
+        let predecessor_target = predictive_test_target(1, interval);
+        let (mut swapchain, predecessor_token) =
+            swapchain_with_submitted_target(predecessor_target);
+        let predecessor = swapchain.deferred_o1_predecessor().unwrap();
+        let slot = swapchain.acquire_render_slot().unwrap();
+        let mut frame = test_deferred_frame(
+            &swapchain,
+            slot,
+            predictive_test_target(2, 2 * interval),
+            predecessor,
+        );
+        let guard = 200_000;
+        frame.presentation_timing = KmsPresentationTiming::Fixed(
+            KmsSubmitWindow::try_new(2 * interval, interval, 250_000, guard).unwrap(),
+        );
+        swapchain.finish_render_owned(frame).unwrap();
+        complete_physical_predecessor(
+            &mut swapchain,
+            predecessor_token,
+            PrimaryRefreshClaim {
+                sequence: 1,
+                presentation_time: now(interval),
+                clock_generation: 1,
+            },
+        );
+
+        for (sequence, offset) in [(2_u64, 0_u64), (2, 1), (1_000_002, 0), (1_000_002, 1)] {
+            let bind_ns = sequence * interval - guard + offset;
+            let (_, target, window, advanced) = swapchain
+                .deferred_o1_binding_candidate(1, now(bind_ns))
+                .unwrap()
+                .unwrap();
+            let expected = sequence + offset;
+            assert_eq!(target.sequence, expected);
+            assert_eq!(target.presentation_time.get(), expected * interval);
+            assert_eq!(advanced, expected - 2);
+            assert!(window.commit_complete_deadline_ns() >= bind_ns);
+            if expected > 2 {
+                assert!((expected - 1) * interval - guard < bind_ns);
+            }
+            assert_eq!(window.apply_guard_ns(), guard);
+        }
+        assert!(
+            swapchain
+                .deferred_o1_binding_candidate(1, now(u64::MAX))
+                .is_err()
+        );
     }
 
     #[test]
