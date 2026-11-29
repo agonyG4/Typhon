@@ -125,7 +125,7 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|vrr get|vrr set off|auto|on|wallpaper ...|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
+                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|vrr get|vrr set off|auto|on|wallpaper ...|wallframe snapshot PATH|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
                 );
                 return Ok(0);
             }
@@ -362,6 +362,17 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             ));
         }
         parse_nightshift_command(&positionals[1..])?
+    } else if command == "wallframe" {
+        if keyboard_configure.has_any()
+            || cursor_theme.is_some()
+            || cursor_size.is_some()
+            || wallpaper_fit.is_some()
+        {
+            return Err(AstreactlError::Usage(
+                "wallframe commands do not accept unrelated options".to_string(),
+            ));
+        }
+        parse_wallframe_command(&positionals[1..])?
     } else if command == "vrr" {
         if keyboard_configure.has_any()
             || cursor_theme.is_some()
@@ -814,6 +825,26 @@ fn merge_keyboard_configuration(
         merged.insert(name.clone(), value.clone());
     }
     Ok(serde_json::Value::Object(merged.clone()))
+}
+
+fn parse_wallframe_command(
+    positionals: &[String],
+) -> Result<(&'static str, &'static str, serde_json::Value), AstreactlError> {
+    match positionals {
+        [subcommand, path] if subcommand == "snapshot" => {
+            let path = std::path::absolute(path).map_err(|_| {
+                AstreactlError::Usage("wallframe snapshot needs a file path".to_string())
+            })?;
+            Ok((
+                "wallframe",
+                "wallframe.snapshot",
+                serde_json::json!({ "path": path.to_string_lossy() }),
+            ))
+        }
+        _ => Err(AstreactlError::Usage(
+            "wallframe takes snapshot PATH".to_string(),
+        )),
+    }
 }
 
 fn parse_wallpaper_command(

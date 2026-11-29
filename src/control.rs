@@ -78,6 +78,7 @@ pub enum ControlCommand {
     PresentationPolicySet,
     PresentationTraceStart,
     PresentationTraceStop,
+    WallframeSnapshot,
     AnimationConfigurationGet,
     AnimationConfigurationSet,
     DisplayWhitepointGet,
@@ -144,6 +145,7 @@ impl ControlCommand {
             Self::PresentationPolicySet => "presentation.policy.set",
             Self::PresentationTraceStart => "presentation.trace.start",
             Self::PresentationTraceStop => "presentation.trace.stop",
+            Self::WallframeSnapshot => "wallframe.snapshot",
             Self::AnimationConfigurationGet => "animation.config.get",
             Self::AnimationConfigurationSet => "animation.config.set",
             Self::DisplayWhitepointGet => "display.whitepoint.get",
@@ -210,6 +212,7 @@ impl ControlCommand {
             "presentation.policy.set" => Self::PresentationPolicySet,
             "presentation.trace.start" => Self::PresentationTraceStart,
             "presentation.trace.stop" => Self::PresentationTraceStop,
+            "wallframe.snapshot" => Self::WallframeSnapshot,
             "animation.config.get" => Self::AnimationConfigurationGet,
             "animation.config.set" => Self::AnimationConfigurationSet,
             "display.whitepoint.get" => Self::DisplayWhitepointGet,
@@ -581,6 +584,7 @@ mod tests {
             ControlCommand::PresentationPolicySet,
             ControlCommand::PresentationTraceStart,
             ControlCommand::PresentationTraceStop,
+            ControlCommand::WallframeSnapshot,
         ] {
             assert_eq!(ControlCommand::parse(command.as_str()), Some(command));
         }

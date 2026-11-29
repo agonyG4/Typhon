@@ -290,6 +290,11 @@ pub fn human(result: &AstreactlResult) -> String {
             sanitize_terminal_text(&snapshot.policy),
             sanitize_terminal_text(&snapshot.source),
         ),
+        AstreactlResult::WallframeSnapshot(snapshot) => format!(
+            "Wallpaper snapshot: {} ({})",
+            if snapshot.active { "requested" } else { "no animated wallpaper" },
+            sanitize_terminal_text(&snapshot.path),
+        ),
         AstreactlResult::PresentationTrace(snapshot) => format!(
             "Presentation trace: {}{}",
             if snapshot.active { "on" } else { "off" },

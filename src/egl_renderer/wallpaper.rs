@@ -28,6 +28,94 @@ static NEXT_DISPLAY: AtomicU64 = AtomicU64::new(1);
 static DISCOVERY_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static NATIVE_SESSIONS: AtomicU64 = AtomicU64::new(0);
 
+/// A pending one-shot PNG export of the animated wallpaper frame.
+static SNAPSHOT_REQUEST: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+/// Asks the next native wallpaper pump with a frame to write it to `path`
+/// as PNG (written to a temporary name, then renamed). Returns whether a
+/// native wallpaper session exists to answer it.
+pub(crate) fn request_snapshot(path: std::path::PathBuf) -> bool {
+    *SNAPSHOT_REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    has_native_sessions()
+}
+
+fn take_snapshot_request() -> Option<std::path::PathBuf> {
+    SNAPSHOT_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Reads the texture back on the render thread; encoding and the file
+/// write happen on a short-lived thread.
+fn export_snapshot(
+    gl: &glow::Context,
+    texture: glow::Texture,
+    size: (u32, u32),
+    path: std::path::PathBuf,
+) -> Result<(), String> {
+    let (width, height) = size;
+    if width == 0 || height == 0 {
+        return Err("empty wallpaper frame".into());
+    }
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    unsafe {
+        let framebuffer = gl.create_framebuffer()?;
+        let previous = gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
+        gl.framebuffer_texture_2d(
+            glow::READ_FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(texture),
+            0,
+        );
+        let complete =
+            gl.check_framebuffer_status(glow::READ_FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+        if complete {
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+            gl.read_pixels(
+                0,
+                0,
+                width as i32,
+                height as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixels)),
+            );
+        }
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous);
+        gl.delete_framebuffer(framebuffer);
+        if !complete {
+            return Err("wallpaper frame is not readable".into());
+        }
+    }
+    std::thread::Builder::new()
+        .name("wallpaper-snapshot".into())
+        .spawn(move || {
+            // XRGB producers leave alpha undefined; a wallpaper is opaque.
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+            let temporary = path.with_extension("png.partial");
+            let result = (|| -> Result<(), String> {
+                let file = std::fs::File::create(&temporary).map_err(|e| e.to_string())?;
+                let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                encoder.set_compression(png::Compression::Fast);
+                let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+                writer.write_image_data(&pixels).map_err(|e| e.to_string())?;
+                writer.finish().map_err(|e| e.to_string())?;
+                std::fs::rename(&temporary, &path).map_err(|e| e.to_string())
+            })();
+            if let Err(error) = result {
+                let _ = std::fs::remove_file(&temporary);
+                eprintln!("wallpaper snapshot: {error}");
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) fn publish_discovery_state(available: Option<bool>) {
     DISCOVERY_STATE.store(
         available.map_or(0, |v| if v { 2 } else { 1 }),
@@ -580,6 +668,12 @@ impl Session {
         }
         if self.native.ready() && !self.state.failed {
             self.publish_socket();
+            if let Some(texture) = self.state.texture()
+                && let Some(path) = take_snapshot_request()
+                && let Err(error) = export_snapshot(gl, texture, self.state.size, path)
+            {
+                eprintln!("wallpaper snapshot: {error}");
+            }
         }
         self.state.changed
     }

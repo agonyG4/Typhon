@@ -1205,6 +1205,16 @@ pub struct PresentationTraceSnapshot {
     pub path: Option<String>,
 }
 
+/// A requested PNG export of the animated (native) wallpaper frame.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+pub struct WallframeSnapshot {
+    /// A native wallpaper session exists and will write the next frame.
+    pub active: bool,
+    pub path: String,
+}
+
 /// Compositor-managed display white point (CRTC CTM).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1284,6 +1294,7 @@ pub enum AstreactlResult {
     Animation(crate::animation_control::AnimationControlSnapshot),
     PresentationPolicy(PresentationPolicySnapshot),
     PresentationTrace(PresentationTraceSnapshot),
+    WallframeSnapshot(WallframeSnapshot),
     DisplayWhitepoint(DisplayWhitepointSnapshot),
     DisplayNightShift(DisplayNightShiftSnapshot),
     DisplayVrr(DisplayVrrSnapshot),

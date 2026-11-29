@@ -190,6 +190,12 @@ struct EffectsPassesArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WallframeSnapshotArgs {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EffectsRetainedArgs {
     #[serde(default)]
     enabled: Option<bool>,
@@ -1477,6 +1483,31 @@ impl NativeRuntime {
                     "passes": self.server.material_snapshot().effective.blur_passes,
                     "defaultPasses": oblivion_one::effects::BUILTIN_MATERIAL_BLUR_PASSES,
                 }),
+            ));
+        }
+        if command == ControlCommand::WallframeSnapshot {
+            let path = serde_json::from_value::<WallframeSnapshotArgs>(request.args)
+                .ok()
+                .map(|args| std::path::PathBuf::from(args.path))
+                .filter(|path| {
+                    path.is_absolute()
+                        && path.extension().is_some_and(|ext| ext == "png")
+                        && path.parent().is_some_and(std::path::Path::is_dir)
+                });
+            let Some(path) = path else {
+                return Some(ControlResponse::failure(
+                    request.id,
+                    ControlError::new(
+                        ControlErrorCode::InvalidArgument,
+                        "wallframe snapshot takes an absolute .png path in an existing directory",
+                    ),
+                ));
+            };
+            let active = crate::egl_renderer::wallpaper::request_snapshot(path.clone());
+            self.queued_redraw_requested = true;
+            return Some(ControlResponse::success(
+                request.id,
+                serde_json::json!({ "active": active, "path": path.to_string_lossy() }),
             ));
         }
         if command == ControlCommand::EffectsRetained {
