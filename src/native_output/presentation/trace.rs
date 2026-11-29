@@ -50,9 +50,33 @@ impl PresentationTargetRejection {
     }
 }
 
+/// Snapshot of the real pre-transaction direct admission decision. Not a
+/// transaction or physical reservation; it must not participate in ownership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectAdmissionTrace {
+    pub(crate) output_id: OutputId,
+    pub(crate) scene_generation: u64,
+    pub(crate) surface_id: Option<u32>,
+    pub(crate) content_epoch: Option<u64>,
+    pub(crate) scene_blocker: Option<&'static str>,
+    pub(crate) scheduler: oblivion_one::native::scheduler::SchedulerDecision,
+    pub(crate) candidate_changed: bool,
+    pub(crate) candidate_eligible: bool,
+    pub(crate) cursor_compatible: bool,
+    pub(crate) atomic_pending: bool,
+    pub(crate) scene_changed: bool,
+    pub(crate) composition_required: bool,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PresentationTransactionEvent {
+    DirectAdmission {
+        timestamp_ns: u64,
+        snapshot: DirectAdmissionTrace,
+        stage: &'static str,
+        reason: &'static str,
+    },
     ContentObserved {
         transaction_id: OutputTransactionId,
         timestamp_ns: u64,
@@ -242,6 +266,7 @@ impl PresentationTransactionEvent {
             Self::SceneIdentity { .. } => "scene_identity",
             Self::PresentedTransition { .. } => "presented_transition",
             Self::DirectIdentity { .. } => "direct_identity",
+            Self::DirectAdmission { .. } => "direct_admission",
             Self::TestOnlyStarted { .. } => "test_only_started",
             Self::TestOnlyCompleted { .. } => "test_only_completed",
             Self::KmsSubmitStarted { .. } => "kms_submit_started",
@@ -264,7 +289,7 @@ impl PresentationTransactionEvent {
     #[allow(dead_code)]
     pub(crate) const fn transaction_id(self) -> Option<OutputTransactionId> {
         match self {
-            Self::TargetRejected { .. } => None,
+            Self::TargetRejected { .. } | Self::DirectAdmission { .. } => None,
             Self::ContentObserved { transaction_id, .. }
             | Self::AcquireReady { transaction_id, .. }
             | Self::TransactionBuilt { transaction_id, .. }
@@ -317,6 +342,7 @@ impl PresentationTransactionEvent {
             | Self::FeedbackCompleted { timestamp_ns, .. }
             | Self::BufferReleased { timestamp_ns, .. }
             | Self::GpuBufferRelease { timestamp_ns, .. }
+            | Self::DirectAdmission { timestamp_ns, .. }
             | Self::TargetRejected { timestamp_ns, .. }
             | Self::VrrFrameTiming { timestamp_ns, .. }
             | Self::FrameTiming { timestamp_ns, .. } => timestamp_ns,
@@ -824,6 +850,37 @@ fn append_event_jsonl(output: &mut String, record: PresentationTransactionTraceR
                 optional(deadline),
             );
         }
+        PresentationTransactionEvent::DirectAdmission {
+            timestamp_ns,
+            snapshot,
+            stage,
+            reason,
+        } => {
+            let _ = writeln!(
+                output,
+                "{{\"schema_version\":1,\"record\":\"event\",\"source\":\"native_reactor\",\"process_id\":{},\"source_id\":{},\"sequence\":{},\"event\":\"direct_admission\",\"output_id\":{},\"timestamp_clock\":\"CLOCK_MONOTONIC\",\"timestamp_ns\":{},\"stage\":\"{}\",\"reason\":\"{}\",\"scene_generation\":{},\"surface_id\":{},\"content_epoch\":{},\"scene_blocker\":{},\"scheduler\":\"{:?}\",\"candidate_changed\":{},\"candidate_eligible\":{},\"cursor_compatible\":{},\"atomic_pending\":{},\"scene_changed\":{},\"composition_required\":{}}}",
+                record.process_id,
+                record.source_id,
+                record.sequence,
+                snapshot.output_id.get(),
+                timestamp_ns,
+                stage,
+                reason,
+                snapshot.scene_generation,
+                optional(snapshot.surface_id.map(u64::from)),
+                optional(snapshot.content_epoch),
+                snapshot
+                    .scene_blocker
+                    .map_or("null".to_owned(), |name| format!("\"{name}\"")),
+                snapshot.scheduler,
+                snapshot.candidate_changed,
+                snapshot.candidate_eligible,
+                snapshot.cursor_compatible,
+                snapshot.atomic_pending,
+                snapshot.scene_changed,
+                snapshot.composition_required,
+            );
+        }
         PresentationTransactionEvent::GpuBufferRelease {
             transaction_id,
             timestamp_ns,
@@ -1171,6 +1228,59 @@ mod tests {
         assert_eq!(value["timestamp_ns"], 10_000);
         assert_eq!(value["fence_signal_ns"], 9_000);
         assert_eq!(value["obligations_completed"], 2);
+    }
+
+    #[test]
+    fn direct_admission_exports_pretransaction_evidence() {
+        use oblivion_one::native::scheduler::SchedulerDecision;
+        let mut ring = PresentationTransactionTraceRing::new(4);
+        let snapshot = DirectAdmissionTrace {
+            output_id: OutputId::from_raw(1).unwrap(),
+            scene_generation: 14,
+            surface_id: Some(22),
+            content_epoch: None,
+            scene_blocker: Some("pending_or_unpublished_work"),
+            scheduler: SchedulerDecision::Render,
+            candidate_changed: false,
+            candidate_eligible: false,
+            cursor_compatible: true,
+            atomic_pending: false,
+            scene_changed: true,
+            composition_required: false,
+        };
+        let event = PresentationTransactionEvent::DirectAdmission {
+            timestamp_ns: 100,
+            snapshot,
+            stage: "render_gate",
+            reason: "scene_ineligible",
+        };
+        assert_eq!(event.transaction_id(), None);
+        ring.push(event);
+        ring.push(PresentationTransactionEvent::DirectAdmission {
+            timestamp_ns: 101,
+            snapshot: DirectAdmissionTrace {
+                scene_blocker: None,
+                ..snapshot
+            },
+            stage: "timing",
+            reason: "submit_window_rejected",
+        });
+        let values: Vec<serde_json::Value> = ring
+            .export_jsonl()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0]["event"], "direct_admission");
+        assert_eq!(values[0]["surface_id"], 22);
+        assert_eq!(values[0]["scene_blocker"], "pending_or_unpublished_work");
+        assert_eq!(values[0]["scheduler"], "Render");
+        assert_eq!(values[0]["candidate_eligible"], false);
+        assert_eq!(values[0]["scene_generation"], 14);
+        assert!(values[0]["content_epoch"].is_null());
+        assert!(values[0].get("transaction_id").is_none());
+        assert!(values[1]["scene_blocker"].is_null());
+        assert_eq!(values[1]["reason"], "submit_window_rejected");
     }
 
     #[test]

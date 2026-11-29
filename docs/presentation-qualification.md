@@ -294,3 +294,13 @@ TEST_ONLY validation. The first/last blocker and bitset now preserve individual
 scene rejection reasons; legacy bit assignments are unchanged. Hardware
 qualification is still required to establish whether this restores scanout
 for the probe and whether its VRR cadence improves.
+
+The `direct_admission` live presentation trace event identifies the scheduler
+decision and the actual render gate, timing gate and backend outcome for
+fullscreen or potential direct candidates. It includes the scene generation,
+candidate surface/content identity (null if unavailable), primary scene blocker,
+candidate change/eligibility, cursor compatibility and ownership flags. It
+has no transaction ID because the pre-admission observation does not own a
+transaction. Reasons reflect the existing short-circuit order; a blocked
+scheduler decision may not have evaluated later gates. Export only during
+explicit tracing, with no extra scene analysis or timing-window calculation.

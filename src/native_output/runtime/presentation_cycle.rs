@@ -41,7 +41,9 @@ use super::presentation_transactions::{
 use super::presentation_worker::*;
 use super::*;
 use crate::native_output::kms_worker::{KmsCommitWorkerTransport, KmsTestOnlyPolicy};
-use crate::native_output::presentation::trace::PresentationTargetRejection;
+use crate::native_output::presentation::trace::{
+    DirectAdmissionTrace, PresentationTargetRejection,
+};
 use oblivion_one::compositor::FrameCallbackAdmission;
 use oblivion_one::native::buffering::O1AdmissionObservation;
 use oblivion_one::native::kms::KmsBackendKind;
@@ -1483,6 +1485,45 @@ impl NativeRuntime {
                 ]
             });
         }
+        let direct_admission_trace = if presentation_trace.enabled()
+            && direct_scanout_preference.enabled()
+            && (fullscreen_metrics.fullscreen_composition_active
+                || direct_inspection.candidate_surface_id.is_some()
+                || direct_candidate_eligible)
+        {
+            let snapshot = DirectAdmissionTrace {
+                output_id: *output_id,
+                scene_generation: server.scene_render_generation(),
+                surface_id: direct_inspection.candidate_surface_id,
+                content_epoch: direct_inspection
+                    .candidate_key
+                    .map(|key| key.content.content_epoch.get()),
+                scene_blocker: direct_inspection.scene_blocker,
+                scheduler: scheduler_decision,
+                candidate_changed: direct_candidate_changed,
+                candidate_eligible: direct_candidate_eligible,
+                cursor_compatible: cursor_direct_compatible,
+                atomic_pending: atomic_commit_arbiter.atomic_commit_pending(),
+                scene_changed,
+                composition_required,
+            };
+            presentation_trace.push(PresentationTransactionEvent::DirectAdmission {
+                timestamp_ns: scheduler_now.get(),
+                snapshot,
+                stage: "scheduler",
+                reason: if matches!(
+                    scheduler_decision,
+                    SchedulerDecision::Render | SchedulerDecision::RenderAhead
+                ) {
+                    "render_decision"
+                } else {
+                    "not_render_decision"
+                },
+            });
+            Some(snapshot)
+        } else {
+            None
+        };
         if presentation_path == NativePresentationPath::PlaneDelta
             && let Some(cursor) = atomic_cursor.as_mut()
             && (!atomic_commit_arbiter.atomic_commit_pending() || can_queue_worker_cursor)
@@ -1931,7 +1972,7 @@ impl NativeRuntime {
                 false
             };
             #[rustfmt::skip] let (render_generation, scene_generation, scene_changed, pending_frame_work) = refreshed_published_state(server, *last_rendered_scene_generation);
-            if !render_ahead
+            let direct_gate = !render_ahead
                 && direct_scanout_preference.enabled()
                 && (!cursor_visible || *cursor_render_mode == NativeCursorRenderMode::Hardware)
                 && cursor_direct_compatible
@@ -1945,8 +1986,48 @@ impl NativeRuntime {
                 // fresh direct attempt. The backend still revalidates the
                 // positive candidate before taking any ownership.
                 && direct_candidate_eligible
-                && direct_inspection.candidate_key.is_some()
-            {
+                && direct_inspection.candidate_key.is_some();
+            if let Some(snapshot) = direct_admission_trace {
+                let reason = if direct_gate {
+                    "eligible"
+                } else if render_ahead {
+                    "render_ahead"
+                } else if !direct_scanout_preference.enabled() {
+                    "policy_disabled"
+                } else if cursor_visible && *cursor_render_mode != NativeCursorRenderMode::Hardware
+                {
+                    "cursor_not_hardware"
+                } else if !cursor_direct_compatible {
+                    "cursor_incompatible"
+                } else if atomic_commit_arbiter.atomic_commit_pending() {
+                    "atomic_pending"
+                } else if scanout.ready_frame_queued() {
+                    "ready_frame_queued"
+                } else if scanout.output_render_in_progress() {
+                    "render_in_progress"
+                } else if scanout.direct_scanout_inhibited() {
+                    "direct_inhibited"
+                } else if pending_interactive_visual_work {
+                    "interactive_work"
+                } else if !direct_candidate_changed {
+                    "candidate_unchanged"
+                } else if !direct_candidate_eligible {
+                    "scene_ineligible"
+                } else {
+                    "candidate_key_missing"
+                };
+                presentation_trace.push(PresentationTransactionEvent::DirectAdmission {
+                    timestamp_ns: monotonic_now_ns().unwrap_or(scheduler_now.get()),
+                    snapshot: DirectAdmissionTrace {
+                        scene_generation,
+                        scene_changed,
+                        ..snapshot
+                    },
+                    stage: "render_gate",
+                    reason,
+                });
+            }
+            if direct_gate {
                 let direct_target = scheduled_presentation_target.or_else(|| {
                     reactive_or_commit_timing_target(
                         presentation_deadline,
@@ -1956,12 +2037,34 @@ impl NativeRuntime {
                         predicted_total_cost,
                     )
                 });
-                if let Some(direct_target) = direct_target
-                    && let Ok(direct_submit_window) = presentation_timing.submit_window(
-                        direct_target.presentation_time.get(),
-                        direct_target.submit_not_before().get(),
+                let direct_submit_window = direct_target.map(|target| {
+                    presentation_timing.submit_window(
+                        target.presentation_time.get(),
+                        target.submit_not_before().get(),
                         prediction.kms_dispatch_budget_ns,
                     )
+                });
+                if let Some(snapshot) = direct_admission_trace {
+                    let reason = match direct_submit_window.as_ref() {
+                        None => "target_missing",
+                        Some(Err(_)) => "submit_window_rejected",
+                        Some(Ok(_)) if !worker_mode => "worker_transport_disabled",
+                        Some(Ok(_)) if kms_commit_worker.is_none() => "worker_missing",
+                        Some(Ok(_)) => "backend_attempt",
+                    };
+                    presentation_trace.push(PresentationTransactionEvent::DirectAdmission {
+                        timestamp_ns: monotonic_now_ns().unwrap_or(scheduler_now.get()),
+                        snapshot: DirectAdmissionTrace {
+                            scene_generation,
+                            scene_changed,
+                            ..snapshot
+                        },
+                        stage: "timing",
+                        reason,
+                    });
+                }
+                if let Some(direct_target) = direct_target
+                    && let Some(Ok(direct_submit_window)) = direct_submit_window
                     && worker_mode
                     && kms_commit_worker.is_some()
                 {
@@ -1977,7 +2080,7 @@ impl NativeRuntime {
                             )
                         })
                     });
-                    match scanout.try_direct_scanout(
+                    let direct_attempt = scanout.try_direct_scanout(
                         kms_backend,
                         server,
                         output_transactions,
@@ -1997,7 +2100,30 @@ impl NativeRuntime {
                         confirmed_kms_presentation.presentation_state_key(),
                         kms_commit_worker.as_ref(),
                         vrr_policy,
-                    )? {
+                    )?;
+                    if let Some(snapshot) = direct_admission_trace {
+                        let reason = match &direct_attempt {
+                            DirectScanoutAttempt::Rejected(rejection) => rejection.as_str(),
+                            DirectScanoutAttempt::Fallback(reason) => *reason,
+                            DirectScanoutAttempt::TimingDeferred => "timing_deferred",
+                            DirectScanoutAttempt::Unchanged => "same_buffer",
+                            DirectScanoutAttempt::AdmissionRejected { .. } => {
+                                "worker_admission_rejected"
+                            }
+                            DirectScanoutAttempt::WorkerQueued { .. } => "worker_job_prepared",
+                        };
+                        presentation_trace.push(PresentationTransactionEvent::DirectAdmission {
+                            timestamp_ns: monotonic_now_ns().unwrap_or(scheduler_now.get()),
+                            snapshot: DirectAdmissionTrace {
+                                scene_generation,
+                                scene_changed,
+                                ..snapshot
+                            },
+                            stage: "backend",
+                            reason,
+                        });
+                    }
+                    match direct_attempt {
                         DirectScanoutAttempt::Unchanged => {
                             direct_suppressed = note_same_buffer_suppressed(perf);
                             #[rustfmt::skip] reset_after_same_buffer(server, presentation_deadline, scheduled_presentation_target);
