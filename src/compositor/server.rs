@@ -2470,6 +2470,16 @@ impl OwnCompositorServer {
             && metrics.solitary_tree_active
     }
 
+    /// Validate a positive same-cycle decision before reusing it. Callers
+    /// must exclude intervening scene-mutating service or reanalyze instead.
+    pub fn direct_scanout_candidate_still_current(
+        &self,
+        candidate: &DirectScanoutSceneCandidate,
+        observed_render_generation: u64,
+    ) -> bool {
+        self.state.direct_scanout_candidate_still_current(candidate, observed_render_generation)
+    }
+
     pub fn direct_scanout_scene_candidate(
         &self,
     ) -> Result<DirectScanoutSceneCandidate, DirectScanoutSceneRejection> {

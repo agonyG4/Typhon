@@ -72,6 +72,8 @@ pub(super) struct DirectPresentationInspection {
     pub(super) primary_visual_work_pending: bool,
     pub(super) composition_required: bool,
     pub(super) candidate_key: Option<DirectScanoutCandidateKey>,
+    pub(super) inspected_candidate: Option<oblivion_one::compositor::DirectScanoutSceneCandidate>,
+    pub(super) inspected_render_generation: u64,
     pub(super) candidate_surface_id: Option<u32>,
     pub(super) feedback_retention_surface_id: Option<u32>,
     pub(super) scene_blocker: Option<&'static str>,
@@ -275,6 +277,8 @@ pub(super) fn inspect_direct_presentation(
         primary_visual_work_pending,
         composition_required,
         candidate_key: direct_candidate_key,
+        inspected_candidate: direct_candidate,
+        inspected_render_generation: inputs.server.render_generation(),
         candidate_surface_id,
         feedback_retention_surface_id,
         scene_blocker: scene_analysis

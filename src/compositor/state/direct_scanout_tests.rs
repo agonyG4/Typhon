@@ -1621,3 +1621,33 @@ fn presentation_decision_matches_full_analysis_and_skips_sourceless_effects() {
     assert_decision_matches_full_analysis(&uncovered, false);
     assert_decision_matches_full_analysis(&uncovered, true);
 }
+
+#[test]
+fn same_cycle_direct_candidate_reuse_checks_generation_and_exact_publication() {
+    let mut state = CompositorState::new(None);
+    let output_size = BufferSize::new(state.output_size.width, state.output_size.height).unwrap();
+    install_probe_scanout_surface(&mut state, 371, output_size);
+    let candidate = state
+        .direct_scanout_scene_decision(false)
+        .candidate
+        .unwrap();
+    let generation = state.render_generation;
+    assert!(state.direct_scanout_candidate_still_current(&candidate, generation));
+    assert!(!state.direct_scanout_candidate_still_current(&candidate, generation.wrapping_add(1)));
+    let mut stale = candidate.clone();
+    stale.render_generation = stale.render_generation.wrapping_add(1);
+    assert!(!state.direct_scanout_candidate_still_current(&stale, generation));
+    stale = candidate.clone();
+    stale.surface_presentation_generation += 1;
+    assert!(!state.direct_scanout_candidate_still_current(&stale, generation));
+    stale = candidate.clone();
+    stale.commit_sequence = SurfaceCommitSequence(stale.commit_sequence.get() + 1);
+    assert!(!state.direct_scanout_candidate_still_current(&stale, generation));
+    stale = candidate.clone();
+    stale.content_epoch += 1;
+    assert!(!state.direct_scanout_candidate_still_current(&stale, generation));
+    state
+        .scene_work_index
+        .add_prepare_work(state.scene_work_owner_for_surface(candidate.surface_id));
+    assert!(!state.direct_scanout_candidate_still_current(&candidate, generation));
+}

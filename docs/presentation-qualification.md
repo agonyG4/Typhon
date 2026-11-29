@@ -394,3 +394,14 @@ buffer resets it. The small per-output scalar state resets on source
 lifetime or output epoch change. This heuristic reduces oscillation for
 common double/triple buffer pools; it does not prove the complete pool,
 change allocation flags, or introduce a timer or a new render wake.
+
+### Same-cycle direct candidate reuse
+
+Reuse only a positive presentation decision in the same runtime cycle,
+with no intervening cursor service or interactive visual mutation.
+Before admission, check render and scene generation, output size, active
+source identity, exact surface lifetime/commit/content epoch and pending
+publication debt. Otherwise perform the original full analysis. This is
+not a persistent scene cache. The backend independently retains current
+allocation, sync, output generation, mode, import, TEST_ONLY and
+transaction ownership checks.

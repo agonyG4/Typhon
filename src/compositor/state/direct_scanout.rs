@@ -735,6 +735,48 @@ impl CompositorState {
         }
     }
 
+    /// Reuse a positive decision only inside the same presentation cycle,
+    /// after the caller has excluded intermediate scene-mutating service.
+    /// Generation checks are additional guards, not a cross-cycle cache.
+    pub(in crate::compositor) fn direct_scanout_candidate_still_current(
+        &self,
+        candidate: &DirectScanoutSceneCandidate,
+        observed_render_generation: u64,
+    ) -> bool {
+        if observed_render_generation != self.render_generation
+            || candidate.render_generation != self.scene_render_generation
+            || candidate.output_size.width != self.output_size.width
+            || candidate.output_size.height != self.output_size.height
+            || self.has_pending_interactive_visual_work()
+            || self
+                .surface_presentation_generations
+                .get(&candidate.surface_id)
+                .copied()
+                != Some(candidate.surface_presentation_generation)
+        {
+            return false;
+        }
+        let Some(source) = self
+            .active_scene_surface_index(candidate.surface_id)
+            .and_then(|index| self.active_scene_surfaces().get(index))
+        else {
+            return false;
+        };
+        source.surface_id == candidate.surface_id
+            && source.generation == candidate.generation
+            && source.commit_sequence == candidate.commit_sequence
+            && source.buffer_id() == candidate.buffer_identity.id()
+            && self
+                .surface_content_epoch(source.surface_id)
+                .map_or(source.commit_sequence.get(), |sequence| sequence.get())
+                == candidate.content_epoch
+            && !self.has_pending_direct_scanout_prepare_work(
+                candidate.surface_id,
+                Some(candidate.surface_presentation_generation),
+                candidate.commit_sequence,
+            )
+    }
+
     pub(in crate::compositor) fn direct_scanout_scene_candidate(
         &self,
     ) -> Result<DirectScanoutSceneCandidate, DirectScanoutSceneRejection> {

@@ -1248,7 +1248,7 @@ impl NativeRuntime {
                 cursor_state_changed && cursor.current().visible && !cursor_visible
             });
         let scaled_probe_enabled = scaled_primary_probe_enabled();
-        let direct_inspection = inspect_direct_presentation(
+        let mut direct_inspection = inspect_direct_presentation(
             DirectPresentationInputs {
                 server,
                 output_id: *output_id,
@@ -1527,6 +1527,9 @@ impl NativeRuntime {
         } else {
             None
         };
+        // A cursor service can mutate protocol work and presented state even
+        // if the scheduler subsequently selects primary rendering.
+        let mut cursor_service_intervened = false;
         if presentation_path == NativePresentationPath::PlaneDelta
             && let Some(cursor) = atomic_cursor.as_mut()
             && (!atomic_commit_arbiter.atomic_commit_pending() || can_queue_worker_cursor)
@@ -1551,6 +1554,7 @@ impl NativeRuntime {
                 (opportunity.target, Some(opportunity.submit_window));
             #[rustfmt::skip] let validation_base = require_validation_base!(validation_base_context, queued_redraw_requested);
             let cursor_pending_since_ns = cursor_output_arbitration.pending_since_ns();
+            cursor_service_intervened = true;
             let Some(decision) = present_cursor_for_presentation(
                 worker_mode,
                 kms_commit_worker.as_ref(),
@@ -2136,10 +2140,22 @@ impl NativeRuntime {
                             )
                         })
                     });
+                    // No event dispatch occurs on this branch. Feedback
+                    // reconciliation changes allocation evidence only; the
+                    // backend checks that separately against current state.
+                    let inspected_candidate = (!cursor_service_intervened
+                        && !pending_interactive_visual_work
+                        && !interactive_visual_applied)
+                        .then(|| direct_inspection.inspected_candidate.take())
+                        .flatten()
+                        .map(|candidate| {
+                            (candidate, direct_inspection.inspected_render_generation)
+                        });
                     let direct_attempt = scanout.try_direct_scanout(
                         kms_backend,
                         server,
                         output_transactions,
+                        inspected_candidate,
                         reservations,
                         effective_cursor.as_ref(),
                         (planned_cursor_delivery

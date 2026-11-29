@@ -599,6 +599,7 @@ impl AtomicEglGbmScanout {
         kms: &KmsBackendSelection,
         server: &mut OwnCompositorServer,
         output_transactions: &mut OutputTransactionLedger,
+        inspected_candidate: Option<(oblivion_one::compositor::DirectScanoutSceneCandidate, u64)>,
         reservations: DirectReservationOptions,
         cursor: Option<&AtomicCursorVisualState>,
         cursor_source_key: Option<NativeCursorImageKey>,
@@ -638,7 +639,18 @@ impl AtomicEglGbmScanout {
                 return Ok(DirectScanoutAttempt::Fallback(reason));
             }
         }
-        let candidate = match server.direct_scanout_scene_candidate() {
+        // A positive scheduler decision is equivalent to full analysis for
+        // an eligible source. Never reuse a negative decision, and never
+        // carry this evidence across cycles or through mutating service.
+        let decision = match inspected_candidate {
+            Some((candidate, generation))
+                if server.direct_scanout_candidate_still_current(&candidate, generation) =>
+            {
+                Ok(candidate)
+            }
+            _ => server.direct_scanout_scene_candidate(),
+        };
+        let candidate = match decision {
             Ok(candidate) => {
                 let debug_key = (
                     candidate.surface_id,
