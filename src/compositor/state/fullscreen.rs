@@ -967,6 +967,13 @@ impl CompositorState {
     /// among its presented surfaces, while only secondary work sits beside it.
     pub(in crate::compositor) fn fullscreen_cadence_owner_content(&self) -> Option<(u32, u64)> {
         let plan = self.fullscreen_composition_plan();
+        self.fullscreen_cadence_owner_content_for_plan(&plan)
+    }
+
+    fn fullscreen_cadence_owner_content_for_plan(
+        &self,
+        plan: &FullscreenCompositionPlan,
+    ) -> Option<(u32, u64)> {
         if !plan.cadence_owner_only {
             return None;
         }
@@ -1004,6 +1011,19 @@ impl CompositorState {
         let eligibility = self.fullscreen_presentation_eligibility();
         let plan = self.fullscreen_composition_plan_for_eligibility(eligibility);
         self.fullscreen_render_plan_metrics_for_plan(&plan, eligibility)
+    }
+
+    /// Resolve both scheduler observations from one immutable scene analysis.
+    /// No plan is retained across calls or across changes of presenting output.
+    pub(in crate::compositor) fn fullscreen_scheduler_observation(
+        &self,
+    ) -> (FullscreenRenderPlanMetrics, Option<(u32, u64)>) {
+        let eligibility = self.fullscreen_presentation_eligibility();
+        let plan = self.fullscreen_composition_plan_for_eligibility(eligibility);
+        (
+            self.fullscreen_render_plan_metrics_for_plan(&plan, eligibility),
+            self.fullscreen_cadence_owner_content_for_plan(&plan),
+        )
     }
 
     /// One-line account of every input to the fullscreen composition plan,

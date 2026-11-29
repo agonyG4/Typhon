@@ -64,11 +64,16 @@ impl NativePerfLogger {
         self.enabled
     }
 
+    /// Also use this before constructing diagnostic inputs outside a log closure.
+    pub(crate) fn enabled_for(self, event: &str) -> bool {
+        self.enabled && perf_event_selected(event)
+    }
+
     pub(crate) fn log<F>(self, event: &str, fields: F)
     where
         F: FnOnce() -> Vec<NativePerfField>,
     {
-        if self.enabled && perf_event_selected(event) {
+        if self.enabled_for(event) {
             let record = PERF_RECORDS_EMITTED.fetch_add(1, Ordering::Relaxed);
             if perf_record_allowed(record) {
                 println!("{}", native_perf_line(event, &fields()));

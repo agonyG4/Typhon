@@ -595,8 +595,7 @@ impl NativeRuntime {
         );
         let workspace_animation_work =
             server.tick_workspace_overview() | server.workspace_presentation_active();
-        let fullscreen_metrics = server.fullscreen_render_plan_metrics();
-        let owner = server.fullscreen_cadence_owner_content();
+        let (fullscreen_metrics, owner) = server.fullscreen_scheduler_observation();
         vrr_cadence.secondary_hold_mut().observe_scene_owner(
             scheduler_now.get(),
             server.scene_render_generation(),
@@ -771,9 +770,13 @@ impl NativeRuntime {
         let tearing_policy = oblivion_one::compositor::TearingPolicy::configured();
         log_fullscreen_plan_change(server);
         let solitary_fullscreen = fullscreen_metrics.solitary_tree_active;
-        let surface_async_hint = server
-            .fullscreen_tree_presentation_metadata()
-            .is_some_and(|metadata| metadata.hint.is_async());
+        // Only consult the tree's async hint when policy and scene permit
+        // tearing. This avoids an otherwise unused surface traversal.
+        let async_candidate = tearing_policy.allows_async_request()
+            && solitary_fullscreen
+            && server
+                .fullscreen_tree_presentation_metadata()
+                .is_some_and(|metadata| metadata.hint.is_async());
         // Keep reactive pacing until the adaptive primary has transitioned out.
         let adaptive_sync_in_flight = confirmed_kms_presentation
             .vrr_request_confirmed_for(output_epoch.get())
@@ -783,8 +786,6 @@ impl NativeRuntime {
                     state.output_generation == output_epoch.get() && state.mode.uses_vrr()
                 })
             });
-        let async_candidate =
-            tearing_policy.allows_async_request() && solitary_fullscreen && surface_async_hint;
         let reactive_presentation_candidate = phase1_reactive_pacing_candidate(
             adaptive_sync_candidate || adaptive_sync_in_flight,
             async_candidate,
@@ -3652,7 +3653,7 @@ impl NativeRuntime {
     }
 }
 
-/// Opt-in until the variable overlap path is qualified on real DRM hardware.
+/// Guarded variable overlap policy, enabled by default.
 fn vrr_overlap_enabled() -> bool {
     oblivion_one::native::vrr_window::experimental_render_overlap_enabled()
 }
@@ -3748,7 +3749,7 @@ mod phase1_presentation_pacing_tests {
 /// names the condition behind each VRR/tearing eligibility flip.
 fn log_fullscreen_plan_change(server: &OwnCompositorServer) {
     let perf = NativePerfLogger::from_env();
-    if !perf.enabled() {
+    if !perf.enabled_for("native.fullscreen_plan") {
         return;
     }
     thread_local! {

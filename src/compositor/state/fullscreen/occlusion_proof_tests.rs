@@ -168,6 +168,32 @@ fn fullscreen_occlusion_effect_proof_ignores_before_surface_effect_without_scene
 }
 
 #[test]
+fn fullscreen_scheduler_observation_matches_independent_queries() {
+    fn verify(state: &CompositorState) {
+        let (metrics, owner) = state.fullscreen_scheduler_observation();
+        assert_eq!(metrics, state.fullscreen_render_plan_metrics());
+        assert_eq!(owner, state.fullscreen_cadence_owner_content());
+    }
+    let empty = CompositorState::default();
+    verify(&empty);
+    let (mut state, owner_window, _, _) = fullscreen_owner_fixture();
+    verify(&state);
+    assert_eq!(
+        state
+            .fullscreen_scheduler_observation()
+            .0
+            .owner_root_surface_id,
+        Some(OWNER_ROOT)
+    );
+    state
+        .set_window_canonical_opacity(owner_window, PresentationOpacity::new(0.5).unwrap(), None)
+        .unwrap();
+    verify(&state);
+    state.clear_fullscreen_presentation_owner(OWNER_ROOT);
+    verify(&state);
+}
+
+#[test]
 fn fullscreen_occlusion_proof_accepts_settled_xrgb_dmabuf_without_replacement_effect() {
     let (state, _, _, _) = fullscreen_owner_fixture();
     let eligibility = state.fullscreen_presentation_eligibility();

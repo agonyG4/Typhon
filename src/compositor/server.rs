@@ -2455,6 +2455,12 @@ impl OwnCompositorServer {
         self.state.fullscreen_render_plan_metrics()
     }
 
+    pub fn fullscreen_scheduler_observation(
+        &self,
+    ) -> (FullscreenRenderPlanMetrics, Option<(u32, u64)>) {
+        self.state.fullscreen_scheduler_observation()
+    }
+
     pub fn fullscreen_cadence_owner_content(&self) -> Option<(u32, u64)> {
         self.state.fullscreen_cadence_owner_content()
     }
