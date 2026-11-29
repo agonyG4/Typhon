@@ -1,7 +1,7 @@
 //! Experimental, render-thread-confined Vulkan conversion backend.
 //! No Vulkan device is created until LazyYuvBackend::get_or_init is called.
 //! Callers must provide producer sync-files and retain the returned output
-//! until GLES has queued its release fence. Not yet used for client admission.
+//! until GLES has queued its release fence. Wayland admission is opt-in.
 use super::{
     buffer::{
         BufferId, BufferIdentity, BufferSize, DmabufBufferHandle, DmabufImageKey, DrmModifier,
@@ -11,6 +11,7 @@ use super::{
 };
 use ash::{Device, Entry, Instance, vk};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     ffi::CStr,
     io,
@@ -33,6 +34,20 @@ fn error(s: &str) -> Box<dyn std::error::Error> {
     io::Error::other(s).into()
 }
 
+/// GPU completion could not be established after an exceptional submit.
+#[derive(Debug)]
+pub struct YuvCompletionFailure(Box<dyn std::error::Error>);
+impl std::fmt::Display for YuvCompletionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "YUV completion could not be established: {}", self.0)
+    }
+}
+impl std::error::Error for YuvCompletionFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 struct InstanceOwner {
     _entry: Entry,
     instance: Instance,
@@ -43,6 +58,13 @@ impl Drop for InstanceOwner {
     }
 }
 
+type FormatSupportKey = (
+    vk::Format,
+    u64,
+    usize,
+    vk::ImageUsageFlags,
+    vk::ImageCreateFlags,
+);
 struct Context {
     instance: InstanceOwner,
     physical: vk::PhysicalDevice,
@@ -53,6 +75,8 @@ struct Context {
     render_node: (i64, i64),
     memory_fd: ash::khr::external_memory_fd::Device,
     semaphore_fd: ash::khr::external_semaphore_fd::Device,
+    support_cache: RefCell<HashMap<FormatSupportKey, bool>>,
+    modifier_cache: RefCell<HashMap<(vk::Format, u64), vk::FormatFeatureFlags>>,
 }
 impl Drop for Context {
     fn drop(&mut self) {
@@ -154,11 +178,25 @@ impl Context {
                 render_node: (render_major, render_minor),
                 memory_fd,
                 semaphore_fd,
+                support_cache: RefCell::new(HashMap::new()),
+                modifier_cache: RefCell::new(HashMap::new()),
             }))
         }
     }
 
     fn modifier_features(&self, format: vk::Format, modifier: u64) -> vk::FormatFeatureFlags {
+        let key = (format, modifier);
+        if let Some(value) = self.modifier_cache.borrow().get(&key).copied() {
+            return value;
+        }
+        let value = self.query_modifier_features(format, modifier);
+        let mut cache = self.modifier_cache.borrow_mut();
+        if cache.len() < 128 {
+            cache.insert(key, value);
+        }
+        value
+    }
+    fn query_modifier_features(&self, format: vk::Format, modifier: u64) -> vk::FormatFeatureFlags {
         unsafe {
             let instance = &self.instance.instance;
             let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
@@ -189,6 +227,25 @@ impl Context {
     }
 
     fn supported(
+        &self,
+        format: vk::Format,
+        modifier: u64,
+        planes: usize,
+        usage: vk::ImageUsageFlags,
+        flags: vk::ImageCreateFlags,
+    ) -> bool {
+        let key = (format, modifier, planes, usage, flags);
+        if let Some(value) = self.support_cache.borrow().get(&key).copied() {
+            return value;
+        }
+        let value = self.query_supported(format, modifier, planes, usage, flags);
+        let mut cache = self.support_cache.borrow_mut();
+        if cache.len() < 128 {
+            cache.insert(key, value);
+        }
+        value
+    }
+    fn query_supported(
         &self,
         format: vk::Format,
         modifier: u64,
@@ -1001,10 +1058,26 @@ pub fn validate_experimental_yuv_handle(handle: &DmabufBufferHandle) -> Result<(
     Ok(())
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct AdmissionKey {
+    width: u32,
+    height: u32,
+    fourcc: u32,
+    planes: [(
+        (libc::dev_t, libc::ino_t),
+        super::buffer::DmabufPlaneDescriptor,
+    ); 2],
+}
+struct AdmissionContext {
+    node: (i64, i64),
+    ctx: Rc<Context>,
+    evidence: HashMap<AdmissionKey, [std::sync::Weak<OwnedFd>; 2]>,
+}
 thread_local! {
-    // The protocol thread owns its own import-only device. No Vulkan object
-    // crosses into the renderer thread; no queue submission or read occurs.
-    static ADMISSION_CONTEXT:std::cell::RefCell<Option<((i64,i64),Rc<Context>)>>=const{std::cell::RefCell::new(None)};
+    // Device-local import evidence. Weak references do not pin producer
+    // storage, and a hit must prove that both original FDs are still alive,
+    // preventing an inode recycled after destruction from bypassing import.
+    static ADMISSION_CONTEXT:RefCell<Option<AdmissionContext>>=const{RefCell::new(None)};
 }
 pub fn preflight_experimental_yuv(
     major: i64,
@@ -1014,18 +1087,51 @@ pub fn preflight_experimental_yuv(
     validate_experimental_yuv_handle(handle)?;
     let format = Yuv420Format::from_fourcc(handle.format().as_fourcc())
         .ok_or_else(|| error("invalid YUV format"))?;
+    let planes = handle.planes();
+    let size = handle.size();
+    let key = AdmissionKey {
+        width: size.width,
+        height: size.height,
+        fourcc: handle.format().as_fourcc(),
+        planes: [
+            (fd_identity(planes[0].fd())?, planes[0].descriptor()),
+            (fd_identity(planes[1].fd())?, planes[1].descriptor()),
+        ],
+    };
     ADMISSION_CONTEXT.with(|cell| {
         let mut entry = cell.borrow_mut();
-        if entry
-            .as_ref()
-            .is_none_or(|(node, _)| *node != (major, minor))
-        {
-            *entry = Some(((major, minor), Context::new(major, minor)?));
+        if entry.as_ref().is_none_or(|e| e.node != (major, minor)) {
+            *entry = Some(AdmissionContext {
+                node: (major, minor),
+                ctx: Context::new(major, minor)?,
+                evidence: HashMap::new(),
+            });
         }
-        let ctx = entry.as_ref().unwrap().1.clone();
-        let _image = Image::import(ctx, handle, ImageKind::Source(format))?;
-        // Reject non-DMA-BUF FDs that cannot supply reservation fences.
+        let entry = entry.as_mut().unwrap();
+        // Hold the original FDs across the cache check; new handle identity
+        // matches an object that cannot have been destroyed/recreated.
+        let live = entry
+            .evidence
+            .get(&key)
+            .and_then(|fds| Some([fds[0].upgrade()?, fds[1].upgrade()?]));
+        if live.is_none() {
+            let _image = Image::import(entry.ctx.clone(), handle, ImageKind::Source(format))?;
+        }
+        // Always establish that the current FDs support reservation fences.
         let _fence = export_dmabuf_read_acquire(handle)?;
+        if entry.evidence.len() >= MAX_IMPORTS {
+            entry
+                .evidence
+                .retain(|_, fds| fds.iter().all(|fd| fd.strong_count() != 0));
+            if entry.evidence.len() >= MAX_IMPORTS {
+                if let Some(victim) = entry.evidence.keys().next().cloned() {
+                    entry.evidence.remove(&victim);
+                }
+            }
+        }
+        entry
+            .evidence
+            .insert(key, [planes[0].weak_fd(), planes[1].weak_fd()]);
         Ok(())
     })
 }
@@ -1588,9 +1694,12 @@ impl VulkanYuvBackend {
     /// Never use this method on successful frame submission.
     pub fn finish_pending_on_failure(&mut self) -> Result<()> {
         unsafe {
-            self.ctx.device.queue_wait_idle(self.ctx.queue)?;
+            self.ctx
+                .device
+                .queue_wait_idle(self.ctx.queue)
+                .map_err(|e| YuvCompletionFailure(e.into()))?;
         }
-        self.reap()?;
+        self.reap().map_err(YuvCompletionFailure)?;
         Ok(())
     }
 
@@ -2839,6 +2948,12 @@ mod tests {
             );
             validate_experimental_yuv_handle(&source).unwrap();
             preflight_experimental_yuv(226, 128, &source).unwrap();
+            // Repeated admission of the same live storage must hit evidence
+            // without holding an extra strong reference to either allocation.
+            let old = source.planes()[0].weak_fd().strong_count();
+            preflight_experimental_yuv(226, 128, &source).unwrap();
+            assert_eq!(old, source.planes()[0].weak_fd().strong_count());
+
             let id = ids.allocate().unwrap();
             let lease = pool
                 .convert(

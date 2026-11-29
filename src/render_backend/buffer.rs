@@ -153,7 +153,7 @@ impl DrmModifier {
     pub const INVALID: Self = Self(0x00ff_ffff_ffff_ffff);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DmabufPlaneDescriptor {
     pub plane_index: u32,
     pub offset: u32,
@@ -177,6 +177,11 @@ impl DmabufPlane {
 
     pub const fn descriptor(&self) -> DmabufPlaneDescriptor {
         self.descriptor
+    }
+
+    #[cfg(feature = "vulkan-yuv")]
+    pub(crate) fn weak_fd(&self) -> Weak<OwnedFd> {
+        Arc::downgrade(&self.fd)
     }
 
     pub fn fd(&self) -> BorrowedFd<'_> {
@@ -544,7 +549,11 @@ impl CommittedSurfaceBuffer {
     }
 
     pub const fn dmabuf_handle(identity: BufferIdentity, handle: DmabufBufferHandle) -> Self {
-        Self::DmabufHandle { identity, handle, yuv_conversion: None }
+        Self::DmabufHandle {
+            identity,
+            handle,
+            yuv_conversion: None,
+        }
     }
 
     pub const fn yuv_conversion(&self) -> Option<super::yuv::Yuv420Conversion> {
@@ -555,9 +564,15 @@ impl CommittedSurfaceBuffer {
     }
 
     pub fn set_yuv_conversion(&mut self, conversion: Option<super::yuv::Yuv420Conversion>) {
-        if let Self::DmabufHandle { handle, yuv_conversion, .. } = self {
-            *yuv_conversion = conversion.filter(|c|
-                super::yuv::Yuv420Format::from_fourcc(handle.format().as_fourcc()) == Some(c.format));
+        if let Self::DmabufHandle {
+            handle,
+            yuv_conversion,
+            ..
+        } = self
+        {
+            *yuv_conversion = conversion.filter(|c| {
+                super::yuv::Yuv420Format::from_fourcc(handle.format().as_fourcc()) == Some(c.format)
+            });
         }
     }
 

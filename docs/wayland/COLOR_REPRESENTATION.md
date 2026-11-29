@@ -482,3 +482,40 @@ native asynchronous KMS presentation, explicit syncobj release, arbitrary
 layouts or sustained multi-video playback. Admission preflight currently
 duplicates import work at buffer creation; production activation remains
 blocked by performance and lifetime/failure-path qualification.
+
+
+## Stabilization review (experimental release gate)
+
+The RGB pool exhaustion and recoverable YUV import errors are now
+surface-local failures, not fatal frame errors. A failed generation has
+no usable texture; logs are deduplicated and stale failure tracking is
+pruned. Device/context loss and failures to establish GPU completion
+still propagate. Vulkan capability queries are cached per context.
+Admission evidence is bounded to 32 exact layout/object keys and uses
+weak FD references, so a hit requires both original objects to remain
+alive. Reservation fence validation is still performed on every admission.
+This avoids repeat preflight imports for live allocations but does not
+share imported images across protocol and render Vulkan devices.
+
+Isolated headless debug qualification on NVIDIA:
+- 4K NV12: 120/120 releases, 47.65 fps.
+- 4K P010: 120/120 releases, 54.72 fps.
+- Concurrent 1080p NV12/P010: 180/180 releases each, 58.37/57.95 fps.
+- Six 4K surfaces deliberately exceeded the 128 MiB output budget.
+  Two surfaces were unavailable; all six buffers were released and
+  the server remained responsive. A malformed UV stride was rejected
+  at create_immed, and a subsequent valid P010 client released 60/60.
+- Final library regressions: Vulkan 5/5, Color Representation 6/6
+  (including real Wayland metadata), KMS-related 119/119, compositor
+  frame consumption/release 80/80.
+
+Review of native render-domain sequencing: the Vulkan completion FD is
+imported as an EGL GPU wait before sampling, and the native render fence
+is exported after scene/capture work. This is a code-path review and
+unit-test result, not live atomic KMS qualification. Physical native
+presentation, explicit syncobj, failure/recovery damage for static
+surfaces, shutdown with an unsignaled producer fence, and sustained 4K
+60 Hz remain unqualified. Pool pressure may omit a surface until a
+subsequent eligible redraw. No new default feature or protocol
+advertisement is enabled. The final scene regression was queued behind
+other builds at the time of review.

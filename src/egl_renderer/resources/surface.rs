@@ -350,6 +350,9 @@ impl RendererResourceState {
             self.dmabuf.failed_surface_generations.remove(&surface_id);
         }
 
+        self.dmabuf
+            .failed_surface_generations
+            .retain(|id, _| self.surfaces.active_surface_ids.binary_search(id).is_ok());
         self.publish_current_dmabuf_owner_metrics(telemetry);
         Ok(())
     }
@@ -467,21 +470,63 @@ impl RendererResourceState {
         telemetry: &mut ResourceTelemetry<'_>,
     ) -> RendererResult<()> {
         #[cfg(feature = "vulkan-yuv")]
-        if super::yuv_vulkan::qualified_experimental_surface(surface)
-            && super::yuv_vulkan::experimental_enabled()
-        {
-            if self.yuv_vulkan.is_none() {
-                self.yuv_vulkan = Some(Box::new(super::yuv_vulkan::YuvRenderBridge::new(
+        if surface.buffer.yuv_conversion().is_some() && super::yuv_vulkan::experimental_enabled() {
+            // Never fall through to a regular TEXTURE_2D YUV import.
+            // Ordinary import rejection and transient pool pressure are
+            // surface-local failures, not fatal compositor errors.
+            let previous = egl.get_current_context();
+            let result = (|| -> RendererResult<()> {
+                if !super::yuv_vulkan::qualified_experimental_surface(surface) {
+                    return Err(
+                        std::io::Error::other("YUV surface outside experimental contract").into(),
+                    );
+                }
+                if self.yuv_vulkan.is_none() {
+                    self.yuv_vulkan = Some(Box::new(super::yuv_vulkan::YuvRenderBridge::new(
+                        egl,
+                        egl_display,
+                    )?));
+                }
+                self.yuv_vulkan.as_mut().unwrap().prepare_committed_surface(
+                    gl,
                     egl,
                     egl_display,
-                )?));
-            }
-            self.yuv_vulkan
-                .as_mut()
-                .unwrap()
-                .prepare_committed_surface(gl, egl, egl_display, surface)?;
+                    surface,
+                )
+            })();
             if let Some(old) = self.surfaces.resources.remove(&surface.surface_id) {
                 destroy_surface_resource(gl, egl, egl_display, old);
+            }
+            match result {
+                Ok(()) => {
+                    self.dmabuf
+                        .failed_surface_generations
+                        .remove(&surface.surface_id);
+                }
+                Err(error) => {
+                    // Do not hide device loss or a failure to establish
+                    // GPU completion. A safe frame/release is not proven.
+                    if error.downcast_ref::<oblivion_one::render_backend::vulkan_yuv::YuvCompletionFailure>().is_some()
+                        || error.downcast_ref::<ash::vk::Result>()==Some(&ash::vk::Result::ERROR_DEVICE_LOST)
+                        || matches!(error.downcast_ref::<egl::Error>(),Some(egl::Error::ContextLost | egl::Error::BadContext))
+                        || egl.get_current_context()!=previous || egl.get_current_display()!=Some(egl_display){
+                        return Err(error);
+                    }
+                    if let Some(bridge) = self.yuv_vulkan.as_mut() {
+                        bridge.retire_surface(gl, egl, egl_display, surface.surface_id)?;
+                    }
+                    if self
+                        .dmabuf
+                        .failed_surface_generations
+                        .insert(surface.surface_id, surface.generation)
+                        != Some(surface.generation)
+                    {
+                        eprintln!(
+                            "Typhon YUV surface {} generation {} unavailable: {error}",
+                            surface.surface_id, surface.generation
+                        );
+                    }
+                }
             }
             return Ok(());
         }
