@@ -321,9 +321,11 @@ impl KmsCommitJob {
             | (FramePresentationReservation::Variable(_), KmsPresentationTiming::Variable { .. }) => {
                 Ok(())
             }
-            (FramePresentationReservation::DeferredO1(_), _) => {
-                Err(KmsCommitPayloadError::DeferredO1Reservation)
-            }
+            (
+                FramePresentationReservation::DeferredO1(_)
+                | FramePresentationReservation::DeferredVrr(_),
+                _,
+            ) => Err(KmsCommitPayloadError::DeferredO1Reservation),
             _ => Err(KmsCommitPayloadError::PresentationTimingMismatch),
         }
     }

@@ -8,8 +8,8 @@ use oblivion_one::compositor::{
 };
 use oblivion_one::core::OutputId;
 use oblivion_one::native::buffering::{PresentationOpportunity, PresentationOpportunityId};
-use oblivion_one::native::kms::{AtomicCursorVisualState, AtomicPlaneGeometry};
 use oblivion_one::native::kms::PageFlipToken;
+use oblivion_one::native::kms::{AtomicCursorVisualState, AtomicPlaneGeometry};
 use oblivion_one::native::presentation_deadline::{
     MonotonicTimestampNs, PresentationTarget, PresentationTargetReason, PrimaryRefreshClaim,
     TargetSelectionEvidence,
@@ -114,6 +114,7 @@ pub(crate) enum OutputTransactionBuildError {
     DirectSurfaceForCompositedContent,
     DirectSurfaceForPlaneDelta,
     VrrCannotUseDeferredO1,
+    InvalidDeferredVrrIdentity,
     VariableRequiresAdaptiveSync,
     PresentationFeedbackBatchForCompatibilityImmediate,
     /// Two overlay assignments name the same hardware plane.
@@ -245,6 +246,7 @@ pub(crate) enum FramePresentationReservation {
     Fixed(PresentationTarget),
     Variable(VariablePresentationReservation),
     DeferredO1(O1PrepareIntent),
+    DeferredVrr(oblivion_one::native::vrr_window::VrrOverlapIntent),
 }
 
 impl FramePresentationReservation {
@@ -253,6 +255,7 @@ impl FramePresentationReservation {
             Self::Fixed(target) => Some(target.reason),
             Self::Variable(reservation) => Some(reservation.reason()),
             Self::DeferredO1(intent) => intent.reason(),
+            Self::DeferredVrr(_) => None,
         }
     }
 
@@ -260,21 +263,21 @@ impl FramePresentationReservation {
         match self {
             Self::Fixed(target) => Some(target.physical_opportunity()),
             Self::Variable(reservation) => Some(reservation.opportunity()),
-            Self::DeferredO1(_) => None,
+            Self::DeferredO1(_) | Self::DeferredVrr(_) => None,
         }
     }
 
     pub(crate) const fn fixed_target(self) -> Option<PresentationTarget> {
         match self {
             Self::Fixed(target) => Some(target),
-            Self::Variable(_) | Self::DeferredO1(_) => None,
+            Self::Variable(_) | Self::DeferredO1(_) | Self::DeferredVrr(_) => None,
         }
     }
 
     pub(crate) const fn variable(self) -> Option<VariablePresentationReservation> {
         match self {
             Self::Variable(reservation) => Some(reservation),
-            Self::Fixed(_) | Self::DeferredO1(_) => None,
+            Self::Fixed(_) | Self::DeferredO1(_) | Self::DeferredVrr(_) => None,
         }
     }
 
@@ -282,7 +285,7 @@ impl FramePresentationReservation {
         match self {
             Self::Fixed(target) => Some(target.physical_opportunity()),
             Self::Variable(reservation) => Some(reservation.opportunity()),
-            Self::DeferredO1(_) => None,
+            Self::DeferredO1(_) | Self::DeferredVrr(_) => None,
         }
     }
 
@@ -291,6 +294,10 @@ impl FramePresentationReservation {
             Some(opportunity) => Some(opportunity.id()),
             None => None,
         }
+    }
+
+    pub(crate) const fn is_unbound(self) -> bool {
+        matches!(self, Self::DeferredO1(_) | Self::DeferredVrr(_))
     }
 
     pub(crate) const fn is_deferred_o1(self) -> bool {
@@ -689,6 +696,60 @@ impl OutputTransaction {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn composited_deferred_vrr(
+        output_id: OutputId,
+        id: OutputTransactionId,
+        output_generation: u64,
+        created_at: MonotonicTimestampNs,
+        intent: oblivion_one::native::vrr_window::VrrOverlapIntent,
+        content_type: DrmContentType,
+        frame_id: u64,
+        render_generation: u64,
+        pool_generation: u64,
+        slot: OutputSlotId,
+        framebuffer_id: u32,
+        cursor: Option<CursorPlaneAssignment>,
+        frame_batch_id: CompositorFrameBatchId,
+        equivalent_direct_key: Option<DirectScanoutCandidateKey>,
+    ) -> Result<Self, OutputTransactionBuildError> {
+        let predecessor = intent.predecessor();
+        if predecessor.output != output_id
+            || predecessor.output_generation != output_generation
+            || predecessor.opportunity.clock_generation() != pool_generation
+        {
+            return Err(OutputTransactionBuildError::InvalidDeferredVrrIdentity);
+        }
+        let transaction = Self::build(
+            output_id,
+            id,
+            output_generation,
+            created_at,
+            FramePresentationReservation::DeferredVrr(intent),
+            NativeOutputPacingMode::ReactiveDouble,
+            OutputTransactionContent::Composited {
+                frame_id,
+                render_generation,
+                pool_generation,
+                equivalent_direct_key,
+            },
+            OutputPlanePlan::new(
+                PrimaryPlaneAssignment::CompositorFramebuffer {
+                    slot,
+                    framebuffer_id,
+                },
+                cursor.unwrap_or(CursorPlaneAssignment::Unchanged),
+                Vec::new(),
+            )?,
+            OutputSynchronizationPlan::new(
+                OutputAcquirePlan::RenderFence,
+                OutputReleasePlan::OutFenceThenPageflip,
+            ),
+            OutputProtocolObligations::composited(frame_batch_id),
+        )?;
+        transaction.with_presentation_state(OutputPresentationMode::AdaptiveSync, content_type)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn direct(
         output_id: OutputId,
         id: OutputTransactionId,
@@ -1048,6 +1109,31 @@ impl OutputTransaction {
         Ok(())
     }
 
+    pub(crate) fn bind_deferred_vrr(
+        &mut self,
+        expected: oblivion_one::native::vrr_window::VrrOverlapIntent,
+        bound: VariablePresentationReservation,
+    ) -> Result<(), FramePresentationBindingError> {
+        if self.reservation != FramePresentationReservation::DeferredVrr(expected) {
+            return Err(FramePresentationBindingError::NotDeferred);
+        }
+        let predecessor = expected.predecessor();
+        if self.output_id != predecessor.output
+            || self.output_generation != predecessor.output_generation
+            || self.presentation_mode != OutputPresentationMode::AdaptiveSync
+        {
+            return Err(FramePresentationBindingError::GenerationMismatch);
+        }
+        let id = bound.opportunity().id();
+        if id.clock_generation() != predecessor.opportunity.clock_generation()
+            || predecessor.opportunity.sequence().checked_add(1) != Some(id.sequence())
+        {
+            return Err(FramePresentationBindingError::PredecessorMismatch);
+        }
+        self.reservation = FramePresentationReservation::Variable(bound);
+        Ok(())
+    }
+
     pub(crate) const fn pacing_mode(&self) -> NativeOutputPacingMode {
         self.pacing_mode
     }
@@ -1073,8 +1159,11 @@ impl OutputTransaction {
         presentation_mode: OutputPresentationMode,
         content_type: DrmContentType,
     ) -> Result<Self, OutputTransactionBuildError> {
-        if matches!(self.reservation, FramePresentationReservation::Variable(_))
-            && presentation_mode != OutputPresentationMode::AdaptiveSync
+        if matches!(
+            self.reservation,
+            FramePresentationReservation::Variable(_)
+                | FramePresentationReservation::DeferredVrr(_)
+        ) && presentation_mode != OutputPresentationMode::AdaptiveSync
         {
             return Err(OutputTransactionBuildError::VariableRequiresAdaptiveSync);
         }
@@ -1894,7 +1983,9 @@ mod tests {
         }
     }
 
-    fn composited_plan(overlays: Vec<OverlayPlaneAssignment>) -> Result<OutputPlanePlan, OutputTransactionBuildError> {
+    fn composited_plan(
+        overlays: Vec<OverlayPlaneAssignment>,
+    ) -> Result<OutputPlanePlan, OutputTransactionBuildError> {
         OutputPlanePlan::new(
             PrimaryPlaneAssignment::CompatibilityFramebuffer { framebuffer_id: 5 },
             CursorPlaneAssignment::Unchanged,
@@ -1907,7 +1998,12 @@ mod tests {
         let plan = composited_plan(vec![overlay(8, 70), overlay(12, 71)]).expect("valid overlays");
         let planes: Vec<u32> = plan.overlays().iter().map(|o| o.plane_id).collect();
         assert_eq!(planes, vec![8, 12]);
-        assert!(composited_plan(Vec::new()).expect("no overlays").overlays().is_empty());
+        assert!(
+            composited_plan(Vec::new())
+                .expect("no overlays")
+                .overlays()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1954,4 +2050,3 @@ mod tests {
         );
     }
 }
-

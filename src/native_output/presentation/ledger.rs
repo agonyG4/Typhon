@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
 use super::transaction::{
-    DirectScanoutCandidateKey, FramePresentationBindingError, OutputPresentationStateKey,
-    OutputTransaction, OutputTransactionContent, OutputTransactionId,
+    DirectScanoutCandidateKey, FramePresentationBindingError, FramePresentationReservation,
+    OutputPresentationStateKey, OutputTransaction, OutputTransactionContent, OutputTransactionId,
 };
 use oblivion_one::compositor::OutputPresentationMode;
 use oblivion_one::compositor::SurfaceDamagePresentation;
@@ -629,7 +629,7 @@ impl OutputTransactionLedger {
         id: OutputTransactionId,
         ready_at: MonotonicTimestampNs,
     ) -> Result<(), OutputTransactionError> {
-        let state = self.state(id)?;
+        let state = self.state_for_bound_transition(id)?;
         if !matches!(state, OutputTransactionState::Built) {
             return Err(self.invalid_transition(state, OutputTransactionTransitionKind::Ready));
         }
@@ -719,13 +719,42 @@ impl OutputTransactionLedger {
             ready_at: prepared.bound_ready_at,
         };
     }
+    /// Preflight the ledger half of a variable preparation handoff. The
+    /// caller must also preflight the exact swapchain owner before committing.
+    pub(crate) fn prepare_deferred_vrr_binding(
+        &mut self,
+        id: OutputTransactionId,
+        intent: oblivion_one::native::vrr_window::VrrOverlapIntent,
+        reservation: super::transaction::VariablePresentationReservation,
+    ) -> Result<PreparedDeferredO1TransactionBinding, OutputTransactionError> {
+        let state = self.state(id)?;
+        let OutputTransactionState::ReadyUnbound { ready_at } = state else {
+            return Err(self.invalid_transition(state, OutputTransactionTransitionKind::Ready));
+        };
+        let record = self
+            .active
+            .get(&id)
+            .ok_or(OutputTransactionError::UnknownTransaction)?;
+        let mut bound_descriptor = record.descriptor().clone();
+        bound_descriptor
+            .bind_deferred_vrr(intent, reservation)
+            .map_err(|_| OutputTransactionError::DeferredBindingRejected)?;
+        Ok(PreparedDeferredO1TransactionBinding {
+            transaction_id: id,
+            expected_descriptor: record.descriptor().clone(),
+            bound_descriptor,
+            expected_ready_at: ready_at,
+            bound_ready_at: ready_at,
+        })
+    }
+
     pub(crate) fn mark_queued(
         &mut self,
         id: OutputTransactionId,
         worker_generation: u64,
         queued_at: MonotonicTimestampNs,
     ) -> Result<(), OutputTransactionError> {
-        let state = self.state(id)?;
+        let state = self.state_for_bound_transition(id)?;
         let predecessor = match state {
             OutputTransactionState::Built => OutputTransactionQueuedPredecessor::Built,
             OutputTransactionState::Ready { ready_at } => {
@@ -811,7 +840,7 @@ impl OutputTransactionLedger {
         token: PageFlipToken,
         submitted_at: MonotonicTimestampNs,
     ) -> Result<(), OutputTransactionError> {
-        let state = self.state(id)?;
+        let state = self.state_for_bound_transition(id)?;
         let queued_at = match state {
             OutputTransactionState::Built | OutputTransactionState::Ready { .. } => None,
             OutputTransactionState::Queued { queued_at, .. } => Some(queued_at),
@@ -1519,6 +1548,25 @@ impl OutputTransactionLedger {
 
     pub(crate) const fn last_created(&self) -> Option<OutputTransactionId> {
         self.last_created
+    }
+
+    // Inspect the existing ledger record once; no second hash lookup on
+    // ordinary READY/QUEUED/SUBMITTED transitions.
+    fn state_for_bound_transition(
+        &self,
+        id: OutputTransactionId,
+    ) -> Result<OutputTransactionState, OutputTransactionError> {
+        let record = self
+            .active
+            .get(&id)
+            .ok_or(OutputTransactionError::UnknownTransaction)?;
+        if matches!(
+            record.descriptor().reservation(),
+            FramePresentationReservation::DeferredVrr(_)
+        ) {
+            return Err(OutputTransactionError::DeferredBindingRejected);
+        }
+        Ok(record.state)
     }
 
     fn state(

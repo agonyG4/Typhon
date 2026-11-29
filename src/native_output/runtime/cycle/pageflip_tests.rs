@@ -2932,7 +2932,7 @@ fn queue_fixture_ready_as_worker(
                 ) => panic!("worker fixture must use a variable reservation"),
                 crate::native_output::presentation::transaction::FramePresentationReservation::DeferredO1(
                     _,
-                ) => panic!("worker fixture must not use a deferred O1 reservation"),
+                ) | crate::native_output::presentation::transaction::FramePresentationReservation::DeferredVrr(_) => panic!("worker fixture must not use a deferred O1 reservation"),
             },
             crate::native_output::DrmContentType::Graphics,
             oblivion_one::native::scheduler::NativeOutputPacingMode::ReactiveDouble,

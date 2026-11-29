@@ -846,7 +846,8 @@ fn collect_cursor_sidecar_before_freeze(
                 (
                     true,
                     FramePresentationReservation::Variable(_)
-                    | FramePresentationReservation::DeferredO1(_),
+                    | FramePresentationReservation::DeferredO1(_)
+                    | FramePresentationReservation::DeferredVrr(_),
                 )
                 | (false, _) => None,
             };
@@ -1198,7 +1199,11 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         }),
                         (_, FramePresentationReservation::Fixed(target)) => target.is_binding(),
                         (_, FramePresentationReservation::Variable(_))
-                        | (_, FramePresentationReservation::DeferredO1(_)) => false,
+                        | (
+                            _,
+                            FramePresentationReservation::DeferredO1(_)
+                            | FramePresentationReservation::DeferredVrr(_),
+                        ) => false,
                     };
                     let dequeued_before_planned_wake = dequeued_at.get() <= planned_worker_wake_at;
                     let dispatch_model = dispatch_models.model_mut(service_class);
@@ -1651,7 +1656,8 @@ fn take_next_work(shared: &Arc<WorkerShared>) -> Option<WorkerWork> {
                             phase: AttachablePrimaryPhase::DequeuedWaitingPredecessor,
                         }),
                     FramePresentationReservation::Variable(_)
-                    | FramePresentationReservation::DeferredO1(_) => None,
+                    | FramePresentationReservation::DeferredO1(_)
+                    | FramePresentationReservation::DeferredVrr(_) => None,
                 }
             } else {
                 None

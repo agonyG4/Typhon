@@ -3879,7 +3879,7 @@ impl AtomicEglGbmScanout {
             o1_admission,
             ..
         } = completed_frame;
-        if matches!(reservation, FramePresentationReservation::DeferredO1(_)) {
+        if reservation.is_unbound() {
             return Err(io::Error::other(
                 "deferred O1 frame cannot reach pageflip completion before binding",
             ));

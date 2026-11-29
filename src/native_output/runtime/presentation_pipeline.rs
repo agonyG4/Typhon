@@ -314,7 +314,7 @@ fn commit_snapshot(
             | crate::native_output::presentation::transaction::FramePresentationReservation::Variable(_)) => reservation,
             crate::native_output::presentation::transaction::FramePresentationReservation::DeferredO1(
                 _,
-            ) => return Err(identity_mismatch(owner, "deferred_o1_unbound", transaction_id)),
+            ) | crate::native_output::presentation::transaction::FramePresentationReservation::DeferredVrr(_) => return Err(identity_mismatch(owner, "deferred_o1_unbound", transaction_id)),
         },
         kind,
     })
@@ -695,7 +695,8 @@ pub(super) fn build_output_pipeline_snapshot_with_presented(
                             fence_state: PreparedFenceState::SubmitWithInFence,
                         }
                     }
-                    FramePresentationReservation::DeferredO1(_) => {
+                    FramePresentationReservation::DeferredO1(_)
+                    | FramePresentationReservation::DeferredVrr(_) => {
                         validate_state(
                             record,
                             "prepared_ready_unbound",

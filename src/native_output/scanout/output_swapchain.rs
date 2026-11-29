@@ -14,7 +14,6 @@ use oblivion_one::native::adaptive_buffering::{
 };
 use oblivion_one::native::buffering::O1AdmissionObservation;
 use oblivion_one::native::kms::{FramebufferId, PageFlipToken};
-#[cfg(test)]
 use oblivion_one::native::presentation_deadline::PresentationTargetReason;
 use oblivion_one::native::presentation_deadline::{
     MonotonicTimestampNs, PresentationTarget, PrimaryRefreshClaim,
@@ -239,7 +238,8 @@ impl RenderedOutputFrame {
             FramePresentationReservation::Variable(_) => Err(io::Error::other(
                 "variable presentation is not active in the output runtime",
             )),
-            FramePresentationReservation::DeferredO1(_) => Err(io::Error::other(
+            FramePresentationReservation::DeferredO1(_)
+            | FramePresentationReservation::DeferredVrr(_) => Err(io::Error::other(
                 "deferred O1 frame must be bound before KMS submission",
             )),
         }
@@ -266,9 +266,11 @@ impl RenderedOutputFrame {
                 | FramePresentationReservation::DeferredO1(_),
                 KmsPresentationTiming::Fixed(_),
             ) => Ok(()),
-            (FramePresentationReservation::Variable(_), KmsPresentationTiming::Variable { .. }) => {
-                Ok(())
-            }
+            (
+                FramePresentationReservation::Variable(_)
+                | FramePresentationReservation::DeferredVrr(_),
+                KmsPresentationTiming::Variable { .. },
+            ) => Ok(()),
             _ => Err(io::Error::other(
                 "output frame reservation and KMS timing use different presentation domains",
             )),
@@ -453,7 +455,8 @@ impl OutputFrameIdentitySnapshot {
             FramePresentationReservation::Variable(_) => Err(io::Error::other(
                 "variable presentation is not active in the output runtime",
             )),
-            FramePresentationReservation::DeferredO1(_) => Err(io::Error::other(
+            FramePresentationReservation::DeferredO1(_)
+            | FramePresentationReservation::DeferredVrr(_) => Err(io::Error::other(
                 "deferred O1 frame must be bound before fixed target use",
             )),
         }
@@ -704,6 +707,30 @@ impl AtomicOutputSwapchain {
         future_primary_limit: u8,
         reservation: FramePresentationReservation,
     ) -> io::Result<OutputSlotId> {
+        if let FramePresentationReservation::DeferredVrr(intent) = reservation {
+            let expected = intent.predecessor();
+            let pending_matches = self.pending_identity().is_some_and(|pending| {
+                pending.frame.output_id == expected.output
+                    && pending.frame.pool_generation == self.pool_generation
+                    && pending.frame.transaction_id.get() == expected.transaction.get()
+                    && pending.token == expected.token
+                    && pending
+                        .frame
+                        .reservation
+                        .variable()
+                        .is_some_and(|v| v.opportunity().id() == expected.opportunity)
+            });
+            if future_primary_limit != 2
+                || self.slot_capacity() != 3
+                || self.worker_queued.is_some()
+                || !pending_matches
+                || expected.output_generation != self.pool_generation
+            {
+                return Err(io::Error::other(
+                    "VRR preparation does not own an exact submitted predecessor",
+                ));
+            }
+        }
         let slot = self.acquire_render_slot_for_limit(future_primary_limit)?;
         self.rendering_reservation = Some(reservation);
         Ok(slot)
@@ -902,6 +929,15 @@ impl AtomicOutputSwapchain {
         {
             return Err(io::Error::other(
                 "rendered output frame changed its prepared presentation reservation",
+            ));
+        }
+        if matches!(
+            frame.reservation,
+            FramePresentationReservation::DeferredVrr(_)
+        ) && self.rendering_reservation != Some(frame.reservation)
+        {
+            return Err(io::Error::other(
+                "deferred VRR frame has no matching render admission",
             ));
         }
         frame.validate_presentation_domain()?;
@@ -1327,8 +1363,7 @@ impl AtomicOutputSwapchain {
                 "submitted output frame does not match available pending ownership",
             ));
         }
-        frame.validate_presentation_domain()?;
-        self.validate_later_primary_reservation(frame.reservation)?;
+        self.validate_ready_frame_for_submission(&frame)?;
         self.pending = Some(SubmittedOutputFrame {
             frame,
             token,
@@ -1802,7 +1837,8 @@ impl AtomicOutputSwapchain {
                 }
                 FramePresentationReservation::Fixed(_)
                 | FramePresentationReservation::Variable(_)
-                | FramePresentationReservation::DeferredO1(_) => {}
+                | FramePresentationReservation::DeferredO1(_)
+                | FramePresentationReservation::DeferredVrr(_) => {}
             }
         }
         if let Some(ready) = &self.ready {
@@ -1826,7 +1862,8 @@ impl AtomicOutputSwapchain {
                 }
                 FramePresentationReservation::Fixed(_)
                 | FramePresentationReservation::Variable(_)
-                | FramePresentationReservation::DeferredO1(_) => {}
+                | FramePresentationReservation::DeferredO1(_)
+                | FramePresentationReservation::DeferredVrr(_) => {}
             }
         }
         PhysicalPrimaryClaimRevalidation::Valid
@@ -2242,6 +2279,89 @@ impl AtomicOutputSwapchain {
         Ok(())
     }
 
+    /// Commit both physical and protocol ownership only after the exact
+    /// completed predecessor and the authoritative clock agree. No KMS work
+    /// is submitted here; the ordinary READY path retains that responsibility.
+    pub(crate) fn bind_ready_deferred_vrr(
+        &mut self,
+        ledger: &mut crate::native_output::presentation::ledger::OutputTransactionLedger,
+        output_generation: u64,
+        clock: &oblivion_one::native::presentation_deadline::PresentationDeadlinePlanner,
+        now: MonotonicTimestampNs,
+        adaptive_sync_still_confirmed: bool,
+    ) -> io::Result<bool> {
+        let Some(ready) = self.ready.as_ref() else {
+            return Ok(false);
+        };
+        let FramePresentationReservation::DeferredVrr(intent) = ready.reservation else {
+            return Ok(false);
+        };
+        if self.pending.is_some() || self.worker_queued.is_some() {
+            return Ok(false);
+        }
+        let expected = intent.predecessor();
+        if !adaptive_sync_still_confirmed
+            || expected.output_generation != output_generation
+            || self.pool_generation != output_generation
+            || expected.output != self.output_id
+        {
+            return Err(io::Error::other("deferred VRR presentation state changed"));
+        }
+        let (anchor, claim) = self
+            .last_presented_primary_anchor
+            .ok_or_else(|| io::Error::other("deferred VRR predecessor completion missing"))?;
+        if anchor.transaction_id.get() != expected.transaction.get()
+            || anchor.token != expected.token
+            || anchor.pool_generation != self.pool_generation
+            || claim.opportunity_id() != expected.opportunity
+        {
+            return Err(io::Error::other(
+                "deferred VRR predecessor identity changed",
+            ));
+        }
+        let opportunity = intent
+            .bind_after_pageflip(
+                expected,
+                claim.presentation_time,
+                ready.rendered_at,
+                now,
+                clock,
+            )
+            .map_err(|error| io::Error::other(format!("deferred VRR bind rejected: {error:?}")))?;
+        let reservation = crate::native_output::presentation::transaction::VariablePresentationReservation::try_new(
+            opportunity, PresentationTargetReason::ReactiveDouble,
+        ).ok_or_else(|| io::Error::other("deferred VRR binding has no variable window"))?;
+        self.validate_later_primary_reservation(FramePresentationReservation::Variable(
+            reservation,
+        ))?;
+        let id = ready.transaction_id;
+        let record = ledger
+            .transaction(id)
+            .ok_or_else(|| io::Error::other("deferred VRR ledger owner missing"))?;
+        let descriptor = record.descriptor();
+        if descriptor.output_id() != ready.output_id
+            || descriptor.obligations().frame_batch_id() != Some(ready.protocol_batch_id)
+            || descriptor.planes().primary() != (crate::native_output::presentation::transaction::PrimaryPlaneAssignment::CompositorFramebuffer { slot: ready.slot, framebuffer_id: ready.framebuffer_id.get() })
+            || descriptor.reservation() != ready.reservation
+            || !matches!(descriptor.content(), crate::native_output::presentation::transaction::OutputTransactionContent::Composited {frame_id,render_generation,pool_generation,..}
+                if frame_id == ready.id && render_generation == ready.render_generation && pool_generation == ready.pool_generation)
+        {
+            return Err(io::Error::other("deferred VRR ledger owner mismatch"));
+        }
+        let prepared = ledger
+            .prepare_deferred_vrr_binding(id, intent, reservation)
+            .map_err(io::Error::other)?;
+        // Both owners preflighted; no fallible operation after this point.
+        ledger.commit_prepared_deferred_o1_binding(prepared);
+        let ready = self
+            .ready
+            .as_mut()
+            .expect("preflighted VRR owner remains READY");
+        ready.reservation = FramePresentationReservation::Variable(reservation);
+        ready.presentation_timing = KmsPresentationTiming::variable(now.get());
+        Ok(true)
+    }
+
     pub(crate) fn prepare_deferred_o1_binding_commit(
         &self,
         expected_identity: OutputFrameIdentitySnapshot,
@@ -2474,13 +2594,21 @@ impl AtomicOutputSwapchain {
                 return Err(OutputSwapchainInvariantError::RenderingReservationWithoutSlot);
             }
             (Some(_), Some(reservation)) => {
-                if let Some(id) = reservation.physical_opportunity_id()
-                    && id.clock_generation() != self.pool_generation
+                let generation = match reservation {
+                    FramePresentationReservation::DeferredVrr(intent) => {
+                        Some(intent.predecessor().opportunity.clock_generation())
+                    }
+                    _ => reservation
+                        .physical_opportunity_id()
+                        .map(|id| id.clock_generation()),
+                };
+                if let Some(actual_generation) = generation
+                    && actual_generation != self.pool_generation
                 {
                     return Err(
                         OutputSwapchainInvariantError::RenderingReservationGenerationMismatch {
                             expected_pool_generation: self.pool_generation,
-                            actual_generation: id.clock_generation(),
+                            actual_generation,
                         },
                     );
                 }
@@ -2567,6 +2695,19 @@ impl AtomicOutputSwapchain {
                     }
                 }
                 FramePresentationReservation::DeferredO1(_) => {}
+                FramePresentationReservation::DeferredVrr(intent) => {
+                    let actual_generation = intent.predecessor().opportunity.clock_generation();
+                    if actual_generation != self.pool_generation {
+                        return Err(
+                            OutputSwapchainInvariantError::VariableOpportunityGenerationMismatch {
+                                role,
+                                identity,
+                                expected_pool_generation: self.pool_generation,
+                                actual_generation,
+                            },
+                        );
+                    }
+                }
             }
         }
         for (index, maybe_suspended) in self.suspended.iter().enumerate() {
@@ -2777,7 +2918,7 @@ impl AtomicOutputSwapchain {
 
     fn validate_ready_frame_for_submission(&self, frame: &RenderedOutputFrame) -> io::Result<()> {
         frame.validate_presentation_domain()?;
-        if frame.is_deferred_o1() {
+        if frame.reservation.is_unbound() {
             return Err(io::Error::other(
                 "deferred O1 frame cannot be submitted before physical opportunity binding",
             ));
@@ -2837,7 +2978,7 @@ impl AtomicOutputSwapchain {
                 continue;
             };
             let reservation = frame.reservation;
-            if reservation.is_deferred_o1() {
+            if reservation.is_unbound() {
                 continue;
             }
             let identity = OutputFrameIdentitySnapshot::from(frame);
@@ -2949,7 +3090,8 @@ fn validate_claim_before_reservation(
                 ))
             }
         }
-        FramePresentationReservation::DeferredO1(_) => Ok(()),
+        FramePresentationReservation::DeferredO1(_)
+        | FramePresentationReservation::DeferredVrr(_) => Ok(()),
     }
 }
 
@@ -3163,6 +3305,226 @@ mod tests {
         frame.output_id = second;
 
         assert!(swapchain.finish_render_owned(frame).is_err());
+    }
+
+    #[test]
+    fn deferred_vrr_binding_preserves_exact_ready_owner_and_blocks_early_kms() {
+        use crate::native_output::presentation::ledger::{
+            OutputTransactionLedger, OutputTransactionStateKind,
+        };
+        use crate::native_output::presentation::transaction::{
+            OutputTransaction, VariablePresentationReservation,
+        };
+        use oblivion_one::native::buffering::PresentationOpportunity;
+        use oblivion_one::native::presentation_deadline::PresentationDeadlinePlanner;
+        use oblivion_one::native::vrr_window::{
+            VrrOverlapAdmission, VrrOverlapIntent, VrrOverlapPredecessor, VrrWindowPlanInput,
+            VrrWindowPlanner,
+        };
+        use std::time::Duration;
+        let interval = Duration::from_nanos(6_060_606);
+        let mut clock = PresentationDeadlinePlanner::new(interval);
+        clock.note_presented(now(1_000_000_000));
+        let slots = OutputSlotSet::new([
+            OutputSlotId::new(0).unwrap(),
+            OutputSlotId::new(1).unwrap(),
+            OutputSlotId::new(2).unwrap(),
+        ])
+        .unwrap();
+        let mut swap =
+            AtomicOutputSwapchain::from_presented_slots(slots, OutputSlotId::new(0).unwrap(), 1)
+                .unwrap();
+        let opportunity = PresentationOpportunity::new(
+            clock.next_variable_opportunity_id().unwrap(),
+            VrrWindowPlanner::plan(VrrWindowPlanInput {
+                anchor: now(1_000_000_000),
+                now: now(1_001_000_000),
+                not_before: None,
+                shortest_interval: interval,
+                longest_interval: None,
+            })
+            .unwrap(),
+        );
+        let reservation = FramePresentationReservation::Variable(
+            VariablePresentationReservation::try_new(
+                opportunity,
+                PresentationTargetReason::ReactiveDouble,
+            )
+            .unwrap(),
+        );
+        let slot = swap
+            .acquire_render_slot_for_reservation(1, reservation)
+            .unwrap();
+        let mut a = test_frame(
+            &swap,
+            slot,
+            test_target(1, 1, PresentationTargetReason::Normal),
+        );
+        a.reservation = reservation;
+        a.presentation_timing = KmsPresentationTiming::variable(1);
+        swap.finish_render_owned(a).unwrap();
+        let token = PageFlipToken::new(30).unwrap();
+        swap.submit_ready(token, None).unwrap();
+        let pending = swap.pending_identity().unwrap();
+        let predecessor = VrrOverlapPredecessor {
+            output: pending.frame.output_id,
+            output_generation: 1,
+            transaction: NonZeroU64::new(pending.frame.transaction_id.get()).unwrap(),
+            token,
+            opportunity: opportunity.id(),
+        };
+        let admission = VrrOverlapAdmission {
+            confirmed_adaptive_sync: true,
+            predecessor_is_variable_composited: true,
+            worker_transport_healthy: true,
+            triple_slots_available: true,
+            new_owner_content: true,
+            no_prepared_primary: true,
+            no_queued_commit: true,
+            no_interactive_or_timed_work: true,
+            stable_owner_interval: Some(interval),
+        };
+        let intent =
+            VrrOverlapIntent::prepare(predecessor, now(1_003_000_000), interval, None, admission)
+                .unwrap();
+        let deferred = FramePresentationReservation::DeferredVrr(intent);
+        let wrong = VrrOverlapIntent::prepare(
+            VrrOverlapPredecessor {
+                token: PageFlipToken::new(99).unwrap(),
+                ..predecessor
+            },
+            now(1_003_000_000),
+            interval,
+            None,
+            admission,
+        )
+        .unwrap();
+        assert!(
+            swap.acquire_render_slot_for_reservation(
+                2,
+                FramePresentationReservation::DeferredVrr(wrong)
+            )
+            .is_err()
+        );
+        assert!(
+            swap.acquire_render_slot_for_reservation(1, deferred)
+                .is_err()
+        );
+        let slot = swap
+            .acquire_render_slot_for_reservation(2, deferred)
+            .unwrap();
+        let mut b = test_frame(
+            &swap,
+            slot,
+            test_target(2, 2, PresentationTargetReason::Normal),
+        );
+        b.reservation = deferred;
+        b.presentation_timing = KmsPresentationTiming::variable(1_004_000_000);
+        b.rendered_at = now(1_004_000_000);
+        swap.finish_render_owned(b).unwrap();
+        let before = swap.ready_identity().unwrap();
+        let mut ledger = OutputTransactionLedger::new_for_output(before.output_id);
+        let transaction = OutputTransaction::composited_deferred_vrr(
+            before.output_id,
+            before.transaction_id,
+            1,
+            now(1_003_000_000),
+            intent,
+            oblivion_one::compositor::DrmContentType::Graphics,
+            before.frame_id,
+            before.render_generation,
+            before.pool_generation,
+            before.slot,
+            before.framebuffer_id.get(),
+            None,
+            before.protocol_batch_id,
+            None,
+        )
+        .unwrap();
+        ledger.insert(transaction).unwrap();
+        assert!(
+            ledger
+                .mark_ready(before.transaction_id, now(1_004_000_000))
+                .is_err()
+        );
+        assert!(
+            ledger
+                .mark_queued(before.transaction_id, 1, now(1_004_000_000))
+                .is_err()
+        );
+        assert!(
+            ledger
+                .mark_submitted(
+                    before.transaction_id,
+                    PageFlipToken::new(31).unwrap(),
+                    now(1_004_000_000)
+                )
+                .is_err()
+        );
+        ledger
+            .mark_ready_unbound(before.transaction_id, now(1_004_000_000))
+            .unwrap();
+        assert!(
+            swap.take_ready_for_worker(PageFlipToken::new(31).unwrap(), now(1_004_000_000))
+                .is_err()
+        );
+        assert!(
+            !swap
+                .bind_ready_deferred_vrr(&mut ledger, 1, &clock, now(1_004_000_000), true)
+                .unwrap()
+        );
+        let actual = now(1_007_000_000);
+        let physical = clock.prepare_variable_presented(actual).unwrap();
+        let claim = physical.claim();
+        complete_physical_predecessor(&mut swap, token, claim);
+        clock.commit_presented(physical);
+        assert!(
+            swap.bind_ready_deferred_vrr(&mut ledger, 1, &clock, actual, false)
+                .is_err()
+        );
+        assert_eq!(swap.ready_identity(), Some(before));
+        assert_eq!(
+            ledger
+                .transaction(before.transaction_id)
+                .unwrap()
+                .state()
+                .kind(),
+            OutputTransactionStateKind::ReadyUnbound
+        );
+        assert!(
+            swap.bind_ready_deferred_vrr(&mut ledger, 1, &clock, actual, true)
+                .unwrap()
+        );
+        let after = swap.ready_identity().unwrap();
+        assert_eq!(after.transaction_id, before.transaction_id);
+        assert_eq!(after.slot, before.slot);
+        assert_eq!(after.protocol_batch_id, before.protocol_batch_id);
+        assert_eq!(
+            after.reservation.physical_opportunity_id(),
+            clock.next_variable_opportunity_id()
+        );
+        assert_eq!(
+            ledger
+                .transaction(after.transaction_id)
+                .unwrap()
+                .descriptor()
+                .reservation(),
+            after.reservation
+        );
+        assert_eq!(
+            ledger
+                .transaction(after.transaction_id)
+                .unwrap()
+                .state()
+                .kind(),
+            OutputTransactionStateKind::Ready
+        );
+        assert_eq!(swap.ready_submit_window(), None);
+        swap.validate_invariants().unwrap();
+        assert!(
+            swap.take_ready_for_worker(PageFlipToken::new(31).unwrap(), actual)
+                .is_ok()
+        );
     }
 
     #[test]

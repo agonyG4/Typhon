@@ -206,6 +206,7 @@ impl AtomicEglGbmScanout {
         if matches!(
             ready_identity.reservation,
             FramePresentationReservation::DeferredO1(_)
+                | FramePresentationReservation::DeferredVrr(_)
         ) {
             return Err(io::Error::other("unbound output frame cannot be submitted"));
         }
@@ -221,7 +222,11 @@ impl AtomicEglGbmScanout {
             ) | (
                 FramePresentationReservation::Fixed(_),
                 KmsPresentationTiming::Variable { .. }
-            ) | (FramePresentationReservation::DeferredO1(_), _)
+            ) | (
+                FramePresentationReservation::DeferredO1(_)
+                    | FramePresentationReservation::DeferredVrr(_),
+                _
+            )
         ) {
             return Err(io::Error::other(
                 "ready frame reservation and KMS timing disagree",

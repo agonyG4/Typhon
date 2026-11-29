@@ -142,12 +142,19 @@ and the authoritative presentation clock identifies its next opportunity.
 It uses the actual pageflip timestamp as the VRR anchor, never a prediction
 or fixed-grid successor. An intervening opportunity invalidates the intent.
 
-This is a planner contract only: the runtime is **not** enabled to admit
-these renders yet. Integration must add exact prepared-slot and transaction
-ledger ownership, revalidate mode/policy/epoch and timing at handoff, make
-binding atomic with ready ownership, preserve callback/fence/release debt on
-cancellation, and keep the KMS primary lane at depth one. Do not increase
-runtime primary credit or use fixed O1 scheduling to bypass these checks.
+The native swapchain and transaction ledger now support `DeferredVrr`
+preparation and exact predecessor binding. The swapchain checks the submitted
+variable predecessor and the third slot; the ledger cannot mark an unbound
+VRR frame READY, QUEUED or SUBMITTED. Binding preflights both physical and
+protocol ownership before changing either, retaining the framebuffer, fence,
+frame batch and transaction identity. The worker and synchronous submission
+paths reject unbound reservations.
+
+The runtime is **not** enabled to admit these renders yet. Scheduler admission,
+pacing metadata rebase, pageflip/render-completion call sites, current
+policy/validation rechecks and cancellation/feedback/fence settlement must
+be wired before activation. Do not increase runtime primary credit or use
+fixed O1 scheduling to bypass these checks.
 
 Before enabling by default, run A/B captures at 60, 120, 150, 155, 160 and
 165 fps with stable and varying cadence, policy changes, cursor motion,

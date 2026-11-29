@@ -426,7 +426,9 @@ impl PresentationPipelineView for OutputPipelineSnapshot {
                 ..
             } => SchedulerPreparedPrimary::ReadyVariable,
             PreparedCompositedState::Ready {
-                reservation: FramePresentationReservation::DeferredO1(_),
+                reservation:
+                    FramePresentationReservation::DeferredO1(_)
+                    | FramePresentationReservation::DeferredVrr(_),
                 ..
             } => SchedulerPreparedPrimary::ReadyUnbound,
             PreparedCompositedState::ReadyUnbound { .. } => SchedulerPreparedPrimary::ReadyUnbound,

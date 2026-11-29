@@ -455,7 +455,7 @@ fn prepare_physical_presentation_for_reservation(
         }
         crate::native_output::presentation::transaction::FramePresentationReservation::DeferredO1(
             _,
-        ) => Err(io::Error::other(
+        ) | crate::native_output::presentation::transaction::FramePresentationReservation::DeferredVrr(_) => Err(io::Error::other(
             "deferred O1 reservation reached a physical pageflip",
         )),
     }
@@ -3312,7 +3312,7 @@ impl NativeRuntime {
                         )
                         | crate::native_output::presentation::transaction::FramePresentationReservation::DeferredO1(
                             _,
-                        ) => None,
+                        ) | crate::native_output::presentation::transaction::FramePresentationReservation::DeferredVrr(_) => None,
                     };
                     if let Some(violation) = variable_physical_violation {
                         let required_lower_bound_ns =

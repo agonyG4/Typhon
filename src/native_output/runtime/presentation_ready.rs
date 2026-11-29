@@ -82,7 +82,7 @@ pub(super) fn pull_ready_frame_into_reachable_opportunity_on_swapchain(
         )
         | crate::native_output::presentation::transaction::FramePresentationReservation::DeferredO1(
             _,
-        ) => return Ok(ReadyPullInResult::RejectedIdentity),
+        ) | crate::native_output::presentation::transaction::FramePresentationReservation::DeferredVrr(_) => return Ok(ReadyPullInResult::RejectedIdentity),
     };
     if !current_target.is_binding() {
         return Ok(ReadyPullInResult::RejectedIdentity);
@@ -261,7 +261,7 @@ pub(super) fn submit_ready_frame(
                 crate::native_output::presentation::transaction::FramePresentationReservation::Variable(
                     _,
                 ) => Some((identity.protocol_batch_id, None)),
-                crate::native_output::presentation::transaction::FramePresentationReservation::DeferredO1(_) => None,
+                crate::native_output::presentation::transaction::FramePresentationReservation::DeferredO1(_) | crate::native_output::presentation::transaction::FramePresentationReservation::DeferredVrr(_) => None,
             }
         })
     } else {

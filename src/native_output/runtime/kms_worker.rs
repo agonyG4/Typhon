@@ -294,7 +294,11 @@ pub(super) fn queue_explicit_composited_frame(
     match (reservation, presentation_timing) {
         (FramePresentationReservation::Fixed(_), KmsPresentationTiming::Fixed(_))
         | (FramePresentationReservation::Variable(_), KmsPresentationTiming::Variable { .. }) => {}
-        (FramePresentationReservation::DeferredO1(_), _) => {
+        (
+            FramePresentationReservation::DeferredO1(_)
+            | FramePresentationReservation::DeferredVrr(_),
+            _,
+        ) => {
             return Err(io::Error::other(
                 "deferred O1 transaction must be bound before KMS submission",
             )
