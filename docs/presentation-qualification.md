@@ -122,7 +122,7 @@ Steam UI/popups/fullscreen launch, Firefox, Kitty move/resize, and one
 additional Vulkan game. Unit tests and `--dry-run` output are not real hardware
 qualification.
 
-## Near-ceiling VRR preparation overlap (pre-integration)
+## Near-ceiling VRR preparation overlap (experimental)
 
 The traced 165 fps workload spent up to 5.756 ms (p95) between
 surface publication and render start, while the 120 fps workload spent
@@ -150,11 +150,18 @@ protocol ownership before changing either, retaining the framebuffer, fence,
 frame batch and transaction identity. The worker and synchronous submission
 paths reject unbound reservations.
 
-The runtime is **not** enabled to admit these renders yet. Scheduler admission,
-pacing metadata rebase, pageflip/render-completion call sites, current
-policy/validation rechecks and cancellation/feedback/fence settlement must
-be wired before activation. Do not increase runtime primary credit or use
-fixed O1 scheduling to bypass these checks.
+The experimental runtime path is opt-in with
+`OBLIVION_ONE_VRR_RENDER_AHEAD=on` and requires `OBLIVION_ONE_RENDER_WORKER=off`
+(synchronous render; KMS worker still enabled). It is disabled by default.
+A new owner commit with stable near-ceiling cadence can obtain preparation
+capacity of two, while ordinary adaptive buffering credit remains one.
+The scheduler never allows a second queued primary for the variable owner.
+The pageflip path rechecks confirmed mode, policy, exact qualification and
+commit timing before atomically binding swapchain, ledger and pacing metadata.
+An invalid successor is abandoned through the existing safe READY retirement
+and fence recovery path. Collect `native.vrr_render_ahead` events (prepared,
+bound, abandoned) when perf logging is enabled. Do not enable by default
+until real hardware qualification, including cancellation and cursor cases.
 
 Before enabling by default, run A/B captures at 60, 120, 150, 155, 160 and
 165 fps with stable and varying cadence, policy changes, cursor motion,

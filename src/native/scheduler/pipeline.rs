@@ -8,6 +8,9 @@ pub struct ExplicitAtomicSchedulerContext {
     pub predicted_total_cost: Duration,
     pub presentation_target: Option<PresentationTarget>,
     pub render_ahead_allowed: bool,
+    /// Caller has preflighted a DeferredVrr intent and a third physical slot.
+    /// This grants preparation only, never worker/KMS pre-admission.
+    pub vrr_overlap_allowed: bool,
     pub worker_queue_available: bool,
 }
 
@@ -171,6 +174,18 @@ impl NativeFrameScheduler {
             }
             if pipeline.free_compositor_slots() == 0 {
                 return SchedulerDecision::WaitForBuffer;
+            }
+            if context.vrr_overlap_allowed
+                && !context.render_ahead_allowed
+                && context.presentation_target.is_none()
+                && !pipeline.worker_commit_occupied()
+                && pipeline.future_primary_limit() == 2
+                && pipeline.future_primary_depth() == 1
+                && !pipeline.direct_active()
+            {
+                // The pending variable owner supplies no fixed successor.
+                // Render now; the unbound successor must wait for completion.
+                return SchedulerDecision::RenderAhead;
             }
             if !context.render_ahead_allowed {
                 return SchedulerDecision::WaitForBuffer;
@@ -464,8 +479,122 @@ mod tests {
             predicted_total_cost: Duration::from_millis(2),
             presentation_target,
             render_ahead_allowed: true,
+            vrr_overlap_allowed: false,
             worker_queue_available: true,
         }
+    }
+
+    #[test]
+    fn vrr_overlap_admits_preparation_without_a_fixed_target_or_o1_credit() {
+        let mut scheduler = NativeFrameScheduler::new(165, 0);
+        scheduler.queue_visual_work();
+        let pipeline = TestPipeline {
+            kernel_commit_occupied: true,
+            kernel_primary_submitted: true,
+            future_primary_depth: 1,
+            triple_capable: false,
+            ..TestPipeline::default()
+        };
+        let mut ctx = context(5_000_000, None);
+        ctx.render_ahead_allowed = false;
+        assert_eq!(
+            scheduler.decision_with_pipeline(ctx, &pipeline),
+            SchedulerDecision::WaitForBuffer
+        );
+        ctx.vrr_overlap_allowed = true;
+        let decision = scheduler.decision_with_pipeline_diagnostics(ctx, &pipeline);
+        assert_eq!(decision.action, SchedulerDecision::RenderAhead);
+        assert_eq!(decision.wake_deadline, None);
+
+        for invalid in [
+            TestPipeline {
+                free_compositor_slots: 0,
+                ..pipeline
+            },
+            TestPipeline {
+                direct_active: true,
+                ..pipeline
+            },
+            TestPipeline {
+                worker_commit_occupied: true,
+                ..pipeline
+            },
+            TestPipeline {
+                worker_commit_occupied: true,
+                worker_primary_queued: true,
+                ..pipeline
+            },
+            TestPipeline {
+                future_primary_limit: 1,
+                ..pipeline
+            },
+            TestPipeline {
+                future_primary_depth: 2,
+                ..pipeline
+            },
+            TestPipeline {
+                prepared: SchedulerPreparedPrimary::Rendering,
+                ..pipeline
+            },
+            TestPipeline {
+                prepared: SchedulerPreparedPrimary::ReadyUnbound,
+                ..pipeline
+            },
+            TestPipeline {
+                prepared: SchedulerPreparedPrimary::ReadyVariable,
+                ..pipeline
+            },
+        ] {
+            assert_ne!(
+                scheduler.decision_with_pipeline(ctx, &invalid),
+                SchedulerDecision::RenderAhead
+            );
+            assert_ne!(
+                scheduler.decision_with_pipeline(ctx, &invalid),
+                SchedulerDecision::SubmitReady
+            );
+        }
+        ctx.presentation_target = Some(target(1, 10_000_000));
+        assert_ne!(
+            scheduler.decision_with_pipeline(ctx, &pipeline),
+            SchedulerDecision::RenderAhead
+        );
+    }
+
+    #[test]
+    fn vrr_overlap_unbound_frame_waits_for_binding_even_after_lane_drains() {
+        let mut scheduler = NativeFrameScheduler::new(165, 0);
+        scheduler.queue_visual_work();
+        let mut ctx = context(10_000_000, None);
+        ctx.render_ahead_allowed = false;
+        ctx.vrr_overlap_allowed = true;
+        let pipeline = TestPipeline {
+            prepared: SchedulerPreparedPrimary::ReadyUnbound,
+            future_primary_depth: 1,
+            ..TestPipeline::default()
+        };
+        assert_eq!(
+            scheduler.decision_with_pipeline(ctx, &pipeline),
+            SchedulerDecision::WaitForPageFlip
+        );
+        let bound = TestPipeline {
+            prepared: SchedulerPreparedPrimary::ReadyVariable,
+            ..pipeline
+        };
+        assert_eq!(
+            scheduler.decision_with_pipeline(ctx, &bound),
+            SchedulerDecision::SubmitReady
+        );
+        let pending = TestPipeline {
+            kernel_commit_occupied: true,
+            kernel_primary_submitted: true,
+            future_primary_depth: 2,
+            ..bound
+        };
+        assert_eq!(
+            scheduler.decision_with_pipeline(ctx, &pending),
+            SchedulerDecision::WaitForPageFlip
+        );
     }
 
     #[test]

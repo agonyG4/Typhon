@@ -591,8 +591,8 @@ impl NativeRuntime {
             hardware_cursor_work_pending,
             cursor_service_opportunity,
         );
-        let workspace_animation_work = server.tick_workspace_overview()
-            | server.workspace_presentation_active();
+        let workspace_animation_work =
+            server.tick_workspace_overview() | server.workspace_presentation_active();
         let fullscreen_metrics = server.fullscreen_render_plan_metrics();
         let owner = server.fullscreen_cadence_owner_content();
         vrr_cadence.secondary_hold_mut().observe_scene_owner(
@@ -678,6 +678,11 @@ impl NativeRuntime {
             );
         }
         let secondary_hold = vrr_cadence.secondary_hold_mut();
+        let vrr_overlap_owner_interval = if vrr_overlap_enabled() {
+            secondary_hold.fresh_new_owner_interval(scheduler_now.get())
+        } else {
+            None
+        };
         // A solitary owner has no secondary work beside it to hold (its own
         // follow-up commits and direct scanout bump the scene too). A redraw
         // queued by a render that received demand while in flight is held
@@ -846,14 +851,18 @@ impl NativeRuntime {
         let forced_triple = *triple_buffer_policy == AdaptiveTripleBufferPolicy::Force;
         let overlap_cost = Duration::from_nanos(estimate.end_to_end_service_ns());
         let render_ahead_cost = if forced_triple
-            || scheduled_presentation_target.is_some_and(|target| target.reason == PresentationTargetReason::CommitTiming)
+            || scheduled_presentation_target
+                .is_some_and(|target| target.reason == PresentationTargetReason::CommitTiming)
         {
             predicted_total_cost
         } else {
             overlap_cost
         };
-        let can_arm_render_ahead = new_render_ahead_required(desired_credit, forced_triple, overlap_required_ns)
-            && pending_target.is_some()
+        let can_arm_render_ahead = new_render_ahead_required(
+            desired_credit,
+            forced_triple,
+            overlap_required_ns,
+        ) && pending_target.is_some()
             && scanout.render_target_available_for_limit(desired_credit)
             && !scanout.render_worker_busy()
             && pending_render_worker_completion.is_none()
@@ -938,6 +947,98 @@ impl NativeRuntime {
             && kms_commit_worker
                 .as_ref()
                 .is_some_and(|worker| worker.admission_available());
+        // VRR overlap is preparation capacity, not extra KMS credit. The
+        // first experimental path deliberately excludes the async render worker.
+        let vrr_overlap_intent = (|| {
+            use oblivion_one::native::vrr_window::{
+                VrrOverlapAdmission, VrrOverlapIntent, VrrOverlapPredecessor,
+            };
+            let owner_interval = vrr_overlap_owner_interval?;
+            if desired_credit != 1
+                || !adaptive_sync_candidate
+                || async_candidate
+                || confirmed_kms_presentation.mode != OutputPresentationMode::AdaptiveSync
+                || !confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
+                || !worker_mode
+                || !worker_queue_available
+                || scanout.render_worker_active()
+                || pending_render_worker_completion.is_some()
+                || *render_worker_admission_stopped
+                || !session.permits_output()
+                || *triple_buffer_policy == AdaptiveTripleBufferPolicy::Off
+                || cursor_state_changed
+                || cursor_work_pending
+                || client_cursor_software_work
+                || (cursor_visible && cursor_render_mode.is_software())
+                || pending_interactive_visual_work
+                || workspace_animation_work
+                || effect_demand.continuous_visible
+                || server.workspace_presentation_active()
+                || server.has_active_commit_timing_ownership()
+                || pending_target.is_some()
+                || scheduled_presentation_target.is_some()
+                || !frame_scheduler.visual_work_queued()
+                || atomic_commit_arbiter.worker_queued_kind().is_some()
+                || !kms_backend
+                    .atomic()
+                    .is_some_and(|atomic| atomic.discovery().optional.in_fence_fd)
+            {
+                return None;
+            }
+            let swapchain = scanout.explicit_output_swapchain()?;
+            if swapchain.slot_capacity() != 3
+                || swapchain.is_poisoned()
+                || swapchain.pool_generation() != output_epoch.get()
+                || !swapchain.render_target_available_for_limit(2)
+            {
+                return None;
+            }
+            let pending = swapchain.pending_identity()?;
+            if !matches!(atomic_commit_arbiter.kernel_submitted_kind(), Some(AtomicCommitKind::CompositedPrimary { transaction_id, .. }) if transaction_id == pending.frame.transaction_id)
+            {
+                return None;
+            }
+            let record = output_transactions.transaction(pending.frame.transaction_id)?;
+            if !matches!(record.state(), OutputTransactionState::Submitted { token, .. } if token == pending.token)
+                || record.descriptor().presentation_mode() != OutputPresentationMode::AdaptiveSync
+                || record.descriptor().reservation() != pending.frame.reservation
+            {
+                return None;
+            }
+            let variable = pending.frame.reservation.variable()?;
+            let predecessor = VrrOverlapPredecessor {
+                output: pending.frame.output_id,
+                output_generation: output_epoch.get(),
+                transaction: std::num::NonZeroU64::new(pending.frame.transaction_id.get())?,
+                token: pending.token,
+                opportunity: variable.opportunity().id(),
+            };
+            VrrOverlapIntent::prepare(
+                predecessor,
+                scheduler_now,
+                refresh_interval,
+                vrr_cadence.longest_interval(),
+                VrrOverlapAdmission {
+                    confirmed_adaptive_sync: true,
+                    predecessor_is_variable_composited: true,
+                    worker_transport_healthy: kms_commit_worker
+                        .as_ref()
+                        .is_some_and(|worker| worker.fatal_reason().is_none()),
+                    triple_slots_available: true,
+                    new_owner_content: true,
+                    no_prepared_primary: true,
+                    no_queued_commit: true,
+                    no_interactive_or_timed_work: true,
+                    stable_owner_interval: Some(owner_interval),
+                },
+            )
+            .ok()
+        })();
+        let preparation_credit = if vrr_overlap_intent.is_some() {
+            2
+        } else {
+            desired_credit
+        };
         let pipeline_snapshot = if explicit_output {
             let swapchain =
                 super::presentation_pipeline::require_explicit_output_swapchain(scanout)?;
@@ -945,7 +1046,7 @@ impl NativeRuntime {
                 output_epoch.get(),
                 target.crtc_id,
                 pacing_mode,
-                desired_credit,
+                preparation_credit,
                 swapchain,
                 output_transactions,
                 atomic_commit_arbiter,
@@ -1005,6 +1106,7 @@ impl NativeRuntime {
                     predicted_total_cost: Duration::from_nanos(prediction.total_cost_ns),
                     presentation_target: scheduled_presentation_target.or(*render_latch_target),
                     render_ahead_allowed,
+                    vrr_overlap_allowed: vrr_overlap_intent.is_some(),
                     worker_queue_available,
                 },
                 pipeline_snapshot
@@ -1258,6 +1360,9 @@ impl NativeRuntime {
         }
         let decision_before_direct_suppression = scheduler_decision;
         suppress_direct_render_ahead(presentation_path, &mut scheduler_decision, scanout, perf);
+        if vrr_overlap_intent.is_some() && scheduler_decision == SchedulerDecision::Render {
+            scheduler_decision = SchedulerDecision::WaitForPageFlip;
+        }
         // IdleDirect turns Render into WaitForPageFlip with no flip pending:
         // it waits for the client's next buffer. Tell the wake plan, which
         // otherwise keeps requesting Render immediately and spins.
@@ -1383,7 +1488,8 @@ impl NativeRuntime {
             // A plain Render needs only the pacing owner: begin_render_attempt
             // rejects a missing one, and that used to end the session.
             let ownership_broken = if scheduler_decision == SchedulerDecision::RenderAhead {
-                !scheduler_visual_work || !pacing_active
+                !scheduler_visual_work
+                    || ((vrr_overlap_intent.is_none() || frame_pacing.enabled()) && !pacing_active)
             } else {
                 frame_pacing.enabled() && !pacing_active
             };
@@ -1579,6 +1685,8 @@ impl NativeRuntime {
             // by another valid scheduler path.
             *render_latch_target = None;
             let render_ahead = scheduler_decision == SchedulerDecision::RenderAhead;
+            let vrr_render_ahead = render_ahead && vrr_overlap_intent.is_some();
+            let fixed_render_ahead = render_ahead && !vrr_render_ahead;
             let mut direct_submitted = false;
             let mut direct_suppressed = false;
             let preadmitted_explicit_render = if pending_interactive_visual_work && explicit_output
@@ -1851,7 +1959,7 @@ impl NativeRuntime {
                 );
                 *queued_redraw_requested = false;
             } else {
-                frame_pacing.note_render_decision(pacing_mode, render_ahead);
+                frame_pacing.note_render_decision(pacing_mode, fixed_render_ahead);
                 let effective_redraw_requested = redraw_requested || *queued_redraw_requested;
                 let render_cause = native_repaint_cause_label(
                     server.render_generation_cause(),
@@ -2055,11 +2163,30 @@ impl NativeRuntime {
                                     Duration::from_nanos(output_refresh_rate.interval_ns()),
                                     vrr_cadence.longest_interval(),
                                 );
-                                vrr_cadence
-                                    .note_composited_reservation(variable_reservation.map(|_| ()));
-                                let prepared_reservation = if let Ok(reservation) =
-                                    variable_reservation
-                                {
+                                if !vrr_render_ahead {
+                                    vrr_cadence.note_composited_reservation(
+                                        variable_reservation.map(|_| ()),
+                                    );
+                                }
+                                let prepared_reservation = if vrr_render_ahead {
+                                    if prepared_presentation.mode
+                                        != OutputPresentationMode::AdaptiveSync
+                                        || !prepared_presentation.validation_accepted
+                                        || !prepared_presentation.confirmed_state_matches
+                                        || prepared_presentation
+                                            .presentation_state_transition_required
+                                        || commit_timing_applies
+                                        || fixed_target_already_owned
+                                    {
+                                        *queued_redraw_requested = true;
+                                        super::busy_loop::note_cycle_exit(line!());
+                                        return Ok(());
+                                    }
+                                    PreparedCompositedReservation::DeferredVrr {
+                                        intent: vrr_overlap_intent
+                                            .expect("preflighted variable overlap"),
+                                    }
+                                } else if let Ok(reservation) = variable_reservation {
                                     PreparedCompositedReservation::Variable { reservation }
                                 } else {
                                     let frame_target = scheduled_presentation_target
@@ -2169,7 +2296,7 @@ impl NativeRuntime {
                         let mut render_phase_durations =
                             slow_cycle_enabled.then(AtomicRenderPhaseDurations::default);
                         frame_pacing
-                            .begin_render_attempt(pacing_mode, render_ahead)
+                            .begin_render_attempt(pacing_mode, fixed_render_ahead)
                             .map_err(io::Error::other)?;
                         let render_begin_fields = build_render_begin_fields(
                             frame_pacing.active,
@@ -2231,8 +2358,8 @@ impl NativeRuntime {
                             prepared_reservation,
                             prepared_presentation,
                             pacing_mode,
-                            render_ahead,
-                            desired_credit,
+                            fixed_render_ahead,
+                            preparation_credit,
                             o1_admission,
                             cursor_assignment,
                             direct_inspection
@@ -2431,6 +2558,14 @@ impl NativeRuntime {
                                     settled.deferred_o1_binding_failure;
                                 let ready_at_ns = settled.ready_at_ns;
                                 let waits_for_target = settled.waits_for_target;
+                                if vrr_render_ahead {
+                                    debug_assert!(waits_for_target);
+                                    perf.log("native.vrr_render_ahead", || vec![
+                                        NativePerfField::str("action", "prepared"),
+                                        NativePerfField::u64("transaction_id", transaction_id.get()),
+                                        NativePerfField::u64("rendered_at_ns", ready_at_ns),
+                                    ]);
+                                }
                                 let mut settled_ready_target = explicit
                                     .swapchain()?
                                     .ready_identity()
@@ -2508,7 +2643,7 @@ impl NativeRuntime {
                                             .ready_identity()
                                             .and_then(|identity| identity.fixed_target());
                                     }
-                                    if waits_for_target && render_ahead {
+                                    if waits_for_target && fixed_render_ahead {
                                         frame_pacing.note_predictive_unbound_ready();
                                     }
                                     if !waits_for_target {
@@ -3129,6 +3264,14 @@ impl NativeRuntime {
         super::busy_loop::note_cycle_exit(line!());
         Ok(())
     }
+}
+
+/// Opt-in until the variable overlap path is qualified on real DRM hardware.
+fn vrr_overlap_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OBLIVION_ONE_VRR_RENDER_AHEAD").is_ok_and(|value| value == "on")
+    })
 }
 
 pub(super) fn vrr_cursor_piggyback_enabled() -> bool {

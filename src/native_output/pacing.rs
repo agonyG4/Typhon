@@ -2053,6 +2053,12 @@ pub(crate) struct PreparedUnsubmittedPhysicalMetadataRebase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreparedVrrPhysicalMetadataRebase {
+    old_identity: OutputFrameIdentitySnapshot,
+    new_identity: OutputFrameIdentitySnapshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PreparedFixedTargetPhysicalMetadataRebase {
     old_identity: OutputFrameIdentitySnapshot,
     new_identity: OutputFrameIdentitySnapshot,
@@ -3571,6 +3577,72 @@ impl NativeFramePacing {
                 PacingField::u64("advanced_intervals", prepared.advanced_intervals),
             ],
         );
+    }
+
+    /// Unlike O1 this handoff neither creates nor settles a predictive
+    /// attempt. The logical READY owner and its physical key are unchanged.
+    pub(crate) fn prepare_vrr_physical_metadata_rebase(
+        &self,
+        old_identity: OutputFrameIdentitySnapshot,
+        new_identity: OutputFrameIdentitySnapshot,
+    ) -> Result<PreparedVrrPhysicalMetadataRebase, &'static str> {
+        use crate::native_output::presentation::transaction::FramePresentationReservation;
+        let key = OutputFrameKey::from(&old_identity);
+        if key != OutputFrameKey::from(&new_identity) {
+            return Err("VRR metadata rebase changed the physical frame key");
+        }
+        let (
+            FramePresentationReservation::DeferredVrr(intent),
+            FramePresentationReservation::Variable(bound),
+        ) = (old_identity.reservation, new_identity.reservation)
+        else {
+            return Err("VRR metadata rebase requires an unbound variable successor");
+        };
+        let predecessor = intent.predecessor();
+        let id = bound.opportunity().id();
+        if id.clock_generation() != predecessor.opportunity.clock_generation()
+            || predecessor.opportunity.sequence().checked_add(1) != Some(id.sequence())
+        {
+            return Err("VRR metadata rebase has an unrelated opportunity");
+        }
+        if self.enabled
+            && (self.ready.is_none()
+                || self.ready_physical_identity != Some(old_identity)
+                || self.ready_physical_key != Some(key)
+                || self.ready_predictive_attempt.is_some()
+                || self.ready_worker_reservation_id.is_some()
+                || self
+                    .active_physical_identity
+                    .is_some_and(|identity| OutputFrameKey::from(&identity) == key)
+                || self
+                    .pending_physical_identity
+                    .is_some_and(|identity| OutputFrameKey::from(&identity) == key)
+                || self
+                    .worker_reservation
+                    .is_some_and(|ticket| ticket.physical_key() == Some(key)))
+        {
+            return Err("VRR metadata rebase source is not an exclusive READY owner");
+        }
+        Ok(PreparedVrrPhysicalMetadataRebase {
+            old_identity,
+            new_identity,
+        })
+    }
+
+    pub(crate) fn commit_vrr_physical_metadata_rebase(
+        &mut self,
+        prepared: PreparedVrrPhysicalMetadataRebase,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        debug_assert_eq!(self.ready_physical_identity, Some(prepared.old_identity));
+        debug_assert_eq!(
+            self.ready_physical_key,
+            Some(OutputFrameKey::from(&prepared.old_identity))
+        );
+        debug_assert!(self.ready_predictive_attempt.is_none());
+        self.ready_physical_identity = Some(prepared.new_identity);
     }
 
     pub(crate) fn prepare_fixed_target_physical_metadata_rebase(

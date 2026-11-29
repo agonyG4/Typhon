@@ -504,6 +504,7 @@ fn explicit_scheduler_context(now: u64) -> ExplicitAtomicSchedulerContext {
         predicted_total_cost: Duration::from_millis(1),
         presentation_target: None,
         render_ahead_allowed: false,
+        vrr_overlap_allowed: false,
         worker_queue_available: false,
     }
 }

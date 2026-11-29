@@ -641,6 +641,9 @@ pub(crate) enum PreparedCompositedReservation {
     Variable {
         reservation: VariablePresentationReservation,
     },
+    DeferredVrr {
+        intent: oblivion_one::native::vrr_window::VrrOverlapIntent,
+    },
 }
 
 impl PreparedCompositedReservation {
@@ -648,6 +651,7 @@ impl PreparedCompositedReservation {
         match self {
             Self::Fixed { target, .. } => FramePresentationReservation::Fixed(target),
             Self::Variable { reservation } => FramePresentationReservation::Variable(reservation),
+            Self::DeferredVrr { intent } => FramePresentationReservation::DeferredVrr(intent),
         }
     }
 
@@ -657,21 +661,23 @@ impl PreparedCompositedReservation {
     ) -> KmsPresentationTiming {
         match self {
             Self::Fixed { submit_window, .. } => KmsPresentationTiming::Fixed(submit_window),
-            Self::Variable { .. } => KmsPresentationTiming::variable(rendered_at.get()),
+            Self::Variable { .. } | Self::DeferredVrr { .. } => {
+                KmsPresentationTiming::variable(rendered_at.get())
+            }
         }
     }
 
     pub(crate) const fn fixed_target(self) -> Option<PresentationTarget> {
         match self {
             Self::Fixed { target, .. } => Some(target),
-            Self::Variable { .. } => None,
+            Self::Variable { .. } | Self::DeferredVrr { .. } => None,
         }
     }
 
     pub(crate) const fn fixed_submit_window(self) -> Option<KmsSubmitWindow> {
         match self {
             Self::Fixed { submit_window, .. } => Some(submit_window),
-            Self::Variable { .. } => None,
+            Self::Variable { .. } | Self::DeferredVrr { .. } => None,
         }
     }
 }
@@ -3008,6 +3014,22 @@ impl AtomicEglGbmScanout {
         let presentation_validation_key = prepared_presentation.validation_key;
         let presentation_state_transition_required =
             prepared_presentation.presentation_state_transition_required;
+        if matches!(
+            reservation,
+            PreparedCompositedReservation::DeferredVrr { .. }
+        ) && (presentation_mode != OutputPresentationMode::AdaptiveSync
+            || !prepared_presentation.validation_accepted
+            || !prepared_presentation.confirmed_state_matches
+            || presentation_state_transition_required
+            || prepared_presentation.validation_key.is_none()
+            || render_ahead
+            || o1_admission.is_some()
+            || future_primary_limit != 2)
+        {
+            return Err(io::Error::other(
+                "deferred VRR preparation lost admission prerequisites",
+            ));
+        }
         let mut pacing_mode = pacing_mode;
         let mut render_ahead = render_ahead;
         if presentation_mode.uses_vrr() {
@@ -3156,6 +3178,23 @@ impl AtomicEglGbmScanout {
                 transaction_created_at,
                 target,
                 pacing_mode,
+                frame_id,
+                render_generation,
+                pool_generation,
+                slot,
+                framebuffer_id,
+                cursor,
+                protocol_batch_id,
+                equivalent_direct_key,
+            )
+        } else if let PreparedCompositedReservation::DeferredVrr { intent } = reservation {
+            OutputTransaction::composited_deferred_vrr(
+                self.direct.output_id,
+                transaction_id,
+                output_generation,
+                transaction_created_at,
+                intent,
+                content_type,
                 frame_id,
                 render_generation,
                 pool_generation,
@@ -3754,7 +3793,12 @@ impl AtomicEglGbmScanout {
         let framebuffer_slot = frame.slot.get();
         match self.swapchain_mut()?.finish_render_owned(frame) {
             Ok(frame_id) => {
-                if prepare_intent.is_some() {
+                if prepare_intent.is_some()
+                    || matches!(
+                        reservation,
+                        PreparedCompositedReservation::DeferredVrr { .. }
+                    )
+                {
                     output_transactions.mark_ready_unbound(transaction_id, rendered_at)
                 } else {
                     output_transactions.mark_ready(transaction_id, rendered_at)

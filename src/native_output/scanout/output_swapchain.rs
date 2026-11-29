@@ -2285,6 +2285,8 @@ impl AtomicOutputSwapchain {
     pub(crate) fn bind_ready_deferred_vrr(
         &mut self,
         ledger: &mut crate::native_output::presentation::ledger::OutputTransactionLedger,
+        pacing: &mut crate::native_output::pacing::NativeFramePacing,
+        scheduler: &oblivion_one::native::scheduler::NativeFrameScheduler,
         output_generation: u64,
         clock: &oblivion_one::native::presentation_deadline::PresentationDeadlinePlanner,
         now: MonotonicTimestampNs,
@@ -2348,11 +2350,23 @@ impl AtomicOutputSwapchain {
         {
             return Err(io::Error::other("deferred VRR ledger owner mismatch"));
         }
+        let before = OutputFrameIdentitySnapshot::from(ready);
+        let mut after = before;
+        after.reservation = FramePresentationReservation::Variable(reservation);
+        if !scheduler.ready_frame_queued() || scheduler.ready_target().is_some() {
+            return Err(io::Error::other(
+                "deferred VRR scheduler has no untimed READY owner",
+            ));
+        }
         let prepared = ledger
             .prepare_deferred_vrr_binding(id, intent, reservation)
             .map_err(io::Error::other)?;
-        // Both owners preflighted; no fallible operation after this point.
+        let pacing_binding = pacing
+            .prepare_vrr_physical_metadata_rebase(before, after)
+            .map_err(io::Error::other)?;
+        // Every owner preflighted; no fallible operation after this point.
         ledger.commit_prepared_deferred_o1_binding(prepared);
+        pacing.commit_vrr_physical_metadata_rebase(pacing_binding);
         let ready = self
             .ready
             .as_mut()
@@ -3464,13 +3478,31 @@ mod tests {
         ledger
             .mark_ready_unbound(before.transaction_id, now(1_004_000_000))
             .unwrap();
+        let mut pacing = crate::native_output::pacing::NativeFramePacing::from_env();
+        pacing.enable_for_test();
+        pacing.queue_visual(1_003_000_000, before.render_generation);
+        pacing
+            .note_render_started(NativeOutputPacingMode::ReactiveDouble, false)
+            .unwrap();
+        pacing.bind_physical_output_frame(before).unwrap();
+        pacing.note_ready_frame(1_004_000_000, true);
+        let mut scheduler = oblivion_one::native::scheduler::NativeFrameScheduler::new(165, 0);
+        scheduler.note_ready_frame(None);
         assert!(
             swap.take_ready_for_worker(PageFlipToken::new(31).unwrap(), now(1_004_000_000))
                 .is_err()
         );
         assert!(
             !swap
-                .bind_ready_deferred_vrr(&mut ledger, 1, &clock, now(1_004_000_000), true)
+                .bind_ready_deferred_vrr(
+                    &mut ledger,
+                    &mut pacing,
+                    &scheduler,
+                    1,
+                    &clock,
+                    now(1_004_000_000),
+                    true
+                )
                 .unwrap()
         );
         let actual = now(1_007_000_000);
@@ -3479,10 +3511,34 @@ mod tests {
         complete_physical_predecessor(&mut swap, token, claim);
         clock.commit_presented(physical);
         assert!(
-            swap.bind_ready_deferred_vrr(&mut ledger, 1, &clock, actual, false)
-                .is_err()
+            swap.bind_ready_deferred_vrr(
+                &mut ledger,
+                &mut pacing,
+                &scheduler,
+                1,
+                &clock,
+                actual,
+                false
+            )
+            .is_err()
         );
         assert_eq!(swap.ready_identity(), Some(before));
+        let scheduler_without_ready =
+            oblivion_one::native::scheduler::NativeFrameScheduler::new(165, 0);
+        assert!(
+            swap.bind_ready_deferred_vrr(
+                &mut ledger,
+                &mut pacing,
+                &scheduler_without_ready,
+                1,
+                &clock,
+                actual,
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(swap.ready_identity(), Some(before));
+        assert!(pacing.validate_physical_ready_owner(before));
         assert_eq!(
             ledger
                 .transaction(before.transaction_id)
@@ -3492,10 +3548,21 @@ mod tests {
             OutputTransactionStateKind::ReadyUnbound
         );
         assert!(
-            swap.bind_ready_deferred_vrr(&mut ledger, 1, &clock, actual, true)
-                .unwrap()
+            swap.bind_ready_deferred_vrr(
+                &mut ledger,
+                &mut pacing,
+                &scheduler,
+                1,
+                &clock,
+                actual,
+                true
+            )
+            .unwrap()
         );
         let after = swap.ready_identity().unwrap();
+        assert!(pacing.validate_physical_ready_owner(after));
+        assert!(!pacing.validate_physical_ready_owner(before));
+        assert_eq!(pacing.predictive_o1_active_entries_for_test(), 0);
         assert_eq!(after.transaction_id, before.transaction_id);
         assert_eq!(after.slot, before.slot);
         assert_eq!(after.protocol_batch_id, before.protocol_batch_id);

@@ -206,6 +206,20 @@ impl SecondaryFrameHold {
         self.last_owner_change_ns
     }
 
+    /// A new, observed owner commit, with a stable and still fresh cadence.
+    /// Read before note_admitted consumes the owner sequence.
+    pub(crate) fn fresh_new_owner_interval(&self, now_ns: u64) -> Option<std::time::Duration> {
+        if self.owner_sequence == self.admitted_sequence {
+            return None;
+        }
+        let interval = self.stable_interval_ns?;
+        let last = self.last_owner_change_ns?;
+        if now_ns < last || now_ns - last > interval {
+            return None;
+        }
+        Some(std::time::Duration::from_nanos(interval))
+    }
+
     pub(crate) fn owner_interval_ns(&self) -> u64 {
         self.interval_estimate_ns.unwrap_or(0)
     }
@@ -237,6 +251,25 @@ mod tests {
             now += FRAME_60;
         }
         now - FRAME_60
+    }
+
+    #[test]
+    fn vrr_overlap_requires_a_new_fresh_stable_owner_commit() {
+        let mut hold = SecondaryFrameHold::default();
+        let last = owner_at_60(&mut hold, 1_000 * MS, 8);
+        assert_eq!(hold.fresh_new_owner_interval(last), None);
+        let next = last + FRAME_60;
+        hold.observe_owner(next, Some((7, 9)));
+        assert_eq!(
+            hold.fresh_new_owner_interval(next),
+            Some(std::time::Duration::from_nanos(FRAME_60))
+        );
+        assert_eq!(hold.fresh_new_owner_interval(next - 1), None);
+        assert_eq!(hold.fresh_new_owner_interval(next + FRAME_60 + 1), None);
+        hold.note_admitted(next);
+        assert_eq!(hold.fresh_new_owner_interval(next), None);
+        hold.observe_owner(next + 30 * MS, Some((7, 10)));
+        assert_eq!(hold.fresh_new_owner_interval(next + 30 * MS), None);
     }
 
     #[test]

@@ -743,6 +743,7 @@ impl NativeRuntime {
                             .scheduled_presentation_target
                             .or(self.head.render_latch_target),
                         render_ahead_allowed,
+                        vrr_overlap_allowed: false,
                         worker_queue_available,
                     },
                     &pipeline,
