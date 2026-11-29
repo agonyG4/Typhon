@@ -2996,6 +2996,7 @@ impl NativeRuntime {
                     kind,
                     presented_at_ns: u64::from(pageflip.timestamp.seconds) * 1_000_000_000
                         + u64::from(pageflip.timestamp.microseconds) * 1_000,
+                    raw_sequence: pageflip.sequence,
                     confirmed_mode: confirmed_kms_presentation.mode,
                     capabilities: super::super::vrr_cadence::VrrCapabilities {
                         policy: *vrr_policy,

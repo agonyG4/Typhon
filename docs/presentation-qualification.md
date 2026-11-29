@@ -122,6 +122,52 @@ Steam UI/popups/fullscreen launch, Firefox, Kitty move/resize, and one
 additional Vulkan game. Unit tests and `--dry-run` output are not real hardware
 qualification.
 
+## Below-range VRR and LFC qualification
+
+The compositor does not generate repeated primary commits merely because a
+pageflip interval exceeds the EDID minimum-refresh period. A variable window
+retains its continuous admission semantics below the advertised floor. The
+driver may repeat the current framebuffer without a userspace pageflip; a
+long gap is not proof of an LFC failure. The DRM sequence may also be
+synthesized by the driver, so a plausible sequence delta is not proof of
+physical panel refreshes.
+
+On a real TTY, launch the current compositor with
+`OBLIVION_ONE_PERF_LOG=1 OBLIVION_ONE_PERF_LOG_EVENTS=native.vrr_cadence,native.output_presentation`.
+For a 48–165 Hz panel, use a fullscreen application with a controllable,
+stable limiter. Record 10–20 seconds each at 20, 30, 40, 45, 48, 60, 90,
+120 and 165 fps; repeat near 48 fps and with variable rate, a stationary
+cursor, and active hardware cursor motion. Repeat the matrix with Direct
+Scanout enabled and disabled (separate sessions), and with VRR off as a
+control. Keep the panel mode and driver fixed. Capture a monitor refresh-rate
+OSD or independent refresh measurement synchronized with the trace, where
+available; do not infer panel frequency from the game FPS counter.
+
+The `native.vrr_cadence` trace distinguishes:
+
+- `pageflip_interval_ns` and `pageflip_gap_exceeds_vrr_floor`: time between
+  observed KMS completions, including cursor-only commits.
+- `primary_gap_exceeds_vrr_floor`: gaps between primary completions even
+  when cursor-only commits interrupt the overall cadence.
+- `raw_vblank_sequence_delta`: kernel-provided delta, zero if unknown;
+  this is not the compositor's logical sequence.
+- `vrr_floor_evidence`: below-floor gaps with unknown, single, multiple
+  in-range or inconsistent sequence evidence. The floor classification
+  uses a 100 µs tolerance, two steady AdaptiveSync observations in the same
+  output generation, and never asserts that LFC is active.
+- `vrr_range_floor_events`, `vrr_floor_multi_sequence_events` and
+  `vrr_primary_below_floor_events`: accumulated diagnostic counts, not
+  missed deadlines. The legacy `service_due` is always false because there
+  is no compositor-generated pulse service.
+
+At 30 fps, two refreshes per frame would give 60 Hz; at 45 fps, two
+would give 90 Hz. Other integer multiples within the range are possible.
+If the OSD fluctuates below the floor despite stable primary intervals,
+compare the same GPU/driver/panel in a reference compositor before adding
+any driver-specific workaround. Do not enable synthetic commits or new
+wake deadlines without evidence of a driver-specific failure, validated
+frame ownership, and measured latency/power impact.
+
 ## Workspace Slide Phase 1
 
 `workspace.slide` is executable for `workspace.switch`. The Astrea, KDE, and

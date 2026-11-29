@@ -259,3 +259,19 @@ fn vrr_window_carries_a_known_minimum_refresh_and_drops_an_inverted_one() {
     let (.., longest) = vrr_fields(VrrWindowPlanner::plan(inverted).unwrap());
     assert_eq!(longest, None);
 }
+
+#[test]
+fn vrr_window_does_not_synthesize_service_below_the_edid_floor() {
+    let floor = Duration::from_nanos(1_000_000_000 / 48);
+    for fps in [20, 30, 40, 45, 48, 60, 90, 120, 165] {
+        let now = ANCHOR_NS + 1_000_000_000 / fps;
+        let mut plan = input(now, None);
+        plan.longest_interval = Some(floor);
+        let (earliest, preferred, service, _, longest) =
+            vrr_fields(VrrWindowPlanner::plan(plan).unwrap());
+        assert_eq!(earliest.get(), ANCHOR_NS + REFRESH_165_HZ_NS);
+        assert_eq!(preferred.get(), now, "{fps} fps must not be quantized");
+        assert_eq!(service, None, "{fps} fps must not create a service pulse");
+        assert_eq!(longest, Some(floor));
+    }
+}
