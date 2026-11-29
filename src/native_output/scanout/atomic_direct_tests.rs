@@ -1296,3 +1296,30 @@ fn the_ab_switch_file_turns_promotion_off_and_on_again() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mixed_allocation_pool_stays_composited_until_four_distinct_qualified_publications() {
+    let mut stability = DirectAllocationStability::default();
+    assert!(stability.allow(7, 1, 10, 1, true));
+    for epoch in 2..30 {
+        let qualified = epoch % 3 != 0;
+        if epoch == 2 {
+            assert!(stability.allow(7, 1, 11, epoch, qualified));
+        } else {
+            assert!(!stability.allow(7, 1, 10 + epoch % 3, epoch, qualified));
+        }
+    }
+    assert!(!stability.allow(7, 1, 20, 30, false));
+    for _ in 0..8 {
+        assert!(!stability.allow(7, 1, 21, 31, true));
+    }
+    assert!(!stability.allow(7, 1, 22, 32, true));
+    assert!(!stability.allow(7, 1, 23, 33, true));
+    assert!(stability.allow(7, 1, 21, 34, true));
+    assert!(stability.allow(7, 1, 22, 35, true));
+    assert!(!stability.allow(7, 1, 20, 36, false));
+    assert!(!stability.allow(7, 1, 21, 37, true));
+    assert!(stability.allow(7, 2, 24, 1, true));
+    assert!(!stability.allow(7, 2, 25, 2, false));
+    assert!(stability.allow(8, 1, 26, 1, true));
+}

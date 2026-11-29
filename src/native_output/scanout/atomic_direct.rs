@@ -309,6 +309,57 @@ impl DirectScanoutCounters {
     }
 }
 
+/// Require several distinct qualified publications after an unqualified
+/// buffer. This is only an anti-oscillation policy, never allocation proof.
+/// No timers, extra wakeups, retained buffer handles or per-frame allocation.
+#[derive(Debug, Default)]
+pub(crate) struct DirectAllocationStability {
+    owner: Option<(u32, u64)>,
+    last_content: Option<(u64, u64)>,
+    recovering: bool,
+    qualified_streak: u8,
+}
+
+impl DirectAllocationStability {
+    const REQUIRED: u8 = 4;
+
+    pub(crate) fn allow(
+        &mut self,
+        surface_id: u32,
+        surface_generation: u64,
+        buffer_id: u64,
+        content_epoch: u64,
+        qualified: bool,
+    ) -> bool {
+        let owner = (surface_id, surface_generation);
+        if self.owner != Some(owner) {
+            *self = Self {
+                owner: Some(owner),
+                ..Self::default()
+            };
+        }
+        let content = (buffer_id, content_epoch);
+        if !qualified {
+            self.last_content = Some(content);
+            self.recovering = true;
+            self.qualified_streak = 0;
+            return false;
+        }
+        if !self.recovering {
+            return true;
+        }
+        if self.last_content != Some(content) {
+            self.last_content = Some(content);
+            self.qualified_streak = self.qualified_streak.saturating_add(1);
+        }
+        if self.qualified_streak >= Self::REQUIRED {
+            self.recovering = false;
+            return true;
+        }
+        false
+    }
+}
+
 pub(crate) struct DirectScanoutControl {
     pub(crate) output_id: OutputId,
     pub(crate) ownership: DirectPrimaryOwnership,
@@ -338,6 +389,7 @@ pub(crate) struct DirectScanoutControl {
     pub(crate) live_lease_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(super) identity_viewport_metadata_logged: bool,
     pub(super) last_debug_candidate: Option<(u32, u64, u64, u64)>,
+    pub(crate) allocation_stability: DirectAllocationStability,
 }
 
 pub(super) fn direct_candidate_key(
@@ -825,6 +877,7 @@ impl DirectScanoutControl {
             live_lease_count: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             identity_viewport_metadata_logged: false,
             last_debug_candidate: None,
+            allocation_stability: DirectAllocationStability::default(),
         }
     }
 

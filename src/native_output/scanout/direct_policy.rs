@@ -81,6 +81,7 @@ pub(crate) fn direct_blocker(reason: &str) -> (&'static str, u64) {
             ("primary_plane_format_modifier_unsupported", 1 << 11)
         }
         "scanout_allocation_unproven" => ("scanout_allocation_unproven", 1 << 12),
+        "scanout_allocation_pool_unstable" => ("scanout_allocation_pool_unstable", 1 << 47),
         "presentation_test_only_rejected" => ("presentation_test_only_rejected", 1 << 13),
         "owner_missing" => ("owner_missing", 1 << 14),
         "owner_minimized" => ("owner_minimized", 1 << 15),

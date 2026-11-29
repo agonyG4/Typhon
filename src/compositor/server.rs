@@ -2496,6 +2496,16 @@ impl OwnCompositorServer {
         let _ = self.display.flush_clients();
     }
 
+    pub fn reconcile_surface_scanout_candidate_with_retention(
+        &mut self,
+        surface_id: Option<u32>,
+        retention_surface_id: Option<u32>,
+    ) {
+        self.state
+            .reconcile_surface_scanout_candidate_with_retention(surface_id, retention_surface_id);
+        let _ = self.display.flush_clients();
+    }
+
     pub fn dmabuf_feedback_doctor_state(
         &self,
         source_surface_id: Option<u32>,

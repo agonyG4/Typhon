@@ -1277,7 +1277,10 @@ impl NativeRuntime {
             },
             scaled_probe_enabled,
         );
-        server.reconcile_surface_scanout_candidate(direct_inspection.candidate_surface_id);
+        server.reconcile_surface_scanout_candidate_with_retention(
+            direct_inspection.candidate_surface_id,
+            direct_inspection.feedback_retention_surface_id,
+        );
         if scaled_probe_enabled && direct_inspection.buffer_size_mismatch_rejection {
             scaled_primary_probe.record_buffer_size_mismatch_rejection();
         }

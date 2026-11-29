@@ -48,6 +48,40 @@ impl DirectScanoutSceneAnalysis {
             .as_ref()
             .map(|source| source.surface_id)
     }
+
+    /// A temporary obstruction changes the presentation path, not the
+    /// allocation contract of an already-hinted fullscreen source. Never
+    /// establish a new hint using this weaker predicate.
+    pub fn feedback_retention_surface_id(&self) -> Option<u32> {
+        use DirectScanoutSceneRejection as R;
+        if self.blockers.is_empty()
+            || !self.blockers.reasons().iter().all(|reason| {
+                matches!(
+                    reason,
+                    R::PendingOrUnpublishedWork
+                        | R::OverlayVisible
+                        | R::PopupVisible
+                        | R::OwnerTreeContentAboveSource
+                        | R::EffectRequiresComposition
+                )
+            })
+        {
+            return None;
+        }
+        let source = self
+            .coverage
+            .covering_application_group
+            .as_ref()?
+            .covering_surface
+            .as_ref()?;
+        (source.buffer_source == SurfaceBufferSource::Dmabuf
+            && source.opacity.is_proven_opaque()
+            && source
+                .format
+                .is_some_and(|format| format.is_opaque_rgb8888())
+            && source.modifier.is_some())
+        .then_some(source.surface_id)
+    }
 }
 
 #[cfg(test)]

@@ -378,3 +378,19 @@ within the same contract, and keep the admission lookup O(1). This is
 conservative registration-order evidence, not proof of client allocation
 flags or receipt; linux-dmabuf does not acknowledge allocation intent.
 Exact mode/layout/import and synchronization gates remain mandatory.
+
+### Direct allocation stability
+
+Retain an existing scanout feedback offer for the same opaque, covering
+DMA-BUF source while only transient composition blockers (popup, layer
+overlay, content above within the owner tree, effect, or pending work)
+are present. Never admit direct presentation from this retention
+predicate or activate a new offer from it. Withdraw on structural
+blockers, source change, or disabled policy. Mixed pools remain composed
+after an unqualified primary buffer until four distinct consecutive
+qualified publications have been observed at real direct admission
+attempts. Duplicate retries do not advance recovery; any unqualified
+buffer resets it. The small per-output scalar state resets on source
+lifetime or output epoch change. This heuristic reduces oscillation for
+common double/triple buffer pools; it does not prove the complete pool,
+change allocation flags, or introduce a timer or a new render wake.

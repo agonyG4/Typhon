@@ -73,6 +73,7 @@ pub(super) struct DirectPresentationInspection {
     pub(super) composition_required: bool,
     pub(super) candidate_key: Option<DirectScanoutCandidateKey>,
     pub(super) candidate_surface_id: Option<u32>,
+    pub(super) feedback_retention_surface_id: Option<u32>,
     pub(super) scene_blocker: Option<&'static str>,
     pub(super) scaled_probe_candidate:
         Option<oblivion_one::compositor::DirectScanoutProbeCandidate>,
@@ -232,8 +233,12 @@ pub(super) fn inspect_direct_presentation(
     // presentation below still requires the fully validated direct candidate.
     let candidate_surface_id = scene_analysis
         .as_ref()
-        .filter(|_| inspect_candidate)
+        .filter(|_| inputs.direct_scanout_preference.enabled())
         .and_then(|analysis| analysis.feedback_surface_id());
+    let feedback_retention_surface_id = scene_analysis
+        .as_ref()
+        .filter(|_| inputs.direct_scanout_preference.enabled())
+        .and_then(|analysis| analysis.feedback_retention_surface_id());
     let direct_candidate_changed = inspect_candidate
         && direct_candidate_changed(
             direct_candidate_key,
@@ -271,6 +276,7 @@ pub(super) fn inspect_direct_presentation(
         composition_required,
         candidate_key: direct_candidate_key,
         candidate_surface_id,
+        feedback_retention_surface_id,
         scene_blocker: scene_analysis
             .as_ref()
             .and_then(|analysis| analysis.blockers.primary())

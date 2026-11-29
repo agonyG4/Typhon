@@ -668,10 +668,18 @@ impl AtomicEglGbmScanout {
         // scanout allocation after the surface's feedback offers a scanout
         // tranche, and NVIDIA passes TEST_ONLY for its render-only buffers
         // while scanning them out corrupted.
-        if !server.surface_buffer_allocated_for_scanout(
+        let allocation_qualified = server.surface_buffer_allocated_for_scanout(
             candidate.surface_id,
             candidate.buffer_identity.id().get(),
-        ) {
+        );
+        let stable_allocation = self.direct.allocation_stability.allow(
+            candidate.surface_id,
+            candidate.surface_presentation_generation,
+            candidate.buffer_identity.id().get(),
+            candidate.content_epoch,
+            allocation_qualified,
+        );
+        if !allocation_qualified {
             server.activate_surface_scanout_hint(candidate.surface_id);
             direct_scanout_debug(format_args!(
                 "candidate deferred: surface={} buffer={} predates its scanout feedback",
@@ -680,6 +688,11 @@ impl AtomicEglGbmScanout {
             ));
             return Ok(DirectScanoutAttempt::Fallback(
                 "scanout_allocation_unproven",
+            ));
+        }
+        if !stable_allocation {
+            return Ok(DirectScanoutAttempt::Fallback(
+                "scanout_allocation_pool_unstable",
             ));
         }
         let output_generation = self.direct.output_epoch.get();

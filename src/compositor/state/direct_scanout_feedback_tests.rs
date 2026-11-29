@@ -97,3 +97,68 @@ fn pending_scene_without_a_covering_application_has_no_feedback_candidate() {
 
     assert_eq!(analysis.feedback_surface_id(), None);
 }
+
+#[test]
+fn temporary_obstruction_retains_only_the_existing_compatible_source() {
+    use DirectScanoutSceneRejection as R;
+    let mut state = CompositorState::default();
+    let mut analysis = pending_fullscreen_analysis();
+    for blocker in [
+        R::OverlayVisible,
+        R::PopupVisible,
+        R::OwnerTreeContentAboveSource,
+        R::EffectRequiresComposition,
+    ] {
+        analysis.blockers.push(blocker);
+    }
+    assert_eq!(analysis.feedback_surface_id(), None);
+    assert_eq!(analysis.feedback_retention_surface_id(), Some(7));
+    state.reconcile_surface_scanout_candidate_with_retention(None, Some(7));
+    assert!(!state.dmabuf_surface_scanout_hints.contains(&7));
+    state.reconcile_surface_scanout_candidate(Some(7));
+    state.reconcile_surface_scanout_candidate_with_retention(None, Some(7));
+    assert!(state.dmabuf_surface_scanout_hints.contains(&7));
+    state.reconcile_surface_scanout_candidate_with_retention(None, Some(8));
+    assert!(!state.dmabuf_surface_scanout_hints.contains(&7));
+    assert!(!state.dmabuf_surface_scanout_hints.contains(&8));
+    assert!(analysis.candidate.is_none());
+}
+
+#[test]
+fn structural_blockers_never_retain_an_allocation_preference() {
+    use DirectScanoutSceneRejection as R;
+    for blocker in [
+        R::OwnerMinimized,
+        R::OwnerMissing,
+        R::BufferSizeMismatch,
+        R::NonDmabuf,
+        R::FormatNotProvenOpaque,
+        R::PlacementMismatch,
+        R::ResizePreviewActive,
+        R::WorkspaceOverview,
+        R::ApplicationContentAbove,
+        R::AnimationTransform,
+        R::PresentationOpacity,
+    ] {
+        let mut analysis = pending_fullscreen_analysis();
+        analysis.blockers.push(R::OverlayVisible);
+        analysis.blockers.push(blocker);
+        assert_eq!(
+            analysis.feedback_retention_surface_id(),
+            None,
+            "{blocker:?}"
+        );
+    }
+    let mut analysis = pending_fullscreen_analysis();
+    analysis.blockers.push(R::PopupVisible);
+    analysis
+        .coverage
+        .covering_application_group
+        .as_mut()
+        .unwrap()
+        .covering_surface
+        .as_mut()
+        .unwrap()
+        .opacity = PresentationCoverageOpacity::Unknown;
+    assert_eq!(analysis.feedback_retention_surface_id(), None);
+}

@@ -1684,6 +1684,7 @@ impl AtomicEglGbmScanout {
         self.direct.inhibit_until_composited_present = true;
         self.direct.identity_viewport_metadata_logged = false;
         self.direct.last_debug_candidate = None;
+        self.direct.allocation_stability = Default::default();
         self.dmabuf_scanout_capabilities.output_generation = generation;
         self.async_output_generation = generation;
         self.presentation_validation_accepted.clear();

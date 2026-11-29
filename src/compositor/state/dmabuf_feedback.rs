@@ -246,6 +246,22 @@ impl CompositorState {
         &mut self,
         candidate_surface_id: Option<u32>,
     ) {
+        self.reconcile_surface_scanout_candidate_with_retention(candidate_surface_id, None);
+    }
+
+    pub(in crate::compositor) fn reconcile_surface_scanout_candidate_with_retention(
+        &mut self,
+        candidate_surface_id: Option<u32>,
+        retention_surface_id: Option<u32>,
+    ) {
+        // Retention is not admission, nor a way to create an offer for a
+        // different surface while it is obstructed.
+        let candidate_surface_id = candidate_surface_id.or_else(|| {
+            retention_surface_id.filter(|surface_id| {
+                self.dmabuf_scanout_candidate_surface == Some(*surface_id)
+                    && self.dmabuf_surface_scanout_hints.contains(surface_id)
+            })
+        });
         if self.dmabuf_scanout_candidate_surface == candidate_surface_id {
             return;
         }
