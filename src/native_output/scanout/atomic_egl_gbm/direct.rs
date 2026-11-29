@@ -157,7 +157,7 @@ fn build_direct_output_transaction(
     transaction_id: OutputTransactionId,
     output_generation: u64,
     created_at: MonotonicTimestampNs,
-    target: PresentationTarget,
+    reservation: FramePresentationReservation,
     pacing_mode: NativeOutputPacingMode,
     frame_id: u64,
     candidate_key: DirectScanoutCandidateKey,
@@ -169,12 +169,12 @@ fn build_direct_output_transaction(
     presentation_mode: OutputPresentationMode,
     content_type: DrmContentType,
 ) -> Result<OutputTransaction, OutputTransactionBuildError> {
-    OutputTransaction::direct(
+    OutputTransaction::direct_with_bound_reservation(
         output_id,
         transaction_id,
         output_generation,
         created_at,
-        target,
+        reservation,
         pacing_mode,
         frame_id,
         candidate_key,
@@ -599,7 +599,7 @@ impl AtomicEglGbmScanout {
         kms: &KmsBackendSelection,
         server: &mut OwnCompositorServer,
         output_transactions: &mut OutputTransactionLedger,
-        target: PresentationTarget,
+        reservations: DirectReservationOptions,
         cursor: Option<&AtomicCursorVisualState>,
         cursor_source_key: Option<NativeCursorImageKey>,
         cursor_revision: Option<CursorRevision>,
@@ -993,6 +993,11 @@ impl AtomicEglGbmScanout {
                     .counters
                     .same_buffer_suppressed
                     .saturating_add(1);
+                let Some((target, _)) = reservations.fixed else {
+                    return Ok(DirectScanoutAttempt::Fallback(
+                        "direct_no_change_fixed_target_unavailable",
+                    ));
+                };
                 if !settle_no_visual_change_transaction(
                     self,
                     server,
@@ -1024,6 +1029,15 @@ impl AtomicEglGbmScanout {
             }
         };
         presentation_mode = qualified_state.mode;
+        let Some(reservation) = reservations.select(
+            qualified_state,
+            confirmed_presentation_state,
+            server.has_active_commit_timing_ownership(),
+        ) else {
+            return Ok(DirectScanoutAttempt::Fallback(
+                "direct_qualified_reservation_unavailable",
+            ));
+        };
         self.probe_overlay_for_client_buffer(kms, &candidate, framebuffer.framebuffer);
         let validation_key = qualified_validation_key
             .expect("qualified direct presentation mode retains its exact validation key");
@@ -1072,16 +1086,41 @@ impl AtomicEglGbmScanout {
         {
             server.note_client_cursor_surface_sample(true);
         }
-        if !server.commit_timing_submission_is_safe_for_batch(
-            protocol_batch_id,
-            target.presentation_time,
-            target.clock_generation,
-        ) {
+        let timing_safe = match reservation {
+            FramePresentationReservation::Fixed(target) => server
+                .commit_timing_submission_is_safe_for_batch(
+                    protocol_batch_id,
+                    target.presentation_time,
+                    target.clock_generation,
+                ),
+            // A variable service bound is not a promise about client commit
+            // timing. Restore the batch if it acquired any such obligation.
+            FramePresentationReservation::Variable(_) => {
+                !server.frame_batch_has_commit_timing_claims(protocol_batch_id)
+            }
+            _ => false,
+        };
+        if !timing_safe {
             server.restore_frame_batch_after_render_failure(protocol_batch_id);
             drop(surface_damage);
             return Ok(DirectScanoutAttempt::TimingDeferred);
         }
-        let transaction_created_at = MonotonicTimestampNs::new(monotonic_now_ns()?);
+        let transaction_created_at = match monotonic_now_ns() {
+            Ok(now) => MonotonicTimestampNs::new(now),
+            Err(error) => {
+                server.restore_frame_batch_after_render_failure(protocol_batch_id);
+                return Err(error);
+            }
+        };
+        let presentation_timing = match reservation {
+            FramePresentationReservation::Fixed(_) => {
+                KmsPresentationTiming::Fixed(reservations.fixed.expect("selected fixed option").1)
+            }
+            FramePresentationReservation::Variable(_) => {
+                KmsPresentationTiming::variable(transaction_created_at.get())
+            }
+            _ => unreachable!("direct options only select bound reservations"),
+        };
         let transaction_id = match output_transactions.allocate_id() {
             Ok(transaction_id) => transaction_id,
             Err(error) => {
@@ -1095,7 +1134,7 @@ impl AtomicEglGbmScanout {
             transaction_id,
             self.direct.output_epoch.get(),
             transaction_created_at,
-            target,
+            reservation,
             pacing_mode,
             frame_id,
             candidate_key,
@@ -1266,6 +1305,7 @@ impl AtomicEglGbmScanout {
             lease: Box::new(direct_lease),
             admission,
             test_only,
+            presentation_timing,
         })
     }
 
@@ -1709,7 +1749,9 @@ mod tests {
             id,
             state.output_generation,
             MonotonicTimestampNs::new(11),
-            target(),
+            crate::native_output::presentation::transaction::FramePresentationReservation::Fixed(
+                target(),
+            ),
             NativeOutputPacingMode::ReactiveDouble,
             id.get(),
             key,

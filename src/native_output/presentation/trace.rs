@@ -200,6 +200,22 @@ pub(crate) enum PresentationTransactionEvent {
     /// Variable-window timing evidence, not a fixed scheduling target. Retain
     /// raw fence quality and clock uncertainty even when physical validation
     /// rejected this presentation, so offline analysis can exclude it.
+    VrrDirectTiming {
+        output_id: OutputId,
+        transaction_id: OutputTransactionId,
+        timestamp_ns: u64,
+        frame_id: u64,
+        anchor_ns: u64,
+        earliest_present_ns: u64,
+        preferred_present_ns: u64,
+        submit_started_ns: u64,
+        submit_returned_ns: u64,
+        pageflip_uncertainty_ns: Option<u64>,
+        reserved_sequence: u64,
+        actual_sequence: u64,
+        clock_generation: u64,
+        physical_valid: bool,
+    },
     VrrFrameTiming {
         output_id: OutputId,
         transaction_id: OutputTransactionId,
@@ -281,6 +297,7 @@ impl PresentationTransactionEvent {
             Self::BufferReleased { .. } => "buffer_released",
             Self::TargetRejected { .. } => "target_rejected",
             Self::GpuBufferRelease { .. } => "gpu_buffer_release",
+            Self::VrrDirectTiming { .. } => "vrr_direct_timing",
             Self::VrrFrameTiming { .. } => "vrr_frame_timing",
             Self::FrameTiming { .. } => "frame_timing",
         }
@@ -312,6 +329,7 @@ impl PresentationTransactionEvent {
             | Self::FeedbackCompleted { transaction_id, .. }
             | Self::BufferReleased { transaction_id, .. }
             | Self::GpuBufferRelease { transaction_id, .. }
+            | Self::VrrDirectTiming { transaction_id, .. }
             | Self::VrrFrameTiming { transaction_id, .. }
             | Self::FrameTiming { transaction_id, .. } => Some(transaction_id),
         }
@@ -344,6 +362,7 @@ impl PresentationTransactionEvent {
             | Self::GpuBufferRelease { timestamp_ns, .. }
             | Self::DirectAdmission { timestamp_ns, .. }
             | Self::TargetRejected { timestamp_ns, .. }
+            | Self::VrrDirectTiming { timestamp_ns, .. }
             | Self::VrrFrameTiming { timestamp_ns, .. }
             | Self::FrameTiming { timestamp_ns, .. } => timestamp_ns,
         }
@@ -900,6 +919,45 @@ fn append_event_jsonl(output: &mut String, record: PresentationTransactionTraceR
                 obligations_completed,
             );
         }
+        PresentationTransactionEvent::VrrDirectTiming {
+            output_id,
+            transaction_id,
+            timestamp_ns,
+            frame_id,
+            anchor_ns,
+            earliest_present_ns,
+            preferred_present_ns,
+            submit_started_ns,
+            submit_returned_ns,
+            pageflip_uncertainty_ns,
+            reserved_sequence,
+            actual_sequence,
+            clock_generation,
+            physical_valid,
+        } => {
+            let _ = writeln!(
+                output,
+                "{{\"schema_version\":1,\"record\":\"event\",\"source\":\"native_reactor\",\"process_id\":{},\"source_id\":{},\"sequence\":{},\"event\":\"{}\",\"output_id\":{},\"transaction_id\":{},\"timestamp_clock\":\"CLOCK_MONOTONIC\",\"timestamp_ns\":{},\"frame_id\":{},\"anchor_ns\":{},\"earliest_present_ns\":{},\"preferred_present_ns\":{},\"submit_started_ns\":{},\"submit_returned_ns\":{},\"pageflip_uncertainty_ns\":{},\"reserved_sequence\":{},\"actual_sequence\":{},\"clock_generation\":{},\"physical_valid\":{}}}",
+                record.process_id,
+                record.source_id,
+                record.sequence,
+                event.name(),
+                output_id.get(),
+                transaction_id.get(),
+                timestamp_ns,
+                frame_id,
+                anchor_ns,
+                earliest_present_ns,
+                preferred_present_ns,
+                submit_started_ns,
+                submit_returned_ns,
+                optional(pageflip_uncertainty_ns),
+                reserved_sequence,
+                actual_sequence,
+                clock_generation,
+                physical_valid,
+            );
+        }
         PresentationTransactionEvent::VrrFrameTiming {
             output_id,
             transaction_id,
@@ -1281,6 +1339,44 @@ mod tests {
         assert!(values[0].get("transaction_id").is_none());
         assert!(values[1]["scene_blocker"].is_null());
         assert_eq!(values[1]["reason"], "submit_window_rejected");
+    }
+
+    #[test]
+    fn vrr_direct_timing_exports_exact_opportunity_without_compositor_fence() {
+        let mut ring = PresentationTransactionTraceRing::new(4);
+        ring.push(PresentationTransactionEvent::VrrDirectTiming {
+            output_id: OutputId::from_raw(5).unwrap(),
+            transaction_id: OutputTransactionId::new(NonZeroU64::new(7).unwrap()),
+            timestamp_ns: 9000,
+            frame_id: 3,
+            anchor_ns: 1000,
+            earliest_present_ns: 7000,
+            preferred_present_ns: 8000,
+            submit_started_ns: 5000,
+            submit_returned_ns: 5200,
+            pageflip_uncertainty_ns: Some(100),
+            reserved_sequence: 12,
+            actual_sequence: 12,
+            clock_generation: 4,
+            physical_valid: true,
+        });
+        let values: Vec<serde_json::Value> = ring
+            .export_jsonl()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(values.len(), 1);
+        let value = &values[0];
+        assert_eq!(value["event"], "vrr_direct_timing");
+        assert_eq!(value["transaction_id"], 7);
+        assert_eq!(value["anchor_ns"], 1000);
+        assert_eq!(value["reserved_sequence"], 12);
+        assert_eq!(value["actual_sequence"], 12);
+        assert_eq!(value["clock_generation"], 4);
+        assert_eq!(value["physical_valid"], true);
+        assert_eq!(value["pageflip_uncertainty_ns"], 100);
+        assert!(value.get("fence_signal_ns").is_none());
+        assert!(value.get("target_presentation_ns").is_none());
     }
 
     #[test]

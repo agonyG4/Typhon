@@ -191,6 +191,37 @@ pub(crate) struct DirectPageflipCompletion {
     pub(crate) replaced: Option<PresentedDirectPrimary>,
 }
 
+/// Both domains are planned without consuming an opportunity. Select only
+/// after exact mode qualification and before taking the protocol batch.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DirectReservationOptions {
+    pub(crate) fixed: Option<(
+        PresentationTarget,
+        crate::native_output::presentation::kms_timing::KmsSubmitWindow,
+    )>,
+    pub(crate) variable:
+        Option<crate::native_output::presentation::transaction::VariablePresentationReservation>,
+}
+
+impl DirectReservationOptions {
+    pub(crate) fn select(
+        self,
+        qualified: crate::native_output::presentation::transaction::OutputPresentationStateKey,
+        confirmed: crate::native_output::presentation::transaction::OutputPresentationStateKey,
+        commit_timing_owned: bool,
+    ) -> Option<FramePresentationReservation> {
+        if qualified == confirmed
+            && qualified.mode == oblivion_one::compositor::OutputPresentationMode::AdaptiveSync
+            && !commit_timing_owned
+            && let Some(variable) = self.variable
+        {
+            return Some(FramePresentationReservation::Variable(variable));
+        }
+        self.fixed
+            .map(|(target, _)| FramePresentationReservation::Fixed(target))
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum DirectScanoutAttempt {
     Rejected(DirectScanoutSceneRejection),
@@ -209,6 +240,7 @@ pub(crate) enum DirectScanoutAttempt {
         lease: Box<DirectPrimaryLease>,
         admission: crate::native_output::kms_worker::KmsCommitAdmissionPermit,
         test_only: crate::native_output::kms_worker::KmsTestOnlyPolicy,
+        presentation_timing: crate::native_output::presentation::kms_timing::KmsPresentationTiming,
     },
 }
 

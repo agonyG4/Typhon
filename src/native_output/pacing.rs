@@ -5523,6 +5523,19 @@ impl NativeFramePacing {
             self.note_explicit_present(observation);
             return;
         }
+        self.note_nonfixed_direct_present(
+            observation.presented_ns,
+            observation.submit_started_ns,
+            observation.submit_returned_ns,
+        );
+    }
+
+    pub(crate) fn note_nonfixed_direct_present(
+        &mut self,
+        presented_ns: u64,
+        submit_started_ns: u64,
+        submit_returned_ns: u64,
+    ) {
         if !self.enabled {
             return;
         }
@@ -5531,18 +5544,10 @@ impl NativeFramePacing {
         self.last_fast_client_surface_id = None;
         self.last_fast_client_commit_ns = None;
         self.last_fast_client_presented_ns = None;
-        self.submit_to_pageflip.record(
-            observation
-                .presented_ns
-                .saturating_sub(observation.submit_returned_ns)
-                / 1_000,
-        );
-        self.atomic_submit.record(
-            observation
-                .submit_returned_ns
-                .saturating_sub(observation.submit_started_ns)
-                / 1_000,
-        );
+        self.submit_to_pageflip
+            .record(presented_ns.saturating_sub(submit_returned_ns) / 1_000);
+        self.atomic_submit
+            .record(submit_returned_ns.saturating_sub(submit_started_ns) / 1_000);
     }
 
     pub(crate) fn note_explicit_present(&mut self, observation: ExplicitPresentationObservation) {

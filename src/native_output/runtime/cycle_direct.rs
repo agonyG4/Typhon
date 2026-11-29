@@ -52,11 +52,16 @@ pub(super) fn settle_direct_pageflip(
     scheduled_presentation_target: &mut Option<PresentationTarget>,
 ) -> NativeResult<()> {
     let direct_info = scanout.direct_pageflip_info(transaction_id, pageflip_token)?;
-    // Phase one still admits only fixed direct jobs. Check before consuming
-    // any logical or physical owner rather than fabricating a fixed target.
-    let target = direct_info.reservation.fixed_target().ok_or_else(|| {
-        io::Error::other("variable direct pageflip requires variable physical clock settlement")
-    })?;
+    // Validate before consuming any logical or physical owner.
+    if direct_info.reservation.is_unbound()
+        || (direct_info.reservation.variable().is_some()
+            && presentation.presentation_mode != OutputPresentationMode::AdaptiveSync)
+        || output_transactions
+            .transaction(transaction_id)
+            .is_none_or(|record| record.descriptor().reservation() != direct_info.reservation)
+    {
+        return Err(io::Error::other("direct pageflip reservation identity mismatch").into());
+    }
     let prepared_physical =
         scanout.prepare_direct_pageflip(transaction_id, pageflip_token, presented_at)?;
     let prepared_cursor =
@@ -165,33 +170,41 @@ pub(super) fn settle_direct_pageflip(
     drop(completion.replaced);
     let submit_started_at = direct_info.submit_started_at;
     let submit_returned_at = direct_info.submit_returned_at;
-    frame_pacing.note_direct_present(
-        presentation.presentation_mode,
-        ExplicitPresentationObservation {
-            planned_sequence: target.sequence,
-            actual_sequence: actual_logical_sequence,
-            target_ns: target.presentation_time.get(),
-            presented_ns: presented_at_ns,
-            composite_started_ns: submit_started_at.get(),
-            rendered_ns: submit_returned_at.get(),
-            submit_started_ns: submit_started_at.get(),
-            submit_returned_ns: submit_returned_at.get(),
-            reactive_double: target.reason == PresentationTargetReason::ReactiveDouble,
-            target_reason: target.reason,
-            target_selection: target.selection_evidence(),
-            previous_primary_sequence: None,
-            client_commit_ns: None,
-            callback_reaction_ns: None,
-            callback_admission_ns: None,
-            callback_surface_id: None,
-            callback_surface_is_exclusive: false,
-            refresh_interval_ns: u64::try_from(target.refresh_interval.as_nanos())
-                .unwrap_or(u64::MAX),
-            render_missed: false,
-            submit_missed: false,
-            kms_slipped: false,
-        },
-    );
+    if let Some(target) = direct_info.reservation.fixed_target() {
+        frame_pacing.note_direct_present(
+            presentation.presentation_mode,
+            ExplicitPresentationObservation {
+                planned_sequence: target.sequence,
+                actual_sequence: actual_logical_sequence,
+                target_ns: target.presentation_time.get(),
+                presented_ns: presented_at_ns,
+                composite_started_ns: submit_started_at.get(),
+                rendered_ns: submit_returned_at.get(),
+                submit_started_ns: submit_started_at.get(),
+                submit_returned_ns: submit_returned_at.get(),
+                reactive_double: target.reason == PresentationTargetReason::ReactiveDouble,
+                target_reason: target.reason,
+                target_selection: target.selection_evidence(),
+                previous_primary_sequence: None,
+                client_commit_ns: None,
+                callback_reaction_ns: None,
+                callback_admission_ns: None,
+                callback_surface_id: None,
+                callback_surface_is_exclusive: false,
+                refresh_interval_ns: u64::try_from(target.refresh_interval.as_nanos())
+                    .unwrap_or(u64::MAX),
+                render_missed: false,
+                submit_missed: false,
+                kms_slipped: false,
+            },
+        );
+    } else {
+        frame_pacing.note_nonfixed_direct_present(
+            presented_at_ns,
+            submit_started_at.get(),
+            submit_returned_at.get(),
+        );
+    }
     *scheduled_presentation_target = None;
     Ok(())
 }

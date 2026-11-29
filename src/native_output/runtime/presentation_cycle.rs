@@ -2028,6 +2028,46 @@ impl NativeRuntime {
                 });
             }
             if direct_gate {
+                let variable_reservation = (|| {
+                    use crate::native_output::presentation::transaction::VariablePresentationReservation;
+                    use oblivion_one::native::buffering::PresentationOpportunity;
+                    use oblivion_one::native::vrr_window::{VrrWindowPlanInput, VrrWindowPlanner};
+                    // Do not take a physical opportunity away from any
+                    // existing fixed, pending, or protocol-timed owner.
+                    if !adaptive_sync_candidate
+                        || async_candidate
+                        || confirmed_kms_presentation.mode != OutputPresentationMode::AdaptiveSync
+                        || !confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
+                        || pacing_mode != NativeOutputPacingMode::ReactiveDouble
+                        || desired_credit != 1
+                        || scheduled_presentation_target.is_some()
+                        || presentation_deadline.scheduled_target().is_some()
+                        || pending_target.is_some()
+                        || server.has_active_commit_timing_ownership()
+                        || scanout.page_flip_pending()
+                        || scanout.render_worker_busy()
+                        || pending_render_worker_completion.is_some()
+                        || *render_worker_admission_stopped
+                    {
+                        return None;
+                    }
+                    let anchor = last_primary_presented_at_ns
+                        .map(MonotonicTimestampNs::new)?
+                        .max(presentation_deadline.last_presented_at()?);
+                    let now = MonotonicTimestampNs::new(monotonic_now_ns().ok()?);
+                    let opportunity = presentation_deadline.next_variable_opportunity_id()?;
+                    let timing = VrrWindowPlanner::plan(VrrWindowPlanInput {
+                        anchor,
+                        now,
+                        not_before: None,
+                        shortest_interval: Duration::from_nanos(output_refresh_rate.interval_ns()),
+                        longest_interval: vrr_cadence.longest_interval(),
+                    })?;
+                    VariablePresentationReservation::try_new(
+                        PresentationOpportunity::new(opportunity, timing),
+                        PresentationTargetReason::ReactiveDouble,
+                    )
+                })();
                 let direct_target = scheduled_presentation_target.or_else(|| {
                     reactive_or_commit_timing_target(
                         presentation_deadline,
@@ -2044,8 +2084,22 @@ impl NativeRuntime {
                         prediction.kms_dispatch_budget_ns,
                     )
                 });
+                let reservations = DirectReservationOptions {
+                    fixed: direct_target.zip(
+                        direct_submit_window
+                            .as_ref()
+                            .and_then(|result| result.as_ref().ok().copied()),
+                    ),
+                    variable: variable_reservation,
+                };
                 if let Some(snapshot) = direct_admission_trace {
                     let reason = match direct_submit_window.as_ref() {
+                        _ if reservations.variable.is_some()
+                            && worker_mode
+                            && kms_commit_worker.is_some() =>
+                        {
+                            "variable_backend_attempt"
+                        }
                         None => "target_missing",
                         Some(Err(_)) => "submit_window_rejected",
                         Some(Ok(_)) if !worker_mode => "worker_transport_disabled",
@@ -2063,8 +2117,7 @@ impl NativeRuntime {
                         reason,
                     });
                 }
-                if let Some(direct_target) = direct_target
-                    && let Some(Ok(direct_submit_window)) = direct_submit_window
+                if (reservations.fixed.is_some() || reservations.variable.is_some())
                     && worker_mode
                     && kms_commit_worker.is_some()
                 {
@@ -2084,7 +2137,7 @@ impl NativeRuntime {
                         kms_backend,
                         server,
                         output_transactions,
-                        direct_target,
+                        reservations,
                         effective_cursor.as_ref(),
                         (planned_cursor_delivery
                             == crate::native_output::presentation::plane::PresentedCursorDelivery::Hardware)
@@ -2137,6 +2190,7 @@ impl NativeRuntime {
                             lease,
                             admission,
                             mut test_only,
+                            presentation_timing: direct_presentation_timing,
                         } => {
                             if atomic_cursor.as_ref().is_some_and(|cursor| {
                                 cursor.scheduled_test_policy() == KmsCursorTestPolicy::Required
@@ -2180,8 +2234,7 @@ impl NativeRuntime {
                                 transaction_id,
                                 token,
                                 framebuffer_id,
-                                direct_target,
-                                direct_submit_window,
+                                direct_presentation_timing,
                                 *lease,
                                 admission,
                                 test_only,

@@ -1294,13 +1294,7 @@ impl NativeRuntime {
                         )?;
                     }
                 } else if matches!(kind, AtomicCommitKind::DirectPrimary { .. }) {
-                    let FramePresentationReservation::Fixed(target) = ownership.job.reservation
-                    else {
-                        return Err(io::Error::other(
-                            "Direct Scanout worker ownership must retain its fixed target",
-                        )
-                        .into());
-                    };
+                    let reservation = ownership.job.reservation;
                     debug_assert!(!self.head.scanout.direct_scanout_pending());
                     debug_assert!(direct_primary_lease.is_some());
                     let Some(direct_primary_lease) = direct_primary_lease else {
@@ -1347,7 +1341,7 @@ impl NativeRuntime {
                         out_fence,
                         frame_id,
                         protocol_batch_id,
-                        reservation: FramePresentationReservation::Fixed(target),
+                        reservation,
                     };
                     if let Err(error) = self.head.scanout.accept_direct_submitted(submitted) {
                         let SubmittedDirectPrimaryError { error, submitted } = *error;

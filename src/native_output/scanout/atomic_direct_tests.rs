@@ -122,14 +122,13 @@ fn presented_ownership_for_release_test() -> DirectPrimaryOwnership {
     ownership
 }
 
-#[test]
-fn direct_ownership_preserves_exact_variable_reservation_through_pageflip() {
+fn test_variable_direct_reservation() -> FramePresentationReservation {
     use crate::native_output::presentation::transaction::VariablePresentationReservation;
     use oblivion_one::native::buffering::{PresentationOpportunity, PresentationOpportunityId};
     use oblivion_one::native::presentation_timing::PresentationTiming;
     let anchor = MonotonicTimestampNs::new(1_000_000);
     let earliest = MonotonicTimestampNs::new(7_000_000);
-    let reservation = FramePresentationReservation::Variable(
+    FramePresentationReservation::Variable(
         VariablePresentationReservation::try_new(
             PresentationOpportunity::new(
                 PresentationOpportunityId::new(1, 2),
@@ -146,7 +145,69 @@ fn direct_ownership_preserves_exact_variable_reservation_through_pageflip() {
             PresentationTargetReason::ReactiveDouble,
         )
         .unwrap(),
+    )
+}
+
+#[test]
+fn direct_reservation_selection_preserves_confirmed_mode_and_commit_timing() {
+    use crate::native_output::presentation::kms_timing::KmsSubmitWindow;
+    use crate::native_output::presentation::transaction::OutputPresentationStateKey;
+    use oblivion_one::compositor::{DrmContentType, OutputPresentationMode};
+    let variable = test_variable_direct_reservation();
+    let target = test_target();
+    let options = DirectReservationOptions {
+        fixed: Some((target, KmsSubmitWindow::try_new(100, 40, 20, 20).unwrap())),
+        variable: variable.variable(),
+    };
+    let confirmed = OutputPresentationStateKey {
+        mode: OutputPresentationMode::AdaptiveSync,
+        content_type: DrmContentType::Graphics,
+        output_generation: 1,
+    };
+    assert_eq!(options.select(confirmed, confirmed, false), Some(variable));
+    assert_eq!(
+        options.select(confirmed, confirmed, true),
+        Some(FramePresentationReservation::Fixed(target))
     );
+    for qualified in [
+        OutputPresentationStateKey {
+            mode: OutputPresentationMode::Vsync,
+            ..confirmed
+        },
+        OutputPresentationStateKey {
+            mode: OutputPresentationMode::AdaptiveAsync,
+            ..confirmed
+        },
+        OutputPresentationStateKey {
+            output_generation: 2,
+            ..confirmed
+        },
+    ] {
+        assert_eq!(
+            options.select(qualified, confirmed, false),
+            Some(FramePresentationReservation::Fixed(target))
+        );
+    }
+    let variable_only = DirectReservationOptions {
+        fixed: None,
+        ..options
+    };
+    assert_eq!(
+        variable_only.select(confirmed, confirmed, false),
+        Some(variable)
+    );
+    assert_eq!(variable_only.select(confirmed, confirmed, true), None);
+    let fixed = OutputPresentationStateKey {
+        mode: OutputPresentationMode::Vsync,
+        ..confirmed
+    };
+    assert_eq!(variable_only.select(fixed, confirmed, false), None);
+}
+
+#[test]
+fn direct_ownership_preserves_exact_variable_reservation_through_pageflip() {
+    let reservation = test_variable_direct_reservation();
+    let earliest = MonotonicTimestampNs::new(7_000_000);
     let (lease, _) = DirectPrimaryLease::test_fixture_with_probe(test_key(), 43);
     let mut submitted = test_submitted(143, lease);
     submitted.reservation = reservation;

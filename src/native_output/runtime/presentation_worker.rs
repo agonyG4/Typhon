@@ -1763,8 +1763,7 @@ pub(super) fn finish_direct_worker_queued(
     transaction_id: OutputTransactionId,
     token: u64,
     framebuffer_id: u32,
-    direct_target: PresentationTarget,
-    submit_window: KmsSubmitWindow,
+    presentation_timing: crate::native_output::presentation::kms_timing::KmsPresentationTiming,
     direct_lease: DirectPrimaryLease,
     admission: KmsCommitAdmissionPermit,
     test_only: KmsTestOnlyPolicy,
@@ -1780,7 +1779,7 @@ pub(super) fn finish_direct_worker_queued(
         framebuffer_id,
     };
     let queued_at_ns = monotonic_now_ns()?;
-    let protocol_batch_id = {
+    let (protocol_batch_id, reservation) = {
         let transaction = output_transactions
             .transaction(transaction_id)
             .ok_or_else(|| io::Error::other("direct worker transaction disappeared"))?;
@@ -1788,11 +1787,14 @@ pub(super) fn finish_direct_worker_queued(
             OutputTransactionContent::Direct { .. } => {}
             _ => return Err(io::Error::other("direct worker transaction is not direct").into()),
         }
-        transaction
-            .descriptor()
-            .obligations()
-            .frame_batch_id()
-            .ok_or_else(|| io::Error::other("direct worker transaction has no frame batch"))?
+        (
+            transaction
+                .descriptor()
+                .obligations()
+                .frame_batch_id()
+                .ok_or_else(|| io::Error::other("direct worker transaction has no frame batch"))?,
+            transaction.descriptor().reservation(),
+        )
     };
     let mut owners = KmsBundleOwners::for_transaction(
         kind,
@@ -1823,14 +1825,8 @@ pub(super) fn finish_direct_worker_queued(
             .expect("KMS output epoch is nonzero"),
         crtc_id,
         kind,
-        reservation:
-            crate::native_output::presentation::transaction::FramePresentationReservation::Fixed(
-                direct_target,
-            ),
-        presentation_timing:
-            crate::native_output::presentation::kms_timing::KmsPresentationTiming::Fixed(
-                submit_window,
-            ),
+        reservation,
+        presentation_timing,
         validation_base: context.validation_base,
         queued_at: MonotonicTimestampNs::new(queued_at_ns),
         primary: KmsPrimaryUpdate::Framebuffer {

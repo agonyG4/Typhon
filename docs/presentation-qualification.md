@@ -346,3 +346,20 @@ mandatory fixed target. Unbound ownership is rejected without consuming the
 lease. The runtime worker admission and physical clock settlement remain
 fixed-only at this stage; variable jobs must not be enabled before the
 planner and physical validation/recovery are wired together.
+
+### Variable direct primary runtime
+
+Plan an unowned variable opportunity only in confirmed current-output
+AdaptiveSync with reactive credit one, no pending primary/fixed target,
+no active commit timing or concurrent render. Keep a fixed fallback
+option, but select the domain after exact framebuffer/mode qualification.
+A variable job carries its descriptor reservation and immediate service
+not-before through KMS worker and submitted lease. Its pageflip settles
+the variable physical clock; a bounded lower-bound violation retains the
+actual hardware ownership, records the failure and anchors conservatively
+at receipt time. The existing output-generation VRR rejection mechanism
+handles repeated unexplained violations. Client commit timing claims
+cannot travel with a variable reservation. The trace event
+`vrr_direct_timing` records the window, exact transaction, submission
+timestamps, opportunity sequences and validity without fabricating a
+compositor render or fence sample. DMA-BUF allocation policy is unchanged.

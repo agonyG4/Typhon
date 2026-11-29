@@ -3114,8 +3114,6 @@ impl NativeRuntime {
                 *last_primary_presented_at_ns = Some(presented_at_ns);
                 let mut completed_physical_identity = None;
                 if direct_pending {
-                    let prepared_physical = presentation_deadline.prepare_presented(presented_at);
-                    let actual_logical_sequence = prepared_physical.logical_sequence();
                     let transaction_id = match atomic_completion {
                         Some(AtomicCommitCompletion::Completed {
                             kind: AtomicCommitKind::DirectPrimary { transaction_id, .. },
@@ -3129,6 +3127,66 @@ impl NativeRuntime {
                     };
                     let pageflip_token = PageFlipToken::new(pageflip.user_data)
                         .ok_or_else(|| io::Error::other("direct pageflip token is zero"))?;
+                    let direct_info =
+                        scanout.direct_pageflip_info(transaction_id, pageflip_token)?;
+                    let reservation = direct_info.reservation;
+                    let variable_violation = reservation.variable().and_then(|_| {
+                        validate_variable_physical_time(reservation, timestamp_estimate).err()
+                    });
+                    let prepared_physical = if let Some(variable) = reservation.variable() {
+                        if let Some(violation) = variable_violation {
+                            let late_anchor = variable_anchor(reservation).is_some_and(|anchor| {
+                                late_anchor_explains_violation(
+                                    reservation,
+                                    presented_at_ns,
+                                    vrr_cadence.latest_present_before(
+                                        anchor.get().saturating_sub(LATE_ANCHOR_SEARCH_MARGIN_NS),
+                                    ),
+                                )
+                            });
+                            let rejected = !late_anchor
+                                && match &mut **scanout {
+                                    NativeScanoutBackend::AtomicEglGbm(explicit) => explicit
+                                        .note_variable_pageflip_violation(
+                                            output_epoch.get(),
+                                            compositor_receive_ns,
+                                        ),
+                                    _ => false,
+                                };
+                            frame_pacing.log(
+                                "vrr_direct_physical_lower_bound_violation",
+                                vec![
+                                    PacingField::u64("transaction_id", transaction_id.get()),
+                                    PacingField::str("reason", format!("{violation:?}")),
+                                    PacingField::bool("late_anchor", late_anchor),
+                                    PacingField::bool("vrr_rejected", rejected),
+                                ],
+                            );
+                            *queued_redraw_requested = true;
+                            *last_primary_presented_at_ns = Some(compositor_receive_ns);
+                            // The hardware flip has happened; keep its buffer
+                            // and settle the batch, using a conservative clock
+                            // anchor instead of abandoning submitted ownership.
+                            prepare_variable_physical_claim(
+                                presentation_deadline,
+                                variable,
+                                MonotonicTimestampNs::new(compositor_receive_ns),
+                            )?
+                        } else {
+                            prepare_physical_presentation_for_reservation(
+                                presentation_deadline,
+                                reservation,
+                                timestamp_estimate,
+                            )?
+                        }
+                    } else {
+                        prepare_physical_presentation_for_reservation(
+                            presentation_deadline,
+                            reservation,
+                            timestamp_estimate,
+                        )?
+                    };
+                    let actual_logical_sequence = prepared_physical.logical_sequence();
                     // A legacy fixed reservation does not make an adaptive
                     // physical pageflip evidence of a fixed KMS deadline hit.
                     if presentation_mode == OutputPresentationMode::Vsync
@@ -3223,7 +3281,34 @@ impl NativeRuntime {
                         frame_pacing,
                         scheduled_presentation_target,
                     )?;
+                    let physical_claim = prepared_physical.claim();
                     presentation_deadline.commit_presented(prepared_physical);
+                    if self.presentation_trace.enabled()
+                        && let Some(variable) = reservation.variable()
+                        && let oblivion_one::native::presentation_timing::PresentationTiming::VrrWindow {
+                            anchor, earliest_present, preferred_present, ..
+                        } = variable.timing()
+                    {
+                        self.presentation_trace.push(PresentationTransactionEvent::VrrDirectTiming {
+                            output_id: self.head.output_id,
+                            transaction_id,
+                            timestamp_ns: presented_at_ns,
+                            frame_id: direct_info.frame_id,
+                            anchor_ns: anchor.get(),
+                            earliest_present_ns: earliest_present.get(),
+                            preferred_present_ns: preferred_present.get(),
+                            submit_started_ns: direct_info.submit_started_at.get(),
+                            submit_returned_ns: direct_info.submit_returned_at.get(),
+                            pageflip_uncertainty_ns: match timestamp_estimate.uncertainty {
+                                PageflipTimestampUncertainty::BoundedNs(value) => Some(value),
+                                PageflipTimestampUncertainty::Unbounded => None,
+                            },
+                            reserved_sequence: variable.opportunity().id().sequence(),
+                            actual_sequence: physical_claim.sequence,
+                            clock_generation: physical_claim.clock_generation,
+                            physical_valid: variable_violation.is_none(),
+                        });
+                    }
                     if *kms_commit_worker_transport
                         != crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker
                     {
