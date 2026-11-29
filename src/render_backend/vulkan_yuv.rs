@@ -223,6 +223,11 @@ impl Context {
             } else {
                 vk::FormatFeatureFlags::SAMPLED_IMAGE
             };
+            let features = if flags.contains(vk::ImageCreateFlags::DISJOINT) {
+                features | vk::FormatFeatureFlags::DISJOINT
+            } else {
+                features
+            };
             if !mods.iter().any(|m| {
                 m.drm_format_modifier == modifier
                     && m.drm_format_modifier_plane_count as usize == planes
@@ -254,10 +259,12 @@ impl Context {
             {
                 return false;
             }
-            external_props
+            let features = external_props
                 .external_memory_properties
-                .external_memory_features
-                .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+                .external_memory_features;
+            features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+                && !(flags.contains(vk::ImageCreateFlags::DISJOINT)
+                    && features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY))
         }
     }
 }
@@ -316,6 +323,8 @@ struct Image {
     ctx: Rc<Context>,
     image: vk::Image,
     memory: vk::DeviceMemory,
+    extra_memory: vk::DeviceMemory,
+    extra_image: vk::Image,
     views: Vec<vk::ImageView>,
     kind: ImageKind,
     size: BufferSize,
@@ -331,6 +340,12 @@ impl Drop for Image {
             if self.image != vk::Image::null() {
                 d.destroy_image(self.image, None);
             }
+            if self.extra_image != vk::Image::null() {
+                d.destroy_image(self.extra_image, None);
+            }
+            if self.extra_memory != vk::DeviceMemory::null() {
+                d.free_memory(self.extra_memory, None);
+            }
             if self.memory != vk::DeviceMemory::null() {
                 d.free_memory(self.memory, None);
             }
@@ -340,6 +355,159 @@ impl Drop for Image {
 impl Image {
     fn import(ctx: Rc<Context>, handle: &DmabufBufferHandle, kind: ImageKind) -> Result<Self> {
         Self::import_with_usage(ctx, handle, kind, kind.usage())
+    }
+    /// Some drivers support raw-plane DMA-BUF import but not external
+    /// DISJOINT multi-planar images. Import each allocation as its own
+    /// single-plane image, preserving the producer's actual pitch and offset.
+    fn import_independent_planes(
+        ctx: Rc<Context>,
+        handle: &DmabufBufferHandle,
+        kind: ImageKind,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<Self> {
+        let ImageKind::Source(_) = kind else {
+            return Err(error("independent output planes not supported"));
+        };
+        let size = handle.size();
+        let mut result = Self {
+            ctx,
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            extra_memory: vk::DeviceMemory::null(),
+            extra_image: vk::Image::null(),
+            views: vec![],
+            kind,
+            size,
+            linear_chroma: false,
+        };
+        let views = kind.views();
+        for (index, plane) in handle.planes().iter().enumerate() {
+            let desc = plane.descriptor();
+            let format = views[index].0;
+            if !result.ctx.supported(
+                format,
+                desc.modifier.0,
+                1,
+                usage,
+                vk::ImageCreateFlags::empty(),
+            ) {
+                return Err(error(
+                    "independent raw-plane DMA-BUF format/modifier unsupported",
+                ));
+            }
+            let extent = vk::Extent3D {
+                width: if index == 0 {
+                    size.width
+                } else {
+                    size.width.div_ceil(2)
+                },
+                height: if index == 0 {
+                    size.height
+                } else {
+                    size.height.div_ceil(2)
+                },
+                depth: 1,
+            };
+            let layouts = [vk::SubresourceLayout::default()
+                .offset(desc.offset.into())
+                .row_pitch(desc.stride.into())];
+            let mut drm = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+                .drm_format_modifier(desc.modifier.0)
+                .plane_layouts(&layouts);
+            let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(DMA);
+            let info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(extent)
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .push_next(&mut drm)
+                .push_next(&mut external);
+            unsafe {
+                let d = &result.ctx.device;
+                let image = d.create_image(&info, None)?;
+                if index == 0 {
+                    result.image = image;
+                } else {
+                    result.extra_image = image;
+                }
+                let req = d.get_image_memory_requirements(image);
+                let layout = d.get_image_subresource_layout(
+                    image,
+                    vk::ImageSubresource::default()
+                        .aspect_mask(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT),
+                );
+                if layout.offset != u64::from(desc.offset)
+                    || layout.row_pitch != u64::from(desc.stride)
+                    || layout.size == 0
+                    || layout
+                        .offset
+                        .checked_add(layout.size)
+                        .is_none_or(|end| end > req.size)
+                {
+                    return Err(error(&format!(
+                        "independent plane {index} layout mismatch: {layout:?} req={req:?} producer={desc:?}"
+                    )));
+                }
+                let fd = plane.fd().try_clone_to_owned()?;
+                let mut props = vk::MemoryFdPropertiesKHR::default();
+                result
+                    .ctx
+                    .memory_fd
+                    .get_memory_fd_properties(DMA, fd.as_raw_fd(), &mut props)?;
+                let bits = props.memory_type_bits & req.memory_type_bits;
+                let memory_type = (0..result.ctx.memory.memory_type_count)
+                    .find(|i| bits & (1 << i) != 0)
+                    .ok_or_else(|| error("no compatible independent plane memory type"))?;
+                let bytes = libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END);
+                let _ = libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET);
+                if bytes <= 0 || (bytes as u64) < req.size {
+                    return Err(error(&format!(
+                        "independent plane {index} too small: {bytes} < {}",
+                        req.size
+                    )));
+                }
+                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+                let mut import = vk::ImportMemoryFdInfoKHR::default()
+                    .handle_type(DMA)
+                    .fd(fd.as_raw_fd());
+                let mem = d.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(bytes as u64)
+                        .memory_type_index(memory_type)
+                        .push_next(&mut dedicated)
+                        .push_next(&mut import),
+                    None,
+                )?;
+                let _ = fd.into_raw_fd();
+                if index == 0 {
+                    result.memory = mem;
+                } else {
+                    result.extra_memory = mem;
+                }
+                d.bind_image_memory(image, mem, 0)?;
+                result.views.push(
+                    d.create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(image)
+                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .format(format)
+                            .subresource_range(subresource(vk::ImageAspectFlags::COLOR)),
+                        None,
+                    )?,
+                );
+            }
+        }
+        result.linear_chroma = result
+            .ctx
+            .modifier_features(views[1].0, handle.planes()[1].descriptor().modifier.0)
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
+        Ok(result)
     }
     fn import_with_usage(
         ctx: Rc<Context>,
@@ -360,20 +528,30 @@ impl Image {
         }
         let modifier = planes[0].descriptor().modifier;
         let identity = fd_identity(planes[0].fd())?;
+        let mut disjoint = false;
         for (index, plane) in planes.iter().enumerate() {
             let desc = plane.descriptor();
             if desc.plane_index as usize != index
                 || desc.modifier != modifier
                 || desc.stride == 0
                 || modifier == DrmModifier::INVALID
-                || fd_identity(plane.fd())? != identity
             {
                 return Err(error(
-                    "only explicit-modifier single-object DMA-BUFs are qualified",
+                    "only explicit-modifier DMA-BUFs with matching plane modifiers are qualified",
                 ));
             }
+            disjoint |= fd_identity(plane.fd())? != identity;
         }
-        if !ctx.supported(kind.format(), modifier.0, count, usage, kind.flags()) {
+        let flags = kind.flags()
+            | if disjoint {
+                vk::ImageCreateFlags::DISJOINT
+            } else {
+                vk::ImageCreateFlags::empty()
+            };
+        if disjoint && !ctx.supported(kind.format(), modifier.0, count, usage, flags) {
+            return Self::import_independent_planes(ctx, handle, kind, usage);
+        }
+        if !ctx.supported(kind.format(), modifier.0, count, usage, flags) {
             return Err(error("unsupported Vulkan DMA-BUF format/modifier"));
         }
         let layouts: Vec<_> = planes
@@ -397,7 +575,7 @@ impl Image {
             vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&mods);
         let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(DMA);
         let info = vk::ImageCreateInfo::default()
-            .flags(kind.flags())
+            .flags(flags)
             .image_type(vk::ImageType::TYPE_2D)
             .format(kind.format())
             .extent(vk::Extent3D {
@@ -422,6 +600,8 @@ impl Image {
             ctx,
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
+            extra_memory: vk::DeviceMemory::null(),
+            extra_image: vk::Image::null(),
             views: vec![],
             kind,
             size,
@@ -430,22 +610,40 @@ impl Image {
         unsafe {
             let d = &result.ctx.device;
             result.image = d.create_image(&info, None)?;
-            let req = d.get_image_memory_requirements(result.image);
-            // A successful vkCreateImage is not sufficient. Check the
-            // actual memory planes, including the alignment gap preceding UV.
-            // This also rejects modifier-list layouts that differ from the
-            // client's explicit offsets or pitches.
+            let memory_aspects = [
+                vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+                vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+            ];
+            let mut requirements = [vk::MemoryRequirements::default(); 2];
+            if disjoint {
+                for (index, aspect) in memory_aspects.into_iter().enumerate() {
+                    let mut plane =
+                        vk::ImagePlaneMemoryRequirementsInfo::default().plane_aspect(aspect);
+                    let info = vk::ImageMemoryRequirementsInfo2::default()
+                        .image(result.image)
+                        .push_next(&mut plane);
+                    let mut dedicated = vk::MemoryDedicatedRequirements::default();
+                    let mut req = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+                    d.get_image_memory_requirements2(&info, &mut req);
+                    requirements[index] = req.memory_requirements;
+                    if dedicated.requires_dedicated_allocation != 0 {
+                        return Err(error(
+                            "disjoint plane requires unsupported dedicated allocation",
+                        ));
+                    }
+                }
+            } else {
+                requirements[0] = d.get_image_memory_requirements(result.image);
+            }
+            // Validate the actual memory layout per object; never use logical
+            // width or an inferred offset in place of the producer metadata.
             for (index, plane) in planes.iter().enumerate() {
-                let aspect = match index {
-                    0 => vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
-                    1 => vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
-                    _ => return Err(error("unsupported memory plane")),
-                };
                 let layout = d.get_image_subresource_layout(
                     result.image,
-                    vk::ImageSubresource::default().aspect_mask(aspect),
+                    vk::ImageSubresource::default().aspect_mask(memory_aspects[index]),
                 );
                 let desc = plane.descriptor();
+                let req = requirements[if disjoint { index } else { 0 }];
                 if layout.offset != u64::from(desc.offset)
                     || layout.row_pitch != u64::from(desc.stride)
                     || layout.size == 0
@@ -454,43 +652,75 @@ impl Image {
                         .checked_add(layout.size)
                         .is_none_or(|end| end > req.size)
                 {
-                    return Err(error(
-                        "Vulkan DMA-BUF memory layout does not match producer or exceeds memory requirements",
-                    ));
+                    return Err(error(&format!(
+                        "Vulkan DMA-BUF plane {index} layout mismatch: driver offset={} pitch={} size={} req={}, producer offset={} pitch={}",
+                        layout.offset,
+                        layout.row_pitch,
+                        layout.size,
+                        req.size,
+                        desc.offset,
+                        desc.stride
+                    )));
                 }
             }
-
-            let fd = planes[0].fd().try_clone_to_owned()?;
-            let mut props = vk::MemoryFdPropertiesKHR::default();
-            result
-                .ctx
-                .memory_fd
-                .get_memory_fd_properties(DMA, fd.as_raw_fd(), &mut props)?;
-            let bits = props.memory_type_bits & req.memory_type_bits;
-            let index = (0..result.ctx.memory.memory_type_count)
-                .find(|i| bits & (1 << i) != 0)
-                .ok_or_else(|| error("no compatible DMA-BUF memory type"))?;
-            // DMA-BUF size is discoverable with SEEK_END. Do not guess the
-            // exporter allocation size from logical width or plane offsets.
-            let bytes = libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END);
-            let _ = libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET);
-            if bytes <= 0 || (bytes as u64) < req.size {
-                return Err(error("DMA-BUF smaller than image requirements"));
-            }
-            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(result.image);
-            let mut import = vk::ImportMemoryFdInfoKHR::default()
-                .handle_type(DMA)
-                .fd(fd.as_raw_fd());
-            result.memory = d.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
+            for index in 0..if disjoint { 2 } else { 1 } {
+                let req = requirements[index];
+                let fd = planes[index].fd().try_clone_to_owned()?;
+                let mut props = vk::MemoryFdPropertiesKHR::default();
+                result
+                    .ctx
+                    .memory_fd
+                    .get_memory_fd_properties(DMA, fd.as_raw_fd(), &mut props)?;
+                let bits = props.memory_type_bits & req.memory_type_bits;
+                let memory_type = (0..result.ctx.memory.memory_type_count)
+                    .find(|i| bits & (1 << i) != 0)
+                    .ok_or_else(|| error("no compatible DMA-BUF memory type"))?;
+                let bytes = libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END);
+                let _ = libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET);
+                if bytes <= 0 || (bytes as u64) < req.size {
+                    return Err(error("DMA-BUF smaller than image requirements"));
+                }
+                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(result.image);
+                let mut import = vk::ImportMemoryFdInfoKHR::default()
+                    .handle_type(DMA)
+                    .fd(fd.as_raw_fd());
+                let info = vk::MemoryAllocateInfo::default()
                     .allocation_size(bytes as u64)
-                    .memory_type_index(index)
-                    .push_next(&mut dedicated)
-                    .push_next(&mut import),
-                None,
-            )?;
-            let _ = fd.into_raw_fd(); // Vulkan owns it only after success.
-            d.bind_image_memory(result.image, result.memory, 0)?;
+                    .memory_type_index(memory_type)
+                    .push_next(&mut import);
+                // Vulkan forbids dedicated allocations for DISJOINT images.
+                let info = if disjoint {
+                    info
+                } else {
+                    info.push_next(&mut dedicated)
+                };
+                let mem = d.allocate_memory(&info, None)?;
+                let _ = fd.into_raw_fd();
+                if index == 0 {
+                    result.memory = mem;
+                } else {
+                    result.extra_memory = mem;
+                }
+            }
+            if disjoint {
+                let mut p0 =
+                    vk::BindImagePlaneMemoryInfo::default().plane_aspect(memory_aspects[0]);
+                let mut p1 =
+                    vk::BindImagePlaneMemoryInfo::default().plane_aspect(memory_aspects[1]);
+                let binds = [
+                    vk::BindImageMemoryInfo::default()
+                        .image(result.image)
+                        .memory(result.memory)
+                        .push_next(&mut p0),
+                    vk::BindImageMemoryInfo::default()
+                        .image(result.image)
+                        .memory(result.extra_memory)
+                        .push_next(&mut p1),
+                ];
+                d.bind_image_memory2(&binds)?;
+            } else {
+                d.bind_image_memory(result.image, result.memory, 0)?;
+            }
             for (format, aspect) in kind.views() {
                 result.views.push(
                     d.create_image_view(
@@ -788,6 +1018,7 @@ struct Job {
     exported: bool,
     output_id: BufferId,
     source_id: BufferId,
+    source_objects: [Option<(libc::dev_t, libc::ino_t)>; 2],
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -971,11 +1202,28 @@ impl VulkanYuvBackend {
         }
         if source.planes().is_empty()
             || output.planes().is_empty()
-            || fd_identity(source.planes()[0].fd())? == fd_identity(output.planes()[0].fd())?
             || source.size() != output.size()
             || Yuv420Format::from_fourcc(source.format().as_fourcc()) != Some(conversion.format)
         {
             return Err(error("invalid or aliased Vulkan YUV conversion input"));
+        }
+        if source.planes().len() != 2 || output.planes().len() != 1 {
+            return Err(error("invalid YUV conversion plane count"));
+        }
+        let output_identity = fd_identity(output.planes()[0].fd())?;
+        let source_objects = [
+            Some(fd_identity(source.planes()[0].fd())?),
+            Some(fd_identity(source.planes()[1].fd())?),
+        ];
+        if source_objects.contains(&Some(output_identity)) {
+            return Err(error("aliased Vulkan YUV plane and output"));
+        }
+        if self.jobs.iter().any(|job| {
+            source_objects
+                .iter()
+                .any(|id| job.source_objects.contains(id))
+        }) {
+            return Err(error("Vulkan YUV source allocation already in flight"));
         }
         let src = self.cached(source_id, source, ImageKind::Source(conversion.format))?;
         let dst = self.cached(output_id, output, ImageKind::Output)?;
@@ -998,6 +1246,7 @@ impl VulkanYuvBackend {
             exported: false,
             output_id: output_id.id(),
             source_id: source_id.id(),
+            source_objects,
         };
         let slot = job.slot.as_ref().unwrap();
         let d = &self.ctx.device;
@@ -1051,6 +1300,15 @@ impl VulkanYuvBackend {
             let read = vk::AccessFlags::SHADER_READ;
             let write = vk::AccessFlags::SHADER_WRITE;
             let stages = vk::PipelineStageFlags::COMPUTE_SHADER;
+            let source_barrier = barrier(&job.source, true, read, source_layout);
+            let output_barrier = barrier(&job.output, true, write, output_layout);
+            let mut barriers = [source_barrier, output_barrier, output_barrier];
+            let barrier_count = if job.source.extra_image != vk::Image::null() {
+                barriers[1] = source_barrier.image(job.source.extra_image);
+                3
+            } else {
+                2
+            };
             d.cmd_pipeline_barrier(
                 cmd,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -1058,10 +1316,7 @@ impl VulkanYuvBackend {
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
-                &[
-                    barrier(&job.source, true, read, source_layout),
-                    barrier(&job.output, true, write, output_layout),
-                ],
+                &barriers[..barrier_count],
             );
             d.cmd_bind_pipeline(
                 cmd,
@@ -1144,6 +1399,15 @@ impl VulkanYuvBackend {
                 job.output.size.height.div_ceil(tile_y),
                 1,
             );
+            let source_barrier = barrier(&job.source, false, read, source_layout);
+            let output_barrier = barrier(&job.output, false, write, output_layout);
+            let mut barriers = [source_barrier, output_barrier, output_barrier];
+            let barrier_count = if job.source.extra_image != vk::Image::null() {
+                barriers[1] = source_barrier.image(job.source.extra_image);
+                3
+            } else {
+                2
+            };
             d.cmd_pipeline_barrier(
                 cmd,
                 stages,
@@ -1151,10 +1415,7 @@ impl VulkanYuvBackend {
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
-                &[
-                    barrier(&job.source, false, read, source_layout),
-                    barrier(&job.output, false, write, output_layout),
-                ],
+                &barriers[..barrier_count],
             );
             d.end_command_buffer(cmd)?;
             let mut wait_count = 0;
@@ -1501,53 +1762,87 @@ const IMPORT_READ_FENCE: libc::c_ulong = (1 << 30) | (8 << 16) | (98 << 8) | 3;
 /// Export the reservation-object writer fence before reading a DMA-BUF.
 /// The explicit Wayland acquire point must already have been admitted by
 /// the compositor's transaction scheduler.
-pub fn export_dmabuf_read_acquire(handle: &DmabufBufferHandle) -> io::Result<OwnedFd> {
-    let plane = handle
-        .planes()
-        .first()
-        .ok_or_else(|| io::Error::other("missing DMA-BUF plane"))?;
-    let identity = fd_identity(plane.fd())?;
-    for other in handle.planes().iter().skip(1) {
-        if fd_identity(other.fd())? != identity {
-            return Err(io::Error::other(
-                "disjoint DMA-BUF fences are not qualified",
-            ));
+#[repr(C)]
+struct SyncMergeData {
+    name: [u8; 32],
+    fd2: i32,
+    fence: i32,
+    flags: u32,
+    pad: u32,
+}
+const SYNC_IOC_MERGE: libc::c_ulong = (3 << 30) | (48 << 16) | (b'>' as libc::c_ulong) << 8 | 3;
+fn unique_dmabuf_fds(handle: &DmabufBufferHandle) -> io::Result<[Option<BorrowedFd<'_>>; 4]> {
+    if handle.planes().is_empty() || handle.planes().len() > 4 {
+        return Err(io::Error::other("invalid DMA-BUF plane count"));
+    }
+    let mut objects = [None; 4];
+    let mut identities = [None; 4];
+    let mut count = 0;
+    for plane in handle.planes() {
+        let identity = Some(fd_identity(plane.fd())?);
+        if !identities[..count].contains(&identity) {
+            identities[count] = identity;
+            objects[count] = Some(plane.fd());
+            count += 1;
         }
     }
-    let mut arg = DmabufSyncFile {
-        flags: DMA_BUF_READ,
-        fd: -1,
-    };
-    let ret = unsafe { libc::ioctl(plane.fd().as_raw_fd(), EXPORT_READ_FENCE, &mut arg) };
-    if ret < 0 {
-        return Err(io::Error::last_os_error());
+    Ok(objects)
+}
+pub fn export_dmabuf_read_acquire(handle: &DmabufBufferHandle) -> io::Result<OwnedFd> {
+    let mut merged: Option<OwnedFd> = None;
+    for object in unique_dmabuf_fds(handle)?.into_iter().flatten() {
+        let mut arg = DmabufSyncFile {
+            flags: DMA_BUF_READ,
+            fd: -1,
+        };
+        if unsafe { libc::ioctl(object.as_raw_fd(), EXPORT_READ_FENCE, &mut arg) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if arg.fd < 0 {
+            return Err(io::Error::other("invalid exported DMA-BUF fence"));
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(arg.fd) };
+        merged = Some(if let Some(first) = merged {
+            let mut data = SyncMergeData {
+                name: [0; 32],
+                fd2: fd.as_raw_fd(),
+                fence: -1,
+                flags: 0,
+                pad: 0,
+            };
+            data.name[..10].copy_from_slice(b"typhon-yuv");
+            if unsafe { libc::ioctl(first.as_raw_fd(), SYNC_IOC_MERGE, &mut data) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if data.fence < 0 {
+                return Err(io::Error::other("invalid merged DMA-BUF fence"));
+            }
+            unsafe { OwnedFd::from_raw_fd(data.fence) }
+        } else {
+            fd
+        });
     }
-    if arg.fd < 0 {
-        return Err(io::Error::other("invalid exported DMA-BUF fence"));
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(arg.fd) })
+    merged.ok_or_else(|| io::Error::other("missing DMA-BUF fence"))
 }
 
-/// Protect implicit producers that recycle the source after wl_buffer.release.
-/// The ioctl borrows the sync-file; it does not consume the FD.
+/// Protect every independently allocated plane before the producer recycles
+/// its buffer. Attempt all objects even if one import fails; callers must
+/// synchronously complete GPU reads on any error before releasing the source.
 pub fn import_dmabuf_read_completion(
     handle: &DmabufBufferHandle,
     completion: BorrowedFd<'_>,
 ) -> io::Result<()> {
-    let plane = handle
-        .planes()
-        .first()
-        .ok_or_else(|| io::Error::other("missing DMA-BUF plane"))?;
-    let mut arg = DmabufSyncFile {
-        flags: DMA_BUF_READ,
-        fd: completion.as_raw_fd(),
-    };
-    let ret = unsafe { libc::ioctl(plane.fd().as_raw_fd(), IMPORT_READ_FENCE, &mut arg) };
-    if ret < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    let mut failure = None;
+    for object in unique_dmabuf_fds(handle)?.into_iter().flatten() {
+        let mut arg = DmabufSyncFile {
+            flags: DMA_BUF_READ,
+            fd: completion.as_raw_fd(),
+        };
+        if unsafe { libc::ioctl(object.as_raw_fd(), IMPORT_READ_FENCE, &mut arg) } < 0 {
+            failure = Some(io::Error::last_os_error());
+        }
     }
+    failure.map_or(Ok(()), Err)
 }
 
 fn fence_ready(fd: BorrowedFd<'_>) -> bool {
@@ -1662,6 +1957,8 @@ impl YuvQualificationProducer {
             ctx: ctx.clone(),
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
+            extra_memory: vk::DeviceMemory::null(),
+            extra_image: vk::Image::null(),
             views: vec![],
             kind,
             size,
@@ -2141,6 +2438,8 @@ pub mod qualification {
             ctx: ctx.clone(),
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
+            extra_memory: vk::DeviceMemory::null(),
+            extra_image: vk::Image::null(),
             views: vec![],
             kind,
             size,
@@ -2213,6 +2512,238 @@ mod tests {
     #[test]
     fn vulkan_yuv_lazy_backend_does_not_create_a_device() {
         assert!(!LazyYuvBackend::default().is_initialized());
+    }
+    #[test]
+    #[ignore = "real GPU independently allocated raw planes"]
+    fn vulkan_yuv_independent_plane_import_and_fences() {
+        use super::super::buffer::{
+            BufferIdAllocator, DmabufPlane, DmabufPlaneDescriptor, DrmFormat,
+        };
+        use std::fs::OpenOptions;
+        let open = || -> OwnedFd {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/dri/renderD128")
+                .unwrap()
+                .into()
+        };
+        let producer = Context::new(226, 128).unwrap();
+        let mut backend = VulkanYuvBackend::new(226, 128).unwrap();
+        let mut pool = RgbOutputPool::new(open(), vec![0x0300000000606011]).unwrap();
+        let mut ids = BufferIdAllocator::default();
+        let size = BufferSize::new(1920, 1080).unwrap();
+        let modifier = 0x0300000000606014;
+        for (format, raw_formats) in [
+            (
+                Yuv420Format::Nv12,
+                [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM],
+            ),
+            (
+                Yuv420Format::P010,
+                [vk::Format::R16_UNORM, vk::Format::R16G16_UNORM],
+            ),
+        ] {
+            let mut planes = Vec::new();
+            for (i, raw) in raw_formats.into_iter().enumerate() {
+                let scale = if i == 0 { 1 } else { 2 };
+                let ctx = producer.clone();
+                let extent = BufferSize::new(size.width / scale, size.height / scale).unwrap();
+                let mods = [modifier];
+                let mut drm = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
+                    .drm_format_modifiers(&mods);
+                let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(DMA);
+                let info = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(raw)
+                    .extent(vk::Extent3D {
+                        width: extent.width,
+                        height: extent.height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                    .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED)
+                    .push_next(&mut drm)
+                    .push_next(&mut external);
+                let mut image = Image {
+                    ctx: ctx.clone(),
+                    image: vk::Image::null(),
+                    memory: vk::DeviceMemory::null(),
+                    extra_memory: vk::DeviceMemory::null(),
+                    extra_image: vk::Image::null(),
+                    views: vec![],
+                    kind: ImageKind::Source(format),
+                    size: extent,
+                    linear_chroma: false,
+                };
+                unsafe {
+                    let d = &ctx.device;
+                    image.image = d.create_image(&info, None).unwrap();
+                    let req = d.get_image_memory_requirements(image.image);
+                    let memory_type = (0..ctx.memory.memory_type_count)
+                        .find(|j| req.memory_type_bits & (1 << j) != 0)
+                        .unwrap();
+                    let mut dedicated =
+                        vk::MemoryDedicatedAllocateInfo::default().image(image.image);
+                    let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(DMA);
+                    image.memory = d
+                        .allocate_memory(
+                            &vk::MemoryAllocateInfo::default()
+                                .allocation_size(req.size)
+                                .memory_type_index(memory_type)
+                                .push_next(&mut dedicated)
+                                .push_next(&mut export),
+                            None,
+                        )
+                        .unwrap();
+                    d.bind_image_memory(image.image, image.memory, 0).unwrap();
+                    let mut staging = ProbeStaging {
+                        ctx: ctx.clone(),
+                        buffer: vk::Buffer::null(),
+                        memory: vk::DeviceMemory::null(),
+                        pool: vk::CommandPool::null(),
+                        submitted: false,
+                    };
+                    staging.pool = d
+                        .create_command_pool(
+                            &vk::CommandPoolCreateInfo::default().queue_family_index(ctx.family),
+                            None,
+                        )
+                        .unwrap();
+                    let cmd = d
+                        .allocate_command_buffers(
+                            &vk::CommandBufferAllocateInfo::default()
+                                .command_pool(staging.pool)
+                                .level(vk::CommandBufferLevel::PRIMARY)
+                                .command_buffer_count(1),
+                        )
+                        .unwrap()[0];
+                    d.begin_command_buffer(
+                        cmd,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                    .unwrap();
+                    let transition = vk::ImageMemoryBarrier::default()
+                        .image(image.image)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .subresource_range(subresource(vk::ImageAspectFlags::COLOR));
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[transition],
+                    );
+                    d.cmd_clear_color_image(
+                        cmd,
+                        image.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk::ClearColorValue {
+                            float32: [0.5, 0.5, 0.0, 1.0],
+                        },
+                        &[subresource(vk::ImageAspectFlags::COLOR)],
+                    );
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[barrier(
+                            &image,
+                            false,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        )],
+                    );
+                    d.end_command_buffer(cmd).unwrap();
+                    d.queue_submit(
+                        ctx.queue,
+                        &[vk::SubmitInfo::default().command_buffers(&[cmd])],
+                        vk::Fence::null(),
+                    )
+                    .unwrap();
+                    staging.submitted = true;
+                    d.queue_wait_idle(ctx.queue).unwrap();
+                    staging.submitted = false;
+                    let fd = OwnedFd::from_raw_fd(
+                        ctx.memory_fd
+                            .get_memory_fd(
+                                &vk::MemoryGetFdInfoKHR::default()
+                                    .memory(image.memory)
+                                    .handle_type(DMA),
+                            )
+                            .unwrap(),
+                    );
+                    let layout = d.get_image_subresource_layout(
+                        image.image,
+                        vk::ImageSubresource::default()
+                            .aspect_mask(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT),
+                    );
+                    planes.push(DmabufPlane::new(
+                        fd,
+                        DmabufPlaneDescriptor {
+                            plane_index: i as u32,
+                            offset: layout.offset.try_into().unwrap(),
+                            stride: layout.row_pitch.try_into().unwrap(),
+                            modifier: DrmModifier(modifier),
+                        },
+                    ));
+                }
+            }
+            let fourcc = if format == Yuv420Format::Nv12 {
+                *b"NV12"
+            } else {
+                *b"P010"
+            };
+            let source = DmabufBufferHandle::new(
+                size,
+                DrmFormat::from_fourcc(u32::from_le_bytes(fourcc)),
+                planes,
+            )
+            .unwrap();
+            assert_ne!(
+                fd_identity(source.planes()[0].fd()).unwrap(),
+                fd_identity(source.planes()[1].fd()).unwrap()
+            );
+            let id = ids.allocate().unwrap();
+            let lease = pool
+                .convert(
+                    &mut backend,
+                    &mut ids,
+                    &id,
+                    &source,
+                    Yuv420Conversion::default_for(format),
+                    Some(export_dmabuf_read_acquire(&source).unwrap()),
+                )
+                .unwrap();
+            if let Some(fd) = lease.ready.as_ref() {
+                import_dmabuf_read_completion(&source, fd.as_fd()).unwrap();
+                let mut poll = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                assert_eq!(unsafe { libc::poll(&mut poll, 1, 3000) }, 1);
+                assert!(fence_ready(fd.as_fd()));
+            }
+            pool.release(lease, ConsumerRelease::AlreadyComplete)
+                .unwrap();
+            backend.reap().unwrap();
+        }
     }
     #[test]
     #[ignore = "real GPU multi-video output pool qualification"]

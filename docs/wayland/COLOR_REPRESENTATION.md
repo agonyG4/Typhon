@@ -380,3 +380,67 @@ suite passed 47/48 tests; the remaining alpha-preview assertion assumed
 The assertion now accepts one level of intermediate quantization while
 requiring exact premultiplication and channel isolation, exact endpoints,
 and matching GPU/SHM captures.
+
+
+## Decoder-owned independent plane allocations
+
+Real VA-API decoding via the NVIDIA NVDEC direct backend exports NV12
+and P010 as separate Y and UV DRM objects (modifier
+0x0300000000606014, 1920x1080). The driver returns invalid VASurfaceID
+for composed-layer export, even when requested before separate-layer
+export. MPV's dmabuf-wayland output failed to initialize, while its
+gpu-next/NVDEC route worked and submitted RGB. Firefox and Brave also
+submitted RGB; hardware decoding was not established in those browsers.
+
+The Vulkan importer now distinguishes shared-object and independently
+allocated planes. Native DISJOINT support is queried with the exact
+usage and image flags; each memory plane has its own requirements,
+allocation and binding. Drivers rejecting external disjoint images can
+instead use two independent single-plane sampled images (R8/RG8 or
+packed R10X6/R10X6G10X6). Actual modifier, pitch, offset and allocation
+extent are validated before binding; the compute shader is unchanged.
+Ownership transitions cover both images. Reservation-object acquire
+fences are merged with SYNC_IOC_MERGE, and the read completion fence is
+installed on every distinct DMA-BUF. Overlapping source allocations
+cannot be queued concurrently through different buffer identities.
+Barrier and fence-object lists are fixed-size, stack allocated.
+
+A real decoder fixture decoded one 1920x1080 frame of H.264/NV12 and
+one HEVC/P010 frame, exported the two actual decoder-owned DMA-BUFs,
+converted through the Vulkan backend, and read the RGB result through
+EGL. Comparison against independently software-decoded YUV samples
+and the CPU matrix/chroma reference: 2,073,600 pixels per format,
+zero pixels exceeding a two-level tolerance, maximum channel error
+one for both formats. The fixture lived in /tmp/typhon-video-qualification
+and /tmp/yuv-disjoint-real.rs; not a production playback benchmark.
+
+No Wayland admission or experimental renderer gate was broadened:
+decoder modifier/layout validation is evidence for the import backend,
+not yet proof of sustained client playback, repeated source recycling,
+or complete compositor synchronization. Native multi-planar DISJOINT
+binding is implemented but not exercised on this NVIDIA driver.
+
+
+### Continuous decoder recycling qualification
+
+After restart, all five Vulkan backend tests passed, including the
+independent-plane regression using separately exported Vulkan images.
+A separate VA-API/NVDEC fixture decoded 300 H.264/NV12 and 300 HEVC/P010
+1080p frames, paced at 60 Hz, exported real independent decoder planes,
+converted through the Typhon Vulkan backend and consumed the RGB result
+via EGL. It waited for consumer completion before advancing the decoder,
+so this validates sequential recycling, not concurrent asynchronous
+decoder reuse or the live Wayland admission path.
+
+NV12: 4 unique source allocation pairs, 296 reuses; completion p50/p95/max
+1.945/2.149/49.871 ms, submission p50/p95/max 0.099/0.150/1.679 ms.
+P010: 6 unique source allocation pairs, 294 reuses; completion p50/p95/max
+1.260/1.384/42.592 ms, submission p50/p95/max 0.100/0.149/2.006 ms.
+Both averaged 60.00 fps with 3 missed deadlines each (including cold
+startup/readback overhead). One submission arena was created and reused
+299 times per format; RGB pool allocation was 8 MiB each.
+Ten full-frame RGB readbacks per format were compared against independent
+software decode and CPU conversion: 41,472,000 pixels total, zero
+outside tolerance two, maximum absolute channel error one.
+This isolated fixture is not a direct KWin comparison or live compositor
+frame-pacing measurement. The Wayland admission gate remains unchanged.
