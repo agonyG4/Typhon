@@ -2990,9 +2990,9 @@ impl NativeRuntime {
                 matches!(completion, PageFlipCompletionResult::Completed { .. })
                     .then_some(super::super::vrr_cadence::VrrPresentKind::Primary)
             };
-            if let Some(kind) = vrr_present_kind {
+            let vrr_observation = vrr_present_kind.map(|kind| {
                 let pending_kind = atomic_commit_arbiter.pending_atomic_kind();
-                let observation = super::super::vrr_cadence::VrrPresentObservation {
+                super::super::vrr_cadence::VrrPresentObservation {
                     kind,
                     presented_at_ns: u64::from(pageflip.timestamp.seconds) * 1_000_000_000
                         + u64::from(pageflip.timestamp.microseconds) * 1_000,
@@ -3005,16 +3005,13 @@ impl NativeRuntime {
                     output_generation: output_epoch.get(),
                     primary_pending: pending_kind.is_some_and(|kind| kind.is_primary()),
                     cursor_pending: pending_kind.is_some_and(|kind| !kind.is_primary()),
-                };
+                }
+            });
+            if let Some(observation) = vrr_observation {
                 vrr_cadence.observe_present(observation);
                 if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout {
                     explicit
                         .set_desktop_vrr_cadence_unstable(vrr_cadence.desktop_cadence_unstable());
-                }
-                if observation.capabilities.relevant() {
-                    perf.log("native.vrr_cadence", || {
-                        vrr_cadence.trace_fields(self.head.output_id.get(), &observation)
-                    });
                 }
             }
             if matches!(completion, PageFlipCompletionResult::Completed { .. }) {
@@ -4547,6 +4544,13 @@ impl NativeRuntime {
                     cursor_before_pageflip,
                     presented_planes.cursor,
                 );
+            }
+            if let Some(observation) =
+                vrr_observation.filter(|observation| observation.capabilities.relevant())
+            {
+                perf.log("native.vrr_cadence", || {
+                    vrr_cadence.trace_fields(self.head.output_id.get(), &observation)
+                });
             }
         }
         if let Some(start_ns) = slow_post_wake_after_pageflip_start_ns {

@@ -57,6 +57,9 @@ pub(crate) struct SecondaryFrameHold {
     intervals: [u64; OWNER_INTERVALS],
     interval_count: usize,
     next_interval: usize,
+    interval_estimate_ns: Option<u64>,
+    stable_interval_ns: Option<u64>,
+    observed_scene_generation: Option<u64>,
     held_until_ns: Option<u64>,
     held_since_ns: Option<u64>,
 }
@@ -93,10 +96,40 @@ impl SecondaryFrameHold {
                 self.next_interval = (self.next_interval + 1) % OWNER_INTERVALS;
                 self.interval_count = (self.interval_count + 1).min(OWNER_INTERVALS);
             }
+            self.refresh_interval_estimate();
         }
     }
 
-    fn owner_interval_estimate_ns(&self) -> Option<u64> {
+    /// Publish a fresh owner observation from the normal scene planning path.
+    pub(crate) fn observe_scene_owner(
+        &mut self,
+        now_ns: u64,
+        generation: u64,
+        owner: Option<(u32, u64)>,
+    ) {
+        self.observe_owner(now_ns, owner);
+        self.observed_scene_generation = Some(generation);
+    }
+
+    /// Fast cursor service never rescans the scene; stale evidence cannot hold it.
+    pub(crate) fn cached_owner_prediction_ns(&self, generation: u64, now_ns: u64) -> Option<u64> {
+        if self.observed_scene_generation != Some(generation) {
+            return None;
+        }
+        self.next_stable_owner_commit_ns(now_ns)
+    }
+
+    fn refresh_interval_estimate(&mut self) {
+        self.interval_estimate_ns = self.compute_owner_interval_ns();
+        self.stable_interval_ns = self.interval_estimate_ns.filter(|&interval| {
+            let tolerance = (interval / 5).max(500_000);
+            self.intervals[..self.interval_count]
+                .iter()
+                .all(|sample| sample.abs_diff(interval) <= tolerance)
+        });
+    }
+
+    fn compute_owner_interval_ns(&self) -> Option<u64> {
         if self.interval_count < MIN_OWNER_INTERVALS {
             return None;
         }
@@ -124,7 +157,7 @@ impl SecondaryFrameHold {
                 return None;
             }
             let last_owner_change_ns = self.last_owner_change_ns?;
-            let estimate = self.owner_interval_estimate_ns()?;
+            let estimate = self.interval_estimate_ns?;
             let until = last_owner_change_ns
                 .saturating_add(estimate.saturating_add(HOLD_SLACK_NS).min(MAX_HOLD_NS));
             (now_ns < until).then_some(until)
@@ -174,20 +207,13 @@ impl SecondaryFrameHold {
     }
 
     pub(crate) fn owner_interval_ns(&self) -> u64 {
-        self.owner_interval_estimate_ns().unwrap_or(0)
+        self.interval_estimate_ns.unwrap_or(0)
     }
 
     /// Predict the next owner commit only for a reasonably stable cadence.
     /// Never extrapolate over a missed frame or paused owner.
     pub(crate) fn next_stable_owner_commit_ns(&self, now_ns: u64) -> Option<u64> {
-        let interval = self.owner_interval_estimate_ns()?;
-        let tolerance = (interval / 5).max(500_000);
-        if self.intervals[..self.interval_count]
-            .iter()
-            .any(|sample| sample.abs_diff(interval) > tolerance)
-        {
-            return None;
-        }
+        let interval = self.stable_interval_ns?;
         let next = self.last_owner_change_ns?.saturating_add(interval);
         (next >= now_ns).then_some(next)
     }
@@ -211,6 +237,20 @@ mod tests {
             now += FRAME_60;
         }
         now - FRAME_60
+    }
+
+    #[test]
+    fn cached_owner_prediction_requires_current_scene_generation() {
+        let mut hold = SecondaryFrameHold::default();
+        let last = owner_at_60(&mut hold, 1_000 * MS, 8);
+        hold.observe_scene_owner(last, 42, Some((7, 8)));
+        assert_eq!(
+            hold.cached_owner_prediction_ns(42, last + MS),
+            Some(last + FRAME_60)
+        );
+        assert_eq!(hold.cached_owner_prediction_ns(43, last + MS), None);
+        hold.observe_scene_owner(last + MS, 43, None);
+        assert_eq!(hold.cached_owner_prediction_ns(43, last + MS), None);
     }
 
     #[test]

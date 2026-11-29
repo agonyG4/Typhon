@@ -1760,8 +1760,12 @@ mod tests {
             KmsModeTiming::from_mode(&drm_mode_modeinfo::default(), REFRESH_NS),
             7,
         );
-        let opportunity =
+        let mut opportunity =
             plan_cursor_service_opportunity(&planner, &timing, anchor, None, 500_000).unwrap();
+        // Model a sufficiently wide preparation window; production budgets
+        // can be much narrower and must not permit this speculative wait.
+        opportunity.service_deadline_ns =
+            opportunity.submit_window.commit_complete_deadline_ns() - 3_000_000;
         let deadline = opportunity.service_deadline_ns;
         let expected = deadline + 1_000_000;
         let until = expected + 500_000;
@@ -1820,8 +1824,12 @@ mod tests {
             KmsModeTiming::from_mode(&drm_mode_modeinfo::default(), REFRESH_NS),
             7,
         );
-        let opportunity =
+        let mut opportunity =
             plan_cursor_service_opportunity(&planner, &timing, anchor, None, 500_000).unwrap();
+        // Model a sufficiently wide preparation window; production budgets
+        // can be much narrower and must not permit this speculative wait.
+        opportunity.service_deadline_ns =
+            opportunity.submit_window.commit_complete_deadline_ns() - 3_000_000;
         let deadline = opportunity.service_deadline_ns;
         for (eligible, expected) in [
             (false, Some(deadline + 1_000_000)),
@@ -1839,6 +1847,34 @@ mod tests {
         assert!(arbitration.wake_deadline_ns(deadline).is_some());
         arbitration.update_vrr_piggyback_hold(deadline + 100_000, true, None, false);
         assert_eq!(arbitration.wake_deadline_ns(deadline + 100_000), None);
+    }
+
+    #[test]
+    fn vrr_cursor_hold_respects_physical_window_and_software_transition() {
+        let refresh = 1_000_000_000 / 165;
+        let anchor = MonotonicTimestampNs::new(3_000_000_000);
+        let mut planner = PresentationDeadlinePlanner::new(Duration::from_nanos(refresh));
+        planner.note_presented(anchor);
+        let timing = CursorTimingDomain::new(
+            KmsModeTiming::from_mode(&drm_mode_modeinfo::default(), refresh),
+            7,
+        );
+        let mut opportunity =
+            plan_cursor_service_opportunity(&planner, &timing, anchor, None, 500_000).unwrap();
+        let cap = opportunity.submit_window.commit_complete_deadline_ns()
+            - opportunity.dispatch_budget_ns
+            - 100_000;
+        opportunity.service_deadline_ns = cap - 400_000;
+        let deadline = opportunity.service_deadline_ns;
+        let mut arbitration = NativeCursorOutputArbitration::default();
+        arbitration.request_hardware_for_opportunity(1, anchor.get(), opportunity);
+        arbitration.update_vrr_piggyback_hold(deadline, true, Some(cap + 1), false);
+        assert!(arbitration.due(deadline));
+        arbitration.update_vrr_piggyback_hold(deadline, true, Some(cap - 100_000), false);
+        assert_eq!(arbitration.wake_deadline_ns(deadline), Some(cap));
+        assert!(arbitration.due(cap));
+        arbitration.set_software_overlay_pending(true);
+        assert!(arbitration.due(deadline));
     }
 
     #[test]

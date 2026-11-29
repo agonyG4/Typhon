@@ -581,7 +581,7 @@ impl NativeRuntime {
             perf,
         );
         let _ = client_cursor;
-        let (cursor_output_work_changed, cursor_deadline_due, _) = update_cursor_output_arbitration(
+        let (cursor_output_work_changed, _, _) = update_cursor_output_arbitration(
             cursor_output_arbitration,
             *cursor_scheduling_policy,
             cursor_epoch,
@@ -592,6 +592,61 @@ impl NativeRuntime {
             hardware_cursor_work_pending,
             cursor_service_opportunity,
         );
+        let workspace_animation_work = server.tick_workspace_overview()
+            | server.workspace_presentation_active();
+        let fullscreen_metrics = server.fullscreen_render_plan_metrics();
+        let owner = server.fullscreen_cadence_owner_content();
+        vrr_cadence.secondary_hold_mut().observe_scene_owner(
+            scheduler_now.get(),
+            server.scene_render_generation(),
+            owner,
+        );
+        let adaptive_sync_candidate = kms_backend.atomic_vrr_capable()
+            && !matches!(&**scanout, NativeScanoutBackend::AtomicEglGbm(explicit)
+                if explicit.vrr_generation_rejected(output_epoch.get()))
+            && vrr_policy
+                .cadence_blocker(
+                    fullscreen_metrics.cadence_owner_active,
+                    vrr_cadence.desktop_cadence_unstable(),
+                )
+                .is_none();
+        let cursor_hardware_usable = if client_surface_content_active {
+            client_cursor_hardware_usable
+        } else {
+            planned_cursor_hardware_usable(
+                runtime_plane_plan.as_ref(),
+                atomic_cursor.as_ref(),
+                *cursor_render_mode,
+                cursor_visible,
+            )
+        };
+        let vrr_cursor_eligible = cursor_state_changed
+            && *cursor_scheduling_policy == super::frame::NativeCursorSchedulingPolicy::Auto
+            && confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
+            && adaptive_sync_candidate
+            && owner.is_some()
+            && !server.has_pending_interactive_visual_work()
+            && cursor_hardware_usable
+            && !client_cursor_software_work
+            && vrr_cursor_piggyback_enabled()
+            && atomic_cursor
+                .as_ref()
+                .zip(effective_cursor.as_ref())
+                .is_some_and(|(cursor, desired)| cursor_position_only(cursor.current(), desired));
+        let expected_owner_ns = if vrr_cursor_eligible {
+            vrr_cadence
+                .secondary_hold()
+                .next_stable_owner_commit_ns(scheduler_now.get())
+        } else {
+            None
+        };
+        cursor_output_arbitration.update_vrr_piggyback_hold(
+            scheduler_now.get(),
+            vrr_cursor_eligible,
+            expected_owner_ns,
+            scene_changed || pending_frame_work || redraw_requested || *queued_redraw_requested,
+        );
+        let cursor_deadline_due = cursor_output_arbitration.due(scheduler_now.get());
         let cursor_work_pending = cursor_work_requires_primary_repaint(
             *cursor_scheduling_policy,
             cursor_deadline_due,
@@ -614,8 +669,7 @@ impl NativeRuntime {
             effect_work_pending: effect_demand.continuous_visible,
             effect_dirty_region: effect_demand.dirty_region.clone(),
             page_flip_pending: false,
-            workspace_animation_work: server.tick_workspace_overview()
-                | server.workspace_presentation_active(),
+            workspace_animation_work,
         });
         if let Some(start_ns) = cursor_planning_started_at_ns {
             slow_cycle_trace.record_phase(
@@ -625,13 +679,12 @@ impl NativeRuntime {
             );
         }
         let secondary_hold = vrr_cadence.secondary_hold_mut();
-        secondary_hold.observe_owner(pacing_now_ns, server.fullscreen_cadence_owner_content());
         // A solitary owner has no secondary work beside it to hold (its own
         // follow-up commits and direct scanout bump the scene too). A redraw
         // queued by a render that received demand while in flight is held
         // like any other: live, that demand was the overlay's next frame.
         let secondary_hold_eligible = super::secondary_hold::secondary_hold_enabled()
-            && !server.fullscreen_render_plan_metrics().solitary_tree_active
+            && !fullscreen_metrics.solitary_tree_active
             && confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
             && !cursor_work_pending
             && !server.has_pending_interactive_visual_work()
@@ -701,23 +754,11 @@ impl NativeRuntime {
         }
         let vrr_policy = *vrr_policy;
         let tearing_policy = oblivion_one::compositor::TearingPolicy::configured();
-        let fullscreen_metrics = server.fullscreen_render_plan_metrics();
         log_fullscreen_plan_change(server);
         let solitary_fullscreen = fullscreen_metrics.solitary_tree_active;
         let surface_async_hint = server
             .fullscreen_tree_presentation_metadata()
             .is_some_and(|metadata| metadata.hint.is_async());
-        // VRR follows the cadence owner (secondary overlays allowed); tearing
-        // still needs a solitary tree.
-        let adaptive_sync_candidate = kms_backend.atomic_vrr_capable()
-            && !matches!(&**scanout, NativeScanoutBackend::AtomicEglGbm(explicit)
-                if explicit.vrr_generation_rejected(output_epoch.get()))
-            && vrr_policy
-                .cadence_blocker(
-                    fullscreen_metrics.cadence_owner_active,
-                    vrr_cadence.desktop_cadence_unstable(),
-                )
-                .is_none();
         // Keep reactive pacing until the adaptive primary has transitioned out.
         let adaptive_sync_in_flight = confirmed_kms_presentation
             .vrr_request_confirmed_for(output_epoch.get())
@@ -968,15 +1009,6 @@ impl NativeRuntime {
             )
             .into());
         }
-        let mut cursor_hardware_usable = planned_cursor_hardware_usable(
-            runtime_plane_plan.as_ref(),
-            atomic_cursor.as_ref(),
-            *cursor_render_mode,
-            cursor_visible,
-        );
-        if client_surface_content_active {
-            cursor_hardware_usable = client_cursor_hardware_usable;
-        }
         let cursor_plane_update_usable = cursor_hardware_usable
             || atomic_cursor.as_ref().is_some_and(|cursor| {
                 cursor_state_changed && cursor.current().visible && !cursor_visible
@@ -1095,34 +1127,6 @@ impl NativeRuntime {
             || direct_candidate_changed
             || atomic_commit_blocks_cursor
             || scanout.ready_frame_queued();
-        // Prefer an imminent fullscreen owner frame for position-only
-        // cursor updates, but keep visibility/image changes on normal service.
-        let vrr_cursor_eligible = cursor_state_changed
-            && *cursor_scheduling_policy == super::frame::NativeCursorSchedulingPolicy::Auto
-            && confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
-            && adaptive_sync_candidate
-            && fullscreen_metrics.cadence_owner_active
-            && !pending_interactive_visual_work
-            && cursor_hardware_usable
-            && !client_cursor_software_work
-            && vrr_cursor_piggyback_enabled()
-            && atomic_cursor
-                .as_ref()
-                .zip(effective_cursor.as_ref())
-                .is_some_and(|(cursor, desired)| cursor_position_only(cursor.current(), desired));
-        let expected_owner_ns = if vrr_cursor_eligible {
-            vrr_cadence
-                .secondary_hold()
-                .next_stable_owner_commit_ns(scheduler_now.get())
-        } else {
-            None
-        };
-        cursor_output_arbitration.update_vrr_piggyback_hold(
-            scheduler_now.get(),
-            vrr_cursor_eligible,
-            expected_owner_ns,
-            primary_visual_work_pending || direct_candidate_changed,
-        );
         let cursor_disposition = if cursor_state_changed {
             let queued_kind = atomic_commit_arbiter.worker_queued_kind();
             let submitted_kind = atomic_commit_arbiter.kernel_submitted_kind();

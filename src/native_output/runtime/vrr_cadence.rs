@@ -3,7 +3,7 @@
 //! Observes confirmed physical presentations per output and explains them in a
 //! `native.vrr_cadence` trace. The recorded range also bounds production VRR
 //! windows (Phase 2). Counters for behavior that does not exist yet (service
-//! pulses, idle fallback, cursor piggybacking) stay at zero until the phase
+//! pulses and idle fallback) stay at zero until the phase
 //! that introduces that behavior wires them.
 
 use crate::native_output::output::{EdidVrrRange, EdidVrrRangeSource};
@@ -428,7 +428,8 @@ impl VrrCadenceRecorder {
         &mut self.secondary_hold
     }
 
-    /// Count physical primary presentations that carried a changed hardware cursor.
+    /// Count physical primary presentations that carried changed visible hardware
+    /// cursor content or position, not metadata changes or speculative holds.
     pub(crate) fn note_primary_cursor_piggyback(
         &mut self,
         mode: OutputPresentationMode,
@@ -439,9 +440,15 @@ impl VrrCadenceRecorder {
         if mode.uses_vrr()
             && current.visible
             && current.delivery == PresentedCursorDelivery::Hardware
-            && current != previous
+            && (!previous.visible
+                || previous.delivery != current.delivery
+                || previous.output_position != current.output_position
+                || previous.hotspot != current.hotspot
+                || previous.framebuffer_id != current.framebuffer_id
+                || previous.image_generation != current.image_generation)
         {
-            self.counters.vrr_cursor_piggybacks += 1;
+            self.counters.vrr_cursor_piggybacks =
+                self.counters.vrr_cursor_piggybacks.saturating_add(1);
         }
     }
 
@@ -683,6 +690,39 @@ mod tests {
         connector_capable: true,
         crtc_property_available: true,
     };
+
+    #[test]
+    fn vrr_piggyback_counts_visual_changes_not_coupling_metadata() {
+        use crate::native_output::presentation::plane::{
+            CursorCoupling, PresentedCursorDelivery, PresentedCursorState,
+        };
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, None));
+        let previous = PresentedCursorState {
+            visible: true,
+            delivery: PresentedCursorDelivery::Hardware,
+            framebuffer_id: Some(1),
+            ..PresentedCursorState::hidden()
+        };
+        let mut next = PresentedCursorState {
+            coupling: CursorCoupling::IndependentPlane,
+            ..previous
+        };
+        recorder.note_primary_cursor_piggyback(
+            OutputPresentationMode::AdaptiveSync,
+            previous,
+            next,
+        );
+        assert_eq!(recorder.counters.vrr_cursor_piggybacks, 0);
+        next.output_position.x += 1;
+        recorder.note_primary_cursor_piggyback(OutputPresentationMode::Vsync, previous, next);
+        assert_eq!(recorder.counters.vrr_cursor_piggybacks, 0);
+        recorder.note_primary_cursor_piggyback(
+            OutputPresentationMode::AdaptiveSync,
+            previous,
+            next,
+        );
+        assert_eq!(recorder.counters.vrr_cursor_piggybacks, 1);
+    }
 
     fn present(
         kind: VrrPresentKind,

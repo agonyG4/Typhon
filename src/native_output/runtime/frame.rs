@@ -1867,6 +1867,10 @@ impl NativeCursorOutputArbitration {
         });
 
         if replace_opportunity {
+            // Do not transfer speculative hold time to a new physical claim.
+            if self.vrr_piggyback_until_ns.is_some() {
+                self.vrr_piggyback_until_ns = Some(now_ns);
+            }
             self.service_opportunity = Some(opportunity);
             if self.deadline_ns.is_some_and(|deadline| deadline <= now_ns) {
                 self.cursor_service_target_misses =
@@ -2021,9 +2025,16 @@ impl NativeCursorOutputArbitration {
             self.vrr_piggyback_until_ns = None;
             return;
         };
+        let Some(opportunity) = self.service_opportunity else { return; };
+        // Preserve dispatch budget and a small reactor admission margin.
+        // A speculative hold must never intentionally miss this KMS window.
+        let physical_cap = opportunity.submit_window.commit_complete_deadline_ns()
+            .saturating_sub(opportunity.dispatch_budget_ns)
+            .saturating_sub(100_000);
         let cap = deadline
             .saturating_add(MAX_EXTRA_NS)
-            .min(since.saturating_add(MAX_AGE_NS));
+            .min(since.saturating_add(MAX_AGE_NS))
+            .min(physical_cap);
         if now_ns >= cap {
             self.vrr_piggyback_until_ns = None;
             return;
@@ -2031,6 +2042,7 @@ impl NativeCursorOutputArbitration {
         // Once armed, preserve the bound when the expected primary arrives.
         // No new hold is opened for a newer coalesced cursor epoch.
         if let Some(until) = self.vrr_piggyback_until_ns {
+            self.vrr_piggyback_until_ns = Some(until.min(cap));
             if now_ns < until && !primary_work_pending && expected_owner_ns.is_none() {
                 // Prediction was invalidated. Release immediately, and do not
                 // start a second hold for this pending response window.
@@ -2039,9 +2051,9 @@ impl NativeCursorOutputArbitration {
             return;
         }
         self.vrr_piggyback_until_ns = expected_owner_ns
-            .filter(|expected| *expected >= now_ns)
-            .map(|expected| expected.saturating_add(OWNER_SLACK_NS))
-            .filter(|until| *until > deadline && *until <= cap);
+            .filter(|expected| *expected >= now_ns && *expected <= cap)
+            .map(|expected| expected.saturating_add(OWNER_SLACK_NS).min(cap))
+            .filter(|until| *until > deadline && *until > now_ns);
     }
 
     fn vrr_piggyback_held(&self, now_ns: u64) -> bool {
@@ -2093,6 +2105,9 @@ impl NativeCursorOutputArbitration {
 
     pub(crate) fn set_software_overlay_pending(&mut self, pending: bool) {
         self.software_overlay_pending = pending;
+        if pending {
+            self.vrr_piggyback_until_ns = None;
+        }
     }
 
     pub(crate) fn reconcile_hardware_cursor_liveness(&mut self, needed: bool) {
@@ -2100,6 +2115,7 @@ impl NativeCursorOutputArbitration {
             self.hardware_cursor_pending = true;
         } else if self.hardware_cursor_pending {
             self.hardware_cursor_pending = false;
+            self.vrr_piggyback_until_ns = None;
             if !self.software_overlay_pending {
                 self.clear_pending();
             }

@@ -322,15 +322,11 @@ impl NativeRuntime {
             && !self.server.has_pending_interactive_visual_work()
             && super::presentation_cycle::vrr_cursor_piggyback_enabled()
             && super::presentation_cycle::cursor_position_only(cursor.current(), &desired);
-        let owner = if vrr_eligible {
-            self.server.fullscreen_cadence_owner_content()
-        } else {
-            None
-        };
-        let expected_owner_ns = if owner.is_some() {
-            let cadence = self.head.vrr_cadence.secondary_hold_mut();
-            cadence.observe_owner(now_ns, owner);
-            cadence.next_stable_owner_commit_ns(now_ns)
+        let expected_owner_ns = if vrr_eligible {
+            self.head
+                .vrr_cadence
+                .secondary_hold()
+                .cached_owner_prediction_ns(self.server.scene_render_generation(), now_ns)
         } else {
             None
         };
@@ -338,7 +334,7 @@ impl NativeRuntime {
             .cursor_output_arbitration
             .update_vrr_piggyback_hold(
                 now_ns,
-                owner.is_some(),
+                vrr_eligible && expected_owner_ns.is_some(),
                 expected_owner_ns,
                 primary_state.primary_scene_work_pending,
             );
