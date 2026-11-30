@@ -1079,7 +1079,7 @@ impl Dispatch<zwp_input_method_manager_v2::ZwpInputMethodManagerV2, ()> for Comp
 impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for CompositorState {
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         resource: &zwp_input_method_v2::ZwpInputMethodV2,
         request: zwp_input_method_v2::Request,
         _data: &(),
@@ -1098,7 +1098,12 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for CompositorState {
                     .assign_surface_role(surface_id, SurfaceRole::InputPopup)
                     .is_err()
                 {
-                    resource.post_error(0u32, "input popup surface already has a role");
+                    state.post_protocol_error_deferred(
+                        client,
+                        resource,
+                        0u32,
+                        "input popup surface already has a role",
+                    );
                     return;
                 }
                 if let Some(input_method) = state.text_input.input_method.as_mut() {

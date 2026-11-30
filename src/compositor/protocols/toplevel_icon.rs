@@ -84,7 +84,12 @@ impl Dispatch<manager::XdgToplevelIconManagerV1, ()> for CompositorState {
                         return;
                     };
                     if builder.buffers.iter().any(|b| !b.resource.is_alive()) {
-                        resource.post_error(icon::Error::NoBuffer, "icon buffer is no longer live");
+                        state.post_protocol_error_deferred(
+                            client,
+                            &resource,
+                            icon::Error::NoBuffer,
+                            "icon buffer is no longer live",
+                        );
                         return;
                     }
                     builder.immutable = true;
@@ -131,7 +136,9 @@ impl Dispatch<icon::XdgToplevelIconV1, Mutex<IconBuilder>> for CompositorState {
             return;
         };
         if data.immutable {
-            resource.post_error(
+            state.post_protocol_error_deferred(
+                client,
+                resource,
                 icon::Error::Immutable,
                 "icon already assigned to a toplevel",
             );
@@ -151,13 +158,23 @@ impl Dispatch<icon::XdgToplevelIconV1, Mutex<IconBuilder>> for CompositorState {
             }
             icon::Request::AddBuffer { buffer, scale } => {
                 let Some(shm) = buffer.data::<ShmBufferData>() else {
-                    resource.post_error(icon::Error::InvalidBuffer, "icon buffer must be wl_shm");
+                    state.post_protocol_error_deferred(
+                        client,
+                        resource,
+                        icon::Error::InvalidBuffer,
+                        "icon buffer must be wl_shm",
+                    );
                     return;
                 };
                 let image = match snapshot_icon_buffer(shm, scale) {
                     Ok(image) => image,
                     Err(error) => {
-                        resource.post_error(icon::Error::InvalidBuffer, error.to_string());
+                        state.post_protocol_error_deferred(
+                            client,
+                            resource,
+                            icon::Error::InvalidBuffer,
+                            error.to_string(),
+                        );
                         return;
                     }
                 };

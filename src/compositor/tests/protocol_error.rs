@@ -1246,6 +1246,9 @@ fn xdg_wm_base_destroy_remains_fatal_while_inert_xdg_surface_is_live() {
 
     wm_base.destroy();
     connection.flush().unwrap();
+    // The connection is nonblocking; wait for the server to process the
+    // request before reading the fatal wire error.
+    wait_for_server_commands(&commands);
     let observed = expect_protocol_error(
         &connection,
         "xdg_wm_base",

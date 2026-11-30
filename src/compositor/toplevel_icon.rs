@@ -90,30 +90,41 @@ impl ToplevelIcons {
         self.current.remove(&surface_id);
     }
 
-    pub fn buffer_destroyed(&self, buffer_id: ObjectId) {
-        for (_, icon) in self.resources.values() {
-            if let Some(data) = icon.data::<Mutex<IconBuilder>>()
-                && let Ok(data) = data.lock()
-                // Gamescope destroys the wl_buffer just before the icon object.
-                // Once assigned, our immutable pixel snapshot is independent of
-                // that buffer, so tolerate this teardown order without killing
-                // the client's entire Wayland connection.
-                && !data.immutable
-                && data
-                    .buffers
-                    .iter()
-                    .any(|buffer| buffer.resource.id() == buffer_id)
-            {
-                icon.post_error(
+    fn icons_with_destroyed_buffer(
+        &self,
+        buffer_id: ObjectId,
+    ) -> Vec<xdg_toplevel_icon_v1::XdgToplevelIconV1> {
+        self.resources
+            .values()
+            .filter_map(|(_, icon)| {
+                let data = icon.data::<Mutex<IconBuilder>>()?.lock().ok()?;
+                // Once assigned, the immutable pixel snapshot is independent of
+                // the client buffer. Do not kill the client during that teardown.
+                (!data.immutable
+                    && data
+                        .buffers
+                        .iter()
+                        .any(|buffer| buffer.resource.id() == buffer_id))
+                .then(|| icon.clone())
+            })
+            .collect()
+    }
+}
+
+impl CompositorState {
+    pub(super) fn note_toplevel_icon_buffer_destroyed(&mut self, buffer_id: ObjectId) {
+        for icon in self.toplevel_icons.icons_with_destroyed_buffer(buffer_id) {
+            if let Some(client) = icon.client() {
+                self.post_protocol_error_deferred(
+                    &client,
+                    &icon,
                     xdg_toplevel_icon_v1::Error::NoBuffer,
                     "icon buffer destroyed before its icon",
                 );
             }
         }
     }
-}
 
-impl CompositorState {
     pub(super) fn commit_toplevel_icon(&mut self, surface_id: u32) {
         let Some(pending) = self.toplevel_icons.pending.remove(&surface_id) else {
             return;

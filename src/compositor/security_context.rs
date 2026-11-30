@@ -239,7 +239,7 @@ impl GlobalDispatch<wp_security_context_manager_v1::WpSecurityContextManagerV1, 
 
 impl Dispatch<wp_security_context_manager_v1::WpSecurityContextManagerV1, ()> for CompositorState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         client: &Client,
         resource: &wp_security_context_manager_v1::WpSecurityContextManagerV1,
         request: wp_security_context_manager_v1::Request,
@@ -269,12 +269,16 @@ impl Dispatch<wp_security_context_manager_v1::WpSecurityContextManagerV1, ()> fo
             },
         );
         if client_is_sandboxed(client) {
-            resource.post_error(
+            state.post_protocol_error_deferred(
+                client,
+                resource,
                 wp_security_context_manager_v1::Error::Nested,
                 "security contexts cannot be nested",
             );
         } else if !valid_listener {
-            resource.post_error(
+            state.post_protocol_error_deferred(
+                client,
+                resource,
                 wp_security_context_manager_v1::Error::InvalidListenFd,
                 "listen_fd is not a listening Unix socket",
             );
@@ -287,7 +291,7 @@ impl Dispatch<wp_security_context_v1::WpSecurityContextV1, SecurityContextData>
 {
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         resource: &wp_security_context_v1::WpSecurityContextV1,
         request: wp_security_context_v1::Request,
         data: &SecurityContextData,
@@ -301,7 +305,9 @@ impl Dispatch<wp_security_context_v1::WpSecurityContextV1, SecurityContextData>
             return;
         };
         if draft.committed {
-            resource.post_error(
+            state.post_protocol_error_deferred(
+                client,
+                resource,
                 wp_security_context_v1::Error::AlreadyUsed,
                 "security context already committed",
             );
@@ -350,7 +356,12 @@ impl Dispatch<wp_security_context_v1::WpSecurityContextV1, SecurityContextData>
             _ => Ok(()),
         };
         if let Err(message) = result {
-            resource.post_error(wp_security_context_v1::Error::AlreadySet, message);
+            state.post_protocol_error_deferred(
+                client,
+                resource,
+                wp_security_context_v1::Error::AlreadySet,
+                message,
+            );
         }
     }
 }

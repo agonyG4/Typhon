@@ -125,7 +125,7 @@ impl GlobalDispatch<xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1, ()>
 impl Dispatch<xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1, ()> for CompositorState {
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         resource: &xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1,
         request: xdg_toplevel_drag_manager_v1::Request,
         _data: &(),
@@ -148,7 +148,9 @@ impl Dispatch<xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1, ()> for Co
             .iter()
             .any(|drag| drag.source == source)
         {
-            resource.post_error(
+            state.post_protocol_error_deferred(
+                client,
+                resource,
                 xdg_toplevel_drag_manager_v1::Error::InvalidSource,
                 "data source already used for a toplevel drag",
             );
@@ -165,7 +167,7 @@ impl Dispatch<xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1, ()> for Co
 impl Dispatch<xdg_toplevel_drag_v1::XdgToplevelDragV1, ()> for CompositorState {
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         resource: &xdg_toplevel_drag_v1::XdgToplevelDragV1,
         request: xdg_toplevel_drag_v1::Request,
         _data: &(),
@@ -198,7 +200,9 @@ impl Dispatch<xdg_toplevel_drag_v1::XdgToplevelDragV1, ()> for CompositorState {
                     attached.surface_id != surface_id
                         && toplevel_surfaces.contains_key(&attached.surface_id)
                 }) {
-                    resource.post_error(
+                    state.post_protocol_error_deferred(
+                        client,
+                        resource,
                         xdg_toplevel_drag_v1::Error::ToplevelAttached,
                         "a toplevel is already attached",
                     );
@@ -220,7 +224,9 @@ impl Dispatch<xdg_toplevel_drag_v1::XdgToplevelDragV1, ()> for CompositorState {
                         .any(|drag| drag.resource.id() == id && drag.source == source)
                 });
                 if ongoing {
-                    resource.post_error(
+                    state.post_protocol_error_deferred(
+                        client,
+                        resource,
                         xdg_toplevel_drag_v1::Error::OngoingDrag,
                         "toplevel drag destroyed before the drag ended",
                     );

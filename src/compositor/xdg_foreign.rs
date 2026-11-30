@@ -260,7 +260,7 @@ macro_rules! foreign_dispatch {
         impl Dispatch<$version::server::$exporter::$Exporter, ()> for CompositorState {
             fn request(
                 state: &mut Self,
-                _client: &Client,
+                client: &Client,
                 resource: &$version::server::$exporter::$Exporter,
                 request: $version::server::$exporter::Request,
                 _data: &(),
@@ -271,9 +271,12 @@ macro_rules! foreign_dispatch {
                     let exported = data_init.init(id, ());
                     match state.foreign_export(exported.id(), compositor_surface_id(&surface)) {
                         Some(handle) => exported.handle(handle),
-                        None => {
-                            resource.post_error($exporter_error, "surface is not an xdg_toplevel")
-                        }
+                        None => state.post_protocol_error_deferred(
+                            client,
+                            resource,
+                            $exporter_error,
+                            "surface is not an xdg_toplevel",
+                        ),
                     }
                 }
             }
@@ -336,7 +339,7 @@ macro_rules! foreign_dispatch {
         impl Dispatch<$version::server::$imported::$Imported, ()> for CompositorState {
             fn request(
                 state: &mut Self,
-                _client: &Client,
+                client: &Client,
                 resource: &$version::server::$imported::$Imported,
                 request: $version::server::$imported::Request,
                 _data: &(),
@@ -349,7 +352,12 @@ macro_rules! foreign_dispatch {
                             .foreign_set_parent_of(&resource.id(), compositor_surface_id(&surface))
                             .is_err()
                         {
-                            resource.post_error($imported_error, "surface is not an xdg_toplevel");
+                            state.post_protocol_error_deferred(
+                                client,
+                                resource,
+                                $imported_error,
+                                "surface is not an xdg_toplevel",
+                            );
                         }
                     }
                     _ => state.foreign_unimport(&resource.id()),
