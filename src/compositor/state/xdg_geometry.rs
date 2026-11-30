@@ -494,7 +494,8 @@ impl CompositorState {
             );
         }
 
-        if self.toplevel_surfaces.contains_key(&root_surface_id) {
+        let refreshed_toplevel = self.toplevel_surfaces.contains_key(&root_surface_id);
+        if refreshed_toplevel {
             if self
                 .toplevel_visual_geometries
                 .get(&root_surface_id)
@@ -542,6 +543,7 @@ impl CompositorState {
                     .then_some((*popup_surface_id, popup.positioner))
             })
             .collect::<Vec<_>>();
+        let has_child_popups = !child_popups.is_empty();
         child_popups.sort_by_key(|(popup_surface_id, _)| *popup_surface_id);
         for (popup_surface_id, positioner) in child_popups {
             self.rebase_popup_surface_placement_for_xdg_geometry_change(
@@ -554,8 +556,16 @@ impl CompositorState {
             }
         }
 
-        self.refresh_active_scene_surface_tree(root_surface_id);
-        self.reconcile_surface_tree_output_memberships(root_surface_id);
+        // Updating a toplevel render assignment already refreshes the root
+        // and reconciles its output membership. Only repeat that work if the
+        // popup geometry processed afterwards may have changed the scene.
+        if !refreshed_toplevel
+            || has_child_popups
+            || self.popup_surfaces.contains_key(&root_surface_id)
+        {
+            self.refresh_active_scene_surface_tree(root_surface_id);
+            self.reconcile_surface_tree_output_memberships(root_surface_id);
+        }
         let pointer_hit_generation_before_publication = self.pointer_hit_generation;
         self.refresh_pointer_focus_after_geometry_change(
             true,

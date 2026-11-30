@@ -100,6 +100,48 @@ const MAX_WAYLAND_CLIENTS_PER_DISPATCH: usize = 32;
 // loading a game scene), instead of disconnecting at libwayland's 4 KiB default.
 const MAX_WAYLAND_CLIENT_BUFFER_BYTES: usize = 1024 * 1024;
 
+/// Read-side work, not socket-readiness notifications. Reactor-local counters
+/// avoid atomics, allocations, logging, or extra polling per client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WaylandDispatchWorkSnapshot {
+    pub passes: u64,
+    pub empty_passes: u64,
+    pub requests: u64,
+    pub client_attempts: u64,
+    pub productive_clients: u64,
+}
+
+impl WaylandDispatchWorkSnapshot {
+    fn record(&mut self, accepted: usize, requests: usize, attempts: usize, productive: usize) {
+        self.passes = self.passes.saturating_add(1);
+        self.empty_passes = self
+            .empty_passes
+            .saturating_add(u64::from(accepted == 0 && requests == 0));
+        self.requests = self.requests.saturating_add(requests as u64);
+        self.client_attempts = self.client_attempts.saturating_add(attempts as u64);
+        self.productive_clients = self.productive_clients.saturating_add(productive as u64);
+    }
+}
+
+#[cfg(test)]
+mod wayland_dispatch_work_tests {
+    use super::WaylandDispatchWorkSnapshot;
+
+    #[test]
+    fn empty_readiness_is_distinct_from_requests_and_accepts() {
+        let mut work = WaylandDispatchWorkSnapshot::default();
+        work.record(0, 0, 12, 0);
+        work.record(0, 8, 12, 1);
+        work.record(1, 0, 13, 0);
+        work.record(0, 3, 13, 2);
+        assert_eq!(work.passes, 4);
+        assert_eq!(work.empty_passes, 1);
+        assert_eq!(work.requests, 11);
+        assert_eq!(work.client_attempts, 50);
+        assert_eq!(work.productive_clients, 3);
+    }
+}
+
 #[derive(Debug)]
 pub struct OwnCompositorServer {
     pub(super) display: Display<CompositorState>,
@@ -111,6 +153,7 @@ pub struct OwnCompositorServer {
     disconnected_clients: Arc<Mutex<Vec<DisconnectedClient>>>,
     client_pids: Arc<Mutex<HashMap<ClientId, i32>>>,
     wayland_dispatch_clients: VecDeque<ClientId>,
+    wayland_dispatch_work: WaylandDispatchWorkSnapshot,
     xwayland_global_data: XwaylandShellGlobalData,
     xwayland_disconnects: Vec<XwaylandClientIdentity>,
     gpu_buffer_protocols_enabled: bool,
@@ -651,6 +694,7 @@ impl OwnCompositorServer {
             disconnected_clients,
             client_pids,
             wayland_dispatch_clients: VecDeque::new(),
+            wayland_dispatch_work: WaylandDispatchWorkSnapshot::default(),
             xwayland_global_data,
             xwayland_disconnects: Vec::new(),
             gpu_buffer_protocols_enabled: gpu_buffers_enabled
@@ -789,6 +833,10 @@ impl OwnCompositorServer {
             }
         }
         Ok(count)
+    }
+
+    pub fn wayland_dispatch_work_snapshot(&self) -> WaylandDispatchWorkSnapshot {
+        self.wayland_dispatch_work
     }
 
     pub fn client_dispatch_fd(&self) -> BorrowedFd<'_> {
@@ -3392,11 +3440,14 @@ impl OwnCompositorServer {
             .len()
             .min(MAX_WAYLAND_CLIENTS_PER_DISPATCH);
         let mut dispatched = 0usize;
+        let mut attempted_clients = 0usize;
+        let mut productive_clients = 0usize;
         let mut dispatch_error = None;
         for _ in 0..dispatch_count {
             let Some(client_id) = self.wayland_dispatch_clients.pop_front() else {
                 break;
             };
+            attempted_clients += 1;
             // The project uses wayland-backend's Rust server backend, whose
             // per-client dispatch preserves each client's request order while
             // limiting callbacks to a bounded rotating client batch.
@@ -3407,6 +3458,7 @@ impl OwnCompositorServer {
             {
                 Ok(count) => {
                     dispatched = dispatched.saturating_add(count);
+                    productive_clients += usize::from(count != 0);
                     self.wayland_dispatch_clients.push_back(client_id);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -3421,6 +3473,14 @@ impl OwnCompositorServer {
                     break;
                 }
             }
+        }
+        if dispatch_error.is_none() {
+            self.wayland_dispatch_work.record(
+                accepted,
+                dispatched,
+                attempted_clients,
+                productive_clients,
+            );
         }
         let dispatch_result = dispatch_error.map_or(Ok(dispatched), Err);
         self.state.finish_client_dispatch_cycle();

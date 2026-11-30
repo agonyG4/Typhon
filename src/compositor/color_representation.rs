@@ -113,13 +113,19 @@ pub(super) fn capture_color_representation(
     data: &SurfaceData,
     attachment: Option<&PendingSurfaceAttachment>,
 ) -> Result<Option<Option<Yuv420Conversion>>, representation::WpColorRepresentationSurfaceV1> {
+    let state = data.color_representation.get();
+    // No protocol object and no attachment: no color state can change.
+    if state.is_none() && attachment.is_none() {
+        return Ok(None);
+    }
+    let old_format = data.submitted_color_format.load(Ordering::Relaxed);
     let format = match attachment {
         Some(PendingSurfaceAttachment::Buffer(buffer)) => match &buffer.data {
-            PendingBufferData::Shm(_) => ColorFormat::Rgb, // all accepted SHM formats are RGB
+            PendingBufferData::Shm(_) => ColorFormat::Rgb,
             PendingBufferData::Dmabuf(buffer) => dmabuf_color_format(buffer.handle.format()),
         },
         Some(PendingSurfaceAttachment::RemoveContent) => ColorFormat::Empty,
-        None => match data.submitted_color_format.load(Ordering::Relaxed) {
+        None => match old_format {
             0 => ColorFormat::Empty,
             1 => ColorFormat::Rgb,
             3 => ColorFormat::Nv12,
@@ -127,27 +133,33 @@ pub(super) fn capture_color_representation(
             _ => ColorFormat::Other,
         },
     };
+    let was_yuv = matches!(old_format, 3 | 4);
+    let is_yuv = matches!(format, ColorFormat::Nv12 | ColorFormat::P010);
     let mut conversion = None;
-    if let Some(state) = data.color_representation.get() {
+    if let Some(state) = state {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        // A previously validated representation with no new attachment or
+        // metadata is unchanged. Avoid cloning the Wayland resource.
+        if state.pending.is_none() && attachment.is_none() {
+            return Ok(None);
+        }
         let changed = state.pending.is_some();
-        let next = state
-            .pending
-            .take()
-            .unwrap_or_else(|| state.submitted.clone());
+        let next = state.pending.as_ref().unwrap_or(&state.submitted);
         if !next.compatible(format)
             && let Some(author) = next.author.clone()
         {
             return Err(author);
         }
-        if changed || attachment.is_some() {
+        if (changed || attachment.is_some()) && (is_yuv || was_yuv) {
             conversion = Some(next.conversion(format));
         }
-        state.submitted = next;
-    } else if attachment.is_some() {
+        if let Some(next) = state.pending.take() {
+            state.submitted = next;
+        }
+    } else if attachment.is_some() && (is_yuv || was_yuv) {
         conversion = Some(Representation::default().conversion(format));
     }
-    if attachment.is_some() {
+    if attachment.is_some() && old_format != format as u8 {
         data.submitted_color_format
             .store(format as u8, Ordering::Relaxed);
     }
@@ -380,6 +392,33 @@ impl Dispatch<representation::WpColorRepresentationSurfaceV1, ColorRepresentatio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_representation_idle_and_rgb_commits_omit_conversion_deltas() {
+        let data = SurfaceData::new(1);
+        assert_eq!(capture_color_representation(&data, None).unwrap(), None);
+        data.submitted_color_format
+            .store(ColorFormat::Rgb as u8, Ordering::Relaxed);
+        assert_eq!(capture_color_representation(&data, None).unwrap(), None);
+        let state = data
+            .color_representation
+            .get_or_init(|| std::sync::Mutex::new(ColorRepresentationState::default()));
+        state.lock().unwrap().pending = Some(Representation {
+            identity_full: true,
+            ..Default::default()
+        });
+        assert_eq!(capture_color_representation(&data, None).unwrap(), None);
+        assert!(state.lock().unwrap().submitted.identity_full);
+        assert!(state.lock().unwrap().pending.is_none());
+        assert_eq!(capture_color_representation(&data, None).unwrap(), None);
+        data.submitted_color_format
+            .store(ColorFormat::Nv12 as u8, Ordering::Relaxed);
+        assert_eq!(
+            capture_color_representation(&data, Some(&PendingSurfaceAttachment::RemoveContent))
+                .unwrap(),
+            Some(None)
+        );
+    }
 
     #[test]
     fn color_representation_yuv_metadata_is_format_specific() {

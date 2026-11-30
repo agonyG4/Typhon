@@ -534,7 +534,16 @@ impl NativeRuntime {
                 missed_refresh_2x: pacing.missed_refresh_2x,
                 missed_refresh_3x_or_more: pacing.missed_refresh_3x_or_more,
             },
-            resource_efficiency: self.resource_efficiency().snapshot(),
+            resource_efficiency: {
+                let mut snapshot = self.resource_efficiency().snapshot();
+                let work = self.server.wayland_dispatch_work_snapshot();
+                snapshot.wayland_dispatch_passes = work.passes;
+                snapshot.wayland_empty_dispatch_passes = work.empty_passes;
+                snapshot.wayland_dispatched_requests = work.requests;
+                snapshot.wayland_client_dispatch_attempts = work.client_attempts;
+                snapshot.wayland_client_dispatch_productive = work.productive_clients;
+                snapshot
+            },
             gpu_residency,
             timing_scopes,
         }

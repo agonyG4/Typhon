@@ -430,17 +430,7 @@ impl CompositorState {
         );
         let mut dmabuf_releases_to_complete_on_present = Vec::new();
         if self.presenting_output_owns_dmabuf_releases() {
-            let deferred = std::mem::take(&mut self.deferred_dmabuf_buffer_releases);
-            dmabuf_releases_to_complete_on_present.reserve(deferred.len());
-            let mut current_deferred = Vec::new();
-            for obligation in deferred {
-                if self.dmabuf_release_token_is_active(&obligation) {
-                    current_deferred.push(obligation);
-                } else {
-                    dmabuf_releases_to_complete_on_present.push(obligation);
-                }
-            }
-            self.deferred_dmabuf_buffer_releases = current_deferred;
+            dmabuf_releases_to_complete_on_present = self.take_inactive_deferred_dmabuf_releases();
             dmabuf_releases_to_complete_on_present.append(&mut self.pending_dmabuf_buffer_releases);
         }
         let callbacks = self.take_visible_pending_frame_callbacks();
@@ -483,16 +473,24 @@ impl CompositorState {
             }
         }
         let captured_releases = dmabuf_releases_to_complete_on_present.len();
-        let active_scene_surface_ids = self
-            .active_scene_surfaces()
-            .iter()
-            .map(|surface| surface.surface_id)
-            .chain(self.client_cursor_surfaces.keys().copied())
-            .collect::<Vec<_>>();
-        let fifo_barrier_claims =
-            self.fifo_claims_for_frame(active_scene_surface_ids.iter().copied());
-        let commit_timing_target_claims =
-            self.commit_timing_claims_for_frame(active_scene_surface_ids.iter().copied());
+        // Both claim collectors only read scene and pacing state. Walk the
+        // same ordered surface IDs directly, without a per-frame snapshot.
+        let active_scene_surface_ids = || {
+            self.active_scene_surfaces()
+                .iter()
+                .map(|surface| surface.surface_id)
+                .chain(self.client_cursor_surfaces.keys().copied())
+        };
+        let fifo_barrier_claims = if self.active_fifo_barriers.is_empty() {
+            Vec::new()
+        } else {
+            self.fifo_claims_for_frame(active_scene_surface_ids())
+        };
+        let commit_timing_target_claims = if self.active_commit_timing_targets.is_empty() {
+            Vec::new()
+        } else {
+            self.commit_timing_claims_for_frame(active_scene_surface_ids())
+        };
         let presentation_feedbacks = match presentation_samples {
             Some(samples) => self.take_presentation_feedbacks_for_samples(samples),
             None => self.take_frame_eligible_pending_presentation_feedbacks(),
@@ -665,21 +663,20 @@ impl CompositorState {
             .count()
     }
 
+    fn take_inactive_deferred_dmabuf_releases(&mut self) -> Vec<DmabufReleaseObligation> {
+        // Keep still-current tokens in their existing queue allocation and
+        // preserve the order of both retained and transferred obligations.
+        let active = &self.active_dmabuf_buffers;
+        self.deferred_dmabuf_buffer_releases
+            .extract_if(.., |obligation| !active.has_release(obligation))
+            .collect()
+    }
+
     pub(in crate::compositor) fn transfer_deferred_dmabuf_releases_to_gpu_lease(
         &mut self,
         lease_id: DmabufGpuReleaseLeaseId,
     ) -> usize {
-        let deferred = std::mem::take(&mut self.deferred_dmabuf_buffer_releases);
-        let mut obligations = Vec::with_capacity(deferred.len());
-        let mut current = Vec::new();
-        for obligation in deferred {
-            if self.dmabuf_release_token_is_active(&obligation) {
-                current.push(obligation);
-            } else {
-                obligations.push(obligation);
-            }
-        }
-        self.deferred_dmabuf_buffer_releases = current;
+        let obligations = self.take_inactive_deferred_dmabuf_releases();
         let count = obligations.len();
         if count > 0 {
             let previous = self.dmabuf_gpu_release_leases.insert(

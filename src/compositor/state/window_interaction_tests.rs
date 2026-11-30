@@ -826,7 +826,11 @@ fn xdg_animation_handoff_does_not_pin_client_led_resize_dimensions() {
         state.current_visual_root_window_geometry(root),
         state.current_root_window_geometry(root),
     );
-    assert!(state.toplevel_visual_geometries[&root].active_resize.is_none());
+    assert!(
+        state.toplevel_visual_geometries[&root]
+            .active_resize
+            .is_none()
+    );
 }
 
 #[test]
@@ -1838,7 +1842,14 @@ fn floating_resize_coalesces_geometry_until_frame_flush() {
         .insert_desktop_window(DesktopWindow::new_x11(window_id, snapshot))
         .expect("X11 desktop window");
     state.append_renderable_surface(test_renderable_surface(surface_id, 300, 200));
-    state.set_surface_placement(surface_id, SurfacePlacement::absolute_root_at(10, 20));
+    assert!(
+        state.set_x11_frame_geometry_and_surface_placement_with_cause(
+            window_id,
+            WindowGeometry::new(SurfacePlacement::absolute_root_at(10, 20), 300, 200),
+            X11GeometryAuthoritySource::CompositorPolicy,
+            RenderGenerationCause::SurfacePlacement,
+        )
+    );
     let mut interaction = test_window_interaction(
         43,
         WindowInteractionKind::Resize(ResizeEdges::BOTTOM_RIGHT),

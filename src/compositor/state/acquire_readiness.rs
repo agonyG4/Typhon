@@ -88,32 +88,36 @@ impl CompositorState {
             .is_some_and(|dependency| dependency.state.mark_ready());
         if ready {
             if !tree_dependency_lifetime_is_current {
-                client_pacing_log(
-                    "acquire_ready_stale_surface_lifetime",
-                    &[
-                        ("surface", surface_id.to_string()),
-                        ("acquire_commit_id", commit_id.get().to_string()),
-                    ],
-                );
+                if client_pacing_enabled() {
+                    client_pacing_log(
+                        "acquire_ready_stale_surface_lifetime",
+                        &[
+                            ("surface", surface_id.to_string()),
+                            ("acquire_commit_id", commit_id.get().to_string()),
+                        ],
+                    );
+                }
             }
             if let Some(surface_commit_id) = surface_commit_id {
                 self.note_explicit_commit_ready(surface_commit_id);
             }
-            client_pacing_log(
-                "acquire_ready",
-                &[
-                    ("surface", surface_id.to_string()),
-                    (
-                        "root",
-                        self.root_surface_id_for_surface(surface_id).to_string(),
-                    ),
-                    (
-                        "client",
-                        format!("{:?}", self.surface_client_ids.get(&surface_id)),
-                    ),
-                    ("acquire_commit_id", commit_id.get().to_string()),
-                ],
-            );
+            if client_pacing_enabled() {
+                client_pacing_log(
+                    "acquire_ready",
+                    &[
+                        ("surface", surface_id.to_string()),
+                        (
+                            "root",
+                            self.root_surface_id_for_surface(surface_id).to_string(),
+                        ),
+                        (
+                            "client",
+                            format!("{:?}", self.surface_client_ids.get(&surface_id)),
+                        ),
+                        ("acquire_commit_id", commit_id.get().to_string()),
+                    ],
+                );
+            }
             self.rebuild_scene_work_index();
         }
         ready

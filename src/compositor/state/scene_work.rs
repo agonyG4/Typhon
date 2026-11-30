@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 
-use wayland_server::Resource;
-
 use crate::wm::WorkspaceLocation;
 
 use super::{
@@ -17,8 +15,6 @@ pub(in crate::compositor) struct SceneWorkIndex {
     // Unowned barriers are presentation debt, not unpublished scene content.
     // Preserve exact identity so direct admission can exempt only its own claim.
     fifo_prepare: Vec<(SceneWorkOwner, FifoBarrierClaim)>,
-    callbacks_by_owner: HashMap<SceneWorkOwner, usize>,
-    feedback_by_owner: HashMap<SceneWorkOwner, usize>,
     unowned_callbacks_by_owner: HashMap<SceneWorkOwner, usize>,
 }
 
@@ -26,21 +22,11 @@ impl SceneWorkIndex {
     pub(in crate::compositor) fn clear(&mut self) {
         self.prepare_by_owner.clear();
         self.fifo_prepare.clear();
-        self.callbacks_by_owner.clear();
-        self.feedback_by_owner.clear();
         self.unowned_callbacks_by_owner.clear();
     }
 
     pub(in crate::compositor) fn add_prepare_work(&mut self, owner: SceneWorkOwner) {
         *self.prepare_by_owner.entry(owner).or_default() += 1;
-    }
-
-    pub(in crate::compositor) fn add_callback(&mut self, owner: SceneWorkOwner) {
-        *self.callbacks_by_owner.entry(owner).or_default() += 1;
-    }
-
-    pub(in crate::compositor) fn add_feedback(&mut self, owner: SceneWorkOwner) {
-        *self.feedback_by_owner.entry(owner).or_default() += 1;
     }
 
     pub(in crate::compositor) fn add_unowned_callback(&mut self, owner: SceneWorkOwner) {
@@ -148,36 +134,23 @@ impl CompositorState {
             }
         }
         for transaction in self.surface_transactions.pending_trees() {
-            let owner = self.scene_work_owner_for_surface(transaction.root_surface_id);
             let locally_signaled_acquire = !self.external_acquire_readiness
                 && transaction
                     .dependencies
                     .iter()
                     .any(|dependency| dependency.acquire.is_signaled());
             if self.transaction_is_ready(transaction) || locally_signaled_acquire {
-                index.add_prepare_work(owner);
+                index.add_prepare_work(
+                    self.scene_work_owner_for_surface(transaction.root_surface_id),
+                );
             }
-            for (surface_id, commit) in &transaction.nodes {
-                if !commit.frame_callbacks.is_empty() && !self.external_acquire_readiness {
-                    index.add_unowned_callback(self.scene_work_owner_for_surface(*surface_id));
+            if !self.external_acquire_readiness {
+                for (surface_id, commit) in &transaction.nodes {
+                    if !commit.frame_callbacks.is_empty() {
+                        index.add_unowned_callback(self.scene_work_owner_for_surface(*surface_id));
+                    }
                 }
             }
-        }
-        for callback in self
-            .pending_frame_callbacks
-            .iter()
-            .chain(self.visible_pending_frame_callbacks.iter())
-        {
-            if let Some(surface_id) = self.pending_frame_callback_surfaces.get(&callback.id()) {
-                index.add_callback(self.scene_work_owner_for_surface(*surface_id));
-            }
-        }
-        for feedback in self
-            .pending_presentation_feedbacks
-            .iter()
-            .chain(self.frame_eligible_pending_presentation_feedbacks.iter())
-        {
-            index.add_feedback(self.scene_work_owner_for_surface(feedback.surface_id));
         }
         let mut commit_timing_planning_signature = EMPTY_COMMIT_TIMING_PLANNING_SIGNATURE;
         let mut commit_timing_planning_pending = false;

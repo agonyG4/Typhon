@@ -569,7 +569,7 @@ impl FramePipeline<'_> {
                     client_cursor: Some(cursor),
                 },
                 &cursor_consumers,
-                false,
+                || false,
                 &request.surface_resource_sync_states,
                 &mut telemetry,
             )?;
@@ -1637,12 +1637,22 @@ impl FramePipeline<'_> {
                         .is_some_and(|t| t.width == t.domain.width && t.height == t.domain.height)
                 }),
         };
-        let allow_external = cfg!(feature = "vulkan-yuv")
-            && native_capture_sampling(_planned.execution_plan.as_ref())
-            && _planned
-                .exact_execution_plan
-                .as_deref()
-                .is_none_or(native_capture_sampling);
+        // Evaluated lazily by the resource loop, only for an eligible YUV
+        // consumer. No second surface traversal or RGB effect-graph scan.
+        let allow_external = || {
+            !self.effects.capture_in_progress
+                && request.output_scale == 1.0
+                && request.window_preview.is_none()
+                && request.lifecycle.samples.is_empty()
+                && request.lifecycle_surfaces.is_empty()
+                && request.lifecycle_marker_insertions.is_empty()
+                && !self.lifecycle.has_active_samples()
+                && native_capture_sampling(_planned.execution_plan.as_ref())
+                && _planned
+                    .exact_execution_plan
+                    .as_deref()
+                    .is_none_or(native_capture_sampling)
+        };
         let mut telemetry = ResourceTelemetry::new(&mut self.scene.frame_stats);
         self.resources.realize_surface_resources_for_consumers(
             self.gl,
@@ -1654,14 +1664,7 @@ impl FramePipeline<'_> {
                 client_cursor: request.client_cursor.map(|cursor| cursor.surface),
             },
             consumer_plan,
-            allow_external
-                && !self.effects.capture_in_progress
-                && request.output_scale == 1.0
-                && request.window_preview.is_none()
-                && request.lifecycle.samples.is_empty()
-                && request.lifecycle_surfaces.is_empty()
-                && request.lifecycle_marker_insertions.is_empty()
-                && !self.lifecycle.has_active_samples(),
+            allow_external,
             &request.surface_resource_sync_states,
             &mut telemetry,
         )

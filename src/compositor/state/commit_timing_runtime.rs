@@ -553,43 +553,46 @@ impl CompositorState {
                 .surface_pacing_metrics
                 .early_presentation_violations
                 .saturating_add(1);
-            let (actual_seconds_hi, actual_seconds_lo) = presentation.timestamp.protocol_seconds();
-            let (requested_seconds_hi, requested_seconds_lo) =
-                claim.readiness.requested_not_before.protocol_seconds();
-            client_pacing_log(
-                "early_commit_timing_presentation",
-                &[
-                    (
-                        "transaction_id",
-                        claim.readiness.transaction_id.get().to_string(),
-                    ),
-                    ("requested_seconds_hi", requested_seconds_hi.to_string()),
-                    ("requested_seconds_lo", requested_seconds_lo.to_string()),
-                    (
-                        "requested_nanoseconds",
-                        claim.readiness.requested_not_before.nanoseconds.to_string(),
-                    ),
-                    ("presentation_clock", format!("{:?}", presentation.clock)),
-                    (
-                        "selected_monotonic_presentation_time",
-                        claim
-                            .readiness
-                            .selected_monotonic_presentation_time
-                            .get()
-                            .to_string(),
-                    ),
-                    ("actual_seconds_hi", actual_seconds_hi.to_string()),
-                    ("actual_seconds_lo", actual_seconds_lo.to_string()),
-                    (
-                        "actual_nanoseconds",
-                        presentation.timestamp.nanoseconds().to_string(),
-                    ),
-                    (
-                        "clock_generation",
-                        claim.readiness.clock_generation.to_string(),
-                    ),
-                ],
-            );
+            if client_pacing_enabled() {
+                let (actual_seconds_hi, actual_seconds_lo) =
+                    presentation.timestamp.protocol_seconds();
+                let (requested_seconds_hi, requested_seconds_lo) =
+                    claim.readiness.requested_not_before.protocol_seconds();
+                client_pacing_log(
+                    "early_commit_timing_presentation",
+                    &[
+                        (
+                            "transaction_id",
+                            claim.readiness.transaction_id.get().to_string(),
+                        ),
+                        ("requested_seconds_hi", requested_seconds_hi.to_string()),
+                        ("requested_seconds_lo", requested_seconds_lo.to_string()),
+                        (
+                            "requested_nanoseconds",
+                            claim.readiness.requested_not_before.nanoseconds.to_string(),
+                        ),
+                        ("presentation_clock", format!("{:?}", presentation.clock)),
+                        (
+                            "selected_monotonic_presentation_time",
+                            claim
+                                .readiness
+                                .selected_monotonic_presentation_time
+                                .get()
+                                .to_string(),
+                        ),
+                        ("actual_seconds_hi", actual_seconds_hi.to_string()),
+                        ("actual_seconds_lo", actual_seconds_lo.to_string()),
+                        (
+                            "actual_nanoseconds",
+                            presentation.timestamp.nanoseconds().to_string(),
+                        ),
+                        (
+                            "clock_generation",
+                            claim.readiness.clock_generation.to_string(),
+                        ),
+                    ],
+                );
+            }
             debug_assert!(
                 claim
                     .readiness

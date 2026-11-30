@@ -38,8 +38,13 @@ Architecture code must use Rust modules, not `include!()`. Disconnected Rust
 files are rejected because they hide ownership from tooling and contributors.
 Production files are capped at 1,500 lines, test files at 2,000 lines, and
 `mod.rs` facades at 800 lines unless an existing exception is documented in
-`bin/check-source-layout`. Only `src/compositor/render.rs` and
-`src/egl_renderer.rs` are exempt today.
+`bin/check-source-layout`. Only `src/egl_renderer.rs` is exempt today.
+
+The compositor render facade delegates scene geometry, placement, visual stack,
+render space, damage planning, decoration projection/raster, and CPU composition
+and rasterization to `src/compositor/render/`. The CPU scene renderer retains
+ownership of the reusable frame and scene state. Its white-box tests live in
+`src/compositor/render/tests/`.
 
 > Status note (2026-10-19): the tree currently exceeds these limits.
 > `./bin/check-source-layout` exits with status 1 and reports 104 files over

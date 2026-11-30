@@ -429,10 +429,12 @@ fn later_independent_restore_replaces_settled_ssd_snapshot() {
     new_child.width = 88;
     new_child.height = 77;
     new_child.placement = SurfacePlacement::subsurface(root_surface_id, -48, 72);
+    state.store_surface_placement(new_child_id, new_child.placement);
     state.append_renderable_surface(new_child);
     state
         .surface_presentation_generations
         .insert(new_child_id, 2);
+    state.rebuild_active_scene_view();
 
     state.begin_lifecycle_restore(
         window_id,

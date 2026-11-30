@@ -540,7 +540,13 @@ impl CachedSubsurfaceCommit {
             self.buffer_transform = buffer_transform;
         }
         if alpha_multiplier.is_some() { self.alpha_multiplier = alpha_multiplier; }
-        if color_conversion.is_some() { self.color_conversion = color_conversion; }
+        // A replacement attachment supersedes old buffer metadata even
+        // when the new RGB buffer carries no color delta.
+        if color_conversion.is_some() {
+            self.color_conversion = color_conversion;
+        } else if attachment_changed && self.color_conversion.is_some() {
+            self.color_conversion = Some(None);
+        }
         if opaque_region.is_some() {
             self.opaque_region = opaque_region;
         }
@@ -1267,6 +1273,20 @@ mod window_geometry_tests {
         cached.merge(newer);
 
         assert_eq!(cached.background_effect, Some(second));
+    }
+
+    #[test]
+    fn cached_color_conversion_survives_noop_and_clears_on_replacement() {
+        use crate::render_backend::yuv::{Yuv420Conversion,Yuv420Format};
+        let mut older=cached_commit_with_window_geometry(1,XdgWindowGeometry::new(0,0,64,64));
+        let conversion=Yuv420Conversion::default_for(Yuv420Format::Nv12);
+        older.color_conversion=Some(Some(conversion));
+        older.merge(cached_commit_with_window_geometry(2,XdgWindowGeometry::new(0,0,64,64)));
+        assert_eq!(older.color_conversion,Some(Some(conversion)));
+        let mut replacement=cached_commit_with_window_geometry(3,XdgWindowGeometry::new(0,0,64,64));
+        replacement.attachment=Some(PendingSurfaceAttachment::RemoveContent);
+        older.merge(replacement);
+        assert_eq!(older.color_conversion,Some(None));
     }
 
     #[test]

@@ -519,3 +519,24 @@ surfaces, shutdown with an unsignaled producer fence, and sustained 4K
 subsequent eligible redraw. No new default feature or protocol
 advertisement is enabled. The final scene regression was queued behind
 other builds at the time of review.
+
+
+## Inactive-path overhead review
+
+With the default feature set, the Vulkan backend, bridge and external
+texture paths are compiled out. The runtime opt-ins remain unchanged.
+In a feature-enabled build, the native-size effect capture policy is
+evaluated lazily inside the existing consumer realization loop, at most
+once per invocation and only after a YUV consumer passes the metadata,
+geometry and opt-in checks. RGB-only frames do not traverse the effect
+graph for this policy and do not require an additional surface traversal.
+Failure-generation pruning skips an empty map.
+
+The Color Representation protocol remains available on RGB builds.
+Unchanged commits without a representation object or attachment return
+without reading the submitted format. A representation object with no
+pending change or attachment is not cloned. New attachments retain the
+format for later compatibility checks; repeated RGB commits omit empty
+conversion deltas and unchanged format stores. Cached attachment
+replacement clears superseded YUV conversion state. These are
+work-elimination changes, not a measured compositor CPU/GPU speedup.

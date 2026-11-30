@@ -67,6 +67,16 @@ pub(super) fn insert_x11(state: &mut CompositorState, snapshot: X11WindowSnapsho
     id
 }
 
+// A compositor allocates distinct buffer identities across its lifetime.
+fn next_x11_test_buffer_identity() -> crate::render_backend::buffer::BufferIdentity {
+    static IDS: std::sync::LazyLock<std::sync::Mutex<BufferIdAllocator>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(BufferIdAllocator::default()));
+    IDS.lock()
+        .expect("test buffer allocator")
+        .allocate()
+        .expect("test buffer identity")
+}
+
 pub(super) fn x11_scanout_surface(
     surface_id: u32,
     width: u32,
@@ -74,9 +84,7 @@ pub(super) fn x11_scanout_surface(
     placement: SurfacePlacement,
     format: DrmFormat,
 ) -> RenderableSurface {
-    let identity = BufferIdAllocator::default()
-        .allocate()
-        .expect("XWayland test buffer identity");
+    let identity = next_x11_test_buffer_identity();
     let size = BufferSize::new(width, height).expect("XWayland test buffer size");
     let buffer = CommittedSurfaceBuffer::dmabuf_handle(
         identity,
@@ -130,9 +138,7 @@ pub(super) fn x11_shm_surface(
 ) -> RenderableSurface {
     let mut surface =
         x11_scanout_surface(surface_id, width, height, placement, DrmFormat::Xrgb8888);
-    let identity = BufferIdAllocator::default()
-        .allocate()
-        .expect("XWayland test SHM buffer identity");
+    let identity = next_x11_test_buffer_identity();
     let size = BufferSize::new(width, height).expect("XWayland test SHM buffer size");
     surface.buffer = CommittedSurfaceBuffer::shm_snapshot(
         identity,
@@ -150,8 +156,12 @@ fn install_x11_visual_tree(
 ) {
     let root_surface_id = root.surface_id;
     insert_x11(state, snapshot);
+    // Synthetic renderables bypass wl_subsurface commit publication. Install
+    // the same authoritative topology that a real client would publish.
+    state.store_surface_placement(root_surface_id, root.placement);
     state.append_renderable_surface(root);
     for child in children {
+        state.store_surface_placement(child.surface_id, child.placement);
         state.append_renderable_surface(child);
     }
     state

@@ -1745,6 +1745,47 @@ mod frame_consumption_tests {
     }
 
     #[test]
+    fn deferred_capture_preserves_order_and_reuses_current_queue() {
+        let mut state = CompositorState::default();
+        let obligations = (470..475).map(test_dmabuf_release).collect::<Vec<_>>();
+        state.deferred_dmabuf_buffer_releases = obligations[..4].to_vec();
+        let capacity = state.deferred_dmabuf_buffer_releases.capacity();
+        let allocation = state.deferred_dmabuf_buffer_releases.as_ptr();
+        for (surface, index) in [(201, 0), (202, 1), (203, 2), (204, 3)] {
+            state
+                .active_dmabuf_buffers
+                .insert(surface, obligations[index].clone());
+        }
+
+        let lease = DmabufGpuReleaseLeaseId::new(NonZeroU64::new(71).unwrap());
+        assert_eq!(
+            state.transfer_deferred_dmabuf_releases_to_gpu_lease(lease),
+            0
+        );
+        assert!(!state.dmabuf_gpu_release_leases.contains_key(&lease));
+        assert_eq!(state.deferred_dmabuf_buffer_releases.capacity(), capacity);
+        assert_eq!(state.deferred_dmabuf_buffer_releases.as_ptr(), allocation);
+
+        state.active_dmabuf_buffers.remove(&202);
+        state.active_dmabuf_buffers.remove(&204);
+        state.queue_dmabuf_buffer_release(obligations[4].clone());
+        let batch = state.take_frame_batch_for_render(55);
+        assert_eq!(
+            test_dmabuf_points(&state.deferred_dmabuf_buffer_releases),
+            vec![470, 472]
+        );
+        assert_eq!(state.deferred_dmabuf_buffer_releases.as_ptr(), allocation);
+        assert_eq!(
+            test_dmabuf_points(&state.frame_batches[&batch].dmabuf_releases_to_complete_on_present),
+            vec![471, 473, 474]
+        );
+        let presentation = FramePresentation::software_now(state.presentation_clock).unwrap();
+        state.complete_presented_frame_batch(55, batch, presentation);
+        assert_eq!(state.buffer_release_metrics.buffer_releases_completed, 3);
+        assert_eq!(state.deferred_dmabuf_release_count(), 2);
+    }
+
+    #[test]
     fn safe_abandonment_revalidates_a_current_release_token() {
         let mut state = CompositorState::default();
         let obligation = test_dmabuf_release(465);

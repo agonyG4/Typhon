@@ -421,7 +421,9 @@ impl CompositorState {
         let frame_eligible =
             std::mem::take(&mut self.frame_eligible_pending_presentation_feedbacks);
         let pending = std::mem::take(&mut self.pending_presentation_feedbacks);
-        let fullscreen_plan = self.fullscreen_composition_plan();
+        // Matched feedback never needs visibility reclassification. Build
+        // the fullscreen plan only when an unmatched item actually needs it.
+        let mut fullscreen_plan = None;
         let mut captured = Vec::new();
         for feedback in frame_eligible.into_iter().chain(pending) {
             if presentation_samples.contains(&SurfacePresentationCommitKey {
@@ -430,9 +432,10 @@ impl CompositorState {
                 commit_sequence: feedback.commit_sequence,
             }) {
                 captured.push(feedback);
-            } else if self
-                .pending_presentation_feedback_is_frame_eligible(&feedback, &fullscreen_plan)
-            {
+            } else if self.pending_presentation_feedback_is_frame_eligible(
+                &feedback,
+                fullscreen_plan.get_or_insert_with(|| self.fullscreen_composition_plan()),
+            ) {
                 self.frame_eligible_pending_presentation_feedbacks
                     .push(feedback);
             } else {
@@ -711,14 +714,16 @@ impl CompositorState {
             .last_callback_commit_to_render_ns = callback_commit_ns
             .filter(|commit_ns| rendered_ns >= *commit_ns)
             .map(|commit_ns| rendered_ns.saturating_sub(commit_ns));
-        client_pacing_log(
-            "frame_callbacks_rendered",
-            &[
-                ("frame_batch_id", batch_id.get().to_string()),
-                ("count", callback_count.to_string()),
-                ("render_completed_ns", rendered_ns.to_string()),
-            ],
-        );
+        if client_pacing_enabled() {
+            client_pacing_log(
+                "frame_callbacks_rendered",
+                &[
+                    ("frame_batch_id", batch_id.get().to_string()),
+                    ("count", callback_count.to_string()),
+                    ("render_completed_ns", rendered_ns.to_string()),
+                ],
+            );
+        }
     }
 
     pub(crate) fn note_frame_callback_admission_failure(
@@ -738,13 +743,15 @@ impl CompositorState {
             .frame_callback_metrics
             .callbacks_retained_after_failed_admission
             .saturating_add(batch.callbacks.len() as u64);
-        client_pacing_log(
-            "frame_callbacks_admission_failed",
-            &[
-                ("frame_batch_id", batch_id.get().to_string()),
-                ("callbacks_retained", batch.callbacks.len().to_string()),
-            ],
-        );
+        if client_pacing_enabled() {
+            client_pacing_log(
+                "frame_callbacks_admission_failed",
+                &[
+                    ("frame_batch_id", batch_id.get().to_string()),
+                    ("callbacks_retained", batch.callbacks.len().to_string()),
+                ],
+            );
+        }
     }
 
     pub(crate) fn note_frame_callbacks_deferred_ready(&mut self, batch_id: CompositorFrameBatchId) {
@@ -760,13 +767,15 @@ impl CompositorState {
             .frame_callback_metrics
             .callbacks_deferred_ready
             .saturating_add(batch.callbacks.len() as u64);
-        client_pacing_log(
-            "frame_callbacks_deferred_ready",
-            &[
-                ("frame_batch_id", batch_id.get().to_string()),
-                ("callbacks_deferred", batch.callbacks.len().to_string()),
-            ],
-        );
+        if client_pacing_enabled() {
+            client_pacing_log(
+                "frame_callbacks_deferred_ready",
+                &[
+                    ("frame_batch_id", batch_id.get().to_string()),
+                    ("callbacks_deferred", batch.callbacks.len().to_string()),
+                ],
+            );
+        }
     }
 
     pub(crate) fn complete_frame_callbacks_after_admission(
@@ -949,15 +958,17 @@ impl CompositorState {
                 .callback_commit_to_admission_us
                 .saturating_add(duration_ns / 1_000);
         }
-        client_pacing_log(
-            "frame_callbacks_admitted",
-            &[
-                ("frame_batch_id", batch_id.get().to_string()),
-                ("count", callback_count.to_string()),
-                ("admission", format!("{admission:?}")),
-                ("admission_ns", admission_ns.to_string()),
-            ],
-        );
+        if client_pacing_enabled() {
+            client_pacing_log(
+                "frame_callbacks_admitted",
+                &[
+                    ("frame_batch_id", batch_id.get().to_string()),
+                    ("count", callback_count.to_string()),
+                    ("admission", format!("{admission:?}")),
+                    ("admission_ns", admission_ns.to_string()),
+                ],
+            );
+        }
     }
 
     pub(crate) fn complete_direct_presented_frame_batch(
@@ -1234,21 +1245,23 @@ impl CompositorState {
                 .callbacks_found_at_pageflip
                 .saturating_add(callbacks_remaining as u64);
         }
-        client_pacing_log(
-            "frame_callbacks_pageflip_correlation",
-            &[
-                ("frame_batch_id", batch_id.get().to_string()),
-                ("callback_pageflip_ns", pageflip_ns.to_string()),
-                (
-                    "render_to_pageflip_ns",
-                    self.frame_callback_metrics
-                        .last_callback_render_to_pageflip_ns
-                        .unwrap_or_default()
-                        .to_string(),
-                ),
-                ("callbacks_remaining", callbacks_remaining.to_string()),
-            ],
-        );
+        if client_pacing_enabled() {
+            client_pacing_log(
+                "frame_callbacks_pageflip_correlation",
+                &[
+                    ("frame_batch_id", batch_id.get().to_string()),
+                    ("callback_pageflip_ns", pageflip_ns.to_string()),
+                    (
+                        "render_to_pageflip_ns",
+                        self.frame_callback_metrics
+                            .last_callback_render_to_pageflip_ns
+                            .unwrap_or_default()
+                            .to_string(),
+                    ),
+                    ("callbacks_remaining", callbacks_remaining.to_string()),
+                ],
+            );
+        }
     }
 }
 

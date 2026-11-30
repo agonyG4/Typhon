@@ -350,9 +350,11 @@ impl RendererResourceState {
             self.dmabuf.failed_surface_generations.remove(&surface_id);
         }
 
-        self.dmabuf
-            .failed_surface_generations
-            .retain(|id, _| self.surfaces.active_surface_ids.binary_search(id).is_ok());
+        if !self.dmabuf.failed_surface_generations.is_empty() {
+            self.dmabuf
+                .failed_surface_generations
+                .retain(|id, _| self.surfaces.active_surface_ids.binary_search(id).is_ok());
+        }
         self.publish_current_dmabuf_owner_metrics(telemetry);
         Ok(())
     }
@@ -364,10 +366,12 @@ impl RendererResourceState {
         egl_display: egl::Display,
         inputs: SurfaceResourceInputs<'_>,
         consumers: &SurfaceConsumerPlan,
-        _allow_external_yuv: bool,
+        _allow_external_yuv: impl Fn() -> bool,
         sync_states: &[SurfaceResourceSyncState],
         telemetry: &mut ResourceTelemetry<'_>,
     ) -> RendererResult<()> {
+        #[cfg(feature = "vulkan-yuv")]
+        let external_allowed = std::cell::OnceCell::new();
         for surface in inputs
             .canonical
             .iter()
@@ -396,7 +400,10 @@ impl RendererResourceState {
                     authoritative: false,
                 });
             #[cfg(feature = "vulkan-yuv")]
-            if _allow_external_yuv
+            if surface.buffer.yuv_conversion().is_some()
+                && !self.yuv_external_unavailable
+                && super::yuv_external::enabled()
+                && super::yuv_vulkan::experimental_enabled()
                 // Qualification covers native-size sampling, not fractional
                 // scale, crop or transformed video planes.
                 && surface.buffer_scale == 1
@@ -407,17 +414,10 @@ impl RendererResourceState {
                 && surface.content_uv_extent.is_none()
                 && surface.render_placement.is_none_or(|p|p==surface.placement)
                 && (surface.width,surface.height)==(surface.buffer_size().width,surface.buffer_size().height)
-                && !self.yuv_external_unavailable
-                && super::yuv_external::enabled()
-                && super::yuv_vulkan::experimental_enabled()
-                && surface
-                    .buffer
-                    .yuv_conversion()
-                    .zip(surface.dmabuf_handle())
-                    .is_some_and(|(c, h)| super::yuv_external::qualified_metadata(c, h))
-                && inputs
-                    .client_cursor
-                    .is_none_or(|cursor| cursor.surface_id != surface.surface_id)
+                && surface.buffer.yuv_conversion().zip(surface.dmabuf_handle())
+                    .is_some_and(|(c,h)|super::yuv_external::qualified_metadata(c,h))
+                && inputs.client_cursor.is_none_or(|cursor|cursor.surface_id!=surface.surface_id)
+                && *external_allowed.get_or_init(&_allow_external_yuv)
             {
                 if self.yuv_external.is_none() {
                     match super::yuv_external::ExternalYuvStore::new(gl, egl, egl_display) {

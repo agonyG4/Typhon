@@ -1,6 +1,7 @@
 use crate::compositor::ResolvedEffectScene;
 use crate::compositor::{
-    CompositorState, FrozenLifecycleRenderLayout, RenderableSurface, WindowId, client_pacing_log,
+    CompositorState, FrozenLifecycleRenderLayout, RenderableSurface, WindowId,
+    client_pacing_enabled, client_pacing_log,
 };
 use crate::presentation_animation::AnimationTime;
 use crate::window_lifecycle_animation::{
@@ -189,15 +190,17 @@ impl CompositorState {
                     .buffer_release_metrics
                     .buffer_releases_captured
                     .saturating_add(held_release_count as u64);
-                client_pacing_log(
-                    "buffer_releases_captured",
-                    &[
-                        ("frame_batch_id", frame_batch_id.get().to_string()),
-                        ("count", held_release_count.to_string()),
-                        ("dmabuf_count", held_release_count.to_string()),
-                        ("source", "lifecycle_precapture".to_string()),
-                    ],
-                );
+                if client_pacing_enabled() {
+                    client_pacing_log(
+                        "buffer_releases_captured",
+                        &[
+                            ("frame_batch_id", frame_batch_id.get().to_string()),
+                            ("count", held_release_count.to_string()),
+                            ("dmabuf_count", held_release_count.to_string()),
+                            ("source", "lifecycle_precapture".to_string()),
+                        ],
+                    );
+                }
             }
             settled_releases += held_release_count;
             self.trace_lifecycle_precapture_event(
@@ -525,25 +528,29 @@ impl CompositorState {
                 .buffer_release_metrics
                 .buffer_releases_restored
                 .saturating_add(restored as u64);
-            client_pacing_log(
-                "buffer_releases_restored",
-                &[
-                    ("frame_batch_id", "none".to_string()),
-                    ("count", restored.to_string()),
-                    ("source", "lifecycle_precapture".to_string()),
-                    ("reason", reason.to_string()),
-                ],
-            );
+            if client_pacing_enabled() {
+                client_pacing_log(
+                    "buffer_releases_restored",
+                    &[
+                        ("frame_batch_id", "none".to_string()),
+                        ("count", restored.to_string()),
+                        ("source", "lifecycle_precapture".to_string()),
+                        ("reason", reason.to_string()),
+                    ],
+                );
+            }
         }
         if queued > 0 {
-            client_pacing_log(
-                "buffer_releases_queued_after_lifecycle_cancel",
-                &[
-                    ("count", queued.to_string()),
-                    ("source", "lifecycle_precapture".to_string()),
-                    ("reason", reason.to_string()),
-                ],
-            );
+            if client_pacing_enabled() {
+                client_pacing_log(
+                    "buffer_releases_queued_after_lifecycle_cancel",
+                    &[
+                        ("count", queued.to_string()),
+                        ("source", "lifecycle_precapture".to_string()),
+                        ("reason", reason.to_string()),
+                    ],
+                );
+            }
         }
     }
 

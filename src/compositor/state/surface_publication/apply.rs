@@ -72,23 +72,25 @@ impl CompositorState {
         };
         let mut placement = resize_placement.unwrap_or_else(|| self.surface_placement(surface_id));
         let root_surface_id = self.root_surface_id_for_surface(surface_id);
-        client_pacing_log(
-            "visual_generation_queued",
-            &[
-                ("surface", surface_id.to_string()),
-                ("root", root_surface_id.to_string()),
-                (
-                    "client",
-                    format!("{:?}", self.surface_client_ids.get(&surface_id)),
-                ),
-                ("commit_sequence", commit_sequence.0.to_string()),
-                ("buffer", format!("{:?}", pending.resource.id())),
-                ("buffer_id", pending.data.buffer_id().get().to_string()),
-                ("damage", (!damage.is_empty()).to_string()),
-                ("render_generation", generation.to_string()),
-                ("source", format!("{source:?}")),
-            ],
-        );
+        if client_pacing_enabled() {
+            client_pacing_log(
+                "visual_generation_queued",
+                &[
+                    ("surface", surface_id.to_string()),
+                    ("root", root_surface_id.to_string()),
+                    (
+                        "client",
+                        format!("{:?}", self.surface_client_ids.get(&surface_id)),
+                    ),
+                    ("commit_sequence", commit_sequence.0.to_string()),
+                    ("buffer", format!("{:?}", pending.resource.id())),
+                    ("buffer_id", pending.data.buffer_id().get().to_string()),
+                    ("damage", (!damage.is_empty()).to_string()),
+                    ("render_generation", generation.to_string()),
+                    ("source", format!("{source:?}")),
+                ],
+            );
+        }
         if let Some(resize) = resize_commit
             && resize.resizing
             && self
@@ -392,7 +394,7 @@ impl CompositorState {
         if window_geometry_changed && self.surface_tree_generation.is_none() {
             self.refresh_effect_scene_summary();
         }
-        if committed_popup && surface_was_renderable && !window_geometry_changed {
+        if surface_was_renderable && !placement_changed && !window_geometry_changed {
             self.compliance_metrics.note_surface_commit_geometry_noop();
         }
         let visual_state_changed = surface_visual_state_changed || window_geometry_changed;
@@ -555,32 +557,34 @@ impl CompositorState {
             return true;
         }
         let generation = self.next_render_generation_value();
-        client_pacing_log(
-            "visual_generation_queued",
-            &[
-                ("surface", surface_id.to_string()),
-                (
-                    "root",
-                    self.root_surface_id_for_surface(surface_id).to_string(),
-                ),
-                (
-                    "client",
-                    format!("{:?}", self.surface_client_ids.get(&surface_id)),
-                ),
-                ("commit_sequence", commit_sequence.0.to_string()),
-                ("buffer", format!("{:?}", current.resource().id())),
-                ("buffer_id", current.buffer_id().get().to_string()),
-                (
-                    "damage",
-                    damage
-                        .as_ref()
-                        .is_some_and(|damage| !damage.is_empty())
-                        .to_string(),
-                ),
-                ("render_generation", generation.to_string()),
-                ("source", "retained_mapping".to_string()),
-            ],
-        );
+        if client_pacing_enabled() {
+            client_pacing_log(
+                "visual_generation_queued",
+                &[
+                    ("surface", surface_id.to_string()),
+                    (
+                        "root",
+                        self.root_surface_id_for_surface(surface_id).to_string(),
+                    ),
+                    (
+                        "client",
+                        format!("{:?}", self.surface_client_ids.get(&surface_id)),
+                    ),
+                    ("commit_sequence", commit_sequence.0.to_string()),
+                    ("buffer", format!("{:?}", current.resource().id())),
+                    ("buffer_id", current.buffer_id().get().to_string()),
+                    (
+                        "damage",
+                        damage
+                            .as_ref()
+                            .is_some_and(|damage| !damage.is_empty())
+                            .to_string(),
+                    ),
+                    ("render_generation", generation.to_string()),
+                    ("source", "retained_mapping".to_string()),
+                ],
+            );
+        }
         let placement = self.surface_placement(surface_id);
         let damage = damage.unwrap_or(RenderableSurfaceDamage::Empty);
         let damage = if mapping_changed || geometry_request_present {

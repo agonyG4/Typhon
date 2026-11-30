@@ -652,6 +652,16 @@ fn managed_x11_window_uses_the_same_exact_physical_admission() {
         ),
         x11_output_snapshot(generation, 0x711, root_surface_id),
     );
+    // The synthetic X11 helper inserts a window and renderable, not the
+    // xwayland_shell role that a real client establishes before mapping.
+    state.surface_role_lifecycles.insert(
+        root_surface_id,
+        super::roles::SurfaceRoleLifecycle {
+            permanent: Some(super::roles::PermanentSurfaceRole::Xwayland),
+            live_instance: Some(super::roles::LiveRoleInstance::Xwayland),
+            xdg_association: false,
+        },
+    );
     let window_id = state
         .window_id_for_surface(root_surface_id)
         .expect("managed X11 window");
@@ -865,7 +875,10 @@ fn direct_scanout_pageflip_evidence_flows_through_xdg_close_render_settlement_an
     assert_eq!(render_surfaces.len(), 1);
     assert_eq!(render_surfaces[0].surface_id, candidate.surface_id);
     assert_eq!(render_surfaces[0].buffer_id(), exact_buffer_id);
-    assert_eq!(render_scene_nodes.as_ref(), &[scene_node_id]);
+    assert_eq!(
+        render_scene_nodes.as_ref(),
+        &[candidate.surface_scene_node_id]
+    );
     assert_eq!(render_owner_roots.as_ref(), &[root_surface_id]);
 
     let output_id = state.native_output_id().expect("composited output id");
@@ -1126,7 +1139,15 @@ fn physically_presented_in_flight_property_tracks_can_be_taken_over_by_window_ex
                     scene_node_id,
                     PresentationClip::Unbounded,
                     transition_clip,
-                    None,
+                    Some(
+                        crate::presentation_animation::PresentationClipRect::new(
+                            0.0,
+                            0.0,
+                            canonical.width(),
+                            canonical.height(),
+                        )
+                        .expect("unbounded clip envelope"),
+                    ),
                     curve,
                 ),
             ],
@@ -1145,14 +1166,12 @@ fn physically_presented_in_flight_property_tracks_can_be_taken_over_by_window_ex
             .presented_rect,
         canonical
     );
-    assert_eq!(
-        physical_sample.opacity_for_scene_node(scene_node_id),
-        transition_opacity
-    );
-    assert_eq!(
-        physical_sample.clip_for_scene_node(scene_node_id),
-        transition_clip
-    );
+    let sampled_opacity = physical_sample.opacity_for_scene_node(scene_node_id);
+    let sampled_clip = physical_sample.clip_for_scene_node(scene_node_id);
+    // At 40% of the linear track, opacity is 0.78, not its terminal 0.45.
+    assert_eq!(sampled_opacity, PresentationOpacity::new(0.78).unwrap());
+    assert_ne!(sampled_clip, PresentationClip::Unbounded);
+    assert_ne!(sampled_clip, transition_clip);
     publish_sampled_admission_evidence(
         &mut state,
         root_surface_id,
@@ -1176,8 +1195,8 @@ fn physically_presented_in_flight_property_tracks_can_be_taken_over_by_window_ex
             .expect("physically sampled geometry")
             .presented_rect
     );
-    assert_eq!(payload.content.source_presented_opacity, transition_opacity);
-    assert_eq!(payload.content.source_presented_clip, transition_clip);
+    assert_eq!(payload.content.source_presented_opacity, sampled_opacity);
+    assert_eq!(payload.content.source_presented_clip, sampled_clip);
 }
 
 fn activate_window_exit(
@@ -1934,14 +1953,19 @@ fn a_carried_window_stays_in_the_frame_while_the_slide_crosses_other_workspaces(
     let mut crossed_without_target = false;
     for step in 1..200_u64 {
         let sampled_at = crate::presentation_animation::AnimationTime::from_nanos(
-            transition.started_at.as_nanos().saturating_add(step * 5_000_000),
+            transition
+                .started_at
+                .as_nanos()
+                .saturating_add(step * 5_000_000),
         );
         let Some(scene) = state.workspace_frame_presentation_scene_at(sampled_at) else {
             break;
         };
         if let Some(sample) = scene.workspace_sample.as_ref() {
             crossed_without_target |= !sample.participants.iter().any(|participant| {
-                state.workspace_manager.workspace_axis_position(participant.workspace)
+                state
+                    .workspace_manager
+                    .workspace_axis_position(participant.workspace)
                     == Some(target_cell)
             });
         }

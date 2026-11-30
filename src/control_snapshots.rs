@@ -1094,6 +1094,13 @@ pub struct ResourceEfficiencyPerformanceSnapshot {
     pub pure_input_completions: u64,
     pub input_only_cycles: u64,
     pub wayland_read_dispatch_cycles: u64,
+    /// Actual server dispatch passes, independent of reactor readiness.
+    pub wayland_dispatch_passes: u64,
+    /// Passes that accepted no clients and dispatched no protocol requests.
+    pub wayland_empty_dispatch_passes: u64,
+    pub wayland_dispatched_requests: u64,
+    pub wayland_client_dispatch_attempts: u64,
+    pub wayland_client_dispatch_productive: u64,
     pub server_tick_calls: u64,
     pub client_flushes: u64,
     pub hit_test_locality: u64,
@@ -1709,7 +1716,51 @@ mod tests {
             value["kms"][key] = serde_json::Value::from(0);
         }
 
+        // Repaint diagnostics added independently of the Wayland counters
+        // are defaulted on input but serialized explicitly.
+        for key in [
+            "baseRegionPlanBuilds",
+            "baseRegionCacheHits",
+            "baseRegionCacheSavedPairs",
+            "baseRegionIncrementalReusedRepairs",
+            "baseRegionSpatialQueries",
+            "baseRegionSpatialIndexBuilds",
+            "baseRegionSpatialSkippedCommands",
+            "baseRegionSpatialSkippedPairs",
+            "drawCommandSurfaceCacheHits",
+            "drawCommandSurfaceCacheMisses",
+            "drawCommandSurfaceCacheBypasses",
+            "drawCommandSurfaceCacheSuspended",
+            "blurDependencyCacheHits",
+            "blurDependencyCacheMisses",
+            "blurDependencyCacheBypasses",
+            "blurDependencyCacheAdmissions",
+            "checkpointSnapshotBuilds",
+            "checkpointSnapshotBypasses",
+            "checkpointArenaReusedCommands",
+            "checkpointArenaReservedBytes",
+        ] {
+            value["repaint"][key] = serde_json::Value::from(0);
+        }
+
+        let legacy_work = serde_json::from_value::<ResourceEfficiencyPerformanceSnapshot>(
+            value["resourceEfficiency"].clone(),
+        )
+        .unwrap();
+        assert_eq!(legacy_work.wayland_dispatch_passes, 0);
+        assert_eq!(legacy_work.wayland_empty_dispatch_passes, 0);
+        for (key, count) in [
+            ("waylandDispatchPasses", 10),
+            ("waylandEmptyDispatchPasses", 2),
+            ("waylandDispatchedRequests", 64),
+            ("waylandClientDispatchAttempts", 120),
+            ("waylandClientDispatchProductive", 8),
+        ] {
+            value["resourceEfficiency"][key] = serde_json::Value::from(count);
+        }
         let snapshot = serde_json::from_value::<PerformanceSnapshot>(value.clone()).unwrap();
+        assert_eq!(snapshot.resource_efficiency.wayland_dispatch_passes, 10);
+        assert_eq!(snapshot.resource_efficiency.wayland_empty_dispatch_passes, 2);
         assert_eq!(
             snapshot.buffering.exact_parallel_diagnostics,
             ExactParallelDiagnostics::default()

@@ -2897,3 +2897,44 @@ fn external_yuv_mixed_rgb_scene_region_and_legacy_preserve_pixels() {
             .unwrap()
     );
 }
+
+#[cfg(feature = "vulkan-yuv")]
+#[test]
+#[ignore = "real EGL renderer resource realization"]
+fn rgb_consumer_never_evaluates_external_yuv_effect_policy() {
+    use crate::egl_renderer::{
+        geometry::SurfaceConsumerPlan,
+        resources::{ResourceTelemetry, surface::SurfaceResourceInputs},
+    };
+    let mut h = GlesEffectTestHarness::new(16, 16);
+    let mut ids = BufferIdAllocator::default();
+    let rgb = lifecycle_test_surface_fixture(9911, 0, 0, 16, 16, 0xff000000, &mut ids);
+    let mut consumers = SurfaceConsumerPlan::default();
+    consumers.add_surface(rgb.surface_id);
+    consumers.finish();
+    let mut stats = Default::default();
+    h.renderer
+        .resources
+        .realize_surface_resources_for_consumers(
+            &h.gl,
+            &h.egl,
+            h.display,
+            SurfaceResourceInputs {
+                canonical: std::slice::from_ref(&rgb),
+                lifecycle: &[],
+                client_cursor: None,
+            },
+            &consumers,
+            || panic!("RGB must not inspect YUV effect graph"),
+            &[],
+            &mut ResourceTelemetry::new(&mut stats),
+        )
+        .unwrap();
+    assert!(
+        h.renderer
+            .resources
+            .texture_view()
+            .texture_for_surface(rgb.surface_id)
+            .is_some()
+    );
+}

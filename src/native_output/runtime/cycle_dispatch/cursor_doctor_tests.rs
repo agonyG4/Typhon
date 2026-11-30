@@ -1,0 +1,105 @@
+
+use super::cursor_configuration_doctor_severity;
+use oblivion_one::control_snapshots::{
+    CursorAssetSource, CursorPersistenceSnapshot, DoctorSeverity,
+};
+
+#[test]
+fn cursor_configuration_doctor_matrix_preserves_healthy_fallbacks() {
+    let cases = [
+        (
+            true,
+            true,
+            true,
+            true,
+            CursorPersistenceSnapshot::Missing,
+            CursorAssetSource::SystemTheme,
+            DoctorSeverity::Ok,
+        ),
+        (
+            true,
+            true,
+            true,
+            true,
+            CursorPersistenceSnapshot::Saved,
+            CursorAssetSource::SystemTheme,
+            DoctorSeverity::Ok,
+        ),
+        (
+            true,
+            true,
+            true,
+            true,
+            CursorPersistenceSnapshot::Invalid,
+            CursorAssetSource::SystemTheme,
+            DoctorSeverity::Warning,
+        ),
+        (
+            true,
+            true,
+            true,
+            false,
+            CursorPersistenceSnapshot::Saved,
+            CursorAssetSource::SystemTheme,
+            DoctorSeverity::Warning,
+        ),
+        (
+            true,
+            false,
+            true,
+            true,
+            CursorPersistenceSnapshot::Saved,
+            CursorAssetSource::SystemTheme,
+            DoctorSeverity::Ok,
+        ),
+        (
+            true,
+            false,
+            false,
+            true,
+            CursorPersistenceSnapshot::Saved,
+            CursorAssetSource::SystemTheme,
+            DoctorSeverity::Error,
+        ),
+        (
+            false,
+            true,
+            true,
+            true,
+            CursorPersistenceSnapshot::Saved,
+            CursorAssetSource::SystemTheme,
+            DoctorSeverity::Error,
+        ),
+        (
+            true,
+            true,
+            true,
+            true,
+            CursorPersistenceSnapshot::Missing,
+            CursorAssetSource::BuiltinFallback,
+            DoctorSeverity::Warning,
+        ),
+    ];
+    for (
+        runtime_available,
+        active_theme_available,
+        software_fallback_available,
+        active_matches_desired,
+        persistence,
+        asset_source,
+        expected,
+    ) in cases
+    {
+        assert_eq!(
+            cursor_configuration_doctor_severity(
+                runtime_available,
+                active_theme_available,
+                software_fallback_available,
+                active_matches_desired,
+                persistence,
+                asset_source,
+            ),
+            expected,
+        );
+    }
+}
