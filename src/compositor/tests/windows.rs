@@ -2099,6 +2099,30 @@ fn applied_resize_capture_is_removed_from_runtime_flow() {
 }
 
 #[test]
+fn final_resize_completion_preserves_a_newer_move_placement() {
+    for geometry_only in [false, true] {
+        let (mut state, surface_id, resize, _) = state_with_preview_resize(false);
+        let moved_placement = SurfacePlacement::root_at(250, 180);
+        state.set_surface_placement(surface_id, moved_placement);
+        state
+            .active_toplevel_resizes
+            .get_mut(&surface_id)
+            .unwrap()
+            .superseded_by_move = true;
+
+        let completed = if geometry_only {
+            state.complete_pending_resize_from_current_geometry(surface_id, resize)
+        } else {
+            state.complete_applied_resize_transaction(surface_id, resize)
+        };
+
+        assert!(completed);
+        assert_eq!(state.surface_placement(surface_id), moved_placement);
+        assert!(!state.active_toplevel_resizes.contains_key(&surface_id));
+    }
+}
+
+#[test]
 fn sequential_successful_resize_commits_do_not_stall_runtime_flow() {
     let (mut state, surface_id, mut resize, desired) = state_with_preview_resize(true);
 

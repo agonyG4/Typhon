@@ -35,8 +35,13 @@ impl CompositorState {
         let Some(committed_size) = committed_size else {
             return false;
         };
-        let placement =
-            resize.placement_for_committed_size(committed_size.width, committed_size.height);
+        let active_resize = self.active_toplevel_resizes.get(&surface_id);
+        let superseded_by_move = active_resize.is_some_and(|active| active.superseded_by_move);
+        let placement = if superseded_by_move {
+            self.surface_placement(surface_id)
+        } else {
+            resize.placement_for_committed_size(committed_size.width, committed_size.height)
+        };
         if compositor_debug_surface_logging_enabled() {
             eprintln!(
                 "oblivion-one compositor: resize commit surface={surface_id} decision=accepted reason=geometry-only serial={} requested={}x{} actual={}x{} placement={},{}",
@@ -50,11 +55,9 @@ impl CompositorState {
             );
         }
         if !resize.resizing {
-            let completes_active = self
-                .active_toplevel_resizes
-                .get(&surface_id)
+            let completes_active = active_resize
                 .is_some_and(|active| active.interaction_id == resize.interaction_id);
-            if completes_active {
+            if completes_active && !superseded_by_move {
                 self.active_toplevel_resizes.remove(&surface_id);
                 self.toplevel_visual_geometries.insert(
                     surface_id,

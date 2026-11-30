@@ -366,24 +366,9 @@ impl CompositorState {
             .saturating_add(1);
         self.update_resize_captures_pending_metrics(surface_id);
         let resize_metadata = self.active_toplevel_resizes.get(&surface_id).copied();
-        if resize_metadata.is_none()
-            && let Some((width, height)) = snapshot.committed_size
-        {
-            // No preview owns the placement (client-led resize): anchor the
-            // committed size now that the commit's own window geometry is
-            // effective. The commit path anchored it against the previous one.
-            let placement = snapshot.placement_for_committed_size(width, height);
-            if placement != self.surface_placement(surface_id) {
-                self.set_surface_placement_with_cause(
-                    surface_id,
-                    placement,
-                    RenderGenerationCause::WindowResize,
-                );
-            }
-        }
-        let _resize_edges = resize_metadata.map(|metadata| metadata.edges);
         let owns_preview = resize_metadata
             .is_some_and(|metadata| metadata.interaction_id == snapshot.interaction_id);
+        let retires_preview = owns_preview && !snapshot.resizing;
         let (preview_sequence, preview_age_ms, preview_active) = if owns_preview {
             if snapshot.resizing {
                 (
@@ -396,11 +381,6 @@ impl CompositorState {
                 if let Some(visual) = self.toplevel_visual_geometries.get_mut(&surface_id) {
                     visual.active_resize = None;
                 }
-                // The commit path refreshes render assignment before it
-                // completes the resize transaction. Reconcile once more now
-                // that the preview has been retired so its clip cannot remain
-                // attached to the committed surface.
-                self.update_toplevel_visual_render_assignment(surface_id);
                 self.resize_flow_metrics.preview_completions = self
                     .resize_flow_metrics
                     .preview_completions
@@ -438,6 +418,25 @@ impl CompositorState {
                 preview_active,
             )
         };
+        // The surface tree's new geometry is available at completion. Use it
+        // once placement belongs to the committed content, including the
+        // final commit that retires a compositor-led preview.
+        let mut placement_changed = false;
+        if resize_metadata.is_none_or(|active| retires_preview && !active.superseded_by_move)
+            && let Some((width, height)) = snapshot.committed_size
+            && width != 0
+            && height != 0
+        {
+            let placement = snapshot.placement_for_committed_size(width, height);
+            placement_changed = self.set_surface_placement_with_cause(
+                surface_id,
+                placement,
+                RenderGenerationCause::WindowResize,
+            );
+        }
+        if retires_preview && !placement_changed {
+            self.update_toplevel_visual_render_assignment(surface_id);
+        }
         if !snapshot.resizing {
             let (width, height) = snapshot
                 .committed_size

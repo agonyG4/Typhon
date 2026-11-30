@@ -62,16 +62,23 @@ impl CompositorState {
         let pointer_hit_generation_before_publication = self.pointer_hit_generation;
         let previous_placement = self.surface_placement(surface_id);
         let xdg_geometry_publication = self.capture_xdg_geometry_before_surface_commit(surface_id);
-        let resize_placement = match self.take_pending_resize_commit_placement(surface_id, &pending)
-        {
-            Ok(placement) => placement,
-            Err(_) => {
-                self.release_unmaterialized_pending_buffer(pending, false);
-                return false;
+        let root_surface_id = self.root_surface_id_for_surface(surface_id);
+        let preview_owns_placement = resize_commit.is_some_and(|resize| {
+            self.active_toplevel_resizes
+                .get(&root_surface_id)
+                .is_some_and(|active| active.interaction_id == resize.interaction_id)
+        });
+        let placement = if preview_owns_placement {
+            previous_placement
+        } else {
+            match self.take_pending_resize_commit_placement(surface_id, &pending) {
+                Ok(placement) => placement.unwrap_or(previous_placement),
+                Err(_) => {
+                    self.release_unmaterialized_pending_buffer(pending, false);
+                    return false;
+                }
             }
         };
-        let mut placement = resize_placement.unwrap_or_else(|| self.surface_placement(surface_id));
-        let root_surface_id = self.root_surface_id_for_surface(surface_id);
         if client_pacing_enabled() {
             client_pacing_log(
                 "visual_generation_queued",
@@ -90,15 +97,6 @@ impl CompositorState {
                     ("source", format!("{source:?}")),
                 ],
             );
-        }
-        if let Some(resize) = resize_commit
-            && resize.resizing
-            && self
-                .active_toplevel_resizes
-                .get(&root_surface_id)
-                .is_some_and(|active| active.interaction_id == resize.interaction_id)
-        {
-            placement = self.surface_placement(surface_id);
         }
         self.store_surface_placement(surface_id, placement);
         let buffer_width = match pending.data.width() {
