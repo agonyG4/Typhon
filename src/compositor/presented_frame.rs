@@ -1152,7 +1152,9 @@ mod tests {
                 1.0,
             )
             .expect("restore transition starts");
-        let endpoint_time = AnimationTime::from_nanos(280_000_000);
+        let endpoint_time = AnimationTime::from_nanos(
+            crate::window_lifecycle_animation::ASTREA_LAMP_BASE_DURATION_MS * 1_000_000,
+        );
         let endpoint = state
             .window_lifecycle_animator
             .sample(transition_id, endpoint_time)

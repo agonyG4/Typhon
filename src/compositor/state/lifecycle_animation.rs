@@ -1694,11 +1694,37 @@ impl CompositorState {
 
     pub(in crate::compositor) fn reconcile_lifecycle_animation_policy(&mut self) {
         let now = AnimationTime::monotonic_now().unwrap_or(AnimationTime::from_nanos(0));
-        if !self.animation_control.configuration().enabled {
-            let active = self.lifecycle_scene_sample_at(now).samples;
-            for sample in active {
+        let configuration = self.animation_control.configuration();
+        let minimize_disabled = !configuration.enabled
+            || configuration
+                .requested_effect(AnimationSlot::WindowMinimize)
+                .0
+                == AnimationEffect::None;
+        let restore_disabled = !configuration.enabled
+            || configuration
+                .requested_effect(AnimationSlot::WindowRestore)
+                .0
+                == AnimationEffect::None;
+        if !minimize_disabled && !restore_disabled {
+            return;
+        }
+        // Disabling just one lifecycle slot must also settle its active
+        // motions, without dropping ownership before physical presentation.
+        // No render-scene or retained-effect snapshot is needed here.
+        let active = self
+            .presentation_animator
+            .active_retained_visuals(PresentationRetainedVisualKind::WindowLifecycle);
+        for identity in active {
+            let Some(sample) = self.window_lifecycle_animator.sample(identity, now) else {
+                continue;
+            };
+            let disabled = match sample.direction {
+                LifecycleDirection::Minimize => minimize_disabled,
+                LifecycleDirection::Restore => restore_disabled,
+            };
+            if disabled {
                 self.window_lifecycle_animator
-                    .snap_to_endpoint(sample.presentation_identity, now);
+                    .snap_to_endpoint(identity, now);
             }
         }
     }
