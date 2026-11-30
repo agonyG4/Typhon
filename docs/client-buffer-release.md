@@ -310,3 +310,22 @@ The preserved pending-GPU-fence hardware fixture also passed on NVIDIA
 check and git diff --check passed. These tests validate the conventional
 release path and the kernel primitive, not an external GPU handoff.
 Post-cleanup native performance needs a new session with the final binary.
+
+
+### Final native validation — 2026-11-30
+
+Running binary SHA256 4e5ca6d86f3b4ab90a122a081ba8c402a8381ffd44eba6abebeb3db7d7ee9bbc,
+verified against target/release/oblivion-one after the user's restart.
+The new kmsBufferRelease telemetry is present and gpuTimelineRelease is absent.
+Three 600-frame native Wayland vkcube runs, 800x600, all exit 0:
+median FPS 130.89, process CPU 15.29% of one logical core,
+weighted CPU render 440.27 us, median native cycles 6098.
+Previous experimental OFF/ON: 131.16/131.18 FPS, 15.45/15.62% CPU,
+460.43/460.87 us CPU render, 6115/6127 cycles.
+Separate session restarts and uncontrolled desktop activity prevent
+attribution of these small changes solely to the cleanup.
+With release=present, a 1200-frame run completed at 134.96 FPS;
+1262 samples, mean fence wait 691.06 us, service 10.14 us,
+signal-to-release 15.19 us. No KMS blocks in this composited workload.
+Restored release=early. No production external GPU handoff is claimed.
+Raw results: /tmp/typhon-ab-clean-runs.json and /tmp/typhon-ab-clean-present.json.
