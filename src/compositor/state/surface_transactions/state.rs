@@ -1063,10 +1063,13 @@ impl SurfaceTransactionState {
     pub(in crate::compositor) fn pending_root_heads(
         &self,
     ) -> impl Iterator<Item = &PendingSurfaceTreeTransaction> {
+        let needs_deduplication = self.pending_surface_tree_transactions.len() > 1;
         let mut seen = rustc_hash::FxHashSet::default();
         self.pending_surface_tree_transactions
             .iter()
-            .filter(move |transaction| seen.insert(transaction.root_surface_id))
+            .filter(move |transaction| {
+                !needs_deduplication || seen.insert(transaction.root_surface_id)
+            })
     }
 
     pub(in crate::compositor) fn transaction_by_id(
