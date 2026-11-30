@@ -397,9 +397,10 @@ pub use render::{
     VisualStackGroup, WindowVisualGroup, compose_output, cursor_damage_rect, output_scale_key,
     render_scene_elements_for_surfaces, scale_desktop_visual_state, scale_logical_coordinate,
     scale_logical_extent, server_frame_rects_by_surface, server_frame_rects_for_surface,
-    surface_origin, surface_origins, surface_render_plan, surface_render_plan_with_clip,
-    shared_visual_stack_groups, surface_render_plans_with_aperture, surface_render_space_assignments, visual_stack_groups,
-    window_visual_stack_order, xwayland_visual_backing_target,
+    shared_visual_stack_groups, surface_origin, surface_origins, surface_render_plan,
+    surface_render_plan_with_clip, surface_render_plans_with_aperture,
+    surface_render_space_assignments, visual_stack_groups, window_visual_stack_order,
+    xwayland_visual_backing_target,
 };
 use runtime_files::{compositor_debug_surface_logging_enabled, unique_runtime_file_path};
 pub use runtime_files::{resize_debug_log, resize_debug_logging_enabled};
@@ -999,6 +1000,10 @@ pub struct CompositorState {
     implicit_pointer_grab: Option<ImplicitPointerGrab>,
     recent_input_serials: Vec<InputSerial>,
     active_dmabuf_buffers: ActiveDmabufBuffers,
+    kms_buffer_owners: crate::native::kms_buffer_ownership::KmsBufferOwners,
+    // Outstanding physical uses of a known explicit token. Inline storage
+    // for the usual single-buffer case. true means a terminal proof arrived.
+    explicit_release_uses: HashMap<(u64, u64), smallvec::SmallVec<[(BufferId, bool); 1]>>,
     pending_dmabuf_buffer_releases: Vec<DmabufReleaseObligation>,
     deferred_dmabuf_buffer_releases: Vec<DmabufReleaseObligation>,
     explicit_release_signal_retries: Vec<DmabufReleaseObligation>,

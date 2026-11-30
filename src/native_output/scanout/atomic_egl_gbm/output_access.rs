@@ -159,6 +159,22 @@ impl AtomicEglGbmScanout {
         ownership.submitted.is_some()
             || ownership.presented.is_some()
             || !ownership.suspended.is_empty()
+            || !self.direct.overlay_ownership.is_empty()
+            // Both primary and overlay leases increment this counter before
+            // worker admission and hold it through teardown/quarantine.
+            || self.direct.live_lease_count.load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+
+    pub(crate) fn overlay_may_hold_client_buffer(&self) -> bool {
+        // Preserve the broad last-use barrier while an overlay attachment
+        // may be queued in the KMS worker; terminal release also checks exact ownership.
+        !self.direct.overlay_ownership.is_empty()
+            || (self.direct.overlay_promotion_enabled
+                && self
+                    .direct
+                    .live_lease_count
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != 0)
     }
 
     pub(crate) fn dmabuf_feedback(&self) -> EglGlesDmabufFeedback {

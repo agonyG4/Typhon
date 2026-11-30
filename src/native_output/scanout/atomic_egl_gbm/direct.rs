@@ -363,10 +363,11 @@ impl AtomicEglGbmScanout {
         // one pass, so it cannot drift).
         let drawn_at = rendered_scene
             .and_then(|scene| {
-                scene
-                    .surfaces
-                    .iter()
-                    .find(|surface| surface.surface_id == candidate.surface_id)
+                scene.surfaces.iter().find(|surface| {
+                    surface.surface_id == candidate.surface_id
+                        && surface.dmabuf_buffer_id == Some(candidate.buffer_identity.id().get())
+                        && surface.commit_sequence == candidate.commit_sequence.get()
+                })
             })
             .and_then(|surface| surface.bounds);
         let target = candidate.target;
@@ -510,6 +511,7 @@ impl AtomicEglGbmScanout {
                 candidate.buffer.clone(),
                 framebuffer,
                 std::sync::Arc::clone(&self.direct.live_lease_count),
+                server.kms_buffer_owners(),
             ),
         }
     }
@@ -1328,6 +1330,7 @@ impl AtomicEglGbmScanout {
             framebuffer,
             surface_damage,
             std::sync::Arc::clone(&self.direct.live_lease_count),
+            server.kms_buffer_owners(),
         );
         debug_assert_eq!(direct_lease.key(), candidate_key);
         debug_assert_eq!(direct_lease.surface_id(), candidate_key.content.surface_id);

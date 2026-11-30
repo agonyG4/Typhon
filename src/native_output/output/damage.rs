@@ -335,6 +335,7 @@ pub(crate) enum NativeSurfaceDamageEvidence {
 /// of client pixels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NativeSceneSurfaceSnapshot {
+    pub(crate) dmabuf_buffer_id: Option<u64>,
     pub(crate) scene_node_id: SceneNodeId,
     pub(crate) surface_id: u32,
     pub(crate) visual_root_surface_id: u32,
@@ -573,6 +574,9 @@ impl NativeSceneSnapshot {
                         }
                     };
                     NativeSceneSurfaceSnapshot {
+                        dmabuf_buffer_id: (surface.buffer_source()
+                            == oblivion_one::render_backend::buffer::SurfaceBufferSource::Dmabuf)
+                            .then(|| surface.buffer_id().get()),
                         scene_node_id,
                         surface_id,
                         visual_root_surface_id: visual_root_by_surface_id[index],
@@ -2162,6 +2166,7 @@ mod background_occlusion_tests {
             (2, window, NativeSurfaceDamageEvidence::AuthoritativeEmpty),
         ] {
             scene.surfaces.push(NativeSceneSurfaceSnapshot {
+                dmabuf_buffer_id: None,
                 scene_node_id: SceneNodeId::from_raw(id as u64).unwrap(),
                 surface_id: id,
                 visual_root_surface_id: id,

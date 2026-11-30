@@ -446,6 +446,7 @@ mod tests {
         NativeSceneSnapshot::from(crate::native_output::output::NativeSceneSnapshotData {
             surfaces: vec![
                 super::super::NativeSceneSurfaceSnapshot {
+                    dmabuf_buffer_id: None,
                     scene_node_id: SceneNodeId::from_raw(7).expect("test node"),
                     surface_id: 70,
                     visual_root_surface_id: 70,
@@ -462,6 +463,7 @@ mod tests {
                     commit_sequence: 1,
                 },
                 super::super::NativeSceneSurfaceSnapshot {
+                    dmabuf_buffer_id: None,
                     scene_node_id: SceneNodeId::from_raw(8).expect("test node"),
                     surface_id: 80,
                     visual_root_surface_id: 80,
@@ -521,6 +523,7 @@ mod tests {
             NativeSceneSnapshot::from(crate::native_output::output::NativeSceneSnapshotData {
                 surfaces: vec![
                     super::super::NativeSceneSurfaceSnapshot {
+                        dmabuf_buffer_id: None,
                         scene_node_id: SceneNodeId::from_raw(7).expect("test node"),
                         surface_id: 70,
                         visual_root_surface_id: 70,
@@ -537,6 +540,7 @@ mod tests {
                         commit_sequence: 1,
                     },
                     super::super::NativeSceneSurfaceSnapshot {
+                        dmabuf_buffer_id: None,
                         scene_node_id: SceneNodeId::from_raw(8).expect("test node"),
                         surface_id: 80,
                         visual_root_surface_id: 80,
@@ -553,6 +557,7 @@ mod tests {
                         commit_sequence: 1,
                     },
                     super::super::NativeSceneSurfaceSnapshot {
+                        dmabuf_buffer_id: None,
                         scene_node_id: SceneNodeId::from_raw(9).expect("test node"),
                         surface_id: 90,
                         visual_root_surface_id: 90,
@@ -590,6 +595,7 @@ mod tests {
     fn effect_halo_scene() -> NativeSceneSnapshot {
         NativeSceneSnapshot::from(crate::native_output::output::NativeSceneSnapshotData {
             surfaces: vec![super::super::NativeSceneSurfaceSnapshot {
+                dmabuf_buffer_id: None,
                 scene_node_id: SceneNodeId::from_raw(7).expect("test node"),
                 surface_id: 70,
                 visual_root_surface_id: 70,

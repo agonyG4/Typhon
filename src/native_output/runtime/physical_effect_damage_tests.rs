@@ -63,6 +63,7 @@ fn snapshot_with_clip(frame_id: u64, clip: PresentationClip) -> NativeFrameScene
     let foreign_effect_output = EffectRect::new(8, 8, 14, 14).expect("foreign effect output");
     let mut scene = NativeSceneSnapshot::default();
     scene.surfaces.push(NativeSceneSurfaceSnapshot {
+        dmabuf_buffer_id: None,
         scene_node_id: owner,
         surface_id: root_surface_id,
         visual_root_surface_id: root_surface_id,
@@ -1037,6 +1038,7 @@ fn ordered_backdrop_frame(frame_id: u64, changed_surface: Option<u32>) -> Native
     frame.scene = NativeSceneSnapshot::default();
     for id in [10, 21, 20, 30] {
         frame.scene.surfaces.push(NativeSceneSurfaceSnapshot {
+            dmabuf_buffer_id: None,
             scene_node_id: SceneNodeId::from_raw(u64::from(id)).unwrap(),
             surface_id: id,
             visual_root_surface_id: if id == 21 { 20 } else { id },

@@ -2,8 +2,46 @@
 
 use std::{
     io, mem,
-    os::fd::{AsRawFd, BorrowedFd},
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
 };
+
+#[repr(C)]
+struct RawSyncMergeData {
+    name: [u8; 32],
+    fd2: i32,
+    fence: i32,
+    flags: u32,
+    pad: u32,
+}
+
+/// Merge independent GPU completion dependencies. Inputs remain owned by
+/// the caller, including on failure. No CPU wait is introduced.
+pub fn merge_sync_files(first: BorrowedFd<'_>, second: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    let mut data = RawSyncMergeData {
+        name: [0; 32],
+        fd2: second.as_raw_fd(),
+        fence: -1,
+        flags: 0,
+        pad: 0,
+    };
+    data.name[..14].copy_from_slice(b"typhon-release");
+    // SAFETY: initialized Linux sync_merge_data and two borrowed live FDs.
+    if unsafe {
+        libc::ioctl(
+            first.as_raw_fd(),
+            sync_iowr::<RawSyncMergeData>(3),
+            &mut data,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if data.fence < 0 {
+        return Err(io::Error::other("sync-file merge returned an invalid FD"));
+    }
+    // SAFETY: successful ioctl returns a new owned sync-file descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(data.fence) })
+}
 
 const MAX_SYNC_FILE_FENCES: usize = 64;
 const INLINE_SYNC_FILE_FENCES: usize = 4;

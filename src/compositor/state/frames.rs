@@ -48,7 +48,7 @@ impl ShutdownDmabufReleaseSet {
         if self
             .obligations
             .iter()
-            .any(|existing| existing.same_release_token(&obligation))
+            .any(|existing| existing.same_release_use(&obligation))
         {
             return;
         }
@@ -56,6 +56,9 @@ impl ShutdownDmabufReleaseSet {
     }
 
     pub(in crate::compositor) fn complete(self, state: &mut CompositorState) {
+        for obligation in &self.obligations {
+            state.register_explicit_release_use(obligation, false);
+        }
         for obligation in self.obligations {
             state.complete_dmabuf_release(CompositorFrameBatchId::for_shutdown(), 0, obligation);
         }
@@ -430,7 +433,8 @@ impl CompositorState {
         );
         let mut dmabuf_releases_to_complete_on_present = Vec::new();
         if self.presenting_output_owns_dmabuf_releases() {
-            dmabuf_releases_to_complete_on_present = self.take_inactive_deferred_dmabuf_releases();
+            dmabuf_releases_to_complete_on_present =
+                self.take_inactive_deferred_dmabuf_releases(false);
             dmabuf_releases_to_complete_on_present.append(&mut self.pending_dmabuf_buffer_releases);
         }
         let callbacks = self.take_visible_pending_frame_callbacks();
@@ -613,6 +617,7 @@ impl CompositorState {
         let mut moved = 0;
         for obligation in pending {
             if self.dmabuf_release_token_is_active(&obligation)
+                || self.kms_buffer_owners.holds(obligation.buffer_id.get())
                 || scanout_holds(obligation.buffer_id)
             {
                 self.pending_dmabuf_buffer_releases.push(obligation);
@@ -659,16 +664,35 @@ impl CompositorState {
     pub(in crate::compositor) fn retryable_deferred_dmabuf_release_count(&self) -> usize {
         self.deferred_dmabuf_buffer_releases
             .iter()
-            .filter(|obligation| !self.dmabuf_release_token_is_active(obligation))
+            .filter(|obligation| {
+                !self.dmabuf_release_token_is_active(obligation)
+                    && !self.release_use_kms_held(obligation)
+            })
             .count()
     }
 
-    fn take_inactive_deferred_dmabuf_releases(&mut self) -> Vec<DmabufReleaseObligation> {
+    fn take_inactive_deferred_dmabuf_releases(
+        &mut self,
+        require_no_kms: bool,
+    ) -> Vec<DmabufReleaseObligation> {
         // Keep still-current tokens in their existing queue allocation and
         // preserve the order of both retained and transferred obligations.
         let active = &self.active_dmabuf_buffers;
+        let kms = &self.kms_buffer_owners;
+        let uses = &self.explicit_release_uses;
         self.deferred_dmabuf_buffer_releases
-            .extract_if(.., |obligation| !active.has_release(obligation))
+            .extract_if(.., |obligation| {
+                !active.has_release(obligation)
+                    && (!require_no_kms
+                        || (!kms.holds(obligation.buffer_id.get())
+                            && !obligation
+                                .explicit_token_key()
+                                .and_then(|key| uses.get(&key))
+                                .is_some_and(|group| {
+                                    group.iter().all(|(_, ready)| *ready)
+                                        && group.iter().any(|(id, _)| kms.holds(id.get()))
+                                })))
+            })
             .collect()
     }
 
@@ -676,7 +700,7 @@ impl CompositorState {
         &mut self,
         lease_id: DmabufGpuReleaseLeaseId,
     ) -> usize {
-        let obligations = self.take_inactive_deferred_dmabuf_releases();
+        let obligations = self.take_inactive_deferred_dmabuf_releases(true);
         let count = obligations.len();
         if count > 0 {
             let previous = self.dmabuf_gpu_release_leases.insert(
@@ -778,6 +802,9 @@ impl CompositorState {
             return 0;
         };
         let mut completed = 0;
+        for obligation in &lease.obligations {
+            self.register_explicit_release_use(obligation, false);
+        }
         for obligation in lease.obligations {
             if matches!(
                 self.complete_dmabuf_release_if_inactive(
@@ -1106,6 +1133,9 @@ impl CompositorState {
                 ],
             );
         }
+        for obligation in &dmabuf_releases {
+            self.register_explicit_release_use(obligation, false);
+        }
         for obligation in dmabuf_releases {
             let _ = self.complete_dmabuf_release_if_inactive(batch_id, frame_id, obligation);
         }
@@ -1170,6 +1200,37 @@ impl CompositorState {
         }
     }
 
+    pub(in crate::compositor) fn register_explicit_release_use(
+        &mut self,
+        obligation: &DmabufReleaseObligation,
+        invalidate_proof: bool,
+    ) {
+        let Some(key) = obligation.explicit_token_key() else {
+            return;
+        };
+        let uses = self.explicit_release_uses.entry(key).or_default();
+        if let Some((_, ready)) = uses.iter_mut().find(|(id, _)| *id == obligation.buffer_id) {
+            if invalidate_proof {
+                *ready = false;
+            }
+        } else {
+            uses.push((obligation.buffer_id, false));
+        }
+    }
+
+    fn release_use_kms_held(&self, obligation: &DmabufReleaseObligation) -> bool {
+        self.kms_buffer_owners.holds(obligation.buffer_id.get())
+            || obligation
+                .explicit_token_key()
+                .and_then(|key| self.explicit_release_uses.get(&key))
+                .is_some_and(|uses| {
+                    uses.iter().all(|(_, ready)| *ready)
+                        && uses
+                            .iter()
+                            .any(|(id, _)| self.kms_buffer_owners.holds(id.get()))
+                })
+    }
+
     pub(in crate::compositor) fn complete_dmabuf_release(
         &mut self,
         batch_id: CompositorFrameBatchId,
@@ -1177,10 +1238,57 @@ impl CompositorState {
         obligation: DmabufReleaseObligation,
     ) -> DmabufReleaseCompletion {
         let buffer_id = obligation.buffer_id;
+        self.register_explicit_release_use(&obligation, false);
+        if self.release_use_kms_held(&obligation) {
+            self.buffer_release_metrics.kms_release_blocks = self
+                .buffer_release_metrics
+                .kms_release_blocks
+                .saturating_add(1);
+            self.push_deferred_dmabuf_release(obligation);
+            return DmabufReleaseCompletion::DeferredCurrent;
+        }
+        let token = obligation.explicit_token_key();
+        if let Some(key) = token {
+            let uses = self
+                .explicit_release_uses
+                .get_mut(&key)
+                .expect("registered explicit release");
+            uses.iter_mut()
+                .find(|(id, _)| *id == buffer_id)
+                .expect("registered buffer use")
+                .1 = true;
+            // Another buffer's own terminal path will finish this shared
+            // token. Do not reschedule already-proven debt.
+            if uses.iter().any(|(_, ready)| !ready) {
+                return DmabufReleaseCompletion::DeferredCurrent;
+            }
+            if uses
+                .iter()
+                .any(|(id, _)| self.kms_buffer_owners.holds(id.get()))
+            {
+                self.buffer_release_metrics.kms_release_blocks = self
+                    .buffer_release_metrics
+                    .kms_release_blocks
+                    .saturating_add(1);
+                self.push_deferred_dmabuf_release(obligation);
+                return DmabufReleaseCompletion::DeferredCurrent;
+            }
+        }
         let callback_key = BufferReleaseCallbackKey::for_release(buffer_id, &obligation.release);
         let outcome = obligation.release.release();
         if !matches!(outcome, SurfaceBufferReleaseOutcome::ExplicitSyncFailed(_)) {
             self.complete_buffer_release_callbacks(callback_key);
+            if let Some(key) = token {
+                if let Some(uses) = self.explicit_release_uses.remove(&key) {
+                    for (id, _) in uses {
+                        if id != buffer_id {
+                            self.complete_buffer_release_callbacks(
+                                BufferReleaseCallbackKey::ExplicitSync(id, key.0, key.1),
+                            );
+                        }
+                    }
+                }
+            }
         }
         match outcome {
             SurfaceBufferReleaseOutcome::Completed => {
@@ -1282,10 +1390,11 @@ impl CompositorState {
     }
 
     fn push_deferred_dmabuf_release(&mut self, obligation: DmabufReleaseObligation) {
+        self.register_explicit_release_use(&obligation, false);
         if self
             .deferred_dmabuf_buffer_releases
             .iter()
-            .any(|existing| existing.same_release_token(&obligation))
+            .any(|existing| existing.same_release_use(&obligation))
         {
             self.note_buffer_release_duplicate_attempt();
             return;
@@ -1301,7 +1410,7 @@ impl CompositorState {
         if self
             .explicit_release_signal_retries
             .iter()
-            .any(|existing| existing.same_release_token(&obligation))
+            .any(|existing| existing.same_release_use(&obligation))
         {
             self.note_buffer_release_duplicate_attempt();
             return;
@@ -1325,6 +1434,7 @@ impl CompositorState {
             return false;
         };
         self.explicit_release_signal_retries.remove(index);
+        self.register_explicit_release_use(obligation, true);
         self.push_deferred_dmabuf_release(obligation.clone());
         self.buffer_release_metrics
             .explicit_release_signal_retry_requeued_current = self
@@ -1341,6 +1451,7 @@ impl CompositorState {
         let mut result = ExplicitReleaseSignalRetryResult::default();
         for obligation in retries {
             if self.dmabuf_release_token_is_active(&obligation) {
+                self.register_explicit_release_use(&obligation, true);
                 self.push_deferred_dmabuf_release(obligation);
                 result.requeued_current = result.requeued_current.saturating_add(1);
                 self.buffer_release_metrics
@@ -1552,7 +1663,28 @@ impl CompositorState {
         &self,
         candidate: &DmabufReleaseObligation,
     ) -> bool {
-        let same = |obligation: &DmabufReleaseObligation| obligation.same_release_token(candidate);
+        self.buffer_release_owned_matching(candidate, false)
+    }
+
+    pub(in crate::compositor) fn buffer_release_use_is_owned(
+        &self,
+        candidate: &DmabufReleaseObligation,
+    ) -> bool {
+        self.buffer_release_owned_matching(candidate, true)
+    }
+
+    fn buffer_release_owned_matching(
+        &self,
+        candidate: &DmabufReleaseObligation,
+        exact_use: bool,
+    ) -> bool {
+        let same = |obligation: &DmabufReleaseObligation| {
+            if exact_use {
+                obligation.same_release_use(candidate)
+            } else {
+                obligation.same_release_token(candidate)
+            }
+        };
         self.pending_dmabuf_buffer_releases.iter().any(same)
             || self.deferred_dmabuf_buffer_releases.iter().any(same)
             || self.explicit_release_signal_retries.iter().any(same)
@@ -1576,9 +1708,13 @@ impl CompositorState {
                 .window_exit_payloads
                 .held_release_obligations()
                 .any(same)
-            || self
-                .retained_lifecycle_payloads
-                .holds_release_token(candidate)
+            || if exact_use {
+                self.retained_lifecycle_payloads
+                    .holds_release_use(candidate)
+            } else {
+                self.retained_lifecycle_payloads
+                    .holds_release_token(candidate)
+            }
     }
 
     pub(in crate::compositor) fn note_buffer_release_duplicate_attempt(&mut self) {

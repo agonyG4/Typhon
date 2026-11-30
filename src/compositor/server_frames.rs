@@ -603,6 +603,13 @@ impl OwnCompositorServer {
             .transfer_deferred_dmabuf_releases_to_gpu_lease(lease_id)
     }
 
+    /// Shared by every native head, including pending worker and quarantined
+    /// leases. No per-output switch can hide an owner from terminal release.
+    #[doc(hidden)]
+    pub fn kms_buffer_owners(&self) -> &crate::native::kms_buffer_ownership::KmsBufferOwners {
+        &self.state.kms_buffer_owners
+    }
+
     /// Releases superseded DMA-BUFs at their last use; `scanout_holds` names
     /// buffer ids a KMS plane still holds. See
     /// `CompositorState::release_superseded_dmabufs_at_last_use`.

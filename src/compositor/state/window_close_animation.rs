@@ -599,7 +599,7 @@ impl CompositorState {
                 .get(&held.surface_id)
                 .is_some_and(|current| current.buffer_id() == held.obligation.buffer_id);
             match self.active_dmabuf_buffers.get(&held.surface_id) {
-                Some(active) if active.same_release_token(&held.obligation) => {}
+                Some(active) if active.same_release_use(&held.obligation) => {}
                 Some(_) => self.queue_dmabuf_buffer_release(held.obligation),
                 None if still_current => {
                     self.active_dmabuf_buffers

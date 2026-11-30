@@ -1292,6 +1292,41 @@ mod frame_consumption_tests {
     }
 
     #[test]
+    fn shared_point_waits_for_distinct_buffer_gpu_and_kms_proofs() {
+        let mut state = CompositorState::default();
+        let a = test_dmabuf_release_for_buffer(901, 9);
+        let b = same_explicit_token_for_buffer(&a, 902);
+        let held = state.kms_buffer_owners.acquire(902);
+        state.queue_dmabuf_buffer_release(a.clone());
+        let batch_a = state.take_frame_batch_for_render(901);
+        let lease_a = DmabufGpuReleaseLeaseId::new(NonZeroU64::new(901).unwrap());
+        assert_eq!(
+            state.transfer_frame_batch_dmabuf_releases_to_gpu_lease(batch_a, lease_a),
+            1
+        );
+        state.queue_dmabuf_buffer_release(b.clone());
+        let batch_b = state.take_frame_batch_for_render(902);
+        let lease_b = DmabufGpuReleaseLeaseId::new(NonZeroU64::new(902).unwrap());
+        assert_eq!(
+            state.transfer_frame_batch_dmabuf_releases_to_gpu_lease(batch_b, lease_b),
+            1
+        );
+        assert_eq!(state.complete_dmabuf_gpu_release_lease(lease_a), 0);
+        assert_eq!(state.buffer_release_metrics.buffer_releases_completed, 0);
+        assert_eq!(state.complete_dmabuf_gpu_release_lease(lease_b), 0);
+        assert_eq!(state.retryable_deferred_dmabuf_release_count(), 0);
+        drop(held);
+        let retry = DmabufGpuReleaseLeaseId::new(NonZeroU64::new(903).unwrap());
+        assert_eq!(
+            state.transfer_deferred_dmabuf_releases_to_gpu_lease(retry),
+            1
+        );
+        assert_eq!(state.complete_dmabuf_gpu_release_lease(retry), 1);
+        assert_eq!(state.buffer_release_metrics.buffer_releases_completed, 1);
+        assert!(state.explicit_release_uses.is_empty());
+    }
+
+    #[test]
     fn gpu_release_lease_completes_exact_obligation_without_frame_presentation() {
         let mut state = CompositorState::default();
         let obligation = test_dmabuf_release(450);
@@ -1384,6 +1419,56 @@ mod frame_consumption_tests {
 
         assert_eq!(state.service_explicit_release_signal_retries().completed, 1);
         assert_eq!(state.buffer_release_metrics.buffer_releases_completed, 3);
+    }
+
+    #[test]
+    fn presentation_batch_can_capture_kms_held_debt_for_retiring_flip() {
+        let mut state = CompositorState::default();
+        let owner = state.kms_buffer_owners.acquire(708);
+        state
+            .deferred_dmabuf_buffer_releases
+            .push(test_dmabuf_release_for_buffer(708, 708));
+        assert_eq!(state.retryable_deferred_dmabuf_release_count(), 0);
+        let batch = state.take_frame_batch_for_render(708);
+        assert_eq!(
+            state.frame_batches[&batch]
+                .dmabuf_releases_to_complete_on_present
+                .len(),
+            1
+        );
+        drop(owner);
+        let frame = state.frame_batches.remove(&batch).unwrap();
+        state.complete_frame_batch_releases(batch, frame);
+        assert_eq!(state.buffer_release_metrics.buffer_releases_completed, 1);
+    }
+
+    #[test]
+    fn terminal_release_waits_for_all_kms_owners_and_retries_after_retirement() {
+        let mut state = CompositorState::default();
+        let owners = state.kms_buffer_owners.clone();
+        let primary = owners.acquire(707);
+        let overlay = owners.acquire(707);
+        state.queue_dmabuf_buffer_release(test_dmabuf_release_for_buffer(707, 707));
+        let batch = state.take_frame_batch_for_render(707);
+        let lease = DmabufGpuReleaseLeaseId::new(NonZeroU64::new(75).unwrap());
+        assert_eq!(
+            state.transfer_frame_batch_dmabuf_releases_to_gpu_lease(batch, lease),
+            1
+        );
+        assert_eq!(state.complete_dmabuf_gpu_release_lease(lease), 0);
+        assert_eq!(state.buffer_release_metrics.kms_release_blocks, 1);
+        assert_eq!(state.buffer_release_metrics.buffer_releases_completed, 0);
+        assert_eq!(state.retryable_deferred_dmabuf_release_count(), 0);
+        drop(primary);
+        assert_eq!(state.retryable_deferred_dmabuf_release_count(), 0);
+        drop(overlay);
+        assert_eq!(state.retryable_deferred_dmabuf_release_count(), 1);
+        let retry = DmabufGpuReleaseLeaseId::new(NonZeroU64::new(76).unwrap());
+        assert_eq!(
+            state.transfer_deferred_dmabuf_releases_to_gpu_lease(retry),
+            1
+        );
+        assert_eq!(state.complete_dmabuf_gpu_release_lease(retry), 1);
     }
 
     #[test]

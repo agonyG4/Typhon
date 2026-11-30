@@ -271,6 +271,17 @@ impl RetainedLifecyclePayloadStore {
         })
     }
 
+    pub(crate) fn holds_release_use(&self, candidate: &DmabufReleaseObligation) -> bool {
+        self.entries.values().any(|entry| {
+            entry.pre_capture.as_ref().is_some_and(|lease| {
+                lease
+                    .held_release_obligations
+                    .iter()
+                    .any(|held| held.obligation.same_release_use(candidate))
+            })
+        })
+    }
+
     pub(crate) fn can_publish_exact(&self, identity: PresentationRetainedVisualIdentity) -> bool {
         !self.entries.contains_key(&identity) && self.entries.len() < MAX_RETAINED_LIFECYCLE_ENTRIES
     }

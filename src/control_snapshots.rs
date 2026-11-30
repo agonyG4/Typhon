@@ -1128,6 +1128,15 @@ pub struct ResourceEfficiencyPerformanceSnapshot {
     pub idle_wake_reason_cycles: [u64; 24],
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct KmsBufferReleaseSnapshot {
+    #[serde(alias = "kmsBufferOwners")]
+    pub owners: u64,
+    #[serde(alias = "kmsReleaseBlocks")]
+    pub blocked: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
@@ -1139,6 +1148,8 @@ pub struct PerformanceSnapshot {
     pub resource_efficiency: ResourceEfficiencyPerformanceSnapshot,
     #[serde(default)]
     pub gpu_residency: crate::gpu_residency::GpuResidencySnapshot,
+    #[serde(default, alias = "gpuTimelineRelease")]
+    pub kms_buffer_release: KmsBufferReleaseSnapshot,
     pub timing_scopes: std::collections::BTreeMap<String, TimingSummarySnapshot>,
 }
 
@@ -1760,7 +1771,10 @@ mod tests {
         }
         let snapshot = serde_json::from_value::<PerformanceSnapshot>(value.clone()).unwrap();
         assert_eq!(snapshot.resource_efficiency.wayland_dispatch_passes, 10);
-        assert_eq!(snapshot.resource_efficiency.wayland_empty_dispatch_passes, 2);
+        assert_eq!(
+            snapshot.resource_efficiency.wayland_empty_dispatch_passes,
+            2
+        );
         assert_eq!(
             snapshot.buffering.exact_parallel_diagnostics,
             ExactParallelDiagnostics::default()
@@ -1810,6 +1824,9 @@ mod tests {
         assert!(human.contains("KMS worker-submit wake p95: 25000 ns"));
         assert!(human.contains("O1 desired/effective credit: 2/2"));
         assert!(human.contains("Credit release clean/horizon: 9/10"));
+        assert_eq!(snapshot.kms_buffer_release.owners, 0);
+        value["kmsBufferRelease"] =
+            serde_json::to_value(KmsBufferReleaseSnapshot::default()).unwrap();
         assert_eq!(serde_json::to_value(&snapshot).unwrap(), value);
     }
 

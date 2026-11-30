@@ -1989,15 +1989,6 @@ const IMPORT_READ_FENCE: libc::c_ulong = (1 << 30) | (8 << 16) | (98 << 8) | 3;
 /// Export the reservation-object writer fence before reading a DMA-BUF.
 /// The explicit Wayland acquire point must already have been admitted by
 /// the compositor's transaction scheduler.
-#[repr(C)]
-struct SyncMergeData {
-    name: [u8; 32],
-    fd2: i32,
-    fence: i32,
-    flags: u32,
-    pad: u32,
-}
-const SYNC_IOC_MERGE: libc::c_ulong = (3 << 30) | (48 << 16) | (b'>' as libc::c_ulong) << 8 | 3;
 fn unique_dmabuf_fds(handle: &DmabufBufferHandle) -> io::Result<[Option<BorrowedFd<'_>>; 4]> {
     if handle.planes().is_empty() || handle.planes().len() > 4 {
         return Err(io::Error::other("invalid DMA-BUF plane count"));
@@ -2030,21 +2021,7 @@ pub fn export_dmabuf_read_acquire(handle: &DmabufBufferHandle) -> io::Result<Own
         }
         let fd = unsafe { OwnedFd::from_raw_fd(arg.fd) };
         merged = Some(if let Some(first) = merged {
-            let mut data = SyncMergeData {
-                name: [0; 32],
-                fd2: fd.as_raw_fd(),
-                fence: -1,
-                flags: 0,
-                pad: 0,
-            };
-            data.name[..10].copy_from_slice(b"typhon-yuv");
-            if unsafe { libc::ioctl(first.as_raw_fd(), SYNC_IOC_MERGE, &mut data) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if data.fence < 0 {
-                return Err(io::Error::other("invalid merged DMA-BUF fence"));
-            }
-            unsafe { OwnedFd::from_raw_fd(data.fence) }
+            crate::native::sync_file::merge_sync_files(first.as_fd(), fd.as_fd())?
         } else {
             fd
         });

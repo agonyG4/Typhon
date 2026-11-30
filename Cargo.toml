@@ -12,6 +12,7 @@ default = ["wallpaper-runtime"]
 wallpaper-runtime = []
 vulkan-yuv = ["dep:ash"]
 vulkan-yuv-qualification = ["vulkan-yuv"]
+syncobj-qualification = ["dep:ash"]
 
 [dependencies]
 ash = { version = "0.38", optional = true }

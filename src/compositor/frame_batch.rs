@@ -68,6 +68,7 @@ pub(crate) struct DmabufGpuReleaseLease {
 #[doc(hidden)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BufferReleaseMetrics {
+    pub kms_release_blocks: u64,
     pub buffer_releases_captured: u64,
     pub buffer_releases_completed: u64,
     pub buffer_releases_deferred: u64,

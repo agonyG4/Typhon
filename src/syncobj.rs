@@ -4,7 +4,10 @@ use std::{
     io,
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     os::unix::fs::MetadataExt,
-    sync::Arc,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[cfg(test)]
@@ -13,6 +16,28 @@ use std::fs::OpenOptions;
 #[derive(Clone)]
 pub struct DrmSyncobjDevice {
     file: Arc<File>,
+    imports: Arc<Mutex<TimelineImportRegistry>>,
+}
+
+// Linux F_DUPFD_QUERY compares open file descriptions (not inode numbers).
+// It provides a positive alias proof only. Two separate exports of a single
+// syncobj may have different open file descriptions.
+const F_DUPFD_QUERY_LINUX: libc::c_int = 1027;
+const MAX_TRACKED_IMPORTS: usize = 256;
+
+#[derive(Default)]
+struct TimelineImportRegistry {
+    supported: Option<bool>,
+    entries: Vec<Weak<DrmSyncobjTimelineInner>>,
+}
+
+fn same_open_file(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> io::Result<bool> {
+    // SAFETY: both descriptors are borrowed and live during this ioctl-like fcntl.
+    match unsafe { libc::fcntl(a.as_raw_fd(), F_DUPFD_QUERY_LINUX, b.as_raw_fd()) } {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 impl fmt::Debug for DrmSyncobjDevice {
@@ -31,6 +56,7 @@ impl DrmSyncobjDevice {
             .filter_map(|path| OpenOptions::new().read(true).write(true).open(path).ok())
             .map(|file| Self {
                 file: Arc::new(file),
+                imports: Default::default(),
             })
             .find(device_supports_timeline_contract)
     }
@@ -39,6 +65,7 @@ impl DrmSyncobjDevice {
         let file = duplicate_file_cloexec(file.as_fd())?;
         let device = Self {
             file: Arc::new(file),
+            imports: Default::default(),
         };
         if !device_supports_timeline_contract(&device) {
             return Err(io::Error::new(
@@ -50,6 +77,22 @@ impl DrmSyncobjDevice {
     }
 
     pub fn import_timeline_fd(&self, fd: OwnedFd) -> io::Result<DrmSyncobjTimeline> {
+        // Serialize import matching; weak entries cannot keep DRM handles
+        // or client timelines alive. Holding an original FD is bounded.
+        let mut imports = self.imports.lock().unwrap_or_else(|e| e.into_inner());
+        if imports.supported.is_none() {
+            imports.supported = Some(same_open_file(fd.as_fd(), fd.as_fd()).is_ok_and(|same| same));
+        }
+        if imports.supported == Some(true) {
+            imports.entries.retain(|entry| entry.strong_count() != 0);
+            for existing in imports.entries.iter().filter_map(Weak::upgrade) {
+                if existing.import_fd.as_ref().is_some_and(|original| {
+                    same_open_file(original.as_fd(), fd.as_fd()).is_ok_and(|same| same)
+                }) {
+                    return Ok(DrmSyncobjTimeline { inner: existing });
+                }
+            }
+        }
         let mut args = drm_sys::drm_syncobj_handle {
             handle: 0,
             flags: drm_sys::DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE,
@@ -62,10 +105,13 @@ impl DrmSyncobjDevice {
             drm_iowr::<drm_sys::drm_syncobj_handle>(0xC2),
             &mut args,
         )?;
-        Ok(DrmSyncobjTimeline::from_imported_handle(
-            self.clone(),
-            args.handle,
-        ))
+        let track = imports.supported == Some(true) && imports.entries.len() < MAX_TRACKED_IMPORTS;
+        let timeline =
+            DrmSyncobjTimeline::from_handle(self.clone(), args.handle, track.then_some(fd));
+        if track {
+            imports.entries.push(Arc::downgrade(&timeline.inner));
+        }
+        Ok(timeline)
     }
 
     pub fn device_identity(&self) -> io::Result<u64> {
@@ -74,10 +120,7 @@ impl DrmSyncobjDevice {
 
     pub fn create_timeline(&self) -> io::Result<DrmSyncobjTimeline> {
         let handle = drm_ffi::syncobj::create(self.file.as_fd(), false)?.handle;
-        Ok(DrmSyncobjTimeline::from_imported_handle(
-            self.clone(),
-            handle,
-        ))
+        Ok(DrmSyncobjTimeline::from_handle(self.clone(), handle, None))
     }
 
     #[cfg(test)]
@@ -169,10 +212,25 @@ impl fmt::Debug for DrmSyncobjTimeline {
 }
 
 impl DrmSyncobjTimeline {
-    fn from_imported_handle(device: DrmSyncobjDevice, handle: u32) -> Self {
+    fn from_handle(device: DrmSyncobjDevice, handle: u32, import_fd: Option<OwnedFd>) -> Self {
+        // This is an import identity, NOT a kernel syncobj identity. Distinct
+        // imports can alias. Never recycle it: callbacks may outlive handles.
+        static NEXT_IMPORT: AtomicU64 = AtomicU64::new(1);
+        let import_id = NEXT_IMPORT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("DRM syncobj import identity exhausted");
         Self {
-            inner: Arc::new(DrmSyncobjTimelineInner { device, handle }),
+            inner: Arc::new(DrmSyncobjTimelineInner {
+                device,
+                handle,
+                import_id,
+                import_fd,
+            }),
         }
+    }
+
+    pub(crate) fn import_identity(&self) -> u64 {
+        self.inner.import_id
     }
 
     pub fn handle(&self) -> u32 {
@@ -183,10 +241,10 @@ impl DrmSyncobjTimeline {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
-    /// Identity of a live imported timeline, not its recyclable kernel handle.
-    /// Only compare while an owning timeline reference remains alive.
-    pub(crate) fn release_index_identity(&self) -> usize {
-        Arc::as_ptr(&self.inner) as usize
+    /// Stable identity of the canonical import, not a universal kernel
+    /// syncobj identity. Never recycle it even after all references drop.
+    pub(crate) fn release_index_identity(&self) -> u64 {
+        self.import_identity()
     }
 
     pub fn signal_point(&self, point: u64) -> io::Result<()> {
@@ -197,6 +255,40 @@ impl DrmSyncobjTimeline {
         self.inner.device.point_signaled(self.inner.handle, point)
     }
 
+    /// Attach a submitted sync-file fence to this timeline point without
+    /// waiting for it to signal. The kernel retains the fence on success.
+    ///
+    /// The caller must prove that the fence covers every remaining use of
+    /// the buffer and that the release point cannot be reactivated. This
+    /// operation is irreversible; a failed import/transfer does not authorize
+    /// signalling the point from the CPU.
+    pub fn import_release_fence(&self, point: u64, fence: BorrowedFd<'_>) -> io::Result<()> {
+        // Import into a private binary syncobj on the same DRM file. Using
+        // an owned temporary handle also cleans up on either ioctl failure.
+        let device = &self.inner.device;
+        let temporary = device.create_timeline()?;
+        let mut args = drm_sys::drm_syncobj_handle {
+            handle: temporary.handle(),
+            flags: drm_sys::DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+            fd: fence.as_raw_fd(),
+            pad: 0,
+            point: 0,
+        };
+        raw_drm_ioctl(
+            device.as_file().as_raw_fd(),
+            drm_iowr::<drm_sys::drm_syncobj_handle>(0xC2),
+            &mut args,
+        )?;
+        drm_ffi::syncobj::transfer(
+            device.as_file().as_fd(),
+            temporary.handle(),
+            self.handle(),
+            0,
+            point,
+        )?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn invalid_for_tests(handle: u32) -> Self {
         let file = OpenOptions::new()
@@ -204,11 +296,13 @@ impl DrmSyncobjTimeline {
             .write(true)
             .open("/dev/null")
             .expect("open /dev/null for fake syncobj timeline");
-        Self::from_imported_handle(
+        Self::from_handle(
             DrmSyncobjDevice {
                 file: Arc::new(file),
+                imports: Default::default(),
             },
             handle,
+            None,
         )
     }
 
@@ -334,6 +428,8 @@ fn build_syncobj_eventfd_request(
 struct DrmSyncobjTimelineInner {
     device: DrmSyncobjDevice,
     handle: u32,
+    import_id: u64,
+    import_fd: Option<OwnedFd>,
 }
 
 impl Drop for DrmSyncobjTimelineInner {
@@ -497,6 +593,54 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_export_fd_shares_import_identity() {
+        let Some(device) = DrmSyncobjDevice::open_available() else {
+            assert!(std::env::var_os("TYPHON_REQUIRE_SYNCOBJ_RELEASE_TEST").is_none());
+            return;
+        };
+        let original = device.create_timeline().unwrap();
+        let fd = original.export_timeline_fd().unwrap();
+        if !same_open_file(fd.as_fd(), fd.as_fd()).is_ok_and(|same| same) {
+            assert!(std::env::var_os("TYPHON_REQUIRE_SYNCOBJ_RELEASE_TEST").is_none());
+            return;
+        }
+        let first = device
+            .import_timeline_fd(fd.try_clone().unwrap().into())
+            .unwrap();
+        let second = device
+            .clone()
+            .import_timeline_fd(fd.try_clone().unwrap().into())
+            .unwrap();
+        assert!(first.same_timeline(&second));
+        assert_eq!(first.import_identity(), second.import_identity());
+        assert_eq!(first.handle(), second.handle());
+        let old_identity = first.import_identity();
+        drop(first);
+        drop(second);
+        let reimport = device.import_timeline_fd(fd.into()).unwrap();
+        assert_ne!(reimport.import_identity(), old_identity);
+    }
+
+    #[test]
+    fn independent_external_imports_can_alias_one_kernel_timeline() {
+        let Some(device) = DrmSyncobjDevice::open_available() else {
+            assert!(std::env::var_os("TYPHON_REQUIRE_SYNCOBJ_RELEASE_TEST").is_none());
+            return;
+        };
+        let original = device.create_timeline().unwrap();
+        let first = device
+            .import_timeline_fd(original.export_timeline_fd().unwrap().into())
+            .unwrap();
+        let second = device
+            .import_timeline_fd(original.export_timeline_fd().unwrap().into())
+            .unwrap();
+        assert_ne!(first.import_identity(), second.import_identity());
+        first.signal_point(9).unwrap();
+        assert!(second.point_signaled(9).unwrap());
+        assert!(original.point_signaled(9).unwrap());
+    }
+
+    #[test]
     fn equal_numeric_handles_from_distinct_imports_are_not_the_same_timeline() {
         let first = DrmSyncobjTimeline::invalid_for_tests(7);
         let second = DrmSyncobjTimeline::invalid_for_tests(7);
@@ -537,6 +681,62 @@ mod tests {
 
         assert_eq!(read, std::mem::size_of::<u64>() as isize);
         assert_eq!(counter, 1);
+    }
+
+    #[test]
+    fn release_fence_import_transfers_signaled_sync_file_and_preserves_fd() {
+        let Some(device) = DrmSyncobjDevice::open_available() else {
+            assert!(
+                std::env::var_os("TYPHON_REQUIRE_SYNCOBJ_RELEASE_TEST").is_none(),
+                "DRM timeline support required for release fence test"
+            );
+            return;
+        };
+        let source = device.create_timeline().unwrap();
+        source.signal_point(1).unwrap();
+        let binary = device.create_timeline().unwrap();
+        drm_ffi::syncobj::transfer(
+            device.as_file().as_fd(),
+            source.handle(),
+            binary.handle(),
+            1,
+            0,
+        )
+        .unwrap();
+        let exported =
+            drm_ffi::syncobj::handle_to_fd(device.as_file().as_fd(), binary.handle(), true)
+                .unwrap();
+        // SAFETY: successful handle_to_fd returns an owned sync-file FD.
+        let fence = unsafe { OwnedFd::from_raw_fd(exported.fd) };
+        let destination = device.create_timeline().unwrap();
+        assert!(!destination.point_signaled(7).unwrap());
+        destination.import_release_fence(7, fence.as_fd()).unwrap();
+        assert!(destination.point_signaled(7).unwrap());
+        assert!(!destination.point_signaled(8).unwrap());
+        // The caller still owns the sync file and can attach it elsewhere.
+        let another = device.create_timeline().unwrap();
+        another.import_release_fence(3, fence.as_fd()).unwrap();
+        assert!(another.point_signaled(3).unwrap());
+    }
+
+    #[test]
+    fn release_fence_import_failure_does_not_signal_destination() {
+        let Some(device) = DrmSyncobjDevice::open_available() else {
+            assert!(
+                std::env::var_os("TYPHON_REQUIRE_SYNCOBJ_RELEASE_TEST").is_none(),
+                "DRM timeline support required for release fence test"
+            );
+            return;
+        };
+        let destination = device.create_timeline().unwrap();
+        let invalid = File::open("/dev/null").unwrap();
+        assert!(
+            destination
+                .import_release_fence(5, invalid.as_fd())
+                .is_err()
+        );
+        assert!(!destination.point_signaled(5).unwrap());
+        assert!(!destination.point_signaled(6).unwrap());
     }
 
     #[test]

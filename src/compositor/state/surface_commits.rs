@@ -547,9 +547,10 @@ impl CompositorState {
             buffer_id: pending.data.buffer_id(),
             release: pending.release_target(),
         };
+        self.register_explicit_release_use(&new_release, true);
         if self
             .retained_lifecycle_payloads
-            .holds_release_token(&new_release)
+            .holds_release_use(&new_release)
         {
             // The lifecycle lease already owns this exact protocol token. A
             // repeated attachment of the same DMA-BUF cannot create a second
@@ -560,7 +561,7 @@ impl CompositorState {
         if let Some(previous) = self
             .active_dmabuf_buffers
             .insert(surface_id, new_release.clone())
-            && !previous.same_release_token(&new_release)
+            && !previous.same_release_use(&new_release)
         {
             self.queue_dmabuf_buffer_release(previous);
         }
@@ -570,13 +571,14 @@ impl CompositorState {
         &mut self,
         obligation: DmabufReleaseObligation,
     ) {
-        // Published-buffer replacement and surface removal/destruction both converge here. Only
-        // the exact same completion token is a duplicate; a reused wl_buffer with a newer
-        // explicit-sync timeline point is a distinct use.
-        if self.buffer_release_is_owned(&obligation) {
+        // Published-buffer replacement and surface removal/destruction converge here.
+        // A duplicate must name the same physical use. Shared explicit points
+        // across different buffers retain independent completion proofs.
+        if self.buffer_release_use_is_owned(&obligation) {
             self.note_buffer_release_duplicate_attempt();
             return;
         }
+        self.register_explicit_release_use(&obligation, true);
         self.pending_dmabuf_buffer_releases.push(obligation);
     }
 }

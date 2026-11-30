@@ -802,6 +802,7 @@ mod overlay_update_tests {
             buffer,
             framebuffer,
             Arc::new(AtomicU64::new(0)),
+            &crate::native_output::scanout::KmsBufferOwners::default(),
         );
         let update = KmsOverlayUpdate::Attach {
             framebuffer: FramebufferId::new(70).unwrap(),

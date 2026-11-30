@@ -29,6 +29,7 @@ pub(crate) struct OverlayPlaneLease {
     _buffer: DmabufBufferHandle,
     framebuffer: Arc<ImportedDirectFramebuffer>,
     live_lease_count: Arc<AtomicU64>,
+    _buffer_use: super::KmsBufferUse,
 }
 
 impl OverlayPlaneLease {
@@ -39,7 +40,9 @@ impl OverlayPlaneLease {
         buffer: DmabufBufferHandle,
         framebuffer: Arc<ImportedDirectFramebuffer>,
         live_lease_count: Arc<AtomicU64>,
+        owners: &super::KmsBufferOwners,
     ) -> Self {
+        let buffer_use = owners.acquire(framebuffer.key.buffer_id().get());
         live_lease_count.fetch_add(1, Ordering::AcqRel);
         Self {
             plane_id,
@@ -48,6 +51,7 @@ impl OverlayPlaneLease {
             _buffer: buffer,
             framebuffer,
             live_lease_count,
+            _buffer_use: buffer_use,
         }
     }
 
@@ -214,10 +218,7 @@ impl OverlayPlaneOwnership {
 
     /// The commit was rejected or abandoned before it reached the screen:
     /// its attached leases are suspended, the previously presented leases stay.
-    pub(crate) fn abandon_submitted_for_restore(
-        &mut self,
-        token: PageFlipToken,
-    ) -> io::Result<()> {
+    pub(crate) fn abandon_submitted_for_restore(&mut self, token: PageFlipToken) -> io::Result<()> {
         match self.submitted.as_ref() {
             None => {
                 return Err(io::Error::other(
@@ -295,6 +296,7 @@ mod tests {
                 buffer,
                 framebuffer,
                 Arc::clone(live),
+                &super::KmsBufferOwners::default(),
             ),
             cleanup,
         )
@@ -385,13 +387,20 @@ mod tests {
             .unwrap();
         assert!(ownership.complete_pageflip(tx(9), token(1)).is_err());
         assert!(ownership.complete_pageflip(tx(1), token(9)).is_err());
-        assert!(ownership.has_submitted(), "a bad completion keeps ownership");
+        assert!(
+            ownership.has_submitted(),
+            "a bad completion keeps ownership"
+        );
 
         let (second, _) = lease(12, 72, &live);
         let error = ownership
             .accept_submitted(flip(2, 2, vec![second], Vec::new()))
             .unwrap_err();
-        assert_eq!(error.submitted.attached.len(), 1, "rejected lease is returned");
+        assert_eq!(
+            error.submitted.attached.len(),
+            1,
+            "rejected lease is returned"
+        );
     }
 
     #[test]

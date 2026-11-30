@@ -150,6 +150,9 @@ pub(super) fn settle_direct_pageflip(
         transaction_id,
         timestamp_ns: presented_at.get(),
     });
+    // The matching pageflip already proved the replaced primary is retired.
+    // Drop physical ownership before completing logical buffer releases.
+    drop(completion.replaced);
     server.commit_prepared_direct_presented_frame_batch(prepared_frame_batch, presentation);
     server.publish_direct_scanout_frame(
         direct_info.frame_id,
@@ -167,7 +170,6 @@ pub(super) fn settle_direct_pageflip(
         direct_info.presented_window_rect,
     );
     scanout.note_direct_callback_owner_leaks(callback_owner_leaks);
-    drop(completion.replaced);
     let submit_started_at = direct_info.submit_started_at;
     let submit_returned_at = direct_info.submit_returned_at;
     if let Some(target) = direct_info.reservation.fixed_target() {

@@ -452,7 +452,8 @@ pub(super) struct SurfaceData {
     input_region: Mutex<SurfaceInputRegionState>,
     opaque_region: Mutex<SurfaceInputRegionState>,
     pub(super) alpha_modifier: Mutex<SurfaceAlphaModifierState>,
-    pub(super) color_representation: std::sync::OnceLock<Mutex<super::color_representation::ColorRepresentationState>>,
+    pub(super) color_representation:
+        std::sync::OnceLock<Mutex<super::color_representation::ColorRepresentationState>>,
     pub(super) submitted_color_format: std::sync::atomic::AtomicU8,
     background_effect: Mutex<BackgroundEffectState>,
     background_effect_coverage: Mutex<BackgroundEffectCoverageState>,
@@ -467,7 +468,11 @@ pub(super) struct SurfaceAlphaModifierState {
 
 impl Default for SurfaceAlphaModifierState {
     fn default() -> Self {
-        Self { owner: None, pending: None, committed: u32::MAX }
+        Self {
+            owner: None,
+            pending: None,
+            committed: u32::MAX,
+        }
     }
 }
 
@@ -975,13 +980,22 @@ impl SurfaceData {
     }
 
     pub(super) fn take_pending_alpha_multiplier(&self) -> Option<u32> {
-        self.alpha_modifier.lock().unwrap_or_else(|e| e.into_inner()).pending.take()
+        self.alpha_modifier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .take()
     }
 
     pub(super) fn apply_alpha_multiplier(&self, pending: Option<u32>) -> (u32, bool) {
-        let mut state = self.alpha_modifier.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self
+            .alpha_modifier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let previous = state.committed;
-        if let Some(value) = pending { state.committed = value; }
+        if let Some(value) = pending {
+            state.committed = value;
+        }
         (state.committed, previous != state.committed)
     }
 
@@ -1797,21 +1811,25 @@ impl BufferReleaseCallbacks {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum BufferReleaseCallbackKey {
     Buffer(BufferId),
-    ExplicitSync(BufferId, u64),
+    ExplicitSync(BufferId, u64, u64),
 }
 
 impl BufferReleaseCallbackKey {
     pub(super) fn for_release(buffer_id: BufferId, release: &SurfaceBufferRelease) -> Self {
         match release {
             SurfaceBufferRelease::WlBuffer(_) => Self::Buffer(buffer_id),
-            SurfaceBufferRelease::ExplicitSync(point) => Self::ExplicitSync(buffer_id, point.point),
+            SurfaceBufferRelease::ExplicitSync(point) => {
+                Self::ExplicitSync(buffer_id, point.timeline.import_identity(), point.point)
+            }
         }
     }
 
     pub(super) fn for_pending(pending: &PendingSurfaceBuffer) -> Self {
         let buffer_id = pending.data.buffer_id();
         match pending.explicit_release.as_ref() {
-            Some(point) => Self::ExplicitSync(buffer_id, point.point),
+            Some(point) => {
+                Self::ExplicitSync(buffer_id, point.timeline.import_identity(), point.point)
+            }
             None => Self::Buffer(buffer_id),
         }
     }
@@ -1895,7 +1913,10 @@ impl CurrentSurfaceBuffer {
         }
     }
 
-    pub(super) fn set_color_conversion(&mut self, conversion: Option<crate::render_backend::yuv::Yuv420Conversion>) {
+    pub(super) fn set_color_conversion(
+        &mut self,
+        conversion: Option<crate::render_backend::yuv::Yuv420Conversion>,
+    ) {
         match self {
             Self::Unmaterialized(buffer) => buffer.color_conversion = conversion,
             Self::Materialized(buffer) => buffer.data.set_yuv_conversion(conversion),
@@ -2320,6 +2341,23 @@ impl DmabufReleaseObligation {
     pub(super) fn same_release_token(&self, other: &Self) -> bool {
         self.release.same_release_token(&other.release)
     }
+
+    // An explicit point can be shared by distinct physical buffers. Keep
+    // their proof obligations separate while retaining token-wide signaling.
+    pub(super) fn same_release_use(&self, other: &Self) -> bool {
+        self.same_release_token(other)
+            && (!matches!(self.release, SurfaceBufferRelease::ExplicitSync(_))
+                || self.buffer_id == other.buffer_id)
+    }
+
+    pub(super) fn explicit_token_key(&self) -> Option<(u64, u64)> {
+        match &self.release {
+            SurfaceBufferRelease::ExplicitSync(point) => {
+                Some((point.timeline.import_identity(), point.point))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A coarse key for ordinary wl_buffers and an exact key for live syncobj
@@ -2328,7 +2366,7 @@ impl DmabufReleaseObligation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ActiveReleaseBucket {
     WlBuffer(u32),
-    ExplicitSync(usize, u64),
+    ExplicitSync(u64, u64),
 }
 
 impl ActiveReleaseBucket {
@@ -2399,6 +2437,18 @@ impl ActiveDmabufBuffers {
         self.has_other_release(obligation, None)
     }
 
+    pub(super) fn has_release_use(&self, obligation: &DmabufReleaseObligation) -> bool {
+        self.by_release
+            .get(&ActiveReleaseBucket::for_obligation(obligation))
+            .is_some_and(|owners| {
+                owners.iter().any(|surface| {
+                    self.by_surface
+                        .get(surface)
+                        .is_some_and(|active| active.same_release_use(obligation))
+                })
+            })
+    }
+
     pub(super) fn has_other_release(
         &self,
         obligation: &DmabufReleaseObligation,
@@ -2439,6 +2489,22 @@ impl IntoIterator for ActiveDmabufBuffers {
     fn into_iter(self) -> Self::IntoIter {
         self.by_surface.into_iter()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_release_callbacks_distinguish_equal_points_on_different_imports() {
+    let buffer = BufferId::for_tests(1);
+    let first = SurfaceBufferRelease::ExplicitSync(ExplicitSyncPoint::for_tests(7, 5));
+    let second = SurfaceBufferRelease::ExplicitSync(ExplicitSyncPoint::for_tests(7, 5));
+    assert_ne!(
+        BufferReleaseCallbackKey::for_release(buffer, &first),
+        BufferReleaseCallbackKey::for_release(buffer, &second)
+    );
+    assert_eq!(
+        BufferReleaseCallbackKey::for_release(buffer, &first),
+        BufferReleaseCallbackKey::for_release(buffer, &first.clone())
+    );
 }
 
 #[cfg(test)]

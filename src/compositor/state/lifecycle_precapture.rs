@@ -433,14 +433,14 @@ impl CompositorState {
             let same_active_owner = self
                 .active_dmabuf_buffers
                 .get(&held.surface_id)
-                .is_some_and(|active| active.same_release_token(&held.obligation));
+                .is_some_and(|active| active.same_release_use(&held.obligation));
             if same_active_owner {
                 continue;
             }
-            let token_owned_by_another_surface = self
-                .active_dmabuf_buffers
-                .has_other_release(&held.obligation, Some(held.surface_id));
-            if self.buffer_release_is_owned(&held.obligation) || token_owned_by_another_surface {
+            let token_owned_by_another_surface =
+                self.active_dmabuf_buffers.has_release_use(&held.obligation);
+            if self.buffer_release_use_is_owned(&held.obligation) || token_owned_by_another_surface
+            {
                 self.note_buffer_release_duplicate_attempt();
                 continue;
             }
@@ -471,7 +471,7 @@ impl CompositorState {
         let mut queued = 0;
         for held in std::mem::take(&mut lease.held_release_obligations) {
             match self.active_dmabuf_buffers.get(&held.surface_id) {
-                Some(active) if active.same_release_token(&held.obligation) => {
+                Some(active) if active.same_release_use(&held.obligation) => {
                     restored += 1;
                 }
                 Some(_) => {
@@ -483,8 +483,8 @@ impl CompositorState {
                         .current_surface_buffers
                         .get(&held.surface_id)
                         .is_some_and(|current| current.buffer_id() == held.obligation.buffer_id);
-                    let token_owned_elsewhere = self.buffer_release_is_owned(&held.obligation)
-                        || self.active_dmabuf_buffers.has_release(&held.obligation);
+                    let token_owned_elsewhere = self.buffer_release_use_is_owned(&held.obligation)
+                        || self.active_dmabuf_buffers.has_release_use(&held.obligation);
                     if source_is_current && !token_owned_elsewhere {
                         self.active_dmabuf_buffers
                             .insert(held.surface_id, held.obligation);

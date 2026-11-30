@@ -545,6 +545,10 @@ impl NativeRuntime {
                 snapshot
             },
             gpu_residency,
+            kms_buffer_release: oblivion_one::control_snapshots::KmsBufferReleaseSnapshot {
+                owners: self.server.kms_buffer_owners().buffer_count() as u64,
+                blocked: self.server.buffer_release_metrics().kms_release_blocks,
+            },
             timing_scopes,
         }
     }

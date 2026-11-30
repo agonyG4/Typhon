@@ -508,9 +508,15 @@ impl NativeRuntime {
             || kernel.generation != self.head.output_epoch.get()
             || kernel.crtc_id != self.head.target.crtc_id
             || kernel.token != pending.token
-            || self.head.frame_scheduler.pending_page_flip_token()
+            || self
+                .head
+                .frame_scheduler
+                .pending_page_flip_token()
                 .is_some_and(|token| token != pending.token.get())
-            || self.head.frame_scheduler.page_flip_watchdog_deadline_ns()
+            || self
+                .head
+                .frame_scheduler
+                .page_flip_watchdog_deadline_ns()
                 .is_some_and(|deadline| deadline <= now_ns)
             || kernel.watchdog_deadline_ns <= now_ns
             || !matches!(kernel.kind, AtomicCommitKind::CompositedPrimary {
@@ -1211,9 +1217,13 @@ impl NativeRuntime {
         let presentation_work = presentation_requested && !settled_sync_only;
         if settled_sync_only {
             if self.head.frame_pacing.trace_active() {
-                self.head.frame_pacing.log("presentation_sync_fast_path", vec![
-                    PacingField::u64("wake_mask", u64::from(cycle.wakeup.reasons.bits())),
-                ]);
+                self.head.frame_pacing.log(
+                    "presentation_sync_fast_path",
+                    vec![PacingField::u64(
+                        "wake_mask",
+                        u64::from(cycle.wakeup.reasons.bits()),
+                    )],
+                );
             }
             self.update_cycle_metrics(&cycle, SchedulerDecision::WaitForPageFlip)?;
             self.perf.log("native.presentation_sync_fast_path", || {
@@ -2031,7 +2041,8 @@ impl NativeRuntime {
         };
         let dmabuf = pending.dmabuf_target().map(|(buffer, identity)| {
             crate::native_output::screen_capture::WindowCaptureDmabuf {
-                buffer: buffer.clone(), identity: identity.downgrade(),
+                buffer: buffer.clone(),
+                identity: identity.downgrade(),
             }
         });
         let resolved_scene = if let Some(target) = pending.window_preview_target() {
@@ -2089,18 +2100,19 @@ impl NativeRuntime {
                     return Ok(());
                 }
             };
-            let control_epoch = match self
-                .head
-                .scanout
-                .dispatch_render_worker_capture(job_id, frozen_frame, dmabuf)
-            {
-                Ok(epoch) => epoch,
-                Err(error) => {
-                    eprintln!("native screen capture worker admission failed: {error}");
-                    pending.fail("render_failed");
-                    return Ok(());
-                }
-            };
+            let control_epoch =
+                match self
+                    .head
+                    .scanout
+                    .dispatch_render_worker_capture(job_id, frozen_frame, dmabuf)
+                {
+                    Ok(epoch) => epoch,
+                    Err(error) => {
+                        eprintln!("native screen capture worker admission failed: {error}");
+                        pending.fail("render_failed");
+                        return Ok(());
+                    }
+                };
             if self.head.pending_render_worker_capture.is_some() {
                 pending.fail("render_failed");
                 return Err(io::Error::other(
@@ -2121,11 +2133,18 @@ impl NativeRuntime {
         if let Some(target) = dmabuf {
             let result = match &mut *self.head.scanout {
                 crate::native_output::scanout::NativeScanoutBackend::AtomicEglGbm(scanout) => {
-                    let frozen_frame = scanout.freeze_capture_frame(resolved_scene, &self.server,
-                        &self.input_state, cursor_mode, false);
+                    let frozen_frame = scanout.freeze_capture_frame(
+                        resolved_scene,
+                        &self.server,
+                        &self.input_state,
+                        cursor_mode,
+                        false,
+                    );
                     scanout.capture_window_dmabuf(frozen_frame, &target)
                 }
-                _ => Err(io::Error::other("window DMA-BUF capture requires Atomic GLES")),
+                _ => Err(io::Error::other(
+                    "window DMA-BUF capture requires Atomic GLES",
+                )),
             };
             match result {
                 Ok(()) => pending.deliver_gpu_copy(),
@@ -2585,6 +2604,12 @@ impl NativeRuntime {
         }
         // Another head could hold a client buffer on its own plane.
         if !self.parked_heads.is_empty() {
+            return;
+        }
+        if let crate::native_output::scanout::NativeScanoutBackend::AtomicEglGbm(explicit) =
+            &*self.head.scanout
+            && explicit.overlay_may_hold_client_buffer()
+        {
             return;
         }
         let submitted = self.head.scanout.direct_scanout_submitted_info();

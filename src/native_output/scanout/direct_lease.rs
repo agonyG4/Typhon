@@ -32,6 +32,7 @@ pub(crate) struct DirectPrimaryLease {
     framebuffer: Arc<ImportedDirectFramebuffer>,
     surface_damage: Option<SurfaceDamagePresentation>,
     live_lease_count: Arc<AtomicU64>,
+    _buffer_use: super::KmsBufferUse,
 }
 
 impl DirectPrimaryLease {
@@ -42,7 +43,9 @@ impl DirectPrimaryLease {
         framebuffer: Arc<ImportedDirectFramebuffer>,
         surface_damage: SurfaceDamagePresentation,
         live_lease_count: Arc<AtomicU64>,
+        owners: &super::KmsBufferOwners,
     ) -> Self {
+        let buffer_use = owners.acquire(candidate.buffer_identity.id().get());
         live_lease_count.fetch_add(1, Ordering::AcqRel);
         Self {
             key,
@@ -61,6 +64,7 @@ impl DirectPrimaryLease {
             framebuffer,
             surface_damage: Some(surface_damage),
             live_lease_count,
+            _buffer_use: buffer_use,
         }
     }
 
@@ -217,6 +221,7 @@ impl DirectPrimaryLease {
                 framebuffer,
                 surface_damage,
                 live_lease_count: Arc::new(AtomicU64::new(1)),
+                _buffer_use: super::KmsBufferOwners::default().acquire(imported_buffer_id.get()),
             },
             cleanup_count,
         )

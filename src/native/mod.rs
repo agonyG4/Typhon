@@ -10,6 +10,8 @@ pub mod event_loop;
 pub mod explicit_sync;
 pub mod kms;
 #[doc(hidden)]
+pub mod kms_buffer_ownership;
+#[doc(hidden)]
 pub mod kms_worker_dispatch_timing;
 #[doc(hidden)]
 pub mod output_epoch;
