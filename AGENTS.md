@@ -1,40 +1,40 @@
-# Typhon agent instructions
+# Typhon — Agent Instructions
 
-## Shell commands: always `rtk`
+## Tools
 
-Prefix every shell command with `rtk`. It filters the output so it uses fewer
-tokens and keeps the useful part (errors, failures, summaries).
+- Use RTK for shell commands and codebase-memory MCP for code navigation, if available.
 
-```bash
-rtk git status
-rtk git diff
-rtk cargo check
-rtk cargo test --lib -- <filter>
-rtk grep -rn -e "pattern" src
-```
+## Engineering
 
-- `rtk proxy <cmd>` runs a command without filtering, for when the full raw
-  output is needed (exact logs, binary-ish output).
-- `rtk gain` shows how much it saved.
+- Prioritize correctness, reliability, low latency, consistent frame pacing, resource efficiency, and maintainability.
+- Fix root causes rather than masking symptoms.
+- Avoid unnecessary allocations, copies, locks, wakeups, abstractions, and dependencies.
+- Disabled features must have negligible runtime overhead.
+- Preserve modular boundaries and reuse existing infrastructure.
+- Prefer runtime capability detection over hardware-specific assumptions.
+- Adopt modern technologies when they provide demonstrable benefits.
+- Consult upstream specifications and other compositor implementations when relevant.
 
-## Code navigation: codebase-memory MCP first
+## Implementation and review
 
-The repository is indexed as graph project `home-agony-GitHub-Typhon`. Use the
-graph before reading or grepping whole files:
+- Understand affected execution paths before making changes.
+- After every implementation, review the changes for bugs, regressions, architectural weaknesses, and optimization opportunities.
+- Fix identified issues and apply justified optimizations rather than merely reporting them.
+- Revalidate changes and repeat the review after significant corrections.
+- Avoid speculative optimizations and unrelated refactoring.
 
-| Need | Tool |
-|---|---|
-| Find a function, struct, method or field by name | `search_graph` (name or pattern) |
-| Who calls X / what X calls / impact of changing X | `trace_path` |
-| Read the source of one symbol | `get_code_snippet` (qualified name from `search_graph`) |
-| Multi-hop structural questions | `query_graph` (Cypher) |
-| Module overview | `get_architecture`, `get_file_outline` |
-| Literal text, configs, non-Rust files | `search_code` or `rtk grep` |
+## Validation
 
-Typical flow: `search_graph` → `trace_path` → `get_code_snippet`, then read
-only the lines you need. Call `check_index_coverage` for files you rely on; if
-the index misses lines, read them directly. The index refreshes itself for this
-project.
+- Preserve protocol correctness, synchronization, buffer ownership, damage tracking, and presentation semantics.
+- Run relevant formatting, compilation, and tests.
+- Benchmark performance-sensitive changes against equivalent baselines.
+- Investigate regressions before declaring completion.
+- Evaluate feature maturity through evidence, not labels.
+- Distinguish compilation, testing, and runtime qualification.
+- Report verified results and remaining limitations concisely. Never claim unverified improvements.
 
-In Claude Code these tools are deferred: load them with ToolSearch first
-(`select:mcp__codebase-memory-mcp__search_graph,...`).
+## Repository
+
+- Preserve unrelated changes.
+- Keep implementations and commits focused and cohesive.
+- Follow existing project conventions.
