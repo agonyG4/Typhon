@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_dir="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-aether_root="/mnt/Aether/Desktop/GitHub"
+archive_root="${TYPHON_ARCHIVE_DIR:-$PWD}"
 
 usage() {
     cat <<EOF
@@ -14,9 +14,9 @@ Usage:
   bin/create-source-archive [absolute-output-path]
 
 The default output is a timestamped Typhon-source ZIP under:
-  $aether_root
+  $archive_root
 
-The output path must be under that directory. The archive contains all files
+Set TYPHON_ARCHIVE_DIR to change the default output directory. The archive contains all files
 tracked by the selected commit, including bin/ and tests/.
 EOF
 }
@@ -30,16 +30,8 @@ if [[ $# -gt 1 ]]; then
     exit 2
 fi
 
-output_path="${1:-$aether_root/Typhon-source-$(date -u +%Y%m%d-%H%M%S)-$$.zip}"
+output_path="${1:-$archive_root/Typhon-source-$(date -u +%Y%m%d-%H%M%S)-$$.zip}"
 output_dir="$(realpath -m -- "$(dirname -- "$output_path")")"
-aether_real="$(realpath -e -- "$aether_root")"
-case "$output_dir/" in
-    "$aether_real/"*) ;;
-    *)
-        echo "create-source-archive: output must be under $aether_real" >&2
-        exit 2
-        ;;
-esac
 mkdir -p -- "$output_dir"
 output_path="$output_dir/$(basename -- "$output_path")"
 
