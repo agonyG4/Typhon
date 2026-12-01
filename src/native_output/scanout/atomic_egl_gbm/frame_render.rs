@@ -318,17 +318,17 @@ impl AtomicEglGbmScanout {
         let mut gpu_sampling_started = false;
         let resolved_snapshot = resolved_scene.snapshot_owned();
         let resolved_scene_signature = resolved_scene.scene_identity_signature();
-        let mut sampled_surface_ids = resolved_scene.surface_ids().collect::<Vec<_>>();
-        if frozen_cursor_plan.delivery
-            == crate::native_output::presentation::plane::PresentedCursorDelivery::Hardware
-            && let Some(source_key) = frozen_cursor_plane_owner
-                .as_ref()
-                .and_then(|owner| owner.client_source_key)
-        {
-            sampled_surface_ids.push(source_key.surface_id);
-        }
+        let sampled_hardware_cursor = (frozen_cursor_plan.delivery
+            == crate::native_output::presentation::plane::PresentedCursorDelivery::Hardware)
+            .then(|| {
+                frozen_cursor_plane_owner
+                    .as_ref()
+                    .and_then(|owner| owner.client_source_key)
+                    .map(|source_key| source_key.surface_id)
+            })
+            .flatten();
         let surface_damage = server.capture_surface_damage_presentation_for_surface_ids_and_commit(
-            sampled_surface_ids,
+            resolved_scene.surface_ids().chain(sampled_hardware_cursor),
             exact_cursor_commit.or_else(|| {
                 frozen_cursor_plane_owner
                     .as_ref()

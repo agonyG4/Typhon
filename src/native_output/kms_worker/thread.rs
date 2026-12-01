@@ -50,9 +50,13 @@ const PAGEFLIP_TIMEOUT_NS: u64 = 1_000_000_000;
 #[derive(Debug)]
 pub(crate) struct KmsWorkerSubmission {
     pub(crate) out_fence: Option<OwnedFd>,
+    pub(crate) omitted_properties: u8,
 }
 
 pub(crate) trait KmsCommitExecutor: Send + Sync {
+    fn property_deltas_enabled(&self) -> bool {
+        false
+    }
     fn test_only(&self, _job: &KmsCommitJob) -> Result<(), KmsWorkerSubmitFailure> {
         Ok(())
     }
@@ -70,6 +74,16 @@ pub(crate) trait KmsCommitExecutor: Send + Sync {
     }
 
     fn submit(&self, job: &KmsCommitJob) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure>;
+    fn submit_with_confirmed_presentation(
+        &self,
+        job: &KmsCommitJob,
+        _confirmed: Option<(
+            oblivion_one::compositor::OutputPresentationMode,
+            DrmContentType,
+        )>,
+    ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+        self.submit(job)
+    }
 }
 
 #[derive(Debug)]
@@ -218,7 +232,10 @@ impl KmsCommitWorkerHandle {
         executor: Arc<dyn KmsCommitExecutor>,
     ) -> Result<Self, KmsCommitWorkerStartError> {
         let result_fd = create_eventfd().map_err(|_| KmsCommitWorkerStartError::EventFd)?;
-        let shared = Arc::new(WorkerShared::new(result_fd));
+        let shared = Arc::new(WorkerShared::with_property_deltas(
+            result_fd,
+            executor.property_deltas_enabled(),
+        ));
         let thread_shared = Arc::clone(&shared);
         let join = oblivion_one::native::scheduling_qos::spawn_role_thread(
             "typhon-kms-commit",
@@ -241,7 +258,15 @@ impl KmsCommitWorkerHandle {
     pub(crate) fn start_atomic(
         submitter: AtomicCommitSubmitter,
     ) -> Result<Self, KmsCommitWorkerStartError> {
-        Self::start(Arc::new(AtomicKmsWorkerExecutor { submitter }))
+        Self::start(Arc::new(AtomicKmsWorkerExecutor {
+            submitter,
+            property_deltas: std::env::var_os("TYPHON_KMS_PROPERTY_DELTAS")
+                .is_some_and(|v| v == "1"),
+        }))
+    }
+
+    pub(crate) fn disable_property_deltas(&self) {
+        self.shared.disable_property_deltas();
     }
 
     pub(crate) fn quiesce_authority(&self) -> KmsWorkerQuiesceHandle {
@@ -439,6 +464,18 @@ impl KmsCommitWorkerHandle {
         drain_eventfd(&self.shared.result_fd)
     }
 
+    /// The queue and its notification are drained as one operation. Producers
+    /// cannot enqueue between clearing the eventfd and taking the batch.
+    pub(crate) fn drain_notified_events(&self) -> io::Result<Vec<KmsWorkerEvent>> {
+        let mut results = self
+            .shared
+            .results
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        drain_eventfd(&self.shared.result_fd)?;
+        Ok(results.drain(..).collect())
+    }
+
     pub(crate) fn drain_events(&self) -> Vec<KmsWorkerEvent> {
         let mut results = self
             .shared
@@ -473,13 +510,53 @@ impl KmsCommitWorkerHandle {
         crtc_id: u32,
         target: oblivion_one::native::presentation_deadline::PresentationTarget,
     ) -> Option<CursorSidecar> {
-        let sidecar = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .cursor_sidecar
-            .take_independent_due(output_generation, crtc_id, target);
+        let sidecar = {
+            let mut state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            // Do not steal an independent sidecar from a primary that can
+            // still incorporate it at freeze. Check and take under one lock;
+            // never extend a cursor deadline to a later refresh.
+            let matching_primary = state.cursor_sidecar.pending().and_then(|sidecar| {
+                (sidecar.deadline == target
+                    && sidecar.transaction.output_generation() == output_generation
+                    && sidecar.crtc_id == crtc_id
+                    && sidecar.transaction.reservation()
+                        == FramePresentationReservation::Fixed(target))
+                .then(|| {
+                    WorkerShared::attachable_primary_locked(
+                        &state,
+                        output_generation,
+                        crtc_id,
+                        target,
+                    )
+                })
+                .flatten()
+                .filter(|primary| {
+                    primary.bundle_identity.output_id == sidecar.transaction.output_id()
+                        && primary.validation_base == sidecar.validation_base
+                })
+                .map(|primary| (primary, sidecar))
+            });
+            if let Some((primary, sidecar)) = matching_primary {
+                // An obsolete revision must not be promoted independently
+                // ahead of a newer embedded cursor. Let freeze return it via
+                // the normal terminal settlement path instead.
+                if matches!(sidecar.coupling, super::CursorSidecarCoupling::Independent)
+                    && primary
+                        .cursor_revision
+                        .is_none_or(|revision| sidecar.revision.strictly_newer_than(revision))
+                {
+                    self.shared
+                        .metrics
+                        .cursor_sidecar_promotion_deferrals
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                None
+            } else {
+                state
+                    .cursor_sidecar
+                    .take_independent_due(output_generation, crtc_id, target)
+            }
+        };
         if sidecar.is_some() {
             self.record_cursor_sidecar_promoted();
         }
@@ -491,19 +568,11 @@ impl KmsCommitWorkerHandle {
     }
 
     pub(crate) fn dispatch_budget_ns(&self, class: KmsServiceClass, generation: u64) -> u64 {
-        let timing = self.shared.metrics.timing.snapshot();
-        let observed = match class {
-            KmsServiceClass::Primary => timing.primary_dispatch_budget_ns,
-            KmsServiceClass::CursorPlaneDelta => {
-                if timing.cursor_dispatch_generation != generation {
-                    0
-                } else {
-                    timing.cursor_dispatch_budget_ns
-                }
-            }
-            KmsServiceClass::DirectScanout => timing.direct_dispatch_budget_ns,
-        };
-        observed.max(super::timing::DISPATCH_GUARD_NS)
+        self.shared
+            .metrics
+            .timing
+            .service_dispatch_budget_ns(class, generation)
+            .max(super::timing::DISPATCH_GUARD_NS)
     }
 
     pub(crate) fn record_submit_ack_delay(&self, delay_ns: u64) {
@@ -740,6 +809,9 @@ impl ExecutingDirectCandidateGuard {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.inflight = Some(WorkerInFlight {
             bundle: job.identity(),
+            presentation_properties: state
+                .property_deltas_enabled
+                .then(|| (job.presentation_mode(), job.content_type())),
             token: job.token,
             transaction_id: job.transaction_id,
             output_generation: job.output_epoch.get(),
@@ -782,6 +854,7 @@ impl Drop for ExecutingDirectCandidateGuard {
 #[derive(Debug)]
 pub(crate) struct AtomicKmsWorkerExecutor {
     pub(super) submitter: AtomicCommitSubmitter,
+    pub(super) property_deltas: bool,
 }
 
 #[path = "presentation_executor.rs"]
@@ -837,6 +910,7 @@ fn collect_cursor_sidecar_before_freeze(
         }
         let primary_id = job.owners.primary_transaction_id();
         let eligible_job = matches!(job.primary, KmsPrimaryUpdate::Framebuffer { .. })
+            && !job.presentation_mode().is_async()
             && (primary_id.is_some() || matches!(job.cursor, KmsCursorUpdate::Unchanged));
         let claimed =
             match (eligible_job, job.reservation) {
@@ -855,6 +929,8 @@ fn collect_cursor_sidecar_before_freeze(
         let (claimed, rejected) = match claimed {
             Some(sidecar)
                 if sidecar.validation_base == job.validation_base
+                    && sidecar.transaction.output_id() == job.output_id
+                    && sidecar.transaction.reservation() == job.reservation
                     && current_cursor_revision
                         .is_none_or(|revision| sidecar.revision.strictly_newer_than(revision)) =>
             {
@@ -1138,12 +1214,40 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                 if !matches!(state.lifecycle, KmsWorkerLifecycle::Running) {
                     None
                 } else {
+                    let deltas_enabled = state.property_deltas_enabled;
+                    let confirmed = if deltas_enabled {
+                        state
+                            .confirmed_presentation
+                            .and_then(|proof| proof.for_job(&job))
+                    } else {
+                        None
+                    };
                     drop(state);
                     let submit_started_at = monotonic_now_ns();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        executor.submit(&job)
+                        if deltas_enabled {
+                            executor.submit_with_confirmed_presentation(&job, confirmed)
+                        } else {
+                            executor.submit(&job)
+                        }
                     }));
                     let submit_returned_at = monotonic_now_ns();
+                    if deltas_enabled {
+                        match &result {
+                            Ok(Ok(submission)) if submission.omitted_properties != 0 => {
+                                shared.metrics.property_delta_omissions.fetch_add(
+                                    u64::from(submission.omitted_properties),
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                            }
+                            Ok(Ok(_)) => {}
+                            _ => {
+                                let mut state =
+                                    shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                                shared.invalidate_presentation_properties_locked(&mut state);
+                            }
+                        }
+                    }
                     if matches!(&result, Ok(Ok(_))) {
                         executing.transfer_to_inflight(&job, submit_returned_at);
                     }
@@ -1498,8 +1602,12 @@ fn run_primary_geometry_probe(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if matches!(state.lifecycle, KmsWorkerLifecycle::Running)
             && state.primary_geometry_probe_executing
+            && state.phase == KmsWorkerPhase::TestOnly
             && !state.executing
             && state.inflight.is_none()
+            && state.queued.is_empty()
+            && state.reserved == 0
+            && state.cursor_sidecar.pending().is_none()
         {
             drop(state);
             executor
@@ -1508,7 +1616,7 @@ fn run_primary_geometry_probe(
         } else {
             Err(AtomicKmsError::new(
                 AtomicKmsErrorKind::Busy,
-                "KMS worker stopped before the diagnostic geometry probe",
+                "KMS presentation work took priority before the diagnostic geometry probe",
             ))
         }
     };
@@ -1641,6 +1749,7 @@ fn take_next_work(shared: &Arc<WorkerShared>) -> Option<WorkerWork> {
             state.executing_bundle_identity = Some(job.identity());
             state.executing_primary = if job.kind.is_primary()
                 && matches!(job.primary, KmsPrimaryUpdate::Framebuffer { .. })
+                && !job.presentation_mode().is_async()
             {
                 match job.reservation {
                     FramePresentationReservation::Fixed(target) => job
@@ -1649,6 +1758,7 @@ fn take_next_work(shared: &Arc<WorkerShared>) -> Option<WorkerWork> {
                         .map(|transaction_id| AttachablePrimary {
                             transaction_id,
                             bundle_identity: job.identity(),
+                            cursor_revision: job.owners.cursor().map(|owner| owner.revision),
                             validation_base: job.validation_base,
                             output_generation: job.output_epoch.get(),
                             crtc_id: job.crtc_id,
@@ -1840,11 +1950,26 @@ fn publish_event(shared: &Arc<WorkerShared>, event: KmsWorkerEvent) -> bool {
         .results
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let needs_notification = results.is_empty();
     results.push_back(event);
-    drop(results);
-    if notify_eventfd(&shared.result_fd).is_ok() {
+    // Empty-to-nonempty publication and the eventfd write share the
+    // consumer's lock. One readable notification covers the entire batch.
+    if !needs_notification {
+        shared
+            .metrics
+            .eventfd_coalesced
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
     }
+    let notification = notify_eventfd(&shared.result_fd);
+    if notification.is_ok() {
+        shared
+            .metrics
+            .eventfd_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
+    drop(results);
     shared
         .metrics
         .eventfd_notification_failures
@@ -1922,12 +2047,17 @@ fn mark_fatal(shared: &Arc<WorkerShared>, reason: KmsWorkerFatalReason, uncertai
         reason,
         uncertain_submit,
     });
-    drop(results);
     if let Err(error) = notify_eventfd(&shared.result_fd) {
         // The shared fatal state is authoritative when the notification fd
         // itself is unavailable; this write is only a best-effort wake.
         eprintln!("native KMS worker: fatal-state notification failed: {error}");
+    } else {
+        shared
+            .metrics
+            .eventfd_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    drop(results);
 }
 
 fn monotonic_now_ns() -> u64 {
@@ -1993,6 +2123,130 @@ mod scaled_primary_probe_tests {
             )?
             .recv_timeout(Duration::from_secs(1))
             .ok()
+    }
+
+    #[test]
+    fn eventfd_coalesces_result_bursts_and_rearms_after_atomic_drain() {
+        let shared = Arc::new(WorkerShared::new(create_eventfd().unwrap()));
+        let handle = KmsCommitWorkerHandle {
+            shared: shared.clone(),
+            join: Mutex::new(None),
+        };
+        for _ in 0..32 {
+            assert!(publish_event(
+                &shared,
+                KmsWorkerEvent::Quiesced {
+                    returned_jobs: Vec::new(),
+                    returned_sidecar: None
+                }
+            ));
+        }
+        let snapshot = shared.metrics.snapshot();
+        assert_eq!(snapshot.eventfd_writes, 1);
+        assert_eq!(snapshot.eventfd_coalesced, 31);
+        assert_eq!(handle.drain_notified_events().unwrap().len(), 32);
+        assert!(handle.drain_notified_events().unwrap().is_empty());
+        assert!(publish_event(
+            &shared,
+            KmsWorkerEvent::Quiesced {
+                returned_jobs: Vec::new(),
+                returned_sidecar: None
+            }
+        ));
+        assert_eq!(shared.metrics.snapshot().eventfd_writes, 2);
+        assert_eq!(handle.drain_notified_events().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn property_delta_disarm_prevents_late_pageflip_from_restoring_proof() {
+        use oblivion_one::compositor::OutputPresentationMode;
+        for enabled in [false, true] {
+            let shared = Arc::new(WorkerShared::with_property_deltas(
+                create_eventfd().unwrap(),
+                enabled,
+            ));
+            let handle = KmsCommitWorkerHandle {
+                shared: shared.clone(),
+                join: Mutex::new(None),
+            };
+            let job = super::super::tests::test_job(998);
+            let values = (OutputPresentationMode::Vsync, DrmContentType::Graphics);
+            {
+                let mut state = shared.state.lock().unwrap();
+                state.inflight = Some(WorkerInFlight {
+                    bundle: job.identity(),
+                    presentation_properties: enabled.then_some(values),
+                    token: job.token,
+                    transaction_id: job.transaction_id,
+                    output_generation: job.output_epoch.get(),
+                    kind: job.kind,
+                    direct_content_key: None,
+                    submit_returned_at_ns: monotonic_now_ns(),
+                    pacing_ticket: None,
+                });
+                state.phase = KmsWorkerPhase::KernelInFlight;
+                if enabled {
+                    state.confirmed_presentation =
+                        Some(super::super::queue::ConfirmedPresentationProperties {
+                            bundle: job.identity(),
+                            values,
+                        });
+                }
+            }
+            handle.disable_property_deltas();
+            handle.disable_property_deltas();
+            handle
+                .ack_pageflip_identity(job.identity(), job.transaction_id)
+                .unwrap();
+            let state = shared.state.lock().unwrap();
+            assert!(!state.property_deltas_enabled);
+            assert!(state.confirmed_presentation.is_none());
+            assert_eq!(
+                shared.metrics.snapshot().property_delta_invalidations,
+                u64::from(enabled)
+            );
+        }
+    }
+
+    #[test]
+    fn selected_geometry_probe_yields_to_new_presentation_reservation() {
+        let shared = Arc::new(WorkerShared::new(create_eventfd().unwrap()));
+        let concrete = Arc::new(ProbeExecutor {
+            probes: AtomicUsize::new(0),
+            submits: AtomicUsize::new(0),
+            reject_probe: false,
+        });
+        let executor: Arc<dyn KmsCommitExecutor> = concrete.clone();
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.primary_geometry_probe_executing = true;
+            state.phase = KmsWorkerPhase::TestOnly;
+        }
+        let reservation = shared.try_reserve().unwrap();
+        let (response, result) = mpsc::sync_channel(1);
+        run_primary_geometry_probe(
+            &shared,
+            &executor,
+            KmsPrimaryGeometryProbe {
+                framebuffer: FramebufferId::new(9).unwrap(),
+                geometry: AtomicPlaneGeometry::fullscreen(640, 360).unwrap(),
+                content_type: DrmContentType::Graphics,
+                response,
+            },
+        );
+        assert_eq!(
+            result.recv().unwrap().unwrap_err().kind,
+            AtomicKmsErrorKind::Busy
+        );
+        assert_eq!(concrete.probes.load(Ordering::Relaxed), 0);
+        assert_eq!(concrete.submits.load(Ordering::Relaxed), 0);
+        {
+            let state = shared.state.lock().unwrap();
+            assert_eq!(state.reserved, 1);
+            assert!(!state.primary_geometry_probe_executing);
+            assert_eq!(state.phase, KmsWorkerPhase::Idle);
+        }
+        drop(reservation);
     }
 
     #[test]

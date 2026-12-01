@@ -556,6 +556,7 @@ impl NativeRuntime {
                 serde_json::json!(value),
             ));
         }
+        #[cfg(feature = "wallpaper-runtime")]
         if command == ControlCommand::WallframeSnapshot {
             if let Ok(args) = serde_json::from_value::<WallframeSnapshotArgs>(request.args.clone())
             {

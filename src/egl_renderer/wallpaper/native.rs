@@ -2,9 +2,8 @@
 //! retains imported GPU views and a leased slot, or an independent fallback texture.
 use super::{
     ActiveFrame, DispatchScope, FrameGate, PendingFrame, RetainedTexture, StreamState,
-    frame_interval_ns,
-    protocol::{Client, DisplayMetrics, Event, Pool, Registration},
-    wire,
+    direct::Transport,
+    protocol::{DisplayMetrics, Event, Pool, Registration},
 };
 use crate::egl_renderer::{
     EglInstance,
@@ -30,10 +29,11 @@ use std::{
 };
 
 pub(super) struct NativeConsumer {
-    client: Client,
+    client: Transport,
     drm: File,
     formats: Vec<(u32, u64)>,
     pool: Vec<WallpaperImportedImage>,
+    deferred_pool: Option<Pool>,
     last_generation: u64,
     last_composition: u64,
     failed_generation: Option<u64>,
@@ -61,6 +61,7 @@ impl NativeConsumer {
         name: String,
         size: (u32, u32),
         refresh: u32,
+        selected: Option<std::sync::Arc<super::direct::selection::Selection>>,
     ) -> Result<Self, String> {
         let formats = query_wallpaper_formats(egl, display);
         if formats.is_empty() {
@@ -97,16 +98,14 @@ impl NativeConsumer {
             sync_caps,
             window_flags: 0,
         };
-        let client = Client::new(
-            wire::connect(path).map_err(|e| e.to_string())?,
-            registration,
-        )
-        .map_err(|e| e.to_string())?;
+        let client = Transport::new_selected(path, registration, node.into(), selected)
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             client,
             drm,
             formats,
             pool: Vec::new(),
+            deferred_pool: None,
             last_generation: 0,
             last_composition: 0,
             failed_generation: None,
@@ -115,8 +114,23 @@ impl NativeConsumer {
             release_counts: [0; 3],
         })
     }
+    pub(super) fn web_accelerated(&self) -> bool {
+        self.client.web_accelerated()
+    }
+    pub(super) fn termination(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU8>> {
+        self.client.termination()
+    }
+    pub(super) fn apply_settings(&mut self, settings: Vec<(String, String)>) -> io::Result<bool> {
+        self.client.apply_settings(settings)
+    }
     pub(super) fn ready(&self) -> bool {
         self.client.ready()
+    }
+    pub(super) fn interactive(&self) -> bool {
+        self.client.interactive()
+    }
+    pub(super) fn watchdog_deadline(&self) -> Option<Instant> {
+        self.client.watchdog_deadline()
     }
     pub(super) fn fd(&self) -> i32 {
         self.client.fd()
@@ -169,6 +183,45 @@ impl NativeConsumer {
         sampled: bool,
     ) -> Result<(), String> {
         drop(frame.acquire.take());
+        if self.client.is_direct() {
+            let fence = if sampled {
+                let scope = scope.ok_or_else(|| invalid("missing GPU release scope"))?;
+                match NativeRenderFence::export_submission_fd(
+                    scope.egl,
+                    scope.display,
+                    scope.gl,
+                    scope.fence,
+                ) {
+                    Ok(fence) => {
+                        #[cfg(test)]
+                        {
+                            self.release_counts[0] += 1;
+                        }
+                        Some(fence)
+                    }
+                    Err(error) => {
+                        // Fail closed: never release a sampled buffer without
+                        // a completion fence. Tear down the producer session
+                        // instead of blocking the compositor with glFinish.
+                        #[cfg(test)]
+                        {
+                            self.release_counts[1] += 1;
+                        }
+                        return Err(format!("direct wallpaper release fence: {error}"));
+                    }
+                }
+            } else {
+                #[cfg(test)]
+                {
+                    self.release_counts[2] += 1;
+                }
+                None
+            };
+            return self
+                .client
+                .release_direct(frame.seq, fence)
+                .map_err(|e| e.to_string());
+        }
         let fd = frame
             .release
             .take()
@@ -312,11 +365,35 @@ impl NativeConsumer {
     ) -> Result<(), String> {
         match event {
             Event::Bind(pool) => {
+                if self.client.is_shared() && state.hidden {
+                    if pool.generation <= self.last_generation
+                        || self
+                            .deferred_pool
+                            .as_ref()
+                            .is_some_and(|old| pool.generation <= old.generation)
+                        || pool.composition.generation <= self.last_composition
+                        || self
+                            .client
+                            .presentation()
+                            .is_none_or(|p| p.generation != pool.presentation_generation)
+                    {
+                        return Err(invalid("non-monotonic deferred shared pool"));
+                    }
+                    self.discard_pending(state)?;
+                    self.retire_active(state, scope, true)?;
+                    self.destroy_pool(scope);
+                    // Keep the independent retained still. Do not import a
+                    // new generation until the output is actually visible.
+                    // The broker owns the current pool; this holds only FDs.
+                    self.deferred_pool = Some(pool);
+                    state.slots = 0;
+                    return Ok(());
+                }
                 if pool.generation <= self.last_generation
                     || pool.composition.generation <= self.last_composition
                     || self
                         .client
-                        .presentation
+                        .presentation()
                         .is_none_or(|p| p.generation != pool.presentation_generation)
                 {
                     return Err(invalid("non-monotonic or inconsistent pool generation"));
@@ -348,6 +425,16 @@ impl NativeConsumer {
                 }
                 self.destroy_pool(scope);
                 self.pool = candidate;
+                if state
+                    .retained
+                    .as_ref()
+                    .is_some_and(|texture| texture.size != size)
+                {
+                    if let Some(texture) = state.retained.take() {
+                        texture.destroy(scope.gl);
+                    }
+                    state.changed = true;
+                }
                 self.last_composition = composition;
                 self.failed_generation = None;
                 state.generation = generation;
@@ -368,8 +455,11 @@ impl NativeConsumer {
                     generation: f.generation,
                     seq: f.seq,
                     acquire: Some(f.acquire),
-                    release: Some(f.release),
+                    release: f.release,
                 };
+                if state.hidden && self.client.is_shared() {
+                    return self.release(frame, None, false);
+                }
                 if f.generation != state.generation || state.generation == 0 {
                     self.release(frame, None, false)?;
                     if f.generation > self.last_generation {
@@ -414,23 +504,23 @@ impl NativeConsumer {
                     .map_err(|e| e.to_string())?;
             }
             Event::Presentation(p) => {
-                if self.client.presentation.is_none_or(|old| {
+                if self.client.presentation().is_none_or(|old| {
                     p.generation <= old.generation || p.state_generation <= old.state_generation
                 }) {
                     return Err(invalid("invalid presentation snapshot generation"));
                 }
-                self.client.presentation = Some(p);
+                self.client.set_presentation(p).map_err(|e| e.to_string())?;
             }
             Event::PresentationState(state_generation, config_generation) => {
-                let p = self
+                let mut p = self
                     .client
-                    .presentation
-                    .as_mut()
+                    .presentation()
                     .ok_or_else(|| invalid("missing presentation snapshot"))?;
                 if config_generation != p.generation || state_generation <= p.state_generation {
                     return Err(invalid("invalid presentation state generation"));
                 }
                 p.state_generation = state_generation;
+                self.client.set_presentation(p).map_err(|e| e.to_string())?;
             }
             _ => return Err(invalid("unexpected post-handshake event")),
         }
@@ -482,7 +572,7 @@ impl NativeConsumer {
                 // No indefinite lease: a producer can drain its pool before
                 // switching content without sending an unbind first.
                 expires_at: Instant::now()
-                    + Duration::from_nanos(frame_interval_ns().saturating_mul(3))
+                    + Duration::from_nanos(self.client.frame_interval().saturating_mul(3))
                         .max(Duration::from_millis(250)),
             });
             state.changed = true;
@@ -522,11 +612,17 @@ impl NativeConsumer {
     ) -> Result<(), String> {
         if state.hidden {
             self.retire_active(state, scope, true)?;
+        } else if let Some(pool) = self.deferred_pool.take() {
+            self.event(Event::Bind(pool), state, scope)?;
         }
         self.client.flush().map_err(|e| e.to_string())?;
         let started = Instant::now();
         let was_ready = self.ready();
-        let budget = if !was_ready || state.hidden || gate.allows(started) {
+        let maintenance_due = self
+            .client
+            .watchdog_deadline()
+            .is_some_and(|d| d <= started);
+        let budget = if !was_ready || state.hidden || maintenance_due || gate.allows(started) {
             16
         } else {
             0
@@ -546,7 +642,7 @@ impl NativeConsumer {
         if !was_ready && self.ready() {
             eprintln!(
                 "wallpaper runtime (Rust): connected display_id={}",
-                self.client.display_id.unwrap_or_default()
+                self.client.display_id().unwrap_or_default()
             );
         }
         if state.hidden || gate.allows(started) {
@@ -560,7 +656,10 @@ impl NativeConsumer {
             self.retire_active(state, scope, true)?;
         }
         if state.changed {
-            gate.sampled(Instant::now(), Duration::from_nanos(frame_interval_ns()));
+            gate.sampled(
+                Instant::now(),
+                Duration::from_nanos(self.client.frame_interval()),
+            );
         }
         self.client.flush().map_err(|e| e.to_string())
     }
@@ -568,6 +667,7 @@ impl NativeConsumer {
         let _ = self.retire_active(state, scope, false);
         let _ = self.discard_pending(state);
         let _ = self.client.flush();
+        self.client.shutdown();
         self.destroy_pool(scope);
     }
 }
@@ -581,13 +681,16 @@ mod tests {
     // Explicit opt-in: registers a uniquely named test output and selects a
     // wallpaper for that output ID only. No physical KMS output is modified.
     #[test]
-    #[ignore = "requires a real GBM/EGL GPU, Waywallen daemon and test wallpaper"]
+    #[ignore = "requires a real GBM/EGL GPU and either a direct renderer or a test provider"]
     fn native_wallframe_gpu_stream() {
-        let switch =
-            std::env::var_os("TYPHON_WALLPAPER_TEST_SWITCH").expect("test switch executable");
-        let wallpaper =
-            std::env::var("TYPHON_WALLPAPER_TEST_WALLPAPER_ID").expect("test wallpaper ID");
-        let rebind = std::env::var("TYPHON_WALLPAPER_TEST_REBIND_ID").ok();
+        let direct_backend = super::super::direct_backend_enabled();
+        let switch = std::env::var_os("TYPHON_WALLPAPER_TEST_SWITCH");
+        let wallpaper = std::env::var("TYPHON_WALLPAPER_TEST_WALLPAPER_ID").ok();
+        let rebind = if direct_backend {
+            None
+        } else {
+            std::env::var("TYPHON_WALLPAPER_TEST_REBIND_ID").ok()
+        };
         let node = std::env::var_os("TYPHON_WALLPAPER_RENDER_NODE")
             .unwrap_or_else(|| "/dev/dri/renderD128".into());
         let device = gbm::Device::new(OwnedFd::from(
@@ -642,7 +745,8 @@ mod tests {
         let mut session =
             super::super::Session::new(&egl, display, (320, 180), None, 60_000).unwrap();
         let result = (|| -> Result<(), String> {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline =
+                Instant::now() + Duration::from_secs(if direct_backend { 15 } else { 5 });
             while !session.native.ready() {
                 if Instant::now() >= deadline {
                     return Err(invalid("test handshake timeout"));
@@ -653,15 +757,21 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            let id = session.native.client.display_id.unwrap().to_string();
-            eprintln!("native wallpaper test display_id={id}");
-            // The unique test registration is our only target.
-            let output = Command::new(&switch)
-                .args(["wallpaper", "apply", &wallpaper, "--display", &id])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if !output.status.success() {
-                return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+            let id = session.native.client.display_id().map(|id| id.to_string());
+            if !direct_backend {
+                let output = Command::new(switch.as_ref().expect("test switch executable"))
+                    .args([
+                        "wallpaper",
+                        "apply",
+                        wallpaper.as_deref().expect("test wallpaper ID"),
+                        "--display",
+                        id.as_deref().unwrap(),
+                    ])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !output.status.success() {
+                    return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+                }
             }
             let mut sampled = 0;
             let mut generations = Vec::new();
@@ -761,8 +871,14 @@ mod tests {
                         size = (400, 240);
 
                         if let Some(rebind) = rebind.as_ref() {
-                            let output = Command::new(&switch)
-                                .args(["wallpaper", "apply", rebind, "--display", &id])
+                            let output = Command::new(switch.as_ref().unwrap())
+                                .args([
+                                    "wallpaper",
+                                    "apply",
+                                    rebind,
+                                    "--display",
+                                    id.as_deref().unwrap(),
+                                ])
                                 .output()
                                 .map_err(|e| e.to_string())?;
                             if !output.status.success() {

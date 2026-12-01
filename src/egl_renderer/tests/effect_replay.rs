@@ -3520,21 +3520,31 @@ fn precomputed_kawase_reuses_downsample_storage_on_the_way_up() {
         let expected = harness.renderer.scene_state.active_output_framebuffer;
         assert!(expected.is_some());
         assert_eq!(
-            harness.gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING),
+            harness
+                .gl
+                .get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING),
             expected
         );
         assert_eq!(
-            harness.gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING),
+            harness
+                .gl
+                .get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING),
             expected
         );
         let mut viewport = [0; 4];
-        harness.gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+        harness
+            .gl
+            .get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
         assert_eq!(viewport, [0, 0, 64, 64]);
         assert!(!harness.gl.is_enabled(glow::SCISSOR_TEST));
         assert!(harness.gl.is_enabled(glow::BLEND));
         assert_eq!(
             harness.gl.get_parameter_i32(glow::ACTIVE_TEXTURE),
             glow::TEXTURE0 as i32
+        );
+        assert_eq!(
+            harness.gl.get_parameter_program(glow::CURRENT_PROGRAM),
+            Some(harness.renderer.scene_state.program),
         );
         assert_eq!(harness.gl.get_error(), glow::NO_ERROR);
     }

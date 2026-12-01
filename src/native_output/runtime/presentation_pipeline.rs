@@ -327,6 +327,8 @@ pub(super) fn validate_atomic_commit_roles(
     ledger: &OutputTransactionLedger,
     arbiter: &AtomicCommitArbiter,
 ) -> Result<(Option<QueuedCommitSnapshot>, Option<QueuedCommitSnapshot>), PipelineSnapshotError> {
+    let pending_identity = swapchain.pending_identity();
+    let queued_identity = swapchain.worker_queued_identity();
     let kernel_submitted = arbiter
         .kernel_submitted_commit()
         .map(|pending| {
@@ -334,15 +336,14 @@ pub(super) fn validate_atomic_commit_roles(
                 "kernel_submitted",
                 pending,
                 OutputTransactionStateKind::Submitted,
-                swapchain.pending_identity(),
+                pending_identity,
                 ledger,
             )
         })
         .transpose()?;
-    if kernel_submitted.is_none() && swapchain.pending_identity().is_some() {
-        let physical = swapchain
-            .pending_identity()
-            .expect("presence checked above");
+    if kernel_submitted.is_none()
+        && let Some(physical) = pending_identity
+    {
         return Err(PipelineSnapshotError::UnexpectedSwapchainRole {
             owner: "swapchain_pending",
             transaction_id: physical.frame.transaction_id,
@@ -355,15 +356,14 @@ pub(super) fn validate_atomic_commit_roles(
                 "worker_queued_next",
                 pending,
                 OutputTransactionStateKind::Queued,
-                swapchain.worker_queued_identity(),
+                queued_identity,
                 ledger,
             )
         })
         .transpose()?;
-    if worker_queued_next.is_none() && swapchain.worker_queued_identity().is_some() {
-        let physical = swapchain
-            .worker_queued_identity()
-            .expect("presence checked above");
+    if worker_queued_next.is_none()
+        && let Some(physical) = queued_identity
+    {
         return Err(PipelineSnapshotError::UnexpectedSwapchainRole {
             owner: "swapchain_worker_queued",
             transaction_id: physical.frame.transaction_id,

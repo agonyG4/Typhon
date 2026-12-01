@@ -435,6 +435,9 @@ pub struct NativeEventLoop {
     free_registration_slots: Vec<usize>,
     events: Vec<libc::epoll_event>,
     armed_deadline_ns: Option<u64>,
+    instant_clock_anchor: (std::time::Instant, u64),
+    timer_settime_calls: u64,
+    timer_unchanged_skips: u64,
     fired_deadline_ns: Option<u64>,
     continuation_reasons: NativeContinuationReasons,
     continuation_signaled: bool,
@@ -447,6 +450,12 @@ pub struct NativeEventLoop {
 
 impl NativeEventLoop {
     pub fn new() -> io::Result<Self> {
+        // Linux Instant and timerfd both use CLOCK_MONOTONIC. Capture a
+        // single bracketed mapping instead of re-estimating it every wake.
+        let before = monotonic_now_ns()?;
+        let instant = std::time::Instant::now();
+        let after = monotonic_now_ns()?;
+        let instant_clock_anchor = (instant, before + (after - before) / 2);
         let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if epoll_fd < 0 {
             return Err(io::Error::last_os_error());
@@ -480,6 +489,9 @@ impl NativeEventLoop {
             free_registration_slots: Vec::new(),
             events: vec![libc::epoll_event { events: 0, u64: 0 }; MAX_READY_EVENTS],
             armed_deadline_ns: None,
+            instant_clock_anchor,
+            timer_settime_calls: 0,
+            timer_unchanged_skips: 0,
             fired_deadline_ns: None,
             continuation_reasons: NativeContinuationReasons::default(),
             continuation_signaled: false,
@@ -622,10 +634,36 @@ impl NativeEventLoop {
         (slot.generation == generation).then_some(slot.registration.as_ref()?.source)
     }
 
+    /// Stable conversion for a Linux monotonic Instant over this reactor's
+    /// lifetime. Preserve the exact identity of past as well as future dates.
+    pub fn instant_deadline_ns(&self, deadline: std::time::Instant) -> u64 {
+        let (anchor, ns) = self.instant_clock_anchor;
+        let converted = if deadline >= anchor {
+            ns.saturating_add(
+                u64::try_from(deadline.duration_since(anchor).as_nanos()).unwrap_or(u64::MAX),
+            )
+        } else {
+            ns.saturating_sub(
+                u64::try_from(anchor.duration_since(deadline).as_nanos()).unwrap_or(u64::MAX),
+            )
+        };
+        // Zero disarms timerfd; a deadline must never become a disarm.
+        converted.max(1)
+    }
+
+    pub const fn timer_settime_calls(&self) -> u64 {
+        self.timer_settime_calls
+    }
+    pub const fn timer_unchanged_skips(&self) -> u64 {
+        self.timer_unchanged_skips
+    }
+
     pub fn arm_deadline(&mut self, deadline_ns: Option<u64>) -> io::Result<()> {
+        let deadline_ns = deadline_ns.map(|ns| ns.max(1));
         // wait() clears the cached identity after consuming an expiration.
         // Do not reset an already armed timer (including an unread expiration).
         if self.armed_deadline_ns == deadline_ns {
+            self.timer_unchanged_skips = self.timer_unchanged_skips.saturating_add(1);
             return Ok(());
         }
         let value = deadline_ns.unwrap_or(0);
@@ -639,6 +677,7 @@ impl NativeEventLoop {
                 tv_nsec: (value % 1_000_000_000) as libc::c_long,
             },
         };
+        self.timer_settime_calls = self.timer_settime_calls.saturating_add(1);
         let result = unsafe {
             libc::timerfd_settime(
                 self.timer.as_raw_fd(),
@@ -2056,6 +2095,31 @@ mod tests {
                 .continuation
                 .contains(NativeContinuationReason::InputBacklog)
         );
+    }
+
+    #[test]
+    fn stable_instant_conversion_avoids_rearming_identical_deadlines() {
+        let mut event_loop = NativeEventLoop::new().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let first = event_loop.instant_deadline_ns(deadline);
+        event_loop.arm_deadline(Some(first)).unwrap();
+        for _ in 0..64 {
+            assert_eq!(event_loop.instant_deadline_ns(deadline), first);
+            event_loop
+                .arm_deadline(Some(event_loop.instant_deadline_ns(deadline)))
+                .unwrap();
+        }
+        assert_eq!(event_loop.timer_settime_calls(), 1);
+        assert_eq!(event_loop.timer_unchanged_skips(), 64);
+        let past = deadline - std::time::Duration::from_secs(2);
+        assert_eq!(
+            event_loop.instant_deadline_ns(past),
+            first.saturating_sub(2_000_000_000).max(1)
+        );
+        event_loop.arm_deadline(Some(0)).unwrap();
+        assert_eq!(event_loop.armed_deadline_ns(), Some(1));
+        assert!(event_loop.wait().unwrap().reasons.timer());
+        assert_eq!(event_loop.timer_settime_calls(), 2);
     }
 
     #[test]

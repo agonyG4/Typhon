@@ -20,8 +20,8 @@ impl CompositorState {
             || self.has_ext_toplevel_capture_sessions();
         // All three consumers observe the same bounded snapshot. Avoid a
         // full collection when only the incremental Astrea path needs work.
-        let shared_collection = (needs_full || needs_foreign)
-            .then(|| self.collect_astrea_toplevels());
+        let shared_collection =
+            (needs_full || needs_foreign).then(|| self.collect_astrea_toplevels());
         if let Some(Ok(collection)) = &shared_collection {
             self.sync_wlr_foreign_toplevels(display, &collection.snapshots);
             self.sync_ext_foreign_toplevels(display, &collection.snapshots);
@@ -107,26 +107,33 @@ impl OwnCompositorServer {
         self.native_input_batch_active = false;
         let flush_pending = std::mem::take(&mut self.native_input_batch_flush_pending);
         if flush_pending {
-            #[cfg(test)]
-            {
-                self.wayland_flush_count = self.wayland_flush_count.saturating_add(1);
-            }
-            self.display.flush_clients()?;
+            self.flush_wire_clients()?;
         }
         Ok(flush_pending)
     }
 
+    /// Close the write-side batch on both success and ordinary error paths.
+    /// Do not replace the original operation error with a flush error.
+    pub fn with_native_input_batch<E>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<(), E>,
+    ) -> Result<bool, E>
+    where
+        E: From<CompositorError>,
+    {
+        self.begin_native_input_batch();
+        let operation = run(self);
+        let flush = self.end_native_input_batch();
+        operation?;
+        flush.map_err(E::from)
+    }
+
     pub fn flush_wayland_clients(&mut self) -> Result<(), CompositorError> {
-        if self.native_input_batch_active {
-            self.native_input_batch_flush_pending = true;
+        if self.defer_input_wire_flush() {
             return Ok(());
         }
-        #[cfg(test)]
-        {
-            self.wayland_flush_count = self.wayland_flush_count.saturating_add(1);
-        }
         self.state.sync_xdg_toplevel_activation();
-        self.display.flush_clients()?;
+        self.flush_wire_clients()?;
         Ok(())
     }
 
@@ -453,20 +460,20 @@ impl OwnCompositorServer {
 
     pub fn set_decoration_theme(&mut self, name: &str) -> Result<(), String> {
         let result = self.state.set_decoration_theme(name);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         result
     }
 
     pub fn reload_decoration_theme(&mut self) -> Result<(), String> {
         let result = self.state.reload_decoration_theme();
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         result
     }
 
     pub fn toggle_fullscreen_focused_window(&mut self) -> bool {
         let changed = self.state.toggle_fullscreen_focused_window();
         self.publish_astrea_toplevel_updates();
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         changed
     }
 }

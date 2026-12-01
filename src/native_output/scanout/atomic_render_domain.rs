@@ -370,6 +370,14 @@ impl AtomicRenderDomain {
         }
     }
 
+    #[cfg(feature="wallpaper-runtime")]
+    pub(super) fn service_wallpaper_selection(&mut self,output:u64)->io::Result<()>{
+        self.activate_context()?;
+        if let (Some(scene),Some(display))=(self.scene.as_mut(),self.native_display.as_ref()){
+            scene.apply_wallpaper_selection(&display.egl,display.display,output);
+        }
+        Ok(())
+    }
     #[cfg(feature = "wallpaper-runtime")]
     pub(super) fn service_wallpaper_pointer(
         &mut self,

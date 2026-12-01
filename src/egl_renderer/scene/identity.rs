@@ -19,6 +19,14 @@ pub(in crate::egl_renderer) struct EglSceneCacheKey {
 }
 
 impl EglSceneCacheKey {
+    /// Content publication changes damage authority, not command geometry.
+    pub(in crate::egl_renderer) fn same_command_geometry(self, candidate: Self) -> bool {
+        Self {
+            content_generation: candidate.content_generation,
+            ..self
+        } == candidate
+    }
+
     #[allow(dead_code)] // Retained for focused cache-key unit tests.
     pub(in crate::egl_renderer) fn new(
         width: u32,
@@ -198,6 +206,7 @@ impl EglSceneCacheKey {
         )
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "cache-key validation keeps each render-state component and overlay partition explicit"
@@ -215,17 +224,36 @@ impl EglSceneCacheKey {
         presentation_geometry_signature: u64,
         framebuffer_origin: OutputFramebufferOrigin,
     ) -> bool {
-        self.width == width
+        let legacy = self.width == width
             && self.height == height
             && self.output_scale_key == output_scale_key
             && self.surface_signature_hash == egl_scene_surface_signature_hash(surface_signatures)
-            && self.decoration_signature_hash == egl_decoration_signature_hash(decoration_instances)
+            && self.decoration_signature_hash
+                == egl_decoration_signature_hash(decoration_instances)
             && self.popup_surface_signature_hash
                 == egl_popup_surface_signature_hash(popup_surface_ids)
             && self.external_overlay_surface_signature_hash
                 == egl_external_overlay_surface_signature_hash(external_overlay_surface_ids)
             && self.presentation_geometry_signature == presentation_geometry_signature
-            && self.framebuffer_origin == framebuffer_origin
+            && self.framebuffer_origin == framebuffer_origin;
+        let candidate = Self::new_with_decorations_and_external_overlay_ids(
+            width,
+            height,
+            _content_generation,
+            output_scale_key,
+            surface_signatures,
+            presentation_geometry_signature,
+            external_overlay_surface_ids,
+            decoration_instances,
+            popup_surface_ids,
+            framebuffer_origin,
+        );
+        assert_eq!(
+            self.same_command_geometry(candidate),
+            legacy,
+            "single-key geometry comparison diverges from legacy"
+        );
+        legacy
     }
 
     #[cfg(test)]
@@ -364,7 +392,9 @@ fn geometry_extension_signature(surface: &RenderableSurface) -> u64 {
     }
     mix(surface.render_backend as u64);
     mix(u64::from(surface.alpha_multiplier));
-    if let Some(conversion) = surface.buffer.yuv_conversion() { mix(conversion.signature()); }
+    if let Some(conversion) = surface.buffer.yuv_conversion() {
+        mix(conversion.signature());
+    }
     if let Some(size) = surface.render_target_size {
         mix(1);
         mix(u64::from(size.width));
@@ -490,16 +520,20 @@ pub(in crate::egl_renderer) fn egl_scene_surface_signature_hash(
 pub(in crate::egl_renderer) fn egl_decoration_signature_hash(
     instances: &[DecorationRenderInstance],
 ) -> u64 {
-    let snapshots = instances
-        .iter()
-        .map(DecorationRenderInstance::scene_snapshot)
-        .collect::<Vec<_>>();
-    egl_decoration_snapshot_signature_hash(&snapshots)
+    decoration_signature_hash_iter(
+        instances
+            .iter()
+            .map(DecorationRenderInstance::scene_snapshot),
+    )
 }
 
 pub(in crate::egl_renderer) fn egl_decoration_snapshot_signature_hash(
     snapshots: &[DecorationSceneSnapshot],
 ) -> u64 {
+    decoration_signature_hash_iter(snapshots.iter().cloned())
+}
+
+fn decoration_signature_hash_iter(snapshots: impl Iterator<Item = DecorationSceneSnapshot>) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for snapshot in snapshots {
         let (window_id, root_surface_id) = snapshot.identity();

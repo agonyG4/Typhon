@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use smallvec::SmallVec;
 
 use super::{
     AtomicConnectorProperties, AtomicCrtcProperties, AtomicCursorPlaneProperties, AtomicKmsError,
@@ -409,13 +409,13 @@ impl AtomicObjectId {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtomicRequest {
-    assignments: BTreeMap<(AtomicObjectId, u32), u64>,
+    assignments: SmallVec<[((AtomicObjectId, u32), u64); 32]>,
 }
 
 impl AtomicRequest {
     pub fn new() -> Self {
         Self {
-            assignments: BTreeMap::new(),
+            assignments: SmallVec::new(),
         }
     }
 
@@ -498,6 +498,45 @@ impl AtomicRequest {
         }
         self.set_managed_crtc_ctm(pipeline)?;
         Ok(())
+    }
+
+    /// Remove only persistent presentation properties already established by
+    /// a matching pageflip. The caller must own the same output epoch.
+    /// Build and validate the complete request first, so this is not a
+    /// shortcut around VRR capability or connector enum validation.
+    pub(super) fn omit_confirmed_presentation_properties(
+        &mut self,
+        pipeline: &AtomicPipelineProperties,
+        mode: crate::compositor::OutputPresentationMode,
+        content: crate::compositor::DrmContentType,
+        confirmed: (
+            crate::compositor::OutputPresentationMode,
+            crate::compositor::DrmContentType,
+        ),
+    ) -> u8 {
+        let mut omitted = 0;
+        if mode.is_async() || confirmed.0.is_async() {
+            return 0;
+        }
+        if mode.uses_vrr() == confirmed.0.uses_vrr()
+            && let Some(property) = pipeline.crtc_props.vrr_enabled
+            && let Ok(index) =
+                self.assignment_index(AtomicObjectId::Crtc(pipeline.crtc), property.0.get())
+        {
+            self.assignments.remove(index);
+            omitted += 1;
+        }
+        if content == confirmed.1
+            && let Some(property) = pipeline.connector_props.content_type
+            && let Ok(index) = self.assignment_index(
+                AtomicObjectId::Connector(pipeline.connector),
+                property.0.get(),
+            )
+        {
+            self.assignments.remove(index);
+            omitted += 1;
+        }
+        omitted
     }
 
     /// Carry the compositor-managed white point CTM, once one was requested.
@@ -605,7 +644,7 @@ impl AtomicRequest {
         if pairs[0].0 == pairs[1].0
             || pairs
                 .iter()
-                .any(|(p, _)| self.assignments.contains_key(&(object, p.0.get())))
+                .any(|(p, _)| self.assignment_index(object, p.0.get()).is_ok())
         {
             return Err(AtomicKmsError::new(
                 AtomicKmsErrorKind::DuplicateAssignment,
@@ -721,17 +760,24 @@ impl AtomicRequest {
         property: u32,
         value: u64,
     ) -> Result<(), AtomicKmsError> {
-        if self.assignments.contains_key(&(object, property)) {
-            return Err(AtomicKmsError::new(
+        match self.assignment_index(object, property) {
+            Ok(_) => Err(AtomicKmsError::new(
                 AtomicKmsErrorKind::DuplicateAssignment,
                 format!(
                     "duplicate atomic assignment object={} property={property}",
                     object.raw()
                 ),
-            ));
+            )),
+            Err(index) => {
+                self.assignments.insert(index, ((object, property), value));
+                Ok(())
+            }
         }
-        self.assignments.insert((object, property), value);
-        Ok(())
+    }
+
+    fn assignment_index(&self, object: AtomicObjectId, property: u32) -> Result<usize, usize> {
+        self.assignments
+            .binary_search_by_key(&(object, property), |(key, _)| *key)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -983,15 +1029,27 @@ impl AtomicRequest {
 
     pub fn touches_object_kind(&self, kind: DrmObjectKind) -> bool {
         self.assignments
-            .keys()
-            .any(|(object, _)| object.kind() == kind)
+            .iter()
+            .any(|((object, _), _)| object.kind() == kind)
     }
 
     pub fn serialize(&self) -> SerializedAtomicRequest {
-        let mut objects = Vec::new();
-        let mut property_counts = Vec::new();
-        let mut properties = Vec::new();
-        let mut values = Vec::new();
+        let inline = self.serialize_inline();
+        SerializedAtomicRequest {
+            objects: inline.objects.into_vec(),
+            property_counts: inline.property_counts.into_vec(),
+            properties: inline.properties.into_vec(),
+            values: inline.values.into_vec(),
+        }
+    }
+
+    // Keep the public Vec-based inspection API, but avoid allocating its
+    // four arrays for the normal ioctl path. Larger modesets spill safely.
+    pub(super) fn serialize_inline(&self) -> InlineAtomicRequest {
+        let mut objects = SmallVec::new();
+        let mut property_counts = SmallVec::new();
+        let mut properties = SmallVec::new();
+        let mut values = SmallVec::new();
         let mut current_object = None;
         for ((object, property), value) in &self.assignments {
             if current_object != Some(*object) {
@@ -1005,7 +1063,7 @@ impl AtomicRequest {
             properties.push(*property);
             values.push(*value);
         }
-        SerializedAtomicRequest {
+        InlineAtomicRequest {
             objects,
             property_counts,
             properties,
@@ -1382,6 +1440,14 @@ impl Default for AtomicRequest {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct InlineAtomicRequest {
+    pub(super) objects: SmallVec<[u32; 8]>,
+    pub(super) property_counts: SmallVec<[u32; 8]>,
+    pub(super) properties: SmallVec<[u32; 32]>,
+    pub(super) values: SmallVec<[u64; 32]>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SerializedAtomicRequest {
     pub objects: Vec<u32>,
@@ -1530,6 +1596,46 @@ impl AtomicSubmission {
             request,
             flags: AtomicCommitFlags::test_only_async_page_flip(),
             user_data: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod inline_request_tests {
+    use super::*;
+
+    #[test]
+    fn inline_atomic_request_matches_sorted_reference_and_spills_for_large_modesets() {
+        use std::collections::BTreeMap;
+        for count in [1u32, 4, 16, 32, 33, 100] {
+            let mut request = AtomicRequest::new();
+            let mut reference = BTreeMap::new();
+            for n in (0..count).rev() {
+                let object = AtomicObjectId::Plane(
+                    PlaneId::new(1 + n % 10).unwrap(),
+                    AtomicPlaneRole::Primary,
+                );
+                let key = (object, n + 1);
+                request.set(key.0, key.1, u64::from(n) * 17).unwrap();
+                reference.insert(key, u64::from(n) * 17);
+                assert!(request.set(key.0, key.1, 999).is_err());
+            }
+            assert_eq!(
+                request.assignments.as_slice(),
+                reference.into_iter().collect::<Vec<_>>().as_slice()
+            );
+            assert_eq!(request.assignments.spilled(), count > 32);
+            let inline = request.serialize_inline();
+            let public = request.serialize();
+            assert_eq!(inline.objects.as_slice(), public.objects.as_slice());
+            assert_eq!(
+                inline.property_counts.as_slice(),
+                public.property_counts.as_slice()
+            );
+            assert_eq!(inline.properties.as_slice(), public.properties.as_slice());
+            assert_eq!(inline.values.as_slice(), public.values.as_slice());
+            assert_eq!(inline.properties.spilled(), count > 32);
+            assert_eq!(inline.values.spilled(), count > 32);
         }
     }
 }

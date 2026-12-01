@@ -27,6 +27,7 @@ pub(super) struct WallpaperDiscovery {
     available: bool,
     directory_watch: Option<i32>,
     root_watch: i32,
+    selection_watch:Option<i32>,
 }
 
 #[cfg(feature = "wallpaper-runtime")]
@@ -35,7 +36,7 @@ impl WallpaperDiscovery {
         use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
         let name = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|_| io::Error::other("invalid wallpaper watch path"))?;
-        let mask = libc::IN_CREATE
+        let mask = libc::IN_CLOSE_WRITE | libc::IN_CREATE
             | libc::IN_DELETE
             | libc::IN_MOVED_FROM
             | libc::IN_MOVED_TO
@@ -66,6 +67,7 @@ impl WallpaperDiscovery {
             available: false,
             directory_watch: None,
             root_watch: -1,
+            selection_watch:None,
         };
         monitor.rescan()?;
         Ok(monitor)
@@ -74,11 +76,22 @@ impl WallpaperDiscovery {
     fn rescan(&mut self) -> io::Result<()> {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         self.root_watch = self.watch(&self.root)?;
+        use crate::egl_renderer::wallpaper::managed;
+        let next=managed::registry_root().and_then(|p|self.watch(&p).ok());
+        if self.selection_watch!=next{
+            if let Some(old)=self.selection_watch{
+                use std::os::fd::AsRawFd;
+                unsafe{libc::inotify_rm_watch(self.fd.as_raw_fd(),old);}
+            }
+            self.selection_watch=next;
+        }
+        if let Err(e)=managed::reload(){eprintln!("wallpaper selection retained: {e}");}
+
         let dir = self.root.join("waywallen");
         let next_watch = match self.watch(&dir) {
             Ok(watch) => Some(watch),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
+            Err(error) => {eprintln!("wallpaper legacy discovery: {error}");None},
         };
         if self.directory_watch != next_watch {
             if let Some(old) = self.directory_watch {
@@ -140,7 +153,8 @@ impl WallpaperDiscovery {
                         | libc::IN_MOVE_SELF
                         | libc::IN_IGNORED)
                     != 0
-                    || (event.wd == self.root_watch && name == b"waywallen")
+                    || (event.wd == self.root_watch && (name == b"waywallen" || name == crate::egl_renderer::wallpaper::managed::NOTIFY_FILE.as_bytes()))
+                    || (Some(event.wd)==self.selection_watch && name==b"wallpaper-selection.json")
                     || (Some(event.wd) == self.directory_watch && name == b"display.sock");
                 offset = end;
             }
@@ -149,8 +163,9 @@ impl WallpaperDiscovery {
             return Ok(false);
         }
         let previous = self.available;
+        let revision=crate::egl_renderer::wallpaper::managed::revision();
         self.rescan()?;
-        Ok(previous != self.available)
+        Ok(previous != self.available || revision!=crate::egl_renderer::wallpaper::managed::revision())
     }
 }
 
@@ -159,7 +174,9 @@ impl NativeRuntime {
     pub(super) fn init_wallpaper_discovery(&mut self) {
         use crate::egl_renderer::wallpaper;
         use std::os::fd::AsRawFd;
-        if !wallpaper::runtime_enabled() || !wallpaper::event_driven_enabled() {
+        if !wallpaper::runtime_enabled()
+            || wallpaper::direct_backend_enabled()
+        {
             return;
         }
         let Some(root) = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from) else {
@@ -176,8 +193,12 @@ impl NativeRuntime {
             Ok(monitor) => {
                 wallpaper::publish_discovery_state(Some(monitor.available));
                 self.wallpaper_discovery = Some(monitor);
+                self.wallpaper_discovery_retry_ns=None;
             }
-            Err(error) => eprintln!("wallpaper discovery fallback: {error}"),
+            Err(error) => {
+                eprintln!("wallpaper discovery fallback: {error}");
+                self.wallpaper_discovery_retry_ns=monotonic_now_ns().ok().map(|n|n.saturating_add(2_000_000_000));
+            }
         }
     }
 
@@ -202,13 +223,15 @@ impl NativeRuntime {
                 }
                 self.wallpaper_discovery = None;
                 crate::egl_renderer::wallpaper::publish_discovery_state(None);
+                self.init_wallpaper_discovery();
             }
         }
     }
 
     #[cfg(feature = "wallpaper-runtime")]
     fn dormant_wallpaper_provider(&self, connected: bool) -> bool {
-        !connected
+        !crate::egl_renderer::wallpaper::managed::active()
+            && !connected
             && !crate::egl_renderer::wallpaper::has_native_sessions()
             && self
                 .wallpaper_discovery
@@ -216,13 +239,27 @@ impl NativeRuntime {
                 .is_some_and(|monitor| !monitor.available)
     }
 
+    #[cfg(feature="wallpaper-runtime")]
+    fn refresh_wallpaper_selection_binding(&mut self){
+        use crate::egl_renderer::wallpaper::managed;
+        let revision=managed::revision();
+        if self.head.wallpaper_selection_revision==revision{return;}
+        self.head.wallpaper_selection_revision=revision;
+        let next=managed::bind(self.head.output_id.get(),&self.head.output_capabilities.connector_name,self.head.wallpaper_selection.as_ref());
+        let same=matches!((&self.head.wallpaper_selection,&next),(Some(a),Some(b)) if std::sync::Arc::ptr_eq(a,b));
+        if !same{
+            self.head.wallpaper_next_tick_ns=None;
+            self.head.wallpaper_selection=next;
+        }
+    }
     /// The FPS cap and connection bootstrap cadence. Fullscreen dominance
     /// disarms the wallpaper source; the reactor observes socket readiness
     /// once connected, without continuous idle repaints.
     fn wallpaper_tick_interval(&mut self) -> Option<u64> {
         #[cfg(feature = "wallpaper-runtime")]
         if crate::egl_renderer::wallpaper::provider_may_render() {
-            let visible = self.session.permits_output()
+            let visible = !self.head.wallpaper_selection.as_ref().is_some_and(|b|b.off())
+                && self.session.permits_output()
                 && self.shutdown.is_running()
                 && matches!(
                     &*self.head.scanout,
@@ -231,7 +268,7 @@ impl NativeRuntime {
                 && !self.server.wallpaper_fullscreen_dominant();
             self.publish_wallpaper_visibility(visible);
             if visible {
-                return Some(crate::egl_renderer::wallpaper::frame_interval_ns());
+                return Some(self.head.wallpaper_selection.as_ref().and_then(|b|b.selection.interval_ns()).unwrap_or_else(crate::egl_renderer::wallpaper::frame_interval_ns));
             }
         }
         None
@@ -327,7 +364,7 @@ impl NativeRuntime {
     }
 
     #[cfg(feature = "wallpaper-runtime")]
-    fn wallpaper_render_not_before_ns(&self, now_ns: u64) -> Option<u64> {
+    fn wallpaper_render_not_before_ns(&self, _now_ns: u64) -> Option<u64> {
         let deadline = self
             .head
             .wallpaper_watch
@@ -337,11 +374,35 @@ impl NativeRuntime {
                 crate::egl_renderer::wallpaper::retry_deadline(self.head.output_id.get())
             })?;
         let now = std::time::Instant::now();
-        (deadline > now)
-            .then(|| super::wake_plan::instant_deadline_to_monotonic_ns(deadline, now, now_ns))
+        (deadline > now).then(|| self.event_loop.instant_deadline_ns(deadline))
     }
 
     pub(super) fn service_wallpaper_tick(&mut self, now_ns: u64) -> bool {
+        // The runtime mode is immutable for a compositor session. A disabled
+        // backend cannot own a watch or pointer lease.
+        #[cfg(feature = "wallpaper-runtime")]
+        if !crate::egl_renderer::wallpaper::runtime_enabled() {
+            return false;
+        }
+        #[cfg(feature="wallpaper-runtime")]
+        {
+            self.refresh_wallpaper_selection_binding();
+            if self.head.wallpaper_selection.as_ref().is_some_and(|b|b.pending()){
+                // A parked/VT-inactive head cannot safely retire EGL leases.
+                // Keep the desired selection pending until output ownership resumes.
+                if !self.session.permits_output()||!self.shutdown.is_running(){return false;}
+                if self.head.wallpaper_next_tick_ns.is_none_or(|n|n<=now_ns){
+                    // The binding changed before the usual visibility tick.
+                    // Publish the new visibility before the render owner
+                    // decides whether it can start the replacement.
+                    let _ = self.wallpaper_tick_interval();
+                    let accepted=self.head.scanout.service_wallpaper_selection(self.head.output_id.get());
+                    self.head.wallpaper_next_tick_ns=Some(now_ns.saturating_add(50_000_000));
+                    if accepted{return true;}
+                }
+                return false;
+            }
+        }
         let interval = self.wallpaper_tick_interval();
         #[cfg(feature = "wallpaper-runtime")]
         let event_driven = self.sync_wallpaper_watch(interval.is_some());
@@ -380,7 +441,8 @@ impl NativeRuntime {
             if !event_driven
                 && crate::egl_renderer::wallpaper::event_driven_enabled()
                 && !crate::egl_renderer::wallpaper::has_native_sessions()
-                && !self.wallpaper_discovery.as_ref().map_or_else(
+                && !self.head.wallpaper_selection.as_ref().is_some_and(|b|!b.off()&&!b.legacy())
+            && !self.wallpaper_discovery.as_ref().map_or_else(
                     crate::egl_renderer::wallpaper::daemon_socket_available,
                     |monitor| monitor.available,
                 )
@@ -398,6 +460,20 @@ impl NativeRuntime {
     }
 
     fn wallpaper_frame_wake_deadline(&mut self, now_ns: u64) -> Option<u64> {
+        // The runtime mode is immutable for a compositor session. A disabled
+        // backend cannot own a watch or pointer lease.
+        #[cfg(feature = "wallpaper-runtime")]
+        if !crate::egl_renderer::wallpaper::runtime_enabled() {
+            return None;
+        }
+        #[cfg(feature="wallpaper-runtime")]
+        {
+            self.refresh_wallpaper_selection_binding();
+            if self.head.wallpaper_selection.as_ref().is_some_and(|b|b.pending()){
+                if !self.session.permits_output()||!self.shutdown.is_running(){return None;}
+                return Some(self.head.wallpaper_next_tick_ns.unwrap_or(now_ns).max(now_ns.saturating_add(1_000_000)));
+            }
+        }
         let interval = self.wallpaper_tick_interval();
         #[cfg(feature = "wallpaper-runtime")]
         let event_driven = self.sync_wallpaper_watch(interval.is_some());
@@ -431,6 +507,7 @@ impl NativeRuntime {
             && !event_driven
             && crate::egl_renderer::wallpaper::event_driven_enabled()
             && !crate::egl_renderer::wallpaper::has_native_sessions()
+            && !self.head.wallpaper_selection.as_ref().is_some_and(|b|!b.off()&&!b.legacy())
             && !self.wallpaper_discovery.as_ref().map_or_else(
                 crate::egl_renderer::wallpaper::daemon_socket_available,
                 |monitor| monitor.available,
@@ -608,23 +685,11 @@ impl NativeRuntime {
             .head
             .scanout
             .next_effect_scratch_maintenance_deadline()
-            .map(|deadline| {
-                super::wake_plan::instant_deadline_to_monotonic_ns(
-                    deadline,
-                    scratch_deadline_now,
-                    now_ns,
-                )
-            });
-        let cursor_animation_deadline_ns =
-            self.cursor_manager
-                .next_animation_deadline()
-                .map(|deadline| {
-                    super::wake_plan::instant_deadline_to_monotonic_ns(
-                        deadline,
-                        scratch_deadline_now,
-                        now_ns,
-                    )
-                });
+            .map(|deadline| self.event_loop.instant_deadline_ns(deadline));
+        let cursor_animation_deadline_ns = self
+            .cursor_manager
+            .next_animation_deadline()
+            .map(|deadline| self.event_loop.instant_deadline_ns(deadline));
         let scheduler_wake_requirement = self.current_scheduler_wake_requirement(now_ns)?;
         let scheduler_wake_requirement = gate_scheduler_for_output_configuration(
             self.head.pending_output_configuration.is_some(),
@@ -657,18 +722,24 @@ impl NativeRuntime {
         let idle_notification_deadline_ns = self
             .server
             .service_idle_notifications(scratch_deadline_now)
-            .map(|deadline| {
-                super::wake_plan::instant_deadline_to_monotonic_ns(
-                    deadline,
-                    scratch_deadline_now,
-                    now_ns,
-                )
-            });
+            .map(|deadline| self.event_loop.instant_deadline_ns(deadline));
         let scene_visual_debt_continuation = visual_scene_debt
             && scheduler_wake_requirement.is_none()
             && !scene_visual_debt_has_external_wake_owner
             && secondary_hold_deadline_ns.is_none();
         let wallpaper_deadline_ns = self.wallpaper_wake_deadline(now_ns);
+        #[cfg(feature="wallpaper-runtime")]
+        let wallpaper_deadline_ns={
+            if self.wallpaper_discovery_retry_ns.is_some_and(|d|d<=now_ns){self.init_wallpaper_discovery();}
+            if self.wallpaper_status_retry_ns.is_none_or(|d|d<=now_ns){
+                self.wallpaper_status_retry_ns=match crate::egl_renderer::wallpaper::managed::publish_status(){
+                    Ok(true)=>Some(now_ns.saturating_add(100_000_000)),
+                    Ok(false)=>None,
+                    Err(e)=>{eprintln!("wallpaper status: {e}");Some(now_ns.saturating_add(2_000_000_000))}
+                };
+            }
+            wallpaper_deadline_ns.into_iter().chain(self.wallpaper_discovery_retry_ns).chain(self.wallpaper_status_retry_ns).min()
+        };
         let plan = build_native_wake_plan(NativeWakePlanInputs {
             now_ns,
             primary_deadline: None,

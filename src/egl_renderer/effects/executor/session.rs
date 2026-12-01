@@ -240,6 +240,12 @@ pub(crate) fn execute_precomputed_backdrop_build(
         ..EffectExecutionStats::default()
     };
 
+    // Every Kawase stage establishes its own framebuffer, viewport,
+    // program, texture unit, scissor and blend state. No scene draw or
+    // external callback occurs between stages. Restore at this boundary,
+    // including errors in allocation, shader lookup, attachment or release.
+    let composition_target = EffectFramebufferTarget::new(renderer.scene.active_output_framebuffer);
+    let mut chain_state = super::KawaseChainState::default();
     let execution_result = (|| {
         if build.blur.passes == 0
             || build.stages.len() != 1 + 2 * usize::from(build.blur.passes)
@@ -321,9 +327,6 @@ pub(crate) fn execute_precomputed_backdrop_build(
                     final_kawase_upsample,
                 ) as u8
             };
-            let targets = EffectExecutionTargets::ordinary(EffectFramebufferTarget::new(
-                renderer.scene.active_output_framebuffer,
-            ));
             let draw_result = super::execute_kawase_texture_stage(
                 renderer,
                 input_texture,
@@ -335,7 +338,7 @@ pub(crate) fn execute_precomputed_backdrop_build(
                 shader_variant,
                 framebuffer_origin,
                 None,
-                targets,
+                super::KawasePassBoundary::SharedChain(&mut chain_state),
             );
             renderer.end_precomputed_build_stage(span);
             draw_result?;
@@ -363,6 +366,8 @@ pub(crate) fn execute_precomputed_backdrop_build(
         Ok(0)
     })();
 
+    chain_state.finish(renderer.gl);
+    renderer.establish_effect_composition_state(composition_target);
     renderer.end_precomputed_build_scope(timing_scope);
     match execution_result {
         Ok(final_index) => {

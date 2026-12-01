@@ -50,6 +50,31 @@ class WallpaperSessionTests(unittest.TestCase):
                 control.assert_not_called()
 
 
+    def test_official_provider_uses_runtime_even_when_legacy_disabled(self):
+        with tempfile.TemporaryDirectory() as path:
+            data = Path(path)
+            official = data / "astrea/plugins/org.astrea.wallpaper.provider"
+            legacy = data / "astrea/plugins/org.astrea.wallpaper-engine"
+            official.mkdir(parents=True)
+            legacy.mkdir(parents=True)
+            (official / "state.json").write_text("{}")
+            (official / "selected").touch()
+            (legacy / "manifest.json").write_text("{}")
+            (legacy / "disabled").touch()
+            runtime = data / "runtime"
+            runtime.mkdir()
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": path, "XDG_RUNTIME_DIR": str(runtime),
+                                              "TYPHON_WALLPAPER_RUNTIME": "1", "ASTREA_SESSION_INSTANCE": ""}), \
+                 mock.patch.object(OBSERVER, "plugin_runtime", return_value="/trusted/astrea-plugin"), \
+                 mock.patch.object(OBSERVER.subprocess, "run") as command:
+                command.return_value.returncode = 0
+                with OBSERVER.wallpaper_session():
+                    pass
+                self.assertEqual([c.args[0] for c in command.call_args_list],
+                    [["/trusted/astrea-plugin", "wallpaper-session-start"],
+                     ["/trusted/astrea-plugin", "wallpaper-session-stop"]])
+
+
 class ExitClassificationTests(unittest.TestCase):
     def test_zero_exit_is_successful_shutdown(self):
         result = OBSERVER.classify_wait_result(0, compositor_was_direct_child=True)

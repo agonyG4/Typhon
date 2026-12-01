@@ -3,13 +3,71 @@ use super::*;
 use crate::compositor::presentation_coverage::{
     PresentationCoverageAnalysis, PresentationCoverageOpacity, analyze_presentation_coverage,
 };
-use crate::render_backend::buffer::{BufferSize, SurfaceBufferSource};
+use crate::compositor::surface::SurfaceRenderBackend;
+use crate::render_backend::buffer::{BufferSize, DrmFormat, DrmModifier, SurfaceBufferSource};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CoverageSurfaceKey {
+    id: u32,
+    parent: Option<u32>,
+    render_parent: Option<u32>,
+    target: SurfaceTargetRect,
+    is_application: bool,
+    is_layer: bool,
+    opacity: PresentationCoverageOpacity,
+    backend: SurfaceRenderBackend,
+    source: SurfaceBufferSource,
+    format: Option<DrmFormat>,
+    modifier: Option<DrmModifier>,
+}
+
+type CoverageDecorationKey = (u32, (i32, i32, u32, u32), bool);
+
+#[derive(PartialEq, Eq)]
+struct CoverageKey {
+    output_size: BufferSize,
+    surfaces: smallvec::SmallVec<[CoverageSurfaceKey; 16]>,
+    popups: smallvec::SmallVec<[u32; 8]>,
+    decorations: smallvec::SmallVec<[CoverageDecorationKey; 8]>,
+}
+
+struct CoverageMemo {
+    key: CoverageKey,
+    analysis: PresentationCoverageAnalysis,
+}
+
+thread_local! {
+    // One bounded entry per reactor thread, no buffer leases or eligibility
+    // decisions. Every input to coverage grouping/classification is exact.
+    static COVERAGE_MEMO: std::cell::RefCell<Option<Box<CoverageMemo>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Experimental until the full key-construction and result-clone costs
+/// have been compared against uncached coverage on representative scenes.
+pub(super) fn coverage_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TYPHON_DIRECT_COVERAGE_CACHE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static COVERAGE_CACHE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn coverage_cache_hits_for_tests() -> u64 {
+    COVERAGE_CACHE_HITS.with(|hits| hits.get())
+}
 
 impl CompositorState {
     pub(in crate::compositor) fn presentation_coverage_analysis_for_scene(
         &self,
         scene: &CanonicalPresentationScene<'_>,
         render_targets: &[SurfaceTargetRect],
+        allow_cache: bool,
     ) -> PresentationCoverageAnalysis {
         let output_size = BufferSize::new(self.output_size.width, self.output_size.height)
             .expect("configured output size is nonzero");
@@ -43,7 +101,62 @@ impl CompositorState {
             1.0,
         );
 
-        analyze_presentation_coverage(
+        let key = (allow_cache
+            && scene.surfaces.len() <= 32
+            && render_targets.len() == scene.surfaces.len()
+            && scene.popup_surface_ids.len() <= 16
+            && decorations.len() <= 16)
+            .then(|| CoverageKey {
+                output_size,
+                surfaces: scene
+                    .surfaces
+                    .iter()
+                    .zip(render_targets)
+                    .map(|(surface, &target)| CoverageSurfaceKey {
+                        id: surface.surface_id,
+                        parent: surface.placement.parent_surface_id,
+                        render_parent: surface
+                            .render_placement
+                            .unwrap_or(surface.placement)
+                            .parent_surface_id,
+                        target,
+                        is_application: self.window_id_for_surface(surface.surface_id).is_some(),
+                        is_layer: self.layer_surfaces.contains_key(&surface.surface_id),
+                        opacity: self.presentation_coverage_opacity(surface, target, output_size),
+                        backend: surface.render_backend,
+                        source: surface.buffer_source(),
+                        format: surface.dmabuf_handle().map(|buffer| buffer.format()),
+                        modifier: surface
+                            .dmabuf_handle()
+                            .and_then(|buffer| buffer.planes().first())
+                            .map(|plane| plane.descriptor().modifier),
+                    })
+                    .collect(),
+                popups: scene.popup_surface_ids.iter().copied().collect(),
+                decorations: decorations
+                    .iter()
+                    .map(|decoration| {
+                        (
+                            decoration.root_surface_id(),
+                            decoration.scene_snapshot().bounds(),
+                            decoration.primitives().is_empty(),
+                        )
+                    })
+                    .collect(),
+            });
+        if let Some(key) = key.as_ref()
+            && let Some(hit) = COVERAGE_MEMO.with(|memo| {
+                memo.borrow()
+                    .as_ref()
+                    .filter(|entry| entry.key == *key)
+                    .map(|entry| entry.analysis.clone())
+            })
+        {
+            #[cfg(test)]
+            COVERAGE_CACHE_HITS.with(|hits| hits.set(hits.get() + 1));
+            return hit;
+        }
+        let analysis = analyze_presentation_coverage(
             scene.surfaces.as_ref(),
             &decorations,
             render_targets,
@@ -52,7 +165,22 @@ impl CompositorState {
             |root_surface_id| self.window_id_for_surface(root_surface_id).is_some(),
             |root_surface_id| self.layer_surfaces.contains_key(&root_surface_id),
             |surface, target| self.presentation_coverage_opacity(surface, target, output_size),
-        )
+        );
+        if let Some(key) = key {
+            COVERAGE_MEMO.with(|memo| {
+                let mut memo = memo.borrow_mut();
+                let entry = CoverageMemo {
+                    key,
+                    analysis: analysis.clone(),
+                };
+                if let Some(previous) = memo.as_deref_mut() {
+                    *previous = entry;
+                } else {
+                    *memo = Some(Box::new(entry));
+                }
+            });
+        }
+        analysis
     }
 
     fn presentation_coverage_opacity(

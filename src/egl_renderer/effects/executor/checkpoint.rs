@@ -20,6 +20,9 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
         .effect_resources
         .checkpoint_causal_state_for_frame(frame_serial);
     let current_scene = scene.current_checkpoint_scene_causal_snapshot.as_ref();
+    let allow_opaque_overwrite = cache_baseline
+        .is_some_and(|baseline| baseline.ordinary_prefix_occlusion_allowed)
+        && crate::egl_renderer::checkpoint::graph_preserves_ordinary_prefix(graph);
     let scene_damage = scene.current_scene_damage.as_ref();
     let common_prefix_end = cache_baseline
         .zip(current_scene)
@@ -153,6 +156,7 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
                     current_scene,
                     scene.current_surface_damage.as_ref(),
                     draw_end,
+                    allow_opaque_overwrite,
                 )
             });
         let ordinary_prefix_unchanged = prefix_unchanged
@@ -398,10 +402,14 @@ fn prefix_surface_damage(
     current: Option<&crate::egl_renderer::checkpoint::EglCheckpointSceneCausalSnapshot>,
     surface_damage: Option<&rustc_hash::FxHashMap<u32, EffectRegion>>,
     draw_end: usize,
+    allow_opaque_overwrite: bool,
 ) -> Option<EffectRegion> {
-    baseline?
-        .scene
-        .prefix_change_damage(current?, draw_end, surface_damage?)
+    baseline?.scene.prefix_change_damage(
+        current?,
+        draw_end,
+        surface_damage?,
+        allow_opaque_overwrite,
+    )
 }
 
 fn scene_damage_misses_unchanged_geometry(

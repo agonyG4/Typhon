@@ -64,7 +64,7 @@ fn fixture() -> (
             output_id,
             render_generation: 50,
             effect_identity_signature: 900,
-            surfaces: surfaces.clone(),
+            surfaces: std::sync::Arc::new(surfaces.clone()),
         },
         surfaces,
     )

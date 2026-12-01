@@ -54,6 +54,8 @@ pub(crate) struct WorkerMetrics {
     pub(crate) primary_pageflip_acks: AtomicU64,
     pub(crate) duplicate_pageflip_acks: AtomicU64,
     pub(crate) eventfd_notification_failures: AtomicU64,
+    pub(crate) eventfd_writes: AtomicU64,
+    pub(crate) eventfd_coalesced: AtomicU64,
     pub(crate) unnotified_fatal_health_checks: AtomicU64,
     pub(crate) runtime_queue_depth: AtomicU64,
     pub(crate) runtime_queue_depth_max: AtomicU64,
@@ -74,6 +76,9 @@ pub(crate) struct WorkerMetrics {
     pub(crate) cursor_sidecars_claimed: AtomicU64,
     pub(crate) cursor_sidecars_promoted: AtomicU64,
     pub(crate) cursor_sidecars_missed_freeze: AtomicU64,
+    pub(crate) property_delta_omissions: AtomicU64,
+    pub(crate) property_delta_invalidations: AtomicU64,
+    pub(crate) cursor_sidecar_promotion_deferrals: AtomicU64,
     pub(crate) worker_pacing_submits_confirmed: AtomicU64,
     pub(crate) worker_pacing_pre_submit_rejections: AtomicU64,
 }
@@ -111,6 +116,8 @@ pub(crate) struct WorkerMetricsSnapshot {
     pub(crate) primary_pageflip_acks: u64,
     pub(crate) duplicate_pageflip_acks: u64,
     pub(crate) eventfd_notification_failures: u64,
+    pub(crate) eventfd_writes: u64,
+    pub(crate) eventfd_coalesced: u64,
     pub(crate) unnotified_fatal_health_checks: u64,
     pub(crate) runtime_queue_depth: u64,
     pub(crate) runtime_queue_depth_max: u64,
@@ -131,6 +138,9 @@ pub(crate) struct WorkerMetricsSnapshot {
     pub(crate) cursor_sidecars_claimed: u64,
     pub(crate) cursor_sidecars_promoted: u64,
     pub(crate) cursor_sidecars_missed_freeze: u64,
+    pub(crate) property_delta_omissions: u64,
+    pub(crate) property_delta_invalidations: u64,
+    pub(crate) cursor_sidecar_promotion_deferrals: u64,
     pub(crate) worker_pacing_submits_confirmed: u64,
     pub(crate) worker_pacing_pre_submit_rejections: u64,
 }
@@ -174,6 +184,8 @@ impl WorkerMetrics {
             primary_pageflip_acks: read!(primary_pageflip_acks),
             duplicate_pageflip_acks: read!(duplicate_pageflip_acks),
             eventfd_notification_failures: read!(eventfd_notification_failures),
+            eventfd_writes: read!(eventfd_writes),
+            eventfd_coalesced: read!(eventfd_coalesced),
             unnotified_fatal_health_checks: read!(unnotified_fatal_health_checks),
             runtime_queue_depth: read!(runtime_queue_depth),
             runtime_queue_depth_max: read!(runtime_queue_depth_max),
@@ -194,6 +206,9 @@ impl WorkerMetrics {
             cursor_sidecars_claimed: read!(cursor_sidecars_claimed),
             cursor_sidecars_promoted: read!(cursor_sidecars_promoted),
             cursor_sidecars_missed_freeze: read!(cursor_sidecars_missed_freeze),
+            property_delta_omissions: read!(property_delta_omissions),
+            property_delta_invalidations: read!(property_delta_invalidations),
+            cursor_sidecar_promotion_deferrals: read!(cursor_sidecar_promotion_deferrals),
             worker_pacing_submits_confirmed: read!(worker_pacing_submits_confirmed),
             worker_pacing_pre_submit_rejections: read!(worker_pacing_pre_submit_rejections),
         }
@@ -248,6 +263,7 @@ pub(crate) enum PendingBundleSnapshot {
 pub(crate) struct AttachablePrimary {
     pub(crate) transaction_id: crate::native_output::OutputTransactionId,
     pub(crate) bundle_identity: KmsCommitBundleIdentity,
+    pub(crate) cursor_revision: Option<crate::native_output::presentation::plane::CursorRevision>,
     pub(crate) validation_base: KmsValidationBase,
     pub(crate) output_generation: u64,
     pub(crate) crtc_id: u32,
@@ -293,6 +309,10 @@ pub(crate) struct KmsWorkerFatalJob {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WorkerInFlight {
     pub(crate) bundle: KmsCommitBundleIdentity,
+    pub(crate) presentation_properties: Option<(
+        oblivion_one::compositor::OutputPresentationMode,
+        oblivion_one::compositor::DrmContentType,
+    )>,
     pub(crate) token: oblivion_one::native::kms::PageFlipToken,
     pub(crate) transaction_id: crate::native_output::OutputTransactionId,
     pub(crate) output_generation: u64,
@@ -432,6 +452,8 @@ pub(crate) struct WorkerState {
     pub(crate) phase: KmsWorkerPhase,
     pub(crate) cursor_sidecar: CursorSidecarMailbox,
     pub(crate) established_base: Option<EstablishedKmsBase>,
+    pub(crate) confirmed_presentation: Option<ConfirmedPresentationProperties>,
+    pub(crate) property_deltas_enabled: bool,
     pub(crate) primary_geometry_probe: Option<KmsPrimaryGeometryProbe>,
     pub(crate) primary_geometry_probe_executing: bool,
 }
@@ -444,7 +466,51 @@ pub(crate) struct KmsPrimaryGeometryProbe {
     pub(crate) response: SyncSender<Result<(), oblivion_one::native::kms::AtomicKmsError>>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConfirmedPresentationProperties {
+    pub(crate) bundle: KmsCommitBundleIdentity,
+    pub(crate) values: (
+        oblivion_one::compositor::OutputPresentationMode,
+        oblivion_one::compositor::DrmContentType,
+    ),
+}
+impl ConfirmedPresentationProperties {
+    pub(crate) fn for_job(
+        self,
+        job: &KmsCommitJob,
+    ) -> Option<(
+        oblivion_one::compositor::OutputPresentationMode,
+        oblivion_one::compositor::DrmContentType,
+    )> {
+        (self.bundle.output_id == job.output_id
+            && self.bundle.output_generation == job.output_epoch.get()
+            && self.bundle.crtc_id == job.crtc_id
+            && matches!(job.test_policy.effective(), super::KmsTestOnlyPolicy::Skip)
+            && !job.presentation_mode().is_async()
+            && !self.values.0.is_async())
+        .then_some(self.values)
+    }
+}
 impl WorkerShared {
+    pub(crate) fn invalidate_presentation_properties_locked(&self, state: &mut WorkerState) {
+        if state.confirmed_presentation.take().is_some() {
+            self.metrics
+                .property_delta_invalidations
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A rediscovery may change persistent values without advancing the
+    /// output epoch. Disarm the optimization for this worker lifetime;
+    /// even a flip already in flight cannot republish the old evidence.
+    pub(crate) fn disable_property_deltas(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.property_deltas_enabled {
+            state.property_deltas_enabled = false;
+            self.invalidate_presentation_properties_locked(&mut state);
+        }
+    }
+
     pub(crate) fn cancel_queued_primary(
         &self,
         token: oblivion_one::native::kms::PageFlipToken,
@@ -506,9 +572,22 @@ impl WorkerShared {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::attachable_primary_locked(&state, output_generation, crtc_id, target)
+    }
+
+    pub(crate) fn attachable_primary_locked(
+        state: &WorkerState,
+        output_generation: u64,
+        crtc_id: u32,
+        target: PresentationTarget,
+    ) -> Option<AttachablePrimary> {
+        if !matches!(state.lifecycle, KmsWorkerLifecycle::Running) {
+            return None;
+        }
         let queued = state.queued.front().and_then(|job| {
             if job.kind.is_primary()
                 && matches!(job.primary, super::KmsPrimaryUpdate::Framebuffer { .. })
+                && !job.presentation_mode().is_async()
                 && job.output_epoch.get() == output_generation
                 && job.crtc_id == crtc_id
                 && job.fixed_target() == Some(target)
@@ -516,6 +595,7 @@ impl WorkerShared {
                 Some(AttachablePrimary {
                     transaction_id: job.owners.primary_transaction_id()?,
                     bundle_identity: job.identity(),
+                    cursor_revision: job.owners.cursor().map(|owner| owner.revision),
                     validation_base: job.validation_base,
                     output_generation: job.output_epoch.get(),
                     crtc_id: job.crtc_id,
@@ -579,6 +659,9 @@ impl WorkerShared {
     }
 
     pub(crate) fn new(result_fd: OwnedFd) -> Self {
+        Self::with_property_deltas(result_fd, false)
+    }
+    pub(crate) fn with_property_deltas(result_fd: OwnedFd, enabled: bool) -> Self {
         Self {
             state: Mutex::new(WorkerState {
                 lifecycle: KmsWorkerLifecycle::Running,
@@ -594,6 +677,8 @@ impl WorkerShared {
                 phase: KmsWorkerPhase::Idle,
                 cursor_sidecar: CursorSidecarMailbox::default(),
                 established_base: None,
+                confirmed_presentation: None,
+                property_deltas_enabled: enabled,
                 primary_geometry_probe: None,
                 primary_geometry_probe_executing: false,
             }),
@@ -644,6 +729,13 @@ impl WorkerShared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         debug_assert!(state.inflight.is_none());
+        if state.confirmed_presentation.is_some_and(|confirmed| {
+            confirmed.bundle.output_id != output_id
+                || confirmed.bundle.output_generation != output_generation
+                || confirmed.bundle.crtc_id != crtc_id
+        }) {
+            self.invalidate_presentation_properties_locked(&mut state);
+        }
         if state.queued.is_empty() {
             state.established_base = Some(EstablishedKmsBase::Presented {
                 revision,
@@ -1256,6 +1348,50 @@ mod cancellation_tests {
             framebuffer_id: 42,
         };
         job
+    }
+
+    #[test]
+    fn presentation_property_proof_is_scoped_and_never_bypasses_required_test() {
+        use oblivion_one::compositor::{DrmContentType, OutputPresentationMode};
+        let mut job = composited_job(904, 1904);
+        job.test_policy =
+            super::super::KmsCommitTestPolicy::from_primary(super::super::KmsTestOnlyPolicy::Skip);
+        let values = (OutputPresentationMode::Vsync, DrmContentType::Graphics);
+        let proof = ConfirmedPresentationProperties {
+            bundle: job.identity(),
+            values,
+        };
+        assert_eq!(proof.for_job(&job), Some(values));
+        job.test_policy.primary = super::super::KmsTestOnlyPolicy::Required;
+        assert_eq!(proof.for_job(&job), None);
+        job.test_policy.primary = super::super::KmsTestOnlyPolicy::Skip;
+        job.test_policy.cursor = super::super::KmsTestOnlyPolicy::Required;
+        assert_eq!(proof.for_job(&job), None);
+        job.test_policy.cursor = super::super::KmsTestOnlyPolicy::Skip;
+        job.crtc_id += 1;
+        assert_eq!(proof.for_job(&job), None);
+        job.crtc_id -= 1;
+        job.output_epoch = job.output_epoch.next();
+        assert_eq!(proof.for_job(&job), None);
+        let shared = WorkerShared::new(create_eventfd().unwrap());
+        shared.state.lock().unwrap().confirmed_presentation = Some(proof);
+        let revision = crate::native_output::presentation::plane::PlaneStateRevision::new(
+            std::num::NonZeroU64::MIN,
+        );
+        shared.set_established_presented_base_for_output(
+            job.output_id,
+            revision,
+            job.output_epoch.get(),
+            job.crtc_id,
+        );
+        assert!(
+            shared
+                .state
+                .lock()
+                .unwrap()
+                .confirmed_presentation
+                .is_none()
+        );
     }
 
     #[test]

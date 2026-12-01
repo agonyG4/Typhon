@@ -1,5 +1,68 @@
 use super::*;
 
+// The proof contains exactly the values read by the normal-path invariant
+// validator. No hash, counter, address, or scene identity authorizes reuse.
+// Recovery/quarantine always run the full validator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameInvariantEvidence {
+    slot: OutputSlotId,
+    pool_generation: u64,
+    reservation: FramePresentationReservation,
+    timing_is_fixed: bool,
+}
+
+impl From<&RenderedOutputFrame> for FrameInvariantEvidence {
+    fn from(frame: &RenderedOutputFrame) -> Self {
+        Self {
+            slot: frame.slot,
+            pool_generation: frame.pool_generation,
+            reservation: frame.reservation,
+            timing_is_fixed: matches!(frame.presentation_timing, KmsPresentationTiming::Fixed(_)),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct SwapchainInvariantProof {
+    slots: OutputSlotSet,
+    current: OutputSlotId,
+    pool_generation: u64,
+    pending: Option<FrameInvariantEvidence>,
+    queued: Option<FrameInvariantEvidence>,
+    ready: Option<FrameInvariantEvidence>,
+    rendering: Option<OutputSlotId>,
+    rendering_reservation: Option<FramePresentationReservation>,
+    last_presented: Option<PrimaryRefreshClaim>,
+}
+
+impl SwapchainInvariantProof {
+    fn capture(s: &AtomicOutputSwapchain) -> Self {
+        Self {
+            slots: s.slots,
+            current: s.current,
+            pool_generation: s.pool_generation,
+            pending: s.pending.as_ref().map(|p| (&p.frame).into()),
+            queued: s.worker_queued.as_ref().map(|q| (&q.frame).into()),
+            ready: s.ready.as_ref().map(Into::into),
+            rendering: s.rendering,
+            rendering_reservation: s.rendering_reservation,
+            last_presented: s.last_presented_primary_claim,
+        }
+    }
+
+    pub(super) fn matches(&self, s: &AtomicOutputSwapchain) -> bool {
+        self.current == s.current
+            && self.pool_generation == s.pool_generation
+            && self.slots == s.slots
+            && self.rendering == s.rendering
+            && self.rendering_reservation == s.rendering_reservation
+            && self.last_presented == s.last_presented_primary_claim
+            && self.pending == s.pending.as_ref().map(|p| (&p.frame).into())
+            && self.queued == s.worker_queued.as_ref().map(|q| (&q.frame).into())
+            && self.ready == s.ready.as_ref().map(Into::into)
+    }
+}
+
 impl AtomicOutputSwapchain {
     pub(crate) fn validate_invariants(&self) -> io::Result<()> {
         self.validate_invariants_diagnostic()
@@ -9,6 +72,28 @@ impl AtomicOutputSwapchain {
     pub(crate) fn validate_invariants_diagnostic(
         &self,
     ) -> Result<(), OutputSwapchainInvariantError> {
+        if self.quarantine.is_some() || self.suspended.iter().any(Option::is_some) {
+            self.invariant_proof.borrow_mut().take();
+            return self.validate_invariants_uncached();
+        }
+        if self
+            .invariant_proof
+            .borrow()
+            .as_ref()
+            .is_some_and(|proof| proof.matches(self))
+        {
+            return Ok(());
+        }
+        // Never retain an old proof after a failed validation.
+        let result = self.validate_invariants_uncached();
+        *self.invariant_proof.borrow_mut() = result
+            .as_ref()
+            .ok()
+            .map(|()| SwapchainInvariantProof::capture(self));
+        result
+    }
+
+    pub(super) fn validate_invariants_uncached(&self) -> Result<(), OutputSwapchainInvariantError> {
         let roles = [
             (OutputSwapchainRole::Current, Some(self.current)),
             (OutputSwapchainRole::WorkerQueued, self.worker_queued_slot()),
@@ -17,61 +102,35 @@ impl AtomicOutputSwapchain {
             (OutputSwapchainRole::Rendering, self.rendering),
             (OutputSwapchainRole::Quarantined, self.quarantine_slot_id()),
         ];
+        // Slot identifiers are bounded to the fixed three-slot pool. Keep
+        // the first owner to report exactly the original alias diagnostics.
+        let mut owners = [None; EXPLICIT_OUTPUT_SLOT_CAPACITY];
         let mut owner_count = 0;
-        for (index, (role, maybe_slot)) in roles.iter().enumerate() {
+        for (role, maybe_slot) in roles
+            .into_iter()
+            .chain(self.suspended.iter().enumerate().map(|(index, suspended)| {
+                (
+                    OutputSwapchainRole::Suspended { index },
+                    suspended.as_ref().map(|suspended| suspended.slot),
+                )
+            }))
+        {
             let Some(slot) = maybe_slot else {
                 continue;
             };
             owner_count += 1;
-            if !self.slots.contains(*slot) {
-                return Err(OutputSwapchainInvariantError::SlotOutsidePool {
-                    role: *role,
-                    slot: *slot,
+            if !self.slots.contains(slot) {
+                return Err(OutputSwapchainInvariantError::SlotOutsidePool { role, slot });
+            }
+            let first = &mut owners[usize::from(slot.get())];
+            if let Some(first_role) = *first {
+                return Err(OutputSwapchainInvariantError::SlotAliasing {
+                    slot,
+                    first_role,
+                    second_role: role,
                 });
             }
-            for (first_role, first_slot) in &roles[..index] {
-                if *first_slot == Some(*slot) {
-                    return Err(OutputSwapchainInvariantError::SlotAliasing {
-                        slot: *slot,
-                        first_role: *first_role,
-                        second_role: *role,
-                    });
-                }
-            }
-        }
-        for (index, maybe_suspended) in self.suspended.iter().enumerate() {
-            let Some(suspended) = maybe_suspended else {
-                continue;
-            };
-            owner_count += 1;
-            let role = OutputSwapchainRole::Suspended { index };
-            if !self.slots.contains(suspended.slot) {
-                return Err(OutputSwapchainInvariantError::SlotOutsidePool {
-                    role,
-                    slot: suspended.slot,
-                });
-            }
-            for (first_role, first_slot) in &roles {
-                if *first_slot == Some(suspended.slot) {
-                    return Err(OutputSwapchainInvariantError::SlotAliasing {
-                        slot: suspended.slot,
-                        first_role: *first_role,
-                        second_role: role,
-                    });
-                }
-            }
-            for (first_index, previous) in self.suspended[..index].iter().enumerate() {
-                if previous
-                    .as_ref()
-                    .is_some_and(|previous| previous.slot == suspended.slot)
-                {
-                    return Err(OutputSwapchainInvariantError::SlotAliasing {
-                        slot: suspended.slot,
-                        first_role: OutputSwapchainRole::Suspended { index: first_index },
-                        second_role: role,
-                    });
-                }
-            }
+            *first = Some(role);
         }
         if owner_count > EXPLICIT_OUTPUT_SLOT_CAPACITY {
             return Err(OutputSwapchainInvariantError::OwnershipCapacityExceeded {

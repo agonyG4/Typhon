@@ -405,6 +405,31 @@ impl WorkerTimingMetrics {
         self.test_only_duration.record(duration_ns);
     }
 
+    /// Scheduler-only read: never walk diagnostic histograms just to obtain
+    /// the published service budget. Preserve the existing generation gate.
+    pub(crate) fn service_dispatch_budget_ns(
+        &self,
+        class: KmsServiceClass,
+        generation: u64,
+    ) -> u64 {
+        match class {
+            KmsServiceClass::Primary => self.primary_dispatch_budget_ns.load(Ordering::Relaxed),
+            KmsServiceClass::CursorPlaneDelta => {
+                // Same advisory read order as the full snapshot. Generation
+                // mismatch falls back to the existing minimum dispatch guard.
+                let budget = self.cursor_dispatch_budget_ns.load(Ordering::Relaxed);
+                if self.cursor_dispatch_generation.load(Ordering::Relaxed) == generation {
+                    budget
+                } else {
+                    0
+                }
+            }
+            KmsServiceClass::DirectScanout => {
+                self.direct_dispatch_budget_ns.load(Ordering::Relaxed)
+            }
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> WorkerTimingSnapshot {
         WorkerTimingSnapshot {
             submit_wake_lateness: self.submit_wake_lateness.snapshot(),
@@ -524,5 +549,48 @@ mod tests {
         assert_eq!(snapshot.submit_earliness.last_ns, 40);
         assert_eq!(snapshot.submit_return_earliness.last_ns, -25);
         assert_eq!(snapshot.late_after_ioctl, 0);
+    }
+}
+
+#[cfg(test)]
+mod scheduler_budget_tests {
+    use super::*;
+
+    #[test]
+    fn fast_budget_matches_full_snapshot_and_preserves_cursor_generation() {
+        let metrics = WorkerTimingMetrics::default();
+        assert_eq!(
+            metrics.service_dispatch_budget_ns(KmsServiceClass::Primary, 1),
+            0
+        );
+        metrics.record_service_class_dispatch(KmsServiceClass::Primary, 1, 123_000, 9_000);
+        metrics.record_service_class_dispatch(KmsServiceClass::CursorPlaneDelta, 7, 234_000, 8_000);
+        metrics.record_service_class_dispatch(KmsServiceClass::DirectScanout, 1, 345_000, 7_000);
+        let snapshot = metrics.snapshot();
+        assert_eq!(
+            metrics.service_dispatch_budget_ns(KmsServiceClass::Primary, 99),
+            snapshot.primary_dispatch_budget_ns
+        );
+        assert_eq!(
+            metrics.service_dispatch_budget_ns(KmsServiceClass::CursorPlaneDelta, 7),
+            snapshot.cursor_dispatch_budget_ns
+        );
+        assert_eq!(
+            metrics.service_dispatch_budget_ns(KmsServiceClass::CursorPlaneDelta, 8),
+            0
+        );
+        assert_eq!(
+            metrics.service_dispatch_budget_ns(KmsServiceClass::DirectScanout, 99),
+            snapshot.direct_dispatch_budget_ns
+        );
+        metrics.record_service_class_dispatch(KmsServiceClass::CursorPlaneDelta, 8, 456_000, 0);
+        assert_eq!(
+            metrics.service_dispatch_budget_ns(KmsServiceClass::CursorPlaneDelta, 7),
+            0
+        );
+        assert_eq!(
+            metrics.service_dispatch_budget_ns(KmsServiceClass::CursorPlaneDelta, 8),
+            456_000
+        );
     }
 }

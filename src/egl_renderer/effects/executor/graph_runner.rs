@@ -1868,7 +1868,7 @@ pub(super) fn execute_graph_passes_inner(
         }
         if scene_work_state.pending_checkpoint_requirements() != 0 {
             let error = EffectExecutionInvariantError::PendingSceneCheckpointRequirements(
-                scene_work_state.pending_capture_passes.clone(),
+                scene_work_state.pending_capture_passes.to_vec(),
             );
             renderer.runtime.effect_trace.invariant_failure(&error);
             #[cfg(any(debug_assertions, test))]

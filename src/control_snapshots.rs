@@ -1046,6 +1046,20 @@ pub struct KmsPerformanceSnapshot {
     pub apply_guard_misses: u64,
     pub worker_jobs_enqueued: u64,
     pub worker_jobs_submitted: u64,
+    #[serde(default)]
+    pub worker_eventfd_writes: u64,
+    #[serde(default)]
+    pub worker_eventfd_coalesced: u64,
+    #[serde(default)]
+    pub property_delta_omissions: u64,
+    #[serde(default)]
+    pub property_delta_invalidations: u64,
+    #[serde(default)]
+    pub cursor_sidecar_promotion_deferrals: u64,
+    #[serde(default)]
+    pub cursor_sidecars_claimed: u64,
+    #[serde(default)]
+    pub cursor_sidecars_promoted: u64,
     pub worker_jobs_rejected: u64,
     pub worker_late_wakeups: u64,
     pub worker_submit_duration_max_us: u64,
@@ -1101,6 +1115,15 @@ pub struct ResourceEfficiencyPerformanceSnapshot {
     pub wayland_dispatched_requests: u64,
     pub wayland_client_dispatch_attempts: u64,
     pub wayland_client_dispatch_productive: u64,
+    /// System libwayland dispatch calls; per-request counters are unavailable.
+    pub wayland_backend_dispatch_calls: u64,
+    #[serde(default)]
+    pub wayland_backend_flush_calls: u64,
+    #[serde(default)]
+    pub wayland_input_flush_coalesced: u64,
+    pub timer_settime_calls: u64,
+    pub timer_unchanged_skips: u64,
+    pub inline_render_fence_samples: u64,
     pub server_tick_calls: u64,
     pub client_flushes: u64,
     pub hit_test_locality: u64,
@@ -1126,6 +1149,9 @@ pub struct ResourceEfficiencyPerformanceSnapshot {
     /// all cycles and cycles that ended with no output work.
     pub wake_reason_cycles: [u64; 24],
     pub idle_wake_reason_cycles: [u64; 24],
+    /// WakeReasons bits 24 (wallpaper) and 25 (wallpaper discovery).
+    pub wallpaper_wake_reason_cycles: [u64; 2],
+    pub idle_wallpaper_wake_reason_cycles: [u64; 2],
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
@@ -1723,6 +1749,13 @@ mod tests {
             "cursorGuardIncreases",
             "cursorGuardDecays",
             "cursorGuardAgeMs",
+            "workerEventfdWrites",
+            "workerEventfdCoalesced",
+            "propertyDeltaOmissions",
+            "propertyDeltaInvalidations",
+            "cursorSidecarPromotionDeferrals",
+            "cursorSidecarsClaimed",
+            "cursorSidecarsPromoted",
         ] {
             value["kms"][key] = serde_json::Value::from(0);
         }
@@ -1760,16 +1793,45 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_work.wayland_dispatch_passes, 0);
         assert_eq!(legacy_work.wayland_empty_dispatch_passes, 0);
+        assert_eq!(legacy_work.wayland_backend_flush_calls, 0);
+        assert_eq!(legacy_work.wayland_input_flush_coalesced, 0);
         for (key, count) in [
             ("waylandDispatchPasses", 10),
             ("waylandEmptyDispatchPasses", 2),
             ("waylandDispatchedRequests", 64),
             ("waylandClientDispatchAttempts", 120),
             ("waylandClientDispatchProductive", 8),
+            ("waylandBackendDispatchCalls", 10),
+            ("waylandBackendFlushCalls", 11),
+            ("waylandInputFlushCoalesced", 12),
+            ("timerSettimeCalls", 4),
+            ("timerUnchangedSkips", 18),
+            ("inlineRenderFenceSamples", 7),
         ] {
             value["resourceEfficiency"][key] = serde_json::Value::from(count);
         }
+        value["resourceEfficiency"]["wallpaperWakeReasonCycles"] = serde_json::json!([7, 9]);
+        value["resourceEfficiency"]["idleWallpaperWakeReasonCycles"] = serde_json::json!([3, 4]);
         let snapshot = serde_json::from_value::<PerformanceSnapshot>(value.clone()).unwrap();
+        assert_eq!(
+            snapshot.resource_efficiency.wayland_backend_dispatch_calls,
+            10
+        );
+        assert_eq!(snapshot.resource_efficiency.wayland_backend_flush_calls, 11);
+        assert_eq!(
+            snapshot.resource_efficiency.wayland_input_flush_coalesced,
+            12
+        );
+        assert_eq!(
+            snapshot.resource_efficiency.wallpaper_wake_reason_cycles,
+            [7, 9]
+        );
+        assert_eq!(
+            snapshot
+                .resource_efficiency
+                .idle_wallpaper_wake_reason_cycles,
+            [3, 4]
+        );
         assert_eq!(snapshot.resource_efficiency.wayland_dispatch_passes, 10);
         assert_eq!(
             snapshot.resource_efficiency.wayland_empty_dispatch_passes,

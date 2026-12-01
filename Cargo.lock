@@ -912,6 +912,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "ash",
+ "async-io",
  "bitflags",
  "bytemuck",
  "drm-ffi",

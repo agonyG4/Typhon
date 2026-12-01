@@ -30,6 +30,13 @@ impl AtomicEglGbmScanout {
         }
     }
 
+    #[cfg(feature="wallpaper-runtime")]
+    pub(in crate::native_output::scanout) fn service_wallpaper_selection(&mut self,output:u64)->bool{
+        match &mut self.render_transport{
+            AtomicRenderTransport::Synchronous(domain)=>domain.service_wallpaper_selection(output).is_ok(),
+            AtomicRenderTransport::Worker(worker)=>worker.try_wallpaper_selection(output),
+        }
+    }
     #[cfg(feature = "wallpaper-runtime")]
     pub(in crate::native_output::scanout) fn service_wallpaper_pointer(
         &mut self,

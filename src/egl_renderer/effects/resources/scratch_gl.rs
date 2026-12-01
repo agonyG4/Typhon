@@ -2,8 +2,6 @@ use std::time::{Duration, Instant};
 
 const RETAINED_CACHE_IDLE_DELAY: Duration = Duration::from_secs(30);
 
-use glow::HasContext;
-
 use super::super::metrics::EffectResourceMetrics;
 
 impl super::EffectGlResourceCache {
@@ -116,19 +114,8 @@ impl super::EffectGlResourceCache {
             return false;
         };
         let batch = self.pool.reclaim_scratch_batch(kind, now);
-        if !batch.retired.is_empty() {
-            unsafe {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                if let Some(framebuffer) = self.scratch_fbo.take() {
-                    self.delete_effect_framebuffer(gl, framebuffer);
-                }
-                if let Some(framebuffer) = self.lifecycle_composition_fbo.take() {
-                    self.delete_effect_framebuffer(gl, framebuffer);
-                }
-            }
-            for retired in &batch.retired {
-                self.delete_effect_texture(gl, retired.id);
-            }
+        for retired in &batch.retired {
+            self.delete_effect_texture(gl, retired.id);
         }
         let _ = self.metrics();
         batch.more_eligible
@@ -247,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn warm_and_cold_reclaim_delete_gl_textures_and_recreate_effect_fbos() {
+    fn warm_and_cold_reclaim_delete_gl_textures_and_preserve_effect_fbos() {
         let harness = crate::egl_renderer::tests::GlesEffectTestHarness::new(16, 16);
         let mut cache = EffectGlResourceCache::new();
         let make_key = |size| {
@@ -269,6 +256,8 @@ mod tests {
         cache
             .bind_lifecycle_composition_target(&harness.gl, &stale)
             .expect("lifecycle FBO attaches the texture");
+        let scratch_fbo = cache.scratch_fbo;
+        let lifecycle_fbo = cache.lifecycle_composition_fbo;
         cache.unbind_render_target(&harness.gl);
         cache.release(stale.clone()).expect("stale scratch returns");
         let warm_deadline = cache
@@ -289,18 +278,20 @@ mod tests {
         ));
         assert!(!cache.gl_textures.contains_key(&stale.id));
         assert!(!unsafe { harness.gl.is_texture(stale_gl) });
-        assert!(cache.scratch_fbo.is_none());
-        assert!(cache.lifecycle_composition_fbo.is_none());
+        assert_eq!(cache.scratch_fbo, scratch_fbo);
+        assert_eq!(cache.lifecycle_composition_fbo, lifecycle_fbo);
+        assert!(cache.scratch_fbo_attachment.is_none());
+        assert!(cache.lifecycle_composition_fbo_attachment.is_none());
 
         let recent = cache
             .acquire(&harness.gl, make_key(10))
             .expect("warm-protected scratch texture reuses");
         cache
             .bind_render_target(&harness.gl, &recent)
-            .expect("scratch FBO lazily recreates");
+            .expect("scratch FBO reuses object");
         cache
             .bind_lifecycle_composition_target(&harness.gl, &recent)
-            .expect("lifecycle-composition FBO lazily recreates");
+            .expect("lifecycle-composition FBO reuses object");
         cache.unbind_render_target(&harness.gl);
         cache
             .bind_render_target(&harness.gl, &recent)
@@ -367,7 +358,7 @@ mod tests {
         let cold_gl = cache.gl_textures[&cold_restart.id];
         cache
             .bind_render_target(&harness.gl, &cold_restart)
-            .expect("post-cold FBO lazily recreates");
+            .expect("post-cold FBO reuses object");
         unsafe {
             harness.gl.disable(glow::SCISSOR_TEST);
             harness.gl.disable(glow::BLEND);
@@ -458,6 +449,91 @@ mod tests {
         assert_eq!(cache.pool.metrics().reusable_scratch_count, 0);
         assert_eq!(cache.next_scratch_maintenance_deadline(), None);
         cache.destroy(&harness.gl);
+    }
+
+    #[test]
+    fn unrelated_retirement_preserves_fbo_attachment_and_split_bindings() {
+        let harness = crate::egl_renderer::tests::GlesEffectTestHarness::new(16, 16);
+        let gl = &harness.gl;
+        let mut cache = EffectGlResourceCache::new();
+        let key = |n| {
+            EffectTextureKey::new(
+                n,
+                n,
+                EffectTextureFormat::Rgba8,
+                EffectTextureFilter::Nearest,
+                EffectWorkingSpace::OutputEncodedSrgb,
+            )
+        };
+        let old = cache.acquire(gl, key(8)).unwrap();
+        cache.release(old.clone()).unwrap();
+        cache.begin_scratch_activity_frame();
+        let live = cache.acquire(gl, key(9)).unwrap();
+        let lifecycle = cache.bind_lifecycle_composition_target(gl, &live).unwrap();
+        let draw = cache.bind_draw_target(gl, &live).unwrap();
+        let read = unsafe { gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING) };
+        assert_eq!(read, Some(lifecycle));
+        cache.cleanup_size_history(gl);
+        assert!(!cache.gl_textures.contains_key(&old.id));
+        assert_eq!(cache.scratch_fbo_attachment, Some(live.id));
+        assert_eq!(cache.lifecycle_composition_fbo_attachment, Some(live.id));
+        assert_eq!(
+            unsafe { gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING) },
+            Some(draw)
+        );
+        assert_eq!(
+            unsafe { gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING) },
+            read
+        );
+        assert_eq!(
+            unsafe { gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER) },
+            glow::FRAMEBUFFER_COMPLETE
+        );
+        cache.release(live).unwrap();
+        cache.cleanup_size_history(gl);
+        assert_eq!(cache.scratch_fbo, Some(draw));
+        assert_eq!(cache.lifecycle_composition_fbo, Some(lifecycle));
+        assert_eq!(
+            unsafe { gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING) },
+            Some(draw)
+        );
+        assert_eq!(
+            unsafe { gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING) },
+            read
+        );
+        assert_eq!(
+            unsafe { gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER) },
+            glow::FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT
+        );
+        assert_eq!(
+            unsafe { gl.check_framebuffer_status(glow::READ_FRAMEBUFFER) },
+            glow::FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT
+        );
+        cache.unbind_render_target(gl);
+        cache.destroy(gl);
+    }
+
+    #[test]
+    fn failed_checkout_drains_evicted_gl_backing() {
+        let harness = crate::egl_renderer::tests::GlesEffectTestHarness::new(16, 16);
+        let gl = &harness.gl;
+        let mut cache = EffectGlResourceCache::with_budget(512).unwrap();
+        let key = |n| {
+            EffectTextureKey::new(
+                n,
+                n,
+                EffectTextureFormat::Rgba8,
+                EffectTextureFilter::Nearest,
+                EffectWorkingSpace::OutputEncodedSrgb,
+            )
+        };
+        let old = cache.acquire(gl, key(8)).unwrap();
+        let old_gl = cache.texture(&old).unwrap();
+        cache.release(old.clone()).unwrap();
+        assert!(cache.acquire(gl, key(16)).is_err());
+        assert!(!cache.gl_textures.contains_key(&old.id));
+        assert!(!unsafe { gl.is_texture(old_gl) });
+        cache.destroy(gl);
     }
 
     #[test]

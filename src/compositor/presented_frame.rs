@@ -16,7 +16,7 @@ pub struct PresentedCanonicalSceneSnapshot {
     pub output_id: OutputId,
     pub render_generation: u64,
     pub effect_identity_signature: u64,
-    pub surfaces: Vec<PresentedSurfaceContentEvidence>,
+    pub surfaces: std::sync::Arc<Vec<PresentedSurfaceContentEvidence>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -118,7 +118,7 @@ impl PresentedCanonicalSceneSnapshot {
             output_id,
             render_generation,
             effect_identity_signature,
-            surfaces: evidence,
+            surfaces: std::sync::Arc::new(evidence),
         })
     }
 
@@ -195,7 +195,7 @@ impl CompositorState {
             output_id,
             render_generation,
             effect_identity_signature,
-            surfaces: vec![PresentedSurfaceContentEvidence {
+            surfaces: std::sync::Arc::new(vec![PresentedSurfaceContentEvidence {
                 key: SurfacePresentationKey {
                     surface_id,
                     generation: surface_presentation_generation,
@@ -205,7 +205,7 @@ impl CompositorState {
                 scene_node_id: surface_scene_node_id,
                 visual_root_surface_id: root_surface_id,
                 presentation_owner_root_surface_id: root_surface_id,
-            }],
+            }]),
         };
         let lifecycle = LifecycleFrameSnapshot::default();
         self.publish_presented_frame(PresentedFramePublication {

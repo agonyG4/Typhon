@@ -36,7 +36,10 @@ impl KmsCommitExecutor for AcceptingExecutor {
         &self,
         _job: &crate::native_output::kms_worker::KmsCommitJob,
     ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
-        Ok(KmsWorkerSubmission { out_fence: None })
+        Ok(KmsWorkerSubmission {
+            out_fence: None,
+            omitted_properties: 0,
+        })
     }
 }
 

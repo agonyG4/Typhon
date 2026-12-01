@@ -459,6 +459,25 @@ def run(args: argparse.Namespace) -> int:
 
 
 WALLPAPER_UNIT = "astrea-wallpaper-engine.service"
+OFFICIAL_WALLPAPER_ID = "org.astrea.wallpaper.provider"
+
+
+def official_wallpaper_root():
+    return wallpaper_root().parent / OFFICIAL_WALLPAPER_ID
+
+
+def official_wallpaper_installed():
+    root = official_wallpaper_root()
+    return (root / "state.json").is_file() and (
+        (root / "selected").is_file() or not (wallpaper_root() / "manifest.json").is_file())
+
+
+def plugin_runtime():
+    path = Path.home() / ".local/bin/astrea-plugin"
+    if path.is_file() and not path.is_symlink() and path.stat().st_uid == os.getuid() and os.access(path, os.X_OK):
+        return str(path)
+    return "astrea-plugin"
+
 
 
 def wallpaper_root():
@@ -470,10 +489,13 @@ def wallpaper_root():
 
 def wallpaper_service(action):
     try:
+        official = official_wallpaper_installed()
+        command = ([plugin_runtime(), "wallpaper-session-" + action] if official
+                   else ["systemctl", "--user", action, "--no-block", WALLPAPER_UNIT])
         result = subprocess.run(
-            ["systemctl", "--user", action, "--no-block", WALLPAPER_UNIT],
+            command,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=3, check=False,
+            timeout=15 if official else 3, check=False,
         )
         if result.returncode:
             print(f"Typhon: optional wallpaper service {action} failed", file=sys.stderr)
@@ -492,7 +514,10 @@ def wallpaper_session():
     root = wallpaper_root()
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if (os.environ.get("TYPHON_WALLPAPER_RUNTIME") == "0"
-        or not (root / "manifest.json").is_file()
+        or "TYPHON_WALLPAPER_VIDEO_PATH" in os.environ
+        or "TYPHON_WALLPAPER_EXTERNAL_RENDERER" in os.environ
+        or "TYPHON_WALLPAPER_ENGINE_PROJECT" in os.environ
+        or not ((root / "manifest.json").is_file() or official_wallpaper_installed())
         or not runtime or not Path(runtime).is_absolute()):
         yield
         return
@@ -511,7 +536,7 @@ def wallpaper_session():
         yield
         return
     try:
-        if not (root / "disabled").exists() and not os.environ.get("ASTREA_SESSION_INSTANCE"):
+        if (official_wallpaper_installed() or not (root / "disabled").exists()) and not os.environ.get("ASTREA_SESSION_INSTANCE"):
             wallpaper_service("start")
         yield
     finally:

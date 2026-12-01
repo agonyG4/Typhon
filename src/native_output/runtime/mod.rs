@@ -778,6 +778,10 @@ pub(crate) struct NativeRuntime {
     event_loop: NativeEventLoop,
     #[cfg(feature = "wallpaper-runtime")]
     wallpaper_discovery: Option<scene_liveness::WallpaperDiscovery>,
+    #[cfg(feature="wallpaper-runtime")]
+    wallpaper_discovery_retry_ns:Option<u64>,
+    #[cfg(feature="wallpaper-runtime")]
+    wallpaper_status_retry_ns:Option<u64>,
     dmem_foreground: oblivion_one::native::dmem_foreground::DmemForeground,
     dmabuf_gpu_release_registry: DmabufGpuReleaseRegistry,
     control_server: NativeControlServer,

@@ -1551,6 +1551,32 @@ fn assert_decision_matches_full_analysis(state: &CompositorState, probe: bool) {
         state.direct_scanout_scene_analysis()
     };
     let decision = state.direct_scanout_scene_decision(probe);
+    let populated = state.direct_scanout_scene_decision_with_coverage_cache(probe);
+    let hits_before = super::presentation_coverage::coverage_cache_hits_for_tests();
+    let cached = state.direct_scanout_scene_decision_with_coverage_cache(probe);
+    if full.coverage.covering_application_group.is_some() {
+        assert!(
+            super::presentation_coverage::coverage_cache_hits_for_tests() > hits_before,
+            "the second decision must actually exercise memo reuse"
+        );
+    }
+    assert_eq!(populated.coverage, full.coverage);
+    assert_eq!(decision.coverage, full.coverage);
+    assert_eq!(cached.coverage, full.coverage);
+    assert_eq!(cached.blockers.reasons(), decision.blockers.reasons());
+    assert_eq!(
+        cached.candidate.as_ref().map(|c| c.surface_id),
+        decision.candidate.as_ref().map(|c| c.surface_id)
+    );
+    assert_eq!(
+        cached.probe_candidate.as_ref().map(|c| c.buffer_size),
+        decision.probe_candidate.as_ref().map(|c| c.buffer_size)
+    );
+    assert_eq!(cached.feedback_surface_id(), decision.feedback_surface_id());
+    assert_eq!(
+        cached.feedback_retention_surface_id(),
+        decision.feedback_retention_surface_id()
+    );
     assert_eq!(
         decision
             .candidate
@@ -1620,6 +1646,25 @@ fn presentation_decision_matches_full_analysis_and_skips_sourceless_effects() {
     assert_eq!(decision.effects.raw_instance_count, 0);
     assert_decision_matches_full_analysis(&uncovered, false);
     assert_decision_matches_full_analysis(&uncovered, true);
+}
+
+#[test]
+fn coverage_cache_rechecks_buffer_opacity_and_output_extent() {
+    let mut state = CompositorState::new(None);
+    let size = BufferSize::new(state.output_size.width, state.output_size.height).unwrap();
+    install_probe_scanout_surface(&mut state, 371, size);
+    assert_decision_matches_full_analysis(&state, false);
+    let initial = state.direct_scanout_scene_decision(false);
+    assert!(initial.candidate.is_some());
+
+    // Same source ID, changed buffer extent; structural proof must expire.
+    let mut replacement = CompositorState::new(None);
+    install_probe_scanout_surface(&mut replacement, 371, BufferSize::new(1600, 900).unwrap());
+    assert_decision_matches_full_analysis(&replacement, true);
+    assert_ne!(
+        initial.coverage,
+        replacement.direct_scanout_scene_decision(true).coverage
+    );
 }
 
 #[test]

@@ -22,6 +22,8 @@ pub(in crate::egl_renderer) struct FramePipeline<'a> {
     #[cfg(feature = "wallpaper-runtime")]
     pub(super) wallpaper_dirty: bool,
     #[cfg(feature = "wallpaper-runtime")]
+    pub(super) wallpaper_full_damage: bool,
+    #[cfg(feature = "wallpaper-runtime")]
     pub(super) wallpaper_damage: Option<super::super::OutputDamage>,
 }
 
@@ -47,13 +49,16 @@ impl<'a> FramePipeline<'a> {
             #[cfg(feature = "wallpaper-runtime")]
             wallpaper_dirty: false,
             #[cfg(feature = "wallpaper-runtime")]
+            wallpaper_full_damage: false,
+            #[cfg(feature = "wallpaper-runtime")]
             wallpaper_damage: None,
         }
     }
 
     #[cfg(feature = "wallpaper-runtime")]
-    pub(in crate::egl_renderer) fn set_wallpaper_dirty(&mut self, dirty: bool) {
+    pub(in crate::egl_renderer) fn set_wallpaper_dirty(&mut self, dirty: bool, full_damage: bool) {
         self.wallpaper_dirty = dirty;
+        self.wallpaper_full_damage = full_damage;
     }
 
     pub(in crate::egl_renderer) fn render(

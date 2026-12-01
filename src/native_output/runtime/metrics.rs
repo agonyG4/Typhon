@@ -509,6 +509,13 @@ impl NativeRuntime {
                 apply_guard_misses: presentation_timing_snapshot.apply_guard_misses,
                 worker_jobs_enqueued: worker.jobs_enqueued,
                 worker_jobs_submitted: worker.jobs_submitted,
+                worker_eventfd_writes: worker.eventfd_writes,
+                worker_eventfd_coalesced: worker.eventfd_coalesced,
+                property_delta_omissions: worker.property_delta_omissions,
+                property_delta_invalidations: worker.property_delta_invalidations,
+                cursor_sidecar_promotion_deferrals: worker.cursor_sidecar_promotion_deferrals,
+                cursor_sidecars_claimed: worker.cursor_sidecars_claimed,
+                cursor_sidecars_promoted: worker.cursor_sidecars_promoted,
                 worker_jobs_rejected: worker.jobs_rejected,
                 worker_late_wakeups: worker.late_wakeups,
                 worker_submit_duration_max_us: worker.submit_duration_ns_max / 1_000,
@@ -542,6 +549,11 @@ impl NativeRuntime {
                 snapshot.wayland_dispatched_requests = work.requests;
                 snapshot.wayland_client_dispatch_attempts = work.client_attempts;
                 snapshot.wayland_client_dispatch_productive = work.productive_clients;
+                snapshot.wayland_backend_dispatch_calls = work.backend_dispatch_calls;
+                snapshot.wayland_backend_flush_calls = work.backend_flush_calls;
+                snapshot.wayland_input_flush_coalesced = work.input_flush_coalesced;
+                snapshot.timer_settime_calls = self.event_loop.timer_settime_calls();
+                snapshot.timer_unchanged_skips = self.event_loop.timer_unchanged_skips();
                 snapshot
             },
             gpu_residency,
@@ -639,23 +651,28 @@ fn defer_render_to_external_owner(
 /// wake the reactor at once.
 fn back_off_after_direct_render_deferral(
     requirement: NativeSchedulerWakeRequirement,
-    direct_render_deferred: bool,
-    now_ns: u64,
-    refresh_interval_ns: u64,
+    retry_deadline_ns: Option<u64>,
 ) -> NativeSchedulerWakeRequirement {
-    match requirement {
-        NativeSchedulerWakeRequirement::ImmediatePresentation {
-            action: SchedulerDecision::Render | SchedulerDecision::RenderAhead,
-        } if direct_render_deferred => NativeSchedulerWakeRequirement::Deadline(NativeDeadline {
+    match (requirement, retry_deadline_ns) {
+        (
+            NativeSchedulerWakeRequirement::ImmediatePresentation {
+                action: SchedulerDecision::Render | SchedulerDecision::RenderAhead,
+            },
+            Some(at_ns),
+        ) => NativeSchedulerWakeRequirement::Deadline(NativeDeadline {
             owner: NativeDeadlineOwner::FrameScheduler,
-            at_ns: now_ns.saturating_add(direct_deferral_backoff_ns(refresh_interval_ns)),
+            at_ns,
         }),
-        requirement => requirement,
+        (requirement, _) => requirement,
     }
 }
 
 /// One refresh: an idle direct buffer can wait for its client indefinitely
 /// (a paused game), so the fallback poll stays at refresh rate, not faster.
+pub(super) const fn direct_render_retry_deadline(now_ns: u64, refresh_interval_ns: u64) -> u64 {
+    now_ns.saturating_add(direct_deferral_backoff_ns(refresh_interval_ns))
+}
+
 const fn direct_deferral_backoff_ns(refresh_interval_ns: u64) -> u64 {
     if refresh_interval_ns < 1_000_000 {
         1_000_000
@@ -686,24 +703,42 @@ mod defer_render_to_external_owner_tests {
             action: SchedulerDecision::Render,
         };
         assert_eq!(
-            back_off_after_direct_render_deferral(render, true, 1_000, 6_060_606),
+            back_off_after_direct_render_deferral(
+                render,
+                Some(direct_render_retry_deadline(1_000, 6_060_606))
+            ),
             NativeSchedulerWakeRequirement::Deadline(NativeDeadline {
                 owner: NativeDeadlineOwner::FrameScheduler,
                 at_ns: 1_000 + 6_060_606,
             })
         );
-        assert_eq!(
-            back_off_after_direct_render_deferral(render, false, 1_000, 6_060_606),
-            render
-        );
+        assert_eq!(back_off_after_direct_render_deferral(render, None), render);
         let submit = NativeSchedulerWakeRequirement::ImmediatePresentation {
             action: SchedulerDecision::SubmitReady,
         };
         assert_eq!(
-            back_off_after_direct_render_deferral(submit, true, 1_000, 6_060_606),
+            back_off_after_direct_render_deferral(
+                submit,
+                Some(direct_render_retry_deadline(1_000, 6_060_606))
+            ),
             submit
         );
         assert_eq!(direct_deferral_backoff_ns(400_000), 1_000_000);
+        let deadline = direct_render_retry_deadline(5_000, 6_060_606);
+        let planned = back_off_after_direct_render_deferral(render, Some(deadline));
+        for _ in 0..64 {
+            assert_eq!(
+                back_off_after_direct_render_deferral(render, Some(deadline)),
+                planned
+            );
+        }
+        assert_eq!(
+            planned,
+            NativeSchedulerWakeRequirement::Deadline(NativeDeadline {
+                owner: NativeDeadlineOwner::FrameScheduler,
+                at_ns: deadline,
+            })
+        );
     }
 
     #[test]
@@ -792,9 +827,7 @@ impl NativeRuntime {
             );
             let requirement = back_off_after_direct_render_deferral(
                 requirement,
-                self.head.direct_render_deferred,
-                now_ns,
-                self.head.presentation_timing.mode().refresh_interval_ns(),
+                self.head.direct_render_retry_deadline_ns,
             );
             super::busy_loop::note_wake_requirement(requirement);
             return Ok(requirement);

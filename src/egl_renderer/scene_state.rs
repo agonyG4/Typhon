@@ -423,33 +423,13 @@ impl SceneRenderState {
 
     pub(in crate::egl_renderer) fn scene_cache_is_current(
         &self,
-        width: u32,
-        height: u32,
-        content_generation: u64,
-        output_scale_key: u32,
-        surface_signatures: &[EglSceneSurfaceSignature],
-        external_overlay_surface_ids: &[u32],
-        decoration_instances: &[DecorationRenderInstance],
-        popup_surface_ids: &[u32],
-        presentation_geometry_signature: u64,
-        framebuffer_origin: OutputFramebufferOrigin,
+        candidate: EglSceneCacheKey,
     ) -> bool {
-        self.scene_cache_key.is_some_and(|key| {
-            key.is_current_with_decorations_and_external_overlay_ids(
-                width,
-                height,
-                content_generation,
-                output_scale_key,
-                surface_signatures,
-                external_overlay_surface_ids,
-                decoration_instances,
-                popup_surface_ids,
-                presentation_geometry_signature,
-                framebuffer_origin,
-            )
-        })
+        self.scene_cache_key
+            .is_some_and(|key| key.same_command_geometry(candidate))
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "hot EGL command rebuild path passes borrowed frame state directly to avoid transient config allocation"
@@ -467,6 +447,55 @@ impl SceneRenderState {
         surface_signatures: &[EglSceneSurfaceSignature],
         external_overlay_surface_ids: &[u32],
         presentation_geometry_signature: u64,
+        presentation_opacities: &[oblivion_one::presentation_animation::PresentationGroupOpacity],
+        presentation_clips: &[oblivion_one::presentation_animation::PresentationGroupClip],
+        presentation_owner_roots_by_surface: &HashMap<u32, u32>,
+        special_workspace_dim: compositor::SpecialWorkspaceDim,
+        wallpaper_echo: Option<&compositor::WallpaperEcho>,
+        framebuffer_origin: OutputFramebufferOrigin,
+    ) {
+        let key = EglSceneCacheKey::new_with_decorations_and_external_overlay_ids(
+            width,
+            height,
+            content_generation,
+            output_scale_key,
+            surface_signatures,
+            presentation_geometry_signature,
+            external_overlay_surface_ids,
+            decoration_instances,
+            popup_surface_ids,
+            framebuffer_origin,
+        );
+        self.rebuild_scene_commands_with_key(
+            width,
+            height,
+            surfaces,
+            decoration_instances,
+            popup_surface_ids,
+            output_scale,
+            key,
+            presentation_opacities,
+            presentation_clips,
+            presentation_owner_roots_by_surface,
+            special_workspace_dim,
+            wallpaper_echo,
+            framebuffer_origin,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot EGL command rebuild path passes borrowed frame state directly to avoid transient config allocation"
+    )]
+    pub(in crate::egl_renderer) fn rebuild_scene_commands_with_key(
+        &mut self,
+        width: u32,
+        height: u32,
+        surfaces: &[RenderableSurface],
+        decoration_instances: &[DecorationRenderInstance],
+        popup_surface_ids: &[u32],
+        output_scale: f64,
+        candidate_key: EglSceneCacheKey,
         presentation_opacities: &[oblivion_one::presentation_animation::PresentationGroupOpacity],
         presentation_clips: &[oblivion_one::presentation_animation::PresentationGroupClip],
         presentation_owner_roots_by_surface: &HashMap<u32, u32>,
@@ -732,20 +761,7 @@ impl SceneRenderState {
         self.frame_stats.draw_command_surface_cache_misses = misses;
         self.frame_stats.draw_command_surface_cache_bypasses = bypasses;
         self.frame_stats.draw_command_surface_cache_suspended = suspended;
-        self.scene_cache_key = Some(
-            EglSceneCacheKey::new_with_decorations_and_external_overlay_ids(
-                width,
-                height,
-                content_generation,
-                output_scale_key,
-                surface_signatures,
-                presentation_geometry_signature,
-                external_overlay_surface_ids,
-                decoration_instances,
-                popup_surface_ids,
-                framebuffer_origin,
-            ),
-        );
+        self.scene_cache_key = Some(candidate_key);
         self.scene_command_topology_generation =
             self.scene_command_topology_generation.wrapping_add(1);
         self.refresh_capture_command_metadata();

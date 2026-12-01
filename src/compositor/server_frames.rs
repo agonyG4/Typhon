@@ -270,7 +270,7 @@ impl OwnCompositorServer {
                 prepared.direct_lineage,
                 presentation,
             );
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
     }
 
     #[doc(hidden)]
@@ -292,7 +292,7 @@ impl OwnCompositorServer {
                 batch_id,
                 FrameBatchDiscardReason::OutputDestroyed,
             );
-            let _ = self.display.flush_clients();
+            let _ = self.flush_wire_clients();
             return;
         };
         self.state.mark_frame_callbacks_rendered(batch_id);
@@ -306,7 +306,7 @@ impl OwnCompositorServer {
             .frame_id;
         self.state
             .complete_presented_frame_batch(frame_id, batch_id, presentation);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
     }
 
     pub fn finish_immediate_frame_batch(
@@ -337,7 +337,7 @@ impl OwnCompositorServer {
                     batch_id,
                     FrameBatchDiscardReason::OutputDestroyed,
                 );
-                let _ = self.display.flush_clients();
+                let _ = self.flush_wire_clients();
                 return Err(error);
             }
         };
@@ -352,7 +352,7 @@ impl OwnCompositorServer {
             .frame_id;
         self.state
             .complete_presented_frame_batch(frame_id, batch_id, presentation);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         Ok(())
     }
 
@@ -376,7 +376,7 @@ impl OwnCompositorServer {
             .frame_id;
         self.state
             .complete_presented_frame_batch(frame_id, batch_id, presentation);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         Ok(())
     }
 
@@ -414,7 +414,7 @@ impl OwnCompositorServer {
     #[doc(hidden)]
     pub fn mark_frame_callbacks_rendered(&mut self, batch_id: CompositorFrameBatchId) {
         self.state.mark_frame_callbacks_rendered(batch_id);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
     }
 
     /// Admit callbacks after a rendered frame has acquired its bounded output READY slot.
@@ -443,7 +443,7 @@ impl OwnCompositorServer {
             None,
             None,
         );
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
     }
 
     #[doc(hidden)]
@@ -476,13 +476,13 @@ impl OwnCompositorServer {
             None,
             None,
         );
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
     }
 
     #[doc(hidden)]
     pub fn complete_no_visual_change_frame_batch(&mut self, batch_id: CompositorFrameBatchId) {
         self.state.complete_no_visual_change_frame_batch(batch_id);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
     }
 
     pub fn settle_no_visual_change_work(
@@ -494,7 +494,7 @@ impl OwnCompositorServer {
             .state
             .settle_no_visual_change_work(surface_damage, owns_frame_batch);
         if completed {
-            let _ = self.display.flush_clients();
+            let _ = self.flush_wire_clients();
         }
         completed
     }
@@ -558,7 +558,7 @@ impl OwnCompositorServer {
     ) {
         self.state
             .complete_presentation_feedback_batch(batch_id, presentation);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
     }
 
     #[doc(hidden)]
@@ -589,7 +589,7 @@ impl OwnCompositorServer {
     ) -> super::ExplicitReleaseSignalRetryResult {
         let result = self.state.service_explicit_release_signal_retries();
         if result.completed > 0 {
-            let _ = self.display.flush_clients();
+            let _ = self.flush_wire_clients();
         }
         result
     }
@@ -654,7 +654,7 @@ impl OwnCompositorServer {
     ) -> usize {
         let completed = self.state.complete_dmabuf_gpu_release_lease(lease_id);
         if completed > 0 {
-            let _ = self.display.flush_clients();
+            let _ = self.flush_wire_clients();
         }
         completed
     }

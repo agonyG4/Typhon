@@ -520,6 +520,77 @@ fn prepare_physical_presentation_for_reservation(
     }
 }
 
+/// Observe an already-signaled pending primary fence without waiting for
+/// a distinct reactor wake. Both the KMS acknowledgement and the original
+/// fence-readiness path use exactly the same accounting.
+pub(in crate::native_output::runtime) fn observe_pending_render_fence(
+    explicit: &mut AtomicEglGbmScanout,
+    frame_pacing: &mut crate::native_output::pacing::NativeFramePacing,
+    render_journal: &mut AdaptiveRenderJournal,
+    adaptive_buffering: &mut oblivion_one::native::adaptive_buffering::AdaptiveBufferingController,
+    pending_proven_deadline_miss: &mut Option<(u64, ProvenDeadlineMiss)>,
+    apply_guard_ns: u64,
+    perf: crate::native_output::perf::NativePerfLogger,
+) -> io::Result<bool> {
+    let Some(timing) =
+        explicit.sample_pending_timing(MonotonicTimestampNs::new(monotonic_now_ns()?))?
+    else {
+        return Ok(false);
+    };
+    frame_pacing.note_fence_timestamp_quality(timing.quality);
+    render_journal.record_render_sample(
+        timing
+            .signaled_at
+            .get()
+            .saturating_sub(timing.composite_started_at.get()),
+        timing.signaled_at,
+    );
+    let observed_miss = classify_pending_fence_deadline_miss(
+        timing.reservation,
+        timing.presentation_timing,
+        timing.quality,
+        timing.signaled_at,
+        render_journal,
+        apply_guard_ns,
+    )?;
+    if let Some(miss) = observed_miss {
+        pending_proven_deadline_miss.get_or_insert((timing.frame_id, miss));
+        let desired_credit_before = adaptive_buffering.desired_credit();
+        let buffering_mode_before = adaptive_buffering.mode();
+        adaptive_buffering.observe_o1_outcome(Some(miss));
+        if desired_credit_before == 1 && adaptive_buffering.desired_credit() == 2 {
+            frame_pacing.note_o1_credit2_grant();
+        }
+        frame_pacing.note_adaptive_transition(
+            buffering_mode_before,
+            adaptive_buffering.mode(),
+            Some(miss),
+        );
+    }
+    perf.log("native.render_fence", || {
+        let mut fields = vec![
+            NativePerfField::u64("frame_id", timing.frame_id),
+            NativePerfField::u64("signal_ns", timing.signaled_at.get()),
+            NativePerfField::u64(
+                "render_fence_signal_latency_ns",
+                timing
+                    .signaled_at
+                    .get()
+                    .saturating_sub(timing.composite_started_at.get()),
+            ),
+            NativePerfField::str("quality", format!("{:?}", timing.quality)),
+        ];
+        if let Some(target) = timing.reservation.fixed_target() {
+            fields.push(NativePerfField::u64(
+                "target_ns",
+                target.presentation_time.get(),
+            ));
+        }
+        fields
+    });
+    Ok(true)
+}
+
 fn classify_pending_fence_deadline_miss(
     reservation: crate::native_output::presentation::transaction::FramePresentationReservation,
     presentation_timing: crate::native_output::presentation::kms_timing::KmsPresentationTiming,
@@ -2277,7 +2348,7 @@ impl NativeRuntime {
                     &self.head.atomic_commit_arbiter
                 ),
                 self.head.scanout.render_target_available(),
-                self.head.direct_render_deferred,
+                self.head.direct_render_retry_deadline_ns.is_some(),
                 super::busy_loop::last_cycle_trace(),
             );
         }
@@ -2504,61 +2575,16 @@ impl NativeRuntime {
                 } else if let Some(token) = output_render_fence_token.take() {
                     event_loop.unregister(token)?;
                 }
-                if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout
-                    && let Some(timing) = explicit
-                        .sample_pending_timing(MonotonicTimestampNs::new(monotonic_now_ns()?))?
-                {
-                    frame_pacing.note_fence_timestamp_quality(timing.quality);
-                    render_journal.record_render_sample(
-                        timing
-                            .signaled_at
-                            .get()
-                            .saturating_sub(timing.composite_started_at.get()),
-                        timing.signaled_at,
-                    );
-                    let observed_miss = classify_pending_fence_deadline_miss(
-                        timing.reservation,
-                        timing.presentation_timing,
-                        timing.quality,
-                        timing.signaled_at,
+                if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout {
+                    observe_pending_render_fence(
+                        explicit,
+                        frame_pacing,
                         render_journal,
+                        adaptive_buffering,
+                        pending_proven_deadline_miss,
                         presentation_timing.apply_guard_ns(),
+                        perf,
                     )?;
-                    if let Some(miss) = observed_miss {
-                        pending_proven_deadline_miss.get_or_insert((timing.frame_id, miss));
-                        let desired_credit_before = adaptive_buffering.desired_credit();
-                        let buffering_mode_before = adaptive_buffering.mode();
-                        adaptive_buffering.observe_o1_outcome(Some(miss));
-                        if desired_credit_before == 1 && adaptive_buffering.desired_credit() == 2 {
-                            frame_pacing.note_o1_credit2_grant();
-                        }
-                        frame_pacing.note_adaptive_transition(
-                            buffering_mode_before,
-                            adaptive_buffering.mode(),
-                            Some(miss),
-                        );
-                    }
-                    perf.log("native.render_fence", || {
-                        let mut fields = vec![
-                            NativePerfField::u64("frame_id", timing.frame_id),
-                            NativePerfField::u64("signal_ns", timing.signaled_at.get()),
-                            NativePerfField::u64(
-                                "render_fence_signal_latency_ns",
-                                timing
-                                    .signaled_at
-                                    .get()
-                                    .saturating_sub(timing.composite_started_at.get()),
-                            ),
-                            NativePerfField::str("quality", format!("{:?}", timing.quality)),
-                        ];
-                        if let Some(target) = timing.reservation.fixed_target() {
-                            fields.push(NativePerfField::u64(
-                                "target_ns",
-                                target.presentation_time.get(),
-                            ));
-                        }
-                        fields
-                    });
                 }
             }
         }

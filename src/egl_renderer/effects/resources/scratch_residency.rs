@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
 pub(super) const SCRATCH_WARM_DELAY: Duration = Duration::from_secs(2);
+const SCRATCH_RECURRING_GRACE: Duration = Duration::from_millis(250);
+const SCRATCH_MISS_TRIM_INTERVAL: Duration = Duration::from_millis(16);
 pub(super) const SCRATCH_COLD_IDLE_DELAY: Duration = Duration::from_secs(10);
 pub(super) const SCRATCH_MAINTENANCE_CONTINUATION_DELAY: Duration = Duration::from_millis(5);
 pub(super) const MAX_SCRATCH_RETIREMENTS_PER_BATCH: usize = 16;
@@ -22,6 +24,8 @@ pub(super) struct ScratchEpochUpdate {
 pub(super) struct ScratchResidencyState {
     pub epoch: u64,
     frame_activity_recorded: bool,
+    pub last_activity_at: Option<Instant>,
+    last_warm_trim_at: Option<Instant>,
     warm_dirty: bool,
     warm_deadline: Option<Instant>,
     cold_deadline: Option<Instant>,
@@ -68,6 +72,37 @@ impl ScratchResidencyState {
             .is_some_and(|(start, end)| texture_epoch >= start && texture_epoch <= end)
     }
 
+    /// Cross-frame recurrence earns bounded epoch or elapsed-time grace.
+    /// A high refresh rate must not collapse the useful retention window.
+    /// The byte allowance, hard pressure and cold cleanup remain authoritative.
+    pub fn protects_recurring(&self, texture: &super::PooledEffectTexture, now: Instant) -> bool {
+        texture.scratch_reused_across_frames
+            && texture.scratch_epoch != 0
+            && self
+                .epoch
+                .checked_sub(texture.scratch_epoch)
+                .is_some_and(|age| {
+                    age < 8
+                        || texture
+                            .last_scratch_use
+                            .and_then(|used| now.checked_duration_since(used))
+                            .is_some_and(|age| age < SCRATCH_RECURRING_GRACE)
+                })
+    }
+
+    pub fn miss_trim_deadline(&self, now: Instant, urgent: bool) -> Instant {
+        if urgent {
+            now
+        } else {
+            self.last_warm_trim_at
+                .map_or(now, |last| now.max(last + SCRATCH_MISS_TRIM_INTERVAL))
+        }
+    }
+
+    pub fn warm_trim_armed_by(&self, deadline: Instant) -> bool {
+        self.warm_deadline.is_some_and(|armed| armed <= deadline)
+    }
+
     pub fn record_scratch_activity(&mut self, now: Instant) -> ScratchEpochUpdate {
         if self.frame_activity_recorded {
             return ScratchEpochUpdate {
@@ -83,6 +118,7 @@ impl ScratchResidencyState {
             self.epoch + 1
         };
         self.frame_activity_recorded = true;
+        self.last_activity_at = Some(now);
         if !self.warm_dirty {
             self.warm_dirty = true;
             self.warm_deadline = Some(now + SCRATCH_WARM_DELAY);
@@ -141,6 +177,7 @@ impl ScratchResidencyState {
         let textures = u64::try_from(retired_count).unwrap_or(u64::MAX);
         match kind {
             ScratchTrimKind::Warm => {
+                self.last_warm_trim_at = Some(now);
                 self.warm_reclaim_events = self.warm_reclaim_events.saturating_add(1);
                 self.warm_reclaimed_textures =
                     self.warm_reclaimed_textures.saturating_add(textures);
@@ -225,6 +262,110 @@ mod tests {
         let returned = texture.clone();
         return_at(pool, texture, now);
         returned
+    }
+
+    #[test]
+    fn recurring_scratch_survives_short_gap_but_not_cold_trim() {
+        let base = Instant::now();
+        let mut pool = pool();
+        let first = allocate_and_return_scratch(&mut pool, 64, 64, base);
+        let again = allocate_and_return_scratch(&mut pool, 64, 64, base + Duration::from_millis(1));
+        assert_eq!(again.id, first.id);
+        assert!(again.scratch_reused_across_frames);
+        for n in 0..3 {
+            allocate_and_return_scratch(
+                &mut pool,
+                100 + n,
+                100,
+                base + Duration::from_millis(2 + n as u64),
+            );
+        }
+        pool.reclaim_scratch_batch(ScratchTrimKind::Warm, base + Duration::from_secs(2));
+        assert!(pool.contains_texture(first.id));
+        let next = allocate_and_return_scratch(&mut pool, 64, 64, base + Duration::from_secs(3));
+        assert_eq!(next.id, first.id);
+        pool.reclaim_scratch_batch(ScratchTrimKind::Cold, base + Duration::from_secs(13));
+        assert!(!pool.contains_texture(first.id));
+    }
+
+    #[test]
+    fn adaptive_residency_obeys_byte_allowance_and_expires() {
+        let base = Instant::now();
+        let mut pool = EffectResourcePool::with_budget(1024).unwrap();
+        let a = allocate_and_return_scratch(&mut pool, 5, 5, base);
+        allocate_and_return_scratch(&mut pool, 5, 5, base + Duration::from_millis(1));
+        let b = allocate_and_return_scratch(&mut pool, 6, 5, base + Duration::from_millis(2));
+        allocate_and_return_scratch(&mut pool, 6, 5, base + Duration::from_millis(3));
+        for n in 0..2 {
+            allocate_and_return_scratch(
+                &mut pool,
+                3 + n,
+                2,
+                base + Duration::from_millis(4 + n as u64),
+            );
+        }
+        pool.reclaim_scratch_batch(ScratchTrimKind::Warm, base + Duration::from_secs(2));
+        assert!(pool.contains_texture(a.id) ^ pool.contains_texture(b.id));
+        let survivor = if pool.contains_texture(a.id) {
+            a.id
+        } else {
+            b.id
+        };
+        for n in 0..8 {
+            allocate_and_return_scratch(
+                &mut pool,
+                2,
+                2,
+                base + Duration::from_secs(3) + Duration::from_millis(n),
+            );
+        }
+        pool.reclaim_scratch_batch(ScratchTrimKind::Warm, base + Duration::from_secs(5));
+        assert!(!pool.contains_texture(survivor));
+    }
+
+    #[test]
+    fn high_refresh_recurrence_survives_epoch_gap_within_time_grace() {
+        let base = Instant::now();
+        let mut pool = pool();
+        let first = allocate_and_return_scratch(&mut pool, 64, 64, base);
+        allocate_and_return_scratch(&mut pool, 64, 64, base + Duration::from_millis(6));
+        for n in 0..16 {
+            allocate_and_return_scratch(
+                &mut pool,
+                100 + n,
+                100,
+                base + Duration::from_millis(12 + n as u64 * 6),
+            );
+        }
+        pool.reclaim_scratch_batch(ScratchTrimKind::Warm, base + Duration::from_millis(150));
+        assert!(pool.contains_texture(first.id));
+        let hit = allocate_and_return_scratch(&mut pool, 64, 64, base + Duration::from_millis(180));
+        assert_eq!(first.id, hit.id);
+        for n in 0..9 {
+            allocate_and_return_scratch(
+                &mut pool,
+                150 + n,
+                100,
+                base + Duration::from_millis(190 + n as u64 * 6),
+            );
+        }
+        pool.reclaim_scratch_batch(ScratchTrimKind::Warm, base + Duration::from_millis(500));
+        assert!(!pool.contains_texture(first.id));
+    }
+
+    #[test]
+    fn miss_trim_coalesces_but_pressure_bypasses_interval() {
+        let base = Instant::now();
+        let mut state = ScratchResidencyState::default();
+        state.record_scratch_activity(base);
+        state.arm_warm_trim_now(base);
+        state.finish_batch(ScratchTrimKind::Warm, 1, 4, false, false, base);
+        let now = base + Duration::from_millis(2);
+        assert_eq!(
+            state.miss_trim_deadline(now, false),
+            base + Duration::from_millis(16)
+        );
+        assert_eq!(state.miss_trim_deadline(now, true), now);
     }
 
     #[test]

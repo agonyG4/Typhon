@@ -91,6 +91,8 @@ pub struct AtomicFlipRequest {
 #[derive(Debug)]
 pub struct AtomicFlipSubmission {
     pub out_fence: Option<OwnedFd>,
+    #[doc(hidden)]
+    pub omitted_properties: u8,
 }
 
 impl AtomicDiscoveryRequest {
@@ -825,7 +827,10 @@ impl DrmAtomicBackend {
             )
         })?;
         BlobId::new(blob.blob_id).ok_or_else(|| {
-            AtomicKmsError::new(AtomicKmsErrorKind::BlobCreation, "DRM returned CTM blob ID zero")
+            AtomicKmsError::new(
+                AtomicKmsErrorKind::BlobCreation,
+                "DRM returned CTM blob ID zero",
+            )
         })
     }
 

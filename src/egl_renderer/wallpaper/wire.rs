@@ -132,6 +132,22 @@ impl Wire {
         self.tx.push_back(Send { bytes, offset: 0 });
         Ok(())
     }
+    /// Shared pre-encoded PCM. Patch the per-subscriber revision directly
+    /// in the queued wire message; no sample decoding or serialization here.
+    pub(super) fn queue_audio(
+        &mut self,
+        opcode: u16,
+        body: &[u8],
+        revision: u64,
+    ) -> io::Result<()> {
+        if body.len() < 8 {
+            return Err(invalid("invalid audio body"));
+        }
+        self.queue(opcode, body)?;
+        self.tx.back_mut().unwrap().bytes[HEADER..HEADER + 8]
+            .copy_from_slice(&revision.to_le_bytes());
+        Ok(())
+    }
     /// Replace only a wholly unsent tail message; preserve framing and control order.
     pub(super) fn queue_latest(&mut self, opcode: u16, body: &[u8]) -> io::Result<()> {
         if let Some(last) = self.tx.back_mut()

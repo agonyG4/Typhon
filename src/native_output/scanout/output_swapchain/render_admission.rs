@@ -45,6 +45,7 @@ impl AtomicOutputSwapchain {
             last_presented_primary_claim: None,
             last_presented_primary_anchor: None,
             last_completed_primary_anchor: None,
+            invariant_proof: Default::default(),
         })
     }
 

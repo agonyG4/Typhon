@@ -36,6 +36,53 @@ fn start_drag_serial_metadata_matches(metadata: PopupGrabSerialMetadata<'_>) -> 
         && metadata.input_focus_generation == metadata.focus_generation
 }
 use crate::xwayland::trace::{self, TraceFields};
+
+/// Most frame samples are small; spill to the existing hash set at 16
+/// distinct IDs. Record IDs even if no damage journal exists, preserving
+/// exact-commit precedence and first occurrence ordering.
+#[derive(Default)]
+struct SampledSurfaceIds {
+    inline: smallvec::SmallVec<[u32; 16]>,
+    large: Option<HashSet<u32>>,
+}
+
+impl SampledSurfaceIds {
+    fn insert(&mut self, id: u32) -> bool {
+        if let Some(large) = &mut self.large {
+            return large.insert(id);
+        }
+        if self.inline.contains(&id) {
+            return false;
+        }
+        if self.inline.len() < 16 {
+            self.inline.push(id);
+            return true;
+        }
+        let mut large = HashSet::default();
+        large.extend(self.inline.iter().copied());
+        let inserted = large.insert(id);
+        self.large = Some(large);
+        inserted
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sampled_surface_ids_preserve_dedup_across_spill() {
+    let mut ids = SampledSurfaceIds::default();
+    for id in 0..16 {
+        assert!(ids.insert(id));
+        assert!(!ids.insert(id));
+    }
+    assert!(ids.large.is_none());
+    assert!(ids.insert(16));
+    assert!(ids.large.is_some());
+    for id in 0..17 {
+        assert!(!ids.insert(id));
+    }
+    assert!(ids.insert(17));
+}
+
 impl CompositorState {
     pub(in crate::compositor) fn renderable_surface_index(&self, surface_id: u32) -> Option<usize> {
         let mut metrics = self.locality_metrics.get();
@@ -66,7 +113,9 @@ impl CompositorState {
         &self,
         surface_ids: impl IntoIterator<Item = u32>,
     ) -> Vec<SurfaceResourceSyncState> {
-        let mut surface_ids = surface_ids.into_iter().collect::<Vec<_>>();
+        let mut surface_ids = surface_ids
+            .into_iter()
+            .collect::<smallvec::SmallVec<[u32; 16]>>();
         surface_ids.sort_unstable();
         surface_ids.dedup();
         surface_ids
@@ -96,24 +145,18 @@ impl CompositorState {
                     }
                     _ => None,
                 };
-                let surface_size = self
-                    .renderable_surface_indices
-                    .get(&surface_id)
-                    .and_then(|index| self.renderable_surfaces.get(*index))
-                    .map(RenderableSurface::buffer_size)
-                    .or_else(|| {
-                        self.client_cursor_surfaces
-                            .get(&surface_id)
-                            .map(RenderableSurface::buffer_size)
-                    });
                 let complete_since = complete_since.filter(|complete_since| {
                     journal.is_none_or(|journal| {
-                        surface_size.is_none_or(|size| {
-                            !matches!(
-                                journal.damage_since(*complete_since, size.width, size.height),
-                                DamageSince::HistoryLost
-                            )
-                        })
+                        // Only a lost history needs the legacy unknown-size fallback.
+                        // Preserve that fallback without inspecting buffer metadata on
+                        // the usual valid-history path.
+                        journal.has_history_since(*complete_since)
+                            || (self
+                                .renderable_surface_indices
+                                .get(&surface_id)
+                                .and_then(|index| self.renderable_surfaces.get(*index))
+                                .is_none()
+                                && !self.client_cursor_surfaces.contains_key(&surface_id))
                     })
                 });
                 SurfaceResourceSyncState {
@@ -636,7 +679,7 @@ impl CompositorState {
         &self,
         surface_ids: impl IntoIterator<Item = u32>,
     ) -> SurfaceDamagePresentation {
-        let mut sampled = HashSet::default();
+        let mut sampled = SampledSurfaceIds::default();
         let mut sampled_commits = Vec::new();
         for surface_id in surface_ids {
             self.append_surface_damage_sample(surface_id, None, &mut sampled, &mut sampled_commits);
@@ -649,7 +692,7 @@ impl CompositorState {
         surface_ids: impl IntoIterator<Item = u32>,
         exact_surface_commit: Option<(u32, SurfaceCommitSequence)>,
     ) -> SurfaceDamagePresentation {
-        let mut sampled = HashSet::default();
+        let mut sampled = SampledSurfaceIds::default();
         let mut sampled_commits = Vec::new();
         // An exact commit is a frozen render-time identity. Give it precedence
         // over the current journal entry if a caller includes the same surface
@@ -672,7 +715,7 @@ impl CompositorState {
         &self,
         surface_id: u32,
         commit_sequence: Option<SurfaceCommitSequence>,
-        sampled: &mut HashSet<u32>,
+        sampled: &mut SampledSurfaceIds,
         sampled_commits: &mut Vec<SurfaceDamageSample>,
     ) {
         if !sampled.insert(surface_id) {

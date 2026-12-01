@@ -40,7 +40,9 @@ use super::presentation_transactions::{
 };
 use super::presentation_worker::*;
 use super::*;
-use crate::native_output::kms_worker::{KmsCommitWorkerTransport, KmsTestOnlyPolicy};
+use crate::native_output::kms_worker::{
+    KmsCommitTestPolicy, KmsCommitWorkerTransport, KmsTestOnlyPolicy,
+};
 use crate::native_output::presentation::trace::{
     DirectAdmissionTrace, PresentationTargetRejection,
 };
@@ -342,7 +344,7 @@ impl NativeRuntime {
                     last_software_cursor_damage,
                     last_client_cursor_path,
                     render_demand_coalesced_count,
-                    direct_render_deferred,
+                    direct_render_retry_deadline_ns,
                     frame_index,
                     mismatched_pageflip_events: _,
                     stale_pageflip_events: _,
@@ -1193,7 +1195,7 @@ impl NativeRuntime {
                 frame_pacing.note_o1_credit2_refill_suppressed_while_draining();
             }
         }
-        *direct_render_deferred = false;
+        *direct_render_retry_deadline_ns = None;
         let mut scheduler_decision = if explicit_output {
             let decision = frame_scheduler.decision_with_pipeline_diagnostics(
                 ExplicitAtomicSchedulerContext {
@@ -1467,7 +1469,10 @@ impl NativeRuntime {
         if presentation_path == NativePresentationPath::IdleDirect
             && scheduler_decision != decision_before_direct_suppression
         {
-            *direct_render_deferred = true;
+            *direct_render_retry_deadline_ns = Some(super::metrics::direct_render_retry_deadline(
+                monotonic_now_ns()?,
+                presentation_timing.mode().refresh_interval_ns(),
+            ));
         }
         if let Some((direct_phase, suppressed_decision)) =
             suppress_composited_render_while_direct_pending(
@@ -2205,7 +2210,7 @@ impl NativeRuntime {
                             direct_suppressed = note_same_buffer_suppressed(perf);
                             #[rustfmt::skip] reset_after_same_buffer(server, presentation_deadline, scheduled_presentation_target);
                         }
-                        #[rustfmt::skip] DirectScanoutAttempt::TimingDeferred => { super::commit_timing::defer_after_timing(presentation_deadline, scheduled_presentation_target, queued_redraw_requested); *direct_render_deferred = true; { super::busy_loop::note_cycle_exit(line!()); return Ok(()); } }
+                        #[rustfmt::skip] DirectScanoutAttempt::TimingDeferred => { super::commit_timing::defer_after_timing(presentation_deadline, scheduled_presentation_target, queued_redraw_requested); *direct_render_retry_deadline_ns = Some(super::metrics::direct_render_retry_deadline(monotonic_now_ns()?, presentation_timing.mode().refresh_interval_ns())); { super::busy_loop::note_cycle_exit(line!()); return Ok(()); } }
                         DirectScanoutAttempt::WorkerQueued {
                             transaction_id,
                             token,
@@ -2213,14 +2218,22 @@ impl NativeRuntime {
                             cursor_revision,
                             lease,
                             admission,
-                            mut test_only,
+                            test_only,
                             presentation_timing: direct_presentation_timing,
                         } => {
-                            if atomic_cursor.as_ref().is_some_and(|cursor| {
-                                cursor.scheduled_test_policy() == KmsCursorTestPolicy::Required
-                            }) {
-                                test_only = KmsTestOnlyPolicy::Required;
-                            }
+                            // Keep primary and cursor validation independent.
+                            // A late sidecar can replace the cursor requirement,
+                            // but must never erase a primary requirement.
+                            let test_policy = KmsCommitTestPolicy {
+                                primary: test_only,
+                                cursor: if atomic_cursor.as_ref().is_some_and(|cursor| {
+                                    cursor.scheduled_test_policy() == KmsCursorTestPolicy::Required
+                                }) {
+                                    KmsTestOnlyPolicy::Required
+                                } else {
+                                    KmsTestOnlyPolicy::Skip
+                                },
+                            };
                             #[rustfmt::skip] let validation_base = require_validation_base!(validation_base_context, queued_redraw_requested);
                             let direct_result = finish_direct_worker_queued(
                                 kms_commit_worker
@@ -2261,7 +2274,7 @@ impl NativeRuntime {
                                 direct_presentation_timing,
                                 *lease,
                                 admission,
-                                test_only,
+                                test_policy,
                             )?;
                             match direct_result {
                                 DirectWorkerQueueResult::Queued => {
@@ -2414,7 +2427,6 @@ impl NativeRuntime {
                 if primary_admission == CompositedPrimaryAdmission::NoPrimaryWork {
                     super::resource_efficiency::note_scene_resolve_without_primary_work();
                     let surface_damage = scene_changed.then(|| {
-                        let sampled_surface_ids = resolved_scene.surface_ids().collect::<Vec<_>>();
                         let exact_cursor_commit = cursor_render_mode
                             .is_software()
                             .then(|| server.client_cursor_render_state())
@@ -2427,7 +2439,7 @@ impl NativeRuntime {
                             });
                         let surface_damage = server
                             .capture_surface_damage_presentation_for_surface_ids_and_commit(
-                                sampled_surface_ids,
+                                resolved_scene.surface_ids(),
                                 exact_cursor_commit,
                             );
                         if let Some((surface_id, _)) = exact_cursor_commit
@@ -3239,7 +3251,7 @@ impl NativeRuntime {
                             .then(NativeProcessCpuSample::read_current)
                             .flatten();
                         let resolved_scene = resolved_scene.into_owned();
-                        let sampled_surface_ids = resolved_scene.surface_ids().collect::<Vec<_>>();
+
                         let _captured_scene_signature = resolved_scene.scene_identity_signature();
                         let exact_cursor_commit = cursor_render_mode
                             .is_software()
@@ -3253,7 +3265,7 @@ impl NativeRuntime {
                             });
                         let surface_damage = server
                             .capture_surface_damage_presentation_for_surface_ids_and_commit(
-                                sampled_surface_ids.clone(),
+                                resolved_scene.surface_ids(),
                                 exact_cursor_commit,
                             );
                         if let Some((surface_id, _)) = exact_cursor_commit

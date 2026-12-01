@@ -5,23 +5,66 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// runtime's metrics; read into every snapshot.
 static SCENE_RESOLVES: AtomicU64 = AtomicU64::new(0);
 static SCENE_RESOLVES_WITHOUT_PRIMARY_WORK: AtomicU64 = AtomicU64::new(0);
+static INLINE_RENDER_FENCE_SAMPLES: AtomicU64 = AtomicU64::new(0);
 
-static WAKE_REASON_CYCLES: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
-static IDLE_WAKE_REASON_CYCLES: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+pub(super) fn note_inline_render_fence_sample() {
+    INLINE_RENDER_FENCE_SAMPLES.fetch_add(1, Ordering::Relaxed);
+}
 
-pub(super) fn note_wake_reasons(bits: u32, no_output_work: bool) {
-    for (index, counter) in WAKE_REASON_CYCLES.iter().enumerate() {
-        if bits & (1 << index) != 0 {
-            counter.fetch_add(1, Ordering::Relaxed);
-            if no_output_work {
-                IDLE_WAKE_REASON_CYCLES[index].fetch_add(1, Ordering::Relaxed);
-            }
+const WAKE_REASON_COUNT: usize = 26;
+static WAKE_REASON_CYCLES: [AtomicU64; WAKE_REASON_COUNT] =
+    [const { AtomicU64::new(0) }; WAKE_REASON_COUNT];
+static IDLE_WAKE_REASON_CYCLES: [AtomicU64; WAKE_REASON_COUNT] =
+    [const { AtomicU64::new(0) }; WAKE_REASON_COUNT];
+
+fn record_wake_bits(
+    mut bits: u32,
+    no_output_work: bool,
+    all: &[AtomicU64; WAKE_REASON_COUNT],
+    idle: &[AtomicU64; WAKE_REASON_COUNT],
+) {
+    bits &= (1u32 << WAKE_REASON_COUNT) - 1;
+    while bits != 0 {
+        let index = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        all[index].fetch_add(1, Ordering::Relaxed);
+        if no_output_work {
+            idle[index].fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-fn load_counters(counters: &[AtomicU64; 24]) -> [u64; 24] {
-    std::array::from_fn(|index| counters[index].load(Ordering::Relaxed))
+pub(super) fn note_wake_reasons(bits: u32, no_output_work: bool) {
+    record_wake_bits(
+        bits,
+        no_output_work,
+        &WAKE_REASON_CYCLES,
+        &IDLE_WAKE_REASON_CYCLES,
+    );
+}
+
+fn load_counters<const N: usize>(
+    counters: &[AtomicU64; WAKE_REASON_COUNT],
+    offset: usize,
+) -> [u64; N] {
+    std::array::from_fn(|index| counters[offset + index].load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_wake_counters_cover_wallpaper_and_ignore_unknown_bits() {
+    let all = [const { AtomicU64::new(0) }; WAKE_REASON_COUNT];
+    let idle = [const { AtomicU64::new(0) }; WAKE_REASON_COUNT];
+    record_wake_bits(
+        (1 << 0) | (1 << 24) | (1 << 25) | (1 << 31),
+        true,
+        &all,
+        &idle,
+    );
+    record_wake_bits(1 << 25, false, &all, &idle);
+    assert_eq!(load_counters::<2>(&all, 24), [1, 2]);
+    assert_eq!(load_counters::<2>(&idle, 24), [1, 1]);
+    assert_eq!(load_counters::<24>(&all, 0).iter().sum::<u64>(), 1);
 }
 
 pub(super) fn note_scene_resolve() {
@@ -90,6 +133,12 @@ impl ResourceEfficiencyMetrics {
             wayland_dispatched_requests: 0,
             wayland_client_dispatch_attempts: 0,
             wayland_client_dispatch_productive: 0,
+            wayland_backend_dispatch_calls: 0,
+            wayland_backend_flush_calls: 0,
+            wayland_input_flush_coalesced: 0,
+            timer_settime_calls: 0,
+            timer_unchanged_skips: 0,
+            inline_render_fence_samples: INLINE_RENDER_FENCE_SAMPLES.load(Ordering::Relaxed),
             server_tick_calls: self.server_tick_calls,
             client_flushes: self.client_flushes,
             hit_test_locality: self.hit_test_locality,
@@ -110,8 +159,10 @@ impl ResourceEfficiencyMetrics {
             scene_resolves: SCENE_RESOLVES.load(Ordering::Relaxed),
             scene_resolves_without_primary_work: SCENE_RESOLVES_WITHOUT_PRIMARY_WORK
                 .load(Ordering::Relaxed),
-            wake_reason_cycles: load_counters(&WAKE_REASON_CYCLES),
-            idle_wake_reason_cycles: load_counters(&IDLE_WAKE_REASON_CYCLES),
+            wake_reason_cycles: load_counters(&WAKE_REASON_CYCLES, 0),
+            idle_wake_reason_cycles: load_counters(&IDLE_WAKE_REASON_CYCLES, 0),
+            wallpaper_wake_reason_cycles: load_counters(&WAKE_REASON_CYCLES, 24),
+            idle_wallpaper_wake_reason_cycles: load_counters(&IDLE_WAKE_REASON_CYCLES, 24),
         }
     }
 
@@ -434,6 +485,8 @@ mod tests {
                 scene_resolves_without_primary_work: snapshot.scene_resolves_without_primary_work,
                 wake_reason_cycles: snapshot.wake_reason_cycles,
                 idle_wake_reason_cycles: snapshot.idle_wake_reason_cycles,
+                wallpaper_wake_reason_cycles: snapshot.wallpaper_wake_reason_cycles,
+                idle_wallpaper_wake_reason_cycles: snapshot.idle_wallpaper_wake_reason_cycles,
                 native_cycles: 1,
                 input_ready: 1,
                 raw_input_events: 1,
@@ -453,6 +506,12 @@ mod tests {
                 wayland_dispatched_requests: 0,
                 wayland_client_dispatch_attempts: 0,
                 wayland_client_dispatch_productive: 0,
+                wayland_backend_dispatch_calls: 0,
+                wayland_backend_flush_calls: 0,
+                wayland_input_flush_coalesced: 0,
+                timer_settime_calls: 0,
+                timer_unchanged_skips: 0,
+                inline_render_fence_samples: snapshot.inline_render_fence_samples,
                 server_tick_calls: 1,
                 client_flushes: 1,
                 hit_test_locality: 1,

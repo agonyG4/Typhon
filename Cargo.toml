@@ -24,6 +24,7 @@ drm-ffi = "0.9.1"
 drm-sys = "0.8.1"
 evdev = { version = "=0.13.2", default-features = false }
 futures-lite = "2.6.1"
+async-io = "2.6.0"
 glow = "0.17.0"
 gbm = "0.18.0"
 input = { version = "0.10.0", features = ["libinput_1_30"] }

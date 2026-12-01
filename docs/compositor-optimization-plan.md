@@ -218,3 +218,96 @@ in the order the Phase 0 profile ranks them.
 3. 1.2 equality ratio. Build the patcher only if the ratio is high.
 4. 1.3 and 1.5 by profile share.
 5. 2.1 with its own client matrix.
+
+
+## Atomic KMS commit consolidation (2026-11-30)
+
+Baseline: 13,939 real worker submissions, 3,755 TEST_ONLY operations,
+zero rejections; cumulative mean ioctl 91 us and queue residency 45 us.
+These are live-session counters, not a controlled workload.
+
+Stage 1 retains the existing one-primary queue, exact reservation/validation
+base barriers, and cursor-sidecar freeze. Direct primary and cursor
+TEST_ONLY requirements are independent: replacing a cursor must not keep
+a stale cursor test in the primary requirement or erase a real primary
+requirement. Sidecar claiming also rejects async commits, mismatched output
+identity, or mismatched reservation. The executor regression checks that
+a qualified replacement produces exactly one real submission and no test.
+
+Stage 2 keeps request semantics unchanged but replaces the ordered
+BTreeMap of property assignments with sorted inline storage (32 entries).
+The ioctl serialization uses inline arrays (8 objects, 32 properties);
+larger requests spill to the heap. Public Vec serialization and malformed
+array validation remain supported. No property, explicit fence, pageflip
+event, or state transition is eliminated by this optimization.
+
+Synthetic optimized preparation/serialization benchmark on the native CPU:
+4 properties 230.1 -> 78.9 ns (5 -> 0 allocations/reallocations),
+17 properties 1108.7 -> 407.0 ns (13 -> 0),
+31 properties 2038.7 -> 810.3 ns (17 -> 0),
+48 properties 3480.3 -> 1722.4 ns (22 -> 3).
+Median of seven interleaved rounds; modeled object/property fixtures and
+counting allocator, no DRM ioctl, not an end-to-end speedup.
+Artifacts: /mnt/Aether/Desktop/GitHub/Typhon-target/kms-request-micro.log.
+The development build/check and test output use the existing Aether target.
+
+Next: qualify redundant property writes against a confirmed physical state,
+including all modeset/session recovery and independent CTM writers, or
+retain the full assignments. Never skip TEST_ONLY solely because a similar
+cursor/primary was accepted; preserve mode-specific and geometry-specific
+validation. Then measure safe coalescence/reordering opportunities with
+controlled cursor+primary workloads. No cross-CRTC or primary-frame
+reordering is introduced yet.
+
+
+Stage 3: experimental primary property deltas, enabled only by
+TYPHON_KMS_PROPERTY_DELTAS=1 at KMS worker startup. Exact matching
+pageflip acknowledgement publishes the preceding mode/content proof.
+The proof is scoped to output identity, generation and CRTC; rebase to
+another lifetime or any failed real submit clears it. The full request
+is constructed and validated before removing unchanged VRR_ENABLED and
+Content Type. No pruning for async transitions, required TEST_ONLY,
+cursor-only, synchronous transport, fences, CTM or plane assignments.
+Prior stage regressions: 121 library KMS and 170 worker tests passed.
+Stage 3 still requires its own regression and native A/B qualification.
+
+
+Stage 4: prefer a compatible pre-freeze primary over promoting an
+independent cursor sidecar to a standalone commit. The mailbox and
+attachable-primary lookup share the worker lock; only exact target,
+reservation, generation, CRTC, output and validation-base matches are
+retained for bundling. No waiting across refreshes. Async primaries
+are excluded from attachable-primary advertisement. Existing terminal
+sidecar return and validation remain authoritative if the bundle cannot
+be formed. Added a paused-worker regression checking the sidecar stays
+in the mailbox and is claimed by one real primary submission.
+
+Stage 3 Vulkan YUV cargo check passed; 122 library KMS tests passed.
+Worker regressions for stages 3–4 are pending. No native delta/merging
+performance claim until tested against the release binary.
+
+
+Stage 5: dependency-aware dispatch audit. The worker has one queued
+job and one executing/inflight bundle. Reordering primary flips is
+neither useful nor safe without changing pageflip ownership and queue
+policy; retain the exact predecessor and reservation barriers. A
+diagnostic primary-geometry TEST_ONLY probe is already selected only
+when idle, but admission can occur between dequeue and acquiring the
+submit gate. Recheck queued jobs, reservations and sidecars immediately
+before the probe; return Busy rather than starting a diagnostic ioctl
+ahead of known presentation work. Once the ioctl starts it cannot be
+preempted. This is priority admission, not cross-CRTC reordering.
+Stage 3 and 4 worker tests: 171 and 172 passed respectively; fresh
+regression of stage 5 pending.
+
+
+Review fixes: property proof tracking is disabled unless the worker opts
+in at startup; rediscovery from hotplug disarms it until worker restart,
+including preventing an already-in-flight flip from restoring evidence.
+A submission already admitted to the ioctl cannot be revoked. Count
+actual omitted properties on successful ioctls, proof invalidations,
+and compatible promotion deferrals separately from successful sidecar
+claims and standalone promotions in the KMS performance snapshot.
+Obsolete sidecars matching an attachable primary remain in the mailbox
+for normal terminal settlement at freeze, but are not counted as merge
+opportunities. Restore DeviceLost diagnostics. The feature stays opt-in.

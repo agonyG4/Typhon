@@ -118,6 +118,17 @@ impl SurfaceDamageJournal {
             .map(|entry| entry.commit)
     }
 
+    /// Coverage query, without cloning or merging damage rectangles.
+    /// Keep the exact same journal availability predicate as damage_since.
+    pub(crate) fn has_history_since(&self, last_seen: SurfaceCommitCounter) -> bool {
+        last_seen == self.current_commit
+            || (last_seen < self.current_commit
+                && self
+                    .entries
+                    .front()
+                    .is_none_or(|oldest| last_seen.0.saturating_add(1) >= oldest.commit.0))
+    }
+
     pub fn damage_since(
         &self,
         last_seen: SurfaceCommitCounter,
@@ -127,14 +138,7 @@ impl SurfaceDamageJournal {
         if last_seen == self.current_commit {
             return DamageSince::Empty;
         }
-        if last_seen > self.current_commit {
-            return DamageSince::HistoryLost;
-        }
-        if self
-            .entries
-            .front()
-            .is_some_and(|oldest| last_seen.0.saturating_add(1) < oldest.commit.0)
-        {
+        if !self.has_history_since(last_seen) {
             return DamageSince::HistoryLost;
         }
         let damage = self
@@ -287,8 +291,11 @@ impl RenderableSurface {
     }
 
     pub fn effective_alpha_capability(&self) -> crate::blur_policy::SurfaceAlphaCapability {
-        if self.alpha_is_identity() { self.buffer.alpha_capability() }
-        else { crate::blur_policy::SurfaceAlphaCapability::AlphaCapable }
+        if self.alpha_is_identity() {
+            self.buffer.alpha_capability()
+        } else {
+            crate::blur_policy::SurfaceAlphaCapability::AlphaCapable
+        }
     }
 
     #[allow(dead_code)]
@@ -580,5 +587,28 @@ impl SurfacePlacement {
 impl Default for SurfacePlacement {
     fn default() -> Self {
         Self::root()
+    }
+}
+
+#[cfg(test)]
+mod history_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn coverage_matches_damage_query_for_empty_retained_evicted_and_future_commits() {
+        let mut journal = SurfaceDamageJournal::new(3);
+        for n in 0..8 {
+            for baseline in 0..=n + 1 {
+                let baseline = SurfaceCommitCounter(baseline);
+                assert_eq!(
+                    journal.has_history_since(baseline),
+                    !matches!(
+                        journal.damage_since(baseline, 32, 32),
+                        DamageSince::HistoryLost
+                    )
+                );
+            }
+            journal.record(RenderableSurfaceDamage::Full, 32, 32);
+        }
     }
 }

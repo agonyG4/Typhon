@@ -107,7 +107,10 @@ impl KmsCommitExecutor for WorkerPacingTestExecutor {
     }
 
     fn submit(&self, _job: &KmsCommitJob) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
-        Ok(KmsWorkerSubmission { out_fence: None })
+        Ok(KmsWorkerSubmission {
+            out_fence: None,
+            omitted_properties: 0,
+        })
     }
 }
 

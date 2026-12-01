@@ -672,18 +672,7 @@ impl FramePipeline<'_> {
             framebuffer_origin,
         );
         let scene_changed = self.scene.presented_scene_key != Some(candidate_scene_key);
-        let commands_changed = !self.scene.scene_cache_is_current(
-            frame.width,
-            frame.height,
-            request.content_generation,
-            frame.output_scale_key,
-            &surface_signatures,
-            request.external_overlay_surface_ids,
-            request.decoration_instances,
-            request.popup_surface_ids,
-            scene_presentation_signature,
-            framebuffer_origin,
-        );
+        let commands_changed = !self.scene.scene_cache_is_current(candidate_scene_key);
         let client_cursor_damage = request.client_cursor.map(|cursor| {
             ClientCursorDamageState::new(
                 compositor::scale_logical_coordinate(
@@ -763,18 +752,14 @@ impl FramePipeline<'_> {
             self.scene
                 .window_corner_masks
                 .extend_from_slice(request.window_corners);
-            self.scene.rebuild_scene_commands(
+            self.scene.rebuild_scene_commands_with_key(
                 frame.width,
                 frame.height,
                 scene_surfaces,
                 request.decoration_instances,
                 request.popup_surface_ids,
-                request.content_generation,
                 request.output_scale,
-                frame.output_scale_key,
-                &surface_signatures,
-                request.external_overlay_surface_ids,
-                scene_presentation_signature,
+                candidate_scene_key,
                 request.presentation_opacities,
                 request.presentation_clips,
                 &presentation_owner_roots_by_surface,
@@ -900,8 +885,12 @@ impl FramePipeline<'_> {
         );
         #[cfg(feature = "wallpaper-runtime")]
         let output_damage = if self.wallpaper_dirty {
-            let wallpaper_damage = if !scene_changed
-                && !commands_changed
+            // The native scene transition already repairs moving/revealed
+            // windows. Union the exposed current wallpaper contribution;
+            // do not replace or subtract from authoritative scene damage.
+            let wallpaper_damage = if !self.wallpaper_full_damage
+                && output_damage != OutputDamage::Full
+                && (damage_authority_available || (!scene_changed && !commands_changed))
                 && request.effects.is_empty()
                 && request.lifecycle.samples.is_empty()
                 && request.window_preview.is_none()
@@ -918,8 +907,9 @@ impl FramePipeline<'_> {
                         )
                     })
             } else {
-                // Backdrop effects can read pixels under opaque windows; a
-                // changed scene or lifecycle capture also needs full damage.
+                // Backdrops can read pixels under opaque windows. Source
+                // switches, lifecycle/capture, or an unproven transition
+                // retain the conservative full-output path.
                 OutputDamage::Full
             };
             self.wallpaper_damage = Some(wallpaper_damage.clone());

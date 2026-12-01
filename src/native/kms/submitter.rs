@@ -76,6 +76,7 @@ impl AtomicCommitSubmitter {
             presentation_mode,
             content_type,
             None,
+            None,
         )
     }
 
@@ -107,6 +108,7 @@ impl AtomicCommitSubmitter {
             presentation_mode,
             content_type,
             Some(overlay),
+            None,
         )
     }
 
@@ -128,6 +130,7 @@ impl AtomicCommitSubmitter {
             test_only,
             OutputPresentationMode::Vsync,
             DrmContentType::Graphics,
+            None,
             None,
         )
     }
@@ -153,6 +156,7 @@ impl AtomicCommitSubmitter {
             test_only,
             presentation_mode,
             content_type,
+            None,
             None,
         )
     }
@@ -191,6 +195,7 @@ impl AtomicCommitSubmitter {
             presentation_mode,
             content_type,
             None,
+            None,
         )
         .map(|_| ())
     }
@@ -210,6 +215,7 @@ impl AtomicCommitSubmitter {
             true,
             OutputPresentationMode::Vsync,
             DrmContentType::Graphics,
+            None,
             None,
         )
         .map(|_| ())
@@ -253,12 +259,16 @@ impl AtomicCommitSubmitter {
         overlay_framebuffer: FramebufferId,
         overlay_geometry: super::AtomicPlaneGeometry,
     ) -> Result<(), AtomicKmsError> {
-        let overlay = self.pipeline.overlay_planes.get(overlay_index).ok_or_else(|| {
-            AtomicKmsError::new(
-                AtomicKmsErrorKind::MissingObject,
-                "pipeline has no such overlay plane",
-            )
-        })?;
+        let overlay = self
+            .pipeline
+            .overlay_planes
+            .get(overlay_index)
+            .ok_or_else(|| {
+                AtomicKmsError::new(
+                    AtomicKmsErrorKind::MissingObject,
+                    "pipeline has no such overlay plane",
+                )
+            })?;
         let mut request = AtomicRequest::primary_flip(
             self.pipeline.plane,
             self.pipeline.plane_props.fb_id,
@@ -280,6 +290,38 @@ impl AtomicCommitSubmitter {
         )
     }
 
+    /// Worker-only real primary update; confirmed state must belong to the
+    /// same output lifetime and follow a matching physical pageflip.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_primary_with_confirmed_presentation(
+        &self,
+        framebuffer: FramebufferId,
+        token: PageFlipToken,
+        cursor: Option<&AtomicCursorVisualState>,
+        touch_cursor: bool,
+        in_fence: Option<BorrowedFd<'_>>,
+        request_out_fence: bool,
+        presentation_mode: OutputPresentationMode,
+        content_type: DrmContentType,
+        overlay: Option<super::AtomicOverlayUpdate>,
+        confirmed: Option<(OutputPresentationMode, DrmContentType)>,
+    ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
+        self.submit_primary_inner(
+            framebuffer,
+            token,
+            cursor,
+            touch_cursor,
+            in_fence,
+            request_out_fence,
+            false,
+            presentation_mode,
+            content_type,
+            overlay,
+            confirmed,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn submit_primary_inner(
         &self,
@@ -293,6 +335,7 @@ impl AtomicCommitSubmitter {
         presentation_mode: OutputPresentationMode,
         content_type: DrmContentType,
         overlay: Option<super::AtomicOverlayUpdate>,
+        confirmed: Option<(OutputPresentationMode, DrmContentType)>,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
         // This pointer is request-local and remains valid until the ioctl
         // returns. It never crosses the worker boundary in a payload.
@@ -354,6 +397,16 @@ impl AtomicCommitSubmitter {
             }
             request.append_overlay_update(&self.pipeline, update)?;
         }
+        let omitted_properties = if !test_only && let Some(confirmed) = confirmed {
+            request.omit_confirmed_presentation_properties(
+                &self.pipeline,
+                presentation_mode,
+                content_type,
+                confirmed,
+            )
+        } else {
+            0
+        };
         let submission =
             AtomicSubmission::for_presentation(request, token, presentation_mode, test_only);
         let result = self.submit_request(
@@ -372,8 +425,12 @@ impl AtomicCommitSubmitter {
         match result {
             Ok(()) if !test_only => Ok(AtomicFlipSubmission {
                 out_fence: super::submission::adopt_out_fence(out_fence_storage),
+                omitted_properties,
             }),
-            Ok(()) => Ok(AtomicFlipSubmission { out_fence: None }),
+            Ok(()) => Ok(AtomicFlipSubmission {
+                out_fence: None,
+                omitted_properties: 0,
+            }),
             Err(error) => {
                 drop(super::submission::adopt_out_fence(out_fence_storage));
                 Err(error)
@@ -419,7 +476,10 @@ impl AtomicCommitSubmitter {
                 "runtime atomic cursor update"
             },
         )?;
-        Ok(AtomicFlipSubmission { out_fence: None })
+        Ok(AtomicFlipSubmission {
+            out_fence: None,
+            omitted_properties: 0,
+        })
     }
 
     pub fn test_cursor(
@@ -465,6 +525,7 @@ impl AtomicCommitSubmitter {
             true,
             presentation_mode,
             content_type,
+            None,
             None,
         )
         .map(|_| ())

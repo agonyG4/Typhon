@@ -840,7 +840,7 @@ mod tests {
             output_id,
             render_generation: 2,
             effect_identity_signature: 99,
-            surfaces: Vec::new(),
+            surfaces: Default::default(),
         });
         let identity = retained_identity(
             oblivion_one::compositor::WindowId::from_raw(8).expect("window"),
@@ -853,6 +853,10 @@ mod tests {
             scene_node_id: SceneNodeId::from_raw(8).expect("window scene node"),
         });
         let expected = restored.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &restored.canonical_scene_evidence.as_ref().unwrap().surfaces,
+            &expected.canonical_scene_evidence.as_ref().unwrap().surfaces
+        ));
         let window_exit_storage = restored.window_exit_evidence.as_ptr();
 
         let mut history = NativeSceneHistory::new(snapshot(1));

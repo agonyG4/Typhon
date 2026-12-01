@@ -154,11 +154,16 @@ fn render_fence_timing_evidence_survives_timing_fd_take() {
     let mut frame = test_frame(&swapchain, slot, target);
 
     let first = frame
-        .sample_fence_timing(MonotonicTimestampNs::new(20))
+        .take_unaccounted_fence_timing(MonotonicTimestampNs::new(20))
         .expect("sample timing")
         .expect("closed test pipe is observable");
-    frame.mark_fence_timing_accounted();
-    assert!(frame.render_fence.take_timing_fd().is_some());
+    assert!(frame.render_fence.timing_fd().is_none());
+    assert!(
+        frame
+            .take_unaccounted_fence_timing(MonotonicTimestampNs::new(25))
+            .unwrap()
+            .is_none()
+    );
 
     let second = frame
         .sample_fence_timing(MonotonicTimestampNs::new(30))

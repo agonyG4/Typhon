@@ -347,6 +347,10 @@ impl NativeRuntime {
                 scheduler_anchor_ns,
             ),
             wallpaper_next_tick_ns: None,
+                #[cfg(feature="wallpaper-runtime")]
+                wallpaper_selection_revision:0,
+                #[cfg(feature="wallpaper-runtime")]
+                wallpaper_selection:None,
             #[cfg(feature = "wallpaper-runtime")]
             wallpaper_pointer_next_ns: None,
             #[cfg(feature = "wallpaper-runtime")]
@@ -381,7 +385,7 @@ impl NativeRuntime {
             last_software_cursor_damage: None,
             last_client_cursor_path: None,
             render_demand_coalesced_count: 0,
-            direct_render_deferred: false,
+            direct_render_retry_deadline_ns: None,
             frame_index: 0,
             mismatched_pageflip_events: 0,
             stale_pageflip_events: 0,

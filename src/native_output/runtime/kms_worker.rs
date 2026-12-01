@@ -719,8 +719,7 @@ pub(super) fn queue_atomic_compatibility_frame(
 pub(super) fn drain_worker_eventfd(
     worker: &KmsCommitWorkerHandle,
 ) -> NativeResult<Vec<KmsWorkerEvent>> {
-    worker.drain_eventfd()?;
-    Ok(worker.drain_events())
+    Ok(worker.drain_notified_events()?)
 }
 
 impl NativeRuntime {
@@ -1117,9 +1116,13 @@ impl NativeRuntime {
             KmsCursorUpdate::Disable => (true, None),
             KmsCursorUpdate::Set(state) => (true, Some(state)),
         };
-        let submitter = self.head.kms_backend.atomic_commit_submitter().ok_or_else(|| {
-            io::Error::other("presentation fallback validation requires Atomic KMS")
-        })?;
+        let submitter = self
+            .head
+            .kms_backend
+            .atomic_commit_submitter()
+            .ok_or_else(|| {
+                io::Error::other("presentation fallback validation requires Atomic KMS")
+            })?;
         let test_token = PageFlipToken::new(allocate_native_page_flip_token())
             .expect("allocated native pageflip token is nonzero");
         for mode in [
@@ -1692,13 +1695,32 @@ impl NativeRuntime {
                 });
                 if matches!(kind, AtomicCommitKind::CompositedPrimary { .. })
                     && self.head.output_render_fence_token.is_none()
-                    && let NativeScanoutBackend::AtomicEglGbm(explicit) = &*self.head.scanout
+                    && let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *self.head.scanout
                     && let Some(fd) = super::presentation_ready::pending_timing_wake_fd(explicit)
                 {
-                    self.head.output_render_fence_token = Some(
-                        self.event_loop
-                            .register(fd, NativeEventSource::OutputRenderFence)?,
-                    );
+                    // A fixed-primary timing fence may already be signaled
+                    // when the submission acknowledgement reaches us. Avoid
+                    // registering an immediately readable fd in that case.
+                    let observed = self.session.permits_output()
+                        && !self.shutdown.is_shutting_down()
+                        && self.head.pending_output_configuration.is_none()
+                        && super::cycle::observe_pending_render_fence(
+                            explicit,
+                            &mut self.head.frame_pacing,
+                            &mut self.head.render_journal,
+                            &mut self.head.adaptive_buffering,
+                            &mut self.head.pending_proven_deadline_miss,
+                            self.head.presentation_timing.apply_guard_ns(),
+                            self.perf,
+                        )?;
+                    if observed {
+                        super::resource_efficiency::note_inline_render_fence_sample();
+                    } else {
+                        self.head.output_render_fence_token = Some(
+                            self.event_loop
+                                .register(fd, NativeEventSource::OutputRenderFence)?,
+                        );
+                    }
                 }
             }
             KmsWorkerEvent::TestRejected { job, error } => {

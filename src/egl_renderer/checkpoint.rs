@@ -110,6 +110,111 @@ impl CheckpointCommandArena {
     }
 }
 
+/// Unchanged opaque ordinary draws overwrite earlier ordinary-prefix
+/// damage. Only exact source identity, unmasked opacity and inward
+/// coverage may authorize subtraction. Effect dependencies themselves
+/// are accounted separately by the caller and are never subtracted here.
+fn subtract_stable_opaque_prefix_coverage(
+    damage: &mut oblivion_one::effects::EffectRegion,
+    command: &EglCheckpointCommandCausalSnapshot,
+    output: oblivion_one::effects::EffectRect,
+) {
+    use oblivion_one::effects::{EffectRect, EffectRegion};
+    if damage.is_empty()
+        || damage.rects().len() > 32
+        || command.opaque_regions.is_empty()
+        || command.opaque_regions.len() > 8
+        || !matches!(command.layer, EglDrawLayer::Surface(_))
+        || !matches!(
+            command.pixel_source,
+            Some(EglCheckpointPixelSourceIdentity::Surface(_))
+        )
+        || command.presentation_opacity_bits != 1.0_f32.to_bits()
+        || command.corner_mask.is_some()
+        || command.shadow_mask.is_some()
+    {
+        return;
+    }
+    // The draw path forces opaque alpha only for a whole-quad opaque
+    // promise. A partial client region is not sufficient for a new causal
+    // proof: scaled linear sampling can mix alpha across its edge.
+    let [bx, by, bw, bh] = command.bounds.0.map(f32::from_bits);
+    if !command.opaque_regions.iter().any(|bits| {
+        let [x, y, w, h] = bits.0.map(f32::from_bits);
+        x <= bx && y <= by && x + w >= bx + bw && y + h >= by + bh
+    }) {
+        return;
+    }
+    let inward = |bits: EglCheckpointRectBits| -> Option<EffectRect> {
+        let [x, y, w, h] = bits.0.map(f32::from_bits);
+        if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) {
+            return None;
+        }
+        let left = x.ceil().max(output.x as f32);
+        let top = y.ceil().max(output.y as f32);
+        let right = (x + w).floor().min(output.right() as f32);
+        let bottom = (y + h).floor().min(output.bottom() as f32);
+        if right <= left || bottom <= top {
+            return None;
+        }
+        EffectRect::new(
+            left as i32,
+            top as i32,
+            (right - left) as u32,
+            (bottom - top) as u32,
+        )
+    };
+    let Some(mut bounds) = inward(command.bounds) else {
+        return;
+    };
+    if let Some(clip) = command.presentation_clip {
+        let Some(clipped) = inward(clip).and_then(|clip| bounds.intersect(clip)) else {
+            return;
+        };
+        bounds = clipped;
+    }
+    for opaque in &command.opaque_regions {
+        if damage.rects().len() > 32 {
+            break;
+        }
+        if let Some(coverage) = inward(*opaque).and_then(|rect| bounds.intersect(rect))
+            && damage.intersects_rect(coverage)
+        {
+            // Subtract one exact rectangle at a time. A bounded region
+            // overflow may overestimate damage, but must never enlarge cover.
+            *damage = damage.subtract(&EffectRegion::from_rect(coverage));
+        }
+    }
+}
+
+fn vertex_bits(vertex: &EglTexturedVertex) -> [u32; 4] {
+    [
+        vertex.position[0].to_bits(),
+        vertex.position[1].to_bits(),
+        vertex.uv[0].to_bits(),
+        vertex.uv[1].to_bits(),
+    ]
+}
+
+/// Preserve allocation and content for unchanged geometry. This is an exact
+/// comparison, including signed zero and NaN bits, not a topology/hash proof.
+fn refresh_exact_vec<T: PartialEq>(
+    target: &mut Vec<T>,
+    input: impl ExactSizeIterator<Item = T> + Clone,
+) -> bool {
+    if target.len() == input.len()
+        && target
+            .iter()
+            .zip(input.clone())
+            .all(|(old, new)| *old == new)
+    {
+        return false;
+    }
+    target.clear();
+    target.extend(input);
+    true
+}
+
 impl EglCheckpointSceneCausalSnapshot {
     #[cfg(test)]
     pub(in crate::egl_renderer) fn new(
@@ -195,8 +300,6 @@ impl EglCheckpointSceneCausalSnapshot {
                 } else {
                     arena.take()
                 };
-            command_vertices.clear();
-            opaque_regions.clear();
             let start = usize::try_from(command.vertex_start).ok();
             let end = start.and_then(|start| {
                 usize::try_from(command.vertex_count)
@@ -206,17 +309,12 @@ impl EglCheckpointSceneCausalSnapshot {
             let source_vertices = start
                 .zip(end)
                 .and_then(|(start, end)| vertices.get(start..end));
-            if let Some(source) = source_vertices {
-                command_vertices.extend(source.iter().map(|vertex| {
-                    [
-                        vertex.position[0].to_bits(),
-                        vertex.position[1].to_bits(),
-                        vertex.uv[0].to_bits(),
-                        vertex.uv[1].to_bits(),
-                    ]
-                }));
-            }
-            opaque_regions.extend(
+            refresh_exact_vec(
+                &mut command_vertices,
+                source_vertices.unwrap_or(&[]).iter().map(vertex_bits),
+            );
+            refresh_exact_vec(
+                &mut opaque_regions,
                 command
                     .opaque_regions
                     .iter()
@@ -253,7 +351,8 @@ impl EglCheckpointSceneCausalSnapshot {
                 presentation_opacity_bits: (presentation_opacities
                     .get(command_index)
                     .copied()
-                    .unwrap_or(1.0) * command.surface_alpha)
+                    .unwrap_or(1.0)
+                    * command.surface_alpha)
                     .to_bits(),
                 presentation_owner_root: command
                     .visual_group
@@ -326,6 +425,15 @@ impl EglCheckpointSceneCausalSnapshot {
         self.commands
             .reserve(source.commands.len().saturating_sub(self.commands.len()));
         for (i, src) in source.commands.iter().enumerate() {
+            // Content-only changes are common (video/game buffer commits).
+            // Avoid comparing large geometry twice when source identity differs.
+            if self
+                .commands
+                .get(i)
+                .is_some_and(|dst| dst.pixel_source == src.pixel_source && dst == src)
+            {
+                continue;
+            }
             let (mut vertices, mut opaque_regions) = if let Some(dst) = self.commands.get_mut(i) {
                 (
                     std::mem::take(&mut dst.vertices),
@@ -334,10 +442,8 @@ impl EglCheckpointSceneCausalSnapshot {
             } else {
                 arena.take()
             };
-            vertices.clear();
-            vertices.extend_from_slice(&src.vertices);
-            opaque_regions.clear();
-            opaque_regions.extend_from_slice(&src.opaque_regions);
+            refresh_exact_vec(&mut vertices, src.vertices.iter().copied());
+            refresh_exact_vec(&mut opaque_regions, src.opaque_regions.iter().copied());
             let command = EglCheckpointCommandCausalSnapshot {
                 layer: src.layer,
                 visual_group: src.visual_group,
@@ -468,13 +574,15 @@ impl EglCheckpointSceneCausalSnapshot {
     /// in output pixels. A command whose only change is its surface's
     /// committed content contributes that surface's damage; any other change
     /// contributes its previous and current bounds, which hold everything it
-    /// draws. `None` when the commands cannot be paired one to one (count,
+    /// draws. Later unchanged opaque surfaces can overwrite earlier damage.
+    /// `None` when the commands cannot be paired one to one (count,
     /// layer or group changed) or a change has no bounded evidence.
     pub(in crate::egl_renderer) fn prefix_change_damage(
         &self,
         current: &Self,
         end: usize,
         surface_damage: &rustc_hash::FxHashMap<u32, oblivion_one::effects::EffectRegion>,
+        allow_opaque_overwrite: bool,
     ) -> Option<oblivion_one::effects::EffectRegion> {
         use oblivion_one::effects::{EffectRect, EffectRegion};
         if self.output_size != current.output_size
@@ -529,6 +637,9 @@ impl EglCheckpointSceneCausalSnapshot {
                 && previous.presentation_owner_root == current.presentation_owner_root
                 && previous.vertices == current.vertices;
             if same_drawing && previous_source == current_source {
+                if allow_opaque_overwrite {
+                    subtract_stable_opaque_prefix_coverage(&mut damage, current, output);
+                }
                 continue;
             }
             let same_placement = match (previous_source, current_source) {
@@ -724,8 +835,23 @@ pub(in crate::egl_renderer) struct CheckpointEffectCausalState {
     pub(in crate::egl_renderer) dependencies: Vec<oblivion_one::effects::EffectInstanceId>,
 }
 
+/// Replacement composites can advance the scene cursor past ordinary
+/// draws. Their opacity cannot be inferred from the ordinary command list.
+pub(in crate::egl_renderer) fn graph_preserves_ordinary_prefix(
+    graph: &oblivion_one::effects::CompiledFrameGraph,
+) -> bool {
+    use oblivion_one::{compositor::EffectAnchor, effects::RenderPassKind};
+    !graph.passes.iter().any(|pass| {
+        matches!(
+            pass.kind,
+            RenderPassKind::Composite | RenderPassKind::OutputPostProcess
+        ) && matches!(pass.anchor, EffectAnchor::ReplaceSurface(_))
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::egl_renderer) struct CheckpointCausalState {
+    pub(in crate::egl_renderer) ordinary_prefix_occlusion_allowed: bool,
     pub(in crate::egl_renderer) scene: EglCheckpointSceneCausalSnapshot,
     pub(in crate::egl_renderer) effects:
         HashMap<oblivion_one::effects::EffectInstanceId, CheckpointEffectCausalState>,
@@ -735,6 +861,21 @@ pub(in crate::egl_renderer) struct CheckpointCausalState {
 mod prefix_change_damage_tests {
     use super::*;
     use oblivion_one::effects::EffectRect;
+
+    #[test]
+    fn exact_geometry_refresh_avoids_writes_and_detects_bit_changes() {
+        let mut bits = vec![[0u32, 1, 2, 3]];
+        let ptr = bits.as_ptr();
+        assert!(!refresh_exact_vec(&mut bits, [[0, 1, 2, 3]].into_iter()));
+        assert_eq!(bits.as_ptr(), ptr);
+        assert!(refresh_exact_vec(
+            &mut bits,
+            [[0x80000000, 1, 2, 3]].into_iter()
+        ));
+        assert_eq!(bits[0][0], 0x80000000);
+        assert!(refresh_exact_vec(&mut bits, std::iter::empty()));
+        assert!(bits.is_empty());
+    }
 
     fn command(
         layer: EglDrawLayer,
@@ -771,6 +912,33 @@ mod prefix_change_damage_tests {
         }
     }
 
+    #[test]
+    fn incremental_baseline_promotion_preserves_independent_evidence() {
+        let mut current = scene(vec![
+            command(WALLPAPER, 0.0, 0.0, 1920.0, 1080.0),
+            command(SHADOW, 10.0, 10.0, 30.0, 40.0),
+        ]);
+        let mut baseline = scene(Vec::new());
+        let mut arena = CheckpointCommandArena::default();
+        baseline.copy_from_arena(&current, &mut arena);
+        assert_eq!(baseline, current);
+        let original = baseline.commands[0].vertices.as_ptr();
+        current.commands[1].pixel_source = None;
+        baseline.copy_from_arena(&current, &mut arena);
+        assert_eq!(baseline, current);
+        assert_eq!(baseline.commands[0].vertices.as_ptr(), original);
+        current.commands[0].vertices[0][0] ^= 0x80000000;
+        assert_ne!(baseline, current);
+        current.commands.pop();
+        baseline.copy_from_arena(&current, &mut arena);
+        assert_eq!(baseline, current);
+        current
+            .commands
+            .push(command(SHADOW, 20.0, 20.0, 50.0, 60.0));
+        baseline.copy_from_arena(&current, &mut arena);
+        assert_eq!(baseline, current);
+    }
+
     const WALLPAPER: EglDrawLayer = EglDrawLayer::SolidRgba(1);
     const SHADOW: EglDrawLayer = EglDrawLayer::SolidRgba(2);
 
@@ -785,7 +953,7 @@ mod prefix_change_damage_tests {
             command(SHADOW, 100.0, 100.0, 700.5, 450.0),
         ]);
         let damage = previous
-            .prefix_change_damage(&current, 2, &Default::default())
+            .prefix_change_damage(&current, 2, &Default::default(), true)
             .expect("paired commands give bounded damage");
         assert!(damage.intersects_rect(EffectRect::new(790, 540, 10, 10).unwrap()));
         assert!(!damage.intersects_rect(EffectRect::new(720, 1000, 480, 68).unwrap()));
@@ -806,14 +974,14 @@ mod prefix_change_damage_tests {
         assert_eq!(previous.unchanged_command_prefix_len(&current), 1);
         assert!(!previous.only_surface_content_changed_before(&current, 3));
         let damage = previous
-            .prefix_change_damage(&current, 3, &Default::default())
+            .prefix_change_damage(&current, 3, &Default::default(), true)
             .unwrap();
         assert!(damage.intersects_rect(EffectRect::new(150, 150, 10, 10).unwrap()));
         assert!(damage.intersects_rect(EffectRect::new(550, 150, 10, 10).unwrap()));
         assert!(!damage.intersects_rect(EffectRect::new(0, 0, 20, 20).unwrap()));
         assert!(
             previous
-                .prefix_change_damage(&current, 1, &Default::default())
+                .prefix_change_damage(&current, 1, &Default::default(), true)
                 .unwrap()
                 .is_empty()
         );
@@ -825,13 +993,135 @@ mod prefix_change_damage_tests {
         assert!(!fallback.mark_native_wallpaper(layer, 2));
     }
 
+    #[cfg(feature = "wallpaper-runtime")]
+    fn opaque_test_signature(surface_id: u32, generation: u64) -> EglSceneSurfaceSignature {
+        EglSceneSurfaceSignature {
+            surface_id,
+            commit_sequence: generation,
+            buffer_id: u64::from(surface_id) * 100 + generation,
+            buffer_width: 160,
+            buffer_height: 120,
+            buffer_scale: 1,
+            buffer_transform: wayland_server::protocol::wl_output::Transform::Normal,
+            x: 0,
+            y: 0,
+            width: 160,
+            height: 120,
+            render_x: 0,
+            render_y: 0,
+            clip_x: 0,
+            clip_y: 0,
+            clip_width: 160,
+            clip_height: 120,
+            opaque_region_hash: 0,
+            geometry_extension_hash: 0,
+            generation,
+        }
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    #[test]
+    fn stable_opaque_prefix_hides_only_proven_wallpaper_damage() {
+        let layer = EglDrawLayer::Surface(123);
+        let mut cover = command(EglDrawLayer::Surface(5), 100.0, 100.0, 300.0, 200.0);
+        cover.pixel_source = Some(EglCheckpointPixelSourceIdentity::Surface(
+            opaque_test_signature(5, 1),
+        ));
+        cover.opaque_regions.push(cover.bounds);
+        cover.presentation_clip = Some(EglCheckpointRectBits::from_rect(EglRect::new(
+            100.5, 100.0, 298.0, 200.0,
+        )));
+        let mut previous = scene(vec![
+            command(layer, 0.0, 0.0, 1920.0, 1080.0),
+            cover.clone(),
+        ]);
+        let mut current = previous.clone();
+        assert!(previous.mark_native_wallpaper(layer, 1));
+        assert!(current.mark_native_wallpaper(layer, 2));
+        let region = previous
+            .prefix_change_damage(&current, 2, &Default::default(), true)
+            .unwrap();
+        assert!(!region.intersects_rect(EffectRect::new(101, 101, 297, 198).unwrap()));
+        assert!(region.intersects_rect(EffectRect::new(100, 100, 1, 1).unwrap()));
+        assert!(region.intersects_rect(EffectRect::new(398, 100, 1, 1).unwrap()));
+        assert!(
+            previous
+                .prefix_change_damage(&current, 1, &Default::default(), true)
+                .unwrap()
+                .intersects_rect(EffectRect::new(150, 150, 1, 1).unwrap())
+        );
+
+        // No opaque overwrite proof in a graph with replacement composites.
+        assert!(
+            previous
+                .prefix_change_damage(&current, 2, &Default::default(), false)
+                .unwrap()
+                .intersects_rect(EffectRect::new(150, 150, 1, 1).unwrap())
+        );
+        // A partial opaque promise cannot establish forced alpha for the quad.
+        for snapshot in [&mut previous, &mut current] {
+            snapshot.commands[1].opaque_regions = vec![EglCheckpointRectBits::from_rect(
+                EglRect::new(110.0, 110.0, 280.0, 180.0),
+            )];
+        }
+        assert!(
+            previous
+                .prefix_change_damage(&current, 2, &Default::default(), true)
+                .unwrap()
+                .intersects_rect(EffectRect::new(150, 150, 1, 1).unwrap())
+        );
+        for snapshot in [&mut previous, &mut current] {
+            let bounds = snapshot.commands[1].bounds;
+            snapshot.commands[1].opaque_regions = vec![bounds];
+        }
+
+        // An unchanged translucent cover still samples the changed wallpaper.
+        for snapshot in [&mut previous, &mut current] {
+            snapshot.commands[1].presentation_opacity_bits = 0.5_f32.to_bits();
+        }
+        assert!(
+            previous
+                .prefix_change_damage(&current, 2, &Default::default(), true)
+                .unwrap()
+                .intersects_rect(EffectRect::new(150, 150, 1, 1).unwrap())
+        );
+        // Unknown source evidence never authorizes reuse, even if opaque.
+        current.commands[1].pixel_source = None;
+        assert!(
+            previous
+                .prefix_change_damage(&current, 2, &Default::default(), true)
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    #[test]
+    fn stable_opaque_prefix_does_not_hide_changes_drawn_after_it() {
+        let layer = EglDrawLayer::Surface(123);
+        let mut cover = command(EglDrawLayer::Surface(5), 0.0, 0.0, 1920.0, 1080.0);
+        cover.pixel_source = Some(EglCheckpointPixelSourceIdentity::Surface(
+            opaque_test_signature(5, 1),
+        ));
+        cover.opaque_regions.push(cover.bounds);
+        let mut previous = scene(vec![cover, command(layer, 0.0, 0.0, 1920.0, 1080.0)]);
+        let mut current = previous.clone();
+        previous.mark_native_wallpaper(layer, 1);
+        current.mark_native_wallpaper(layer, 2);
+        assert!(
+            previous
+                .prefix_change_damage(&current, 2, &Default::default(), true)
+                .unwrap()
+                .intersects_rect(EffectRect::new(150, 150, 1, 1).unwrap())
+        );
+    }
+
     #[test]
     fn a_shifted_vertex_range_is_no_change() {
         let previous = scene(vec![command(WALLPAPER, 0.0, 0.0, 1920.0, 1080.0)]);
         let mut moved = command(WALLPAPER, 0.0, 0.0, 1920.0, 1080.0);
         moved.vertex_start = 42;
         let damage = previous
-            .prefix_change_damage(&scene(vec![moved]), 1, &Default::default())
+            .prefix_change_damage(&scene(vec![moved]), 1, &Default::default(), true)
             .unwrap();
         assert!(damage.is_empty());
     }
@@ -842,12 +1132,12 @@ mod prefix_change_damage_tests {
         let swapped = scene(vec![command(SHADOW, 0.0, 0.0, 1920.0, 1080.0)]);
         assert!(
             previous
-                .prefix_change_damage(&swapped, 1, &Default::default())
+                .prefix_change_damage(&swapped, 1, &Default::default(), true)
                 .is_none()
         );
         assert!(
             previous
-                .prefix_change_damage(&scene(Vec::new()), 1, &Default::default())
+                .prefix_change_damage(&scene(Vec::new()), 1, &Default::default(), true)
                 .is_none()
         );
     }

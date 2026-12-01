@@ -353,6 +353,8 @@ pub struct PooledEffectTexture {
     checked_out: bool,
     purpose: EffectTexturePurpose,
     scratch_epoch: u64,
+    scratch_reused_across_frames: bool,
+    last_scratch_use: Option<std::time::Instant>,
     identity: crate::gpu_residency::GpuResourceIdentity,
 }
 
@@ -732,7 +734,7 @@ impl EffectResourcePool {
 
     fn evict_until_fits(&mut self, requested_bytes: u64) {
         while self.current_bytes.saturating_add(requested_bytes) > self.budget_bytes {
-            let mut candidates = self
+            let candidate = self
                 .textures
                 .values()
                 .flatten()
@@ -753,9 +755,8 @@ impl EffectResourcePool {
                         protected_scratch,
                     )
                 })
-                .collect::<Vec<_>>();
-            candidates.sort_unstable();
-            let Some((_, _, id, bytes, protected_scratch)) = candidates.first().copied() else {
+                .min();
+            let Some((_, _, id, bytes, protected_scratch)) = candidate else {
                 break;
             };
             if self.remove_texture(id) {
@@ -819,7 +820,9 @@ pub(crate) struct EffectGlResourceCache {
     gl_textures: HashMap<u64, glow::Texture>,
     gl_texture_bytes: HashMap<u64, u64>,
     scratch_fbo: Option<glow::Framebuffer>,
+    scratch_fbo_attachment: Option<u64>,
     lifecycle_composition_fbo: Option<glow::Framebuffer>,
+    lifecycle_composition_fbo_attachment: Option<u64>,
     checkpoint_captures: HashMap<CheckpointCaptureCacheKey, CachedCheckpointCapture>,
     checkpoint_compatibility: Option<CheckpointCacheCompatibility>,
     checkpoint_frame_serial: u64,
@@ -848,7 +851,9 @@ impl EffectGlResourceCache {
             gl_textures: HashMap::default(),
             gl_texture_bytes: HashMap::default(),
             scratch_fbo: None,
+            scratch_fbo_attachment: None,
             lifecycle_composition_fbo: None,
+            lifecycle_composition_fbo_attachment: None,
             checkpoint_captures: HashMap::default(),
             checkpoint_compatibility: None,
             checkpoint_frame_serial: 0,
@@ -895,10 +900,13 @@ impl EffectGlResourceCache {
         key: EffectTextureKey,
         purpose: EffectTexturePurpose,
     ) -> Result<PooledEffectTexture, Box<dyn std::error::Error>> {
-        let texture = self.pool.checkout_with_purpose(key, purpose)?;
+        let checkout = self.pool.checkout_with_purpose(key, purpose);
+        // A failed admission may already have retired reusable backing.
+        // Drain physical retirements even on the error path.
         for id in self.pool.drain_evicted_texture_ids() {
             self.delete_effect_texture(gl, id);
         }
+        let texture = checkout?;
         if let Entry::Vacant(entry) = self.gl_textures.entry(texture.id) {
             let gl_texture = match unsafe { gl.create_texture() } {
                 Ok(texture) => texture,
@@ -973,6 +981,7 @@ impl EffectGlResourceCache {
         let Some(gl_texture) = self.gl_textures.remove(&id) else {
             return;
         };
+        self.detach_retired_effect_texture(gl, id);
         unsafe { gl.delete_texture(gl_texture) };
         if let Some(bytes) = self.gl_texture_bytes.remove(&id) {
             crate::gpu_residency::record_gpu_resource_retirement(
@@ -983,6 +992,40 @@ impl EffectGlResourceCache {
                 crate::gpu_residency::GpuResourceClass::GlTextureObject,
                 None,
             );
+        }
+    }
+
+    /// An unbound FBO can retain deleted texture storage. Detach only
+    /// matching attachments, preserving the object and both GL bindings.
+    fn detach_retired_effect_texture(&mut self, gl: &glow::Context, id: u64) {
+        let scratch = (self.scratch_fbo_attachment == Some(id))
+            .then_some(self.scratch_fbo)
+            .flatten();
+        let lifecycle = (self.lifecycle_composition_fbo_attachment == Some(id))
+            .then_some(self.lifecycle_composition_fbo)
+            .flatten();
+        if scratch.is_none() && lifecycle.is_none() {
+            return;
+        }
+        if scratch.is_some() {
+            self.scratch_fbo_attachment = None;
+        }
+        if lifecycle.is_some() {
+            self.lifecycle_composition_fbo_attachment = None;
+        }
+        unsafe {
+            let draw = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+            for framebuffer in [scratch, lifecycle].into_iter().flatten() {
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(framebuffer));
+                gl.framebuffer_texture_2d(
+                    glow::DRAW_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    None,
+                    0,
+                );
+            }
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, draw);
         }
     }
 
@@ -1063,6 +1106,7 @@ impl EffectGlResourceCache {
         frame_serial: u64,
         scene: &super::super::EglCheckpointSceneCausalSnapshot,
         effects: HashMap<EffectInstanceId, super::super::checkpoint::CheckpointEffectCausalState>,
+        ordinary_prefix_occlusion_allowed: bool,
         arena: &mut super::super::checkpoint::CheckpointCommandArena,
     ) -> bool {
         if frame_serial != self.checkpoint_frame_serial {
@@ -1072,6 +1116,7 @@ impl EffectGlResourceCache {
         if let Some(baseline) = self.checkpoint_causal_baseline.as_mut() {
             baseline.state.scene.copy_from_arena(scene, arena);
             baseline.state.effects = effects;
+            baseline.state.ordinary_prefix_occlusion_allowed = ordinary_prefix_occlusion_allowed;
             baseline.frame_serial = frame_serial;
             // Trim large retained evidence at a bounded cadence, not each frame.
             if frame_serial % 1024 == 0 {
@@ -1087,6 +1132,7 @@ impl EffectGlResourceCache {
             self.checkpoint_causal_baseline = Some(CheckpointCacheCausalBaseline {
                 frame_serial,
                 state: CheckpointCausalState {
+                    ordinary_prefix_occlusion_allowed,
                     scene: snapshot,
                     effects,
                 },
@@ -1737,7 +1783,7 @@ impl EffectGlResourceCache {
     }
 
     fn attach_render_target_to_framebuffer(
-        &self,
+        &mut self,
         gl: &glow::Context,
         texture: &PooledEffectTexture,
         framebuffer_target: u32,
@@ -1755,6 +1801,11 @@ impl EffectGlResourceCache {
                 Some(gl_texture),
                 0,
             );
+            if self.scratch_fbo == Some(framebuffer) {
+                self.scratch_fbo_attachment = Some(texture.id);
+            } else if self.lifecycle_composition_fbo == Some(framebuffer) {
+                self.lifecycle_composition_fbo_attachment = Some(texture.id);
+            }
             if gl.check_framebuffer_status(framebuffer_target) != glow::FRAMEBUFFER_COMPLETE {
                 gl.bind_framebuffer(framebuffer_target, None);
                 return Err(io::Error::other("effect framebuffer is incomplete").into());
@@ -1821,6 +1872,8 @@ impl EffectGlResourceCache {
         if let Some(framebuffer) = self.lifecycle_composition_fbo.take() {
             self.delete_effect_framebuffer(gl, framebuffer);
         }
+        self.scratch_fbo_attachment = None;
+        self.lifecycle_composition_fbo_attachment = None;
         self.pool.cleanup_size_history();
     }
 

@@ -266,10 +266,13 @@ pub fn submit_atomic(
     error_kind: AtomicKmsErrorKind,
     operation: &'static str,
 ) -> Result<(), AtomicKmsError> {
-    let serialized = submission.request.serialize();
-    submit_serialized_atomic(
+    let mut serialized = submission.request.serialize_inline();
+    submit_atomic_arrays(
         fd,
-        serialized,
+        &mut serialized.objects,
+        &mut serialized.property_counts,
+        &mut serialized.properties,
+        &mut serialized.values,
         submission.flags,
         submission.user_data,
         error_kind,
@@ -285,13 +288,37 @@ pub fn submit_serialized_atomic(
     error_kind: AtomicKmsErrorKind,
     operation: &'static str,
 ) -> Result<(), AtomicKmsError> {
-    if request.objects.len() != request.property_counts.len()
-        || request.properties.len() != request.values.len()
-        || request
-            .property_counts
+    submit_atomic_arrays(
+        fd,
+        &mut request.objects,
+        &mut request.property_counts,
+        &mut request.properties,
+        &mut request.values,
+        flags,
+        user_data,
+        error_kind,
+        operation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_atomic_arrays(
+    fd: BorrowedFd<'_>,
+    objects: &mut [u32],
+    property_counts: &mut [u32],
+    properties: &mut [u32],
+    values: &mut [u64],
+    flags: AtomicCommitFlags,
+    user_data: u64,
+    error_kind: AtomicKmsErrorKind,
+    operation: &'static str,
+) -> Result<(), AtomicKmsError> {
+    if objects.len() != property_counts.len()
+        || properties.len() != values.len()
+        || property_counts
             .iter()
             .try_fold(0usize, |total, count| total.checked_add(*count as usize))
-            != Some(request.properties.len())
+            != Some(properties.len())
     {
         return Err(AtomicKmsError::new(
             AtomicKmsErrorKind::DuplicateAssignment,
@@ -300,16 +327,16 @@ pub fn submit_serialized_atomic(
     }
     let mut atomic = drm_sys::drm_mode_atomic {
         flags: flags.bits(),
-        count_objs: u32::try_from(request.objects.len()).map_err(|_| {
+        count_objs: u32::try_from(objects.len()).map_err(|_| {
             AtomicKmsError::new(
                 AtomicKmsErrorKind::DuplicateAssignment,
                 "too many atomic objects",
             )
         })?,
-        objs_ptr: request.objects.as_mut_ptr() as u64,
-        count_props_ptr: request.property_counts.as_mut_ptr() as u64,
-        props_ptr: request.properties.as_mut_ptr() as u64,
-        prop_values_ptr: request.values.as_mut_ptr() as u64,
+        objs_ptr: objects.as_mut_ptr() as u64,
+        count_props_ptr: property_counts.as_mut_ptr() as u64,
+        props_ptr: properties.as_mut_ptr() as u64,
+        prop_values_ptr: values.as_mut_ptr() as u64,
         reserved: 0,
         user_data,
     };
@@ -325,10 +352,10 @@ pub fn submit_serialized_atomic(
         error.detail.push_str(&format!(
             "; flags={:#x} objects={:?} property_counts={:?} properties={:?} values={:?} user_data={user_data}",
             flags.bits(),
-            request.objects,
-            request.property_counts,
-            request.properties,
-            request.values,
+            objects,
+            property_counts,
+            properties,
+            values,
         ));
         Err(error)
     } else {

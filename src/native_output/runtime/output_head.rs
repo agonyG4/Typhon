@@ -68,6 +68,10 @@ pub(crate) struct OutputHead {
     )>,
     pub(super) frame_scheduler: NativeFrameScheduler,
     pub(super) wallpaper_next_tick_ns: Option<u64>,
+    #[cfg(feature="wallpaper-runtime")]
+    pub(super) wallpaper_selection_revision:u64,
+    #[cfg(feature="wallpaper-runtime")]
+    pub(super) wallpaper_selection:Option<std::sync::Arc<crate::egl_renderer::wallpaper::managed::Binding>>,
     #[cfg(feature = "wallpaper-runtime")]
     pub(super) wallpaper_pointer_next_ns: Option<u64>,
     #[cfg(feature = "wallpaper-runtime")]
@@ -103,9 +107,9 @@ pub(crate) struct OutputHead {
     pub(super) last_software_cursor_damage: Option<NativeDamageRect>,
     pub(super) last_client_cursor_path: Option<NativeClientCursorPath>,
     pub(super) render_demand_coalesced_count: u64,
-    /// The last cycle's direct-scanout attempt deferred on timing or a
-    /// pending fence; the wake plan backs off instead of spinning.
-    pub(super) direct_render_deferred: bool,
+    /// Absolute retry deadline owned by the last deferred direct attempt.
+    /// Replanning alone must not postpone this deadline.
+    pub(super) direct_render_retry_deadline_ns: Option<u64>,
     pub(super) frame_index: u64,
     pub(super) mismatched_pageflip_events: u64,
     pub(super) stale_pageflip_events: u64,

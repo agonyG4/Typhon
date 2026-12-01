@@ -1766,7 +1766,7 @@ pub(super) fn finish_direct_worker_queued(
     presentation_timing: crate::native_output::presentation::kms_timing::KmsPresentationTiming,
     direct_lease: DirectPrimaryLease,
     admission: KmsCommitAdmissionPermit,
-    test_only: KmsTestOnlyPolicy,
+    test_policy: KmsCommitTestPolicy,
 ) -> NativeResult<DirectWorkerQueueResult> {
     let commit_token = PageFlipToken::new(token)
         .ok_or_else(|| io::Error::other("Direct Atomic worker token is zero"))?;
@@ -1845,7 +1845,7 @@ pub(super) fn finish_direct_worker_queued(
         overlay: scanout.overlay_detach_for_direct(),
         test_only_duration_ns: None,
         pacing_ticket: None,
-        test_policy: KmsCommitTestPolicy::from_primary(test_only),
+        test_policy,
         ready_submit: false,
     };
     debug_assert!(job.direct_primary_lease.is_some());

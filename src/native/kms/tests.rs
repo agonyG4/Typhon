@@ -2555,3 +2555,64 @@ fn plane_yuv_color_uses_exact_driver_enums_and_rejects_missing_properties() {
     conversion.range = EglYuvRange::Full;
     assert_eq!(props.yuv_color_assignment(conversion).unwrap().range.1, 31);
 }
+
+#[test]
+fn confirmed_presentation_delta_preserves_changes_and_primary_assignment() {
+    use crate::compositor::{DrmContentType as C, OutputPresentationMode as M};
+    let pipeline = presentation_state_pipeline();
+    let framebuffer = FramebufferId::new(81).unwrap();
+    let vrr = (
+        pipeline.crtc.get(),
+        pipeline.crtc_props.vrr_enabled.unwrap().0.get(),
+    );
+    let content = (
+        pipeline.connector.get(),
+        pipeline.connector_props.content_type.unwrap().0.get(),
+    );
+    let fb = (pipeline.plane.get(), pipeline.plane_props.fb_id.0.get());
+    for (mode, ty, old, expect_vrr, expect_content) in [
+        (M::Vsync, C::Graphics, (M::Vsync, C::Graphics), false, false),
+        (
+            M::AdaptiveSync,
+            C::Graphics,
+            (M::Vsync, C::Graphics),
+            true,
+            false,
+        ),
+        (
+            M::AdaptiveSync,
+            C::Game,
+            (M::AdaptiveSync, C::Graphics),
+            false,
+            true,
+        ),
+        (
+            M::Vsync,
+            C::Game,
+            (M::AdaptiveSync, C::Graphics),
+            true,
+            true,
+        ),
+        (M::Async, C::Graphics, (M::Vsync, C::Graphics), true, true),
+        (M::Vsync, C::Graphics, (M::Async, C::Graphics), true, true),
+    ] {
+        let mut request =
+            AtomicRequest::primary_flip(pipeline.plane, pipeline.plane_props.fb_id, framebuffer)
+                .unwrap();
+        request.set_presentation_state(&pipeline, mode, ty).unwrap();
+        let full = atomic_request_assignments(&request);
+        assert_eq!(
+            request.omit_confirmed_presentation_properties(&pipeline, mode, ty, old),
+            u8::from(!expect_vrr) + u8::from(!expect_content)
+        );
+        let delta = atomic_request_assignments(&request);
+        assert_eq!(delta.contains_key(&vrr), expect_vrr);
+        assert_eq!(delta.contains_key(&content), expect_content);
+        assert_eq!(delta.get(&fb), full.get(&fb));
+        for (key, value) in &full {
+            if *key != vrr && *key != content {
+                assert_eq!(delta.get(key), Some(value));
+            }
+        }
+    }
+}

@@ -205,7 +205,6 @@ impl OwnCompositorServer {
                 security_context: None,
             }),
         )?;
-        self.wayland_dispatch_clients.push_back(client.id());
         let identity = XwaylandClientIdentity {
             client_id: client.id(),
             generation,

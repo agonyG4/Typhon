@@ -1356,7 +1356,7 @@ fn output_rects_overlap(left: OutputRect, right: OutputRect) -> bool {
 
 /// Wallpaper pixels change independently of wl_surface commits. Only
 /// subtract opaque coverage above the last substituted command. The caller
-/// must exclude effects and lifecycle replays and prove scene identity.
+/// must exclude effects and lifecycle replays and repair the scene transition independently.
 #[cfg(feature = "wallpaper-runtime")]
 pub(super) fn wallpaper_exposed_damage(
     commands: &[EglDrawCommand],
@@ -1372,7 +1372,10 @@ pub(super) fn wallpaper_exposed_damage(
     for command in commands[last + 1..].iter().rev() {
         // Only ordinary surface commands carry a client opaque-region
         // promise. Never subtract overlays, shadows or synthetic effects.
-        if !matches!(command.layer, EglDrawLayer::Surface(_)) || command.shadow_mask.is_some() {
+        if !matches!(command.layer, EglDrawLayer::Surface(_))
+            || command.shadow_mask.is_some()
+            || command.surface_alpha != 1.0
+        {
             continue;
         }
         for opaque in &command.opaque_regions {
@@ -2560,6 +2563,12 @@ mod tests {
                 .pixels(100, 100),
             Some(6200)
         );
+        opaque.surface_alpha = 0.5;
+        assert_eq!(
+            wallpaper_exposed_damage(&[background.clone(), opaque.clone()], layer, 100, 100),
+            OutputDamage::Full
+        );
+        opaque.surface_alpha = 1.0;
         opaque.opaque_regions.clear();
         assert_eq!(
             wallpaper_exposed_damage(&[background.clone(), opaque], layer, 100, 100),
@@ -2574,6 +2583,25 @@ mod tests {
         assert_eq!(
             wallpaper_exposed_damage(&[background, covering], layer, 100, 100),
             OutputDamage::Empty
+        );
+    }
+
+    #[cfg(feature = "wallpaper-runtime")]
+    #[test]
+    fn wallpaper_regional_damage_preserves_independent_scene_transition() {
+        use super::super::{OutputDamage, OutputRect};
+        let full = EglRect::new(0.0, 0.0, 100.0, 100.0);
+        let background = test_command(full, vec![full]);
+        let layer = background.layer;
+        let cover = EglRect::new(0.0, 0.0, 80.0, 100.0);
+        let mut window = test_command(cover, vec![cover]);
+        window.layer = EglDrawLayer::Surface(5);
+        let wallpaper = wallpaper_exposed_damage(&[background, window], layer, 100, 100);
+        let scene = OutputDamage::rects(100, 100, [OutputRect::new(0, 0, 10, 100)]);
+        assert_eq!(wallpaper.pixels(100, 100), Some(2000));
+        assert_eq!(
+            scene.union(wallpaper, 100, 100).pixels(100, 100),
+            Some(3000)
         );
     }
 

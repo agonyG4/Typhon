@@ -237,6 +237,14 @@ impl KmsCommitWorkerHandle {
         let returned_sidecar = state
             .cursor_sidecar
             .take_must_bundle_with(inflight.transaction_id);
+        if state.property_deltas_enabled {
+            state.confirmed_presentation = inflight.presentation_properties.map(|values| {
+                super::super::queue::ConfirmedPresentationProperties {
+                    bundle: inflight.bundle,
+                    values,
+                }
+            });
+        }
         state.established_base = Some(EstablishedKmsBase::Bundle(inflight.bundle));
         let suppress_next_submit = matches!(
             state.lifecycle,

@@ -177,6 +177,10 @@ impl ExplicitSyncWatchRegistry {
         metrics
     }
 
+    pub fn has_fallback_requests(&self) -> bool {
+        !self.fallback_requests.is_empty()
+    }
+
     pub fn next_fallback_deadline_ns(&self) -> Option<u64> {
         self.fallback_schedule.next_deadline_ns()
     }
@@ -422,6 +426,9 @@ impl ExplicitSyncWatchRegistry {
         now_ns: u64,
         notifier: &N,
     ) -> Vec<AcquireWatchRequest> {
+        if self.fallback_requests.is_empty() {
+            return Vec::new();
+        }
         let due = self
             .fallback_requests
             .keys()
@@ -654,12 +661,12 @@ impl FallbackSchedule {
         let Some(entry) = self.entries.get_mut(&commit_id) else {
             return;
         };
-        while entry.deadline_ns <= observed_ns {
-            let next = entry.deadline_ns.saturating_add(self.retry_interval_ns);
-            if next == entry.deadline_ns {
-                break;
-            }
-            entry.deadline_ns = next;
+        if entry.deadline_ns <= observed_ns {
+            // Preserve the original refresh phase, without iterating once
+            // per missed refresh after suspend or a stalled GPU.
+            let elapsed = observed_ns - entry.deadline_ns;
+            let until_next = self.retry_interval_ns - elapsed % self.retry_interval_ns;
+            entry.deadline_ns = observed_ns.saturating_add(until_next);
         }
     }
 }
@@ -790,6 +797,10 @@ mod tests {
         fallback.note_pending(id, 145);
 
         assert_eq!(fallback.deadline_for(id), Some(150));
+        fallback.note_pending(id, 1_000_000_000_005);
+        assert_eq!(fallback.deadline_for(id), Some(1_000_000_000_010));
+        fallback.note_pending(id, u64::MAX);
+        assert_eq!(fallback.deadline_for(id), Some(u64::MAX));
     }
 
     #[test]

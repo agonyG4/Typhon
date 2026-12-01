@@ -1411,6 +1411,77 @@ fn sidecar_replacement_publishes_its_exact_test_policy() {
 }
 
 #[test]
+fn qualified_sidecar_eliminates_superseded_cursor_test_requirement() {
+    let executor = Arc::new(RecordingExecutor::accepting());
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let (mut primary, primary_id, _) = two_owner_job(917);
+    primary.cursor_delivery =
+        crate::native_output::presentation::plane::PresentedCursorDelivery::Hardware;
+    primary.cursor = KmsCursorUpdate::Set(AtomicCursorVisualState {
+        visible: true,
+        framebuffer_id: Some(917),
+        ..AtomicCursorVisualState::hidden(64, 64)
+    });
+    primary.test_policy = KmsCommitTestPolicy::from_cursor(KmsTestOnlyPolicy::Required);
+    let mut sidecar = test_sidecar(&primary, 9171, CursorSidecarCoupling::Independent);
+    sidecar.revision =
+        crate::native_output::presentation::plane::CursorRevision::initial().advance_motion();
+    sidecar.assignment = crate::native_output::CursorPlaneAssignment::Atomic {
+        desired_epoch: 2,
+        state: Some(AtomicCursorVisualState {
+            visible: true,
+            framebuffer_id: Some(9171),
+            ..AtomicCursorVisualState::hidden(64, 64)
+        }),
+    };
+    sidecar.test_policy = KmsTestOnlyPolicy::Skip;
+    sidecar.cursor_delivery =
+        crate::native_output::presentation::plane::PresentedCursorDelivery::Hardware;
+    let pause = handle.pause_collecting_sidecar_for_test();
+    let primary_kind = primary.kind;
+    reserve_for_test(&handle, primary_kind)
+        .enqueue(primary)
+        .unwrap();
+    pause.wait_until_selected();
+
+    assert!(offer_sidecar(&handle, sidecar).is_none());
+    pause.release();
+
+    let events = wait_for_fence_event(
+        &handle,
+        917,
+        |event| matches!(event, KmsWorkerEvent::Submitted { ownership } if ownership.job.token.get() == 917),
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        KmsWorkerEvent::Submitted { ownership }
+            if ownership.job.test_policy.primary == KmsTestOnlyPolicy::Skip
+                && ownership.job.test_policy.cursor == KmsTestOnlyPolicy::Skip
+                && ownership.job.test_policy.effective() == KmsTestOnlyPolicy::Skip
+    )));
+    {
+        let requests = executor.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].test_only);
+        assert!(matches!(&requests[0].cursor,
+            KmsCursorUpdate::Set(state) if state.framebuffer_id == Some(9171)));
+    }
+    let identity = events.iter().find_map(|event| {
+        if let KmsWorkerEvent::Submitted { ownership } = event {
+            Some(ownership.job.identity())
+        } else {
+            None
+        }
+    });
+    handle
+        .ack_pageflip_identity(identity.expect("submitted sidecar identity"), primary_id)
+        .unwrap();
+    drop(events);
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
+#[test]
 fn impossible_cursor_delivery_payloads_are_rejected() {
     let cursor_transaction = |job: &KmsCommitJob, desired| {
         crate::native_output::OutputTransaction::cursor_plane_delta(
@@ -1779,6 +1850,141 @@ fn shutdown_snapshot_returns_pending_sidecar_owner() {
 }
 
 #[test]
+fn independent_sidecar_stays_available_for_matching_primary_before_freeze() {
+    let executor = Arc::new(RecordingExecutor::accepting());
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let (primary, primary_id, _) = two_owner_job(920);
+    let target = fixed_target(&primary);
+    let crtc = primary.crtc_id;
+    let generation = primary.output_epoch.get();
+    let mut sidecar = test_sidecar(&primary, 9201, CursorSidecarCoupling::Independent);
+    sidecar.revision =
+        crate::native_output::presentation::plane::CursorRevision::initial().advance_motion();
+    let sidecar_id = sidecar.id;
+    let pause = handle.pause_collecting_sidecar_for_test();
+    reserve_for_test(&handle, primary.kind)
+        .enqueue(primary)
+        .unwrap();
+    pause.wait_until_selected();
+    assert!(offer_sidecar(&handle, sidecar).is_none());
+    assert!(
+        handle
+            .take_due_independent_cursor_sidecar(generation, crtc, target)
+            .is_none()
+    );
+    assert_eq!(handle.pending_cursor_sidecar_id(), Some(sidecar_id));
+    pause.release();
+    let events = wait_for_fence_event(&handle, 920, |event| {
+        matches!(event,
+        KmsWorkerEvent::Submitted { ownership } if ownership.job.token.get() == 920)
+    });
+    let identity = events
+        .iter()
+        .find_map(|event| match event {
+            KmsWorkerEvent::Submitted { ownership } => {
+                assert_eq!(
+                    ownership
+                        .job
+                        .owners
+                        .cursor()
+                        .and_then(|owner| owner.sidecar_id),
+                    Some(sidecar_id)
+                );
+                Some(ownership.job.identity())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        handle.metrics_snapshot().cursor_sidecar_promotion_deferrals,
+        1
+    );
+    assert_eq!(handle.metrics_snapshot().cursor_sidecars_claimed, 1);
+    assert_eq!(handle.metrics_snapshot().cursor_sidecars_promoted, 0);
+    assert_eq!(
+        executor
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| !r.test_only)
+            .count(),
+        1
+    );
+    handle.ack_pageflip_identity(identity, primary_id).unwrap();
+    drop(events);
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
+#[test]
+fn obsolete_sidecar_is_settled_by_freeze_without_counting_as_merge() {
+    let executor = Arc::new(RecordingExecutor::accepting());
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let (primary, primary_id, _) = two_owner_job(921);
+    let target = fixed_target(&primary);
+    let crtc = primary.crtc_id;
+    let generation = primary.output_epoch.get();
+    let sidecar = test_sidecar(&primary, 9211, CursorSidecarCoupling::Independent);
+    let sidecar_id = sidecar.id;
+    let pause = handle.pause_collecting_sidecar_for_test();
+    reserve_for_test(&handle, primary.kind)
+        .enqueue(primary)
+        .unwrap();
+    pause.wait_until_selected();
+    assert!(offer_sidecar(&handle, sidecar).is_none());
+    assert!(
+        handle
+            .take_due_independent_cursor_sidecar(generation, crtc, target)
+            .is_none()
+    );
+    assert_eq!(handle.pending_cursor_sidecar_id(), Some(sidecar_id));
+    pause.release();
+    let events = wait_for_fence_event(&handle, 921, |event| {
+        matches!(event,
+        KmsWorkerEvent::Submitted { ownership } if ownership.job.token.get() == 921)
+    });
+    let identity = events
+        .iter()
+        .find_map(|event| match event {
+            KmsWorkerEvent::Submitted { ownership } => {
+                assert_eq!(
+                    ownership
+                        .job
+                        .owners
+                        .cursor()
+                        .and_then(|owner| owner.sidecar_id),
+                    None
+                );
+                Some(ownership.job.identity())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        handle.metrics_snapshot().cursor_sidecar_promotion_deferrals,
+        0
+    );
+    assert_eq!(handle.metrics_snapshot().cursor_sidecars_claimed, 0);
+    assert!(events.iter().any(|event| matches!(event, KmsWorkerEvent::CursorSidecarReturned { sidecar, .. } if sidecar.id == sidecar_id)));
+    assert_eq!(handle.metrics_snapshot().cursor_sidecars_promoted, 0);
+    assert_eq!(
+        executor
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| !r.test_only)
+            .count(),
+        1
+    );
+    handle.ack_pageflip_identity(identity, primary_id).unwrap();
+    drop(events);
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
+#[test]
 fn independent_sidecar_promotes_at_deadline_but_coupled_sidecar_never_does() {
     let job = test_job(343);
     let independent = test_sidecar(&job, 912, CursorSidecarCoupling::Independent);
@@ -1904,7 +2110,10 @@ impl KmsCommitExecutor for RecordingExecutor {
             .unwrap()
             .push(input_fence_fd.is_some_and(|fd| !fd_is_closed(fd)));
         Self::next_outcome(&self.submit_outcomes)?;
-        Ok(KmsWorkerSubmission { out_fence: None })
+        Ok(KmsWorkerSubmission {
+            out_fence: None,
+            omitted_properties: 0,
+        })
     }
 }
 

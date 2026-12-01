@@ -102,6 +102,9 @@ impl NativeRuntime {
     }
 
     fn refresh_active_vrr_capability(&mut self, reason: &'static str) {
+        if let Some(worker) = self.head.kms_commit_worker.as_ref() {
+            worker.disable_property_deltas();
+        }
         let before = (
             self.head.kms_backend.atomic_connector_vrr_capable(),
             self.head.kms_backend.atomic_crtc_vrr_property_available(),

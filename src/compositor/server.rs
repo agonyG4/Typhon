@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     io,
     os::fd::{AsFd, BorrowedFd},
     sync::{Arc, Mutex},
@@ -95,7 +95,6 @@ use super::{
 };
 
 const MAX_WAYLAND_ACCEPTS_PER_DISPATCH: usize = 16;
-const MAX_WAYLAND_CLIENTS_PER_DISPATCH: usize = 32;
 // Grow lazily when a client temporarily stops reading (for example while
 // loading a game scene), instead of disconnecting at libwayland's 4 KiB default.
 const MAX_WAYLAND_CLIENT_BUFFER_BYTES: usize = 1024 * 1024;
@@ -109,17 +108,18 @@ pub struct WaylandDispatchWorkSnapshot {
     pub requests: u64,
     pub client_attempts: u64,
     pub productive_clients: u64,
+    pub backend_dispatch_calls: u64,
+    /// Explicit server-wide wire flush attempts, not internal libwayland sends.
+    pub backend_flush_calls: u64,
+    pub input_flush_coalesced: u64,
 }
 
 impl WaylandDispatchWorkSnapshot {
-    fn record(&mut self, accepted: usize, requests: usize, attempts: usize, productive: usize) {
+    fn record_backend_dispatch(&mut self) {
         self.passes = self.passes.saturating_add(1);
-        self.empty_passes = self
-            .empty_passes
-            .saturating_add(u64::from(accepted == 0 && requests == 0));
-        self.requests = self.requests.saturating_add(requests as u64);
-        self.client_attempts = self.client_attempts.saturating_add(attempts as u64);
-        self.productive_clients = self.productive_clients.saturating_add(productive as u64);
+        self.backend_dispatch_calls = self.backend_dispatch_calls.saturating_add(1);
+        // The C backend returns an event-loop status, not requests or
+        // productive clients. Do not manufacture empty-pass observations.
     }
 }
 
@@ -128,17 +128,133 @@ mod wayland_dispatch_work_tests {
     use super::WaylandDispatchWorkSnapshot;
 
     #[test]
-    fn empty_readiness_is_distinct_from_requests_and_accepts() {
+    fn system_backend_dispatches_multiple_ready_clients_in_one_pass() {
+        use super::OwnCompositorServer;
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+            sync::Arc,
+            time::Duration,
+        };
+        let mut server =
+            OwnCompositorServer::bind(format!("typhon-reactor-dispatch-{}", std::process::id()))
+                .unwrap();
+        let mut peers = Vec::new();
+        for _ in 0..8 {
+            let (stream, mut peer) = UnixStream::pair().unwrap();
+            server
+                .display
+                .handle()
+                .insert_client(stream, Arc::new(()))
+                .unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            // wl_display.sync(new_id=2); native endian Wayland wire header.
+            for word in [1u32, 12 << 16, 2] {
+                peer.write_all(&word.to_ne_bytes()).unwrap();
+            }
+            peers.push(peer);
+        }
+        server.dispatch_wayland_with_outcome().unwrap();
+        assert_eq!(
+            server
+                .wayland_dispatch_work_snapshot()
+                .backend_dispatch_calls,
+            1
+        );
+        for mut peer in peers {
+            let mut reply = [0u8; 12];
+            peer.read_exact(&mut reply).unwrap();
+            assert_eq!(u32::from_ne_bytes(reply[..4].try_into().unwrap()), 2);
+            assert_eq!(
+                u32::from_ne_bytes(reply[4..8].try_into().unwrap()),
+                12 << 16
+            );
+        }
+    }
+
+    #[test]
+    fn input_wire_flushes_coalesce_without_crossing_batch_boundary() {
+        use super::OwnCompositorServer;
+        let mut server =
+            OwnCompositorServer::bind(format!("typhon-input-flush-batch-{}", std::process::id()))
+                .unwrap();
+        let before = server.wayland_dispatch_work_snapshot();
+        server.begin_native_input_batch();
+        server.flush_input_wire_clients().unwrap();
+        server.flush_wayland_clients().unwrap();
+        server.flush_input_wire_clients().unwrap();
+        assert_eq!(
+            server.wayland_dispatch_work_snapshot().backend_flush_calls,
+            before.backend_flush_calls
+        );
+        assert!(server.end_native_input_batch().unwrap());
+        let after = server.wayland_dispatch_work_snapshot();
+        assert_eq!(after.backend_flush_calls, before.backend_flush_calls + 1);
+        assert_eq!(
+            after.input_flush_coalesced,
+            before.input_flush_coalesced + 2
+        );
+        server.begin_native_input_batch();
+        assert!(!server.end_native_input_batch().unwrap());
+        server.flush_input_wire_clients().unwrap();
+        assert_eq!(
+            server.wayland_dispatch_work_snapshot().backend_flush_calls,
+            after.backend_flush_calls + 1
+        );
+    }
+
+    #[test]
+    fn input_batch_error_flushes_and_restores_read_side() {
+        use super::OwnCompositorServer;
+        let mut server =
+            OwnCompositorServer::bind(format!("typhon-input-flush-error-{}", std::process::id()))
+                .unwrap();
+        let before = server.wayland_dispatch_work_snapshot().backend_flush_calls;
+        let result =
+            server.with_native_input_batch(|server| -> Result<(), Box<dyn std::error::Error>> {
+                server.flush_wayland_clients()?;
+                Err(std::io::Error::other("injected input failure").into())
+            });
+        assert_eq!(result.unwrap_err().to_string(), "injected input failure");
+        assert!(!server.native_input_batch_active);
+        assert!(!server.native_input_batch_flush_pending);
+        assert_eq!(
+            server.wayland_dispatch_work_snapshot().backend_flush_calls,
+            before + 1
+        );
+        server.dispatch_wayland_with_outcome().unwrap();
+        assert_eq!(
+            server.wayland_dispatch_work_snapshot().backend_flush_calls,
+            before + 2
+        );
+    }
+
+    #[test]
+    fn output_mode_updates_share_one_flush() {
+        use super::{OutputRefreshRate, OwnCompositorServer};
+        let mut server =
+            OwnCompositorServer::bind(format!("typhon-output-mode-flush-{}", std::process::id()))
+                .unwrap();
+        let before = server.wayland_dispatch_work_snapshot().backend_flush_calls;
+        assert!(server.set_output_mode(1280, 720, OutputRefreshRate::from_hz(144)));
+        assert_eq!(server.output_dimensions(), (1280, 720));
+        assert_eq!(
+            server.wayland_dispatch_work_snapshot().backend_flush_calls,
+            before + 1
+        );
+    }
+
+    #[test]
+    fn system_backend_counts_dispatches_not_request_counts() {
         let mut work = WaylandDispatchWorkSnapshot::default();
-        work.record(0, 0, 12, 0);
-        work.record(0, 8, 12, 1);
-        work.record(1, 0, 13, 0);
-        work.record(0, 3, 13, 2);
-        assert_eq!(work.passes, 4);
-        assert_eq!(work.empty_passes, 1);
-        assert_eq!(work.requests, 11);
-        assert_eq!(work.client_attempts, 50);
-        assert_eq!(work.productive_clients, 3);
+        work.record_backend_dispatch();
+        work.record_backend_dispatch();
+        assert_eq!(work.passes, 2);
+        assert_eq!(work.backend_dispatch_calls, 2);
+        assert_eq!(work.empty_passes, 0);
+        assert_eq!(work.requests, 0);
+        assert_eq!(work.client_attempts, 0);
+        assert_eq!(work.productive_clients, 0);
     }
 }
 
@@ -152,7 +268,6 @@ pub struct OwnCompositorServer {
     astrea_shell_capability: Option<AstreaShellCapability>,
     disconnected_clients: Arc<Mutex<Vec<DisconnectedClient>>>,
     client_pids: Arc<Mutex<HashMap<ClientId, i32>>>,
-    wayland_dispatch_clients: VecDeque<ClientId>,
     wayland_dispatch_work: WaylandDispatchWorkSnapshot,
     xwayland_global_data: XwaylandShellGlobalData,
     xwayland_disconnects: Vec<XwaylandClientIdentity>,
@@ -289,10 +404,46 @@ impl OwnCompositorServer {
         }
     }
 
+    /// Immediate wire boundary. Keep this separate from activation sync and
+    /// input deferral: presentation/release callers retain their semantics.
+    pub(super) fn flush_wire_clients(&mut self) -> Result<(), CompositorError> {
+        self.wayland_dispatch_work.backend_flush_calls = self
+            .wayland_dispatch_work
+            .backend_flush_calls
+            .saturating_add(1);
+        #[cfg(test)]
+        {
+            self.wayland_flush_count = self.wayland_flush_count.saturating_add(1);
+        }
+        self.display.flush_clients()?;
+        Ok(())
+    }
+
+    /// Return true when the already bounded input epoch owns this flush.
+    pub(super) fn defer_input_wire_flush(&mut self) -> bool {
+        if !self.native_input_batch_active {
+            return false;
+        }
+        if std::mem::replace(&mut self.native_input_batch_flush_pending, true) {
+            self.wayland_dispatch_work.input_flush_coalesced = self
+                .wayland_dispatch_work
+                .input_flush_coalesced
+                .saturating_add(1);
+        }
+        true
+    }
+
+    fn flush_input_wire_clients(&mut self) -> Result<(), CompositorError> {
+        if !self.defer_input_wire_flush() {
+            self.flush_wire_clients()?;
+        }
+        Ok(())
+    }
+
     /// Records meaningful user input through the compositor's shared idle authority.
     pub fn notify_user_activity(&mut self) {
         if self.state.notify_user_activity_at(Instant::now()) {
-            let _ = self.display.flush_clients();
+            let _ = self.flush_input_wire_clients();
         }
     }
 
@@ -457,7 +608,10 @@ impl OwnCompositorServer {
 
     /// Write surface pipeline records to `path` until stopped, without the
     /// TYPHON_SURFACE_PIPELINE_TRACE restart.
-    pub fn start_surface_pipeline_capture(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+    pub fn start_surface_pipeline_capture(
+        &mut self,
+        path: &std::path::Path,
+    ) -> std::io::Result<()> {
         self.state.surface_pipeline_trace.start_capture(path)
     }
 
@@ -693,7 +847,6 @@ impl OwnCompositorServer {
             astrea_shell_capability: Some(astrea_shell_capability),
             disconnected_clients,
             client_pids,
-            wayland_dispatch_clients: VecDeque::new(),
             wayland_dispatch_work: WaylandDispatchWorkSnapshot::default(),
             xwayland_global_data,
             xwayland_disconnects: Vec::new(),
@@ -825,7 +978,6 @@ impl OwnCompositorServer {
                 }),
             )?;
             let client_id = client.id();
-            self.wayland_dispatch_clients.push_back(client_id.clone());
             if let Ok(credentials) = client.get_credentials(&handle)
                 && let Ok(mut client_pids) = self.client_pids.lock()
             {
@@ -2461,7 +2613,8 @@ impl OwnCompositorServer {
         {
             return surface;
         }
-        let surface = self.state
+        let surface = self
+            .state
             .layer_surfaces
             .iter()
             .filter(|(_, role)| {
@@ -2531,7 +2684,8 @@ impl OwnCompositorServer {
         candidate: &DirectScanoutSceneCandidate,
         observed_render_generation: u64,
     ) -> bool {
-        self.state.direct_scanout_candidate_still_current(candidate, observed_render_generation)
+        self.state
+            .direct_scanout_candidate_still_current(candidate, observed_render_generation)
     }
 
     pub fn direct_scanout_scene_candidate(
@@ -2542,7 +2696,7 @@ impl OwnCompositorServer {
 
     pub fn activate_surface_scanout_hint(&mut self, surface_id: u32) {
         if self.state.activate_surface_scanout_hint(surface_id) {
-            let _ = self.display.flush_clients();
+            let _ = self.flush_wire_clients();
         }
     }
 
@@ -2553,13 +2707,13 @@ impl OwnCompositorServer {
 
     pub fn clear_surface_scanout_hint(&mut self, surface_id: u32) {
         if self.state.clear_surface_scanout_hint(surface_id) {
-            let _ = self.display.flush_clients();
+            let _ = self.flush_wire_clients();
         }
     }
 
     pub fn reconcile_surface_scanout_candidate(&mut self, surface_id: Option<u32>) {
         if self.state.reconcile_surface_scanout_candidate(surface_id) {
-            let _ = self.display.flush_clients();
+            let _ = self.flush_wire_clients();
         }
     }
 
@@ -2568,10 +2722,11 @@ impl OwnCompositorServer {
         surface_id: Option<u32>,
         retention_surface_id: Option<u32>,
     ) {
-        if self.state
+        if self
+            .state
             .reconcile_surface_scanout_candidate_with_retention(surface_id, retention_surface_id)
         {
-            let _ = self.display.flush_clients();
+            let _ = self.flush_wire_clients();
         }
     }
 
@@ -2610,8 +2765,10 @@ impl OwnCompositorServer {
     /// overlay plane for the current scene, or the first reason it cannot.
     pub fn overlay_promotion_scene_decision(
         &self,
-    ) -> Result<crate::compositor::OverlayPromotionCandidate, crate::compositor::OverlayPromotionRejection>
-    {
+    ) -> Result<
+        crate::compositor::OverlayPromotionCandidate,
+        crate::compositor::OverlayPromotionRejection,
+    > {
         self.state.overlay_promotion_scene_decision()
     }
 
@@ -2682,7 +2839,7 @@ impl OwnCompositorServer {
         output_time: FrameCallbackTime,
     ) -> ProtocolOnlyCompletion {
         let completion = self.state.complete_protocol_only_frame_tick(output_time);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         completion
     }
 
@@ -2723,7 +2880,7 @@ impl OwnCompositorServer {
         let changed = self
             .state
             .set_dmabuf_feedback(feedback, main_device, main_device_path);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         changed
     }
 
@@ -2740,7 +2897,7 @@ impl OwnCompositorServer {
             main_device_path,
             scanout_capabilities,
         );
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         changed
     }
 
@@ -2761,7 +2918,7 @@ impl OwnCompositorServer {
                 scanout_capabilities,
                 scanout_target_device_override,
             );
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         changed
     }
 
@@ -2784,32 +2941,32 @@ impl OwnCompositorServer {
                 scanout_target_device_override,
                 dmabuf_kms_preferred_state,
             );
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         changed
     }
 
     /// Publish the connector's physical dimensions, independent of its pixel mode.
     pub fn set_output_physical_size_mm(&mut self, size_mm: Option<(u32, u32)>) -> bool {
         let changed = self.state.set_output_physical_size_mm(size_mm);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         changed
     }
 
     pub fn set_output_size(&mut self, width: u32, height: u32) -> bool {
         let changed = self.state.set_output_size(width, height);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         changed
     }
 
     pub fn set_output_scale_factor(&mut self, scale_factor: f64) -> bool {
         let changed = self.state.set_output_scale_factor(scale_factor);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         changed
     }
 
     pub fn set_output_preferred_transform(&mut self, transform: wl_output::Transform) -> bool {
         let changed = self.state.set_output_preferred_transform(transform);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         changed
     }
 
@@ -2836,7 +2993,7 @@ impl OwnCompositorServer {
         let output_id = self
             .state
             .add_logical_output(&self.display.handle(), output);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         output_id
     }
 
@@ -2844,7 +3001,7 @@ impl OwnCompositorServer {
     pub fn withdraw_logical_output(&mut self, output_id: OutputId) {
         self.state
             .withdraw_output(&self.display.handle(), output_id);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
     }
 
     pub fn set_logical_output_position(
@@ -2853,7 +3010,7 @@ impl OwnCompositorServer {
         position: (i32, i32),
     ) -> bool {
         let changed = self.state.set_logical_output_position(output_id, position);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         changed
     }
 
@@ -2873,13 +3030,22 @@ impl OwnCompositorServer {
         )
     }
 
+    /// Publish a physical mode update as one synchronous write-side boundary.
+    /// Retain both state updates and their original protocol event ordering.
+    pub fn set_output_mode(&mut self, width: u32, height: u32, refresh: OutputRefreshRate) -> bool {
+        let size_changed = self.state.set_output_size(width, height);
+        let refresh_changed = self.state.set_output_refresh_rate(refresh);
+        let _ = self.flush_wire_clients();
+        size_changed || refresh_changed
+    }
+
     pub fn set_output_refresh_hz(&mut self, refresh_hz: u32) -> bool {
         self.set_output_refresh_rate(OutputRefreshRate::from_hz(refresh_hz))
     }
 
     pub fn set_output_refresh_rate(&mut self, output_refresh: OutputRefreshRate) -> bool {
         let changed = self.state.set_output_refresh_rate(output_refresh);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         changed
     }
 
@@ -3139,7 +3305,7 @@ impl OwnCompositorServer {
 
     pub fn resize_focused_window_to(&mut self, width: u32, height: u32) -> bool {
         let resized = self.state.resize_focused_window_to(width, height);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_input_wire_clients();
         resized
     }
 
@@ -3147,7 +3313,7 @@ impl OwnCompositorServer {
         self.state.commit_ready_surface_tree_transactions();
         color::flush_pending_color_info(&mut self.state);
         self.state.flush_pending_resize_configure();
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
     }
 
     /// See `CompositorState::client_led_resize_active`.
@@ -3165,7 +3331,7 @@ impl OwnCompositorServer {
     pub fn service_idle_notifications(&mut self, now: Instant) -> Option<Instant> {
         let (sent, next) = self.state.service_idle_notifications(now);
         if sent {
-            let _ = self.display.flush_clients();
+            let _ = self.flush_wire_clients();
         }
         next
     }
@@ -3186,7 +3352,7 @@ impl OwnCompositorServer {
             self.state
                 .service_resize_configure_lead(now_ns, next_refresh_ns, refresh_ns);
         if self.state.resize_flow_metrics.configures_sent != sent_before {
-            let _ = self.display.flush_clients();
+            let _ = self.flush_wire_clients();
         }
         again_at_ns
     }
@@ -3203,7 +3369,7 @@ impl OwnCompositorServer {
             self.state.record_interactive_render_admission(render_ahead);
         }
         self.state.flush_pending_resize_configure();
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
         applied
     }
 
@@ -3230,7 +3396,7 @@ impl OwnCompositorServer {
     ) {
         self.state
             .complete_frame_batch_after_safe_abandonment(batch_id, reason);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
     }
 
     #[doc(hidden)]
@@ -3249,7 +3415,7 @@ impl OwnCompositorServer {
             Some(frame_id),
             None,
         );
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
     }
 
     #[doc(hidden)]
@@ -3273,7 +3439,7 @@ impl OwnCompositorServer {
             None,
             Some(frame_id),
         );
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
     }
 
     #[cfg(test)]
@@ -3335,7 +3501,7 @@ impl OwnCompositorServer {
                 batch_id,
                 FrameBatchDiscardReason::OutputDestroyed,
             );
-            let _ = self.display.flush_clients();
+            let _ = self.flush_wire_clients();
             return;
         };
         if let Some(batch_id) = self.state.legacy_prepared_frame_batch {
@@ -3354,7 +3520,7 @@ impl OwnCompositorServer {
         }
         self.state
             .complete_pending_presentation_feedbacks(presentation);
-        let _ = self.display.flush_clients();
+        let _ = self.flush_wire_clients();
     }
 
     #[doc(hidden)]
@@ -3422,7 +3588,6 @@ impl OwnCompositorServer {
                 }),
             )?;
             let client_id = client.id();
-            self.wayland_dispatch_clients.push_back(client_id.clone());
             if let Ok(credentials) = client.get_credentials(&handle)
                 && let Ok(mut client_pids) = self.client_pids.lock()
             {
@@ -3435,54 +3600,12 @@ impl OwnCompositorServer {
         self.state.accepted_clients += accepted;
         self.state.poll_clipboard_bridge();
         self.state.begin_client_dispatch_cycle();
-        let dispatch_count = self
-            .wayland_dispatch_clients
-            .len()
-            .min(MAX_WAYLAND_CLIENTS_PER_DISPATCH);
-        let mut dispatched = 0usize;
-        let mut attempted_clients = 0usize;
-        let mut productive_clients = 0usize;
-        let mut dispatch_error = None;
-        for _ in 0..dispatch_count {
-            let Some(client_id) = self.wayland_dispatch_clients.pop_front() else {
-                break;
-            };
-            attempted_clients += 1;
-            // The project uses wayland-backend's Rust server backend, whose
-            // per-client dispatch preserves each client's request order while
-            // limiting callbacks to a bounded rotating client batch.
-            match self
-                .display
-                .backend()
-                .dispatch_single_client(&mut self.state, client_id.clone())
-            {
-                Ok(count) => {
-                    dispatched = dispatched.saturating_add(count);
-                    productive_clients += usize::from(count != 0);
-                    self.wayland_dispatch_clients.push_back(client_id);
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.wayland_dispatch_clients.push_back(client_id);
-                }
-                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-                    // A queued ID may have disconnected since the last turn.
-                }
-                Err(error) => {
-                    self.wayland_dispatch_clients.push_back(client_id);
-                    dispatch_error = Some(error);
-                    break;
-                }
-            }
-        }
-        if dispatch_error.is_none() {
-            self.wayland_dispatch_work.record(
-                accepted,
-                dispatched,
-                attempted_clients,
-                productive_clients,
-            );
-        }
-        let dispatch_result = dispatch_error.map_or(Ok(dispatched), Err);
+        // libwayland_1_23 selects wayland-backend's system server.
+        // dispatch_single_client() delegates to this very same global
+        // dispatch on that backend, ignoring the client ID. Run it once,
+        // including when no tracked client exists (pending destructors).
+        let dispatch_result = self.display.dispatch_clients(&mut self.state);
+        self.wayland_dispatch_work.record_backend_dispatch();
         self.state.finish_client_dispatch_cycle();
         self.state.refresh_dnd_cursor_shape();
         self.kill_pending_resource_exhaustion_clients();

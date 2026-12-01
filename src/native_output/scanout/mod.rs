@@ -997,6 +997,14 @@ impl NativeScanoutBackend {
         }
     }
 
+    #[cfg(feature="wallpaper-runtime")]
+    pub(crate) fn service_wallpaper_selection(&mut self,output:u64)->bool{
+        match self{
+            Self::AtomicEglGbm(s)=>s.service_wallpaper_selection(output),
+            Self::NativeEglGbm(s)=>s.service_wallpaper_selection(output),
+            _=>{if let Some(b)=crate::egl_renderer::wallpaper::managed::binding(output){b.acknowledge();}false}
+        }
+    }
     #[cfg(feature = "wallpaper-runtime")]
     pub(crate) fn service_wallpaper_pointer(
         &mut self,

@@ -23,7 +23,7 @@ impl AtomicEglGbmScanout {
         let Some(frame) = self.swapchain_mut()?.pending_frame_mut() else {
             return Ok(None);
         };
-        let Some(evidence) = frame.sample_fence_timing(observed_at)? else {
+        let Some(evidence) = frame.take_unaccounted_fence_timing(observed_at)? else {
             return Ok(None);
         };
         let timing = PendingFenceTiming {
@@ -34,8 +34,6 @@ impl AtomicEglGbmScanout {
             signaled_at: evidence.signaled_at,
             quality: evidence.quality,
         };
-        frame.mark_fence_timing_accounted();
-        drop(frame.render_fence.take_timing_fd());
         Ok(Some(timing))
     }
 

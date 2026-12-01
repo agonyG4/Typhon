@@ -66,6 +66,7 @@ pub(crate) fn submit_atomic_flip_with(
     match result {
         Ok(()) => Ok(AtomicFlipSubmission {
             out_fence: adopt_out_fence(out_fence_storage),
+            omitted_properties: 0,
         }),
         Err(error) => {
             drop(adopt_out_fence(out_fence_storage));

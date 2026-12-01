@@ -286,7 +286,7 @@ pub(super) struct Frame {
     pub(super) index: u32,
     pub(super) seq: u64,
     pub(super) acquire: OwnedFd,
-    pub(super) release: OwnedFd,
+    pub(super) release: Option<OwnedFd>,
 }
 #[derive(Debug)]
 pub(super) enum Event {
@@ -386,7 +386,7 @@ impl Event {
                     index,
                     seq,
                     acquire,
-                    release,
+                    release: Some(release),
                 })
             }
             6 => Self::Unbind(r.u64()?),

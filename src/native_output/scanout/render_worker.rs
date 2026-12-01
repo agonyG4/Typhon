@@ -454,6 +454,8 @@ enum RenderWorkerCommand {
         sample: crate::egl_renderer::wallpaper::PointerSample,
         dispatch: crate::egl_renderer::wallpaper::PointerDispatch,
     },
+    #[cfg(feature="wallpaper-runtime")]
+    WallpaperSelection{output:u64},
     Shutdown,
 }
 
@@ -663,6 +665,12 @@ impl AtomicRenderWorkerHandle {
 
     pub(crate) const fn busy(&self) -> bool {
         self.busy
+    }
+
+    #[cfg(feature="wallpaper-runtime")]
+    pub(super) fn try_wallpaper_selection(&self,output:u64)->bool{
+        self.initialized&&!self.busy&&!self.fatal.load(Ordering::Acquire)
+            && self.commands.try_send(RenderWorkerCommand::WallpaperSelection{output}).is_ok()
     }
 
     #[cfg(feature = "wallpaper-runtime")]
@@ -2066,6 +2074,13 @@ fn render_worker_loop(
             } => {
                 if let Some(domain) = domain.as_mut() {
                     domain.service_wallpaper_pointer(output, sample, dispatch);
+                }
+            }
+            #[cfg(feature="wallpaper-runtime")]
+            RenderWorkerCommand::WallpaperSelection{output}=>{
+                scheduling_qos::inhibit_render_worker_rt(rt_worker);
+                if let Some(domain)=domain.as_mut(){
+                    if let Err(e)=domain.service_wallpaper_selection(output){eprintln!("wallpaper selection: {e}");}
                 }
             }
             RenderWorkerCommand::Shutdown => {

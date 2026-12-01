@@ -48,6 +48,7 @@ impl NativeRuntime {
                     .find(|ownership| ownership.job.token == pending_token)
                     .map(|ownership| super::super::kms_worker::WorkerInFlight {
                         bundle: ownership.job.identity(),
+                        presentation_properties: None,
                         token: ownership.job.token,
                         transaction_id: ownership.job.transaction_id,
                         output_generation: ownership.job.output_epoch.get(),

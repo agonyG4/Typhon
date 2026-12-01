@@ -1323,6 +1323,7 @@ pub(in crate::egl_renderer) fn promote_checkpoint_cache_causal_state(
             frame_serial,
             snapshot,
             causal_effects,
+            super::super::checkpoint::graph_preserves_ordinary_prefix(graph),
             &mut scene.checkpoint_command_arena,
         );
         scene.frame_stats.checkpoint_arena_reused_commands = scene.checkpoint_command_arena.reused;

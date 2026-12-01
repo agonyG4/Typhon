@@ -1253,6 +1253,7 @@ mod tests {
         AttachablePrimary {
             transaction_id,
             bundle_identity: identity,
+            cursor_revision: None,
             validation_base: KmsValidationBase::Presented {
                 output_id: oblivion_one::core::OutputId::from_raw(1).expect("nonzero output id"),
                 snapshot: PresentedPlaneSnapshot::initial(PresentedCursorState::hidden()),

@@ -289,13 +289,13 @@ impl CompositorState {
     pub(in crate::compositor) fn direct_scanout_scene_analysis(
         &self,
     ) -> DirectScanoutSceneAnalysis {
-        self.direct_scanout_scene_analysis_impl(false, DirectScanoutAnalysisDetail::Full)
+        self.direct_scanout_scene_analysis_impl(false, DirectScanoutAnalysisDetail::Full, false)
     }
 
     pub(in crate::compositor) fn direct_scanout_probe_scene_analysis(
         &self,
     ) -> DirectScanoutSceneAnalysis {
-        self.direct_scanout_scene_analysis_impl(true, DirectScanoutAnalysisDetail::Full)
+        self.direct_scanout_scene_analysis_impl(true, DirectScanoutAnalysisDetail::Full, false)
     }
 
     /// The analysis the presentation path acts on: identical candidate,
@@ -311,6 +311,19 @@ impl CompositorState {
         self.direct_scanout_scene_analysis_impl(
             include_scaled_probe_candidate,
             DirectScanoutAnalysisDetail::Decision,
+            super::presentation_coverage::coverage_cache_enabled(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::compositor) fn direct_scanout_scene_decision_with_coverage_cache(
+        &self,
+        include_scaled_probe_candidate: bool,
+    ) -> DirectScanoutSceneAnalysis {
+        self.direct_scanout_scene_analysis_impl(
+            include_scaled_probe_candidate,
+            DirectScanoutAnalysisDetail::Decision,
+            true,
         )
     }
 
@@ -318,6 +331,7 @@ impl CompositorState {
         &self,
         include_scaled_probe_candidate: bool,
         detail: DirectScanoutAnalysisDetail,
+        allow_coverage_cache: bool,
     ) -> DirectScanoutSceneAnalysis {
         let output_size = BufferSize::new(self.output_size.width, self.output_size.height)
             .expect("configured output size is nonzero");
@@ -351,8 +365,11 @@ impl CompositorState {
         }
         let output_rect = SurfaceTargetRect::new(0, 0, output_size.width, output_size.height);
         let render_targets = scene.render_targets();
-        let coverage =
-            self.presentation_coverage_analysis_for_scene(&scene, render_targets.as_ref());
+        let coverage = self.presentation_coverage_analysis_for_scene(
+            &scene,
+            render_targets.as_ref(),
+            allow_coverage_cache,
+        );
         let active_drag_icon_visible = self
             .active_drag_icon_surface_id()
             .into_iter()

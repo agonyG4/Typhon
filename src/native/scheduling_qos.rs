@@ -2405,7 +2405,7 @@ fn record_reactor_degradation(manager: &QosManager, tid: i32, reason: &str) {
 
 /// Add child restoration to every managed process launch. This pre-exec hook
 /// uses only setrlimit/setpriority and is safe in the post-fork child.
-pub(crate) fn prepare_child_scheduling(command: &mut std::process::Command) {
+pub fn prepare_child_scheduling(command: &mut std::process::Command) {
     let Some(manager) = MANAGER.get() else {
         return;
     };
@@ -4776,7 +4776,7 @@ mod tests {
     fn managed_child_launches_restore_startup_nice_and_rt_limit() {
         let qos = include_str!("scheduling_qos.rs");
         let child_setup = qos
-            .split_once("pub(crate) fn prepare_child_scheduling")
+            .split_once("pub fn prepare_child_scheduling")
             .expect("child QoS restoration hook exists")
             .1;
         assert!(child_setup.contains("command.pre_exec"));

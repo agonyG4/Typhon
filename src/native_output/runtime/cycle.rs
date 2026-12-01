@@ -39,7 +39,6 @@ mod cycle_direct;
 pub(super) mod direct_fallback;
 #[path = "cycle/pageflip.rs"]
 mod pageflip;
-pub(super) use pageflip::abandon_overtaken_ready;
 pub(crate) use pageflip::recover_or_arm_suspended_output_ownership;
 pub(super) use pageflip::terminalize_suspended_frame_for_variable_retry;
 pub(super) use pageflip::terminalize_unsubmitted_frame_for_reconfiguration;
@@ -51,6 +50,7 @@ pub(crate) use pageflip::validate_reconfiguration_frame_ownership_with_arbiter;
 pub(crate) use pageflip::{
     ExplicitWorkerReplanRequest, preflight_explicit_worker_replan, restore_explicit_worker_replan,
 };
+pub(super) use pageflip::{abandon_overtaken_ready, observe_pending_render_fence};
 pub fn run(
     server: OwnCompositorServer,
     app: Vec<String>,
@@ -2298,7 +2298,7 @@ impl NativeRuntime {
                 }
             }
         }
-        if service_explicit_sync {
+        if service_explicit_sync && acquire_watches.has_fallback_requests() {
             for request in acquire_watches.retry_fallback(monotonic_now_ns()?, acquire_notifier) {
                 if server.mark_acquire_commit_ready(
                     request.commit_id,

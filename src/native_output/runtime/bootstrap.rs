@@ -755,6 +755,10 @@ impl NativeRuntime {
                 forced_shutdown_pacing_settled: None,
                 frame_scheduler,
                 wallpaper_next_tick_ns: None,
+                #[cfg(feature="wallpaper-runtime")]
+                wallpaper_selection_revision:0,
+                #[cfg(feature="wallpaper-runtime")]
+                wallpaper_selection:None,
                 #[cfg(feature = "wallpaper-runtime")]
                 wallpaper_pointer_next_ns: None,
                 #[cfg(feature = "wallpaper-runtime")]
@@ -785,7 +789,7 @@ impl NativeRuntime {
                 last_software_cursor_damage,
                 last_client_cursor_path,
                 render_demand_coalesced_count: 0,
-                direct_render_deferred: false,
+                direct_render_retry_deadline_ns: None,
                 frame_index,
                 mismatched_pageflip_events,
                 stale_pageflip_events,
@@ -825,6 +829,10 @@ impl NativeRuntime {
             event_loop,
             #[cfg(feature = "wallpaper-runtime")]
             wallpaper_discovery: None,
+            #[cfg(feature="wallpaper-runtime")]
+            wallpaper_discovery_retry_ns:None,
+            #[cfg(feature="wallpaper-runtime")]
+            wallpaper_status_retry_ns:None,
             dmem_foreground,
             dmabuf_gpu_release_registry: DmabufGpuReleaseRegistry::default(),
             control_server,
@@ -1144,8 +1152,7 @@ impl NativeRuntime {
                 .as_ref()
                 .map(|size| (size.width_mm, size.height_mm)),
         );
-        server.set_output_size(target.width, target.height);
-        server.set_output_refresh_rate(output_refresh_rate);
+        server.set_output_mode(target.width, target.height, output_refresh_rate);
         let cursor_store = CursorConfigurationStore::from_environment()
             .unwrap_or_else(CursorConfigurationStore::unavailable);
         let cursor_manager =
@@ -1705,16 +1712,30 @@ impl NativeRuntime {
                     diagnostic.global, diagnostic.enabled, diagnostic.reason
                 );
             }
-            let window_capture_formats = if matches!(&scanout,
-                crate::native_output::scanout::NativeScanoutBackend::AtomicEglGbm(_)) {
-                scanout.dmabuf_feedback().formats().iter()
-                    .filter(|format| matches!(format.format.as_fourcc(), 0x34325258 | 0x34325241)
-                        && format.modifier != oblivion_one::render_backend::buffer::DrmModifier::INVALID)
-                    .map(|format| oblivion_one::compositor::gpu_protocol_capabilities::GpuFormat::new(
-                        format.format.as_fourcc(), format.modifier.0))
+            let window_capture_formats = if matches!(
+                &scanout,
+                crate::native_output::scanout::NativeScanoutBackend::AtomicEglGbm(_)
+            ) {
+                scanout
+                    .dmabuf_feedback()
+                    .formats()
+                    .iter()
+                    .filter(|format| {
+                        matches!(format.format.as_fourcc(), 0x34325258 | 0x34325241)
+                            && format.modifier
+                                != oblivion_one::render_backend::buffer::DrmModifier::INVALID
+                    })
+                    .map(|format| {
+                        oblivion_one::compositor::gpu_protocol_capabilities::GpuFormat::new(
+                            format.format.as_fourcc(),
+                            format.modifier.0,
+                        )
+                    })
                     .filter(|format| capabilities.dmabuf_formats().contains(format))
                     .collect()
-            } else { Vec::new() };
+            } else {
+                Vec::new()
+            };
             server.enable_gpu_buffer_protocols_with_capabilities(capabilities);
             server.set_window_capture_dmabuf_formats(window_capture_formats);
         }

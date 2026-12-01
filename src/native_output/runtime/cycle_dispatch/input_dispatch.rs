@@ -233,7 +233,7 @@ impl NativeRuntime {
             if timing_enabled {
                 pointer_timing.record_input_service_start(monotonic_now_ns()?);
             }
-            server.begin_native_input_batch();
+            let client_flush = server.with_native_input_batch(|server| -> NativeResult<()> {
             if service_hardware_input {
                 let continuation = input_epoch.backlog_pending();
                 let input_epoch_id = input_epoch.begin(continuation);
@@ -455,11 +455,9 @@ impl NativeRuntime {
                     ) {
                         if *cursor_preference == NativeCursorPreference::Hardware {
                             let shutdown_result = acquire_watches.shutdown(event_loop);
-                            let _ = server.end_native_input_batch();
                             shutdown_result?;
                             return Err(error.into());
                         }
-                        let _ = server.end_native_input_batch();
                         return Err(error.into());
                     }
                     let application = match apply_native_input_effect(
@@ -477,7 +475,6 @@ impl NativeRuntime {
                     ) {
                         Ok(application) => application,
                         Err(error) => {
-                            let _ = server.end_native_input_batch();
                             return Err(error);
                         }
                     };
@@ -617,11 +614,9 @@ impl NativeRuntime {
                 ) {
                     if *cursor_preference == NativeCursorPreference::Hardware {
                         let shutdown_result = acquire_watches.shutdown(event_loop);
-                        let _ = server.end_native_input_batch();
                         shutdown_result?;
                         return Err(error.into());
                     }
-                    let _ = server.end_native_input_batch();
                     return Err(error.into());
                 }
                 let application = match apply_native_input_effect(
@@ -639,7 +634,6 @@ impl NativeRuntime {
                 ) {
                     Ok(application) => application,
                     Err(error) => {
-                        let _ = server.end_native_input_batch();
                         return Err(error);
                     }
                 };
@@ -672,7 +666,6 @@ impl NativeRuntime {
                 legacy_cursor,
                 input_state,
             ) {
-                let _ = server.end_native_input_batch();
                 return Err(error.into());
             }
             if let Some(start_ns) = cursor_sync_start_at_ns {
@@ -720,7 +713,8 @@ impl NativeRuntime {
                 *cursor_scheduling_policy,
                 cursor_service_opportunity,
             );
-            let client_flush = server.end_native_input_batch()?;
+                Ok(())
+            })?;
             if timing_enabled {
                 pointer_timing.record_input_service_end(monotonic_now_ns()?);
             }

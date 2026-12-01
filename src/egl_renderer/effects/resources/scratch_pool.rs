@@ -31,20 +31,35 @@ impl EffectResourcePool {
         {
             texture.checked_out = true;
             texture.last_used = self.clock;
+            let previous_epoch = texture.scratch_epoch;
+            let previously_reused = texture.scratch_reused_across_frames;
+            let was_scratch = texture.purpose == EffectTexturePurpose::Scratch;
             texture.purpose = purpose;
             texture.scratch_epoch = 0;
+            texture.scratch_reused_across_frames = false;
+            texture.last_scratch_use = None;
             self.reuse_count = self.reuse_count.saturating_add(1);
             let id = texture.id;
             let mut checked_out = texture.clone();
             if purpose == EffectTexturePurpose::Scratch {
+                let previous_activity_epoch = self.scratch_residency.epoch;
                 let epoch = self.record_scratch_checkout(activity_time);
                 if let Some(cached) = self
                     .textures
                     .get_mut(&key)
                     .and_then(|textures| textures.iter_mut().find(|texture| texture.id == id))
                 {
+                    let recurring = was_scratch
+                        && previous_activity_epoch <= epoch
+                        && previous_epoch != 0
+                        && previous_epoch <= epoch
+                        && (previously_reused || previous_epoch < epoch);
                     cached.scratch_epoch = epoch;
+                    cached.scratch_reused_across_frames = recurring;
                     checked_out.scratch_epoch = epoch;
+                    checked_out.scratch_reused_across_frames = recurring;
+                    cached.last_scratch_use = self.scratch_residency.last_activity_at;
+                    checked_out.last_scratch_use = cached.last_scratch_use;
                 }
             }
             return Ok(checked_out);
@@ -54,7 +69,7 @@ impl EffectResourcePool {
             // Advance to this frame's epoch first so only the previous frame's
             // working set stays protected.
             self.record_scratch_checkout(activity_time);
-            self.request_stale_scratch_trim();
+            self.request_stale_scratch_trim(activity_time, bytes);
         }
         self.evict_until_fits(bytes);
         let new_current = self
@@ -81,6 +96,8 @@ impl EffectResourcePool {
             checked_out: true,
             purpose,
             scratch_epoch: 0,
+            scratch_reused_across_frames: false,
+            last_scratch_use: None,
             identity: crate::gpu_residency::GpuResourceIdentity::new(
                 self.event_counters.generation(),
                 id,
@@ -99,29 +116,52 @@ impl EffectResourcePool {
                 .and_then(|textures| textures.iter_mut().find(|cached| cached.id == id))
             {
                 cached.scratch_epoch = epoch;
+                cached.last_scratch_use = self.scratch_residency.last_activity_at;
             }
             let mut checked_out = texture;
             checked_out.scratch_epoch = epoch;
+            checked_out.last_scratch_use = self.scratch_residency.last_activity_at;
             Ok(checked_out)
         } else {
             Ok(texture)
         }
     }
 
-    /// Exact-size keys mean a resize or animation misses on almost every frame.
-    /// Without this, idle scratch from earlier frames piles up to the hard
-    /// budget until the 2 s warm trim. Pulling the warm deadline in lets the
-    /// next idle maintenance pass (which also drops the effect FBOs that may
-    /// still reference those textures) retire it between frames.
-    fn request_stale_scratch_trim(&mut self) {
+    /// Extra warm residency for proven recurring sizes, bounded by the hard cap.
+    fn adaptive_scratch_allowance(&self) -> u64 {
+        // Additional idle residency only; never increases the hard budget.
+        (self.budget_bytes / 8).min(32 * 1024 * 1024)
+    }
+
+    /// Batch resize/animation misses without delaying pressure retirement.
+    fn request_stale_scratch_trim(&mut self, now: Option<Instant>, requested_bytes: u64) {
+        let now = now
+            .or(self.scratch_residency.last_activity_at)
+            .unwrap_or_else(Instant::now);
+        let urgent = self.current_bytes.saturating_add(requested_bytes)
+            >= self.budget_bytes.saturating_sub(self.budget_bytes / 4);
+        let deadline = self.scratch_residency.miss_trim_deadline(now, urgent);
+        // A deadline that is already earlier needs no new scan.
+        if self.scratch_residency.warm_trim_armed_by(deadline) {
+            return;
+        }
         let residency = &self.scratch_residency;
+        let mut allowance = self.adaptive_scratch_allowance();
         let stale_scratch_exists = self.textures.values().flatten().any(|texture| {
-            texture.purpose == EffectTexturePurpose::Scratch
-                && !texture.checked_out
-                && !residency.protects_epoch(texture.scratch_epoch)
+            if texture.purpose != EffectTexturePurpose::Scratch
+                || texture.checked_out
+                || residency.protects_epoch(texture.scratch_epoch)
+            {
+                return false;
+            }
+            if residency.protects_recurring(texture, now) && texture.bytes <= allowance {
+                allowance -= texture.bytes;
+                return false;
+            }
+            true
         });
         if stale_scratch_exists {
-            self.scratch_residency.arm_warm_trim_now(Instant::now());
+            self.scratch_residency.arm_warm_trim_now(deadline);
         }
     }
 
@@ -169,6 +209,8 @@ impl EffectResourcePool {
             cached.purpose = EffectTexturePurpose::Scratch;
             if !was_scratch {
                 cached.scratch_epoch = 0;
+                cached.scratch_reused_across_frames = false;
+                cached.last_scratch_use = None;
             }
             (was_scratch, cached.scratch_epoch)
         };
@@ -200,6 +242,8 @@ impl EffectResourcePool {
             cached.purpose = purpose;
             if purpose != EffectTexturePurpose::Scratch {
                 cached.scratch_epoch = 0;
+                cached.scratch_reused_across_frames = false;
+                cached.last_scratch_use = None;
             }
         }
     }
@@ -218,6 +262,8 @@ impl EffectResourcePool {
         if update.wrapped {
             for texture in self.textures.values_mut().flatten() {
                 texture.scratch_epoch = 0;
+                texture.scratch_reused_across_frames = false;
+                texture.last_scratch_use = None;
             }
         }
         update.epoch
@@ -240,8 +286,8 @@ impl EffectResourcePool {
             return scratch_residency::ScratchTrimBatch::default();
         }
 
-        let protected_start = self.scratch_residency.epoch.saturating_sub(1).max(1);
-        let protected_end = self.scratch_residency.epoch;
+        let residency = &self.scratch_residency;
+        let mut allowance = self.adaptive_scratch_allowance();
         let mut retired = Vec::new();
         let mut estimated_bytes = 0_u64;
         let mut more_eligible = false;
@@ -258,10 +304,15 @@ impl EffectResourcePool {
                 }
 
                 let eligible = kind == scratch_residency::ScratchTrimKind::Cold
-                    || texture.scratch_epoch == 0
-                    || texture.scratch_epoch < protected_start
-                    || texture.scratch_epoch > protected_end;
+                    || !residency.protects_epoch(texture.scratch_epoch);
                 if !eligible {
+                    return true;
+                }
+                if kind == scratch_residency::ScratchTrimKind::Warm
+                    && residency.protects_recurring(texture, now)
+                    && texture.bytes <= allowance
+                {
+                    allowance -= texture.bytes;
                     return true;
                 }
 

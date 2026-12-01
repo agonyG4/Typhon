@@ -457,3 +457,59 @@ fn residency_summary_protects_the_current_scanout_slot() {
     assert_eq!(summary.reusable_count, 0);
     assert_eq!(summary.compositor_owned_estimated_bytes, 3 * 10 * 10 * 4);
 }
+
+#[cfg(test)]
+mod invariant_proof_tests {
+    use super::*;
+
+    #[test]
+    fn structural_proof_cannot_hide_mutated_ownership_or_domain() {
+        let current = OutputSlotId::new(0).unwrap();
+        let mut swap =
+            AtomicOutputSwapchain::from_presented_slots(explicit_slot_set(), current, 1).unwrap();
+        assert!(swap.validate_invariants_diagnostic().is_ok());
+        assert!(
+            swap.invariant_proof
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .matches(&swap)
+        );
+        swap.rendering = Some(current);
+        assert_eq!(
+            swap.validate_invariants_diagnostic(),
+            swap.validate_invariants_uncached()
+        );
+        assert!(swap.invariant_proof.borrow().is_none());
+        swap.rendering = None;
+        let slot = swap.acquire_render_slot().unwrap();
+        let frame = test_frame(
+            &swap,
+            slot,
+            test_target(1, 1, PresentationTargetReason::Normal),
+        );
+        swap.finish_render_owned(frame).unwrap();
+        assert!(swap.validate_invariants_diagnostic().is_ok());
+        assert!(
+            swap.invariant_proof
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .matches(&swap)
+        );
+        let original_timing = swap.ready.as_ref().unwrap().presentation_timing;
+        swap.ready.as_mut().unwrap().presentation_timing = KmsPresentationTiming::variable(1);
+        assert!(matches!(
+            swap.validate_invariants_diagnostic(),
+            Err(OutputSwapchainInvariantError::FramePresentationDomainInvalid { .. })
+        ));
+        swap.ready.as_mut().unwrap().presentation_timing = original_timing;
+        assert!(swap.validate_invariants_diagnostic().is_ok());
+        swap.ready.as_mut().unwrap().pool_generation = 2;
+        assert_eq!(
+            swap.validate_invariants_diagnostic(),
+            swap.validate_invariants_uncached()
+        );
+        assert!(swap.invariant_proof.borrow().is_none());
+    }
+}

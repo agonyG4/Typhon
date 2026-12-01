@@ -1,3 +1,5 @@
+use crate::egl_renderer::GlProgram;
+
 use super::*;
 
 #[cfg(test)]
@@ -248,6 +250,74 @@ impl From<&oblivion_one::effects::GraphTexturePlan> for FullscreenTextureLayout 
     }
 }
 
+/// Program authority is confined to one sequential backdrop build.
+/// Texture realization, attachment, release and timing queries do not
+/// select programs. Standalone graph passes never inherit this state.
+#[derive(Default)]
+pub(super) struct KawaseChainState {
+    program: Option<GlProgram>,
+    fixed_state_established: bool,
+    uniforms: Option<KawaseUniformValues>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KawaseUniformValues {
+    target_flip: bool,
+    input_flip: bool,
+    texel: [u32; 2],
+    radius: u32,
+    output_size: Option<[u32; 2]>,
+}
+
+impl KawaseUniformValues {
+    // Uniform values are exact IEEE bits, not approximate comparisons.
+    fn writes_since(self, previous: Option<Self>) -> [bool; 6] {
+        [
+            previous.is_none_or(|p| p.target_flip != self.target_flip),
+            previous.is_none_or(|p| p.input_flip != self.input_flip),
+            previous.is_none(), // sampler is always texture unit zero
+            previous.is_none_or(|p| p.texel != self.texel),
+            previous.is_none_or(|p| p.radius != self.radius),
+            self.output_size.is_some()
+                && previous.is_none_or(|p| p.output_size != self.output_size),
+        ]
+    }
+}
+
+impl KawaseChainState {
+    fn needs_program(&mut self, program: GlProgram) -> bool {
+        if self.program == Some(program) {
+            false
+        } else {
+            self.program = Some(program);
+            self.uniforms = None;
+            true
+        }
+    }
+
+    fn take_fixed_state(&mut self) -> bool {
+        !std::mem::replace(&mut self.fixed_state_established, true)
+    }
+
+    fn uniform_writes(&mut self, values: KawaseUniformValues) -> [bool; 6] {
+        values.writes_since(self.uniforms.replace(values))
+    }
+
+    pub(super) fn finish(&self, gl: &glow::Context) {
+        if self.fixed_state_established {
+            unsafe {
+                gl.bind_vertex_array(None);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+        }
+    }
+}
+
+pub(super) enum KawasePassBoundary<'a> {
+    Restore(EffectFramebufferTarget),
+    SharedChain(&'a mut KawaseChainState),
+}
+
 /// Shared fullscreen Kawase draw primitive. Ordinary graph passes translate
 /// their plans into this texture-only input; frame-shared builds provide the
 /// same texture metadata without a graph pass or an effect instance owner.
@@ -263,7 +333,7 @@ pub(super) fn execute_kawase_texture_stage(
     shader_variant: u8,
     framebuffer_origin: OutputFramebufferOrigin,
     damage: Option<(&EffectRegion, &oblivion_one::effects::GraphTexturePlan)>,
-    targets: EffectExecutionTargets,
+    mut boundary: KawasePassBoundary<'_>,
 ) -> RendererResult<()> {
     let module = match kind {
         RenderPassKind::DualKawaseDownsample => {
@@ -283,6 +353,7 @@ pub(super) fn execute_kawase_texture_stage(
     );
     let program = renderer.runtime.effect_shaders.lookup(shader_key)?;
     let (vertex_array, _) = renderer.ensure_effect_quad()?;
+    let shared_chain = matches!(&boundary, KawasePassBoundary::SharedChain(_));
     let _canonical_dither_restore = canonical_offscreen_dither_restore(
         renderer.gl,
         renderer.runtime.canonical_blur_semantics_policy,
@@ -294,7 +365,16 @@ pub(super) fn execute_kawase_texture_stage(
         .bind_render_target(renderer.gl, output_texture)?;
     #[cfg(test)]
     let _dither_restore = establish_test_offscreen_dither_state(renderer.gl);
-    establish_effect_pass_blend_state(renderer.gl, EffectPassBlendMode::Replace);
+    let establish_fixed_state = match &mut boundary {
+        KawasePassBoundary::Restore(_) => true,
+        KawasePassBoundary::SharedChain(state) => {
+            debug_assert!(damage.is_none(), "shared chain owns full-target draws");
+            state.take_fixed_state()
+        }
+    };
+    if establish_fixed_state {
+        establish_effect_pass_blend_state(renderer.gl, EffectPassBlendMode::Replace);
+    }
     let target_flip_y = effect_target_requires_logical_y_flip(false, framebuffer_origin);
     let input_flip_y = effect_input_requires_sample_y_flip(input_layout.origin);
     unsafe {
@@ -304,66 +384,104 @@ pub(super) fn execute_kawase_texture_stage(
             output_layout.width as i32,
             output_layout.height as i32,
         );
-        renderer.gl.use_program(Some(program));
-        if let Some(location) = uniform_location(
-            &mut renderer.runtime.effect_shaders,
-            renderer.gl,
-            shader_key,
-            program,
-            "u_effect_target_flip_y",
-        ) {
+        let select_program = match &mut boundary {
+            KawasePassBoundary::Restore(_) => true,
+            KawasePassBoundary::SharedChain(state) => state.needs_program(program),
+        };
+        if select_program {
+            renderer.gl.use_program(Some(program));
+        }
+        let texel = [
+            1.0 / input_layout.width.max(1) as f32,
+            1.0 / input_layout.height.max(1) as f32,
+        ];
+        let output_size =
+            (kind == RenderPassKind::DualKawaseUpsample && shader_variant == 1).then(|| {
+                [
+                    output_layout.width.max(1) as f32,
+                    output_layout.height.max(1) as f32,
+                ]
+            });
+        let values = KawaseUniformValues {
+            target_flip: target_flip_y,
+            input_flip: input_flip_y,
+            texel: texel.map(f32::to_bits),
+            radius: blur_radius.to_bits(),
+            output_size: output_size.map(|size| size.map(f32::to_bits)),
+        };
+        let writes = match &mut boundary {
+            KawasePassBoundary::Restore(_) => values.writes_since(None),
+            KawasePassBoundary::SharedChain(state) => state.uniform_writes(values),
+        };
+        if writes[0]
+            && let Some(location) = uniform_location(
+                &mut renderer.runtime.effect_shaders,
+                renderer.gl,
+                shader_key,
+                program,
+                "u_effect_target_flip_y",
+            )
+        {
             renderer
                 .gl
                 .uniform_1_i32(Some(&location), i32::from(target_flip_y));
         }
-        if let Some(location) = uniform_location(
-            &mut renderer.runtime.effect_shaders,
-            renderer.gl,
-            shader_key,
-            program,
-            "u_effect_input_flip_y",
-        ) {
+        if writes[1]
+            && let Some(location) = uniform_location(
+                &mut renderer.runtime.effect_shaders,
+                renderer.gl,
+                shader_key,
+                program,
+                "u_effect_input_flip_y",
+            )
+        {
             renderer
                 .gl
                 .uniform_1_i32(Some(&location), i32::from(input_flip_y));
         }
-        renderer.gl.active_texture(glow::TEXTURE0);
+        if establish_fixed_state {
+            renderer.gl.active_texture(glow::TEXTURE0);
+        }
         renderer
             .gl
             .bind_texture(glow::TEXTURE_2D, Some(input_texture));
-        if let Some(location) = uniform_location(
-            &mut renderer.runtime.effect_shaders,
-            renderer.gl,
-            shader_key,
-            program,
-            "u_effect_input",
-        ) {
+        if writes[2]
+            && let Some(location) = uniform_location(
+                &mut renderer.runtime.effect_shaders,
+                renderer.gl,
+                shader_key,
+                program,
+                "u_effect_input",
+            )
+        {
             renderer.gl.uniform_1_i32(Some(&location), 0);
         }
-        if let Some(location) = uniform_location(
-            &mut renderer.runtime.effect_shaders,
-            renderer.gl,
-            shader_key,
-            program,
-            "u_effect_texel_size",
-        ) {
-            renderer.gl.uniform_2_f32(
-                Some(&location),
-                1.0 / input_layout.width.max(1) as f32,
-                1.0 / input_layout.height.max(1) as f32,
-            );
+        if writes[3]
+            && let Some(location) = uniform_location(
+                &mut renderer.runtime.effect_shaders,
+                renderer.gl,
+                shader_key,
+                program,
+                "u_effect_texel_size",
+            )
+        {
+            renderer
+                .gl
+                .uniform_2_f32(Some(&location), texel[0], texel[1]);
         }
-        if let Some(location) = uniform_location(
-            &mut renderer.runtime.effect_shaders,
-            renderer.gl,
-            shader_key,
-            program,
-            "u_effect_blur_radius",
-        ) {
+        if writes[4]
+            && let Some(location) = uniform_location(
+                &mut renderer.runtime.effect_shaders,
+                renderer.gl,
+                shader_key,
+                program,
+                "u_effect_blur_radius",
+            )
+        {
             renderer.gl.uniform_1_f32(Some(&location), blur_radius);
         }
-        if kind == RenderPassKind::DualKawaseUpsample
-            && shader_variant == 1
+        if writes[5]
+            && let Some(size) = output_size
             && let Some(location) = uniform_location(
                 &mut renderer.runtime.effect_shaders,
                 renderer.gl,
@@ -372,25 +490,33 @@ pub(super) fn execute_kawase_texture_stage(
                 "u_effect_output_size",
             )
         {
-            renderer.gl.uniform_2_f32(
-                Some(&location),
-                output_layout.width.max(1) as f32,
-                output_layout.height.max(1) as f32,
-            );
+            renderer.gl.uniform_2_f32(Some(&location), size[0], size[1]);
         }
-        renderer.gl.bind_vertex_array(Some(vertex_array));
+        if establish_fixed_state {
+            renderer.gl.bind_vertex_array(Some(vertex_array));
+        }
         if let Some((damage, output_plan)) = damage {
             draw_damage_scissors(renderer.gl, damage, output_plan, framebuffer_origin, None);
         } else {
-            renderer.gl.disable(glow::SCISSOR_TEST);
+            if establish_fixed_state {
+                renderer.gl.disable(glow::SCISSOR_TEST);
+            }
             renderer.gl.draw_arrays(glow::TRIANGLES, 0, 6);
         }
-        renderer.gl.bind_vertex_array(None);
+        if !shared_chain {
+            renderer.gl.bind_vertex_array(None);
+        }
+        // Resource realization can bind a newly allocated texture between
+        // stages; never cache input bindings across that boundary.
         renderer.gl.bind_texture(glow::TEXTURE_2D, None);
     }
     // Establishing composition replaces both framebuffer bindings and restores
     // viewport, scissor and blend state; no intermediate default FBO is needed.
-    renderer.establish_effect_composition_state(targets.composition_draw);
+    // A standalone graph pass restores the scene; the sequential shared
+    // backdrop chain owns this boundary and restores once after the chain.
+    if let KawasePassBoundary::Restore(target) = boundary {
+        renderer.establish_effect_composition_state(target);
+    }
     Ok(())
 }
 
@@ -1402,7 +1528,7 @@ fn execute_fullscreen_pass_impl(
             variant,
             framebuffer_origin,
             Some((execution_damage, output_plan)),
-            targets,
+            KawasePassBoundary::Restore(targets.composition_draw),
         );
     }
     let module = if blur_shader {
@@ -1609,7 +1735,10 @@ fn execute_fullscreen_pass_impl(
             .coverage
             .as_ref()
             .filter(|coverage| coverage.is_enabled())
-            .map_or(1.0, oblivion_one::effects::EffectCoverage::composite_opacity)
+            .map_or(
+                1.0,
+                oblivion_one::effects::EffectCoverage::composite_opacity,
+            )
     } else {
         1.0
     };
@@ -2154,4 +2283,56 @@ pub(super) fn trusted_effect_output_size(
     _stage_texture_size: (u32, u32),
 ) -> (f32, f32) {
     (renderer_size.0 as f32, renderer_size.1 as f32)
+}
+
+#[cfg(test)]
+mod kawase_chain_state_tests {
+    use super::*;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn chain_state_reuses_fixed_state_and_bit_exact_uniforms() {
+        let mut chain = KawaseChainState::default();
+        let a = glow::NativeProgram(NonZeroU32::new(1).unwrap());
+        let b = glow::NativeProgram(NonZeroU32::new(2).unwrap());
+        let values = KawaseUniformValues {
+            target_flip: false,
+            input_flip: false,
+            texel: [1, 2],
+            radius: 3,
+            output_size: Some([4, 5]),
+        };
+        assert!(chain.take_fixed_state());
+        assert!(!chain.take_fixed_state());
+        assert!(chain.needs_program(a));
+        assert_eq!(chain.uniform_writes(values), [true; 6]);
+        assert!(!chain.needs_program(a));
+        assert_eq!(chain.uniform_writes(values), [false; 6]);
+        let changed = KawaseUniformValues {
+            texel: [6, 7],
+            ..values
+        };
+        assert_eq!(
+            chain.uniform_writes(changed),
+            [false, false, false, true, false, false]
+        );
+        assert!(chain.needs_program(b));
+        assert_eq!(chain.uniform_writes(changed), [true; 6]);
+        assert!(chain.needs_program(a));
+        assert_eq!(chain.uniform_writes(values), [true; 6]);
+    }
+
+    #[test]
+    fn selects_only_program_transitions_and_never_inherits_an_old_chain() {
+        let a = glow::NativeProgram(NonZeroU32::new(1).unwrap());
+        let b = glow::NativeProgram(NonZeroU32::new(2).unwrap());
+        let c = glow::NativeProgram(NonZeroU32::new(3).unwrap());
+        let mut chain = KawaseChainState::default();
+        let actual = [a, b, b, b, c, c, c, c].map(|p| chain.needs_program(p));
+        assert_eq!(
+            actual,
+            [true, true, false, false, true, false, false, false]
+        );
+        assert!(KawaseChainState::default().needs_program(c));
+    }
 }

@@ -2965,9 +2965,8 @@ impl NativeRuntime {
             target.height,
             self.head.output_refresh_rate.rounded_hz()
         );
-        self.server.set_output_size(target.width, target.height);
         self.server
-            .set_output_refresh_rate(self.head.output_refresh_rate);
+            .set_output_mode(target.width, target.height, self.head.output_refresh_rate);
         let input_effect = self
             .input_state
             .reconfigure_output_bounds(target.width, target.height);

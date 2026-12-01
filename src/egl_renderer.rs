@@ -51,12 +51,12 @@ mod scene_state;
 pub(crate) mod screencopy_blit;
 mod vertex_stream;
 // Not admitted to client feedback until the raw plane importer is qualified.
-#[allow(dead_code)]
-mod yuv;
-#[cfg(feature = "wallpaper-runtime")]
-pub(crate) mod wallpaper_color;
 #[cfg(feature = "wallpaper-runtime")]
 pub(crate) mod wallpaper;
+#[cfg(feature = "wallpaper-runtime")]
+pub(crate) mod wallpaper_color;
+#[allow(dead_code)]
+mod yuv;
 
 pub(in crate::egl_renderer) use checkpoint::{
     CheckpointCausalState, EglCheckpointSceneCausalSnapshot,
@@ -279,13 +279,32 @@ impl GlesSceneRenderer {
         display: egl::Display,
         now: std::time::Instant,
     ) {
+        let previous_layer = self
+            .resources
+            .wallpaper_pixel_source()
+            .map(|(layer, _)| layer);
         if self
             .wallpaper
             .maintain_visibility(egl, display, &self.gl, now)
         {
             self.resources
                 .set_wallpaper_texture(self.wallpaper.texture());
-            self.note_wallpaper_content_changed();
+            self.note_wallpaper_content_changed(
+                previous_layer
+                    != self
+                        .resources
+                        .wallpaper_pixel_source()
+                        .map(|(layer, _)| layer),
+            );
+        }
+    }
+
+    #[cfg(feature="wallpaper-runtime")]
+    pub(crate) fn apply_wallpaper_selection(&mut self,egl:&EglInstance,display:egl::Display,output:u64){
+        let previous=self.resources.wallpaper_pixel_source().map(|(layer,_)|layer);
+        if self.wallpaper.apply_selection(egl,display,&self.gl,output){
+            self.resources.set_wallpaper_texture(self.wallpaper.texture());
+            self.note_wallpaper_content_changed(previous!=self.resources.wallpaper_pixel_source().map(|(layer,_)|layer));
         }
     }
 
@@ -300,8 +319,12 @@ impl GlesSceneRenderer {
     }
 
     #[cfg(feature = "wallpaper-runtime")]
-    fn note_wallpaper_content_changed(&mut self) {
-        self.wallpaper_revision.changed();
+    fn note_wallpaper_content_changed(&mut self, source_changed: bool) {
+        if source_changed {
+            self.wallpaper_revision.source_changed();
+        } else {
+            self.wallpaper_revision.changed();
+        }
         // Native pixels enter the ordinary checkpoint command identity.
         // Existing causal prefix/region proofs invalidate dependent effects,
         // without dropping unrelated textures or the reusable causal arena.
@@ -800,10 +823,16 @@ impl GlesSceneRenderer {
         framebuffer_origin: OutputFramebufferOrigin,
         include_cursor: bool,
     ) -> RendererResult<Vec<u8>> {
-        self.capture_scene_with(egl, egl_display, request, framebuffer_origin, include_cursor,
+        self.capture_scene_with(
+            egl,
+            egl_display,
+            request,
+            framebuffer_origin,
+            include_cursor,
             |renderer, framebuffer, dimensions, origin, preserve_alpha| {
                 renderer.read_capture_pixels(framebuffer, dimensions, origin, preserve_alpha)
-            })
+            },
+        )
     }
 
     /// Render a window in isolation and copy it into an imported DMA-BUF
@@ -816,16 +845,31 @@ impl GlesSceneRenderer {
         destination: glow::Framebuffer,
     ) -> RendererResult<()> {
         if request.window_preview.is_none() {
-            return Err(io::Error::other("DMA-BUF window capture requires an isolated preview").into());
+            return Err(
+                io::Error::other("DMA-BUF window capture requires an isolated preview").into(),
+            );
         }
-        self.capture_scene_with(egl, egl_display, request,
-            OutputFramebufferOrigin::TopLeftScanout, false,
+        self.capture_scene_with(
+            egl,
+            egl_display,
+            request,
+            OutputFramebufferOrigin::TopLeftScanout,
+            false,
             |renderer, framebuffer, dimensions, _, _| {
-                screencopy_blit::blit_framebuffer_region(&renderer.gl, framebuffer, destination,
+                screencopy_blit::blit_framebuffer_region(
+                    &renderer.gl,
+                    framebuffer,
+                    destination,
                     screencopy_blit::ScreencopyBlitRegion {
-                        x: 0, y: 0, width: dimensions.width, height: dimensions.height,
-                    }).map_err(Into::into)
-            })
+                        x: 0,
+                        y: 0,
+                        width: dimensions.width,
+                        height: dimensions.height,
+                    },
+                )
+                .map_err(Into::into)
+            },
+        )
     }
 
     fn capture_scene_with<T>(
@@ -835,9 +879,13 @@ impl GlesSceneRenderer {
         mut request: EglSceneDrawRequest<'_>,
         framebuffer_origin: OutputFramebufferOrigin,
         include_cursor: bool,
-        finish: impl Fn(&Self, glow::Framebuffer,
+        finish: impl Fn(
+            &Self,
+            glow::Framebuffer,
             crate::native_output::screen_capture::CaptureDimensions,
-            OutputFramebufferOrigin, bool) -> RendererResult<T>,
+            OutputFramebufferOrigin,
+            bool,
+        ) -> RendererResult<T>,
     ) -> RendererResult<T> {
         let dimensions = crate::native_output::screen_capture::CaptureDimensions::checked(
             request.width,
@@ -955,7 +1003,13 @@ impl GlesSceneRenderer {
                         image.height,
                         framebuffer_origin,
                     )?;
-                    return finish(self, framebuffer, dimensions, framebuffer_origin, preserve_alpha);
+                    return finish(
+                        self,
+                        framebuffer,
+                        dimensions,
+                        framebuffer_origin,
+                        preserve_alpha,
+                    );
                 }
                 self.draw_scene_to_target(
                     egl,
@@ -985,7 +1039,13 @@ impl GlesSceneRenderer {
                             )
                             .into());
                         }
-                        finish(self, framebuffer, dimensions, framebuffer_origin, preserve_alpha)
+                        finish(
+                            self,
+                            framebuffer,
+                            dimensions,
+                            framebuffer_origin,
+                            preserve_alpha,
+                        )
                     }
                     EglFrameOutcome::Skipped { .. } => {
                         Err(io::Error::other("screenshot scene render produced no frame").into())
@@ -1289,6 +1349,10 @@ impl GlesSceneRenderer {
                 && !self.effect_runtime.capture_in_progress
             {
                 self.wallpaper.set_output(output, visible, refresh_millihz);
+                let previous_layer = self
+                    .resources
+                    .wallpaper_pixel_source()
+                    .map(|(layer, _)| layer);
                 let surface_changed = self.resources.set_wallpaper_surface(paper);
                 let changed = self.wallpaper.pump(
                     egl,
@@ -1300,20 +1364,41 @@ impl GlesSceneRenderer {
                     .resources
                     .set_wallpaper_texture(self.wallpaper.texture());
                 if changed || surface_changed || texture_changed {
-                    self.note_wallpaper_content_changed();
+                    self.note_wallpaper_content_changed(
+                        previous_layer
+                            != self
+                                .resources
+                                .wallpaper_pixel_source()
+                                .map(|(layer, _)| layer),
+                    );
                 }
+            }
+            // Provider discovery may remove wallpaper_output before the
+            // previously imported source's last damage debt is presented.
+            if (request.wallpaper_output.is_some() || self.wallpaper_revision.needs_damage())
+                && request.window_preview.is_none()
+                && !self.effect_runtime.capture_in_progress
+            {
                 dirty = self.wallpaper_revision.needs_damage();
                 revision = Some(self.wallpaper_revision.current());
             }
             (request, revision, dirty)
         };
         #[cfg(feature = "wallpaper-runtime")]
-        if request.window_preview.is_none() && !self.effect_runtime.capture_in_progress
-            && (self.scene_state.wallpaper_color.is_some() || wallpaper_color::enabled()) {
+        if request.window_preview.is_none()
+            && !self.effect_runtime.capture_in_progress
+            && (self.scene_state.wallpaper_color.is_some() || wallpaper_color::enabled())
+        {
             let value = wallpaper_color::current();
-            let active = if value == wallpaper_color::Adjustment::default() { None } else {
-                request.wallpaper_output.and_then(|(_,paper,_,_)| {
-                    let layer = paper.map(EglDrawLayer::Surface).or_else(|| self.resources.wallpaper_pixel_source().map(|(layer,_)|layer))?;
+            let active = if value == wallpaper_color::Adjustment::default() {
+                None
+            } else {
+                request.wallpaper_output.and_then(|(_, paper, _, _)| {
+                    let layer = paper.map(EglDrawLayer::Surface).or_else(|| {
+                        self.resources
+                            .wallpaper_pixel_source()
+                            .map(|(layer, _)| layer)
+                    })?;
                     Some(wallpaper_color::Active { layer, value })
                 })
             };
@@ -1323,12 +1408,14 @@ impl GlesSceneRenderer {
                 request.current_damage = Some(OutputDamage::Full);
                 // Color changes alter causal pixels even without a client commit.
                 if self.resources.wallpaper_pixel_source().is_some() {
-                    self.note_wallpaper_content_changed();
+                    self.note_wallpaper_content_changed(false);
                     wallpaper_revision = Some(self.wallpaper_revision.current());
                     wallpaper_dirty = true;
                 }
             }
         }
+        #[cfg(feature = "wallpaper-runtime")]
+        let wallpaper_full_damage = self.wallpaper_revision.needs_full_damage();
         // No EGL binding changes occur inside the frame pipeline.
         let _context_scope = gl_dedup::begin_frame_context();
         let Self {
@@ -1356,7 +1443,7 @@ impl GlesSceneRenderer {
         #[cfg(feature = "wallpaper-runtime")]
         let pipeline = {
             let mut pipeline = pipeline;
-            pipeline.set_wallpaper_dirty(wallpaper_dirty);
+            pipeline.set_wallpaper_dirty(wallpaper_dirty, wallpaper_full_damage);
             pipeline
         };
         let outcome = pipeline.render(egl, egl_display, request, buffer_age, framebuffer_origin);
@@ -1375,6 +1462,10 @@ impl GlesSceneRenderer {
         frame: EglSceneFrameCommit,
         presented_transition_damage: OutputDamage,
     ) {
+        #[cfg(feature="wallpaper-runtime")]
+        if frame.wallpaper_revision==Some(self.wallpaper_revision.current()){
+            self.wallpaper.commit_presented();
+        }
         // Physical snapshots track Wayland surfaces, not the external
         // producer. Record the native transition in the same age journal
         // only after the matching output frame has actually presented.

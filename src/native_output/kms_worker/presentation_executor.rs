@@ -10,6 +10,9 @@ use oblivion_one::native::kms::{AtomicKmsError, AtomicKmsErrorKind};
 use std::os::fd::{AsRawFd, BorrowedFd};
 
 impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
+    fn property_deltas_enabled(&self) -> bool {
+        self.property_deltas
+    }
     fn test_primary_geometry(
         &self,
         framebuffer: oblivion_one::native::kms::FramebufferId,
@@ -93,6 +96,21 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
     }
 
     fn submit(&self, job: &KmsCommitJob) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+        self.submit_with_confirmed_presentation(job, None)
+    }
+    fn submit_with_confirmed_presentation(
+        &self,
+        job: &KmsCommitJob,
+        confirmed: Option<(
+            oblivion_one::compositor::OutputPresentationMode,
+            oblivion_one::compositor::DrmContentType,
+        )>,
+    ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+        let confirmed = if self.property_deltas {
+            confirmed
+        } else {
+            None
+        };
         let presentation_mode = job.presentation_mode();
         let content_type = job.content_type();
         if presentation_mode.is_async() && matches!(&job.primary, KmsPrimaryUpdate::Unchanged) {
@@ -172,51 +190,22 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                 framebuffer,
                 request_out_fence,
                 ..
-            } if overlay.is_some() => self.submitter.submit_primary_with_overlay_update(
+            } => self.submitter.submit_primary_with_confirmed_presentation(
                 *framebuffer,
                 job.token,
                 cursor,
                 touch_cursor,
                 input_fence,
                 *request_out_fence,
-                false,
                 presentation_mode,
                 content_type,
-                overlay.expect("overlay presence was checked by the guard"),
+                overlay,
+                confirmed,
             ),
             KmsPrimaryUpdate::Unchanged if overlay.is_some() => Err(AtomicKmsError::new(
                 AtomicKmsErrorKind::Unsupported,
                 "overlay-only commits are not supported yet",
             )),
-            KmsPrimaryUpdate::Framebuffer {
-                framebuffer,
-                request_out_fence,
-                ..
-            } if touch_cursor => self.submitter.submit_primary_with_presentation(
-                *framebuffer,
-                job.token,
-                cursor,
-                input_fence,
-                *request_out_fence,
-                false,
-                presentation_mode,
-                content_type,
-            ),
-            KmsPrimaryUpdate::Framebuffer {
-                framebuffer,
-                request_out_fence,
-                ..
-            } => self
-                .submitter
-                .submit_primary_without_cursor_with_presentation(
-                    *framebuffer,
-                    job.token,
-                    input_fence,
-                    *request_out_fence,
-                    false,
-                    presentation_mode,
-                    content_type,
-                ),
             KmsPrimaryUpdate::Unchanged => self.submitter.submit_cursor(
                 cursor,
                 job.token,
@@ -228,6 +217,7 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
         submission
             .map(|submission| KmsWorkerSubmission {
                 out_fence: submission.out_fence,
+                omitted_properties: submission.omitted_properties,
             })
             .map_err(|error| KmsWorkerSubmitFailure { error })
     }

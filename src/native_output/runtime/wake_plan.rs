@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use crate::native_output::kms_worker::KmsCommitWorkerTransport;
 use oblivion_one::native::event_loop::NativeEventLoop;
 pub(crate) use oblivion_one::native::event_loop::{
@@ -170,6 +168,7 @@ pub(crate) struct NativeWakePlanInputs {
 pub(crate) struct NativeWakeAuthorityMetrics {
     pub(crate) runtime_timer_arms: u64,
     pub(crate) runtime_timer_disarms: u64,
+    pub(crate) runtime_timer_unchanged_plans: u64,
     pub(crate) stale_deadline_rearms: u64,
     pub(crate) past_deadline_arms: u64,
     pub(crate) stale_deadline_arms_by_owner: [u64; DEADLINE_OWNER_COUNT],
@@ -246,6 +245,11 @@ impl NativeWakeAuthorityMetrics {
         previously_armed: Option<u64>,
         fired_deadline_ns: Option<u64>,
     ) {
+        if plan.deadline.map(|deadline| deadline.at_ns.max(1)) == previously_armed {
+            self.runtime_timer_unchanged_plans =
+                self.runtime_timer_unchanged_plans.saturating_add(1);
+            return;
+        }
         match plan.deadline {
             Some(deadline) => {
                 self.runtime_timer_arms = self.runtime_timer_arms.saturating_add(1);
@@ -255,9 +259,7 @@ impl NativeWakeAuthorityMetrics {
                     self.past_deadline_arms_by_owner[owner] =
                         self.past_deadline_arms_by_owner[owner].saturating_add(1);
                 }
-                if fired_deadline_ns
-                    .or(previously_armed)
-                    .is_some_and(|previous| previous == deadline.at_ns)
+                if fired_deadline_ns.is_some_and(|previous| previous == deadline.at_ns)
                     && deadline.at_ns <= now_ns
                 {
                     self.stale_deadline_rearms = self.stale_deadline_rearms.saturating_add(1);
@@ -352,9 +354,10 @@ impl NativeWakeAuthorityMetrics {
 
     pub(crate) fn summary_line(&self, event_loop: &NativeEventLoop) -> String {
         format!(
-            "event=native_wake_authority_summary runtime_timer_arms={} runtime_timer_disarms={} runtime_continuation_requests={} runtime_continuation_coalesced={} runtime_continuation_wakes={} input_backlog_continuations={} astrea_publication_continuations={} commit_timing_planning_continuations={} xwayland_continuations={} control_timeout_continuations={} scene_visual_debt_continuations={} frame_scheduler_continuations={} scene_visual_debt_without_wake_owner={} stale_deadline_rearms={} past_deadline_arms={} stale_frame_scheduler={} stale_presentation_target={} stale_atomic_watchdog={} stale_explicit_sync={} stale_xwayland={} stale_cursor={} stale_cursor_planning_retry={} stale_cursor_sync_admission={} stale_control={} stale_surface_pacing={} stale_dmabuf_retry={} stale_output_configuration={} stale_keyboard_repeat={} stale_scratch_maintenance={} past_frame_scheduler={} past_presentation_target={} past_atomic_watchdog={} past_explicit_sync={} past_xwayland={} past_cursor={} past_cursor_planning_retry={} past_cursor_sync_admission={} past_control={} past_surface_pacing={} past_dmabuf_retry={} past_output_configuration={} past_keyboard_repeat={} past_scratch_maintenance={} deadline_owner_frame_scheduler={} deadline_owner_presentation_target={} deadline_owner_atomic_watchdog={} deadline_owner_explicit_sync={} deadline_owner_xwayland={} deadline_owner_cursor={} deadline_owner_cursor_planning_retry={} deadline_owner_cursor_sync_admission={} deadline_owner_control={} deadline_owner_surface_pacing={} deadline_owner_dmabuf_retry={} deadline_owner_output_configuration={} deadline_owner_keyboard_repeat={} deadline_owner_scratch_maintenance={}",
+            "event=native_wake_authority_summary runtime_timer_arms={} runtime_timer_disarms={} runtime_timer_unchanged_plans={} runtime_continuation_requests={} runtime_continuation_coalesced={} runtime_continuation_wakes={} input_backlog_continuations={} astrea_publication_continuations={} commit_timing_planning_continuations={} xwayland_continuations={} control_timeout_continuations={} scene_visual_debt_continuations={} frame_scheduler_continuations={} scene_visual_debt_without_wake_owner={} stale_deadline_rearms={} past_deadline_arms={} stale_frame_scheduler={} stale_presentation_target={} stale_atomic_watchdog={} stale_explicit_sync={} stale_xwayland={} stale_cursor={} stale_cursor_planning_retry={} stale_cursor_sync_admission={} stale_control={} stale_surface_pacing={} stale_dmabuf_retry={} stale_output_configuration={} stale_keyboard_repeat={} stale_scratch_maintenance={} past_frame_scheduler={} past_presentation_target={} past_atomic_watchdog={} past_explicit_sync={} past_xwayland={} past_cursor={} past_cursor_planning_retry={} past_cursor_sync_admission={} past_control={} past_surface_pacing={} past_dmabuf_retry={} past_output_configuration={} past_keyboard_repeat={} past_scratch_maintenance={} deadline_owner_frame_scheduler={} deadline_owner_presentation_target={} deadline_owner_atomic_watchdog={} deadline_owner_explicit_sync={} deadline_owner_xwayland={} deadline_owner_cursor={} deadline_owner_cursor_planning_retry={} deadline_owner_cursor_sync_admission={} deadline_owner_control={} deadline_owner_surface_pacing={} deadline_owner_dmabuf_retry={} deadline_owner_output_configuration={} deadline_owner_keyboard_repeat={} deadline_owner_scratch_maintenance={}",
             self.runtime_timer_arms,
             self.runtime_timer_disarms,
+            self.runtime_timer_unchanged_plans,
             event_loop.continuation_requests(),
             event_loop.continuation_coalesced(),
             event_loop.continuation_wakes(),
@@ -736,16 +739,6 @@ const fn earliest_deadline(
         (None, Some(candidate)) => Some(candidate),
         (current, None) => current,
     }
-}
-
-pub(crate) fn instant_deadline_to_monotonic_ns(
-    deadline: Instant,
-    now: Instant,
-    now_ns: u64,
-) -> u64 {
-    let remaining_ns =
-        u64::try_from(deadline.saturating_duration_since(now).as_nanos()).unwrap_or(u64::MAX);
-    now_ns.saturating_add(remaining_ns)
 }
 
 #[cfg(test)]
@@ -1402,7 +1395,7 @@ mod tests {
         };
         let mut metrics = NativeWakeAuthorityMetrics::default();
 
-        metrics.observe_plan(plan, 5, Some(5), None);
+        metrics.observe_plan(plan, 5, None, Some(5));
 
         assert_eq!(metrics.stale_deadline_rearms, 1);
         assert_eq!(metrics.past_deadline_arms, 1);
@@ -1419,7 +1412,7 @@ mod tests {
         };
         let mut metrics = NativeWakeAuthorityMetrics::default();
 
-        metrics.observe_plan(plan, 5, Some(5), None);
+        metrics.observe_plan(plan, 5, None, Some(5));
 
         assert_eq!(
             metrics.stale_deadline_arms_by_owner
@@ -1722,18 +1715,6 @@ mod tests {
         assert_eq!(
             plan.deadline.map(|deadline| deadline.owner),
             Some(NativeDeadlineOwner::ScratchMaintenance)
-        );
-    }
-
-    #[test]
-    fn instant_scratch_deadline_conversion_is_relative_and_saturating() {
-        let now = std::time::Instant::now();
-        let future = instant_deadline_to_monotonic_ns(now + Duration::from_millis(2), now, 1_000);
-        assert!((2_000_000..=2_000_001).contains(&future.saturating_sub(1_000)));
-        assert_eq!(instant_deadline_to_monotonic_ns(now, now, 7_000), 7_000);
-        assert_eq!(
-            instant_deadline_to_monotonic_ns(now, now, u64::MAX),
-            u64::MAX
         );
     }
 }

@@ -435,7 +435,10 @@ impl KmsCommitExecutor for BlockingDirectSubmitExecutor {
     fn submit(&self, _job: &KmsCommitJob) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
         self.started.wait();
         self.release.wait();
-        Ok(KmsWorkerSubmission { out_fence: None })
+        Ok(KmsWorkerSubmission {
+            out_fence: None,
+            omitted_properties: 0,
+        })
     }
 }
 
@@ -607,7 +610,10 @@ impl KmsCommitExecutor for DirectLeaseRecordingExecutor {
                 .push((lease.key(), lease.framebuffer_id()));
         }
         match self.outcomes.lock().unwrap().pop_front().unwrap_or(Ok(())) {
-            Ok(()) => Ok(KmsWorkerSubmission { out_fence: None }),
+            Ok(()) => Ok(KmsWorkerSubmission {
+                out_fence: None,
+                omitted_properties: 0,
+            }),
             Err(kind) => Err(KmsWorkerSubmitFailure::new(kind, "fake Atomic ioctl")),
         }
     }

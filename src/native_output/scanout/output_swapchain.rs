@@ -299,6 +299,25 @@ impl RenderedOutputFrame {
         Ok(Some(evidence))
     }
 
+    /// Consume the timing notification once, but keep evidence for pageflip.
+    pub(crate) fn take_unaccounted_fence_timing(
+        &mut self,
+        observed_at: MonotonicTimestampNs,
+    ) -> io::Result<Option<RenderFenceTimingEvidence>> {
+        if self
+            .fence_timing_evidence
+            .is_some_and(|evidence| evidence.render_sample_recorded)
+        {
+            return Ok(None);
+        }
+        let Some(evidence) = self.sample_fence_timing(observed_at)? else {
+            return Ok(None);
+        };
+        self.mark_fence_timing_accounted();
+        drop(self.render_fence.take_timing_fd());
+        Ok(Some(evidence))
+    }
+
     pub(crate) fn mark_fence_timing_accounted(&mut self) {
         if let Some(evidence) = &mut self.fence_timing_evidence {
             evidence.render_sample_recorded = true;
@@ -614,6 +633,7 @@ pub(crate) struct AtomicOutputSwapchain {
     last_presented_primary_claim: Option<PrimaryRefreshClaim>,
     last_presented_primary_anchor: Option<(O1PredecessorAnchor, PrimaryRefreshClaim)>,
     last_completed_primary_anchor: Option<O1PredecessorAnchor>,
+    invariant_proof: std::cell::RefCell<Option<invariants::SwapchainInvariantProof>>,
 }
 
 fn poll_completion_fd(fd: RawFd, error_message: &str) -> io::Result<bool> {

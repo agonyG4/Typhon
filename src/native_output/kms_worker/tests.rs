@@ -402,7 +402,10 @@ impl KmsCommitExecutor for FenceRecordingExecutor {
         self.attempts.lock().unwrap().push(raw_fd.unwrap_or(-1));
         let result = self.outcomes.lock().unwrap().pop_front().unwrap_or(Ok(()));
         match result {
-            Ok(()) => Ok(KmsWorkerSubmission { out_fence: None }),
+            Ok(()) => Ok(KmsWorkerSubmission {
+                out_fence: None,
+                omitted_properties: 0,
+            }),
             Err(kind) => Err(KmsWorkerSubmitFailure::new(kind, "fake Atomic ioctl")),
         }
     }
@@ -631,7 +634,10 @@ impl KmsCommitExecutor for BarrierExecutor {
         self.started.wait();
         self.release.wait();
         self.submitted.lock().unwrap().push(job.token.get());
-        Ok(KmsWorkerSubmission { out_fence: None })
+        Ok(KmsWorkerSubmission {
+            out_fence: None,
+            omitted_properties: 0,
+        })
     }
 }
 
@@ -646,7 +652,10 @@ impl KmsCommitExecutor for ScriptedExecutor {
         self.submitted.lock().unwrap().push(job.token.get());
         let result = self.outcomes.lock().unwrap().pop_front().unwrap_or(Ok(()));
         match result {
-            Ok(()) => Ok(KmsWorkerSubmission { out_fence: None }),
+            Ok(()) => Ok(KmsWorkerSubmission {
+                out_fence: None,
+                omitted_properties: 0,
+            }),
             Err(kind) => Err(KmsWorkerSubmitFailure::new(kind, "fake Atomic ioctl")),
         }
     }
@@ -672,7 +681,10 @@ impl KmsCommitExecutor for FatalAfterSuccessExecutor {
             .pop_front()
             .unwrap_or(FatalAfterSuccessOutcome::Success)
         {
-            FatalAfterSuccessOutcome::Success => Ok(KmsWorkerSubmission { out_fence: None }),
+            FatalAfterSuccessOutcome::Success => Ok(KmsWorkerSubmission {
+                out_fence: None,
+                omitted_properties: 0,
+            }),
             FatalAfterSuccessOutcome::Panic => panic!("fake fatal worker submit"),
         }
     }
@@ -911,8 +923,7 @@ fn offer_pending_sidecar(handle: &KmsCommitWorkerHandle, mut sidecar: CursorSide
 }
 
 fn collect_events(handle: &KmsCommitWorkerHandle) -> Vec<KmsWorkerEvent> {
-    handle.drain_eventfd().unwrap();
-    handle.drain_events()
+    handle.drain_notified_events().unwrap()
 }
 
 fn assert_worker_quiescing(handle: &KmsCommitWorkerHandle, kind: AtomicCommitKind) {
@@ -2334,7 +2345,10 @@ impl KmsCommitExecutor for CursorRecordingExecutor {
         ));
         let result = self.outcomes.lock().unwrap().pop_front().unwrap_or(Ok(()));
         match result {
-            Ok(()) => Ok(KmsWorkerSubmission { out_fence: None }),
+            Ok(()) => Ok(KmsWorkerSubmission {
+                out_fence: None,
+                omitted_properties: 0,
+            }),
             Err(kind) => Err(KmsWorkerSubmitFailure::new(kind, "fake Atomic ioctl")),
         }
     }

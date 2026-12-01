@@ -96,8 +96,8 @@ impl SceneReplayWorkPlan {
 pub(super) struct SceneReplayWorkState<'a> {
     pub(super) plan: &'a SceneReplayWorkPlan,
     pub(super) mode: SceneReplayWorkMode,
-    pub(super) pending_capture_passes: Vec<GraphPassId>,
-    pub(super) active_work: Vec<OutputRect>,
+    pub(super) pending_capture_passes: smallvec::SmallVec<[GraphPassId; 8]>,
+    active_work: std::borrow::Cow<'a, [OutputRect]>,
     pub(super) normalization_overflow_fallbacks: usize,
 }
 
@@ -107,10 +107,12 @@ impl<'a> SceneReplayWorkState<'a> {
             .checkpoint_requirements
             .iter()
             .map(|requirement| requirement.capture_pass)
-            .collect::<Vec<_>>();
+            .collect::<smallvec::SmallVec<[_; 8]>>();
         let mut normalization_overflow_fallbacks = plan.normalization_overflow_fallbacks;
         let active_work = match mode {
-            SceneReplayWorkMode::GlobalBaseline => plan.baseline_work.clone(),
+            SceneReplayWorkMode::GlobalBaseline => {
+                std::borrow::Cow::Borrowed(plan.baseline_work.as_slice())
+            }
             SceneReplayWorkMode::SuffixDemand => {
                 let normalized = normalize_scene_replay_work(
                     &plan.presentation_work,
@@ -121,7 +123,7 @@ impl<'a> SceneReplayWorkState<'a> {
                 );
                 normalization_overflow_fallbacks = normalization_overflow_fallbacks
                     .saturating_add(if normalized.overflow_fallback { 1 } else { 0 });
-                normalized.rects
+                std::borrow::Cow::Owned(normalized.rects)
             }
         };
         Self {
@@ -149,7 +151,6 @@ impl<'a> SceneReplayWorkState<'a> {
         else {
             return false;
         };
-        let previous = self.active_work.clone();
         self.pending_capture_passes.remove(index);
         if self.mode == SceneReplayWorkMode::SuffixDemand {
             let normalized = normalize_scene_replay_work(
@@ -167,13 +168,13 @@ impl<'a> SceneReplayWorkState<'a> {
             self.normalization_overflow_fallbacks = self
                 .normalization_overflow_fallbacks
                 .saturating_add(if normalized.overflow_fallback { 1 } else { 0 });
-            self.active_work = normalized.rects;
             debug_assert!(
-                output_rects_to_effect_region(&self.active_work)
-                    .subtract(&output_rects_to_effect_region(&previous))
+                output_rects_to_effect_region(&normalized.rects)
+                    .subtract(&output_rects_to_effect_region(&self.active_work))
                     .is_empty(),
                 "scene replay work must only shrink after a capture succeeds"
             );
+            self.active_work = std::borrow::Cow::Owned(normalized.rects);
         }
         true
     }
@@ -181,7 +182,7 @@ impl<'a> SceneReplayWorkState<'a> {
     #[allow(dead_code)]
     pub(super) fn force_baseline(&mut self) {
         self.mode = SceneReplayWorkMode::GlobalBaseline;
-        self.active_work = self.plan.baseline_work.clone();
+        self.active_work = std::borrow::Cow::Borrowed(self.plan.baseline_work.as_slice());
     }
 
     pub(super) fn work_trace_metrics(&self) -> (usize, u64, usize, u64, usize) {
@@ -451,12 +452,115 @@ pub(super) fn draw_damage_scissors(
     }
     // One quad per scissor: overlapping scissors would blend a translucent
     // composite twice in the overlap (brighter, flickering menus over blur).
-    let rects = disjoint_scissor_rects(rects);
+    let rects = coalesce_adjacent_scissors(disjoint_scissor_rects(rects));
     unsafe {
         gl.enable(glow::SCISSOR_TEST);
         for rect in rects {
             gl.scissor(rect.x, rect.y, rect.width as i32, rect.height as i32);
             gl.draw_arrays(glow::TRIANGLES, 0, 6);
+        }
+    }
+}
+
+/// Merge only full-edge neighbors of an already disjoint region. No
+/// bounding-box expansion, extra fragments, or changes to blend coverage.
+/// Limit the quadratic search to small lists; large damage lists keep the
+/// existing path. Each merge strictly reduces the draw count.
+fn coalesce_adjacent_scissors(mut rects: Vec<OutputRect>) -> Vec<OutputRect> {
+    const MAX_MERGE_RECTS: usize = 16;
+    if rects.len() < 2 || rects.len() > MAX_MERGE_RECTS {
+        return rects;
+    }
+    let mut i = 0;
+    while i < rects.len() {
+        let a = rects[i];
+        let neighbor = ((i + 1)..rects.len()).find_map(|j| {
+            let b = rects[j];
+            if a.y == b.y
+                && a.height == b.height
+                && (i64::from(a.x) + i64::from(a.width) == i64::from(b.x)
+                    || i64::from(b.x) + i64::from(b.width) == i64::from(a.x))
+            {
+                Some((
+                    j,
+                    OutputRect {
+                        x: a.x.min(b.x),
+                        width: a.width.checked_add(b.width)?,
+                        ..a
+                    },
+                ))
+            } else if a.x == b.x
+                && a.width == b.width
+                && (i64::from(a.y) + i64::from(a.height) == i64::from(b.y)
+                    || i64::from(b.y) + i64::from(b.height) == i64::from(a.y))
+            {
+                Some((
+                    j,
+                    OutputRect {
+                        y: a.y.min(b.y),
+                        height: a.height.checked_add(b.height)?,
+                        ..a
+                    },
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some((j, merged)) = neighbor {
+            rects[i] = merged;
+            rects.swap_remove(j);
+            // A merge can expose a new neighbor earlier in the list.
+            i = 0;
+        } else {
+            i += 1;
+        }
+    }
+    rects
+}
+
+#[cfg(test)]
+mod adjacent_scissor_tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> OutputRect {
+        OutputRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn joins_full_edges_but_never_fills_a_gap() {
+        let pieces = vec![rect(0, 0, 5, 5), rect(5, 0, 5, 5), rect(0, 5, 10, 5)];
+        assert_eq!(coalesce_adjacent_scissors(pieces), vec![rect(0, 0, 10, 10)]);
+        let gap = vec![rect(0, 0, 5, 5), rect(6, 0, 5, 5), rect(0, 5, 3, 5)];
+        assert_eq!(coalesce_adjacent_scissors(gap.clone()), gap);
+    }
+
+    #[test]
+    fn coalescing_preserves_exact_disjoint_pixel_coverage() {
+        let input = vec![rect(0, 0, 5, 3), rect(2, 2, 5, 5), rect(7, 2, 3, 5)];
+        let disjoint = disjoint_scissor_rects(input);
+        let merged = coalesce_adjacent_scissors(disjoint.clone());
+        assert!(merged.len() <= disjoint.len());
+        for y in 0..10 {
+            for x in 0..12 {
+                let count = |rects: &[OutputRect]| {
+                    rects
+                        .iter()
+                        .filter(|r| {
+                            x >= r.x
+                                && x < r.x + r.width as i32
+                                && y >= r.y
+                                && y < r.y + r.height as i32
+                        })
+                        .count()
+                };
+                assert_eq!(count(&disjoint), count(&merged));
+                assert!(count(&merged) <= 1);
+            }
         }
     }
 }

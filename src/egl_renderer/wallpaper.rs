@@ -3,9 +3,11 @@
 //! Snapshot fallback decouples idle presentation from the producer. No global daemon
 //! state changes. The external compositor scheduler still owns render cadence.
 use super::{EglInstance, native_fence::NativeFenceFunctions};
+mod direct;
+pub(crate) use direct::managed;
 mod native;
-mod protocol;
 pub(crate) mod preview;
+mod protocol;
 mod wire;
 
 use glow::HasContext;
@@ -57,20 +59,26 @@ impl Drop for PointerPresence {
 
 /// A pending one-shot PNG export of the animated wallpaper frame.
 static SNAPSHOT_REQUEST: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+static SNAPSHOT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Asks the next native wallpaper pump with a frame to write it to `path`
 /// as PNG (written to a temporary name, then renamed). Returns whether a
 /// native wallpaper session exists to answer it.
 pub(crate) fn request_snapshot(path: std::path::PathBuf) -> bool {
-    *SNAPSHOT_REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    let mut request = SNAPSHOT_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    *request = Some(path);
+    SNAPSHOT_PENDING.store(true, Ordering::Release);
     has_native_sessions()
 }
 
 fn take_snapshot_request() -> Option<std::path::PathBuf> {
-    SNAPSHOT_REQUEST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
+    if !SNAPSHOT_PENDING.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut request = SNAPSHOT_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    let result = request.take();
+    SNAPSHOT_PENDING.store(false, Ordering::Release);
+    result
 }
 
 /// Reads the texture back on the render thread; encoding and the file
@@ -159,7 +167,7 @@ pub(crate) fn has_native_sessions() -> bool {
 }
 
 pub(crate) fn provider_may_render() -> bool {
-    runtime_enabled() && (DISCOVERY_STATE.load(Ordering::Acquire) != 1 || has_native_sessions())
+    runtime_enabled() && (managed::active() || DISCOVERY_STATE.load(Ordering::Acquire) != 1 || has_native_sessions())
 }
 
 struct NativeSessionPresence(bool);
@@ -185,7 +193,7 @@ pub(crate) fn runtime_enabled() -> bool {
         let requested = std::env::var_os("TYPHON_WALLPAPER_RUNTIME");
         runtime_policy(
             requested.as_deref().and_then(std::ffi::OsStr::to_str),
-            || provider_installed() || daemon_socket_available(),
+            || provider_installed() || managed::exists() || daemon_socket_available(),
         )
     })
 }
@@ -206,8 +214,10 @@ fn provider_installed() -> bool {
         .filter(|path| path.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
     data_home.is_some_and(|root| {
-        root.join("astrea/plugins/org.astrea.wallpaper-engine/manifest.json")
+        root.join("astrea/plugins/org.astrea.wallpaper.provider/state.json")
             .is_file()
+            || root.join("astrea/plugins/org.astrea.wallpaper-engine/manifest.json")
+                .is_file()
     })
 }
 
@@ -564,8 +574,12 @@ pub(crate) fn event_driven_enabled() -> bool {
 
 pub(crate) const PROVIDER_DISCOVERY_INTERVAL: Duration = Duration::from_secs(1);
 
+pub(crate) fn direct_backend_enabled() -> bool {
+    direct::enabled()
+}
+
 pub(crate) fn daemon_socket_available() -> bool {
-    socket_path().is_ok()
+    direct_backend_enabled() || socket_path().is_ok()
 }
 
 pub(crate) fn frame_interval_ns() -> u64 {
@@ -586,10 +600,21 @@ pub(crate) fn frame_interval_ns() -> u64 {
 pub(super) struct WallpaperRevision {
     current: u64,
     presented: u64,
+    // A texture replacement is not a source replacement. If the layer
+    // changes (or native pixels appear/disappear), the old contribution
+    // must be repaired even outside the current layer's exposed region.
+    source_change_pending: bool,
 }
 impl WallpaperRevision {
     pub(super) fn changed(&mut self) {
         self.current = self.current.wrapping_add(1);
+    }
+    pub(super) fn source_changed(&mut self) {
+        self.changed();
+        self.source_change_pending = true;
+    }
+    pub(super) fn needs_full_damage(&self) -> bool {
+        self.source_change_pending
     }
     pub(super) fn current(&self) -> u64 {
         self.current
@@ -601,6 +626,9 @@ impl WallpaperRevision {
     pub(super) fn commit_presented(&mut self, revision: u64) -> bool {
         let changed = self.presented != revision;
         self.presented = revision;
+        if revision == self.current {
+            self.source_change_pending = false;
+        }
         changed
     }
 }
@@ -805,6 +833,7 @@ struct Session {
     gate: FrameGate,
     fence: NativeFenceFunctions,
     observer: Option<std::sync::Arc<SocketPublication>>,
+    observer_fd:i32,
     published_interest: Option<(bool, Option<Instant>)>,
     output: Option<u64>,
     _presence: NativeSessionPresence,
@@ -832,6 +861,7 @@ fn socket_path() -> io::Result<PathBuf> {
 }
 
 impl Session {
+    #[cfg(test)]
     fn new(
         egl: &EglInstance,
         display: egl::Display,
@@ -839,7 +869,17 @@ impl Session {
         output: Option<u64>,
         refresh_millihz: u32,
     ) -> Result<Self, String> {
-        let path = socket_path().map_err(|e| e.to_string())?;
+        Self::new_selected(egl,display,size,output,refresh_millihz,None)
+    }
+    fn new_selected(egl:&EglInstance,display:egl::Display,size:(u32,u32),output:Option<u64>,refresh_millihz:u32,selected:Option<std::sync::Arc<direct::selection::Selection>>)->Result<Self,String>{
+        let is_direct=selected.as_ref().map_or_else(direct_backend_enabled,|v|!matches!(**v,direct::selection::Selection::Legacy));
+        let is_engine=selected.as_ref().is_some_and(|v|matches!(**v,direct::selection::Selection::Engine{..}))
+            || selected.is_none()&&std::env::var_os("TYPHON_WALLPAPER_ENGINE_PROJECT").is_some();
+        let path = if is_direct {
+            PathBuf::new()
+        } else {
+            socket_path().map_err(|e| e.to_string())?
+        };
         let name = match output {
             Some(output) => format!("Typhon-native-{output}"),
             None => format!(
@@ -849,16 +889,17 @@ impl Session {
             ),
         };
         let fence = NativeFenceFunctions::load(egl, display).map_err(|e| e.to_string())?;
-        let native = native::NativeConsumer::new(egl, display, &path, name, size, refresh_millihz)?;
+        let native = native::NativeConsumer::new(egl, display, &path, name, size, refresh_millihz,selected)?;
         Ok(Self {
             native,
             state: StreamState::default(),
-            deadline: Instant::now() + Duration::from_secs(5),
+            deadline: Instant::now() + Duration::from_secs(if is_engine { 60 } else if is_direct { 15 } else { 5 }),
             metrics: size,
             refresh_millihz,
             gate: FrameGate::default(),
             fence,
             observer: None,
+            observer_fd:-1,
             published_interest: None,
             output,
             _presence: NativeSessionPresence::new(output.is_some()),
@@ -913,10 +954,13 @@ impl Session {
             self.state.failed = true;
             eprintln!("wallpaper runtime: {error}");
         }
-        if self.native.ready() && !self.state.failed {
+        if !self.state.failed {
             self.publish_socket();
+        }
+        if self.native.ready() && !self.state.failed {
             if let Some(texture) = self.state.texture() {
-                self.preview.pump(gl, self.output, texture, self.state.size, self.state.seq);
+                self.preview
+                    .pump(gl, self.output, texture, self.state.size, self.state.seq);
             }
             if let Some(texture) = self.state.texture()
                 && let Some(path) = take_snapshot_request()
@@ -1072,6 +1116,11 @@ impl Session {
         self.native.wants_write()
     }
     fn set_hidden(&mut self, hidden: bool) {
+        // Release any held buttons while the direct transport still permits
+        // pointer delivery. Once paused it deliberately drops pointer events.
+        if hidden && !self.state.hidden && self.pointer_presence.0 {
+            self.sync_pointer_presence(false);
+        }
         self.state.hidden = hidden;
         self.state.failed |= self.native.window_state(hidden).is_err();
     }
@@ -1080,11 +1129,16 @@ impl Session {
         let Some(output) = self.output else {
             return;
         };
+        let fd=self.native.fd();
+        if fd<0{return;}
+        if self.observer_fd!=fd{
+            // Switch from startup eventfd to the connected wire without
+            // leaving the reactor observing a permanently readable eventfd.
+            self.observer=None;
+            self.published_interest=None;
+            self.observer_fd=-1;
+        }
         if self.observer.is_none() {
-            let fd = self.native.fd();
-            if fd < 0 {
-                return;
-            }
             let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
             if dup < 0 {
                 return;
@@ -1120,6 +1174,7 @@ impl Session {
             }
             self.published_interest = Some((self.wants_writable(), self.gate.next));
             self.observer = Some(publication);
+            self.observer_fd=fd;
         }
         if let Some(publication) = self.observer.as_ref() {
             let interest = (self.wants_writable(), self.gate.next);
@@ -1169,9 +1224,17 @@ impl Session {
 }
 
 pub(super) struct NativeWallpaper {
+    selection_revision:u64,
+    selection_min_seq:Option<u64>,
+    selection:Option<std::sync::Arc<managed::Binding>>,
     enabled: bool,
-    session: Option<Session>,
+    session: Option<Box<Session>>,
+    transition: Option<(u64, RetainedTexture)>,
+    last_metrics: Option<(u64, (u32, u32))>,
     retry_at: Option<Instant>,
+    direct_failures:u8,
+    web_cpu_fallback: bool,
+    stable_since:Option<Instant>,
     output: Option<u64>,
     visible: bool,
     refresh_millihz: u32,
@@ -1182,8 +1245,16 @@ impl NativeWallpaper {
     pub(super) fn new() -> Self {
         Self {
             enabled: runtime_enabled(),
+            selection_revision:0,
+            selection_min_seq:None,
+            selection:None,
             session: None,
+            transition: None,
+            last_metrics: None,
             retry_at: None,
+            direct_failures:0,
+            web_cpu_fallback:false,
+            stable_since:None,
             output: None,
             visible: true,
             refresh_millihz: 60_000,
@@ -1192,10 +1263,122 @@ impl NativeWallpaper {
         }
     }
 
+    fn schedule_failure(&mut self, fast_fallback: bool){
+        self.selection_min_seq=None;
+        if let Some(b)=&self.selection{b.set_phase(managed::Phase::Failed);}
+        let delay=if fast_fallback {
+            // Only the first accelerated-to-CPU transition uses this path.
+            // Ordinary failures retain exponential backoff.
+            Duration::from_millis(100)
+        }else if self.selection.as_ref().map_or_else(direct_backend_enabled,|b|!b.legacy()){
+            let seconds=(5u64<<self.direct_failures.min(4)).min(60);
+            self.direct_failures=self.direct_failures.saturating_add(1);
+            Duration::from_secs(seconds)
+        }else{Duration::from_secs(5)};
+        self.stable_since=None;
+        self.retry_at=Some(Instant::now()+delay);
+        publish_retry(self.output,self.retry_at);
+    }
+
     pub(super) fn set_output(&mut self, output: u64, visible: bool, refresh_millihz: u32) {
+        if self.output!=Some(output){self.selection_revision=0;}
         self.output = Some(output);
         self.visible = visible;
         self.refresh_millihz = refresh_millihz;
+    }
+
+    // Reconfiguration runs on the EGL owner. Destroy the previous stream,
+    // retire fences and release the generation lease via worker teardown.
+    // A failed launch never silently reconnects to a different source.
+    pub(super) fn apply_selection(&mut self,egl:&EglInstance,display:egl::Display,gl:&glow::Context,output:u64)->bool{
+        if !self.enabled||!managed::active(){return false;}
+        let revision=managed::binding_revision();
+        if self.output==Some(output)&&self.selection_revision==revision{return false;}
+        let next=managed::binding(output);
+        self.selection_revision=revision;
+        let same=matches!((&self.selection,&next),(Some(a),Some(b)) if std::sync::Arc::ptr_eq(a,b));
+        if same && self.output==Some(output){return false;}
+        // Compare against the actually applied selection, not the previous
+        // reactor revision (which may have been coalesced while EGL was busy).
+        if self.output==Some(output)
+            && let (Some(old),Some(next_binding),Some(session))=(&self.selection,&next,self.session.as_mut())
+            && session.output == Some(output)
+            && !session.state.failed
+            && let Some(patch)=old.selection.live_patch(&next_binding.selection)
+            && session.native.apply_settings(patch).unwrap_or(false)
+        {
+            session.gate.next=None;
+            self.selection_min_seq=Some(session.state.seq);
+            self.selection=next;
+            if let Some(b)=&self.selection{b.set_phase(managed::Phase::Starting);b.acknowledge();}
+            return false;
+        }
+        let had_texture = self.transition.is_some()
+            || self.session.as_ref().is_some_and(|s| s.state.texture().is_some());
+        if let Some(session)=self.session.as_mut(){session.sync_pointer_presence(false);}
+        let previous=self.output;
+        let termination=self.session.as_ref().and_then(|s|s.native.termination());
+        if let Some(b)=&self.selection{b.set_phase(managed::Phase::Stopping);}
+        // Keep one owned copy of the previously displayed pixels while
+        // the replacement starts. Copy precedes the producer release fence.
+        // Never retain across output changes or an explicit Off.
+        if next.as_ref().is_some_and(|binding| !binding.off()) {
+            self.freeze_transition(egl, display, gl, output);
+            self.destroy_session(egl, display, gl);
+        } else {
+            self.destroy_session(egl, display, gl);
+            self.clear_transition(gl);
+        }
+        publish_retry(previous,None);
+        self.output=Some(output);
+        self.retry_at=None;self.direct_failures=0;self.stable_since=None;
+        self.web_cpu_fallback=false;
+        self.selection=next;
+        self.selection_min_seq=None;
+        if let Some(b)=&self.selection{
+            if b.off(){
+                if let Some(t)=termination{b.stopping(t);}else{b.set_phase(managed::Phase::Stopped);}
+            }else{b.set_phase(managed::Phase::Starting);}
+            b.acknowledge();
+        }
+        // Start the cancelable worker on the selection command, instead of
+        // waiting for a later draw. Reuse only metrics of this output.
+        // Do not prewarm speculative or hidden wallpapers.
+        if self.selection.as_ref().is_some_and(|b| !b.off() && !b.legacy())
+            && let Some((_, size)) = self.last_metrics.filter(|(id, _)| *id == output)
+        {
+            self.visible = published_visibility(output).unwrap_or(self.visible);
+            if self.visible {
+                self.start_session(egl, display, size);
+            }
+        }
+        had_texture
+    }
+
+    fn start_session(&mut self, egl: &EglInstance, display: egl::Display, size: (u32, u32)) {
+        if self.session.is_some() { return; }
+        if let Some(b) = &self.selection { b.set_phase(managed::Phase::Starting); }
+        let launch_selection = self.selection.as_ref().map(|b| {
+            if self.web_cpu_fallback {
+                b.selection.with_web_cpu_fallback().map(std::sync::Arc::new)
+                    .unwrap_or_else(|| b.selection.clone())
+            } else { b.selection.clone() }
+        });
+        match Session::new_selected(egl, display, size, self.output, self.refresh_millihz, launch_selection) {
+            Ok(mut session) => {
+                self.retry_at = None;
+                publish_retry(self.output, None);
+                // Wake the normal owner when the worker connects even if
+                // no unrelated frame has been requested meanwhile.
+                session.publish_socket();
+                self.visibility_check_at = Some(session.deadline.min(Instant::now()+Duration::from_millis(250)));
+                self.session = Some(Box::new(session));
+            }
+            Err(error) => {
+                eprintln!("wallpaper runtime: {error}");
+                self.schedule_failure(false);
+            }
+        }
     }
 
     pub(super) fn pump(
@@ -1205,9 +1388,14 @@ impl NativeWallpaper {
         gl: &glow::Context,
         size: (u32, u32),
     ) -> bool {
-        if !self.enabled {
-            return false;
+        if !self.enabled {return false;}
+        let mut source_changed=false;
+        if let Some(output)=self.output{
+            self.last_metrics = Some((output, size));
+            source_changed=self.apply_selection(egl,display,gl,output);
         }
+        if managed::active() && self.output.is_some() && self.selection.is_none(){return source_changed;}
+        if self.selection.as_ref().is_some_and(|b|b.off()){return source_changed;}
         if self
             .session
             .as_ref()
@@ -1218,35 +1406,24 @@ impl NativeWallpaper {
         }
         if self.session.is_none() {
             if self.retry_at.is_some_and(|retry| retry > Instant::now()) {
-                return false;
+                return source_changed;
             }
             if !self.visible {
-                return false;
+                return source_changed;
             }
             // Normal installations have no wallpaper provider at all. Avoid
             // loading EGL extensions or logging failed connections on static
             // desktops. The reactor polls for discovery at a bounded cadence.
-            if !daemon_socket_available() {
+            let available=self.selection.as_ref().map_or_else(daemon_socket_available,|b|!b.legacy()||socket_path().is_ok());
+            if !available {
                 self.retry_at = Some(Instant::now() + PROVIDER_DISCOVERY_INTERVAL);
                 publish_retry(self.output, self.retry_at);
-                return false;
+                return source_changed;
             }
-            match Session::new(egl, display, size, self.output, self.refresh_millihz) {
-                Ok(session) => {
-                    self.retry_at = None;
-                    publish_retry(self.output, None);
-                    self.session = Some(session);
-                }
-                Err(error) => {
-                    eprintln!("wallpaper runtime: {error}");
-                    self.retry_at = Some(Instant::now() + Duration::from_secs(5));
-                    publish_retry(self.output, self.retry_at);
-                    return false;
-                }
-            }
+            self.start_session(egl, display, size);
         }
         let Some(session) = self.session.as_mut() else {
-            return false;
+            return source_changed;
         };
         if session.state.hidden == self.visible {
             session.set_hidden(!self.visible);
@@ -1257,8 +1434,31 @@ impl NativeWallpaper {
                 (!self.visible).then(|| Instant::now() + Duration::from_secs(2));
         }
         let mut changed = session.pump(egl, display, gl, size, self.refresh_millihz);
+        if !session.state.failed && session.state.texture().is_some()
+            && self.selection_min_seq.is_none_or(|seq|session.state.seq!=seq)
+            && let Some(b)=&self.selection
+            && b.phase()==managed::Phase::Starting{
+            b.set_phase(managed::Phase::FrameReady);
+            self.selection_min_seq=None;
+        }
+        // Only a valid new frame may replace the frozen previous wallpaper.
+        if !session.state.failed && session.state.texture().is_some()
+            && let Some((_, old)) = self.transition.take()
+        {
+            old.destroy(gl);
+            changed = true;
+        }
+        if self.direct_failures!=0 && !session.state.failed && session.native.ready(){
+            let now=Instant::now();
+            let since=*self.stable_since.get_or_insert(now);
+            if now.saturating_duration_since(since)>=Duration::from_secs(30){
+                self.direct_failures=0;
+                self.stable_since=None;
+            }
+        }
         if !session.state.failed {
-            let active = session.native.ready()
+            let active = session.native.interactive()
+                && session.native.ready()
                 && session.state.generation != 0
                 && !session.state.hidden
                 && session
@@ -1280,23 +1480,28 @@ impl NativeWallpaper {
                 .hidden_drain_until
                 .is_some_and(|until| until > Instant::now());
         self.visibility_check_at = (self.output.is_some()
-            && (self.visible || session.wants_writable() || draining))
+            && (self.visible || session.wants_writable() || draining || session.native.watchdog_deadline().is_some()))
             .then(|| {
                 let check = Instant::now() + Duration::from_millis(if draining { 25 } else { 250 });
-                session
-                    .state
-                    .active
-                    .as_ref()
-                    .map_or(check, |f| check.min(f.expires_at))
+                Some(check).into_iter()
+                    .chain(session.state.active.as_ref().map(|f| f.expires_at))
+                    .chain(session.native.watchdog_deadline())
+                    .chain((!session.native.ready()).then_some(session.deadline))
+                    .min().unwrap_or(check)
             });
         if session.state.failed {
+            let fast_fallback = !self.web_cpu_fallback && session.native.web_accelerated()
+                && self.selection.as_ref().is_some_and(|b|b.selection.with_web_cpu_fallback().is_some());
+            if fast_fallback {
+                self.web_cpu_fallback=true;
+                eprintln!("wallpaper Web acceleration failed: retrying this selection with CPU paint");
+            }
             let had_texture = session.state.texture().is_some();
-            self.destroy(egl, display, gl);
-            self.retry_at = Some(Instant::now() + Duration::from_secs(5));
-            publish_retry(self.output, self.retry_at);
-            return changed || had_texture;
+            self.destroy_session(egl, display, gl);
+            self.schedule_failure(fast_fallback);
+            return changed || had_texture || source_changed;
         }
-        changed
+        changed || source_changed
     }
 
     /// Called on the existing render owner, without activating EGL or sampling a frame.
@@ -1330,6 +1535,13 @@ impl NativeWallpaper {
         }
     }
 
+    pub(super) fn commit_presented(&self){
+        if self.session.as_ref().is_some_and(|s| s.output == self.output
+            && s.state.texture().is_some() && !s.state.failed)
+            && let Some(b)=&self.selection && b.phase()==managed::Phase::FrameReady{
+            b.set_phase(managed::Phase::Running);
+        }
+    }
     pub(super) fn visibility_deadline(&self) -> Option<Instant> {
         self.visibility_check_at
     }
@@ -1359,12 +1571,16 @@ impl NativeWallpaper {
             self.visibility_check_at = None;
             return false;
         };
-        if published_visibility(output).unwrap_or(self.visible) {
-            if session
-                .state
-                .active
-                .as_ref()
-                .is_some_and(|f| f.expires_at <= now)
+        let visible = published_visibility(output).unwrap_or(self.visible);
+        if visible && !self.visible {
+            let size = session.metrics;
+            self.visible = true;
+            return self.pump(egl, display, gl, size);
+        }
+        if visible {
+            if (!session.native.ready()&&session.deadline<=now)
+                || session.native.watchdog_deadline().is_some_and(|d| d <= now)
+                || session.state.active.as_ref().is_some_and(|f| f.expires_at <= now)
             {
                 // An idle producer may be waiting for the last slot to drain.
                 // Service that lease even when no socket event triggers a draw.
@@ -1372,13 +1588,11 @@ impl NativeWallpaper {
                 return self.pump(egl, display, gl, size);
             }
             let check = now + Duration::from_millis(250);
-            self.visibility_check_at = Some(
-                session
-                    .state
-                    .active
-                    .as_ref()
-                    .map_or(check, |f| check.min(f.expires_at)),
-            );
+            self.visibility_check_at = Some(check).into_iter()
+                .chain(session.state.active.as_ref().map(|f| f.expires_at))
+                .chain(session.native.watchdog_deadline())
+                .chain((!session.native.ready()).then_some(session.deadline))
+                .min();
             return false;
         }
         let size = session.metrics;
@@ -1392,15 +1606,47 @@ impl NativeWallpaper {
     }
 
     pub(super) fn texture(&self) -> Option<glow::Texture> {
-        self.session.as_ref()?.state.texture()
+        self.session.as_ref().filter(|s| s.output == self.output).and_then(|s| s.state.texture())
+            .or_else(|| self.transition.as_ref().filter(|(output, _)| self.output == Some(*output)).map(|(_, texture)| texture.texture))
     }
 
-    pub(super) fn destroy(&mut self, egl: &EglInstance, display: egl::Display, gl: &glow::Context) {
+    fn clear_transition(&mut self, gl: &glow::Context) {
+        if let Some((_, texture)) = self.transition.take() {
+            texture.destroy(gl);
+        }
+    }
+
+    fn freeze_transition(&mut self, egl: &EglInstance, display: egl::Display, gl: &glow::Context, output: u64) {
+        if self.transition.as_ref().is_some_and(|(old, _)| *old != output) {
+            self.clear_transition(gl);
+        }
+        let Some(session) = self.session.as_mut().filter(|s| s.output == Some(output) && !s.state.failed) else {
+            return;
+        };
+        let scope = DispatchScope { egl, display, gl, fence: session.fence };
+        if let Err(error) = session.native.retire_active(&mut session.state, &scope, true) {
+            eprintln!("wallpaper transition copy: {error}");
+            return;
+        }
+        if let Some(texture) = session.state.retained.take() {
+            if let Some((_, old)) = self.transition.replace((output, texture)) {
+                old.destroy(gl);
+            }
+        }
+    }
+
+    fn destroy_session(&mut self, egl: &EglInstance, display: egl::Display, gl: &glow::Context) {
         self.visibility_check_at = None;
         self.hidden_drain_until = None;
         if let Some(session) = self.session.take() {
             session.destroy(egl, display, gl);
         }
+    }
+
+    pub(super) fn destroy(&mut self, egl: &EglInstance, display: egl::Display, gl: &glow::Context) {
+        self.destroy_session(egl, display, gl);
+        self.clear_transition(gl);
+        self.last_metrics = None;
     }
 }
 
@@ -1409,6 +1655,46 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn transition_texture_is_owned_and_output_scoped() {
+        let harness = super::super::tests::GlesEffectTestHarness::new(4, 4);
+        let gl = &harness.gl;
+        let source = unsafe { gl.create_texture().unwrap() };
+        let pixels = [41u8, 92, 143, 255].repeat(4);
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(source));
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, 2, 2, 0,
+                glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&pixels)));
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        let frozen = RetainedTexture::new(gl, (2, 2)).unwrap();
+        frozen.copy(gl, source).unwrap();
+        unsafe { gl.delete_texture(source); }
+        let mut wallpaper = NativeWallpaper::new();
+        wallpaper.set_output(1, true, 60_000);
+        let expected = frozen.texture;
+        wallpaper.transition = Some((1, frozen));
+        assert_eq!(wallpaper.texture(), Some(expected));
+        // Repeated requests on the same output preserve the independent copy.
+        wallpaper.freeze_transition(&harness.egl, harness.display, gl, 1);
+        assert_eq!(wallpaper.texture(), Some(expected));
+        let previous = unsafe { gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING) };
+        let mut actual = [0u8;16];
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(wallpaper.transition.as_ref().unwrap().1.draw));
+            gl.read_pixels(0, 0, 2, 2, glow::RGBA, glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut actual)));
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous);
+        }
+        assert_eq!(&actual[..], &pixels[..]);
+        // An output change must not expose another monitor's frozen pixels.
+        wallpaper.set_output(2, true, 60_000);
+        assert_eq!(wallpaper.texture(), None);
+        wallpaper.freeze_transition(&harness.egl, harness.display, gl, 2);
+        assert!(wallpaper.transition.is_none());
+        wallpaper.destroy(&harness.egl, harness.display, gl);
+    }
 
     #[test]
     fn writable_only_socket_is_control_work_not_a_frame() {
@@ -1526,6 +1812,26 @@ mod tests {
         assert!(!revision.commit_presented(newer)); // unrelated repaint
         revision.changed(); // discarded candidate never acknowledges its revision
         assert!(revision.needs_damage());
+    }
+
+    #[test]
+    fn wallpaper_source_change_debt_survives_older_presentations() {
+        let mut revision = WallpaperRevision::default();
+        revision.changed();
+        let before = revision.current();
+        revision.source_changed();
+        let changed_source = revision.current();
+        revision.changed();
+        let current = revision.current();
+        assert!(revision.needs_full_damage());
+        revision.commit_presented(before);
+        assert!(revision.needs_full_damage());
+        revision.commit_presented(changed_source);
+        assert!(revision.needs_full_damage());
+        revision.commit_presented(current);
+        assert!(!revision.needs_full_damage());
+        revision.changed();
+        assert!(!revision.needs_full_damage());
     }
 
     #[test]
