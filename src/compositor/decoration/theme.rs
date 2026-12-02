@@ -777,6 +777,7 @@ fn select_title_fonts(
         fontdb::Family::SansSerif,
         fontdb::Family::Name("DejaVu Sans"),
         fontdb::Family::Name("Noto Sans Symbols 2"),
+        fontdb::Family::Name("Noto Sans CJK JP"),
     ]);
     let mut ids = Vec::new();
     for family in families {
@@ -974,6 +975,41 @@ mod tests {
             raster("⠙ Window").rgba_premultiplied() != raster("⠹ Window").rgba_premultiplied(),
             "distinct spinner frames must draw distinct glyphs"
         );
+    }
+
+    #[test]
+    fn title_raster_uses_installed_japanese_fallback() {
+        let mut database = fontdb::Database::new();
+        database.load_system_fonts();
+        if database
+            .query(&fontdb::Query {
+                families: &[fontdb::Family::Name("Noto Sans CJK JP")],
+                ..fontdb::Query::default()
+            })
+            .is_none()
+        {
+            return;
+        }
+
+        let theme = load_theme_by_name("MacTahoe-Dark", 1).unwrap();
+        let rect = crate::compositor::decoration::types::DecorationRect::new(0, 0, 180, 26);
+        let raster = |title| {
+            theme
+                .rasterize_title(title, rect, [255; 4], 1.0)
+                .unwrap()
+                .asset
+        };
+
+        for (first, second) in [
+            ("かな - Dance!", "すし - Dance!"),
+            ("カナ - Dance!", "スシ - Dance!"),
+            ("東京 - Dance!", "京都 - Dance!"),
+        ] {
+            assert!(
+                raster(first).rgba_premultiplied() != raster(second).rgba_premultiplied(),
+                "{first:?} and {second:?} must draw distinct glyphs"
+            );
+        }
     }
 
     #[test]
