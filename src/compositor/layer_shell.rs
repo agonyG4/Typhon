@@ -778,6 +778,7 @@ impl CompositorState {
         }
         self.reorder_layer_surfaces_by_committed_stack();
         self.reconcile_idle_inhibition();
+        self.sync_desktop_reveal_for_edit_mode();
         layer_shell_debug_log(|| {
             let role = self.layer_surfaces.get(&surface_id);
             format!(
@@ -830,6 +831,7 @@ impl CompositorState {
         }
         self.recompute_layer_keyboard_focus();
         self.reconcile_idle_inhibition();
+        self.sync_desktop_reveal_for_edit_mode();
         layer_shell_debug_log(|| format!("unmap surface={surface_id}"));
     }
 
@@ -904,6 +906,7 @@ impl CompositorState {
         );
         self.reorder_layer_surfaces_by_committed_stack();
         self.recompute_layer_keyboard_focus();
+        self.sync_desktop_reveal_for_edit_mode();
     }
 
     pub(in crate::compositor) fn ack_layer_surface_configure(

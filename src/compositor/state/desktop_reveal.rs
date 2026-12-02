@@ -5,6 +5,10 @@
 //! Super+D, focusing or opening any window, or switching workspaces brings
 //! them back.
 //!
+//! Eclipse's desktop edit mode holds the desktop revealed while its overlay is
+//! mapped, so no protocol is needed and a crashed shell cannot leave the
+//! windows away.
+//!
 //! Windows really move (compositor placement, no client resize), so hit
 //! testing, damage, blur and screencast see the same thing the user does.
 
@@ -14,6 +18,8 @@ use crate::presentation_animation_policy::PresentationAnimationKind;
 
 /// Layer-shell namespace of Eclipse's full-output desktop input surface.
 const DESKTOP_INTERACTION_NAMESPACE: &str = "astrea-desktop-interaction";
+/// Layer-shell namespace of Eclipse's desktop edit mode overlay.
+const EDIT_MODE_NAMESPACE: &str = "astrea-edit-mode";
 /// Logical pixels of each window left on screen while the desktop shows.
 const SLIVER_MIN_PX: f64 = 32.0;
 const SLIVER_MAX_PX: f64 = 72.0;
@@ -35,6 +41,8 @@ struct RevealedWindow {
 pub(in crate::compositor) struct DesktopReveal {
     location: WorkspaceLocation,
     windows: Vec<RevealedWindow>,
+    /// Begun for the edit mode overlay, so it ends with it.
+    for_edit_mode: bool,
 }
 
 impl CompositorState {
@@ -74,6 +82,29 @@ impl CompositorState {
             self.restore_desktop_reveal("desktop-click");
         } else {
             self.begin_desktop_reveal();
+        }
+    }
+
+    /// Follows the edit mode overlay being mapped, unmapped or destroyed. A
+    /// reveal the user had already asked for is left as it is.
+    pub(in crate::compositor) fn sync_desktop_reveal_for_edit_mode(&mut self) {
+        let editing = self
+            .layer_surfaces
+            .values()
+            .any(|role| role.mapped && role.namespace == EDIT_MODE_NAMESPACE);
+        if editing {
+            if self.desktop_reveal.is_none()
+                && self.begin_desktop_reveal()
+                && let Some(reveal) = self.desktop_reveal.as_mut()
+            {
+                reveal.for_edit_mode = true;
+            }
+        } else if self
+            .desktop_reveal
+            .as_ref()
+            .is_some_and(|reveal| reveal.for_edit_mode)
+        {
+            self.restore_desktop_reveal("edit-mode-closed");
         }
     }
 
@@ -153,7 +184,11 @@ impl CompositorState {
             "typhon.desktop_reveal event=reveal windows={}",
             windows.len()
         );
-        self.desktop_reveal = Some(DesktopReveal { location, windows });
+        self.desktop_reveal = Some(DesktopReveal {
+            location,
+            windows,
+            for_edit_mode: false,
+        });
         true
     }
 
