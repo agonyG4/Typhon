@@ -768,3 +768,75 @@ fn notification_overlay_survives_workspace_switch_and_stays_above_fullscreen() {
     commands.send(ServerCommand::Stop).unwrap();
     let _server = server_thread.join().unwrap();
 }
+
+#[test]
+fn edit_mode_overlay_returns_the_windows_when_it_releases_the_keyboard() {
+    let socket_name = unique_socket_name();
+    let socket_path = runtime_socket_path(&socket_name);
+    let server = OwnCompositorServer::bind_cpu_composition(socket_name).unwrap();
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+
+    let stream = UnixStream::connect(&socket_path).unwrap();
+    let window_connection = Connection::from_socket(stream).unwrap();
+    let (globals, mut window_queue) =
+        registry_queue_init::<RegistryTestState>(&window_connection).unwrap();
+    let window_qh = window_queue.handle();
+    let window_compositor: client_wl_compositor::WlCompositor =
+        globals.bind(&window_qh, 1..=6, ()).unwrap();
+    let wm_base: client_xdg_wm_base::XdgWmBase = globals.bind(&window_qh, 1..=6, ()).unwrap();
+    let window_shm: client_wl_shm::WlShm = globals.bind(&window_qh, 1..=1, ()).unwrap();
+    let (window_surface, _xdg_surface, _toplevel) = create_test_buffered_toplevel(
+        &window_compositor,
+        &wm_base,
+        &window_shm,
+        &window_qh,
+        320,
+        200,
+    )
+    .unwrap();
+    window_surface.commit();
+    window_connection.flush().unwrap();
+    let mut window_state = RegistryTestState::default();
+    window_queue.roundtrip(&mut window_state).unwrap();
+    let window_id = capture_renderable_surface_snapshot(&commands)[0].surface_id;
+    let home = capture_root_window_geometry(&commands, window_id)
+        .unwrap()
+        .placement;
+
+    let (connection, mut queue, qh, compositor, shm, layer_shell) =
+        connect_layer_client(&socket_path);
+    let mut state = RegistryTestState::default();
+    let (surface, overlay) = create_layer_surface(
+        &compositor,
+        &layer_shell,
+        &qh,
+        client_zwlr_layer_shell_v1::Layer::Overlay,
+        "astrea-edit-mode",
+    );
+    overlay.set_size(64, 64);
+    overlay
+        .set_keyboard_interactivity(client_zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+    surface.commit();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    commit_test_buffered_surface(&surface, &shm, &qh, 64, 64).unwrap();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    let placement = |commands| {
+        capture_root_window_geometry(commands, window_id)
+            .unwrap()
+            .placement
+    };
+    let aside = placement(&commands);
+    assert_ne!(aside, home, "the editor moves the window aside");
+
+    // The overlay stays mapped, as it does while it fades out.
+    overlay.set_keyboard_interactivity(client_zwlr_layer_surface_v1::KeyboardInteractivity::None);
+    surface.commit();
+    connection.flush().unwrap();
+    queue.roundtrip(&mut state).unwrap();
+    assert_eq!(placement(&commands), home);
+
+    retain_live_test_connection(window_connection);
+    let _server = stop_controllable_test_server(commands, server_thread);
+}

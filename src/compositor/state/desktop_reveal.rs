@@ -6,14 +6,15 @@
 //! them back.
 //!
 //! Eclipse's desktop edit mode holds the desktop revealed while its overlay is
-//! mapped, so no protocol is needed and a crashed shell cannot leave the
-//! windows away.
+//! mapped and takes the keyboard. A closing overlay gives the keyboard up, so
+//! the windows come back while it is still fading out. No protocol is needed
+//! and a crashed shell cannot leave the windows away.
 //!
 //! Windows really move (compositor placement, no client resize), so hit
 //! testing, damage, blur and screencast see the same thing the user does.
 
 use super::*;
-use crate::compositor::layer_shell::Layer;
+use crate::compositor::layer_shell::{KeyboardInteractivity, Layer};
 use crate::presentation_animation_policy::PresentationAnimationKind;
 
 /// Layer-shell namespace of Eclipse's full-output desktop input surface.
@@ -85,13 +86,15 @@ impl CompositorState {
         }
     }
 
-    /// Follows the edit mode overlay being mapped, unmapped or destroyed. A
-    /// reveal the user had already asked for is left as it is.
+    /// Follows the edit mode overlay being mapped, unmapped, destroyed or
+    /// changing its keyboard interactivity. A reveal the user had already
+    /// asked for is left as it is.
     pub(in crate::compositor) fn sync_desktop_reveal_for_edit_mode(&mut self) {
-        let editing = self
-            .layer_surfaces
-            .values()
-            .any(|role| role.mapped && role.namespace == EDIT_MODE_NAMESPACE);
+        let editing = self.layer_surfaces.values().any(|role| {
+            role.mapped
+                && role.namespace == EDIT_MODE_NAMESPACE
+                && role.committed.keyboard_interactivity != KeyboardInteractivity::None
+        });
         if editing {
             if self.desktop_reveal.is_none()
                 && self.begin_desktop_reveal()

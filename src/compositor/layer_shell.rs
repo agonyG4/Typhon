@@ -1074,6 +1074,7 @@ impl CompositorState {
         }
         if effects.focus_policy_changed {
             self.recompute_layer_keyboard_focus();
+            self.sync_desktop_reveal_for_edit_mode();
         }
     }
 
