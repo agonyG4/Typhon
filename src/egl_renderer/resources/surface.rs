@@ -25,6 +25,8 @@ pub(in crate::egl_renderer) struct SurfaceResourceInputs<'a> {
 pub(super) struct SurfaceResourceStore {
     pub(super) resources: HashMap<u32, EglSurfaceResource>,
     active_surface_ids: Vec<u32>,
+    cold_since: HashMap<u32, std::time::Instant>,
+    last_cold_sweep: Option<std::time::Instant>,
 }
 
 impl Default for SurfaceResourceStore {
@@ -32,6 +34,8 @@ impl Default for SurfaceResourceStore {
         Self {
             resources: HashMap::new(),
             active_surface_ids: Vec::new(),
+            cold_since: HashMap::new(),
+            last_cold_sweep: None,
         }
     }
 }
@@ -46,6 +50,8 @@ impl SurfaceResourceStore {
         for (_, resource) in self.resources.drain() {
             destroy_surface_resource(gl, egl, egl_display, resource);
         }
+        self.cold_since.clear();
+        self.last_cold_sweep = None;
     }
 }
 
@@ -235,6 +241,15 @@ pub(super) fn reconcile_surface_resource_backing(
         .map(|resource| (action, resource))
 }
 
+fn uploaded_texture_bytes(resource: &EglSurfaceResource) -> u64 {
+    match resource {
+        EglSurfaceResource::Uploaded { image, .. } => u64::from(image.size.0)
+            .saturating_mul(u64::from(image.size.1))
+            .saturating_mul(4),
+        EglSurfaceResource::Dmabuf { .. } => 0,
+    }
+}
+
 fn destroy_surface_resource(
     gl: &glow::Context,
     egl: &EglInstance,
@@ -255,6 +270,112 @@ impl RendererResourceState {
         self.wallpaper_texture.is_some()
             && self.wallpaper_surface == Some(surface.surface_id)
             && surface.cpu_pixels().is_some()
+    }
+
+    /// Run an infrequent pressure check, not a full-scene scan per repaint.
+    /// The budget applies only to recreatable uploaded textures, never client
+    /// DMA-BUF backing, release obligations, or lifecycle snapshots.
+    pub(in crate::egl_renderer) fn cold_surface_sweep_budget(&mut self) -> Option<u64> {
+        static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let budget = *BUDGET.get_or_init(|| {
+            std::env::var("TYPHON_COLD_SHM_BUDGET_MIB")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(128)
+                .saturating_mul(1024 * 1024)
+        });
+        if budget == 0 {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .surfaces
+            .last_cold_sweep
+            .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(1))
+        {
+            return None;
+        }
+        self.surfaces.last_cold_sweep = Some(now);
+        let bytes = self
+            .surfaces
+            .resources
+            .values()
+            .map(uploaded_texture_bytes)
+            .fold(0u64, u64::saturating_add);
+        if bytes <= budget {
+            self.surfaces.cold_since.clear();
+            return None;
+        }
+        Some(budget)
+    }
+
+    pub(in crate::egl_renderer) fn evict_cold_uploaded_surfaces(
+        &mut self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        egl_display: egl::Display,
+        budget: u64,
+        visible: &SurfaceConsumerPlan,
+        demanded: &SurfaceConsumerPlan,
+        canonical: &[RenderableSurface],
+    ) {
+        let now = std::time::Instant::now();
+        let mut total = 0u64;
+        let mut cold = Vec::new();
+        self.surfaces
+            .cold_since
+            .retain(|id, _| self.surfaces.resources.contains_key(id));
+        for (&id, resource) in &self.surfaces.resources {
+            let bytes = uploaded_texture_bytes(resource);
+            total = total.saturating_add(bytes);
+            if bytes == 0
+                || visible.surface_ids().binary_search(&id).is_ok()
+                || demanded.surface_ids().binary_search(&id).is_ok()
+                || !canonical
+                    .iter()
+                    .any(|surface| surface.surface_id == id && surface.cpu_pixels().is_some())
+            {
+                self.surfaces.cold_since.remove(&id);
+                continue;
+            }
+            let since = *self.surfaces.cold_since.entry(id).or_insert(now);
+            if now.duration_since(since) >= std::time::Duration::from_secs(15) {
+                cold.push((since, id, bytes));
+            }
+        }
+        cold.sort_unstable();
+        for (_, id, bytes) in cold {
+            if total <= budget {
+                break;
+            }
+            if let Some(resource) = self.surfaces.resources.remove(&id) {
+                destroy_surface_resource(gl, egl, egl_display, resource);
+                self.surfaces.cold_since.remove(&id);
+                total = total.saturating_sub(bytes);
+            }
+        }
+    }
+
+    pub(in crate::egl_renderer) fn sweep_warm_dmabuf_views(
+        &mut self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        egl_display: egl::Display,
+        telemetry: &mut ResourceTelemetry<'_>,
+    ) {
+        if self.dmabuf.warm_sweep_due() {
+            let summary = summarize_active_dmabuf_resources(&self.surfaces.resources);
+            if self
+                .dmabuf
+                .evict_warm_views(gl, egl, egl_display, &summary.active_keys)
+            {
+                self.dmabuf.publish_metrics(
+                    summary.active_surface_binding_count,
+                    &summary.active_keys,
+                    telemetry,
+                );
+            }
+        }
     }
 
     pub(super) fn publish_current_dmabuf_owner_metrics(
@@ -384,6 +505,9 @@ impl RendererResourceState {
                 .is_err()
             {
                 continue;
+            }
+            if !self.surfaces.cold_since.is_empty() {
+                self.surfaces.cold_since.remove(&surface.surface_id);
             }
             #[cfg(feature = "wallpaper-runtime")]
             if self.wallpaper_replaces_shm(surface) {

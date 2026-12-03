@@ -64,7 +64,6 @@ impl<R> DmabufImportRegistry<R> {
         );
     }
 
-    #[cfg(test)]
     pub(super) fn remove(&mut self, key: &DmabufImageKey) -> Option<DmabufRegistryEntry<R>> {
         self.entries.remove(key)
     }
@@ -100,6 +99,8 @@ pub(super) struct DmabufResourceState {
     registry: DmabufImportRegistry<EglImageResource>,
     resident_known_logical_bytes: u64,
     resident_unknown_size_count: usize,
+    warm_since: HashMap<DmabufImageKey, std::time::Instant>,
+    last_warm_sweep: Option<std::time::Instant>,
     active_surface_binding_count: usize,
     active_registry_mapping_count: usize,
     active_registry_known_logical_bytes: u64,
@@ -129,6 +130,8 @@ impl DmabufResourceState {
             registry: DmabufImportRegistry::default(),
             resident_known_logical_bytes: 0,
             resident_unknown_size_count: 0,
+            warm_since: HashMap::new(),
+            last_warm_sweep: None,
             active_surface_binding_count: 0,
             active_registry_mapping_count: 0,
             active_registry_known_logical_bytes: 0,
@@ -177,6 +180,9 @@ impl DmabufResourceState {
         key: &DmabufImageKey,
         telemetry: &mut ResourceTelemetry<'_>,
     ) -> Option<glow::Texture> {
+        if !self.warm_since.is_empty() {
+            self.warm_since.remove(key);
+        }
         match self.registry.get(key).map(|entry| entry.image.texture) {
             Some(texture) => {
                 self.note_registry_hit(telemetry);
@@ -270,6 +276,86 @@ impl DmabufResourceState {
         if let Some(telemetry) = telemetry {
             telemetry.dmabuf_registry_insertion();
         }
+    }
+
+    /// Bound reusable import views, not client-owned DMA-BUF storage.
+    /// Active bindings never enter the eviction candidate set.
+    pub(super) fn warm_sweep_due(&mut self) -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| {
+            std::env::var_os("TYPHON_WARM_DMABUF_EVICTION").is_none_or(|v| v == "1")
+        }) {
+            return false;
+        }
+        if self.registry.len() <= 128 && self.resident_known_logical_bytes <= 256 * 1024 * 1024 {
+            self.warm_since.clear();
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .last_warm_sweep
+            .is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(1))
+        {
+            return false;
+        }
+        self.last_warm_sweep = Some(now);
+        true
+    }
+
+    pub(super) fn evict_warm_views(
+        &mut self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        egl_display: egl::Display,
+        active: &HashSet<DmabufImageKey>,
+    ) -> bool {
+        let retired = self.take_warm_over_budget(
+            active,
+            std::time::Instant::now(),
+            128,
+            256 * 1024 * 1024,
+            std::time::Duration::from_secs(15),
+        );
+        let changed = !retired.is_empty();
+        for (_, entry) in retired {
+            destroy_image_resource(gl, egl, egl_display, entry.image);
+        }
+        changed
+    }
+
+    pub(super) fn take_warm_over_budget(
+        &mut self,
+        active: &HashSet<DmabufImageKey>,
+        now: std::time::Instant,
+        max_count: usize,
+        max_bytes: u64,
+        retention: std::time::Duration,
+    ) -> Vec<(DmabufImageKey, DmabufRegistryEntry<EglImageResource>)> {
+        self.warm_since
+            .retain(|key, _| !active.contains(key) && self.registry.contains_key(key));
+        let mut candidates = Vec::new();
+        for (key, _) in self.registry.iter() {
+            if active.contains(key) {
+                continue;
+            }
+            let since = *self.warm_since.entry(key.clone()).or_insert(now);
+            if now.saturating_duration_since(since) >= retention {
+                candidates.push((since, key.clone()));
+            }
+        }
+        candidates.sort_unstable_by_key(|(since, key)| (*since, key.buffer_id().get()));
+        let mut retired = Vec::new();
+        for (_, key) in candidates {
+            if self.registry.len() <= max_count && self.resident_known_logical_bytes <= max_bytes {
+                break;
+            }
+            if let Some(entry) = self.registry.remove(&key) {
+                self.note_registry_removal(&key);
+                self.registry_retirements_total = self.registry_retirements_total.saturating_add(1);
+                retired.push((key, entry));
+            }
+        }
+        retired
     }
 
     pub(super) fn evict_dead(
@@ -431,6 +517,8 @@ impl DmabufResourceState {
             .saturating_add(resources.len() as u64);
         self.resident_known_logical_bytes = 0;
         self.resident_unknown_size_count = 0;
+        self.warm_since.clear();
+        self.last_warm_sweep = None;
         self.active_surface_binding_count = 0;
         self.active_registry_mapping_count = 0;
         self.active_registry_known_logical_bytes = 0;
@@ -443,6 +531,7 @@ impl DmabufResourceState {
     }
 
     fn note_registry_removal(&mut self, key: &DmabufImageKey) {
+        self.warm_since.remove(key);
         if let Some(bytes) = key.logical_payload_bytes() {
             self.resident_known_logical_bytes =
                 self.resident_known_logical_bytes.saturating_sub(bytes);

@@ -396,6 +396,13 @@ impl CompositorState {
             self.compliance_metrics.note_surface_commit_geometry_noop();
         }
         let visual_state_changed = surface_visual_state_changed || window_geometry_changed;
+        if visual_state_changed
+            || placement_changed
+            || popup_mapping_changed
+            || !surface_was_renderable
+        {
+            self.invalidate_frame_visibility();
+        }
         if let Some(release) = shm_release {
             self.release_materialized_shm(release, copy_to_release_us);
         }
@@ -686,6 +693,9 @@ impl CompositorState {
         });
         pointer_geometry_changed |= window_geometry_changed;
         output_geometry_changed |= window_geometry_changed;
+        if visual_mapping_changed || window_geometry_changed {
+            self.invalidate_frame_visibility();
+        }
         let visual_assignment_updated = visual_mapping_changed
             && xdg_geometry_publication.is_some_and(|(xdg_root, _)| xdg_root == root_surface_id)
             && self

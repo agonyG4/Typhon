@@ -479,7 +479,7 @@ fn background_occlusion_memo_reuses_cover_for_content_changes_and_invalidates_op
             Vec::new(),
             &[],
         );
-        scene.freeze_background_occlusion(surfaces, &[], translucent, 100, 100);
+        scene.freeze_background_occlusion(surfaces, &[], translucent, &[], 100, 100);
         scene
     };
     let old = freeze(&surfaces, &[]);
@@ -503,4 +503,135 @@ fn background_occlusion_memo_reuses_cover_for_content_changes_and_invalidates_op
     surfaces[1].opaque_region = SurfaceOpaqueRegion::None;
     let transparent = freeze(&surfaces, &[]);
     assert!(transparent.background_occlusion.is_empty());
+}
+
+#[test]
+fn stacked_window_occlusion_is_ordered_and_independent_of_wallpaper() {
+    let mut surfaces = vec![surface(1, 40, 40), surface(2, 60, 60), surface(3, 80, 80)];
+    for s in &mut surfaces {
+        s.placement = SurfacePlacement::absolute_root_at(10, 10);
+        s.opaque_region = SurfaceOpaqueRegion::Full;
+    }
+    let freeze = |surfaces: &[RenderableSurface], translucent: &[u32]| {
+        let mut scene = NativeSceneSnapshot::from_surfaces_with_scene_nodes_and_presentation_owners(
+            surfaces,
+            &[node(1), node(2), node(3)],
+            &[1, 2, 3],
+            Vec::new(),
+            &[],
+        );
+        scene.freeze_background_occlusion(surfaces, &[], translucent, &[], 100, 100);
+        scene
+    };
+    let old = freeze(&surfaces, &[]);
+    assert!(old.background_occlusion.is_empty());
+    assert_eq!(old.surface_occlusion.len(), 2);
+    assert_eq!(old.occluded_surface_ids.as_ref(), &[1, 2]);
+    assert_eq!(old.surface_occlusion[0].0, 1);
+    assert_eq!(old.surface_occlusion[1].0, 2);
+    assert_eq!(
+        old.surface_occlusion[1].1.as_ref(),
+        &[NativeDamageRect {
+            x: 10,
+            y: 10,
+            width: 60,
+            height: 60,
+        }]
+    );
+    surfaces[1].generation += 1;
+    let changed = freeze(&surfaces, &[]);
+    assert!(std::sync::Arc::ptr_eq(
+        &old.surface_occlusion,
+        &changed.surface_occlusion
+    ));
+    assert!(std::sync::Arc::ptr_eq(
+        &old.occluded_surface_ids,
+        &changed.occluded_surface_ids
+    ));
+    let translucent = freeze(&surfaces, &[3]);
+    assert!(!translucent.occluded_surface_ids.contains(&2));
+    assert!(translucent.surface_occlusion.iter().all(|(id, _)| *id != 2));
+}
+
+#[test]
+fn full_output_bottom_application_is_in_general_occlusion_certificate() {
+    let mut surfaces = vec![surface(1, 100, 100), surface(2, 100, 100)];
+    for surface in &mut surfaces {
+        surface.placement = SurfacePlacement::absolute_root_at(0, 0);
+        surface.opaque_region = SurfaceOpaqueRegion::Full;
+    }
+    let mut scene = NativeSceneSnapshot::from_surfaces_with_scene_nodes_and_presentation_owners(
+        &surfaces,
+        &[node(1), node(2)],
+        &[1, 2],
+        Vec::new(),
+        &[],
+    );
+    scene.freeze_background_occlusion(&surfaces, &[], &[], &[], 100, 100);
+    assert_eq!(scene.occluded_surface_ids.as_ref(), &[1]);
+    let mut same_owner =
+        NativeSceneSnapshot::from_surfaces_with_scene_nodes_and_presentation_owners(
+            &surfaces,
+            &[node(1), node(2)],
+            &[1, 1],
+            Vec::new(),
+            &[],
+        );
+    same_owner.freeze_background_occlusion(&surfaces, &[], &[], &[], 100, 100);
+    assert!(same_owner.occluded_surface_ids.is_empty());
+}
+
+#[test]
+fn scheduling_occlusion_respects_exact_backdrop_order_without_changing_damage() {
+    use oblivion_one::compositor::EffectAnchorScope;
+    use oblivion_one::effects::{EffectFootprint, EffectInstanceId, EffectRect, EffectRegion};
+    let mut surfaces = vec![
+        surface(1, 20, 20),
+        surface(2, 20, 20),
+        surface(3, 80, 80),
+        surface(4, 20, 20),
+    ];
+    for surface in &mut surfaces {
+        surface.placement = SurfacePlacement::absolute_root_at(10, 10);
+    }
+    surfaces[2].opaque_region = SurfaceOpaqueRegion::Full;
+    let id = EffectInstanceId::new(1).unwrap();
+    let freeze = |anchor, exact: bool| {
+        let mut scene = NativeSceneSnapshot::from_surfaces_with_scene_nodes_and_presentation_owners(
+            &surfaces,
+            &[node(1), node(2), node(3), node(4)],
+            &[1, 2, 3, 4],
+            Vec::new(),
+            &[],
+        );
+        scene.physical_effect_damage.instances.push(
+            crate::native_output::output::NativeEffectDamageInstanceSnapshot {
+                instance_id: id,
+                backdrop_anchor: Some((anchor, EffectAnchorScope::Surface)),
+                region: EffectRegion::from_rect(EffectRect::new(10, 10, 20, 20).unwrap()),
+                aggregate_footprint: EffectFootprint::symmetric(2),
+            },
+        );
+        let exact_ids = [id];
+        scene.freeze_background_occlusion(
+            &surfaces,
+            &[],
+            &[],
+            if exact { &exact_ids[..] } else { &[] },
+            100,
+            100,
+        );
+        scene
+    };
+    // The target (2) is not sampled by an effect below it or by a later
+    // exact effect that samples the opaque cover (3).
+    let below = freeze(1, true);
+    assert!(below.occluded_surface_ids.contains(&2));
+    assert!(below.surface_occlusion.iter().all(|(id, _)| *id != 2));
+    let above = freeze(4, true);
+    assert!(above.occluded_surface_ids.contains(&2));
+    // Before the cover, the effect can still sample the target.
+    assert!(!freeze(3, true).occluded_surface_ids.contains(&2));
+    // Shared/unknown prefix: preserve the previous conservative result.
+    assert!(!freeze(4, false).occluded_surface_ids.contains(&2));
 }

@@ -1208,3 +1208,38 @@ fn test_dmabuf_handle_with_format(
     )
     .expect("test dmabuf metadata is valid")
 }
+
+#[test]
+fn warm_dmabuf_pressure_keeps_active_views_and_live_buffer_identity() {
+    let mut ids = BufferIdAllocator::default();
+    let identities: Vec<_> = (0..3).map(|_| ids.allocate().unwrap()).collect();
+    let handle = test_dmabuf_handle(256, 144, 1024, DrmModifier::LINEAR);
+    let keys: Vec<_> = identities
+        .iter()
+        .map(|i| DmabufImageKey::from_handle(i.id(), &handle))
+        .collect();
+    let mut state = RendererResourceState::new(None);
+    for (i, (identity, key)) in identities.iter().zip(&keys).enumerate() {
+        state.dmabuf.test_insert_texture(
+            key.clone(),
+            glow::NativeTexture(std::num::NonZeroU32::new((i + 1) as u32).unwrap()),
+            identity.downgrade(),
+        );
+    }
+    let active = std::collections::HashSet::from([keys[0].clone()]);
+    let now = std::time::Instant::now();
+    let retain = std::time::Duration::from_secs(15);
+    assert!(
+        state
+            .dmabuf
+            .take_warm_over_budget(&active, now, 1, 0, retain)
+            .is_empty()
+    );
+    let retired = state
+        .dmabuf
+        .take_warm_over_budget(&active, now + retain, 1, 0, retain);
+    assert_eq!(retired.len(), 2);
+    assert!(state.dmabuf.contains_live_key(&keys[0]));
+    assert!(identities[1].downgrade().is_alive());
+    assert!(identities[2].downgrade().is_alive());
+}

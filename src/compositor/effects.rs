@@ -371,6 +371,9 @@ impl super::CompositorState {
 
     #[allow(dead_code)] // Used by internal effect assignment and later protocol adapters.
     pub(in crate::compositor) fn set_effect_scene_summary(&mut self, summary: EffectSceneSummary) {
+        if self.effect_scene_summary != summary {
+            self.invalidate_frame_visibility();
+        }
         self.effect_scene_summary = summary;
     }
 

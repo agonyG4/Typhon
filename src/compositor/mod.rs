@@ -643,7 +643,19 @@ struct XdgConfigureSerialState {
     latest_size: Option<(u32, u32)>,
     latest_states: [Option<xdg_toplevel::State>; 3],
     latest_activated: bool,
+    latest_suspended: bool,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FrameOcclusionKey {
+    visibility_epoch: u64,
+    presentation_signature: u64,
+    eligible: bool,
+    capture: bool,
+    focused_window: Option<WindowId>,
+    resize_root: Option<u32>,
+    certificate: Option<std::sync::Arc<[u32]>>,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum RenderGenerationCause {
     #[default]
@@ -1033,6 +1045,9 @@ pub struct CompositorState {
     pending_frame_callback_timing: HashMap<ObjectId, FrameCallbackTimingEvidence>,
     surface_frame_clock: HashMap<u32, SurfaceFrameClockState>,
     visible_pending_frame_callback_count: usize,
+    // A conservative full-scene proof, never a per-repaint consumer list.
+    frame_occlusion_key: Option<FrameOcclusionKey>,
+    frame_occluded_roots: HashSet<u32>,
     pending_presentation_feedbacks: Vec<PendingPresentationFeedback>,
     frame_eligible_pending_presentation_feedbacks: Vec<PendingPresentationFeedback>,
     frame_eligible_pending_presentation_feedback_count: usize,
@@ -1063,6 +1078,7 @@ pub struct CompositorState {
     surface_tree_pointer_focus_refresh_pending: bool,
     surface_tree_confined_region_refresh_pending: bool,
     scene_render_generation: u64,
+    frame_visibility_epoch: u64,
     effect_scene_summary: EffectSceneSummary,
     internal_surface_effects: HashMap<u32, ResolvedEffectInstance>,
     protocol_surface_effects: HashMap<SurfaceEffectBindingKey, ProtocolSurfaceEffectBinding>,

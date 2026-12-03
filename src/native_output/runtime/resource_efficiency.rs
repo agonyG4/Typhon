@@ -6,6 +6,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static SCENE_RESOLVES: AtomicU64 = AtomicU64::new(0);
 static SCENE_RESOLVES_WITHOUT_PRIMARY_WORK: AtomicU64 = AtomicU64::new(0);
 static INLINE_RENDER_FENCE_SAMPLES: AtomicU64 = AtomicU64::new(0);
+static FRAME_OCCLUSION_NATIVE_BLOCKERS: AtomicU64 = AtomicU64::new(0);
+static FRAME_OCCLUSION_NATIVE_COVERED_SURFACES: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn note_frame_occlusion_native(blockers: u64, covered: u64) {
+    FRAME_OCCLUSION_NATIVE_BLOCKERS.store(blockers, Ordering::Relaxed);
+    FRAME_OCCLUSION_NATIVE_COVERED_SURFACES.store(covered, Ordering::Relaxed);
+}
 
 pub(super) fn note_inline_render_fence_sample() {
     INLINE_RENDER_FENCE_SAMPLES.fetch_add(1, Ordering::Relaxed);
@@ -113,6 +120,17 @@ pub(crate) struct ResourceEfficiencyMetrics {
 impl ResourceEfficiencyMetrics {
     pub(super) fn snapshot(&self) -> ResourceEfficiencyPerformanceSnapshot {
         ResourceEfficiencyPerformanceSnapshot {
+            frame_occlusion_native_blockers: FRAME_OCCLUSION_NATIVE_BLOCKERS
+                .load(Ordering::Relaxed),
+            frame_occlusion_native_covered_surfaces: FRAME_OCCLUSION_NATIVE_COVERED_SURFACES
+                .load(Ordering::Relaxed),
+            frame_occlusion_policy_eligible: false,
+            frame_occlusion_certified_surfaces: 0,
+            frame_occlusion_cache_hits: 0,
+            frame_occlusion_replans: 0,
+            frame_occlusion_reclassifications: 0,
+            frame_occlusion_callbacks_deferred: 0,
+            frame_occluded_roots: 0,
             native_cycles: self.native_cycles,
             input_ready: self.input_ready,
             raw_input_events: self.raw_input_events,
@@ -487,6 +505,16 @@ mod tests {
                 idle_wake_reason_cycles: snapshot.idle_wake_reason_cycles,
                 wallpaper_wake_reason_cycles: snapshot.wallpaper_wake_reason_cycles,
                 idle_wallpaper_wake_reason_cycles: snapshot.idle_wallpaper_wake_reason_cycles,
+                frame_occlusion_native_blockers: snapshot.frame_occlusion_native_blockers,
+                frame_occlusion_native_covered_surfaces: snapshot
+                    .frame_occlusion_native_covered_surfaces,
+                frame_occlusion_policy_eligible: false,
+                frame_occlusion_certified_surfaces: 0,
+                frame_occlusion_cache_hits: 0,
+                frame_occlusion_replans: 0,
+                frame_occlusion_reclassifications: 0,
+                frame_occlusion_callbacks_deferred: 0,
+                frame_occluded_roots: 0,
                 native_cycles: 1,
                 input_ready: 1,
                 raw_input_events: 1,

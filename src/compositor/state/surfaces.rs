@@ -1102,7 +1102,7 @@ impl CompositorState {
         generation: u64,
         cause: RenderGenerationCause,
     ) {
-        self.set_render_generation_with_scene_effect(generation, cause, true);
+        self.set_render_generation_with_scene_effect(generation, cause, true, false);
     }
 
     fn set_render_generation_with_scene_effect(
@@ -1110,6 +1110,7 @@ impl CompositorState {
         generation: u64,
         cause: RenderGenerationCause,
         scene_effect: bool,
+        content_only: bool,
     ) {
         self.render_generation = generation;
         self.render_generation_cause = cause;
@@ -1123,6 +1124,9 @@ impl CompositorState {
             )
         {
             self.scene_render_generation = advance_nonzero_serial(self.scene_render_generation);
+            if !content_only {
+                self.invalidate_frame_visibility();
+            }
         }
     }
 
@@ -1133,7 +1137,10 @@ impl CompositorState {
         cause: RenderGenerationCause,
     ) {
         let scene_effect = self.surface_is_visible_in_active_scene(surface_id);
-        self.set_render_generation_with_scene_effect(generation, cause, scene_effect);
+        // Active-scene refresh independently invalidates geometry, alpha,
+        // opacity and membership changes. Generic mutations still invalidate.
+        let content_only = cause.uses_surface_damage();
+        self.set_render_generation_with_scene_effect(generation, cause, scene_effect, content_only);
         if scene_effect {
             let root_surface_id = self.root_surface_id_for_surface(surface_id);
             if root_surface_id == surface_id {
@@ -1162,7 +1169,7 @@ impl CompositorState {
             return self.next_render_generation_value();
         }
         let generation = self.next_render_generation_value();
-        self.set_render_generation_with_scene_effect(generation, cause, scene_effect);
+        self.set_render_generation_with_scene_effect(generation, cause, scene_effect, false);
         self.reconcile_active_confined_pointer_regions(cause.as_str());
         generation
     }

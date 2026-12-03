@@ -1274,24 +1274,31 @@ impl<'a> ResolvedNativeFrameScene<'a> {
         }
         window_corners.sort_by_key(|mask| mask.root_surface_id);
         static BACKGROUND_OCCLUSION: OnceLock<bool> = OnceLock::new();
-        if *BACKGROUND_OCCLUSION.get_or_init(|| {
+        let occlusion_enabled = *BACKGROUND_OCCLUSION.get_or_init(|| {
             std::env::var_os("TYPHON_BACKGROUND_OCCLUSION_DAMAGE").is_none_or(|v| v == "1")
-        }) && !overview
-            && !special_workspace_dim.is_active()
-            && workspace_presentation_sample.is_none()
-            && special_workspace_presentation.is_none()
-            && wallpaper_echo.is_none()
-            && lifecycle.samples.is_empty()
-            && exits.is_empty()
-            && pending_closes.is_empty()
-            && external_overlay_surface_ids.is_empty()
-            // Resize-stable effects deliberately capture the whole output;
-            // do not narrow their source damage. Shared shell backdrops use
-            // the exact pixel-source prefix key instead of damage alone.
-            && effects.instances.iter().all(|effect| effect.stable_backdrop_signature.is_none())
-            && presentation_snapshot.transforms.is_empty()
-            && presentation_snapshot.clips.is_empty()
-        {
+        });
+        let occlusion_blockers = u64::from(!occlusion_enabled)
+            | (u64::from(overview) << 1)
+            | (u64::from(special_workspace_dim.is_active()) << 2)
+            | (u64::from(workspace_presentation_sample.is_some()) << 3)
+            | (u64::from(special_workspace_presentation.is_some()) << 4)
+            | (u64::from(wallpaper_echo.is_some()) << 5)
+            | (u64::from(
+                !lifecycle.samples.is_empty() || !exits.is_empty() || !pending_closes.is_empty(),
+            ) << 6)
+            | (u64::from(!external_overlay_surface_ids.is_empty()) << 7)
+            | (u64::from(
+                effects
+                    .instances
+                    .iter()
+                    .any(|effect| effect.stable_backdrop_signature.is_some()),
+            ) << 8)
+            | (u64::from(
+                !presentation_snapshot.transforms.is_empty()
+                    || !presentation_snapshot.clips.is_empty(),
+            ) << 9)
+            | snapshot.occlusion_input_blockers(surfaces.as_ref());
+        if occlusion_blockers == 0 {
             // A translucent window cannot prove opacity, but unrelated
             // fully opaque windows can still hide background pixels.
             let translucent_owners: smallvec::SmallVec<[u32; 8]> = presentation_snapshot
@@ -1300,14 +1307,27 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                 .filter(|o| !o.opacity.is_opaque())
                 .map(|o| o.root_surface_id)
                 .collect();
+            let exact_backdrop_ids: smallvec::SmallVec<[_; 8]> = effects
+                .instances
+                .iter()
+                .filter(|effect| {
+                    effect.backdrop_reuse == oblivion_one::compositor::EffectBackdropReuse::Exact
+                })
+                .map(|effect| effect.id)
+                .collect();
             snapshot.freeze_background_occlusion(
                 surfaces.as_ref(),
                 &window_corners,
                 &translucent_owners,
+                &exact_backdrop_ids,
                 output_width,
                 output_height,
             );
         }
+        super::resource_efficiency::note_frame_occlusion_native(
+            occlusion_blockers,
+            snapshot.occluded_surface_ids.len() as u64,
+        );
         let (snapshot, mut scene_identity_signature) = finalize_snapshot(
             snapshot,
             &external_overlay_surface_ids,
@@ -1394,7 +1414,45 @@ impl<'a> ResolvedNativeFrameScene<'a> {
                 &canonical_visual_root_surface_ids,
             );
             log_canonical_scene_capture(captured.as_ref().err());
-            captured.ok()
+            captured.ok().map(|mut evidence| {
+                // The ordinary scene proof protects backdrop sampling, but
+                // effect-owning families may themselves contribute pixels.
+                // Keep every such family live and let unknown consumers fail
+                // closed via freeze_background_occlusion's existing guards.
+                let mut covered = snapshot.occluded_surface_ids.clone();
+                if !effects.instances.is_empty() && !covered.is_empty() {
+                    covered = covered
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            let Some(surface) =
+                                snapshot.surfaces.iter().find(|s| s.surface_id == *id)
+                            else {
+                                return false;
+                            };
+                            !snapshot
+                                .physical_effect_damage
+                                .instances
+                                .iter()
+                                .any(|effect| {
+                                    effect.backdrop_anchor.is_none_or(|(anchor, _)| {
+                                        snapshot
+                                            .surfaces
+                                            .iter()
+                                            .find(|s| s.surface_id == anchor)
+                                            .is_none_or(|anchor_surface| {
+                                                anchor_surface.presentation_owner_root_surface_id
+                                                    == surface.presentation_owner_root_surface_id
+                                            })
+                                    })
+                                })
+                        })
+                        .collect();
+                }
+                evidence.visibility_epoch = server.frame_visibility_epoch();
+                evidence.fully_occluded_surface_ids = covered;
+                evidence
+            })
         });
         let (lifecycle_surfaces, lifecycle_decorations) = if head_translation == (0, 0) {
             (lifecycle_surfaces, lifecycle_decorations)
@@ -2025,10 +2083,14 @@ impl NativeCursorOutputArbitration {
             self.vrr_piggyback_until_ns = None;
             return;
         };
-        let Some(opportunity) = self.service_opportunity else { return; };
+        let Some(opportunity) = self.service_opportunity else {
+            return;
+        };
         // Preserve dispatch budget and a small reactor admission margin.
         // A speculative hold must never intentionally miss this KMS window.
-        let physical_cap = opportunity.submit_window.commit_complete_deadline_ns()
+        let physical_cap = opportunity
+            .submit_window
+            .commit_complete_deadline_ns()
             .saturating_sub(opportunity.dispatch_budget_ns)
             .saturating_sub(100_000);
         let cap = deadline
@@ -2892,7 +2954,9 @@ impl NativeFrameRenderer {
 fn wallpaper_output_for_server(
     server: &OwnCompositorServer,
 ) -> Option<(u64, Option<u32>, bool, u32)> {
-    if !crate::egl_renderer::wallpaper::provider_may_render() && !crate::egl_renderer::wallpaper_color::enabled() {
+    if !crate::egl_renderer::wallpaper::provider_may_render()
+        && !crate::egl_renderer::wallpaper_color::enabled()
+    {
         return None;
     }
     let output = server.presenting_output_id()?;

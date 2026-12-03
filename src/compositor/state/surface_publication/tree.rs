@@ -148,6 +148,9 @@ impl CompositorState {
         data.apply_buffer_transform_change(buffer_transform);
         let opaque_region_changed = data.apply_opaque_region_change(opaque_region);
         let (alpha_multiplier, alpha_changed) = data.apply_alpha_multiplier(alpha_multiplier);
+        if opaque_region_changed || alpha_changed {
+            self.invalidate_frame_visibility();
+        }
         if alpha_changed {
             if let Some(current) = self.current_surface_buffers.get_mut(&surface_id) {
                 current.set_alpha_multiplier(alpha_multiplier);

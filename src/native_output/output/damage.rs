@@ -389,6 +389,10 @@ pub(crate) struct NativeSceneSnapshotData {
     /// Proven opaque pixels above a full-output bottom surface. This is
     /// separate from damage evidence: backdrop captures still need raw damage.
     pub(crate) background_occlusion: std::sync::Arc<[NativeDamageRect]>,
+    /// Stable per-surface coverage from later, independently opaque roots.
+    pub(crate) surface_occlusion: std::sync::Arc<[(u32, std::sync::Arc<[NativeDamageRect]>)]>,
+    /// Sorted IDs of surfaces fully covered by the frozen proof.
+    pub(crate) occluded_surface_ids: std::sync::Arc<[u32]>,
     pub(crate) decorations: Vec<DecorationSceneSnapshot>,
     pub(crate) popup_surface_ids: Vec<u32>,
     pub(crate) external_overlay_surface_ids: Vec<u32>,
@@ -603,6 +607,8 @@ impl NativeSceneSnapshot {
         Self::from(NativeSceneSnapshotData {
             surfaces,
             background_occlusion: Default::default(),
+            surface_occlusion: Default::default(),
+            occluded_surface_ids: Default::default(),
             decorations,
             popup_surface_ids: popup_surface_ids.to_vec(),
             external_overlay_surface_ids: Vec::new(),
@@ -617,11 +623,36 @@ impl NativeSceneSnapshot {
         })
     }
 
+    /// Native-proof blockers, distinct from the scheduler's policy.
+    pub(crate) fn occlusion_input_blockers(&self, surfaces: &[RenderableSurface]) -> u64 {
+        (u64::from(
+            self.surfaces.len() != surfaces.len()
+                || self
+                    .surfaces
+                    .iter()
+                    .zip(surfaces)
+                    .any(|(s, r)| s.surface_id != r.surface_id),
+        ) << 10)
+            | (u64::from(surfaces.len() > 64 || self.physical_effect_damage.instances.len() > 16)
+                << 11)
+            | (u64::from(self.natural_scale_presentation) << 12)
+            | (u64::from(
+                self.physical_effect_damage.conservative_full
+                    || self
+                        .physical_effect_damage
+                        .instances
+                        .iter()
+                        .any(|e| e.backdrop_anchor.is_none()),
+            ) << 13)
+            | (u64::from(!self.physical_effect_damage.frame_local_dirty.is_empty()) << 14)
+    }
+
     pub(crate) fn freeze_background_occlusion(
         &mut self,
         surfaces: &[RenderableSurface],
         masks: &[oblivion_one::window_corners::WindowCornerMask],
         translucent_owners: &[u32],
+        exact_backdrop_ids: &[oblivion_one::effects::EffectInstanceId],
         width: u32,
         height: u32,
     ) {
@@ -629,49 +660,42 @@ impl NativeSceneSnapshot {
         // exact geometry/opacity/effect evidence, never by buffer generation.
         // Cache hits clone just the Arc, not a region or client buffer.
         self.background_occlusion = Default::default();
-        if self.surfaces.len() != surfaces.len()
-            || surfaces.len() > 64
-            || self.natural_scale_presentation
-            || self.physical_effect_damage.conservative_full
-            || !self.physical_effect_damage.frame_local_dirty.is_empty()
-            || self.physical_effect_damage.instances.len() > 16
-            || self
-                .physical_effect_damage
-                .instances
-                .iter()
-                .any(|effect| effect.backdrop_anchor.is_none())
-            || !self.surfaces.first().is_some_and(|s| {
-                s.surface_id == s.visual_root_surface_id
-                    && s.bounds.and_then(|r| r.clipped_to_output(width, height))
-                        == Some(NativeDamageRect {
-                            x: 0,
-                            y: 0,
-                            width,
-                            height,
-                        })
-            })
-            || self
-                .surfaces
-                .iter()
-                .zip(surfaces)
-                .any(|(s, r)| s.surface_id != r.surface_id)
-        {
+        self.surface_occlusion = Default::default();
+        self.occluded_surface_ids = Default::default();
+        if self.occlusion_input_blockers(surfaces) != 0 {
             return;
         }
         BACKGROUND_OCCLUSION_MEMO.with(|memo| {
             let mut memo = memo.borrow_mut();
             if let Some(entry) = memo.as_ref().filter(|entry| {
-                entry.matches(self, surfaces, masks, translucent_owners, (width, height))
+                entry.matches(
+                    self,
+                    surfaces,
+                    masks,
+                    translucent_owners,
+                    exact_backdrop_ids,
+                    (width, height),
+                )
             }) {
                 self.background_occlusion = entry.cover.clone();
+                self.surface_occlusion = entry.surface_cover.clone();
+                self.occluded_surface_ids = entry.occluded_surface_ids.clone();
                 return;
             }
-            self.compute_background_occlusion(surfaces, masks, translucent_owners, width, height);
+            self.compute_background_occlusion(
+                surfaces,
+                masks,
+                translucent_owners,
+                exact_backdrop_ids,
+                width,
+                height,
+            );
             *memo = Some(BackgroundOcclusionMemo::new(
                 self,
                 surfaces,
                 masks,
                 translucent_owners,
+                exact_backdrop_ids,
                 (width, height),
             ));
         });
@@ -682,10 +706,11 @@ impl NativeSceneSnapshot {
         surfaces: &[RenderableSurface],
         masks: &[oblivion_one::window_corners::WindowCornerMask],
         translucent_owners: &[u32],
+        exact_backdrop_ids: &[oblivion_one::effects::EffectInstanceId],
         width: u32,
         height: u32,
     ) {
-        use oblivion_one::compositor::SurfaceOpaqueRegion;
+        use oblivion_one::compositor::{EffectAnchorScope, SurfaceOpaqueRegion};
         use oblivion_one::effects::EffectRect;
         let Some(output) = EffectRect::new(0, 0, width, height) else {
             return;
@@ -693,17 +718,6 @@ impl NativeSceneSnapshot {
         if self.surfaces.len() != surfaces.len()
             || self.surfaces.len() > 64
             || self.natural_scale_presentation
-            || self
-                .surfaces
-                .first()
-                .and_then(|s| s.bounds)
-                .and_then(|r| r.clipped_to_output(width, height))
-                != Some(NativeDamageRect {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                })
             || self.physical_effect_damage.conservative_full
             || !self.physical_effect_damage.frame_local_dirty.is_empty()
             || self.physical_effect_damage.instances.len() > 16
@@ -713,10 +727,29 @@ impl NativeSceneSnapshot {
         // Keep the complete capture halo, including lattice alignment, for
         // every trusted backdrop. Unrecognized effects disable this fast path.
         let mut protected = Vec::new();
+        let mut scheduling_protected = Vec::new();
         for effect in &self.physical_effect_damage.instances {
-            if effect.backdrop_anchor.is_none() {
+            let Some((anchor, scope)) = effect.backdrop_anchor else {
                 return;
-            }
+            };
+            // Only exact replay is ordered here. Shared/precomputed capture
+            // can choose another prefix, so its halo stays protected globally.
+            let source_end = if exact_backdrop_ids.contains(&effect.instance_id) {
+                self.surfaces
+                    .iter()
+                    .position(|s| s.surface_id == anchor)
+                    .and_then(|index| match scope {
+                        EffectAnchorScope::Surface => Some(index),
+                        EffectAnchorScope::VisualGroup => {
+                            let root = self.surfaces[index].visual_root_surface_id;
+                            self.surfaces
+                                .iter()
+                                .position(|s| s.visual_root_surface_id == root)
+                        }
+                    })
+            } else {
+                None
+            };
             let f = effect.aggregate_footprint;
             let halo = effect.region.expand_clamped_xy(
                 f.sample_radius_x
@@ -731,12 +764,17 @@ impl NativeSceneSnapshot {
                 return;
             }
             protected.extend(halo.rects().iter().copied());
+            scheduling_protected
+                .extend(halo.rects().iter().copied().map(|rect| (source_end, rect)));
             if protected.len() > 32 {
                 return;
             }
         }
         let mut covers = Vec::new();
-        for (surface, snap) in surfaces.iter().zip(&self.surfaces).skip(1) {
+        let mut ordered_covers = Vec::new();
+        let mut raw_covers = Vec::new();
+        for (index, (surface, snap)) in surfaces.iter().zip(&self.surfaces).enumerate().skip(1) {
+            let cover_start = covers.len();
             // Restrict the proof to ordinary, unmapped root surface geometry.
             // Never infer opacity from buffer format or a window's bounding box.
             if surface.surface_id != snap.visual_root_surface_id
@@ -812,9 +850,15 @@ impl NativeSceneSnapshot {
                 let Some(r) = r.intersect(output) else {
                     continue;
                 };
+                raw_covers.push((index, r));
+                if raw_covers.len() > 32 {
+                    return;
+                }
                 // Exact bounded subtraction: unlike EffectRegion::subtract,
                 // overflow may not coarsen an opacity proof to a bounding box.
-                let Some(parts) = subtract_background_rects(vec![r], &protected) else {
+                let Some(parts) =
+                    oblivion_one::effects::subtract_occlusion_rects(vec![r], &protected)
+                else {
                     return;
                 };
                 covers.extend(parts);
@@ -822,6 +866,64 @@ impl NativeSceneSnapshot {
                     return;
                 }
             }
+            if covers.len() > cover_start {
+                ordered_covers.push((index, cover_start..covers.len()));
+            }
+        }
+        // Preserve the exact same proof used for wallpaper damage, but do not
+        // allow a lower or same-owner surface to occlude another surface.
+        let full_background = self.surfaces.first().is_some_and(|s| {
+            s.surface_id == s.visual_root_surface_id
+                && s.bounds.and_then(|r| r.clipped_to_output(width, height))
+                    == Some(NativeDamageRect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    })
+        });
+        let mut per_surface = Vec::new();
+        for (index, snap) in self.surfaces.iter().enumerate() {
+            let Some(bounds) = snap
+                .bounds
+                .and_then(|r| EffectRect::new(r.x, r.y, r.width, r.height))
+            else {
+                continue;
+            };
+            let region: std::sync::Arc<[NativeDamageRect]> = ordered_covers
+                .iter()
+                .filter(|(upper, _)| {
+                    *upper > index
+                        && self.surfaces[*upper].presentation_owner_root_surface_id
+                            != snap.presentation_owner_root_surface_id
+                })
+                .flat_map(|(_, range)| covers[range.clone()].iter())
+                .filter_map(|r| r.intersect(bounds))
+                .map(|r| NativeDamageRect {
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: r.height,
+                })
+                .collect();
+            if !region.is_empty() {
+                per_surface.push((snap.surface_id, region));
+            }
+        }
+        self.surface_occlusion = per_surface.into();
+        // Scheduling can use a more precise proof than damage. A backdrop
+        // below the target cannot sample it; an exact backdrop after the
+        // opaque cover sees the cover, not the target. Unknown/shared paths
+        // retain the old global protection. Never relax the damage journal.
+        self.occluded_surface_ids = if exact_backdrop_ids.is_empty() {
+            self.compute_fully_occluded_surface_ids(width, height)
+                .into()
+        } else {
+            self.compute_ordered_scheduling_occlusion(output, &raw_covers, &scheduling_protected)
+                .into()
+        };
+        if !full_background {
+            return;
         }
         self.background_occlusion = covers
             .into_iter()
@@ -832,6 +934,87 @@ impl NativeSceneSnapshot {
                 height: r.height,
             })
             .collect::<std::sync::Arc<[_]>>();
+    }
+
+    fn compute_ordered_scheduling_occlusion(
+        &self,
+        output: oblivion_one::effects::EffectRect,
+        covers: &[(usize, oblivion_one::effects::EffectRect)],
+        protected: &[(Option<usize>, oblivion_one::effects::EffectRect)],
+    ) -> Vec<u32> {
+        use oblivion_one::effects::{
+            EffectRect, occlusion_rect_fully_covered, subtract_occlusion_rects,
+        };
+        let mut ids = Vec::new();
+        for (index, surface) in self.surfaces.iter().enumerate() {
+            let Some(target) = surface
+                .bounds
+                .and_then(|r| EffectRect::new(r.x, r.y, r.width, r.height))
+                .and_then(|r| r.intersect(output))
+            else {
+                continue;
+            };
+            let mut coverage = smallvec::SmallVec::<[EffectRect; 8]>::new();
+            for &(upper, cover) in covers {
+                if upper <= index
+                    || self.surfaces[upper].presentation_owner_root_surface_id
+                        == surface.presentation_owner_root_surface_id
+                {
+                    continue;
+                }
+                let Some(cover) = cover.intersect(target) else {
+                    continue;
+                };
+                let exclusions = protected
+                    .iter()
+                    .filter_map(|(source_end, halo)| {
+                        source_end
+                            .is_none_or(|end| index < end && end <= upper)
+                            .then_some(*halo)
+                    })
+                    .collect::<smallvec::SmallVec<[_; 8]>>();
+                let Some(parts) = subtract_occlusion_rects(vec![cover], &exclusions) else {
+                    continue;
+                };
+                coverage.extend(parts);
+                if coverage.len() > 32 {
+                    break;
+                }
+            }
+            if coverage.len() <= 32 && occlusion_rect_fully_covered(target, &coverage) {
+                ids.push(surface.surface_id);
+            }
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Exact full-output certificate for client scheduling. The per-surface
+    /// cover already excludes every protected backdrop footprint.
+    fn compute_fully_occluded_surface_ids(&self, width: u32, height: u32) -> Vec<u32> {
+        use oblivion_one::effects::{EffectRect, occlusion_rect_fully_covered};
+        let mut ids = Vec::new();
+        for (id, cover) in self.surface_occlusion.iter() {
+            let Some(bounds) = self
+                .surfaces
+                .iter()
+                .find(|s| s.surface_id == *id)
+                .and_then(|s| s.bounds)
+                .and_then(|r| r.clipped_to_output(width, height))
+                .and_then(|r| EffectRect::new(r.x, r.y, r.width, r.height))
+            else {
+                continue;
+            };
+            let rects: smallvec::SmallVec<[EffectRect; 8]> = cover
+                .iter()
+                .filter_map(|r| EffectRect::new(r.x, r.y, r.width, r.height))
+                .collect();
+            if occlusion_rect_fully_covered(bounds, &rects) {
+                ids.push(*id);
+            }
+        }
+        ids.sort_unstable();
+        ids
     }
 
     pub(crate) fn identity_signature(&self) -> u64 {
@@ -897,6 +1080,16 @@ impl NativeSceneSnapshot {
             mix(u64::from(rect.width));
             mix(u64::from(rect.height));
         }
+        for (id, cover) in self.surface_occlusion.iter() {
+            mix(6);
+            mix(u64::from(*id));
+            for rect in cover.iter() {
+                mix(rect.x as u64);
+                mix(rect.y as u64);
+                mix(u64::from(rect.width));
+                mix(u64::from(rect.height));
+            }
+        }
         mix(self.visibility_signature);
         mix(self.surface_order_signature);
         signature
@@ -919,9 +1112,12 @@ struct BackgroundOcclusionMemo {
     decorations: Vec<(u32, (i32, i32, u32, u32))>,
     popup_ids: Vec<u32>,
     translucent_owners: Vec<u32>,
+    exact_backdrop_ids: Vec<oblivion_one::effects::EffectInstanceId>,
     masks: Vec<oblivion_one::window_corners::WindowCornerMask>,
     effects: NativeEffectDamageFrameSnapshot,
     cover: std::sync::Arc<[NativeDamageRect]>,
+    surface_cover: std::sync::Arc<[(u32, std::sync::Arc<[NativeDamageRect]>)]>,
+    occluded_surface_ids: std::sync::Arc<[u32]>,
 }
 
 thread_local! {
@@ -944,6 +1140,7 @@ impl BackgroundOcclusionMemo {
         surfaces: &[RenderableSurface],
         masks: &[oblivion_one::window_corners::WindowCornerMask],
         translucent_owners: &[u32],
+        exact_backdrop_ids: &[oblivion_one::effects::EffectInstanceId],
         size: (u32, u32),
     ) -> Self {
         Self {
@@ -968,9 +1165,12 @@ impl BackgroundOcclusionMemo {
                 .collect(),
             popup_ids: scene.popup_surface_ids.clone(),
             translucent_owners: translucent_owners.to_vec(),
+            exact_backdrop_ids: exact_backdrop_ids.to_vec(),
             masks: masks.to_vec(),
             effects: scene.physical_effect_damage.clone(),
             cover: scene.background_occlusion.clone(),
+            surface_cover: scene.surface_occlusion.clone(),
+            occluded_surface_ids: scene.occluded_surface_ids.clone(),
         }
     }
     fn matches(
@@ -979,6 +1179,7 @@ impl BackgroundOcclusionMemo {
         surfaces: &[RenderableSurface],
         masks: &[oblivion_one::window_corners::WindowCornerMask],
         translucent_owners: &[u32],
+        exact_backdrop_ids: &[oblivion_one::effects::EffectInstanceId],
         size: (u32, u32),
     ) -> bool {
         self.size == size
@@ -988,6 +1189,7 @@ impl BackgroundOcclusionMemo {
                 .map(|d| (d.identity().1, d.bounds())))
             && self.popup_ids == scene.popup_surface_ids
             && self.translucent_owners == translucent_owners
+            && self.exact_backdrop_ids == exact_backdrop_ids
             && self.masks.len() == masks.len()
             && self.masks.iter().zip(masks).all(|(a, b)| {
                 a.root_surface_id == b.root_surface_id
@@ -1585,7 +1787,25 @@ pub(crate) fn native_output_damage_for_scene_snapshots(
     {
         return NativeOutputDamage::full_output(width, height);
     }
-    let background = stable_background_occlusion(previous, current);
+    let background_matches = !current.background_occlusion.is_empty()
+        && previous.background_occlusion == current.background_occlusion;
+    let surfaces_match = !current.surface_occlusion.is_empty()
+        && previous.surface_occlusion == current.surface_occlusion;
+    let stable =
+        (background_matches || surfaces_match) && stable_occlusion_scene(previous, current);
+    let background = if stable && background_matches {
+        current
+            .surfaces
+            .first()
+            .map(|s| (s.surface_id, current.background_occlusion.as_ref()))
+    } else {
+        None
+    };
+    let surface_cover = if stable && surfaces_match {
+        current.surface_occlusion.as_ref()
+    } else {
+        &[]
+    };
     let mut scene = native_scene_surface_transition_damage(
         width,
         height,
@@ -1594,6 +1814,7 @@ pub(crate) fn native_output_damage_for_scene_snapshots(
         &previous.decorations,
         &current.decorations,
         background,
+        surface_cover,
     );
     // A changed proof may reveal pixels previously omitted from the journal.
     // Conservatively repair the old covered pixels, even if the client did
@@ -1603,7 +1824,7 @@ pub(crate) fn native_output_damage_for_scene_snapshots(
             r.clipped_to_output(width, height)
                 .and_then(|r| oblivion_one::effects::EffectRect::new(r.x, r.y, r.width, r.height))
         };
-        if let Some(exposed) = subtract_background_rects(
+        if let Some(exposed) = oblivion_one::effects::subtract_occlusion_rects(
             previous
                 .background_occlusion
                 .iter()
@@ -1626,6 +1847,46 @@ pub(crate) fn native_output_damage_for_scene_snapshots(
         } else {
             for rect in previous.background_occlusion.iter() {
                 push_clipped_scene_rect(&mut scene, width, height, Some(*rect));
+            }
+        }
+    }
+    // On any loss of a per-surface proof, repair its old covered pixels.
+    // This also handles opacity changes without a client content commit.
+    if surface_cover.is_empty() && !previous.surface_occlusion.is_empty() {
+        use oblivion_one::effects::{EffectRect, subtract_occlusion_rects};
+        let convert = |r: &NativeDamageRect| {
+            r.clipped_to_output(width, height)
+                .and_then(|r| EffectRect::new(r.x, r.y, r.width, r.height))
+        };
+        for (id, old_cover) in previous.surface_occlusion.iter() {
+            let new_cover = current
+                .surface_occlusion
+                .iter()
+                .find(|(new_id, _)| new_id == id)
+                .map_or(&[][..], |(_, cover)| cover.as_ref());
+            if old_cover.as_ref() == new_cover {
+                continue;
+            }
+            let exposed = subtract_occlusion_rects(
+                old_cover.iter().filter_map(convert).collect(),
+                &new_cover
+                    .iter()
+                    .filter_map(convert)
+                    .collect::<smallvec::SmallVec<[_; 8]>>(),
+            );
+            if let Some(exposed) = exposed {
+                scene
+                    .rects
+                    .extend(exposed.into_iter().map(|r| NativeDamageRect {
+                        x: r.x,
+                        y: r.y,
+                        width: r.width,
+                        height: r.height,
+                    }));
+            } else {
+                for rect in old_cover.iter() {
+                    push_clipped_scene_rect(&mut scene, width, height, Some(*rect));
+                }
             }
         }
     }
@@ -1699,13 +1960,8 @@ pub(crate) fn native_output_damage_for_scene_snapshots(
     damage
 }
 
-fn stable_background_occlusion<'a>(
-    previous: &NativeSceneSnapshot,
-    current: &'a NativeSceneSnapshot,
-) -> Option<(u32, &'a [NativeDamageRect])> {
-    if current.background_occlusion.is_empty()
-        || previous.background_occlusion != current.background_occlusion
-        || previous.surfaces.len() != current.surfaces.len()
+fn stable_occlusion_scene(previous: &NativeSceneSnapshot, current: &NativeSceneSnapshot) -> bool {
+    !(previous.surfaces.len() != current.surfaces.len()
         || previous.popup_surface_ids != current.popup_surface_ids
         || previous.effect_identity_signature != current.effect_identity_signature
         || previous.physical_effect_damage != current.physical_effect_damage
@@ -1719,55 +1975,7 @@ fn stable_background_occlusion<'a>(
                     || a.bounds != b.bounds
                     || a.visual_root_surface_id != b.visual_root_surface_id
                     || a.presentation_owner_root_surface_id != b.presentation_owner_root_surface_id
-            })
-    {
-        return None;
-    }
-    Some((
-        current.surfaces.first()?.surface_id,
-        &current.background_occlusion,
-    ))
-}
-
-// Exact half-open rectangular subtraction, bounded before allocating more
-// than 32 fragments. On overflow the caller retains the original damage.
-fn subtract_background_rects(
-    mut remaining: Vec<oblivion_one::effects::EffectRect>,
-    excluded: &[oblivion_one::effects::EffectRect],
-) -> Option<Vec<oblivion_one::effects::EffectRect>> {
-    use oblivion_one::effects::EffectRect;
-    if remaining.len() > 32 || excluded.len() > 32 {
-        return None;
-    }
-    let mut next = Vec::with_capacity(remaining.len().max(4));
-    for cover in excluded {
-        next.clear();
-        for r in remaining.drain(..) {
-            if let Some(i) = r.intersect(*cover) {
-                let candidates = [
-                    (r.x, r.y, r.width, (i.y - r.y) as u32),
-                    (r.x, i.bottom(), r.width, (r.bottom() - i.bottom()) as u32),
-                    (r.x, i.y, (i.x - r.x) as u32, i.height),
-                    (i.right(), i.y, (r.right() - i.right()) as u32, i.height),
-                ];
-                next.extend(
-                    candidates
-                        .into_iter()
-                        .filter_map(|(x, y, w, h)| EffectRect::new(x, y, w, h)),
-                );
-            } else {
-                next.push(r);
-            }
-            if next.len() > 32 {
-                return None;
-            }
-        }
-        std::mem::swap(&mut remaining, &mut next);
-        if remaining.is_empty() {
-            break;
-        }
-    }
-    Some(remaining)
+            }))
 }
 
 fn push_background_visible_damage(
@@ -1791,7 +1999,7 @@ fn push_background_visible_damage(
         r.clipped_to_output(width, height)
             .and_then(|r| EffectRect::new(r.x, r.y, r.width, r.height))
     };
-    let Some(visible) = subtract_background_rects(
+    let Some(visible) = oblivion_one::effects::subtract_occlusion_rects(
         input.iter().filter_map(convert).collect(),
         &covers.iter().filter_map(convert).collect::<Vec<_>>(),
     ) else {
@@ -1816,6 +2024,7 @@ fn native_scene_surface_transition_damage(
     previous_decorations: &[DecorationSceneSnapshot],
     current_decorations: &[DecorationSceneSnapshot],
     background: Option<(u32, &[NativeDamageRect])>,
+    surface_cover: &[(u32, std::sync::Arc<[NativeDamageRect]>)],
 ) -> NativeDamageAccumulator {
     let previous_by_id = previous
         .iter()
@@ -1879,7 +2088,19 @@ fn native_scene_surface_transition_damage(
                     current_surface,
                     covers,
                 )
-        }) {
+        }) && !surface_cover
+            .iter()
+            .find(|(id, _)| *id == *surface_id)
+            .is_some_and(|(_, covers)| {
+                push_background_visible_damage(
+                    &mut accumulator,
+                    output_width,
+                    output_height,
+                    current_surface,
+                    covers,
+                )
+            })
+        {
             push_clipped_scene_damage(
                 &mut accumulator,
                 output_width,
@@ -2260,7 +2481,7 @@ mod background_occlusion_tests {
         let old = snapshot(vec![cover]);
         let mut new = old.clone();
         new.surfaces[1].bounds.as_mut().unwrap().x += 10;
-        assert!(stable_background_occlusion(&old, &new).is_none());
+        assert!(!stable_occlusion_scene(&old, &new));
         new = old.clone();
         new.surfaces[0].damage = NativeSurfaceDamageEvidence::HistoryLost;
         let damage = native_output_damage_for_scene_snapshots(
@@ -2273,10 +2494,73 @@ mod background_occlusion_tests {
         assert_eq!(damage.pixels, 1920 * 1080);
     }
     #[test]
+    fn intermediate_shrinking_cover_repairs_only_newly_exposed_strip() {
+        let old_cover = NativeDamageRect {
+            x: 320,
+            y: 180,
+            width: 1280,
+            height: 720,
+        };
+        let new_cover = NativeDamageRect {
+            width: 1180,
+            ..old_cover
+        };
+        let mut old = snapshot(Vec::new());
+        for surface in &mut old.surfaces {
+            surface.damage = NativeSurfaceDamageEvidence::AuthoritativeEmpty;
+        }
+        old.surface_occlusion = vec![(2, std::sync::Arc::from([old_cover]))].into();
+        let mut new = old.clone();
+        new.surface_occlusion = vec![(2, std::sync::Arc::from([new_cover]))].into();
+        let damage = native_output_damage_for_scene_snapshots(
+            1920,
+            1080,
+            &old,
+            &new,
+            NativeCursorDamageBounds::default(),
+        );
+        assert_eq!(damage.pixels, 100 * 720);
+    }
+
+    #[test]
+    fn intermediate_window_damage_is_culled_and_exposure_repaired() {
+        let covered = NativeDamageRect {
+            x: 320,
+            y: 180,
+            width: 1280,
+            height: 720,
+        };
+        let mut old = snapshot(Vec::new());
+        old.surfaces[0].damage = NativeSurfaceDamageEvidence::AuthoritativeEmpty;
+        old.surfaces[1].damage = NativeSurfaceDamageEvidence::Known(vec![covered]);
+        old.surface_occlusion = vec![(2, std::sync::Arc::from([covered]))].into();
+        let new = old.clone();
+        let damage = native_output_damage_for_scene_snapshots(
+            1920,
+            1080,
+            &old,
+            &new,
+            NativeCursorDamageBounds::default(),
+        );
+        assert_eq!(damage.pixels, 0);
+        let mut revealed = new;
+        revealed.surfaces[1].damage = NativeSurfaceDamageEvidence::AuthoritativeEmpty;
+        revealed.surface_occlusion = Default::default();
+        let damage = native_output_damage_for_scene_snapshots(
+            1920,
+            1080,
+            &old,
+            &revealed,
+            NativeCursorDamageBounds::default(),
+        );
+        assert_eq!(damage.pixels, 1280 * 720);
+    }
+
+    #[test]
     fn exact_subtraction_keeps_every_uncovered_pixel() {
         let r = EffectRect::new(0, 0, 1920, 1080).unwrap();
         let c = EffectRect::new(320, 180, 1280, 720).unwrap();
-        let visible = subtract_background_rects(vec![r], &[c]).unwrap();
+        let visible = oblivion_one::effects::subtract_occlusion_rects(vec![r], &[c]).unwrap();
         assert_eq!(visible.len(), 4);
         assert_eq!(
             visible
@@ -2291,11 +2575,17 @@ mod background_occlusion_tests {
     fn capture_hole_is_never_claimed_opaque() {
         let cover = EffectRect::new(100, 100, 1000, 700).unwrap();
         let protected = EffectRect::new(300, 200, 400, 300).unwrap();
-        let proof = subtract_background_rects(vec![cover], &[protected]).unwrap();
-        let visible =
-            subtract_background_rects(vec![EffectRect::new(0, 0, 1920, 1080).unwrap()], &proof)
-                .unwrap();
+        let proof =
+            oblivion_one::effects::subtract_occlusion_rects(vec![cover], &[protected]).unwrap();
+        let visible = oblivion_one::effects::subtract_occlusion_rects(
+            vec![EffectRect::new(0, 0, 1920, 1080).unwrap()],
+            &proof,
+        )
+        .unwrap();
         assert!(visible.iter().any(|r| r.contains_rect(protected)));
-        assert!(subtract_background_rects(vec![cover], &[protected; 33]).is_none());
+        assert!(
+            oblivion_one::effects::subtract_occlusion_rects(vec![cover], &[protected; 33])
+                .is_none()
+        );
     }
 }

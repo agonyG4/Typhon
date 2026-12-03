@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::wm::WorkspaceLocation;
 
@@ -15,29 +15,31 @@ pub(in crate::compositor) struct SceneWorkIndex {
     // Unowned barriers are presentation debt, not unpublished scene content.
     // Preserve exact identity so direct admission can exempt only its own claim.
     fifo_prepare: Vec<(SceneWorkOwner, FifoBarrierClaim)>,
-    unowned_callbacks_by_owner: HashMap<SceneWorkOwner, usize>,
+    // Callback-only demand needs the actual surface, not merely its workspace.
+    // Mandatory publication and FIFO work remain independently indexed above.
+    unowned_callback_surfaces: HashSet<u32>,
 }
 
 impl SceneWorkIndex {
     pub(in crate::compositor) fn clear(&mut self) {
         self.prepare_by_owner.clear();
         self.fifo_prepare.clear();
-        self.unowned_callbacks_by_owner.clear();
+        self.unowned_callback_surfaces.clear();
     }
 
     pub(in crate::compositor) fn add_prepare_work(&mut self, owner: SceneWorkOwner) {
         *self.prepare_by_owner.entry(owner).or_default() += 1;
     }
 
-    pub(in crate::compositor) fn add_unowned_callback(&mut self, owner: SceneWorkOwner) {
-        *self.unowned_callbacks_by_owner.entry(owner).or_default() += 1;
+    pub(in crate::compositor) fn add_unowned_callback(&mut self, surface_id: u32) {
+        self.unowned_callback_surfaces.insert(surface_id);
     }
 
     pub(in crate::compositor) fn has_visible_unowned_callbacks(
         &self,
-        selection: ActiveSceneSelection,
+        visible: impl FnMut(u32) -> bool,
     ) -> bool {
-        self.has_visible_owner(&self.unowned_callbacks_by_owner, selection)
+        self.unowned_callback_surfaces.iter().copied().any(visible)
     }
 
     fn has_visible_owner(
@@ -147,7 +149,7 @@ impl CompositorState {
             if !self.external_acquire_readiness {
                 for (surface_id, commit) in &transaction.nodes {
                     if !commit.frame_callbacks.is_empty() {
-                        index.add_unowned_callback(self.scene_work_owner_for_surface(*surface_id));
+                        index.add_unowned_callback(*surface_id);
                     }
                 }
             }
@@ -186,5 +188,23 @@ impl CompositorState {
     ) -> usize {
         self.scene_work_index
             .prepare_count(SceneWorkOwner::Location(location))
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+
+    #[test]
+    fn unowned_callbacks_follow_surface_visibility_without_removing_prepare_work() {
+        let mut index = SceneWorkIndex::default();
+        index.add_unowned_callback(10);
+        index.add_unowned_callback(20);
+        index.add_prepare_work(SceneWorkOwner::Global);
+        assert!(!index.has_visible_unowned_callbacks(|_| false));
+        assert!(index.has_visible_unowned_callbacks(|id| id == 20));
+        assert!(
+            index.has_visible_prepare_work(CompositorState::default().active_scene_selection())
+        );
     }
 }

@@ -1643,6 +1643,41 @@ impl FramePipeline<'_> {
                     .as_deref()
                     .is_none_or(native_capture_sampling)
         };
+        // A full-output visibility proof is necessary here: an untouched
+        // visible surface is absent from a partial-repaint consumer plan.
+        // Never sweep while effects, previews, or retained lifecycle visuals
+        // can consume pixels outside the final ordinary scene.
+        if !self.effects.capture_in_progress
+            && request.window_preview.is_none()
+            && request.capture_cursor.is_none()
+            && request.effects.instances.is_empty()
+            && request.lifecycle.samples.is_empty()
+            && request.lifecycle_surfaces.is_empty()
+            && request.lifecycle_marker_insertions.is_empty()
+            && request.external_overlay_surface_ids.is_empty()
+            && request.wallpaper_echo.is_none()
+            && !request.special_workspace_dim.is_active()
+            && !self.lifecycle.has_active_samples()
+            && let Some(budget) = self.resources.cold_surface_sweep_budget()
+        {
+            let full = [super::super::OutputRect::new(
+                0,
+                0,
+                request.width,
+                request.height,
+            )];
+            let visible =
+                super::super::geometry::plan_surface_consumers(&self.scene.commands, &full);
+            self.resources.evict_cold_uploaded_surfaces(
+                self.gl,
+                egl,
+                egl_display,
+                budget,
+                &visible,
+                consumer_plan,
+                request.surfaces,
+            );
+        }
         let mut telemetry = ResourceTelemetry::new(&mut self.scene.frame_stats);
         self.resources.realize_surface_resources_for_consumers(
             self.gl,
@@ -1657,7 +1692,17 @@ impl FramePipeline<'_> {
             allow_external,
             &request.surface_resource_sync_states,
             &mut telemetry,
-        )
+        )?;
+        if !self.effects.capture_in_progress
+            && request.window_preview.is_none()
+            && request.lifecycle.samples.is_empty()
+            && request.lifecycle_surfaces.is_empty()
+            && !self.lifecycle.has_active_samples()
+        {
+            self.resources
+                .sweep_warm_dmabuf_views(self.gl, egl, egl_display, &mut telemetry);
+        }
+        Ok(())
     }
 }
 

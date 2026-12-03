@@ -552,6 +552,16 @@ impl NativeRuntime {
                 snapshot.wayland_backend_dispatch_calls = work.backend_dispatch_calls;
                 snapshot.wayland_backend_flush_calls = work.backend_flush_calls;
                 snapshot.wayland_input_flush_coalesced = work.input_flush_coalesced;
+                let callbacks = self.server.frame_callback_metrics();
+                snapshot.frame_occlusion_policy_eligible = callbacks.occlusion_policy_eligible;
+                snapshot.frame_occlusion_certified_surfaces =
+                    callbacks.occlusion_certified_surfaces;
+                snapshot.frame_occlusion_cache_hits = callbacks.occlusion_cache_hits;
+                snapshot.frame_occlusion_replans = callbacks.occlusion_replans;
+                snapshot.frame_occlusion_reclassifications = callbacks.occlusion_reclassifications;
+                snapshot.frame_occlusion_callbacks_deferred =
+                    callbacks.occlusion_callbacks_deferred;
+                snapshot.frame_occluded_roots = callbacks.occluded_roots;
                 snapshot.timer_settime_calls = self.event_loop.timer_settime_calls();
                 snapshot.timer_unchanged_skips = self.event_loop.timer_unchanged_skips();
                 snapshot

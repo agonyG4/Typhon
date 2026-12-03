@@ -387,7 +387,10 @@ mod tests {
             env.get("XDG_SESSION_TYPE").and_then(Option::as_deref),
             Some("wayland")
         );
-        assert!(!env.contains_key("MOZ_ENABLE_WAYLAND"));
+        assert_eq!(
+            env.get("MOZ_ENABLE_WAYLAND").and_then(Option::as_deref),
+            Some("1")
+        );
         for key in [
             "WAYLAND_SOCKET",
             "DESKTOP_STARTUP_ID",

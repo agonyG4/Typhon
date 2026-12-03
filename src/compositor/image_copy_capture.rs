@@ -29,7 +29,9 @@ use wayland_server::{
     protocol::{wl_buffer, wl_shm},
 };
 
-use super::screencopy::{ScreencopyFrame, ScreencopySource, ScreencopyTarget, capture_target_for_buffer};
+use super::screencopy::{
+    ScreencopyFrame, ScreencopySource, ScreencopyTarget, capture_target_for_buffer,
+};
 use super::window_preview::MAX_WINDOW_PREVIEW_EDGE;
 use super::*;
 
@@ -198,9 +200,28 @@ impl CompositorState {
         resource.done();
     }
 
-    pub(super) fn ext_capture_frame_is_current(&self, session_id: &ObjectId, frame_id: &ObjectId) -> bool {
-        self.image_copy_capture.sessions.get(session_id).is_some_and(|session| {
-            !session.stopped && session.resource.is_alive() && session.frame.as_ref() == Some(frame_id)
+    pub(super) fn ext_capture_frame_is_current(
+        &self,
+        session_id: &ObjectId,
+        frame_id: &ObjectId,
+    ) -> bool {
+        self.image_copy_capture
+            .sessions
+            .get(session_id)
+            .is_some_and(|session| {
+                !session.stopped
+                    && session.resource.is_alive()
+                    && session.frame.as_ref() == Some(frame_id)
+            })
+    }
+
+    pub(in crate::compositor) fn has_live_toplevel_capture_for_window(
+        &self,
+        window_id: WindowId,
+    ) -> bool {
+        self.image_copy_capture.sessions.values().any(|session| {
+            !session.stopped && session.resource.is_alive()
+                && matches!(session.target, ImageCaptureSourceData::Toplevel(Some(id)) if id == window_id)
         })
     }
 
@@ -232,13 +253,18 @@ impl CompositorState {
     }
 
     fn stop_ext_capture_session(&mut self, session_id: &ObjectId) {
+        let mut toplevel_stopped = false;
         if let Some(session) = self.image_copy_capture.sessions.get_mut(session_id)
             && !session.stopped
         {
             session.stopped = true;
             session.resource.stopped();
+            toplevel_stopped = matches!(session.target, ImageCaptureSourceData::Toplevel(_));
         }
         self.forget_screencopy_session(session_id);
+        if toplevel_stopped {
+            self.refresh_frame_work_visibility();
+        }
     }
 
     pub(super) fn stop_ext_capture_sessions_for_output(&mut self, output_id: OutputId) {
@@ -343,6 +369,9 @@ impl CompositorState {
             },
         );
         self.send_ext_capture_constraints(&session_id);
+        if matches!(target, ImageCaptureSourceData::Toplevel(_)) {
+            self.refresh_frame_work_visibility();
+        }
     }
 
     fn capture_ext_frame(
@@ -394,22 +423,25 @@ impl CompositorState {
                 return;
             }
         };
-        let target_buffer = capture_target_for_buffer(&buffer, size.0, size.1)
-            .filter(|target| {
-                if toplevel.is_none() {
-                    return true;
-                }
-                match target {
-                    ScreencopyTarget::Shm(_) => true,
-                    ScreencopyTarget::Dmabuf { handle, .. } => {
-                        self.dmabuf_main_device != 0 && handle.planes().iter().all(|plane| {
+        let target_buffer = capture_target_for_buffer(&buffer, size.0, size.1).filter(|target| {
+            if toplevel.is_none() {
+                return true;
+            }
+            match target {
+                ScreencopyTarget::Shm(_) => true,
+                ScreencopyTarget::Dmabuf { handle, .. } => {
+                    self.dmabuf_main_device != 0
+                        && handle.planes().iter().all(|plane| {
                             self.window_capture_dmabuf_formats.contains(
                                 &super::gpu_protocol_capabilities::GpuFormat::new(
-                                    handle.format().as_fourcc(), plane.descriptor().modifier.0))
+                                    handle.format().as_fourcc(),
+                                    plane.descriptor().modifier.0,
+                                ),
+                            )
                         })
-                    }
                 }
-            });
+            }
+        });
         let Some(target_buffer) = target_buffer else {
             frame.failed(ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints);
             return;
@@ -706,13 +738,11 @@ impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, (
 
 impl CompositorState {
     fn forget_ext_capture_session(&mut self, session_id: &ObjectId) {
-        if self
-            .image_copy_capture
-            .sessions
-            .remove(session_id)
-            .is_some()
-        {
+        if let Some(session) = self.image_copy_capture.sessions.remove(session_id) {
             self.forget_screencopy_session(session_id);
+            if matches!(session.target, ImageCaptureSourceData::Toplevel(_)) {
+                self.refresh_frame_work_visibility();
+            }
         }
     }
 }

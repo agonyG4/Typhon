@@ -3465,6 +3465,7 @@ fn focused_toplevel_is_activated_and_minimize_round_trip_toggles_it() {
     queue.roundtrip(&mut state).unwrap();
     queue.roundtrip(&mut state).unwrap();
     assert!(state.toplevel_has_state(client_xdg_toplevel::State::Activated));
+    assert!(!state.toplevel_has_state(client_xdg_toplevel::State::Suspended));
 
     toplevel.set_minimized();
     connection.flush().unwrap();
@@ -3472,6 +3473,7 @@ fn focused_toplevel_is_activated_and_minimize_round_trip_toggles_it() {
     wait_for_server_commands(&commands);
     queue.roundtrip(&mut state).unwrap();
     assert!(!state.toplevel_has_state(client_xdg_toplevel::State::Activated));
+    assert!(state.toplevel_has_state(client_xdg_toplevel::State::Suspended));
 
     let configures_before_restore = state.toplevel_configure_count;
     commands.send(ServerCommand::RestoreNextMinimized).unwrap();
@@ -3479,6 +3481,7 @@ fn focused_toplevel_is_activated_and_minimize_round_trip_toggles_it() {
     queue.roundtrip(&mut state).unwrap();
     assert!(state.toplevel_configure_count > configures_before_restore);
     assert!(state.toplevel_has_state(client_xdg_toplevel::State::Activated));
+    assert!(!state.toplevel_has_state(client_xdg_toplevel::State::Suspended));
 
     let _ = stop_controllable_test_server(commands, server_thread);
 }

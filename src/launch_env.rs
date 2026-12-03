@@ -207,7 +207,11 @@ fn configure_compositor_app_command_with_environment_and_policy(
         "ASTREA_SHELL_CONTROL_BRIDGE",
         installed_tool_path("astrea-shell-control-bridge"),
     );
-    command.env("ELECTRON_OZONE_PLATFORM_HINT", "wayland");
+    let prefer_wayland = env::var("TYPHON_PREFER_WAYLAND").as_deref() != Ok("0");
+    if prefer_wayland {
+        command.env("ELECTRON_OZONE_PLATFORM_HINT", "auto");
+        command.env("MOZ_ENABLE_WAYLAND", "1");
+    }
     command.env("OBLIVION_ONE_DE", "1");
     if gpu_policy == EffectiveCompositorAppGpuPolicy::CpuOnly {
         apply_cpu_composition_app_runtime_guards(command);
@@ -234,10 +238,11 @@ fn configure_compositor_app_command_with_environment_and_policy(
                 command.env("XAUTHORITY", xauthority);
             }
             command.env("OBLIVION_ONE_XWAYLAND_DISPLAY", display);
-            command.env("GDK_BACKEND", "wayland,x11");
-            command.env("QT_QPA_PLATFORM", "wayland;xcb");
-            command.env("SDL_VIDEODRIVER", "wayland,x11");
-            command.env("CLUTTER_BACKEND", "wayland,x11");
+            if prefer_wayland {
+                command.env("GDK_BACKEND", "wayland,x11");
+                command.env("QT_QPA_PLATFORM", "wayland;xcb");
+                command.env("CLUTTER_BACKEND", "wayland,x11");
+            }
         }
     }
 }

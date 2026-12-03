@@ -1094,6 +1094,16 @@ pub struct KmsPerformanceSnapshot {
 #[serde(default)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceEfficiencyPerformanceSnapshot {
+    /// Last resolved native scene's fail-closed flags (not a presentation).
+    pub frame_occlusion_native_blockers: u64,
+    pub frame_occlusion_native_covered_surfaces: u64,
+    pub frame_occlusion_policy_eligible: bool,
+    pub frame_occlusion_certified_surfaces: u64,
+    pub frame_occlusion_cache_hits: u64,
+    pub frame_occlusion_replans: u64,
+    pub frame_occlusion_reclassifications: u64,
+    pub frame_occlusion_callbacks_deferred: u64,
+    pub frame_occluded_roots: u64,
     pub native_cycles: u64,
     pub input_ready: u64,
     pub raw_input_events: u64,

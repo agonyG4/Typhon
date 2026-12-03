@@ -123,6 +123,84 @@ policies; `TYPHON_REPAINT_GPU_FEEDBACK=0` disables adaptive GPU calibration.
 Background damage occlusion is enabled by default; disable it independently
 with `TYPHON_BACKGROUND_OCCLUSION_DAMAGE=0`. It only subtracts proven opaque
 coverage and preserves conservative fallback for unverified scene/effect state.
+The same ordered coverage proof now prunes content damage from intermediate
+surfaces, not only the bottom full-output surface. Coverage is clipped to each
+target and excludes same-owner occluders; changed proofs repair old coverage.
+Raw source damage remains available for effects. Unknown history, unverified
+effect influence, unstable geometry and region overflow preserve conservative
+damage.
+
+Frame-work visibility first uses a certificate attached to the physically
+presented canonical scene, derived from the ordered damage coverage proof.
+Only the matching visibility epoch and output are accepted. Geometry, opacity,
+stack, effect and membership changes invalidate the epoch; pure content
+commits do not. Protected backdrop
+footprints and effect-owning families are excluded. Unknown effects, animated
+geometry, capture sessions, multi-output scenes and stale evidence fall back
+conservatively. Without a certificate, the single-output scale-1, effect-free
+fallback uses the same exact bounded rectangle subtraction and supports unions
+of opaque regions. All members of a toplevel family must be covered; focus and
+interactive resize take precedence. xdg-shell v6+ clients receive the suspended
+state when not eligible. Satellite XDG proxy windows follow the Wayland callback
+contract; managed X11 without an XDG role does not gain geometric suspension.
+Live toplevel capture keeps its source active. Unowned callback-only demand
+follows surface visibility; mandatory publication, FIFO and explicit release
+ownership remain independent of the geometric proof.
+
+Cold SHM texture pressure management is enabled with a soft 128 MiB budget
+(`TYPHON_COLD_SHM_BUDGET_MIB=0` disables it). Once per second under pressure it
+uses full-output visibility rather than partial repaint demand, retaining
+visible/currently demanded textures and requiring 15 seconds of cold residency
+before evicting the oldest recreatable uploaded textures. Effect, preview and
+lifecycle frames are excluded. Client-owned DMA-BUF backing is not evicted.
+A separate warm DMA-BUF import-view cache sweeps at most once per second when
+over 128 mappings or 256 MiB of known logical payload. Only unbound views that
+have remained warm for 15 seconds are eligible, oldest first; active bindings,
+client-owned backing and release fences are unchanged. The logical payload is
+a pressure proxy, not a measurement of VRAM reclaimed. Set
+`TYPHON_WARM_DMABUF_EVICTION=0` to disable the warm-view sweep.
+
+### Occlusion hardware qualification
+
+Use `bin/qualify-occlusion --pid PID --label LABEL --seconds 30 --output PATH`
+to sample a running release compositor without modifying the session. The
+optional repeated `--client-pid PID` measures the selected client processes
+as well. Reports contain the running executable's SHA-256, the before/after
+window layout, CPU time relative to one core, PSS, sampled NVIDIA SM and
+framebuffer counters, and deltas of cumulative render/protocol counters.
+A stable layout is necessary but not sufficient for an A/B comparison:
+use the same application activity, output mode, refresh/VRR, and wallpaper
+configuration; avoid compilation and unrelated interaction during sampling.
+
+For the callback-only comparison, set `TYPHON_FRAME_OCCLUSION=0` in the
+baseline session and omit it (or set it to 1) in the optimized session.
+The independently gated damage path uses
+`TYPHON_BACKGROUND_OCCLUSION_DAMAGE=0` for a damage-only control. The memory
+controls above can be varied separately. Confirm visible and partially
+occluded clients remain responsive, fully covered clients stop receiving
+ordinary callbacks, uncovering restores callbacks, and effects/capture/resize
+are correct. Repeat with a native animated Wayland client and a Satellite X11
+client. Keep multi-output/unknown effects on their conservative paths.
+
+`astreactl --json performance` now exposes the frame-occlusion cache hits,
+replans, reclassifications, deferred callback admissions and number of
+occluded roots under resourceEfficiency. These are process lifetime counters
+except the root count, which is a gauge of the last synchronized proof.
+The native scheduling certificate uses ordered exact-backdrop coverage while
+damage retains the more conservative global halo. Shared/precomputed captures
+keep global protection. The last-resolved-scene gauges
+`frameOcclusionNativeBlockers` (bit mask) and
+`frameOcclusionNativeCoveredSurfaces` distinguish proof admission from
+coverage. Bits 0–9 respectively mean disabled, overview, special dim,
+workspace transition, special transition, wallpaper echo, lifecycle/exit,
+external overlay, resize-stable backdrop, presentation transform/clip.
+Bits 10–14 mean projection mismatch, scene/effect count limit, natural-scale
+presentation, untrusted/conservative effects, and continuous effect damage.
+Zero flags do not guarantee coverage (bounded region complexity or actual
+visible pixels may still prevent a certificate).
+`frameOcclusionCertifiedSurfaces` and `frameOcclusionPolicyEligible` report
+the last synchronized physically published certificate and scheduler admission.
+
 Ordinary scene-region planning reuses up to three exact repair plans across
 unchanged command topology by default. Set `TYPHON_SCENE_REGION_CACHE=0` to
 rebuild the visibility plan on each frame for comparison. Effect capture

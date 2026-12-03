@@ -26,8 +26,346 @@ impl SurfaceFrameClockState {
     }
 }
 
+fn frame_occlusion_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_FRAME_OCCLUSION").is_none_or(|v| v == "1"))
+}
+
 impl CompositorState {
-    fn surface_is_visible_for_frame_work(&self, surface_id: u32) -> bool {
+    pub(in crate::compositor) fn invalidate_frame_visibility(&mut self) {
+        self.frame_visibility_epoch = advance_nonzero_serial(self.frame_visibility_epoch);
+    }
+
+    /// Use only evidence from the current, physically published visibility epoch.
+    fn current_frame_occlusion_certificate(&self) -> Option<&[u32]> {
+        let scene = self.presented_canonical_scene.as_ref()?;
+        (scene.visibility_epoch == self.frame_visibility_epoch
+            && Some(scene.output_id) == self.native_output_id()
+            && !scene.fully_occluded_surface_ids.is_empty())
+        .then_some(scene.fully_occluded_surface_ids.as_ref())
+    }
+
+    fn certified_occluded_frame_roots(&self, ids: &[u32]) -> HashSet<u32> {
+        let surfaces = self.active_scene_surfaces();
+        let owners = self.active_scene_presentation_owner_roots_in_order();
+        if surfaces.len() != owners.len() {
+            return HashSet::default();
+        }
+        let mut roots = HashSet::default();
+        for (&root, surface) in owners.iter().zip(surfaces) {
+            if root != surface.surface_id || ids.binary_search(&root).is_err() {
+                continue;
+            }
+            let Some(window_id) = self.window_id_for_surface(root) else {
+                continue;
+            };
+            let Some(window) = self.window(window_id) else {
+                continue;
+            };
+            // Satellite windows have an ordinary XDG role. They follow the
+            // same Wayland callback contract; managed X11 without XDG does not.
+            if !window.is_workspace_managed()
+                || !self.toplevel_surfaces.contains_key(&root)
+                || self.focused_window_id == Some(window_id)
+                || self.interactive_resize_root() == Some(root)
+            {
+                continue;
+            }
+            if owners
+                .iter()
+                .zip(surfaces)
+                .filter(|(owner, _)| **owner == root)
+                .all(|(_, member)| ids.binary_search(&member.surface_id).is_ok())
+            {
+                roots.insert(root);
+            }
+        }
+        roots
+    }
+
+    fn frame_occlusion_capture_active(&self) -> bool {
+        self.has_ext_toplevel_capture_sessions()
+            || self.has_pending_screen_capture()
+            || self.has_pending_gpu_screencopy()
+    }
+
+    fn frame_occlusion_policy_eligible(&self, capture: bool, has_certificate: bool) -> bool {
+        frame_occlusion_enabled()
+            && !self.session_lock.hides_content()
+            && self.logical_output_ids.len() <= 1
+            && !capture
+            && !self.workspace_overview_active()
+            && self.workspace_presentation.transition().is_none()
+            && !self.special_workspace_presentation_active()
+            && !self.special_workspace_dim_active()
+            && (has_certificate
+                || (self.effect_scene_summary.visible_instance_count == 0
+                    && self.output_scale.preferred_scale() == 120))
+            && self.presented_presentation.is_some()
+            && self.active_scene_surfaces().len() <= 32
+            && !self.presentation_animator.has_any_track()
+            && self.window_lifecycle_animator.active_count() == 0
+            && !self
+                .presented_lifecycle_physical
+                .has_pending_visible(self.output_size.width, self.output_size.height)
+    }
+
+    fn frame_occlusion_key_is_current(&self) -> bool {
+        let certificate = self.current_frame_occlusion_certificate();
+        self.frame_occlusion_key.as_ref().is_some_and(|key| {
+            key.visibility_epoch == self.frame_visibility_epoch
+                && key.presentation_signature
+                    == self
+                        .presented_presentation
+                        .as_ref()
+                        .map_or(0, |p| p.signature)
+                && key.eligible
+                && key.focused_window == self.focused_window_id
+                && key.resize_root == self.interactive_resize_root()
+                && key.certificate.as_deref() == certificate
+                && self.frame_occlusion_policy_eligible(
+                    self.frame_occlusion_capture_active(),
+                    certificate.is_some(),
+                )
+        })
+    }
+
+    /// A previously hidden client may be the only source of new work. Do
+    /// not wait for a render or an unrelated wire flush to wake its queue.
+    pub(in crate::compositor) fn ensure_frame_occlusion_fresh_for_pending_work(&mut self) {
+        if !self.frame_occluded_roots.is_empty() && !self.frame_occlusion_key_is_current() {
+            self.sync_frame_occlusion();
+        }
+    }
+
+    /// Re-evaluate at the wire flush boundary after scene mutations. The
+    /// renderer's per-repair consumer list is not a full-scene visibility proof.
+    pub(in crate::compositor) fn sync_frame_occlusion(&mut self) {
+        let capture = self.frame_occlusion_capture_active();
+        let certificate = self.current_frame_occlusion_certificate();
+        let eligible = self.frame_occlusion_policy_eligible(capture, certificate.is_some());
+        let key = FrameOcclusionKey {
+            visibility_epoch: self.frame_visibility_epoch,
+            presentation_signature: self
+                .presented_presentation
+                .as_ref()
+                .map_or(0, |p| p.signature),
+            eligible,
+            capture,
+            focused_window: self.focused_window_id,
+            resize_root: self.interactive_resize_root(),
+            // Compare the actual set, not the pageflip ID. Stable scenes
+            // must not rebuild callback queues on every presented frame.
+            certificate: certificate.and_then(|_| {
+                self.presented_canonical_scene
+                    .as_ref()
+                    .map(|scene| std::sync::Arc::clone(&scene.fully_occluded_surface_ids))
+            }),
+        };
+        self.frame_callback_metrics.occlusion_policy_eligible = eligible;
+        self.frame_callback_metrics.occlusion_certified_surfaces =
+            key.certificate.as_ref().map_or(0, |ids| ids.len() as u64);
+        if self.frame_occlusion_key.as_ref() == Some(&key) {
+            self.frame_callback_metrics.occlusion_cache_hits = self
+                .frame_callback_metrics
+                .occlusion_cache_hits
+                .saturating_add(1);
+            return;
+        }
+        let old_capture = self.frame_occlusion_key.as_ref().is_some_and(|k| k.capture);
+        self.frame_occlusion_key = Some(key);
+        self.frame_callback_metrics.occlusion_replans = self
+            .frame_callback_metrics
+            .occlusion_replans
+            .saturating_add(1);
+        let new_roots = if eligible {
+            if let Some(ids) = self.current_frame_occlusion_certificate() {
+                self.certified_occluded_frame_roots(ids)
+            } else {
+                self.proven_occluded_frame_roots()
+            }
+        } else {
+            HashSet::default()
+        };
+        let changed = new_roots != self.frame_occluded_roots;
+        // After invalidation, callbacks may have been queued while the
+        // proof was stale even when the recomputed root set is identical.
+        let reclassify = changed || !new_roots.is_empty() || capture != old_capture;
+        self.frame_callback_metrics.occluded_roots = new_roots.len() as u64;
+        self.frame_occluded_roots = new_roots;
+        if reclassify {
+            self.frame_callback_metrics.occlusion_reclassifications = self
+                .frame_callback_metrics
+                .occlusion_reclassifications
+                .saturating_add(1);
+            self.refresh_frame_work_visibility();
+        }
+        if changed || capture != old_capture {
+            self.xdg_activation_sync_pending = true;
+        }
+    }
+
+    fn proven_occluded_frame_roots(&self) -> HashSet<u32> {
+        use crate::compositor::{SurfaceOpaqueRegion, SurfaceRenderBackend};
+        let surfaces = self.active_scene_surfaces();
+        let targets = self.active_scene_render_targets();
+        let owners = self.active_scene_presentation_owner_roots_in_order();
+        if surfaces.len() != targets.len() || surfaces.len() != owners.len() {
+            return HashSet::default();
+        }
+        let output = SurfaceTargetRect::new(0, 0, self.output_size.width, self.output_size.height);
+        let mut opaque = Vec::new();
+        let mut candidates = HashSet::default();
+        for (i, surface) in surfaces.iter().enumerate() {
+            if owners[i] != surface.surface_id
+                || surface.render_backend != SurfaceRenderBackend::NativeWayland
+            {
+                continue;
+            }
+            let root = surface.surface_id;
+            let Some(window_id) = self.window_id_for_surface(root) else {
+                continue;
+            };
+            let Some(window) = self.window(window_id) else {
+                continue;
+            };
+            if !window.is_workspace_managed() || !self.toplevel_surfaces.contains_key(&root) {
+                continue;
+            }
+            let Some(node) = self.presentation_scene_node_id_for_root(root) else {
+                continue;
+            };
+            let (Some(current), Some(presented)) = (
+                self.current_visual_root_window_geometry(root),
+                self.presented_visual_root_window_geometry(root),
+            ) else {
+                continue;
+            };
+            if current.width != presented.width
+                || current.height != presented.height
+                || current.placement != presented.placement
+                || self.presented_presentation_geometry_is_non_identity_for_scene_node(node)
+                || self.presented_presentation_opacity_is_non_identity_for_scene_node(node)
+                || !self
+                    .presented_presentation_clip_for_scene_node(node)
+                    .is_unbounded()
+                || !window.canonical_opacity().is_opaque()
+                || !window.canonical_clip().is_unbounded()
+                || surface.visual_clip.is_some()
+                || surface.render_target_size.is_some()
+                || surface.content_uv_extent.is_some()
+                || surface
+                    .render_placement
+                    .is_some_and(|p| p != surface.placement)
+            {
+                continue;
+            }
+            if self.focused_window_id != Some(window_id)
+                && self.interactive_resize_root() != Some(root)
+            {
+                candidates.insert(root);
+            }
+            if targets[i].width() != surface.width || targets[i].height() != surface.height {
+                continue;
+            }
+            // Use the entire opaque rectangle only for square, unmodified
+            // roots. Rounded windows stay conservative in this first policy.
+            if self.window_corner_mask_for_root(surface).is_some() {
+                continue;
+            }
+            let target = targets[i];
+            let regions: smallvec::SmallVec<[SurfaceTargetRect; 4]> =
+                match surface.opaque_region_ref() {
+                    SurfaceOpaqueRegion::Full => smallvec::smallvec![target],
+                    SurfaceOpaqueRegion::Partial(rects) if rects.len() <= 16 => rects
+                        .iter()
+                        .filter_map(|r| {
+                            SurfaceTargetRect::new(
+                                target.x().saturating_add(r.x()),
+                                target.y().saturating_add(r.y()),
+                                r.width(),
+                                r.height(),
+                            )
+                            .intersection(target)
+                        })
+                        .collect(),
+                    _ => continue,
+                };
+            for rect in regions {
+                if let Some(rect) = rect.intersection(output) {
+                    opaque.push((i, root, rect));
+                }
+                if opaque.len() > 32 {
+                    return HashSet::default();
+                }
+            }
+        }
+        candidates.retain(|root| {
+            // Every visible member must be covered, including popup/subsurface
+            // content. An unknown visual member defeats the proof.
+            surfaces
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| owners[*i] == *root)
+                .all(|(i, surface)| {
+                    if surface.visual_clip.is_some()
+                        || surface.render_target_size.is_some()
+                        || surface.content_uv_extent.is_some()
+                        || surface.render_backend != SurfaceRenderBackend::NativeWayland
+                    {
+                        return false;
+                    }
+                    targets[i].intersection(output).is_none_or(|target| {
+                        use crate::effects::{EffectRect, occlusion_rect_fully_covered};
+                        let Some(target) = EffectRect::new(
+                            target.x(),
+                            target.y(),
+                            target.width(),
+                            target.height(),
+                        ) else {
+                            return false;
+                        };
+                        let covers: smallvec::SmallVec<[EffectRect; 8]> = opaque
+                            .iter()
+                            .filter(|(upper, owner, _)| *upper > i && owner != root)
+                            .filter_map(|(_, _, cover)| {
+                                EffectRect::new(cover.x(), cover.y(), cover.width(), cover.height())
+                            })
+                            .collect();
+                        occlusion_rect_fully_covered(target, &covers)
+                    })
+                })
+        });
+        candidates
+    }
+
+    fn surface_is_geometrically_occluded(&self, surface_id: u32) -> bool {
+        if self.frame_occluded_roots.is_empty() || self.session_lock.hides_content() {
+            return false;
+        }
+        let owner = self.presentation_owner_root_for_surface(surface_id);
+        self.frame_occluded_roots.contains(&owner)
+            // New/unmapped descendants were not part of the coverage proof.
+            && self.active_scene_surface_index(surface_id).is_some()
+            && self.frame_occlusion_key_is_current()
+    }
+
+    pub(in crate::compositor) fn surface_is_visible_for_frame_work(&self, surface_id: u32) -> bool {
+        // Session lock is an authoritative visibility boundary.
+        if self.session_lock.hides_content() {
+            return self.is_cursor_surface(surface_id)
+                || self.surface_is_visible_in_active_scene(surface_id);
+        }
+        if self.has_ext_toplevel_capture_sessions()
+            && self
+                .window_id_for_surface(self.presentation_owner_root_for_surface(surface_id))
+                .is_some_and(|window_id| self.has_live_toplevel_capture_for_window(window_id))
+        {
+            return true;
+        }
+        if self.surface_is_geometrically_occluded(surface_id) {
+            return false;
+        }
         if self.surface_is_visible_in_active_scene(surface_id)
             || self
                 .workspace_overview_live_preview_workspace(surface_id)
@@ -62,10 +400,20 @@ impl CompositorState {
         surface_id: u32,
         callbacks: Vec<wl_callback::WlCallback>,
     ) {
+        if callbacks.is_empty() {
+            return;
+        }
+        let visible = self.surface_is_visible_for_frame_work(surface_id);
+        if !visible && self.surface_is_geometrically_occluded(surface_id) {
+            self.frame_callback_metrics.occlusion_callbacks_deferred = self
+                .frame_callback_metrics
+                .occlusion_callbacks_deferred
+                .saturating_add(callbacks.len() as u64);
+        }
         for callback in callbacks {
             self.pending_frame_callback_surfaces
                 .insert(callback.id(), surface_id);
-            if self.surface_is_visible_for_frame_work(surface_id) {
+            if visible {
                 self.visible_pending_frame_callbacks.push(callback);
                 self.visible_pending_frame_callback_count =
                     self.visible_pending_frame_callback_count.saturating_add(1);
@@ -154,10 +502,14 @@ impl CompositorState {
     pub(in crate::compositor) fn take_visible_pending_frame_callbacks(
         &mut self,
     ) -> Vec<wl_callback::WlCallback> {
+        // Batch capture can precede a normal wire flush. In particular,
+        // wake previously covered clients before taking the visible queue.
+        self.ensure_frame_occlusion_fresh_for_pending_work();
         self.take_presenting_output_frame_callbacks()
     }
 
     pub(in crate::compositor) fn refresh_frame_work_visibility(&mut self) {
+        self.xdg_activation_sync_pending = true;
         let callbacks = std::mem::take(&mut self.pending_frame_callbacks);
         let visible_callbacks = std::mem::take(&mut self.visible_pending_frame_callbacks);
         self.pending_frame_callbacks.clear();
@@ -184,6 +536,10 @@ impl CompositorState {
         let feedbacks = std::mem::take(&mut self.pending_presentation_feedbacks);
         let frame_eligible_feedbacks =
             std::mem::take(&mut self.frame_eligible_pending_presentation_feedbacks);
+        if feedbacks.is_empty() && frame_eligible_feedbacks.is_empty() {
+            self.frame_eligible_pending_presentation_feedback_count = 0;
+            return;
+        }
         let fullscreen_plan = self.fullscreen_composition_plan();
         for feedback in frame_eligible_feedbacks.into_iter().chain(feedbacks) {
             if self.pending_presentation_feedback_is_frame_eligible(&feedback, &fullscreen_plan) {
@@ -201,6 +557,9 @@ impl CompositorState {
         &mut self,
         feedbacks: Vec<PendingPresentationFeedback>,
     ) {
+        if feedbacks.is_empty() {
+            return;
+        }
         let fullscreen_plan = self.fullscreen_composition_plan();
         for feedback in feedbacks {
             if self.pending_presentation_feedback_is_frame_eligible(&feedback, &fullscreen_plan) {
@@ -369,7 +728,7 @@ impl CompositorState {
                 .any(|batch| !batch.callbacks.is_empty())
             || self
                 .scene_work_index
-                .has_visible_unowned_callbacks(self.active_scene_selection())
+                .has_visible_unowned_callbacks(|id| self.surface_is_visible_for_frame_work(id))
     }
 
     pub(in crate::compositor) fn has_only_pending_surface_frame_callbacks(&self) -> bool {
@@ -451,7 +810,7 @@ impl CompositorState {
         self.visible_pending_frame_callback_count > 0
             || self
                 .scene_work_index
-                .has_visible_unowned_callbacks(self.active_scene_selection())
+                .has_visible_unowned_callbacks(|id| self.surface_is_visible_for_frame_work(id))
     }
 
     pub(in crate::compositor) fn requeue_frame_callbacks_after_restore(
@@ -1341,5 +1700,77 @@ mod tests {
         }
 
         assert!(state.surface_frame_clock.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod occlusion_certificate_tests {
+    use super::*;
+
+    #[test]
+    fn identical_occlusion_evidence_across_pageflips_hits_cache() {
+        let mut state = CompositorState::new(None);
+        let output = state.native_output_id().unwrap();
+        state.presented_presentation = Some(PresentationFrameSnapshot::empty_for_output(output));
+        state.presented_canonical_scene =
+            Some(crate::compositor::PresentedCanonicalSceneSnapshot {
+                output_id: output,
+                render_generation: state.scene_render_generation,
+                visibility_epoch: state.frame_visibility_epoch,
+                effect_identity_signature: 0,
+                surfaces: Default::default(),
+                fully_occluded_surface_ids: std::sync::Arc::from([7]),
+            });
+        state.presented_presentation_frame_id = 1;
+        state.sync_frame_occlusion();
+        let replans = state.frame_callback_metrics.occlusion_replans;
+        state.presented_presentation_frame_id = 2;
+        // Also replace the allocation: identical IDs remain identical evidence.
+        state
+            .presented_canonical_scene
+            .as_mut()
+            .unwrap()
+            .fully_occluded_surface_ids = std::sync::Arc::from([7]);
+        state.sync_frame_occlusion();
+        assert_eq!(state.frame_callback_metrics.occlusion_replans, replans);
+        assert_eq!(state.frame_callback_metrics.occlusion_cache_hits, 1);
+        state
+            .presented_canonical_scene
+            .as_mut()
+            .unwrap()
+            .fully_occluded_surface_ids = std::sync::Arc::from([8]);
+        state.sync_frame_occlusion();
+        assert_eq!(state.frame_callback_metrics.occlusion_replans, replans + 1);
+    }
+
+    #[test]
+    fn stale_occlusion_does_not_survive_pending_work_poll() {
+        let mut state = CompositorState::new(None);
+        let output = state.native_output_id().unwrap();
+        state.presented_presentation = Some(PresentationFrameSnapshot::empty_for_output(output));
+        state.sync_frame_occlusion();
+        // Simulate a previously admitted covered root and its cached proof.
+        state.frame_occluded_roots.insert(7);
+        state.invalidate_frame_visibility();
+        assert!(!state.frame_occlusion_key_is_current());
+        state.ensure_frame_occlusion_fresh_for_pending_work();
+        assert!(state.frame_occluded_roots.is_empty());
+    }
+
+    #[test]
+    fn certificate_is_rejected_after_visibility_invalidation() {
+        let mut state = CompositorState::new(None);
+        state.presented_canonical_scene =
+            Some(crate::compositor::PresentedCanonicalSceneSnapshot {
+                output_id: state.native_output_id().unwrap(),
+                render_generation: state.scene_render_generation,
+                visibility_epoch: state.frame_visibility_epoch,
+                effect_identity_signature: 0,
+                surfaces: Default::default(),
+                fully_occluded_surface_ids: std::sync::Arc::from([7]),
+            });
+        assert_eq!(state.current_frame_occlusion_certificate(), Some(&[7][..]));
+        state.invalidate_frame_visibility();
+        assert!(state.current_frame_occlusion_certificate().is_none());
     }
 }

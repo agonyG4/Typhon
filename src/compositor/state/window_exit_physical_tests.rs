@@ -63,8 +63,10 @@ fn fixture() -> (
         PresentedCanonicalSceneSnapshot {
             output_id,
             render_generation: 50,
+            visibility_epoch: 0,
             effect_identity_signature: 900,
             surfaces: std::sync::Arc::new(surfaces.clone()),
+            fully_occluded_surface_ids: Default::default(),
         },
         surfaces,
     )

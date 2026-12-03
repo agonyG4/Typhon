@@ -92,6 +92,64 @@ impl EffectRect {
     }
 }
 
+// Exact half-open rectangular subtraction, bounded before allocating more
+// than 32 fragments. On overflow the caller retains the original damage.
+pub fn subtract_occlusion_rects(
+    mut remaining: Vec<EffectRect>,
+    excluded: &[EffectRect],
+) -> Option<Vec<EffectRect>> {
+    if remaining.len() > 32 || excluded.len() > 32 {
+        return None;
+    }
+    let mut next = Vec::with_capacity(remaining.len().max(4));
+    for cover in excluded {
+        next.clear();
+        for r in remaining.drain(..) {
+            if let Some(i) = r.intersect(*cover) {
+                let candidates = [
+                    (r.x, r.y, r.width, (i64::from(i.y) - i64::from(r.y)) as u32),
+                    (
+                        r.x,
+                        i.bottom(),
+                        r.width,
+                        (i64::from(r.bottom()) - i64::from(i.bottom())) as u32,
+                    ),
+                    (r.x, i.y, (i64::from(i.x) - i64::from(r.x)) as u32, i.height),
+                    (
+                        i.right(),
+                        i.y,
+                        (i64::from(r.right()) - i64::from(i.right())) as u32,
+                        i.height,
+                    ),
+                ];
+                next.extend(
+                    candidates
+                        .into_iter()
+                        .filter_map(|(x, y, w, h)| EffectRect::new(x, y, w, h)),
+                );
+            } else {
+                next.push(r);
+            }
+            if next.len() > 32 {
+                return None;
+            }
+        }
+        std::mem::swap(&mut remaining, &mut next);
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    Some(remaining)
+}
+
+/// Prove full coverage without replacing a fragmented region with its bounds.
+pub fn occlusion_rect_fully_covered(target: EffectRect, covers: &[EffectRect]) -> bool {
+    if covers.iter().any(|cover| cover.contains_rect(target)) {
+        return true;
+    }
+    subtract_occlusion_rects(vec![target], covers).is_some_and(|r| r.is_empty())
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EffectRegion {
     rects: Vec<EffectRect>,
@@ -2363,5 +2421,20 @@ mod tests {
                 assert_eq!(bounded.region.rects, unique, "bounded seed {seed}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod exact_occlusion_tests {
+    use super::*;
+    #[test]
+    fn coverage_requires_the_union_without_filling_holes() {
+        let target = EffectRect::new(0, 0, 100, 100).unwrap();
+        let left = EffectRect::new(0, 0, 50, 100).unwrap();
+        let right = EffectRect::new(50, 0, 50, 100).unwrap();
+        let gap = EffectRect::new(51, 0, 49, 100).unwrap();
+        assert!(occlusion_rect_fully_covered(target, &[left, right]));
+        assert!(!occlusion_rect_fully_covered(target, &[left, gap]));
+        assert!(!occlusion_rect_fully_covered(target, &[left; 33]));
     }
 }

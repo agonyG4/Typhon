@@ -15,8 +15,12 @@ use std::collections::HashSet;
 pub struct PresentedCanonicalSceneSnapshot {
     pub output_id: OutputId,
     pub render_generation: u64,
+    pub visibility_epoch: u64,
     pub effect_identity_signature: u64,
     pub surfaces: std::sync::Arc<Vec<PresentedSurfaceContentEvidence>>,
+    /// Surface IDs proven fully covered in this exact resolved output scene,
+    /// excluding protected effect consumers. Never synthesized on scanout.
+    pub fully_occluded_surface_ids: std::sync::Arc<[u32]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -117,8 +121,10 @@ impl PresentedCanonicalSceneSnapshot {
         Ok(Self {
             output_id,
             render_generation,
+            visibility_epoch: 0,
             effect_identity_signature,
             surfaces: std::sync::Arc::new(evidence),
+            fully_occluded_surface_ids: Default::default(),
         })
     }
 
@@ -194,7 +200,9 @@ impl CompositorState {
         let canonical_scene = PresentedCanonicalSceneSnapshot {
             output_id,
             render_generation,
+            visibility_epoch: 0,
             effect_identity_signature,
+            fully_occluded_surface_ids: Default::default(),
             surfaces: std::sync::Arc::new(vec![PresentedSurfaceContentEvidence {
                 key: SurfacePresentationKey {
                     surface_id,
@@ -250,6 +258,16 @@ impl CompositorState {
             publication.presentation,
             publication.window_exits,
         );
+        // Pageflip paths may flush the wire directly. Consume freshly
+        // published coverage here rather than waiting for an unrelated event.
+        if self
+            .presented_canonical_scene
+            .as_ref()
+            .is_some_and(|scene| !scene.fully_occluded_surface_ids.is_empty())
+            || !self.frame_occluded_roots.is_empty()
+        {
+            self.sync_xdg_toplevel_activation();
+        }
     }
 }
 

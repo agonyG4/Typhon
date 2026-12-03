@@ -7,6 +7,17 @@ use crate::{
 };
 
 impl CompositorState {
+    pub(in crate::compositor) fn set_window_corner_radius(&mut self, radius: f32) -> f32 {
+        let radius = crate::window_corners::WindowCornerConfig::sanitize_radius(radius);
+        if self.window_corner_radius != radius {
+            self.window_corner_radius = radius;
+            // Corner masks change coverage even when client geometry and
+            // render generation stay unchanged.
+            self.invalidate_frame_visibility();
+        }
+        radius
+    }
+
     /// One mask per normal-mode managed window that has a mapped root surface.
     /// Maximized and fullscreen windows are square and therefore omitted.
     /// Closing windows keep their frozen mask after leaving the desktop model.
@@ -157,5 +168,22 @@ impl CompositorState {
             }),
             triangle: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+
+    #[test]
+    fn changing_corner_radius_invalidates_visibility_but_repeating_it_does_not() {
+        let mut state = CompositorState::new(None);
+        state.window_corner_radius = 0.0;
+        let epoch = state.frame_visibility_epoch;
+        assert_eq!(state.set_window_corner_radius(12.0), 12.0);
+        let changed = state.frame_visibility_epoch;
+        assert_ne!(changed, epoch);
+        state.set_window_corner_radius(12.0);
+        assert_eq!(state.frame_visibility_epoch, changed);
     }
 }

@@ -1386,6 +1386,21 @@ impl CompositorState {
                 || self.active_scene_view.popup_surface_ids != popup_surface_ids
                 || surface_origins_changed,
         };
+        if selection_changed
+            || update.visual_scene_changed
+            || topology_changed
+            || surface_mapping_changed
+            || presentation_owner_mapping_changed
+            || self.active_scene_view.surface_scene_nodes_in_order != surface_scene_nodes_in_order
+            || self
+                .active_scene_view
+                .surfaces
+                .iter()
+                .zip(&surfaces)
+                .any(|(old, new)| effect_scene_surface_geometry_changed(old, new))
+        {
+            self.invalidate_frame_visibility();
+        }
         self.active_scene_view.surfaces = surfaces;
         self.active_scene_view.surface_indices = surface_indices;
         self.active_scene_view.surface_scene_nodes = surface_scene_nodes;
@@ -1437,6 +1452,7 @@ impl CompositorState {
     pub(in crate::compositor) fn refresh_active_scene_popup_view(&mut self) {
         let popup_surface_ids = self.active_popup_surface_ids_from_state();
         if popup_surface_ids != self.active_scene_view.popup_surface_ids {
+            self.invalidate_frame_visibility();
             self.active_scene_view.popup_surface_ids = popup_surface_ids;
             self.advance_interaction_topology_generation();
             if self.surface_tree_generation.is_none() {
@@ -1502,9 +1518,15 @@ impl CompositorState {
                     effect_scene_surface_geometry_changed(previous, &updated),
                 )
             };
+            let owner = self.presentation_owner_root_for_surface(surface_id);
+            if origin_changed
+                || effect_scene_geometry_changed
+                || self.active_scene_view.presentation_owner_roots_in_order[index] != owner
+            {
+                self.invalidate_frame_visibility();
+            }
             self.active_scene_view.surfaces[index] = updated;
-            self.active_scene_view.presentation_owner_roots_in_order[index] =
-                self.presentation_owner_root_for_surface(surface_id);
+            self.active_scene_view.presentation_owner_roots_in_order[index] = owner;
             if origin_changed {
                 self.active_scene_view.surface_origins =
                     render::surface_origins(&self.active_scene_view.surfaces);
@@ -1572,9 +1594,11 @@ impl CompositorState {
                         || previous.height != source.height
                         || previous.render_target_size != source.render_target_size
                         || previous.visual_clip != source.visual_clip;
+                    let owner = self.presentation_owner_root_for_surface(surface_id);
+                    effect_scene_geometry_changed |=
+                        self.active_scene_view.presentation_owner_roots_in_order[index] != owner;
                     self.active_scene_view.surfaces[index] = source;
-                    self.active_scene_view.presentation_owner_roots_in_order[index] =
-                        self.presentation_owner_root_for_surface(surface_id);
+                    self.active_scene_view.presentation_owner_roots_in_order[index] = owner;
                     updated = updated.saturating_add(1);
                 }
                 (true, None) | (false, Some(_)) => membership_changed = true,
@@ -1584,6 +1608,9 @@ impl CompositorState {
         if membership_changed {
             self.rebuild_active_scene_view();
         } else if updated > 0 {
+            if origins_changed || effect_scene_geometry_changed {
+                self.invalidate_frame_visibility();
+            }
             if origins_changed {
                 self.active_scene_view.surface_origins =
                     render::surface_origins(&self.active_scene_view.surfaces);
@@ -1699,12 +1726,14 @@ fn effect_scene_surface_geometry_changed(
         || previous.render_placement != updated.render_placement
         || previous.render_target_size != updated.render_target_size
         || previous.visual_clip != updated.visual_clip
+        || previous.content_uv_extent != updated.content_uv_extent
+        || previous.render_backend != updated.render_backend
         || previous.viewport_source != updated.viewport_source
         || previous.viewport_destination != updated.viewport_destination
         || previous.buffer_scale != updated.buffer_scale
         || previous.buffer_transform != updated.buffer_transform
         || previous.alpha_multiplier != updated.alpha_multiplier
-        || previous.opaque_region() != updated.opaque_region()
+        || previous.opaque_region_ref() != updated.opaque_region_ref()
         || previous.buffer.alpha_capability() != updated.buffer.alpha_capability()
 }
 
@@ -1723,6 +1752,26 @@ mod presentation_owner_tests {
 
         assert_eq!(state.pointer_hit_generation, pointer_hit_generation);
         assert_eq!(state.interaction_topology_generation, topology_generation);
+    }
+
+    #[test]
+    fn visibility_epoch_survives_content_only_refresh_but_not_geometry_change() {
+        let mut state = CompositorState::new(None);
+        let surface = super::super::desktop_window_tests::x11_shm_surface(
+            701,
+            80,
+            60,
+            SurfacePlacement::absolute_root_at(10, 20),
+        );
+        state.install_native_frame_test_scene(vec![surface], &[], None);
+        assert!(state.active_scene_surface_index(701).is_some());
+        let epoch = state.frame_visibility_epoch;
+        state.renderable_surface_mut(701).unwrap().generation += 1;
+        state.publish_surface_generation(701, 2, RenderGenerationCause::SurfaceCommit);
+        assert_eq!(state.frame_visibility_epoch, epoch);
+        state.renderable_surface_mut(701).unwrap().width += 1;
+        state.publish_surface_generation(701, 3, RenderGenerationCause::SurfaceDamage);
+        assert_ne!(state.frame_visibility_epoch, epoch);
     }
 
     #[test]

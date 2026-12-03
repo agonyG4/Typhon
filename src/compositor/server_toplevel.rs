@@ -107,6 +107,7 @@ impl OwnCompositorServer {
         self.native_input_batch_active = false;
         let flush_pending = std::mem::take(&mut self.native_input_batch_flush_pending);
         if flush_pending {
+            self.state.sync_xdg_toplevel_activation();
             self.flush_wire_clients()?;
         }
         Ok(flush_pending)

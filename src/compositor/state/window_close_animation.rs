@@ -949,6 +949,7 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn advance_scene_render_generation_for_window_exit(&mut self) {
+        self.invalidate_frame_visibility();
         self.scene_render_generation = self.scene_render_generation.saturating_add(1);
         self.render_generation = self.render_generation.saturating_add(1);
     }

@@ -839,7 +839,9 @@ mod tests {
         restored.canonical_scene_evidence = Some(PresentedCanonicalSceneSnapshot {
             output_id,
             render_generation: 2,
+            visibility_epoch: 0,
             effect_identity_signature: 99,
+            fully_occluded_surface_ids: Default::default(),
             surfaces: Default::default(),
         });
         let identity = retained_identity(

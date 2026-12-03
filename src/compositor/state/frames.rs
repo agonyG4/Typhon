@@ -226,6 +226,7 @@ impl CompositorState {
 
     pub(in crate::compositor) fn has_unowned_frame_work(&mut self) -> bool {
         self.settle_lifecycle_no_visual_change();
+        self.ensure_frame_occlusion_fresh_for_pending_work();
         self.has_pending_frame_prepare_work()
             || self.has_pending_interactive_visual_work()
             || self.presentation_animation_has_pending_visible()

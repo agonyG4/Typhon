@@ -2079,9 +2079,7 @@ impl OwnCompositorServer {
 
     /// Apply a new radius; returns the sanitized value actually in effect.
     pub fn set_window_corner_radius(&mut self, radius: f32) -> f32 {
-        let radius = crate::window_corners::WindowCornerConfig::sanitize_radius(radius);
-        self.state.window_corner_radius = radius;
-        radius
+        self.state.set_window_corner_radius(radius)
     }
 
     pub fn native_decoration_render_instances(
@@ -2526,6 +2524,11 @@ impl OwnCompositorServer {
 
     pub fn scene_render_generation(&self) -> u64 {
         self.state.scene_render_generation
+    }
+
+    #[doc(hidden)]
+    pub fn frame_visibility_epoch(&self) -> u64 {
+        self.state.frame_visibility_epoch
     }
 
     pub fn resolved_effect_scene(&self) -> ResolvedEffectScene {

@@ -1685,6 +1685,14 @@ impl CompositorState {
         if activated {
             sent_states.push(xdg_toplevel::State::Activated);
         }
+        let suspended = toplevel.toplevel.version() >= 6
+            && self
+                .xdg_surface_lifecycle(surface_id)
+                .is_some_and(|lifecycle| lifecycle.currently_mapped)
+            && !self.surface_is_visible_for_frame_work(surface_id);
+        if suspended {
+            sent_states.push(xdg_toplevel::State::Suspended);
+        }
         // Hyprland sends all four tiled states to every toplevel (xdg-shell v2+),
         // floating or not. Clients such as GTK and Firefox then drop their own
         // rounded corners, border and shadow and leave the frame to the compositor.
@@ -1734,6 +1742,7 @@ impl CompositorState {
         serial_state.latest_size = Some((width, height));
         serial_state.latest_states = latest_states;
         serial_state.latest_activated = activated;
+        serial_state.latest_suspended = suspended;
         Some(serial)
     }
 
@@ -1747,6 +1756,7 @@ impl CompositorState {
     /// resets, and a configure sent in between would be acked after the
     /// reset as an unknown serial.
     pub(in crate::compositor) fn sync_xdg_toplevel_activation(&mut self) {
+        self.sync_frame_occlusion();
         if !std::mem::take(&mut self.xdg_activation_sync_pending) {
             return;
         }
@@ -1765,12 +1775,16 @@ impl CompositorState {
                 let serial_state = self.xdg_configure_serials.get(surface_id)?;
                 let size = serial_state.latest_size?;
                 let activated = focused_window_id == Some(toplevel.window_id);
-                (activated != serial_state.latest_activated).then_some((
-                    *surface_id,
-                    toplevel.clone(),
-                    size,
-                    serial_state.latest_states,
-                ))
+                let suspended = toplevel.toplevel.version() >= 6
+                    && !self.surface_is_visible_for_frame_work(*surface_id);
+                (activated != serial_state.latest_activated
+                    || suspended != serial_state.latest_suspended)
+                    .then_some((
+                        *surface_id,
+                        toplevel.clone(),
+                        size,
+                        serial_state.latest_states,
+                    ))
             })
             .collect::<Vec<_>>();
         for (surface_id, toplevel, (width, height), latest_states) in stale {

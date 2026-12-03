@@ -116,6 +116,13 @@ pub(crate) enum FrameCallbackPacingState {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FrameCallbackMetrics {
     pub callbacks_requested: u64,
+    pub occlusion_policy_eligible: bool,
+    pub occlusion_certified_surfaces: u64,
+    pub occlusion_cache_hits: u64,
+    pub occlusion_replans: u64,
+    pub occlusion_reclassifications: u64,
+    pub occlusion_callbacks_deferred: u64,
+    pub occluded_roots: u64,
     pub callbacks_captured: u64,
     pub callbacks_marked_rendered: u64,
     pub callbacks_completed_after_immediate_admission: u64,

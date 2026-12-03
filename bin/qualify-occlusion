@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Read-only Typhon occlusion A/B sampler. Use the same workload for both runs."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import time
+
+
+def command(argv):
+    return subprocess.check_output(argv, text=True, timeout=10)
+
+
+def proc(pid):
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(fields[19]), int(fields[11]) + int(fields[12])
+
+
+def pss(pid):
+    try:
+        return next(int(line.split()[1]) for line in
+                    Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines()
+                    if line.startswith("Pss:")) / 1024
+    except (OSError, StopIteration):
+        return None
+
+
+def gpu_processes():
+    try:
+        lines = command(["nvidia-smi", "pmon", "-s", "um", "-c", "1"]).splitlines()
+        header = next(line.lstrip("# ").split() for line in lines
+                      if " pid " in line and " sm " in line and " fb " in line)
+        result = {}
+        for line in lines:
+            row = line.split()
+            if not row or row[0] == "#" or len(row) <= max(header.index("sm"), header.index("fb")):
+                continue
+            def number(field):
+                value = row[header.index(field)]
+                return float(value) if value.isdigit() else None
+            if row[header.index("pid")].isdigit():
+                result[int(row[header.index("pid")])] = {
+                    "sm_pct": number("sm"), "fb_mib": number("fb")}
+        return result
+    except (OSError, subprocess.SubprocessError, StopIteration, ValueError, IndexError):
+        return {}
+
+
+def median(values):
+    known = [v for v in values if v is not None]
+    return statistics.median(known) if known else None
+
+
+def window_layout(cli):
+    windows = json.loads(command([cli, "--json", "windows"]))["windows"]
+    # Exclude title changes and PIDs from the workload identity.
+    keys = ("appId", "workspace", "mapped", "minimized", "fullscreen", "maximized", "active", "geometry")
+    return sorted([ {k: w.get(k) for k in keys} for w in windows ],
+                  key=lambda w: json.dumps(w, sort_keys=True))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pid", type=int, required=True)
+    parser.add_argument("--client-pid", type=int, action="append", default=[])
+    parser.add_argument("--seconds", type=float, default=20)
+    parser.add_argument("--label", required=True)
+    parser.add_argument("--astreactl", default=str(Path(__file__).resolve().parent.parent / "target/release/astreactl"))
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if args.seconds < 2:
+        parser.error("--seconds must be at least 2")
+    ids = list(dict.fromkeys([args.pid, *args.client_pid]))
+    exe = Path(f"/proc/{args.pid}/exe")
+    binary = os.readlink(exe)
+    if Path(binary.removesuffix(" (deleted)")).name != "oblivion-one":
+        parser.error("PID is not the Typhon compositor")
+    # Hash the running inode, not a newly compiled replacement at the same path.
+    with exe.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    layout_before = window_layout(args.astreactl)
+    before = json.loads(command([args.astreactl, "--json", "performance"]))
+    start = {pid: proc(pid) for pid in ids}
+    samples = {pid: [] for pid in ids}
+    started = time.monotonic()
+    while time.monotonic() - started < args.seconds:
+        iteration = time.monotonic()
+        gpu = gpu_processes()
+        for pid in ids:
+            samples[pid].append({"pss_mib": pss(pid), **gpu.get(pid, {})})
+        time.sleep(max(0, 1 - (time.monotonic() - iteration)))
+    ended = time.monotonic()
+    end = {pid: proc(pid) for pid in ids}
+    after = json.loads(command([args.astreactl, "--json", "performance"]))
+    layout_after = window_layout(args.astreactl)
+    if any(start[pid][0] != end[pid][0] for pid in ids):
+        raise RuntimeError("PID reused during sample")
+    elapsed = ended - started
+    hz = os.sysconf("SC_CLK_TCK")
+    metrics = {}
+    for pid in ids:
+        metrics[str(pid)] = {
+            "cpu_pct_one_core": (end[pid][1] - start[pid][1]) / hz / elapsed * 100,
+            "pss_mib_median": median([s.get("pss_mib") for s in samples[pid]]),
+            "gpu_sm_pct_median": median([s.get("sm_pct") for s in samples[pid]]),
+            "gpu_fb_mib_median": median([s.get("fb_mib") for s in samples[pid]]),
+            "samples": len(samples[pid]),
+            "gpu_samples": sum(s.get("sm_pct") is not None for s in samples[pid]),
+        }
+    delta = {}
+    for group in ("compositorCpuRender", "repaint", "resourceEfficiency", "kms"):
+        previous, current = before.get(group, {}), after.get(group, {})
+        # Only counters with defined cumulative semantics, never percentiles or gauges.
+        keys = {
+            "compositorCpuRender": ("count", "totalUs"),
+            "repaint": ("skipFrames", "partialFrames", "fullFrames", "partialRepairPixels", "fullOutputPixels"),
+            "resourceEfficiency": ("nativeCycles", "primarySceneRenders", "primarySceneSubmits",
+                "sceneResolves", "sceneResolvesWithoutPrimaryWork", "waylandDispatchedRequests",
+                "frameOcclusionCacheHits", "frameOcclusionReplans", "frameOcclusionReclassifications",
+                "frameOcclusionCallbacksDeferred"),
+            "kms": ("targetHits", "renderReadinessMisses", "dispatchMisses", "applyGuardMisses"),
+        }[group]
+        delta[group] = {key: current[key] - previous[key] for key in keys
+                        if key in current and key in previous and current[key] >= previous[key]}
+    report = {"label": args.label, "binary": binary, "sha256": digest, "duration_s": elapsed,
+              "layout_unchanged": layout_before == layout_after, "layout_before": layout_before,
+              "layout_after": layout_after, "processes": metrics, "counter_deltas": delta,
+              "occluded_roots_end": after.get("resourceEfficiency", {}).get("frameOccludedRoots"),
+              "gpu_residency_before": before.get("gpuResidency"),
+              "gpu_residency_after": after.get("gpuResidency"),
+              "timing_summary_end": after.get("compositorCpuRender"),
+              "note": "GPU SM is sampled; framebuffer includes external mappings. Timing percentiles are lifetime values."}
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with args.output.open("x") as stream:
+        json.dump(report, stream, indent=2)
+    print(json.dumps({k: report[k] for k in ("label", "duration_s", "layout_unchanged", "processes", "counter_deltas", "occluded_roots_end")}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
