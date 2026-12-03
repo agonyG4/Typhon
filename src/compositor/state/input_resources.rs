@@ -573,6 +573,24 @@ impl CompositorState {
         self.advance_render_generation(RenderGenerationCause::CursorState);
     }
 
+    /// Whether the client under the pointer owns the cursor in a way the shake
+    /// magnifier must not replace with the theme arrow: it hid the cursor, or
+    /// it draws its own image over a fullscreen window (a game).
+    pub(in crate::compositor) fn client_cursor_suppresses_shake(&self) -> bool {
+        match self.focused_client_cursor.as_ref() {
+            Some(ClientCursorChoice::Hidden { .. }) => true,
+            Some(ClientCursorChoice::Surface(_)) => {
+                self.pointer_surface.as_ref().is_some_and(|surface| {
+                    let root = self.root_surface_id_for_surface(compositor_surface_id(surface));
+                    self.window_id_for_surface(root)
+                        .and_then(|id| self.window(id))
+                        .is_some_and(|window| window.state.mode() == ToplevelMode::Fullscreen)
+                })
+            }
+            Some(ClientCursorChoice::Shape { .. }) | None => false,
+        }
+    }
+
     pub(in crate::compositor) fn is_cursor_surface(&self, surface_id: u32) -> bool {
         self.cursor_surface_ids.contains(&surface_id)
     }

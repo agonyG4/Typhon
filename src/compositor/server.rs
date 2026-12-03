@@ -2439,6 +2439,10 @@ impl OwnCompositorServer {
         self.state.client_cursor_surface_active()
     }
 
+    pub fn client_cursor_suppresses_shake(&self) -> bool {
+        self.state.client_cursor_suppresses_shake()
+    }
+
     /// Hands cursor presentation to the shake magnifier (or back).
     pub fn set_cursor_magnifier_active(&mut self, active: bool) {
         self.state.set_cursor_magnifier_active(active);
