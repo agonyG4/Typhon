@@ -4,6 +4,7 @@ use super::{
     AnimationRuntimeCapabilities,
     catalog::{AnimationEffect, AnimationPreset, AnimationSlot},
 };
+use crate::cursor_magnifier::ShakeCursorSettings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -35,6 +36,8 @@ pub struct AnimationConfiguration {
     /// A window entering fullscreen moves to its own workspace and returns to
     /// its original one when fullscreen ends, like macOS Spaces.
     pub fullscreen_workspace: bool,
+    /// Shake the pointer to find it.
+    pub cursor_shake: ShakeCursorSettings,
     pub preset: AnimationPreset,
     pub speed: f64,
     pub overrides: BTreeMap<AnimationSlot, AnimationEffect>,
@@ -51,6 +54,7 @@ impl Default for AnimationConfiguration {
             follow_moved_window: true,
             window_slide_back: true,
             fullscreen_workspace: true,
+            cursor_shake: ShakeCursorSettings::default(),
             preset: AnimationPreset::Astrea,
             speed: 1.0,
             overrides: BTreeMap::new(),
@@ -65,6 +69,9 @@ impl AnimationConfiguration {
             || !(MIN_ANIMATION_SPEED..=MAX_ANIMATION_SPEED).contains(&self.speed)
         {
             return Err(AnimationConfigurationError::InvalidSpeed);
+        }
+        if !self.cursor_shake.is_valid() {
+            return Err(AnimationConfigurationError::InvalidCursorShake);
         }
         if self.overrides.len() > MAX_ANIMATION_OVERRIDES {
             return Err(AnimationConfigurationError::TooManyOverrides);
@@ -130,6 +137,7 @@ impl AnimationConfiguration {
             follow_moved_window: self.follow_moved_window,
             window_slide_back: self.window_slide_back,
             fullscreen_workspace: self.fullscreen_workspace,
+            cursor_shake: self.cursor_shake,
             preset: self.preset.id().to_string(),
             speed: self.speed,
             overrides: self
@@ -182,6 +190,7 @@ impl AnimationConfiguration {
             follow_moved_window: document.follow_moved_window,
             window_slide_back: document.window_slide_back,
             fullscreen_workspace: document.fullscreen_workspace,
+            cursor_shake: document.cursor_shake,
             preset,
             speed: document.speed,
             overrides,
@@ -209,6 +218,8 @@ pub struct AnimationConfigurationDocument {
     pub window_slide_back: bool,
     #[serde(default = "default_true")]
     pub fullscreen_workspace: bool,
+    #[serde(default)]
+    pub cursor_shake: ShakeCursorSettings,
     pub preset: String,
     pub speed: f64,
     #[serde(default)]
@@ -225,6 +236,7 @@ pub enum AnimationConfigurationError {
     UnknownEffect(String),
     DuplicateSlot(AnimationSlot),
     InvalidSpeed,
+    InvalidCursorShake,
     InvalidSlotSpeed(AnimationSlot),
     TooManyOverrides,
     PlannedEffect {
@@ -250,6 +262,9 @@ impl std::fmt::Display for AnimationConfigurationError {
             Self::UnknownEffect(value) => write!(formatter, "unknown effect {value}"),
             Self::DuplicateSlot(slot) => write!(formatter, "duplicate slot {}", slot.id()),
             Self::InvalidSpeed => formatter.write_str("animation speed is outside 0.5..=2.0"),
+            Self::InvalidCursorShake => {
+                formatter.write_str("cursor shake settings are out of range")
+            }
             Self::InvalidSlotSpeed(slot) => write!(
                 formatter,
                 "speed for slot {} is outside 0.25..=4.0",
@@ -392,6 +407,16 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_cursor_shake_is_rejected() {
+        let mut config = AnimationConfiguration::default();
+        config.cursor_shake.max_scale = 20.0;
+        assert_eq!(
+            AnimationConfiguration::from_document(config.to_document()),
+            Err(AnimationConfigurationError::InvalidCursorShake)
+        );
+    }
+
+    #[test]
     fn document_round_trips() {
         let mut config = AnimationConfiguration::default();
         config.animate_maximized_window_open = false;
@@ -422,6 +447,7 @@ mod tests {
         assert!(configuration.animate_maximized_window_open);
         assert!(configuration.window_slide_back);
         assert!(configuration.fullscreen_workspace);
+        assert_eq!(configuration.cursor_shake, ShakeCursorSettings::default());
     }
 
     #[test]

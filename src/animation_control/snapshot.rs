@@ -1,6 +1,7 @@
 //! Bounded, deterministic control-socket representation of animation state.
 
 use super::{catalog::*, config::AnimationConfiguration};
+use crate::cursor_magnifier::ShakeCursorSettings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -23,6 +24,8 @@ pub struct AnimationConfigurationSnapshot {
     pub window_slide_back: bool,
     #[serde(default = "default_true")]
     pub fullscreen_workspace: bool,
+    #[serde(default)]
+    pub cursor_shake: ShakeCursorSettings,
     pub preset: String,
     pub speed: f64,
     pub overrides: BTreeMap<String, String>,
@@ -40,6 +43,7 @@ impl From<&AnimationConfiguration> for AnimationConfigurationSnapshot {
             follow_moved_window: configuration.follow_moved_window,
             window_slide_back: configuration.window_slide_back,
             fullscreen_workspace: configuration.fullscreen_workspace,
+            cursor_shake: configuration.cursor_shake,
             preset: configuration.preset.id().to_string(),
             speed: configuration.speed,
             overrides: configuration

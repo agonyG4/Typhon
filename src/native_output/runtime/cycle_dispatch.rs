@@ -419,6 +419,8 @@ struct AnimationConfigurationSetArgs {
     window_slide_back: bool,
     #[serde(default = "default_true")]
     fullscreen_workspace: bool,
+    #[serde(default)]
+    cursor_shake: oblivion_one::cursor_magnifier::ShakeCursorSettings,
     preset: String,
     speed: f64,
     #[serde(default)]

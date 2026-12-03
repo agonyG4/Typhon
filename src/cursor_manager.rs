@@ -5,7 +5,7 @@ use crate::control_snapshots::{
     CursorAssetSource, CursorBackendSnapshot, CursorConfigSource, CursorPersistenceSnapshot,
     CursorSnapshot,
 };
-use crate::cursor_magnifier::{CursorMagnifier, MagnifiedCursorCache};
+use crate::cursor_magnifier::{CursorMagnifier, MagnifiedCursorCache, ShakeCursorSettings};
 use crate::cursor_persistence::{CursorConfigurationStore, CursorPersistenceError};
 use crate::cursor_theme::{
     CompositorCursorImage, CompositorCursorShape, CursorAnimationClock, CursorConfiguration,
@@ -406,7 +406,8 @@ impl CursorThemeManager {
     ) -> Arc<CompositorCursorImage> {
         let frame = self.animation.frame(base, now);
         let scale = self.magnifier.advance(now);
-        self.magnified.magnified(frame, scale, max_extent)
+        self.magnified
+            .magnified(frame, scale, max_extent, self.magnifier.max_scale())
     }
 
     /// Feeds pointer motion to the shake detector; true when a shake grows
@@ -419,8 +420,8 @@ impl CursorThemeManager {
         self.magnifier.interrupt();
     }
 
-    pub fn set_cursor_shake_enabled(&mut self, enabled: bool) {
-        self.magnifier.set_enabled(enabled);
+    pub fn apply_cursor_shake_settings(&mut self, settings: ShakeCursorSettings) {
+        self.magnifier.apply_settings(settings);
     }
 
     /// Whether the magnifier owns the cursor image (growing, held or shrinking).

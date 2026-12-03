@@ -433,8 +433,12 @@ impl NativeRuntime {
                             || server.client_cursor_suppresses_shake()
                         {
                             cursor_manager.interrupt_cursor_shake();
-                        } else if cursor_manager.note_pointer_motion(x, y, Instant::now()) {
-                            *queued_redraw_requested = true;
+                        } else {
+                            cursor_manager
+                                .apply_cursor_shake_settings(server.cursor_shake_settings());
+                            if cursor_manager.note_pointer_motion(x, y, Instant::now()) {
+                                *queued_redraw_requested = true;
+                            }
                         }
                     }
                     let observe_hot_corner =

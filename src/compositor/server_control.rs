@@ -362,6 +362,10 @@ impl OwnCompositorServer {
         self.state.set_material_configuration(configuration)
     }
 
+    pub fn cursor_shake_settings(&self) -> crate::cursor_magnifier::ShakeCursorSettings {
+        self.state.animation_control.configuration().cursor_shake
+    }
+
     pub fn animation_control_snapshot(&self) -> crate::animation_control::AnimationControlSnapshot {
         self.state.animation_control_snapshot()
     }

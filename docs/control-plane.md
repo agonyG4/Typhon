@@ -87,6 +87,15 @@ the temporary Space. When every Space is in use, fullscreen stays in the
 original workspace. Turning the setting off affects later fullscreen
 entries; windows already in a dedicated Space still return on exit.
 
+Shake-to-find is the animation configuration's `cursorShake` object, so
+`animation.config.set` carries it with the rest: `enabled` (default true),
+`maxScale` (1.5–8, default 4), `initialGrowth` (0–1, the share of the growth
+applied as soon as a shake is recognised, default 0.6), `animationSpeed`
+(0.5–2, default 1), `holdMs` (200–5000 after the shake stops, default 2000) and
+`sensitivity` (0.5–2, higher accepts a gentler shake, default 1). The hardware
+cursor buffer still bounds the drawn size. `TYPHON_SHAKE_CURSOR=0` disables it
+regardless. Eclipse Settings shows it on the Animations page.
+
 Cursor mutation validation and final publication are dispatched on the native
 runtime thread. The transport only decodes bounded arguments and queues a
 response; it does not load cursor assets, access configuration files, create

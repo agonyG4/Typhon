@@ -22,10 +22,59 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::cursor_theme::CompositorCursorImage;
 
-/// Largest cursor scale reached while shaking (KWin's default is 3x).
-pub const MAX_MAGNIFICATION: f64 = 3.0;
+/// User-tunable shake behaviour, stored with the animation configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct ShakeCursorSettings {
+    pub enabled: bool,
+    /// Largest cursor scale reached while shaking.
+    pub max_scale: f64,
+    /// 0..=1: how far toward `max_scale` a shake jumps when first recognised.
+    pub initial_growth: f64,
+    /// Multiplier on the grow and shrink animation.
+    pub animation_speed: f64,
+    /// How long the cursor keeps its size after the shake stops.
+    pub hold_ms: u32,
+    /// Above 1 a gentler shake is enough.
+    pub sensitivity: f64,
+}
+
+impl Default for ShakeCursorSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_scale: 4.0,
+            initial_growth: 0.6,
+            animation_speed: 1.0,
+            hold_ms: 2000,
+            sensitivity: 1.0,
+        }
+    }
+}
+
+impl ShakeCursorSettings {
+    pub fn is_valid(&self) -> bool {
+        (1.5..=8.0).contains(&self.max_scale)
+            && (0.0..=1.0).contains(&self.initial_growth)
+            && (0.5..=2.0).contains(&self.animation_speed)
+            && (200..=5000).contains(&self.hold_ms)
+            && (0.5..=2.0).contains(&self.sensitivity)
+    }
+
+    fn hold(&self) -> Duration {
+        Duration::from_millis(u64::from(self.hold_ms))
+    }
+
+    /// The shake energy whose eased size is `initial_growth`.
+    fn onset_energy(&self) -> f64 {
+        1.0 - (1.0 - self.initial_growth.clamp(0.0, 1.0)).sqrt()
+    }
+}
+
 /// Motion older than this no longer counts toward the shake factor.
 const SHAKE_WINDOW: Duration = Duration::from_millis(600);
 /// Path length over bounding-box diagonal needed to call the motion a shake.
@@ -35,14 +84,10 @@ const MIN_SHAKE_DIAGONAL: f64 = 100.0;
 /// Shaking path (logical px) that takes the cursor from its onset size to
 /// full size; a brisk shake covers it in roughly a third of a second.
 const FULL_SHAKE_DISTANCE: f64 = 1100.0;
-/// Energy granted when a shake is first recognised, so the response is
-/// visible at once instead of creeping in from 1x.
-const ONSET_ENERGY: f64 = 0.35;
-/// How long the cursor keeps its size after the last shaking sample.
-const HOLD_AFTER_SHAKE: Duration = Duration::from_millis(450);
 /// Spring stiffness (rad/s) while growing and while shrinking; critically
 /// damped, these settle in about 6.6 / omega seconds (~0.41 s growing,
-/// ~0.53 s shrinking). Softer than KWin's 200 ms InOutCubic on purpose.
+/// ~0.53 s shrinking) at animation speed 1. Softer than KWin's 200 ms
+/// InOutCubic on purpose.
 const GROW_OMEGA: f64 = 16.0;
 const SHRINK_OMEGA: f64 = 12.5;
 /// Below these the spring counts as settled and snaps to its target.
@@ -66,6 +111,7 @@ struct ShakeSample {
 #[derive(Debug, Default)]
 pub struct ShakeDetector {
     history: VecDeque<ShakeSample>,
+    sensitivity: Option<f64>,
 }
 
 impl ShakeDetector {
@@ -115,7 +161,8 @@ impl ShakeDetector {
             bottom = bottom.max(b.y);
         }
         let diagonal = (right - left).hypot(bottom - top);
-        diagonal >= MIN_SHAKE_DIAGONAL && distance / diagonal > SHAKE_SENSITIVITY
+        diagonal >= MIN_SHAKE_DIAGONAL
+            && distance / diagonal > SHAKE_SENSITIVITY / self.sensitivity.unwrap_or(1.0)
     }
 }
 
@@ -126,7 +173,9 @@ fn same_direction(a: f64, b: f64) -> bool {
 /// Pointer-driven magnification state.
 #[derive(Debug)]
 pub struct CursorMagnifier {
+    /// False when `TYPHON_SHAKE_CURSOR=0` overrides the settings.
     enabled: bool,
+    settings: ShakeCursorSettings,
     detector: ShakeDetector,
     last_position: Option<(f64, f64)>,
     /// 0..=1; how far the shake has pushed the cursor toward full size.
@@ -141,6 +190,7 @@ impl Default for CursorMagnifier {
     fn default() -> Self {
         Self {
             enabled: std::env::var("TYPHON_SHAKE_CURSOR").map_or(true, |value| value != "0"),
+            settings: ShakeCursorSettings::default(),
             detector: ShakeDetector::default(),
             last_position: None,
             energy: 0.0,
@@ -153,13 +203,21 @@ impl Default for CursorMagnifier {
 }
 
 impl CursorMagnifier {
-    pub fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-        if !enabled {
-            self.detector.reset();
-            self.last_shake_at = None;
-            self.energy = 0.0;
+    /// Applies the user's settings; cheap enough to call per motion sample. A
+    /// cursor already grown finishes its hold and shrinks as usual.
+    pub fn apply_settings(&mut self, settings: ShakeCursorSettings) {
+        if self.settings == settings {
+            return;
         }
+        self.settings = settings;
+        self.detector.sensitivity = Some(settings.sensitivity);
+        if !settings.enabled {
+            self.detector.reset();
+        }
+    }
+
+    pub fn max_scale(&self) -> f64 {
+        self.settings.max_scale
     }
 
     /// Feeds a pointer motion sample in logical layout coordinates. Returns
@@ -169,13 +227,13 @@ impl CursorMagnifier {
             .last_position
             .map_or(0.0, |(last_x, last_y)| (x - last_x).hypot(y - last_y));
         self.last_position = Some((x, y));
-        if !self.enabled || !self.detector.update(x, y, now) {
+        if !self.enabled || !self.settings.enabled || !self.detector.update(x, y, now) {
             return false;
         }
         if !self.holding(now) {
             // A new shake: start from a visible size, keeping any energy a
             // shrinking cursor still has.
-            self.energy = self.energy.max(ONSET_ENERGY);
+            self.energy = self.energy.max(self.settings.onset_energy());
         }
         self.energy = (self.energy + step / FULL_SHAKE_DISTANCE).min(1.0);
         if self.last_step_at.is_none() {
@@ -192,7 +250,7 @@ impl CursorMagnifier {
 
     fn holding(&self, now: Instant) -> bool {
         self.last_shake_at
-            .is_some_and(|at| now.saturating_duration_since(at) <= HOLD_AFTER_SHAKE)
+            .is_some_and(|at| now.saturating_duration_since(at) <= self.settings.hold())
     }
 
     fn target(&self, now: Instant) -> f64 {
@@ -200,7 +258,7 @@ impl CursorMagnifier {
             // Ease-out on the energy: the first strokes count the most.
             let energy = self.energy.clamp(0.0, 1.0);
             let eased = 1.0 - (1.0 - energy) * (1.0 - energy);
-            1.0 + (MAX_MAGNIFICATION - 1.0) * eased
+            1.0 + (self.settings.max_scale - 1.0) * eased
         } else {
             1.0
         }
@@ -222,11 +280,12 @@ impl CursorMagnifier {
             .min(0.1);
         self.last_step_at = Some(now);
         if !self.settled(target) {
-            let omega = if target >= self.scale {
-                GROW_OMEGA
-            } else {
-                SHRINK_OMEGA
-            };
+            let omega = self.settings.animation_speed
+                * if target >= self.scale {
+                    GROW_OMEGA
+                } else {
+                    SHRINK_OMEGA
+                };
             // Critically damped spring toward `target`, exact for constant
             // target: x(t) = target + (c1 + c2 t) e^(-omega t).
             let c1 = self.scale - target;
@@ -271,7 +330,7 @@ impl CursorMagnifier {
         }
         if target > 1.0 {
             // Holding at size: wake when the hold expires.
-            return Some(at + HOLD_AFTER_SHAKE + Duration::from_millis(1));
+            return Some(at + self.settings.hold() + Duration::from_millis(1));
         }
         // Settled back at 1x: one more step clears the engagement.
         Some(next_step)
@@ -530,6 +589,7 @@ impl MagnifiedCursorCache {
         base: Arc<CompositorCursorImage>,
         scale: f64,
         max_extent: u32,
+        max_scale: f64,
     ) -> Arc<CompositorCursorImage> {
         let key = (scale * SCALE_KEY_STEPS).round() as u32;
         if key <= SCALE_KEY_STEPS as u32 {
@@ -541,8 +601,7 @@ impl MagnifiedCursorCache {
         {
             return image.clone();
         }
-        let wanted =
-            (f64::from(base.requested_size.max(base.width)) * MAX_MAGNIFICATION).round() as u32;
+        let wanted = (f64::from(base.requested_size.max(base.width)) * max_scale).round() as u32;
         let source = if base.is_animated() {
             None
         } else {
@@ -625,6 +684,45 @@ mod tests {
         }
     }
 
+    const MAX_SCALE: f64 = 4.0;
+
+    #[test]
+    fn settings_drive_size_and_hold() {
+        let mut magnifier = enabled_magnifier();
+        magnifier.apply_settings(ShakeCursorSettings {
+            max_scale: 6.0,
+            initial_growth: 1.0,
+            hold_ms: 3000,
+            ..ShakeCursorSettings::default()
+        });
+        let mut now = Instant::now();
+        shake(&mut magnifier, &mut now, 10);
+        // Still held at full size just before the hold ends, shrunk after it.
+        let mut held = 1.0;
+        for _ in 0..250 {
+            now += Duration::from_millis(10);
+            held = magnifier.advance(now);
+        }
+        assert!(held > 5.9, "held {held}");
+        for _ in 0..200 {
+            now += Duration::from_millis(10);
+            magnifier.advance(now);
+        }
+        assert!(!magnifier.engaged());
+    }
+
+    #[test]
+    fn disabled_settings_ignore_shakes() {
+        let mut magnifier = enabled_magnifier();
+        magnifier.apply_settings(ShakeCursorSettings {
+            enabled: false,
+            ..ShakeCursorSettings::default()
+        });
+        let mut now = Instant::now();
+        shake(&mut magnifier, &mut now, 10);
+        assert!(!magnifier.engaged());
+    }
+
     #[test]
     fn back_and_forth_motion_is_a_shake() {
         let mut detector = ShakeDetector::default();
@@ -666,8 +764,8 @@ mod tests {
         assert!(short.engaged() && long.engaged());
         assert!(short_peak > 1.2, "a shake must visibly grow the cursor");
         assert!(long_peak > short_peak + 0.3, "{long_peak} vs {short_peak}");
-        assert!(long_peak > MAX_MAGNIFICATION - 0.25);
-        assert!(long_peak <= MAX_MAGNIFICATION + 1e-9);
+        assert!(long_peak > MAX_SCALE - 0.25);
+        assert!(long_peak <= MAX_SCALE + 1e-9);
     }
 
     #[test]

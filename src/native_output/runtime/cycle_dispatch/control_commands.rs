@@ -159,6 +159,7 @@ impl NativeRuntime {
                 follow_moved_window: args.follow_moved_window,
                 window_slide_back: args.window_slide_back,
                 fullscreen_workspace: args.fullscreen_workspace,
+                cursor_shake: args.cursor_shake,
                 preset: args.preset,
                 speed: args.speed,
                 overrides: args.overrides,
