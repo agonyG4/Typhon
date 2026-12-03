@@ -3,3 +3,11 @@ docs/superpowers/
 .agents/
 .claude/
 .claude-shots/
+
+# Generated Python files
+__pycache__/
+*.py[cod]
+
+# Local agent tooling
+/skills-lock.json
+/Typhon-source-*.zip
