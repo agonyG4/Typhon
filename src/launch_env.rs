@@ -544,6 +544,42 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
+    fn desktop_search_dirs_follow_the_shell_catalog() {
+        let applications = |bases: &[&str]| {
+            bases
+                .iter()
+                .map(|base| PathBuf::from(base).join("applications"))
+                .collect::<Vec<_>>()
+        };
+        // A bare session sets neither variable and still has Flatpak apps.
+        assert_eq!(
+            desktop_search_dirs_from(None, Some("/home/u".into()), None),
+            applications(&[
+                "/home/u/.local/share",
+                "/home/u/.local/share/flatpak/exports/share",
+                "/usr/local/share",
+                "/usr/share",
+                "/var/lib/flatpak/exports/share",
+            ])
+        );
+        // The data home outranks the data dirs, which replace the defaults.
+        assert_eq!(
+            desktop_search_dirs_from(
+                Some("/data".into()),
+                Some("/home/u".into()),
+                Some("/opt/share:/usr/share".into()),
+            ),
+            applications(&[
+                "/data",
+                "/home/u/.local/share/flatpak/exports/share",
+                "/opt/share",
+                "/usr/share",
+                "/var/lib/flatpak/exports/share",
+            ])
+        );
+    }
+
+    #[test]
     fn astrea_layer_shell_qt_runtime_finds_installed_usr_lib() {
         let root = env::temp_dir().join(format!(
             "oblivion-one-layer-shell-test-{}",
@@ -624,19 +660,37 @@ fn find_desktop_entry(desktop_id: &str) -> Option<PathBuf> {
 }
 
 fn desktop_search_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(value) = env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        dirs.push(PathBuf::from(value).join("applications"));
-    }
-    if let Some(value) = env::var_os("XDG_DATA_DIRS").filter(|value| !value.is_empty()) {
-        dirs.extend(env::split_paths(&value).map(|dir| dir.join("applications")));
-    }
-    if let Some(home) = env::var_os("HOME").filter(|value| !value.is_empty()) {
-        dirs.push(PathBuf::from(home).join(".local/share/applications"));
-    }
-    dirs.push(PathBuf::from("/usr/local/share/applications"));
-    dirs.push(PathBuf::from("/usr/share/applications"));
-    dirs
+    desktop_search_dirs_from(
+        env::var_os("XDG_DATA_HOME"),
+        env::var_os("HOME"),
+        env::var_os("XDG_DATA_DIRS"),
+    )
+}
+
+/// Highest priority first, matching the shell's application catalog: it lists
+/// Flatpak exports even when the session does not add them to `XDG_DATA_DIRS`.
+fn desktop_search_dirs_from(
+    data_home: Option<OsString>,
+    home: Option<OsString>,
+    data_dirs: Option<OsString>,
+) -> Vec<PathBuf> {
+    let set = |value: Option<OsString>| value.filter(|value| !value.is_empty());
+    let home = set(home).map(PathBuf::from);
+    let data_dirs = set(data_dirs).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+
+    let mut bases = Vec::new();
+    bases.extend(
+        set(data_home)
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|home| home.join(".local/share"))),
+    );
+    bases.extend(home.map(|home| home.join(".local/share/flatpak/exports/share")));
+    bases.extend(env::split_paths(&data_dirs).filter(|dir| !dir.as_os_str().is_empty()));
+    bases.push(PathBuf::from("/var/lib/flatpak/exports/share"));
+    bases
+        .into_iter()
+        .map(|base| base.join("applications"))
+        .collect()
 }
 
 fn parse_desktop_entry_file(path: &Path) -> Result<DesktopLaunch, String> {
