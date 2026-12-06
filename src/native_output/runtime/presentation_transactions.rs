@@ -37,6 +37,7 @@ pub(crate) fn effective_output_presentation(
         .fullscreen_tree_presentation_metadata()
         .unwrap_or_default();
     let metrics = server.fullscreen_render_plan_metrics();
+    let (vrr_policy, vrr_owner) = server.vrr_scene_policy(vrr_policy, metrics);
     let effective = EffectivePresentation::decide(
         TearingPolicy::configured(),
         vrr_policy,
@@ -64,7 +65,7 @@ pub(crate) fn effective_output_presentation(
             ..AsyncEligibility::default()
         },
         VrrEligibility {
-            auto_candidate: metrics.cadence_owner_active,
+            auto_candidate: vrr_owner.is_some(),
             backend_capable: kms_backend
                 .is_some_and(|kms| kms.effective_kind() == KmsBackendKind::Atomic),
             connector_capable: kms_backend

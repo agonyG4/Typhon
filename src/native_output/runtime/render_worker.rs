@@ -736,6 +736,7 @@ impl NativeRuntime {
     /// the same ledger/swapchain/pacing preflight as synchronous preparation.
     fn bind_completed_worker_vrr_successor(&mut self) -> NativeResult<()> {
         use crate::native_output::presentation::transaction::FramePresentationReservation;
+        let effective_vrr_policy = self.effective_head_vrr_policy();
         let crate::native_output::scanout::NativeScanoutBackend::AtomicEglGbm(explicit) =
             &mut *self.head.scanout
         else {
@@ -793,7 +794,7 @@ impl NativeRuntime {
                 &self.server,
                 self.head.confirmed_kms_presentation,
                 self.head.output_epoch.get(),
-                self.vrr_policy,
+                effective_vrr_policy,
                 self.head.vrr_cadence.desktop_cadence_unstable(),
             )
         };
@@ -826,6 +827,9 @@ impl NativeRuntime {
                         NativePerfField::u64("transaction_id", owner.transaction_id.get()),
                     ]
                 });
+                if matches!(owner.reservation, FramePresentationReservation::DeferredVrr(intent) if intent.context().is_some()) {
+                    self.head.vrr_cadence.note_overlap_discarded(now.get());
+                }
                 super::cycle::abandon_overtaken_ready(
                     explicit,
                     owner,

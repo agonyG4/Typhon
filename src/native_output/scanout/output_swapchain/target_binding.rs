@@ -345,7 +345,7 @@ impl AtomicOutputSwapchain {
             .map_err(|error| io::Error::other(format!("deferred VRR bind rejected: {error:?}")))?;
         let reservation = crate::native_output::presentation::transaction::VariablePresentationReservation::try_new(
             opportunity, PresentationTargetReason::ReactiveDouble,
-        ).ok_or_else(|| io::Error::other("deferred VRR binding has no variable window"))?.with_overlap_origin();
+        ).ok_or_else(|| io::Error::other("deferred VRR binding has no variable window"))?.with_overlap_origin().with_overlap_context(intent.context());
         self.validate_later_primary_reservation(FramePresentationReservation::Variable(
             reservation,
         ))?;

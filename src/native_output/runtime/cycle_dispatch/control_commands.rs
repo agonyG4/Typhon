@@ -1156,12 +1156,12 @@ impl NativeRuntime {
                     doctor_check(
                         "vrr.state",
                         vrr_doctor_severity(
-                            self.vrr_policy,
+                            self.effective_head_vrr_policy(),
                             self.head.kms_backend.atomic_vrr_capable(),
                         ),
                         format!(
                             "policy={} atomic_capable={}",
-                            self.vrr_policy.as_str(),
+                            self.effective_head_vrr_policy().as_str(),
                             self.head.kms_backend.atomic_vrr_capable()
                         ),
                     ),

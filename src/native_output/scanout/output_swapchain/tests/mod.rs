@@ -107,6 +107,8 @@ fn exercise_deferred_vrr_binding(predecessor_first: bool, worker: bool) {
     };
     let intent =
         VrrOverlapIntent::prepare(predecessor, now(1_003_000_000), interval, None, admission)
+            .unwrap()
+            .with_owner_context(77)
             .unwrap();
     let deferred = FramePresentationReservation::DeferredVrr(intent);
     let wrong = VrrOverlapIntent::prepare(
@@ -243,6 +245,12 @@ fn exercise_deferred_vrr_binding(predecessor_first: bool, worker: bool) {
         clock.commit_presented(physical);
     }
     let binding_at = actual.max(completed_at);
+    let expired = now(intent.context().unwrap().expires_at.get() + 1);
+    assert!(swap.bind_ready_deferred_vrr(
+        &mut ledger, &mut pacing, &scheduler, 1, &clock, expired, true
+    ).is_err());
+    assert_eq!(swap.ready_identity(), Some(before));
+    assert!(pacing.validate_physical_ready_owner(before));
     // An intervening cursor/physical opportunity cannot be silently
     // turned into a different successor, even for a late worker result.
     let mut overtaken_clock = clock;
@@ -323,6 +331,7 @@ fn exercise_deferred_vrr_binding(predecessor_first: bool, worker: bool) {
             .unwrap()
             .prepared_with_overlap()
     );
+    assert_eq!(after.reservation.variable().unwrap().overlap_context(), intent.context());
     assert_eq!(after.transaction_id, before.transaction_id);
     assert_eq!(after.slot, before.slot);
     assert_eq!(after.protocol_batch_id, before.protocol_batch_id);

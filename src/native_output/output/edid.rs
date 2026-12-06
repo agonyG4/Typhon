@@ -64,13 +64,18 @@ pub(crate) fn parse_edid_vrr_range(edid: &[u8]) -> Option<EdidVrrRange> {
 fn cta_freesync_range(block: &[u8]) -> Option<EdidVrrRange> {
     // Byte 2 is the offset of the first detailed timing; data blocks sit
     // between byte 4 and that offset.
-    let data_end = usize::from(block[2]).min(EDID_BLOCK_LEN - 1);
+    let data_end = usize::from(block[2]);
+    if !(4..EDID_BLOCK_LEN).contains(&data_end) {
+        return None;
+    }
     let mut offset = 4;
     while offset < data_end {
         let header = block[offset];
         let tag = header >> 5;
         let len = usize::from(header & 0x1f);
-        let payload = block.get(offset + 1..offset + 1 + len)?;
+        // The checksum covers the entire extension, but a data block may
+        // not spill into detailed timings or the checksum byte.
+        let payload = block.get(..data_end)?.get(offset + 1..offset + 1 + len)?;
         if tag == CTA_VENDOR_SPECIFIC_TAG && len >= 7 {
             let oui = u32::from(payload[0])
                 | (u32::from(payload[1]) << 8)
@@ -176,6 +181,42 @@ mod tests {
             parse_edid_vrr_range(&edid).map(|range| range.source),
             Some(EdidVrrRangeSource::DisplayRangeLimits)
         );
+    }
+
+    #[test]
+    fn freesync_data_must_fit_inside_declared_cta_data_collection() {
+        let mut edid = CRS24B[..EDID_BLOCK_LEN].to_vec();
+        let mut cta = [0u8; EDID_BLOCK_LEN];
+        cta[0] = CTA_EXTENSION_TAG;
+        cta[1] = 3;
+        // A 7-byte AMD block requires bytes 4..12. The claimed DTD
+        // boundary at byte 8 cuts the block in half.
+        cta[2] = 8;
+        cta[4..12].copy_from_slice(&[0x67, 0x1a, 0, 0, 1, 0, 30, 144]);
+        fix_checksum(&mut cta);
+        edid.extend_from_slice(&cta);
+        assert_eq!(
+            parse_edid_vrr_range(&edid).map(|r| (r.min_hz, r.max_hz, r.source)),
+            Some((48, 165, EdidVrrRangeSource::DisplayRangeLimits))
+        );
+
+        // The identical vendor block is accepted with a valid boundary.
+        cta[2] = 12;
+        fix_checksum(&mut cta);
+        edid[EDID_BLOCK_LEN..].copy_from_slice(&cta);
+        assert_eq!(
+            parse_edid_vrr_range(&edid).map(|r| (r.min_hz, r.max_hz, r.source)),
+            Some((30, 144, EdidVrrRangeSource::FreeSyncVsdb))
+        );
+        for invalid in [0, 3, 128, 255] {
+            cta[2] = invalid;
+            fix_checksum(&mut cta);
+            edid[EDID_BLOCK_LEN..].copy_from_slice(&cta);
+            assert_eq!(
+                parse_edid_vrr_range(&edid).map(|r| r.source),
+                Some(EdidVrrRangeSource::DisplayRangeLimits)
+            );
+        }
     }
 
     #[test]

@@ -125,7 +125,7 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|vrr get|vrr set off|auto|on|wallpaper ...|wallframe snapshot PATH|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
+                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|vrr get [connector=NAME|app=ID]|vrr set off|auto|on|inherit [connector=NAME|app=ID]|wallpaper ...|wallframe snapshot PATH|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
                 );
                 return Ok(0);
             }
@@ -505,20 +505,33 @@ fn parse_nightshift_command(
 fn parse_vrr_command(
     positionals: &[String],
 ) -> Result<(&'static str, &'static str, serde_json::Value), AstreactlError> {
-    const USAGE: &str = "vrr takes get, or set off|auto|on (or just off|auto|on)";
-    let policy = match positionals.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["get"] => return Ok(("vrr", "display.vrr.get", serde_json::json!({}))),
-        ["set", policy] | [policy] => policy,
-        _ => return Err(AstreactlError::Usage(USAGE.to_string())),
-    };
-    if oblivion_one::display_vrr::parse_vrr_policy(policy).is_none() {
-        return Err(AstreactlError::Usage(USAGE.to_string()));
+    const USAGE: &str = "vrr get [connector=NAME|app=ID] | set off|auto|on|inherit [connector=NAME|app=ID]";
+    let mut values: Vec<&str> = positionals.iter().map(String::as_str).collect();
+    let scope = values.last().and_then(|v| {
+        v.strip_prefix("connector=").map(|name| ("connector", name))
+            .or_else(|| v.strip_prefix("app=").map(|id| ("appId", id)))
+    });
+    if let Some((key, value)) = scope {
+        let valid = if key == "connector" {
+            oblivion_one::display_vrr::valid_vrr_connector(value)
+        } else { oblivion_one::display_vrr::valid_vrr_app_id(value) };
+        if !valid { return Err(AstreactlError::Usage(USAGE.into())); }
+        values.pop();
     }
-    Ok((
-        "vrr",
-        "display.vrr.set",
-        serde_json::json!({ "policy": policy }),
-    ))
+    let mut args = serde_json::Map::new();
+    if let Some((key, value)) = scope {
+        args.insert(key.into(), serde_json::json!(value));
+    }
+    let policy = match values[..] {
+        ["get"] => return Ok(("vrr", "display.vrr.get", serde_json::Value::Object(args))),
+        ["set", policy] | [policy] => policy,
+        _ => return Err(AstreactlError::Usage(USAGE.into())),
+    };
+    if oblivion_one::display_vrr::parse_vrr_policy(policy).is_none() && !(policy == "inherit" && scope.is_some()) {
+        return Err(AstreactlError::Usage(USAGE.into()));
+    }
+    args.insert("policy".into(), serde_json::json!(policy));
+    Ok(("vrr", "display.vrr.set", serde_json::Value::Object(args)))
 }
 
 fn parse_whitepoint_command(
@@ -1523,6 +1536,19 @@ mod tests {
                 assert_eq!(request, serde_json::json!({"policy": policy}));
             }
         }
+        let (_, wire, request) = parse_vrr_command(&args(&["get", "connector=DP-1"])).unwrap();
+        assert_eq!(wire, "display.vrr.get");
+        assert_eq!(request, serde_json::json!({"connector":"DP-1"}));
+        let (_, wire, request) = parse_vrr_command(&args(&["set", "inherit", "connector=HDMI-A-1"])).unwrap();
+        assert_eq!(wire, "display.vrr.set");
+        assert_eq!(request, serde_json::json!({"policy":"inherit","connector":"HDMI-A-1"}));
+        let (_, wire, request) = parse_vrr_command(&args(&["set", "on", "app=org.vinegarhq.Sober"])).unwrap();
+        assert_eq!(wire, "display.vrr.set");
+        assert_eq!(request, serde_json::json!({"appId":"org.vinegarhq.Sober","policy":"on"}));
+        let (_, wire, request) = parse_vrr_command(&args(&["get", "app=game"])).unwrap();
+        assert_eq!(wire, "display.vrr.get");
+        assert_eq!(request, serde_json::json!({"appId":"game"}));
+        assert!(parse_vrr_command(&args(&["set","off","app=game","connector=DP-1"])).is_err());
         for arguments in [
             args(&[]),
             args(&["set"]),

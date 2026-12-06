@@ -792,6 +792,7 @@ pub(crate) struct NativeRuntime {
     /// `display.vrr.set` takes effect on the next composited or direct frame.
     vrr_policy: VrrPolicy,
     vrr_policy_source: oblivion_one::display_vrr::VrrPolicySource,
+    output_vrr_policies: oblivion_one::display_vrr::OutputVrrPolicies,
     xwayland: XwaylandService,
     xwayland_reactor_tokens: Vec<(ReactorToken, XwaylandReactorRegistration)>,
     xwayland_reactor_generation: u64,

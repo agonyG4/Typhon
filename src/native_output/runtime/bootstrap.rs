@@ -843,6 +843,7 @@ impl NativeRuntime {
             started_at: Instant::now(),
             vrr_policy,
             vrr_policy_source,
+            output_vrr_policies: oblivion_one::display_vrr::OutputVrrStore::from_environment().load(),
             xwayland,
             xwayland_reactor_tokens,
             xwayland_reactor_generation: 0,
@@ -903,6 +904,7 @@ impl NativeRuntime {
             runtime.register_drm_hotplug_source()?;
             #[cfg(feature = "wallpaper-runtime")]
             runtime.init_wallpaper_discovery();
+            runtime.server.set_app_vrr_rules(oblivion_one::display_vrr::AppVrrStore::from_environment().load());
             runtime.bring_up_secondary_heads(secondary_heads);
             runtime.install_native_wake_plan(initial_wake_plan, scheduler_anchor_ns)?;
             runtime.attach_xwayland_private_client()?;

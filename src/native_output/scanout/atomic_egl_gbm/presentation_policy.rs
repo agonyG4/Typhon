@@ -54,6 +54,7 @@ impl AtomicEglGbmScanout {
             .fullscreen_tree_presentation_metadata()
             .unwrap_or_default();
         let metrics = server.fullscreen_render_plan_metrics();
+        let (vrr_policy, vrr_owner) = server.vrr_scene_policy(vrr_policy, metrics);
         let content_type = self.resolve_connector_content_type(metadata.content_type.drm_value());
         let effective = EffectivePresentation::decide(
             TearingPolicy::configured(),
@@ -78,7 +79,7 @@ impl AtomicEglGbmScanout {
                 ..AsyncEligibility::default()
             },
             VrrEligibility {
-                auto_candidate: metrics.cadence_owner_active,
+                auto_candidate: vrr_owner.is_some(),
                 backend_capable: true,
                 connector_capable: self.vrr_connector_capable,
                 crtc_property_available: self.vrr_crtc_property_available,

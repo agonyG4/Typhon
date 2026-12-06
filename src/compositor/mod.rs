@@ -973,6 +973,7 @@ pub struct CompositorState {
     // Cursor shape last shown for the live Wayland drag (its negotiated action).
     dnd_cursor_shape: Option<u32>,
     fullscreen_presentation_roots: Vec<u32>,
+    vrr_owner_generation: u64,
     fullscreen_workspaces: HashMap<WindowId, state::FullscreenWorkspace>,
     resize_configure_flows: HashMap<u32, ResizeConfigureFlow>,
     toplevel_visual_geometries: HashMap<u32, ToplevelVisualGeometry>,
@@ -1086,6 +1087,7 @@ pub struct CompositorState {
     trusted_effect_registry: crate::effects::TrustedEffectRegistry,
     background_effect_enabled: bool,
     blur_assignment: crate::compositor::blur_assignment::BlurAssignmentResolver,
+    app_vrr_rules: crate::display_vrr::AppVrrRules,
     // Logical-pixel radius of ordinary window corners; zero disables rounding.
     window_corner_radius: f32,
     background_effect_resources: HashMap<u32, ObjectId>,

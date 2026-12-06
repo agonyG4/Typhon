@@ -161,6 +161,7 @@ pub(crate) enum ValidationBaseInvalidationReason {
     PresentedRevisionChanged,
     GenerationChanged,
     BundleMismatch,
+    SpeculativeExpired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1202,6 +1203,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         let pre_submit_completed_at = monotonic_now_ns();
         loop {
             set_worker_phase(&shared, KmsWorkerPhase::SubmitIoctl);
+            let mut speculative_expired = false;
             let submission = {
                 let _submit_gate = shared
                     .submit_gate
@@ -1224,6 +1226,11 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     };
                     drop(state);
                     let submit_started_at = monotonic_now_ns();
+                    if job.reservation.variable().and_then(|r|r.overlap_context())
+                        .is_some_and(|context|submit_started_at > context.expires_at.get()) {
+                        speculative_expired = true;
+                        None
+                    } else {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if deltas_enabled {
                             executor.submit_with_confirmed_presentation(&job, confirmed)
@@ -1252,8 +1259,19 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         executing.transfer_to_inflight(&job, submit_returned_at);
                     }
                     Some((submit_started_at, result, submit_returned_at))
+                    }
                 }
             };
+            if speculative_expired {
+                shared.metrics.jobs_rejected.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                if !publish_terminal_sidecar_return(&shared,job.owners.primary_transaction_id(),CursorSidecarReturnReason::RequiredPrimaryTerminal) { return; }
+                invalidate_queued_dependents(&shared,job.identity(),ValidationBaseInvalidationReason::PredecessorTerminal);
+                if !publish_event(&shared,KmsWorkerEvent::ValidationBaseInvalidated {
+                    expected:job.validation_base, job, established:None,
+                    reason:ValidationBaseInvalidationReason::SpeculativeExpired,
+                }) { return; }
+                break;
+            }
             let Some((submit_started_at, submission, submit_returned_at)) = submission else {
                 quiesce_with_jobs(&shared, vec![job]);
                 return;

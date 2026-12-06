@@ -39,13 +39,14 @@ impl NativeRuntime {
                     error_code,
                 }
             });
+        let outputs: Vec<_> = std::iter::once(&self.head)
+            .chain(self.parked_heads.iter())
+            .filter(|head| !head.scanout_destroyed)
+            .map(|head| self.control_output_snapshot(head))
+            .collect();
         OutputListSnapshot {
-            outputs: if self.head.scanout_destroyed {
-                Vec::new()
-            } else {
-                vec![self.control_output_snapshot()]
-            },
-            total: if self.head.scanout_destroyed { 0 } else { 1 },
+            total: u32::try_from(outputs.len()).unwrap_or(u32::MAX),
+            outputs,
             truncated: false,
             transaction,
         }
@@ -115,59 +116,74 @@ impl NativeRuntime {
     }
 
     pub(in crate::native_output::runtime) fn direct_scanout_state(&self) -> FeatureState {
+        self.direct_scanout_state_for(&self.head)
+    }
+
+    fn direct_scanout_state_for(
+        &self,
+        head: &super::super::output_head::OutputHead,
+    ) -> FeatureState {
         crate::native_output::scanout::direct_scanout_feature_state(
             self.direct_scanout_preference.enabled(),
-            self.head.scanout_destroyed,
-            self.head
-                .presented_planes
+            head.scanout_destroyed,
+            head.presented_planes
                 .primary
                 .is_some_and(PresentedPrimaryAssignment::is_direct),
             matches!(
-                &*self.head.scanout,
+                &*head.scanout,
                 crate::native_output::scanout::NativeScanoutBackend::AtomicEglGbm(_)
             ),
-            self.head.kms_commit_worker_transport
+            head.kms_commit_worker_transport
                 == crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker,
-            self.head.kms_commit_worker.is_some(),
-            self.head
-                .kms_commit_worker
+            head.kms_commit_worker.is_some(),
+            head.kms_commit_worker
                 .as_ref()
                 .is_some_and(|worker| worker.fatal_reason().is_none()),
             self.session.permits_output(),
         )
     }
 
-    fn control_output_snapshot(&self) -> OutputSnapshot {
-        let direct_state = self.direct_scanout_state();
+    fn control_output_snapshot(
+        &self,
+        head: &super::super::output_head::OutputHead,
+    ) -> OutputSnapshot {
+        let direct_state = self.direct_scanout_state_for(head);
+        let primary = head.output_id == self.head.output_id;
+        // The existing mode-configuration transaction API is primary-only;
+        // advertise just the supported per-head VRR mutation for other heads.
+        let mode_supported = primary && self.mode_selection_supported();
+        let (x, y, _, _) = self
+            .server
+            .logical_output_rect(head.output_id)
+            .unwrap_or_default();
         OutputSnapshot {
-            id: format!("output-{}", self.head.output_id.get()),
-            name: self.head.output_capabilities.connector_name.clone(),
+            id: format!("output-{}", head.output_id.get()),
+            name: head.output_capabilities.connector_name.clone(),
             make: None,
             model: None,
             serial: None,
-            enabled: !self.head.scanout_destroyed,
-            current_mode: (!self.head.scanout_destroyed).then_some(ModeSnapshot {
-                id: self.head.target.mode_id,
-                width: self.head.target.width,
-                height: self.head.target.height,
-                refresh_millihz: self.head.output_refresh_rate.refresh_millihz(),
+            enabled: !head.scanout_destroyed,
+            current_mode: (!head.scanout_destroyed).then_some(ModeSnapshot {
+                id: head.target.mode_id,
+                width: head.target.width,
+                height: head.target.height,
+                refresh_millihz: head.output_refresh_rate.refresh_millihz(),
             }),
-            physical_size_mm: self.head.output_capabilities.physical_size_mm.clone(),
-            configuration_generation: self.head.output_configuration_generation.get(),
-            scale_milli: self.head.target.scale_milli,
-            transform: self.head.target.transform,
-            color_depth_bits: self.head.target.color_depth.bits(),
+            physical_size_mm: head.output_capabilities.physical_size_mm.clone(),
+            configuration_generation: head.output_configuration_generation.get(),
+            scale_milli: head.target.scale_milli,
+            transform: head.target.transform,
+            color_depth_bits: head.target.color_depth.bits(),
             mutation_capabilities: OutputMutationCapabilitiesSnapshot {
-                mode_selection_supported: self.mode_selection_supported(),
-                color_depth_bits: if self.mode_selection_supported() {
-                    self.head
-                        .scanout
+                mode_selection_supported: mode_supported,
+                color_depth_bits: if mode_supported {
+                    head.scanout
                         .supported_color_depths()
                         .into_iter()
                         .map(OutputColorDepth::bits)
                         .collect()
                 } else {
-                    vec![self.head.target.color_depth.bits()]
+                    vec![head.target.color_depth.bits()]
                 },
                 scale: ScaleMutationCapabilitySnapshot {
                     supported: false,
@@ -181,24 +197,23 @@ impl NativeRuntime {
                 },
                 enable_disable_supported: false,
                 topology_supported: false,
-                vrr_mutation_supported: false,
+                vrr_mutation_supported: head.kms_backend.atomic_vrr_capable(),
             },
-            position: PositionSnapshot { x: 0, y: 0 },
-            focused: true,
-            backend: self.head.kms_backend.effective_kind().as_str().to_string(),
+            position: PositionSnapshot { x, y },
+            focused: self.server.focused_output() == Some(head.output_id),
+            backend: head.kms_backend.effective_kind().as_str().to_string(),
             vrr: FeatureStateSnapshot {
                 state: runtime_vrr_feature_state(
-                    self.head.kms_backend.atomic_vrr_capable(),
-                    self.head
-                        .confirmed_kms_presentation
-                        .vrr_request_confirmed_for(self.head.output_epoch.get()),
+                    head.kms_backend.atomic_vrr_capable(),
+                    head.confirmed_kms_presentation
+                        .vrr_request_confirmed_for(head.output_epoch.get()),
                 ),
             },
             direct_scanout: FeatureStateSnapshot {
                 state: direct_state,
             },
-            modes: self.head.output_capabilities.modes.clone(),
-            modes_truncated: self.head.output_capabilities.modes_truncated,
+            modes: head.output_capabilities.modes.clone(),
+            modes_truncated: head.output_capabilities.modes_truncated,
         }
     }
 }

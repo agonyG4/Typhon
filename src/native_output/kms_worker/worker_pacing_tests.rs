@@ -261,6 +261,43 @@ fn variable_worker_waits_for_earliest_submit_without_fixed_deadline_training() {
 }
 
 #[test]
+fn vrr_overlap_expired_during_worker_wait_is_not_submitted() {
+    use oblivion_one::native::vrr_window::VrrOverlapContext;
+    let handle=KmsCommitWorkerHandle::start(Arc::new(WorkerPacingTestExecutor {reject_test_only:false})).unwrap();
+    let queued=monotonic_now_ns_for_test();
+    let earliest=queued+10_000_000;
+    let opportunity=PresentationOpportunity::new(
+        oblivion_one::native::buffering::PresentationOpportunityId::new(1,80_101),
+        PresentationTiming::VrrWindow {
+            anchor:MonotonicTimestampNs::new(queued),
+            earliest_present:MonotonicTimestampNs::new(earliest),
+            presentation_not_before:None,
+            preferred_present:MonotonicTimestampNs::new(earliest),
+            service_deadline:None,
+            shortest_interval:Duration::from_millis(6),
+            longest_interval:Some(Duration::from_millis(20)),
+        }
+    );
+    let mut job=test_job(80_101);
+    job.reservation=FramePresentationReservation::Variable(
+        VariablePresentationReservation::try_new(opportunity,PresentationTargetReason::ReactiveDouble).unwrap()
+            .with_overlap_origin().with_overlap_context(Some(VrrOverlapContext {
+                owner_root:7,owner_generation:Some((1,1)),
+                expires_at:MonotonicTimestampNs::new(queued+1_000_000),
+            }))
+    );
+    job.presentation_timing=KmsPresentationTiming::variable(earliest);
+    job.queued_at=MonotonicTimestampNs::new(queued);
+    reserve_for_test(&handle,job.kind).enqueue(job).unwrap();
+    let events=wait_for_fence_event(&handle,80_101,|event| matches!(event,
+        KmsWorkerEvent::ValidationBaseInvalidated { reason:super::thread::ValidationBaseInvalidationReason::SpeculativeExpired,.. }));
+    assert!(!events.iter().any(|event| matches!(event,KmsWorkerEvent::Submitted {..})));
+    assert_eq!(handle.metrics_snapshot().jobs_submitted,0);
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
+#[test]
 fn post_dequeue_worker_delay_remains_dispatch_tail_evidence() {
     let executor = Arc::new(WorkerPacingTestExecutor {
         reject_test_only: false,

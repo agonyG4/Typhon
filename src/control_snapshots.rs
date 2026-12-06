@@ -1311,6 +1311,16 @@ pub struct DisplayVrrSnapshot {
     pub policy: String,
     /// `environment`, `saved` or `default`: where the active policy came from.
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
 }
 
 /// Rounded window corner configuration as reported by `astreactl corners`.

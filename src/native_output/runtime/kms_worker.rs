@@ -1861,6 +1861,7 @@ impl NativeRuntime {
                 drop(sidecar);
             }
             KmsWorkerEvent::ValidationBaseInvalidated { job, reason, .. } => {
+                let expired_transaction = (reason == ValidationBaseInvalidationReason::SpeculativeExpired).then_some(job.transaction_id);
                 let disposition = validation_base_invalidation_disposition(
                     self.session.permits_output(),
                     self.shutdown.is_shutting_down(),
@@ -1871,6 +1872,29 @@ impl NativeRuntime {
                 match disposition {
                     ValidationBaseInvalidationDisposition::Replan => {
                         self.replan_invalidated_worker_job(job)?;
+                        if let Some(transaction) = expired_transaction {
+                            // Restore the exact physical and logical ownership
+                            // before terminalizing it; never requeue expired work.
+                            let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *self.head.scanout else {
+                                return Err(io::Error::other("expired overlap has no explicit swapchain").into());
+                            };
+                            let owner = explicit.swapchain()?.ready_identity()
+                                .filter(|owner| owner.transaction_id == transaction)
+                                .ok_or_else(|| io::Error::other("expired overlap READY ownership mismatch"))?;
+                            let now = MonotonicTimestampNs::new(monotonic_now_ns()?);
+                            super::cycle::abandon_overtaken_ready(
+                                explicit,owner,self.head.output_epoch,
+                                &mut self.head.scene_history,&mut self.head.frame_pacing,
+                                &mut self.head.frame_scheduler,&mut self.server,
+                                &mut self.head.output_transactions,now,
+                            )?;
+                            super::cycle::recover_or_arm_suspended_output_ownership(
+                                explicit,&mut self.event_loop,&mut self.head.output_render_fence_token,
+                            )?;
+                            self.head.vrr_cadence.note_overlap_discarded(now.get());
+                            queue_visual_work(&mut self.head.frame_pacing,&mut self.head.frame_scheduler,
+                                now.get(),self.server.render_generation(),NativeVisualWorkQueueReason::OwnershipRecovery)?;
+                        }
                         self.queued_redraw_requested = true;
                     }
                     ValidationBaseInvalidationDisposition::Quarantine => {

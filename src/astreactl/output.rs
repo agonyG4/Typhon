@@ -285,11 +285,25 @@ pub fn human(result: &AstreactlResult) -> String {
             snapshot.gains[1],
             snapshot.gains[2],
         ),
-        AstreactlResult::DisplayVrr(snapshot) => format!(
-            "VRR: {} ({})",
-            sanitize_terminal_text(&snapshot.policy),
-            sanitize_terminal_text(&snapshot.source),
-        ),
+        AstreactlResult::DisplayVrr(snapshot) => {
+            let base = format!(
+                "VRR: {} ({})",
+                sanitize_terminal_text(&snapshot.policy),
+                sanitize_terminal_text(&snapshot.source),
+            );
+            if let Some(app) = &snapshot.app_id {
+                return format!("{base} — app {}{}", sanitize_terminal_text(app),
+                    if snapshot.inherited == Some(true) { " (default)" } else { "" });
+            }
+            match &snapshot.connector {
+                Some(connector) => format!("{base} — {}{}; supported: {}; active: {}",
+                    sanitize_terminal_text(connector),
+                    if snapshot.inherited == Some(true) { " (inherited)" } else { "" },
+                    snapshot.supported.unwrap_or(false),
+                    snapshot.active.unwrap_or(false)),
+                None => base,
+            }
+        },
         AstreactlResult::WallpaperColor(value) => value.to_string(),
         AstreactlResult::WallframeSnapshot(snapshot) => format!(
             "Wallpaper snapshot: {} ({})",

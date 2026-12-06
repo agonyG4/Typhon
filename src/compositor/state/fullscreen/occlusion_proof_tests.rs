@@ -662,3 +662,47 @@ fn workspace_slide_suspends_dominant_fullscreen_culling() {
         FullscreenCompositionMode::Dominant
     );
 }
+
+#[test]
+fn windowed_vrr_rules_require_the_focused_visible_topmost_owner() {
+    use crate::compositor::VrrPolicy;
+    use crate::wm::{WindowManagementState, WorkspaceLocation};
+    let (mut state, owner, _, _) = fullscreen_owner_fixture();
+    let underlay = WindowId::from_raw(41).unwrap();
+    state.clear_fullscreen_presentation_owner(OWNER_ROOT);
+    let location = WorkspaceLocation::Regular(state.active_workspace());
+    for (id, app) in [(owner, "game"), (underlay, "browser")] {
+        let window = state.window_mut(id).unwrap();
+        window.management = Some(WindowManagementState::new(location));
+        window.metadata.app_id = Some(app.into());
+    }
+    state.rebuild_active_scene_view();
+    let metrics = FullscreenRenderPlanMetrics::default();
+    state.focused_window_id = Some(owner);
+    assert_eq!(state.vrr_scene_root(metrics), (None, false));
+    state.app_vrr_rules.insert("game".into(), VrrPolicy::On);
+    assert_eq!(state.vrr_scene_root(metrics), (Some(OWNER_ROOT), false));
+    assert!(state.vrr_owner_content(OWNER_ROOT).is_some());
+    state.focused_window_id = Some(underlay);
+    assert_eq!(state.vrr_scene_root(metrics), (None, false));
+    state.app_vrr_rules.insert("browser".into(), VrrPolicy::Off);
+    assert_eq!(state.vrr_scene_root(metrics), (None, true));
+    state.focused_window_id = None;
+    assert_eq!(state.vrr_scene_root(metrics), (None, false));
+    state.focused_window_id = Some(owner);
+    state.app_vrr_rules.insert("game".into(), VrrPolicy::Off);
+    assert_eq!(state.vrr_scene_root(metrics), (None, true));
+}
+
+#[test]
+fn fullscreen_vrr_rule_vetoes_owner_without_changing_composition() {
+    use crate::compositor::VrrPolicy;
+    let (mut state, owner, _, _) = fullscreen_owner_fixture();
+    state.window_mut(owner).unwrap().metadata.app_id = Some("game".into());
+    let metrics = state.fullscreen_render_plan_metrics();
+    assert!(metrics.cadence_owner_active);
+    assert_eq!(state.vrr_scene_root(metrics), (Some(OWNER_ROOT), false));
+    state.app_vrr_rules.insert("game".into(), VrrPolicy::Off);
+    assert_eq!(state.vrr_scene_root(metrics), (None, true));
+    assert_eq!(state.fullscreen_render_plan_metrics(), metrics);
+}

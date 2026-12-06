@@ -152,6 +152,10 @@ impl SecondaryFrameHold {
     /// hold it until when only secondary work changed and the owner's next
     /// frame is still expected. A repaint of the generation already admitted
     /// (seen again before its render lands) is not secondary work.
+    pub(crate) fn stable_cadence(&self) -> bool {
+        self.stable_interval_ns.is_some()
+    }
+
     pub(crate) fn hold_until_ns(
         &mut self,
         now_ns: u64,

@@ -151,6 +151,12 @@ impl CompositorState {
                 .field("changed", changed)
         });
         self.reevaluate_pointer_constraint_activation_for_surface(new_surface_id);
+        if desktop_window_changed && (old_window_id.is_some_and(|id| self.vrr_focus_relevant(id))
+            || new_window_id.is_some_and(|id| self.vrr_focus_relevant(id))) {
+            // A focus-only transition can disable VRR even if neither client
+            // submits another frame. Invalidate stale cursor/owner evidence.
+            self.advance_render_generation(RenderGenerationCause::OutputChange);
+        }
         if !self
             .layer_surfaces
             .contains_key(&self.root_surface_id_for_surface(new_surface_id))

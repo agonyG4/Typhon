@@ -252,14 +252,28 @@ pub(super) fn vrr_overlap_rejection(
     if explicit.vrr_generation_rejected(output_generation) {
         return Some("generation_rejected");
     }
+    let (policy, vrr_owner) = server.vrr_scene_policy(policy, server.fullscreen_render_plan_metrics());
     if policy
-        .cadence_blocker(
-            server.fullscreen_render_plan_metrics().cadence_owner_active,
-            desktop_unstable,
-        )
+        .cadence_blocker(vrr_owner.is_some(), desktop_unstable)
         .is_some()
     {
         return Some("policy_or_scene_changed");
+    }
+    let overlap_context = match owner.reservation {
+        FramePresentationReservation::DeferredVrr(intent) => intent.context(),
+        FramePresentationReservation::Variable(reservation) => reservation.overlap_context(),
+        _ => None,
+    };
+    if vrr_owner.is_none() {
+        return Some("cadence_owner_lost");
+    }
+    if let Some(context) = overlap_context {
+        let Some(now) = monotonic_now_ns().ok().map(MonotonicTimestampNs::new) else {
+            return Some("clock_unavailable");
+        };
+        if !context.still_eligible(vrr_owner, now) || !context.generation_matches(server.vrr_owner_generation()) {
+            return Some("cadence_owner_changed_or_expired");
+        }
     }
     if server.has_pending_interactive_visual_work() || server.workspace_presentation_active() {
         return Some("interactive_work");

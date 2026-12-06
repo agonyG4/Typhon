@@ -272,6 +272,7 @@ impl CompositorState {
     pub(in crate::compositor) fn set_fullscreen_presentation_owner(&mut self, surface_id: u32) {
         let changed = self.fullscreen_presentation_roots.last().copied() != Some(surface_id);
         if changed {
+            self.vrr_owner_generation = self.vrr_owner_generation.wrapping_add(1);
             self.fullscreen_presentation_roots
                 .retain(|&root| root != surface_id);
             self.fullscreen_presentation_roots.push(surface_id);
@@ -297,6 +298,7 @@ impl CompositorState {
         self.fullscreen_presentation_roots
             .retain(|&root| root != surface_id);
         if self.fullscreen_presentation_roots.len() != previous_len {
+            self.vrr_owner_generation = self.vrr_owner_generation.wrapping_add(1);
             self.refresh_presentation_feedback_eligibility();
             if self.surface_tree_generation.is_none() {
                 self.refresh_effect_scene_summary();
@@ -1011,6 +1013,100 @@ impl CompositorState {
         let eligibility = self.fullscreen_presentation_eligibility();
         let plan = self.fullscreen_composition_plan_for_eligibility(eligibility);
         self.fullscreen_render_plan_metrics_for_plan(&plan, eligibility)
+    }
+
+    // Focus can change without changing window pixels. Only game/rule
+    // transitions need to invalidate the cached VRR prediction and request
+    // a new presentation state; ordinary desktop focus remains cheap.
+    pub(in crate::compositor) fn vrr_focus_relevant(&self, id: WindowId) -> bool {
+        let Some(window) = self.canonical_scene_owner_window_id(id).and_then(|id| self.window(id)) else {
+            return false;
+        };
+        let rule = window.metadata.app_id.as_deref().and_then(|app| self.app_vrr_rules.get(app));
+        rule.is_some_and(|rule| matches!(rule, crate::compositor::VrrPolicy::On | crate::compositor::VrrPolicy::Off))
+            || self.surface_resources.get(&window.root_surface_id)
+                .and_then(|surface| surface.data::<SurfaceData>())
+                .is_some_and(|data| data.current_presentation().content_type == SurfaceContentType::Game)
+    }
+
+    /// Resolve the cadence owner independently from fullscreen composition.
+    /// Windowed eligibility never changes occlusion, tearing or direct-scanout.
+    pub(in crate::compositor) fn vrr_scene_root(
+        &self, metrics: FullscreenRenderPlanMetrics,
+    ) -> (Option<u32>, bool) {
+        use crate::compositor::VrrPolicy;
+        if self.session_lock.hides_content()
+            || self.workspace_overview_on_presenting_output()
+            || self.workspace_presentation.transition().is_some()
+            || self.special_workspace_presentation_active()
+        {
+            return (None, true);
+        }
+        let roots = self.active_scene_presentation_owner_roots_in_order();
+        let rule = |root| self.window_id_for_surface(root)
+            .and_then(|id| self.window(id))
+            .and_then(|window| window.metadata.app_id.as_deref())
+            .and_then(|id| self.app_vrr_rules.get(id).copied());
+        // A focused application on another output cannot nominate or veto
+        // this output. Preserve independent fullscreen ownership on each head.
+        let focused = self.focused_window_id
+            .and_then(|id| self.canonical_scene_owner_window_id(id))
+            .and_then(|id| self.window(id))
+            .filter(|window| !window.state.is_minimized() && roots.contains(&window.root_surface_id))
+            .filter(|_| self.presenting_output.or(self.native_output_id)
+                .zip(self.workspace_manager.focused_output()).is_none_or(|(a,b)| a == b));
+        if focused.is_some_and(|window| rule(window.root_surface_id) == Some(VrrPolicy::Off)) {
+            return (None, true);
+        }
+        if metrics.cadence_owner_active {
+            let root = metrics.owner_root_surface_id;
+            if root.is_some_and(|root| rule(root) == Some(VrrPolicy::Off)) {
+                return (None, true);
+            }
+            return (root, false);
+        }
+        let Some(window) = focused else { return (None, false); };
+        let root = window.root_surface_id;
+        // Do not pace an obscured fullscreen tree, transient popup, shell
+        // focus, interactive move/resize, or an animating window.
+        if metrics.fullscreen_active
+            || window.stack_layer != DesktopStackLayer::Normal
+            || self.has_pending_interactive_visual_work()
+            || self.window_interaction_active()
+            || self.presentation_animation_pending_for_root(root)
+            || self.focused_surface.as_ref().is_some_and(|surface| {
+                self.layer_surfaces.contains_key(&self.root_surface_id_for_surface(compositor_surface_id(surface)))
+            })
+            || !self.active_scene_popup_surface_ids().is_empty()
+        {
+            return (None, false);
+        }
+        let game_hint = self.surface_resources.get(&root)
+            .and_then(|surface| surface.data::<SurfaceData>())
+            .is_some_and(|data| data.current_presentation().content_type == SurfaceContentType::Game);
+        if !crate::display_vrr::windowed_vrr_requested(rule(root), game_hint) {
+            return (None, false);
+        }
+        // Require the last managed application in painter order to belong
+        // to this owner; a higher competing app must not be throttled.
+        let topmost = roots.iter().rev().find_map(|&candidate| {
+            let id = self.window_id_for_surface(candidate)?;
+            let owner_id = self.canonical_scene_owner_window_id(id)?;
+            self.window(owner_id).map(|w| w.root_surface_id)
+        });
+        if topmost != Some(root) {
+            return (None, false);
+        }
+        (Some(root), false)
+    }
+
+    pub(in crate::compositor) fn vrr_owner_content(&self, root: u32) -> Option<(u32, u64)> {
+        let sequence = self.active_scene_surfaces().iter()
+            .zip(self.active_scene_presentation_owner_roots_in_order())
+            .filter(|(_, owner)| **owner == root)
+            .map(|(surface, _)| surface.commit_sequence.get())
+            .max()?;
+        Some((root, sequence))
     }
 
     /// Resolve both scheduler observations from one immutable scene analysis.

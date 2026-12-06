@@ -260,6 +260,9 @@ The `native.vrr_cadence` trace distinguishes:
   (combined uncertainty at most 100 µs), two steady AdaptiveSync observations
   in the same output generation, and never asserts that LFC is active.
   Unbounded or non-forward timestamps break the evidence chain.
+  `above_ceiling` and `vrr_above_ceiling_events` distinguish intervals shorter
+  than the nominal minimum period (with the same tolerance); these are
+  diagnostic only, never scheduler or LFC admission signals.
 - Gaps longer than 250 ms are classified as long gaps, not continuous LFC
   samples. Four consecutive below-floor primary intervals constitute a
   sustained below-floor streak (not proof of stable frame pacing).
@@ -471,3 +474,101 @@ unknown primary with an artificial long sample. The diagnostic floor
 classifier respects the same qualification verdict. Composited recovery
 commits the exact prepared physical claim, just as direct recovery does,
 without rounding receipt delay into extra fixed-refresh opportunities.
+
+### Predictive desktop cadence governor V2
+
+The desktop-only Always policy learns from confirmed VSync primary content
+while closed, and from consecutive qualified physical pageflip completions
+(primary and cursor) while open. Game owners remain independent. Mode,
+context and output generation changes invalidate training. The first
+completion after a transition is an anchor, not an interval.
+Known below-floor gaps are ambiguous (the driver may perform LFC), so
+they do not train the oscillation estimator. No synthetic refresh or
+division of DRM sequence counts is used to infer panel frequency.
+
+Lag-2, lag-3 and lag-4 recurrence checks require phase consistency and a
+predicted swing above the existing threshold. The twelve-interval reactive
+check remains a fallback; coherent rate changes requalify instead of being
+treated as recurring instability. Median/MAD and fast/slow integer EWMAs
+provide diagnostic evidence and gate stable-time recovery. The score is
+heuristic, not a calibrated probability. Reopening requires 16 contiguous
+fixed primary intervals, with a new window after a coherent rate step.
+Backoff escalates from 2 to 60 seconds; 30 seconds of qualified stable
+observations (not wall-clock idle) restore the initial cooldown.
+No additional KMS credit, timer, wakeup, or synthetic frame is introduced.
+
+Trace fields: `desktop_cadence_context`, `vrr_predictive_governor`,
+`vrr_predicted_interval_ns`, `vrr_gate_last_close_reason`,
+`vrr_predictive_fallback_entries`, `vrr_gate_confidence_score`,
+`vrr_gate_median_ns`, `vrr_gate_mad_ns`, `vrr_gate_fast_ewma_ns`,
+`vrr_gate_slow_ewma_ns`, `vrr_gate_stable_evidence_ns`.
+Set `OBLIVION_ONE_VRR_PREDICTIVE_GOVERNOR=off` to disable the periodic
+predictor and adaptive-mode rate-step exception. The qualified observation
+path and fixed-mode safety checks remain enabled. Physical flicker and LFC
+behavior require hardware validation.
+
+### Cadence Governor V2.1
+
+Range-ambiguous intervals break periodic phase and stable-time recovery,
+but a 16-event quality mask bounds the retained in-range observations.
+Sparse fallback requires at least eight qualified samples, three large
+deviations, and sufficient heuristic evidence. It never predicts across
+an ambiguous gap. Pure below-floor evidence cannot request a fallback.
+Three coherent rate transitions with at most one second between adjacent
+transitions raise the recurrence score above the decision threshold; an
+isolated rate step requalifies instead. Fixed-grid step detection tolerates
+sub-period jitter without confusing alternating quantization with a plateau.
+The lag-2/3/4 predictor shares one bounded history snapshot. A gate edge
+requests primary reevaluation even if a cursor-only completion triggered
+it; admission and commits remain the scheduler's responsibility.
+The score is an evidence heuristic, not a probability. Hardware validation
+is still required.
+
+Additional trace fields: `vrr_gate_qualified_samples`,
+`vrr_gate_quality_window`, `vrr_gate_rate_transitions`.
+
+
+### Adaptive VRR Render Ahead (P4)
+
+The speculative render path still requires one exact submitted composited
+adaptive predecessor, one additional free slot, fresh near-ceiling owner
+receipt cadence, four contiguous qualified primary intervals, and a healthy
+worker. There is no new KMS credit or fixed-grid deadline. P4 uses the same
+AdaptiveRenderJournal prediction used by Adaptive Triple Buffering: measured
+p90 with bounded render-risk uplift; sustained end-to-end service pressure
+adjusts the maximum lead between one-sixth and one-third of a refresh period.
+KMS service is not added to speculative render work. Uncertainty margin is
+bounded at 250 us and by the refresh period. Cold or insufficient render
+history falls back to ordinary reactive VRR. No timer is armed to reach the
+speculative window. The actual admission time rechecks owner receipt freshness.
+
+Adaptive speculative intents carry the exact scene owner root and a
+two-period lifetime, preserved across binding; owner changes or expired
+intents are abandoned using the existing ownership-recovery path.
+Ordinary reactive frames and existing submitted ownership are unaffected.
+The existing near-ceiling qualification remains deliberately conservative;
+P3 desktop flicker scores are not reused as a game timing estimator.
+
+The legacy fixed-margin overlap planner remains selectable with
+`OBLIVION_ONE_VRR_ADAPTIVE_RENDER_AHEAD=off`. The existing
+`OBLIVION_ONE_VRR_RENDER_AHEAD=off` disables overlap entirely.
+Trace action `adaptive_cost` reports preparation, margin, pressure cap and
+sustained service estimates. Actual latency and GPU savings remain unmeasured.
+
+
+### Adaptive VRR Render Ahead V2
+
+The physical upper-bound estimate no longer includes the safety margin:
+the margin extends the lead budget monotonically until the pressure cap,
+rather than cancelling or narrowing admission. The explicit interval
+[start, earliest) is re-evaluated at admission. An eligible too-early
+predecessor may earn a single conditional wake on the existing event-loop
+deadline; the full scene, owner receipt and pipeline are requalified at
+that wake. No polling or additional KMS authority is introduced.
+Focus and fullscreen-owner generation are checked in addition to the root
+identity; app-rule changes invalidate that generation. The worker rejects
+expired overlap reservations before each real ioctl, including retries.
+The main thread restores exact ownership and terminalizes the expired frame.
+Feedback adjusts lead margin using exact render-fence evidence, and
+repeated speculative discards impose a bounded cooldown. This remains a
+heuristic, and is not a new render-service estimator or a measured gain.

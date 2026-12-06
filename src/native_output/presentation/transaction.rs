@@ -212,6 +212,7 @@ pub(crate) struct VariablePresentationReservation {
     opportunity: PresentationOpportunity,
     reason: PresentationTargetReason,
     prepared_with_overlap: bool,
+    overlap_context: Option<oblivion_one::native::vrr_window::VrrOverlapContext>,
 }
 
 impl VariablePresentationReservation {
@@ -224,6 +225,7 @@ impl VariablePresentationReservation {
                 opportunity,
                 reason,
                 prepared_with_overlap: false,
+                overlap_context: None,
             }),
             PresentationTiming::FixedVsync { .. } | PresentationTiming::AsyncImmediate { .. } => {
                 None
@@ -234,6 +236,15 @@ impl VariablePresentationReservation {
     pub(crate) const fn with_overlap_origin(mut self) -> Self {
         self.prepared_with_overlap = true;
         self
+    }
+
+    pub(crate) const fn with_overlap_context(mut self, context: Option<oblivion_one::native::vrr_window::VrrOverlapContext>) -> Self {
+        self.overlap_context = context;
+        self
+    }
+
+    pub(crate) const fn overlap_context(self) -> Option<oblivion_one::native::vrr_window::VrrOverlapContext> {
+        self.overlap_context
     }
 
     pub(crate) const fn prepared_with_overlap(self) -> bool {
@@ -1182,7 +1193,7 @@ impl OutputTransaction {
         {
             return Err(FramePresentationBindingError::GenerationMismatch);
         }
-        if !bound.prepared_with_overlap() {
+        if !bound.prepared_with_overlap() || bound.overlap_context() != expected.context() {
             return Err(FramePresentationBindingError::PredecessorMismatch);
         }
         let id = bound.opportunity().id();

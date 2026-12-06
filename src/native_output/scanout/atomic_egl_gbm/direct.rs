@@ -723,6 +723,7 @@ impl AtomicEglGbmScanout {
             self.async_output_generation,
             confirmed_presentation_state,
         );
+        let (vrr_policy, vrr_owner) = server.vrr_scene_policy(vrr_policy, server.fullscreen_render_plan_metrics());
         let effective_presentation = EffectivePresentation::decide(
             TearingPolicy::configured(),
             vrr_policy,
@@ -762,8 +763,8 @@ impl AtomicEglGbmScanout {
                 ..AsyncEligibility::default()
             },
             VrrEligibility {
-                auto_candidate: server
-                    .direct_scanout_solitary_fullscreen(candidate.root_surface_id),
+                auto_candidate: vrr_owner == Some(candidate.root_surface_id)
+                    && server.direct_scanout_solitary_fullscreen(candidate.root_surface_id),
                 backend_capable: kms.effective_kind()
                     == oblivion_one::native::kms::KmsBackendKind::Atomic,
                 connector_capable: kms.atomic_connector_vrr_capable(),

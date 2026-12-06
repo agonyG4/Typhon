@@ -49,6 +49,11 @@ pub fn display_vrr_snapshot(policy: VrrPolicy, source: VrrPolicySource) -> Displ
     DisplayVrrSnapshot {
         policy: policy.as_str().to_string(),
         source: source.as_str().to_string(),
+        connector: None,
+        app_id: None,
+        inherited: None,
+        supported: None,
+        active: None,
     }
 }
 
@@ -97,6 +102,148 @@ impl DisplayVrrStore {
     }
 }
 
+/// Per-connector policies are independent of the legacy global fallback.
+pub type OutputVrrPolicies = std::collections::BTreeMap<String, VrrPolicy>;
+
+const OUTPUT_CONFIG_FILE: &str = "display-vrr-outputs.json";
+const MAX_OUTPUT_CONFIG_BYTES: usize = 16 * 1024;
+
+/// Connector names come from the DRM inventory, never from a file path.
+pub fn valid_vrr_connector(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn effective_output_vrr_policy(
+    policies: &OutputVrrPolicies,
+    connector: &str,
+    fallback: VrrPolicy,
+    fallback_source: VrrPolicySource,
+) -> (VrrPolicy, VrrPolicySource) {
+    policies
+        .get(connector)
+        .copied()
+        .map_or((fallback, fallback_source), |p| (p, VrrPolicySource::Saved))
+}
+
+#[derive(Debug, Clone)]
+pub struct OutputVrrStore {
+    file: Result<PrivateConfigFile, PrivateConfigError>,
+}
+
+impl OutputVrrStore {
+    pub fn from_environment() -> Self {
+        Self {
+            file: PrivateConfigFile::from_environment(OUTPUT_CONFIG_FILE),
+        }
+    }
+
+    pub fn load(&self) -> OutputVrrPolicies {
+        let read = || -> Option<OutputVrrPolicies> {
+            let bytes = self
+                .file
+                .as_ref()
+                .ok()?
+                .read_bytes(MAX_OUTPUT_CONFIG_BYTES)
+                .ok()?;
+            let raw: std::collections::BTreeMap<String, String> =
+                serde_json::from_slice(&bytes).ok()?;
+            raw.into_iter()
+                .map(|(key, value)| {
+                    if !valid_vrr_connector(&key) {
+                        return None;
+                    }
+                    Some((key, parse_vrr_policy(&value)?))
+                })
+                .collect()
+        };
+        read().unwrap_or_default()
+    }
+
+    pub fn save(&self, policies: &OutputVrrPolicies) -> Result<(), PrivateConfigError> {
+        if policies.keys().any(|key| !valid_vrr_connector(key)) {
+            return Err(PrivateConfigError::Invalid);
+        }
+        let raw: std::collections::BTreeMap<_, _> = policies
+            .iter()
+            .map(|(key, policy)| (key, policy.as_str()))
+            .collect();
+        let bytes = serde_json::to_vec(&raw).map_err(|_| PrivateConfigError::WriteFailed)?;
+        self.file
+            .as_ref()
+            .map_err(|error| *error)?
+            .write_bytes(&bytes, MAX_OUTPUT_CONFIG_BYTES)
+    }
+}
+
+/// Exact, case-sensitive compositor app IDs (X11 uses normalized WM_CLASS).
+pub type AppVrrRules = std::collections::BTreeMap<String, VrrPolicy>;
+const APP_RULES_FILE: &str = "display-vrr-apps.json";
+const MAX_APP_RULES_BYTES: usize = 64 * 1024;
+
+pub fn valid_vrr_app_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && id.trim() == id && !id.chars().any(char::is_control)
+}
+
+#[derive(Debug, Clone)]
+pub struct AppVrrStore {
+    file: Result<PrivateConfigFile, PrivateConfigError>,
+}
+
+impl AppVrrStore {
+    pub fn from_environment() -> Self {
+        Self {
+            file: PrivateConfigFile::from_environment(APP_RULES_FILE),
+        }
+    }
+    pub fn load(&self) -> AppVrrRules {
+        let read = || -> Option<AppVrrRules> {
+            let bytes = self
+                .file
+                .as_ref()
+                .ok()?
+                .read_bytes(MAX_APP_RULES_BYTES)
+                .ok()?;
+            let raw: std::collections::BTreeMap<String, String> =
+                serde_json::from_slice(&bytes).ok()?;
+            raw.into_iter()
+                .map(|(id, value)| {
+                    valid_vrr_app_id(&id).then_some(())?;
+                    Some((id, parse_vrr_policy(&value)?))
+                })
+                .collect()
+        };
+        read().unwrap_or_default()
+    }
+    pub fn save(&self, rules: &AppVrrRules) -> Result<(), PrivateConfigError> {
+        if rules.keys().any(|id| !valid_vrr_app_id(id)) {
+            return Err(PrivateConfigError::Invalid);
+        }
+        let raw: std::collections::BTreeMap<_, _> = rules
+            .iter()
+            .map(|(id, policy)| (id, policy.as_str()))
+            .collect();
+        let bytes = serde_json::to_vec(&raw).map_err(|_| PrivateConfigError::WriteFailed)?;
+        self.file
+            .as_ref()
+            .map_err(|error| *error)?
+            .write_bytes(&bytes, MAX_APP_RULES_BYTES)
+    }
+}
+
+/// An output policy of Off is an absolute veto. An app's On only nominates
+/// a focused window, never bypassing scene or DRM qualification.
+pub fn windowed_vrr_requested(rule: Option<VrrPolicy>, game_hint: bool) -> bool {
+    match rule {
+        Some(VrrPolicy::Off) => false,
+        Some(VrrPolicy::On) => true,
+        _ => game_hint,
+    }
+}
+
 /// Startup precedence: environment > saved > default (Auto).
 /// `environment` is the already-parsed `OBLIVION_ONE_VRR` value, if set.
 pub fn select_startup_vrr_policy(
@@ -134,6 +281,91 @@ mod tests {
         fs::create_dir(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         path
+    }
+
+    #[test]
+    fn app_rules_are_exact_and_persistent() {
+        let directory = temp_directory();
+        let store = AppVrrStore {
+            file: PrivateConfigFile::new(directory.clone(), APP_RULES_FILE),
+        };
+        let mut rules = AppVrrRules::new();
+        rules.insert("org.vinegarhq.Sober".into(), VrrPolicy::On);
+        rules.insert("discord".into(), VrrPolicy::Off);
+        store.save(&rules).unwrap();
+        assert_eq!(store.load(), rules);
+        assert!(!rules.contains_key("Discord"));
+        assert!(windowed_vrr_requested(
+            rules.get("org.vinegarhq.Sober").copied(),
+            false
+        ));
+        assert!(!windowed_vrr_requested(rules.get("discord").copied(), true));
+        assert!(windowed_vrr_requested(None, true));
+        assert!(!windowed_vrr_requested(None, false));
+        rules.remove("discord");
+        store.save(&rules).unwrap();
+        assert_eq!(store.load(), rules);
+        assert!(!valid_vrr_app_id(
+            "bad
+name"
+        ));
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn output_policies_round_trip_and_inherit_independently() {
+        let directory = temp_directory();
+        let store = OutputVrrStore {
+            file: PrivateConfigFile::new(directory.clone(), OUTPUT_CONFIG_FILE),
+        };
+        let mut policies = OutputVrrPolicies::new();
+        policies.insert("DP-1".into(), VrrPolicy::Off);
+        policies.insert("HDMI-A-1".into(), VrrPolicy::On);
+        store.save(&policies).unwrap();
+        assert_eq!(store.load(), policies);
+        assert_eq!(
+            effective_output_vrr_policy(
+                &policies,
+                "DP-1",
+                VrrPolicy::Auto,
+                VrrPolicySource::Default
+            ),
+            (VrrPolicy::Off, VrrPolicySource::Saved)
+        );
+        assert_eq!(
+            effective_output_vrr_policy(
+                &policies,
+                "HDMI-A-1",
+                VrrPolicy::Auto,
+                VrrPolicySource::Default
+            )
+            .0,
+            VrrPolicy::On
+        );
+        assert_eq!(
+            effective_output_vrr_policy(
+                &policies,
+                "DP-2",
+                VrrPolicy::Auto,
+                VrrPolicySource::Default
+            )
+            .0,
+            VrrPolicy::Auto
+        );
+        policies.remove("DP-1");
+        store.save(&policies).unwrap();
+        assert_eq!(store.load(), policies);
+        assert_eq!(
+            effective_output_vrr_policy(
+                &policies,
+                "DP-1",
+                VrrPolicy::On,
+                VrrPolicySource::Environment
+            ),
+            (VrrPolicy::On, VrrPolicySource::Environment)
+        );
+        assert!(!valid_vrr_connector("../DP-1"));
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use crate::compositor::VrrPolicy;
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -2667,6 +2668,40 @@ impl OwnCompositorServer {
         &self,
     ) -> (FullscreenRenderPlanMetrics, Option<(u32, u64)>) {
         self.state.fullscreen_scheduler_observation()
+    }
+
+    pub fn vrr_owner_generation(&self) -> (u64,u64) {
+        (self.state.focus_generation,self.state.vrr_owner_generation)
+    }
+
+    pub fn app_vrr_rules(&self) -> &crate::display_vrr::AppVrrRules {
+        &self.state.app_vrr_rules
+    }
+
+    pub fn set_app_vrr_rules(&mut self, rules: crate::display_vrr::AppVrrRules) {
+        if self.state.app_vrr_rules != rules {
+            self.state.app_vrr_rules = rules;
+            self.state.vrr_owner_generation = self.state.vrr_owner_generation.wrapping_add(1);
+            self.note_output_presentation_policy_change();
+        }
+    }
+
+    pub fn vrr_scene_policy(
+        &self, policy: VrrPolicy, metrics: FullscreenRenderPlanMetrics,
+    ) -> (VrrPolicy, Option<u32>) {
+        if policy == VrrPolicy::Off {
+            return (policy, None);
+        }
+        let (root, blocked) = self.state.vrr_scene_root(metrics);
+        (if blocked { VrrPolicy::Off } else { policy }, root)
+    }
+
+    pub fn vrr_scheduler_observation(
+        &self, policy: VrrPolicy,
+    ) -> (FullscreenRenderPlanMetrics, VrrPolicy, Option<(u32, u64)>) {
+        let metrics = self.state.fullscreen_render_plan_metrics();
+        let (policy, root) = self.vrr_scene_policy(policy, metrics);
+        (metrics, policy, root.and_then(|root| self.state.vrr_owner_content(root)))
     }
 
     pub fn fullscreen_cadence_owner_content(&self) -> Option<(u32, u64)> {

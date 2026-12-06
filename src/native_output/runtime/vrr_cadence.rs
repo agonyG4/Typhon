@@ -125,6 +125,9 @@ pub(crate) struct VrrPresentObservation {
     pub(crate) confirmed_mode: OutputPresentationMode,
     pub(crate) capabilities: VrrCapabilities,
     pub(crate) output_generation: u64,
+    /// Immutable creation time of the matching primary transaction. None
+    /// means that no matching, confirmed primary transaction was identified.
+    pub(crate) transaction_created_ns: Option<u64>,
     pub(crate) primary_pending: bool,
     pub(crate) cursor_pending: bool,
 }
@@ -162,14 +165,18 @@ impl IntervalRing {
     }
 
     fn clear(&mut self) {
-        *self = Self::default();
+        self.len = 0;
+        self.next = 0;
     }
 
     fn median(&self) -> Option<u64> {
         let mut sorted = self.values;
         let sorted = &mut sorted[..self.len];
-        sorted.sort_unstable();
-        sorted.get(self.len / 2).copied()
+        if sorted.is_empty() {
+            return None;
+        }
+        let middle = sorted.len() / 2;
+        Some(*sorted.select_nth_unstable(middle).1)
     }
 }
 
@@ -185,6 +192,15 @@ const GATE_UNSTABLE_DEVIATIONS: usize = 4;
 const GATE_SETTLE_INTERVALS: usize = 3;
 const GATE_INITIAL_BACKOFF_NS: u64 = 2_000_000_000;
 const GATE_MAX_BACKOFF_NS: u64 = 60_000_000_000;
+/// A repeated low/high pattern needs five consecutive intervals (A B A B A)
+/// before forecasting the next swing. No extrapolation from a lone spike,
+/// gradual rate change, or an idle gap.
+const GATE_PREDICTIVE_SAMPLES: usize = 5;
+const GATE_TRANSITION_WINDOW_NS: u64 = 1_000_000_000;
+const GATE_MIN_SPARSE_SAMPLES: usize = 8;
+const GATE_RISK_THRESHOLD: u8 = 75;
+const GATE_QUALITY_WINDOW: usize = 16;
+
 /// The gate staying open this long resets the reopen backoff.
 const GATE_BACKOFF_RESET_NS: u64 = 30_000_000_000;
 
@@ -207,9 +223,21 @@ pub(crate) struct DesktopCadenceGate {
     last_primary_ns: Option<u64>,
     reopen_not_before_ns: u64,
     backoff_ns: u64,
-    opened_at_ns: Option<u64>,
+    // Only qualified stable sample time counts toward backoff recovery.
+    stable_evidence_ns: u64,
+    estimate: CadenceEstimate,
+    confidence: u8,
+    /// Recent range-qualified interval bits, including explicit ambiguous gaps.
+    quality_bits: u16,
+    quality_count: usize,
+    contiguous: usize,
+    last_transition_ns: Option<u64>,
+    transition_count: u8,
     /// VRR intervals still to skip after opening.
     settle_remaining: usize,
+    predictive_enabled: bool,
+    predicted_interval_ns: Option<u64>,
+    last_close_reason: Option<GateCloseReason>,
 }
 
 impl Default for DesktopCadenceGate {
@@ -220,8 +248,18 @@ impl Default for DesktopCadenceGate {
             last_primary_ns: None,
             reopen_not_before_ns: 0,
             backoff_ns: GATE_INITIAL_BACKOFF_NS,
-            opened_at_ns: None,
+            stable_evidence_ns: 0,
+            estimate: CadenceEstimate::default(),
+            confidence: 0,
+            quality_bits: 0,
+            quality_count: 0,
+            contiguous: 0,
+            last_transition_ns: None,
+            transition_count: 0,
             settle_remaining: 0,
+            predictive_enabled: predictive_governor_enabled(),
+            predicted_interval_ns: None,
+            last_close_reason: None,
         }
     }
 }
@@ -232,27 +270,254 @@ fn interval_change_is_large(a: u64, b: u64) -> bool {
     a.abs_diff(b) > (a.min(b) / 5).max(2_000_000)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateCloseReason {
+    RepeatedSwing,
+    ReactiveDeviations,
+    PeriodicSwing,
+    RecurrentRateChanges,
+    SparsePhysicalSwings,
+}
+
+impl GateCloseReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::RepeatedSwing => "predicted_repeated_swing",
+            Self::ReactiveDeviations => "reactive_deviations",
+            Self::PeriodicSwing => "predicted_periodic_swing",
+            Self::RecurrentRateChanges => "recurrent_rate_changes",
+            Self::SparsePhysicalSwings => "sparse_physical_swings",
+        }
+    }
+}
+
+fn predictive_governor_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OBLIVION_ONE_VRR_PREDICTIVE_GOVERNOR").map_or(true, |value| value == "on")
+    })
+}
+
+/// Lag-2 is stricter than higher-order recurrence to avoid a lone spike.
+fn predict_swing(values: &[u64], lag: usize) -> Option<(u64, u8)> {
+    let count = 2 * lag + 1;
+    if values.len() < count {
+        return None;
+    }
+    let v = &values[values.len() - count..];
+    if !(0..v.len() - lag).all(|i| !interval_change_is_large(v[i], v[i + lag])) {
+        return None;
+    }
+    if lag == 2 {
+        let [a, b, c, d, e] = <[u64; GATE_PREDICTIVE_SAMPLES]>::try_from(v).ok()?;
+        if !v
+            .windows(2)
+            .all(|pair| interval_change_is_large(pair[0], pair[1]))
+            || !((a < b && b > c && c < d && d > e) || (a > b && b < c && c > d && d < e))
+            || interval_change_is_large(a, e)
+        {
+            return None;
+        }
+    } else {
+        let swings = v
+            .windows(2)
+            .filter(|pair| interval_change_is_large(pair[0], pair[1]))
+            .count();
+        if swings < lag + 1 || !interval_change_is_large(v[0], v[1]) {
+            return None;
+        }
+    }
+    let next = (v[1] + v[1 + lag]) / 2;
+    interval_change_is_large(*v.last()?, next).then_some((next, if lag == 2 { 90 } else { 85 }))
+}
+
+#[cfg(test)]
+fn predict_repeated_swing(intervals: &IntervalRing) -> Option<u64> {
+    let mut values = [0; RECENT_INTERVALS];
+    for (dst, sample) in values.iter_mut().zip(intervals.chronological()) {
+        *dst = sample;
+    }
+    predict_swing(&values[..intervals.len], 2).map(|(next, _)| next)
+}
+
+#[cfg(test)]
+fn predict_periodic_swing(values: &[u64]) -> Option<(u64, u8)> {
+    [3, 4]
+        .into_iter()
+        .find_map(|lag| predict_swing(values, lag))
+}
+
+/// All statistics are bounded, integer-valued and allocation free. Confidence
+/// is an evidence score, not a calibrated probability.
+#[derive(Debug, Clone, Copy, Default)]
+struct CadenceEstimate {
+    median_ns: u64,
+    mad_ns: u64,
+    fast_ns: u64,
+    slow_ns: u64,
+}
+
+impl CadenceEstimate {
+    fn observe(&mut self, interval: u64) {
+        if self.fast_ns == 0 {
+            self.fast_ns = interval;
+            self.slow_ns = interval;
+        } else {
+            // Fast/slow EWMAs: 1/4 and 1/16. Input is bounded by the idle gap.
+            self.fast_ns = (3 * self.fast_ns + interval) / 4;
+            self.slow_ns = (15 * self.slow_ns + interval) / 16;
+        }
+    }
+
+    fn robust_window(&mut self, values: &[u64]) {
+        let mut sorted = [0; RECENT_INTERVALS];
+        sorted[..values.len()].copy_from_slice(values);
+        let mid = values.len() / 2;
+        let median = *sorted[..values.len()].select_nth_unstable(mid).1;
+        for (out, value) in sorted.iter_mut().zip(values) {
+            *out = value.abs_diff(median);
+        }
+        self.median_ns = median;
+        self.mad_ns = *sorted[..values.len()].select_nth_unstable(mid).1;
+    }
+}
+
+/// Distinguish two coherent plateaus from quantization that alternates
+/// throughout the window (e.g. 60 fps on a 165 Hz fixed grid).
+fn cadence_step(
+    values: &[u64],
+    tolerance: u64,
+    minimum_change: u64,
+    min_new_samples: usize,
+) -> Option<usize> {
+    let coherent =
+        |part: &[u64]| part.iter().max().unwrap() - part.iter().min().unwrap() <= tolerance;
+    let avg = |part: &[u64]| part.iter().sum::<u64>() / part.len() as u64;
+    // Qualify a coherent previous plateau before recognizing a step.
+    // Sparse fallback can trigger at three deviations, so it must also
+    // consider a coherent three-sample suffix before making that decision.
+    if values.len() < 4 + min_new_samples {
+        return None;
+    }
+    (4..=values.len() - min_new_samples).find(|&split| {
+        let (a, b) = values.split_at(split);
+        coherent(a) && coherent(b) && avg(a).abs_diff(avg(b)) >= minimum_change
+    })
+}
+
 impl DesktopCadenceGate {
     pub(crate) const fn open(&self) -> bool {
         self.open
     }
 
+    /// Invalidate the observation chain without shortening an existing backoff.
+    fn break_training(&mut self) {
+        self.intervals.clear();
+        self.last_primary_ns = None;
+        self.predicted_interval_ns = None;
+        self.estimate = CadenceEstimate::default();
+        self.confidence = 0;
+        self.quality_bits = 0;
+        self.quality_count = 0;
+        self.contiguous = 0;
+        self.last_transition_ns = None;
+        self.transition_count = 0;
+        self.stable_evidence_ns = 0;
+        self.settle_remaining = if self.open { GATE_SETTLE_INTERVALS } else { 0 };
+    }
+
+    fn note_quality(&mut self, qualified: bool) {
+        self.quality_bits = (self.quality_bits << 1) | u16::from(qualified);
+        self.quality_count = (self.quality_count + 1).min(GATE_QUALITY_WINDOW);
+        if qualified {
+            self.contiguous = (self.contiguous + 1).min(RECENT_INTERVALS);
+        } else {
+            self.contiguous = 0;
+            self.stable_evidence_ns = 0;
+            self.confidence = self.confidence.saturating_sub(15);
+        }
+        // Bound sparse observations by actual recent events, not merely by
+        // the last sixteen accepted samples. Do not bridge a long LFC run.
+        let retained = self.quality_bits.count_ones() as usize;
+        if self.intervals.len > retained {
+            let mut next = IntervalRing::default();
+            for sample in self
+                .intervals
+                .chronological()
+                .skip(self.intervals.len - retained)
+            {
+                next.push(sample);
+            }
+            self.intervals = next;
+            if retained == 0 {
+                self.estimate = CadenceEstimate::default();
+            }
+        }
+    }
+
+    fn note_rate_transition(&mut self, now: u64) -> bool {
+        self.transition_count = if self
+            .last_transition_ns
+            .is_some_and(|last| now.saturating_sub(last) <= GATE_TRANSITION_WINDOW_NS)
+        {
+            self.transition_count.saturating_add(1)
+        } else {
+            1
+        };
+        self.last_transition_ns = Some(now);
+        self.confidence = self.transition_count.saturating_mul(30).min(100);
+        self.confidence >= GATE_RISK_THRESHOLD
+    }
+
     /// Feeds one primary present; returns `Some(open)` when the gate flips.
+    #[cfg(test)]
     fn observe_primary(&mut self, now: u64, vrr_active: bool, refresh_ns: u64) -> Option<bool> {
-        let previous = self.last_primary_ns.replace(now);
-        let interval = previous
-            .filter(|previous| now > *previous)
-            .map(|previous| now - previous)?;
-        if interval > GATE_IDLE_GAP_NS {
-            self.intervals.clear();
+        self.observe_qualified(now, vrr_active, refresh_ns, None)
+    }
+
+    fn observe_qualified(
+        &mut self,
+        now: u64,
+        vrr_active: bool,
+        refresh_ns: u64,
+        longest_ns: Option<u64>,
+    ) -> Option<bool> {
+        self.predicted_interval_ns = None;
+        // A closed gate learns only from confirmed fixed refresh. An open
+        // gate learns only from confirmed VRR. No interval may cross modes.
+        if self.open != vrr_active {
+            self.break_training();
+            return None;
+        }
+        let previous = self.last_primary_ns;
+        if previous.is_some_and(|previous| now <= previous) {
+            // A rejected timestamp must not become the next interval anchor.
+            self.break_training();
+            return None;
+        }
+        self.last_primary_ns = Some(now);
+        let interval = now.checked_sub(previous?)?;
+        if interval > GATE_IDLE_GAP_NS
+            || (self.open && interval.saturating_add(200_000) < refresh_ns)
+        {
+            // Idle or physically implausible: invalidate the entire chain.
+            self.break_training();
+            self.last_primary_ns = Some(now);
             return None;
         }
         if self.open {
-            // Judge only VRR intervals, and not those the switch itself
-            // distorted.
-            if !vrr_active {
-                self.intervals.clear();
-                self.settle_remaining = GATE_SETTLE_INTERVALS;
+            if self
+                .last_transition_ns
+                .is_some_and(|last| now.saturating_sub(last) > GATE_TRANSITION_WINDOW_NS)
+            {
+                self.last_transition_ns = None;
+                self.transition_count = 0;
+            }
+            // An ambiguous below-floor interval is not a bad timestamp.
+            // It breaks periodic phase and stable-time recovery, but leaves
+            // bounded, independently measured in-range evidence available.
+            if longest_ns.is_some_and(|floor| interval > floor.saturating_add(200_000)) {
+                self.note_quality(false);
                 return None;
             }
             if self.settle_remaining > 0 {
@@ -260,57 +525,174 @@ impl DesktopCadenceGate {
                 return None;
             }
             self.intervals.push(interval);
-            if self.intervals.len < GATE_UNSTABLE_WINDOW {
+            self.note_quality(true);
+            self.estimate.observe(interval);
+            let mut recent = [0; RECENT_INTERVALS];
+            for (dst, sample) in recent.iter_mut().zip(self.intervals.chronological()) {
+                *dst = sample;
+            }
+            let values = &recent[..self.intervals.len];
+            if self.predictive_enabled {
+                let contiguous = self.contiguous.min(values.len());
+                let phases = &values[values.len() - contiguous..];
+                for lag in [2, 3, 4] {
+                    if let Some((next, score)) = predict_swing(phases, lag) {
+                        self.predicted_interval_ns = Some(next);
+                        self.confidence = score;
+                        if self.confidence >= GATE_RISK_THRESHOLD {
+                            return self.close(
+                                now,
+                                if lag == 2 {
+                                    GateCloseReason::RepeatedSwing
+                                } else {
+                                    GateCloseReason::PeriodicSwing
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            // A sparse history can corroborate physical swings but never
+            // forecast their phase. Require at least half of a full window
+            // to be in-range and independent large deviations.
+            let sparse = self.contiguous < GATE_UNSTABLE_WINDOW;
+            let sparse_qualified = sparse
+                && self.predictive_enabled
+                && self.quality_count == GATE_QUALITY_WINDOW
+                && self.quality_bits.count_ones() < GATE_QUALITY_WINDOW as u32;
+            let needed = if sparse_qualified {
+                GATE_MIN_SPARSE_SAMPLES
+            } else {
+                GATE_UNSTABLE_WINDOW
+            };
+            if values.len() < needed {
                 return None;
             }
-            let mut recent = IntervalRing::default();
-            for interval in self
-                .intervals
-                .chronological()
-                .skip(self.intervals.len - GATE_UNSTABLE_WINDOW)
-            {
-                recent.push(interval);
-            }
-            let median = recent.median()?;
-            let deviations = recent
+            let values = &values[values.len().saturating_sub(GATE_UNSTABLE_WINDOW)..];
+            self.estimate.robust_window(values);
+            let median = self.estimate.median_ns;
+            let deviations = values
                 .iter()
-                .filter(|interval| interval_change_is_large(median, *interval))
+                .filter(|&&v| interval_change_is_large(median, v))
                 .count();
-            if deviations < GATE_UNSTABLE_DEVIATIONS {
+            if self.predictive_enabled
+                && (!sparse || sparse_qualified)
+                && let Some(split) = cadence_step(
+                    values,
+                    (median / 10).max(500_000),
+                    (median / 5).max(2_000_000),
+                    if sparse { 3 } else { 4 },
+                )
+            {
+                if self.note_rate_transition(now) {
+                    return self.close(now, GateCloseReason::RecurrentRateChanges);
+                }
+                self.intervals.clear();
+                self.estimate = CadenceEstimate::default();
+                for &v in &values[split..] {
+                    self.intervals.push(v);
+                    self.estimate.observe(v);
+                }
+                // Keep only the event suffix corresponding to the retained
+                // plateau. Never turn sparse observations into contiguous ones.
+                self.contiguous = self.contiguous.min(self.intervals.len);
+                let mut count = 0;
+                let mut events = 0;
+                while count < self.intervals.len && events < self.quality_count {
+                    count += usize::from((self.quality_bits >> events) & 1);
+                    events += 1;
+                }
+                self.quality_count = events;
+                self.quality_bits &= u16::MAX
+                    .checked_shr((GATE_QUALITY_WINDOW - events) as u32)
+                    .unwrap_or(0);
+                self.stable_evidence_ns = 0;
                 return None;
             }
-            if self
-                .opened_at_ns
-                .is_some_and(|opened| now.saturating_sub(opened) >= GATE_BACKOFF_RESET_NS)
-            {
-                self.backoff_ns = GATE_INITIAL_BACKOFF_NS;
+            let transition_risk = self.transition_count.saturating_mul(30).min(100);
+            // Confidence integrates sample count/quality and deviations.
+            // Three corroborating in-range deviations in a full 16-event
+            // sparse window are enough to request a conservative fallback.
+            let deviation_risk = (deviations * 25).min(100) as u8;
+            self.confidence = transition_risk.max(deviation_risk);
+            if !sparse && deviations >= GATE_UNSTABLE_DEVIATIONS {
+                return self.close(now, GateCloseReason::ReactiveDeviations);
             }
-            self.open = false;
-            self.opened_at_ns = None;
-            self.reopen_not_before_ns = now.saturating_add(self.backoff_ns);
-            self.backoff_ns = self.backoff_ns.saturating_mul(2).min(GATE_MAX_BACKOFF_NS);
-            self.intervals.clear();
-            return Some(false);
+            if sparse_qualified && deviations >= 3 && self.confidence >= GATE_RISK_THRESHOLD {
+                return self.close(now, GateCloseReason::SparsePhysicalSwings);
+            }
+            let trend = self.estimate.fast_ns.abs_diff(self.estimate.slow_ns);
+            if !sparse
+                && deviations <= 1
+                && self.estimate.mad_ns <= (median / 10).max(500_000)
+                && trend <= (median / 5).max(2_000_000)
+            {
+                self.stable_evidence_ns = self.stable_evidence_ns.saturating_add(interval);
+                if self.stable_evidence_ns >= GATE_BACKOFF_RESET_NS {
+                    self.backoff_ns = GATE_INITIAL_BACKOFF_NS;
+                }
+            } else {
+                self.stable_evidence_ns = 0;
+            }
+            return None;
         }
         self.intervals.push(interval);
+        self.estimate.observe(interval);
         if now < self.reopen_not_before_ns || self.intervals.len < RECENT_INTERVALS {
             return None;
         }
-        let median = self.intervals.median()?;
+        let mut values = [0; RECENT_INTERVALS];
+        for (dst, sample) in values.iter_mut().zip(self.intervals.chronological()) {
+            *dst = sample;
+        }
+        self.estimate.robust_window(&values);
+        let median = self.estimate.median_ns;
         let tolerance = (median / 5).max(refresh_ns.saturating_add(1_000_000));
-        let stable = self
-            .intervals
+        let stable = values
             .iter()
-            .all(|interval| interval.abs_diff(median) <= tolerance);
+            .all(|value| value.abs_diff(median) <= tolerance);
         let slower_than_panel = median.saturating_mul(2) >= refresh_ns.saturating_mul(3);
         if !(stable && slower_than_panel) {
             return None;
         }
+        if let Some(split) = cadence_step(
+            &values,
+            (refresh_ns / 2).max(500_000),
+            refresh_ns.saturating_mul(3) / 4,
+            4,
+        ) {
+            self.intervals.clear();
+            self.estimate = CadenceEstimate::default();
+            for &value in &values[split..] {
+                self.intervals.push(value);
+                self.estimate.observe(value);
+            }
+            return None;
+        }
         self.open = true;
-        self.opened_at_ns = Some(now);
+        self.stable_evidence_ns = 0;
+        self.confidence = 0;
         self.settle_remaining = GATE_SETTLE_INTERVALS;
+        self.quality_bits = 0;
+        self.quality_count = 0;
+        self.contiguous = 0;
+        self.transition_count = 0;
+        self.last_transition_ns = None;
         self.intervals.clear();
+        self.estimate = CadenceEstimate::default();
+        self.last_primary_ns = None;
         Some(true)
+    }
+
+    fn close(&mut self, now: u64, reason: GateCloseReason) -> Option<bool> {
+        self.open = false;
+        self.stable_evidence_ns = 0;
+        self.reopen_not_before_ns = now.saturating_add(self.backoff_ns);
+        self.backoff_ns = self.backoff_ns.saturating_mul(2).min(GATE_MAX_BACKOFF_NS);
+        self.last_close_reason = Some(reason);
+        self.intervals.clear();
+        self.last_primary_ns = None;
+        Some(false)
     }
 }
 
@@ -327,6 +709,7 @@ enum VrrFloorEvidence {
     PhysicalUnqualified,
     LongGap,
     AtOrAboveFloor,
+    AboveCeiling,
     BelowFloorUnknownSequence,
     BelowFloorSingleSequence,
     BelowFloorMultipleSequencesInRange,
@@ -342,6 +725,7 @@ impl VrrFloorEvidence {
             Self::PhysicalUnqualified => "physical_unqualified",
             Self::LongGap => "long_gap",
             Self::AtOrAboveFloor => "at_or_above_floor",
+            Self::AboveCeiling => "above_ceiling",
             Self::BelowFloorUnknownSequence => "below_floor_unknown_sequence",
             Self::BelowFloorSingleSequence => "below_floor_single_sequence",
             Self::BelowFloorMultipleSequencesInRange => "below_floor_multiple_sequences_in_range",
@@ -417,6 +801,10 @@ impl VrrPageflipEvidence {
         let tolerance = VRR_FLOOR_TOLERANCE_NS.saturating_add(uncertainty);
         evidence.floor = if interval > GATE_IDLE_GAP_NS {
             VrrFloorEvidence::LongGap
+        } else if interval.saturating_add(tolerance) < shortest {
+            // A qualified completion faster than the nominal ceiling is
+            // diagnostic evidence, not a new physical refresh or an LFC failure.
+            VrrFloorEvidence::AboveCeiling
         } else if interval <= longest.saturating_add(tolerance) {
             VrrFloorEvidence::AtOrAboveFloor
         } else {
@@ -451,9 +839,11 @@ pub(crate) struct VrrCadenceCounters {
     pub(crate) vrr_service_pulses_noop_or_rejected: u64,
     pub(crate) vrr_idle_fixed_fallback_entries: u64,
     pub(crate) vrr_idle_fixed_fallback_exits: u64,
+    pub(crate) vrr_predictive_fallback_entries: u64,
     pub(crate) vrr_state_transitions: u64,
     /// Pageflip gaps beyond the nominal VRR floor, not LFC failures.
     pub(crate) vrr_range_floor_events: u64,
+    pub(crate) vrr_above_ceiling_events: u64,
     pub(crate) vrr_floor_multi_sequence_events: u64,
     pub(crate) vrr_primary_below_floor_events: u64,
     pub(crate) vrr_primary_sustained_below_floor_events: u64,
@@ -482,6 +872,9 @@ pub(crate) struct VrrCadenceRecorder {
     // overlap, reset by mode/generation changes or intermediate cursor flips.
     overlap_primary_streak: usize,
     overlap_generation: Option<u64>,
+    overlap_wake: Option<(u64,u64)>,
+    overlap_wake_consumed: Option<u64>,
+    overlap_feedback: oblivion_one::native::vrr_window::VrrOverlapFeedback,
     last_cursor_present_ns: Option<u64>,
     recent_physical_intervals: IntervalRing,
     recent_content_intervals: IntervalRing,
@@ -491,6 +884,10 @@ pub(crate) struct VrrCadenceRecorder {
     /// Pending-since time of the cursor plane delta in flight.
     cursor_submitted_pending_since_ns: Option<u64>,
     desktop_gate: DesktopCadenceGate,
+    // Desktop fallback must never learn from a game/cadence owner.
+    desktop_context: bool,
+    desktop_context_since_ns: Option<u64>,
+    desktop_generation: Option<u64>,
     /// Holds secondary-only frames for a fullscreen cadence owner.
     secondary_hold: super::secondary_hold::SecondaryFrameHold,
     /// Pointer-change-to-pageflip age of the latest cursor-only present.
@@ -526,6 +923,9 @@ impl VrrCadenceRecorder {
             last_primary_present_ns: None,
             overlap_primary_streak: 0,
             overlap_generation: None,
+            overlap_wake: None,
+            overlap_wake_consumed: None,
+            overlap_feedback: Default::default(),
             last_cursor_present_ns: None,
             recent_physical_intervals: IntervalRing::default(),
             recent_content_intervals: IntervalRing::default(),
@@ -534,6 +934,9 @@ impl VrrCadenceRecorder {
             last_fixed_fallback: None,
             cursor_submitted_pending_since_ns: None,
             desktop_gate: DesktopCadenceGate::default(),
+            desktop_context: true,
+            desktop_context_since_ns: None,
+            desktop_generation: None,
             secondary_hold: super::secondary_hold::SecondaryFrameHold::default(),
             last_cursor_age_ns: None,
             counters: VrrCadenceCounters::default(),
@@ -621,6 +1024,31 @@ impl VrrCadenceRecorder {
         self.desktop_gate = DesktopCadenceGate::default();
     }
 
+    /// Called by the scene planner, before policy admission. Switching
+    /// between a game and desktop invalidates learned desktop cadence.
+    pub(crate) fn set_desktop_context(&mut self, desktop: bool, now_ns: u64) {
+        if self.desktop_context != desktop || self.desktop_context_since_ns.is_none() {
+            self.desktop_context = desktop;
+            self.desktop_context_since_ns = Some(now_ns);
+            self.desktop_gate.open = false;
+            self.desktop_gate.break_training();
+        }
+    }
+
+    fn desktop_transaction_qualified(&self, observation: VrrPresentObservation) -> bool {
+        self.desktop_context
+            && observation.transaction_created_ns.is_some_and(|created| {
+                created <= observation.presented_at_ns
+                    && self
+                        .desktop_context_since_ns
+                        .is_none_or(|since| created >= since)
+            })
+            && matches!(
+                observation.confirmed_mode,
+                OutputPresentationMode::Vsync | OutputPresentationMode::AdaptiveSync
+            )
+    }
+
     /// Reset the physical timeline on a new output lifetime, or only the
     /// policy-dependent gate. Return the verdict to publish to scanout.
     pub(crate) fn reset_for_output_or_policy(&mut self, range: Option<VrrRange>) -> bool {
@@ -628,11 +1056,39 @@ impl VrrCadenceRecorder {
             *self = Self::new(range);
         } else {
             self.reset_desktop_gate();
+            self.desktop_context_since_ns = None;
             self.reset_floor_evidence();
+            // A pending secondary hold was earned under the previous policy.
+            self.secondary_hold = super::secondary_hold::SecondaryFrameHold::default();
             self.overlap_primary_streak = 0;
             self.overlap_generation = None;
+            self.overlap_wake = None;
+            self.overlap_feedback = Default::default();
         }
         self.desktop_cadence_unstable()
+    }
+
+    pub(crate) fn begin_overlap_cycle(&mut self, now_ns:u64) {
+        if let Some((transaction, at)) = self.overlap_wake.take() {
+            if now_ns >= at { self.overlap_wake_consumed = Some(transaction); }
+        }
+    }
+    pub(crate) fn arm_overlap_wake(&mut self, transaction:u64, at:u64, now:u64) {
+        if at > now && self.overlap_wake_consumed != Some(transaction) {
+            self.overlap_wake = Some((transaction,at));
+        }
+    }
+    pub(crate) fn overlap_wake_ns(&self, transaction:u64, now:u64)->Option<u64> {
+        self.overlap_wake.filter(|&(id,at)| id==transaction && at>now).map(|(_,at)|at)
+    }
+    pub(crate) const fn overlap_feedback(&self)->oblivion_one::native::vrr_window::VrrOverlapFeedback {
+        self.overlap_feedback
+    }
+    pub(crate) fn note_overlap_discarded(&mut self, now:u64) {
+        if let Some(period)=self.shortest_interval_ns() { self.overlap_feedback.discarded(now,period); }
+    }
+    pub(crate) fn note_overlap_presented(&mut self, late:Option<u64>) {
+        self.overlap_feedback.presented(late);
     }
 
     pub(crate) const fn secondary_hold(&self) -> &super::secondary_hold::SecondaryFrameHold {
@@ -743,27 +1199,65 @@ impl VrrCadenceRecorder {
             self.physical_interval_interrupted = true;
             self.recent_physical_intervals.clear();
         }
+        if self.desktop_generation != Some(observation.output_generation) {
+            self.reset_desktop_gate();
+            self.desktop_generation = Some(observation.output_generation);
+        }
+        let desktop_qualified = valid_time
+            && self.desktop_transaction_qualified(observation)
+            && observation
+                .timestamp_uncertainty_ns
+                .is_some_and(|ns| ns <= 100_000)
+            && observation.capabilities.policy == VrrPolicy::On
+            && observation.capabilities.relevant();
+        // Closed: content cadence from primary completions only.
+        // Open: consecutive physical pageflip intervals, including cursor.
+        // No cursor completion may open a closed gate.
+        if desktop_qualified
+            && (observation.kind == VrrPresentKind::Primary
+                || (self.desktop_gate.open() && vrr_active))
+        {
+            if let Some(refresh_ns) = self.shortest_interval_ns() {
+                match self.desktop_gate.observe_qualified(
+                    now,
+                    vrr_active,
+                    refresh_ns,
+                    self.nominal_longest_ns,
+                ) {
+                    Some(false) => {
+                        self.counters.vrr_idle_fixed_fallback_entries += 1;
+                        if matches!(
+                            self.desktop_gate.last_close_reason,
+                            Some(
+                                GateCloseReason::RepeatedSwing
+                                    | GateCloseReason::PeriodicSwing
+                                    | GateCloseReason::RecurrentRateChanges
+                                    | GateCloseReason::SparsePhysicalSwings
+                            )
+                        ) {
+                            self.counters.vrr_predictive_fallback_entries += 1;
+                        }
+                    }
+                    Some(true) => self.counters.vrr_idle_fixed_fallback_exits += 1,
+                    None => {}
+                }
+            }
+        } else if !desktop_qualified || self.desktop_gate.open() {
+            // A rejected cursor can invalidate open physical evidence; a
+            // qualified fixed cursor must not disrupt primary training.
+            if observation.kind == VrrPresentKind::Primary || self.desktop_gate.open() {
+                self.desktop_gate.break_training();
+            }
+        }
         match observation.kind {
             VrrPresentKind::Primary => {
-                // Auto is driven by the fullscreen owner. Only On trains the desktop gate.
                 if !valid_time {
-                    self.reset_desktop_gate();
+                    // Fail closed, but do not erase a previously earned cooldown.
+                    self.desktop_gate.open = false;
+                    self.desktop_gate.stable_evidence_ns = 0;
+                    self.desktop_gate.break_training();
                     self.last_primary_present_ns = None;
                     self.recent_content_intervals.clear();
-                }
-                if valid_time
-                    && matches!(observation.capabilities.policy, VrrPolicy::On)
-                    && observation.capabilities.relevant()
-                    && let Some(refresh_ns) = self.shortest_interval_ns()
-                {
-                    match self
-                        .desktop_gate
-                        .observe_primary(now, vrr_active, refresh_ns)
-                    {
-                        Some(false) => self.counters.vrr_idle_fixed_fallback_entries += 1,
-                        Some(true) => self.counters.vrr_idle_fixed_fallback_exits += 1,
-                        None => {}
-                    }
                 }
                 if valid_time {
                     if let Some(previous) = self.last_primary_present_ns {
@@ -861,6 +1355,10 @@ impl VrrCadenceRecorder {
         }
         if evidence.floor == VrrFloorEvidence::LongGap {
             self.counters.vrr_long_gap_events = self.counters.vrr_long_gap_events.saturating_add(1);
+        }
+        if evidence.floor == VrrFloorEvidence::AboveCeiling {
+            self.counters.vrr_above_ceiling_events =
+                self.counters.vrr_above_ceiling_events.saturating_add(1);
         }
         if evidence.floor.below_floor() {
             self.counters.vrr_range_floor_events =
@@ -996,6 +1494,49 @@ impl VrrCadenceRecorder {
                     "closed"
                 },
             ),
+            NativePerfField::bool("desktop_cadence_context", self.desktop_context),
+            NativePerfField::bool(
+                "vrr_predictive_governor",
+                self.desktop_gate.predictive_enabled,
+            ),
+            NativePerfField::u64(
+                "vrr_predicted_interval_ns",
+                self.desktop_gate.predicted_interval_ns.unwrap_or(0),
+            ),
+            NativePerfField::str(
+                "vrr_gate_last_close_reason",
+                self.desktop_gate
+                    .last_close_reason
+                    .map_or("none", GateCloseReason::as_str),
+            ),
+            NativePerfField::u64(
+                "vrr_predictive_fallback_entries",
+                counters.vrr_predictive_fallback_entries,
+            ),
+            NativePerfField::u64(
+                "vrr_gate_confidence_score",
+                u64::from(self.desktop_gate.confidence),
+            ),
+            NativePerfField::u64("vrr_gate_median_ns", self.desktop_gate.estimate.median_ns),
+            NativePerfField::u64("vrr_gate_mad_ns", self.desktop_gate.estimate.mad_ns),
+            NativePerfField::u64("vrr_gate_fast_ewma_ns", self.desktop_gate.estimate.fast_ns),
+            NativePerfField::u64("vrr_gate_slow_ewma_ns", self.desktop_gate.estimate.slow_ns),
+            NativePerfField::u64(
+                "vrr_gate_stable_evidence_ns",
+                self.desktop_gate.stable_evidence_ns,
+            ),
+            NativePerfField::u64(
+                "vrr_gate_qualified_samples",
+                self.desktop_gate.quality_bits.count_ones() as u64,
+            ),
+            NativePerfField::u64(
+                "vrr_gate_quality_window",
+                self.desktop_gate.quality_count as u64,
+            ),
+            NativePerfField::u64(
+                "vrr_gate_rate_transitions",
+                u64::from(self.desktop_gate.transition_count),
+            ),
             NativePerfField::bool("primary_pending", observation.primary_pending),
             NativePerfField::bool("cursor_pending", observation.cursor_pending),
             // Compatibility field: there is no compositor pulse service.
@@ -1015,6 +1556,10 @@ impl VrrCadenceRecorder {
                 self.primary_gap_below_floor,
             ),
             NativePerfField::str("vrr_floor_evidence", evidence.floor.as_str()),
+            NativePerfField::u64(
+                "vrr_above_ceiling_events",
+                counters.vrr_above_ceiling_events,
+            ),
             NativePerfField::bool("primary_long_gap", self.primary_long_gap),
             NativePerfField::u64(
                 "primary_below_floor_streak",
@@ -1149,9 +1694,26 @@ mod tests {
             confirmed_mode,
             capabilities: VRR_CAPABLE,
             output_generation: 1,
+            transaction_created_ns: Some(presented_at_ns),
             primary_pending: false,
             cursor_pending: false,
         }
+    }
+
+    #[test]
+    fn vrr_overlap_wake_is_one_shot_and_predecessor_scoped() {
+        let mut r=VrrCadenceRecorder::new(VrrRange::discover(165_000,None,Some(48)));
+        r.arm_overlap_wake(1,100,10);
+        assert_eq!(r.overlap_wake_ns(1,10),Some(100));
+        assert_eq!(r.overlap_wake_ns(2,10),None);
+        r.begin_overlap_cycle(50);
+        r.arm_overlap_wake(1,100,50);
+        assert_eq!(r.overlap_wake_ns(1,50),Some(100));
+        r.begin_overlap_cycle(100);
+        r.arm_overlap_wake(1,120,100);
+        assert_eq!(r.overlap_wake_ns(1,100),None);
+        r.arm_overlap_wake(2,150,100);
+        assert_eq!(r.overlap_wake_ns(2,100),Some(150));
     }
 
     #[test]
@@ -1356,6 +1918,47 @@ mod tests {
                 u64::from(expected == VrrFloorEvidence::BelowFloorMultipleSequencesInRange)
             );
         }
+    }
+
+    #[test]
+    fn vrr_range_crossings_distinguish_ceiling_floor_and_lfc_evidence() {
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, Some(48)));
+        let mut observation = VrrPresentObservation {
+            raw_sequence: 100,
+            ..present(
+                VrrPresentKind::Primary,
+                1_000_000_000,
+                OutputPresentationMode::AdaptiveSync,
+            )
+        };
+        recorder.observe_present(observation);
+        for (interval, delta, expected) in [
+            (6_060_606, 1, VrrFloorEvidence::AtOrAboveFloor),
+            (5_000_000, 1, VrrFloorEvidence::AboveCeiling),
+            (6_010_606, 1, VrrFloorEvidence::AtOrAboveFloor),
+            (16_666_667, 1, VrrFloorEvidence::AtOrAboveFloor),
+            (20_833_333, 1, VrrFloorEvidence::AtOrAboveFloor),
+            (
+                22_222_222,
+                2,
+                VrrFloorEvidence::BelowFloorMultipleSequencesInRange,
+            ),
+            (
+                33_333_333,
+                2,
+                VrrFloorEvidence::BelowFloorMultipleSequencesInRange,
+            ),
+            (16_666_667, 1, VrrFloorEvidence::AtOrAboveFloor),
+        ] {
+            observation.presented_at_ns += interval;
+            observation.raw_sequence += delta;
+            recorder.observe_present(observation);
+            assert_eq!(recorder.last_pageflip_evidence.floor, expected);
+        }
+        assert_eq!(recorder.counters().vrr_above_ceiling_events, 1);
+        assert_eq!(recorder.counters().vrr_range_floor_events, 2);
+        assert_eq!(recorder.counters().vrr_floor_multi_sequence_events, 2);
+        assert_eq!(recorder.primary_below_floor_streak, 0);
     }
 
     #[test]
@@ -1722,6 +2325,474 @@ mod tests {
     }
 
     #[test]
+    fn closed_gate_requires_contiguous_confirmed_fixed_intervals() {
+        let mut gate = DesktopCadenceGate::default();
+        let steady = [16_666_667; 20];
+        let (now, flips) = feed(&mut gate, 1_000_000_000, &steady, true);
+        assert!(flips.is_empty());
+        assert!(!gate.open());
+        assert_eq!(gate.intervals.len, 0);
+        let (now, flips) = feed(&mut gate, now, &steady[..10], false);
+        assert!(flips.is_empty());
+        let (now, flips) = feed(&mut gate, now, &steady[..1], true);
+        assert!(flips.is_empty());
+        assert_eq!(gate.intervals.len, 0);
+        let (now, flips) = feed(&mut gate, now, &steady[..16], false);
+        assert!(
+            flips.is_empty(),
+            "first fixed completion is an anchor, not an interval"
+        );
+        let (_, flips) = feed(&mut gate, now, &steady[..1], false);
+        assert_eq!(flips, [true]);
+    }
+
+    #[test]
+    fn desktop_backoff_survives_late_vrr_and_invalid_observations() {
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, Some(48)));
+        let mut now = 1_000_000_000;
+        let mut observation = present(VrrPresentKind::Primary, now, OutputPresentationMode::Vsync);
+        observation.capabilities.policy = VrrPolicy::On;
+        for _ in 0..20 {
+            now += 16_666_667;
+            observation.presented_at_ns = now;
+            recorder.observe_present(observation);
+        }
+        assert!(!recorder.desktop_cadence_unstable());
+        recorder
+            .desktop_gate
+            .close(now, GateCloseReason::RepeatedSwing);
+        let cooldown = recorder.desktop_gate.reopen_not_before_ns;
+        observation.confirmed_mode = OutputPresentationMode::AdaptiveSync;
+        for _ in 0..20 {
+            now += 16_666_667;
+            observation.presented_at_ns = now;
+            recorder.observe_present(observation);
+        }
+        assert!(recorder.desktop_cadence_unstable());
+        assert_eq!(recorder.desktop_gate.intervals.len, 0);
+        observation.physical_qualified = false;
+        now += 16_666_667;
+        observation.presented_at_ns = now;
+        recorder.observe_present(observation);
+        assert_eq!(recorder.desktop_gate.reopen_not_before_ns, cooldown);
+        assert_eq!(
+            recorder.desktop_gate.backoff_ns,
+            2 * GATE_INITIAL_BACKOFF_NS
+        );
+    }
+
+    #[test]
+    fn desktop_context_rejects_pending_game_transactions_and_unknown_identity() {
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, Some(48)));
+        let mut now = 1_000_000_000;
+        recorder.set_desktop_context(false, now);
+        let old_created = now;
+        now += 100_000_000;
+        recorder.set_desktop_context(true, now);
+        let mut observation = present(VrrPresentKind::Primary, now, OutputPresentationMode::Vsync);
+        observation.capabilities.policy = VrrPolicy::On;
+        for created in [Some(old_created), None] {
+            observation.transaction_created_ns = created;
+            for _ in 0..20 {
+                now += 16_666_667;
+                observation.presented_at_ns = now;
+                recorder.observe_present(observation);
+            }
+            assert!(recorder.desktop_cadence_unstable());
+            assert_eq!(recorder.desktop_gate.intervals.len, 0);
+        }
+        // New, but async: not a fixed-refresh qualification sample.
+        observation.confirmed_mode = OutputPresentationMode::Async;
+        for _ in 0..20 {
+            now += 16_666_667;
+            observation.presented_at_ns = now;
+            observation.transaction_created_ns = Some(now - 1);
+            recorder.observe_present(observation);
+        }
+        assert!(recorder.desktop_cadence_unstable());
+        observation.confirmed_mode = OutputPresentationMode::Vsync;
+        for _ in 0..20 {
+            now += 16_666_667;
+            observation.presented_at_ns = now;
+            observation.transaction_created_ns = Some(now - 1);
+            recorder.observe_present(observation);
+        }
+        assert!(!recorder.desktop_cadence_unstable());
+    }
+
+    #[test]
+    fn vrr_cursor_physical_intervals_train_without_merging_primary_gaps() {
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, Some(48)));
+        let mut now = 1_000_000_000;
+        let mut observation = present(VrrPresentKind::Primary, now, OutputPresentationMode::Vsync);
+        observation.capabilities.policy = VrrPolicy::On;
+        for _ in 0..20 {
+            now += 16_000_000;
+            observation.presented_at_ns = now;
+            recorder.observe_present(observation);
+        }
+        assert!(!recorder.desktop_cadence_unstable());
+        observation.confirmed_mode = OutputPresentationMode::AdaptiveSync;
+        for i in 0..40 {
+            now += 8_000_000;
+            observation.presented_at_ns = now;
+            observation.transaction_created_ns = Some(now - 1);
+            observation.kind = if i % 2 == 0 {
+                VrrPresentKind::Primary
+            } else {
+                VrrPresentKind::CursorOnly
+            };
+            recorder.observe_present(observation);
+        }
+        assert!(!recorder.desktop_cadence_unstable());
+        assert_eq!(recorder.desktop_gate.intervals.last(), Some(8_000_000));
+        assert_eq!(recorder.recent_content_intervals.last(), Some(16_000_000));
+        for i in 0..20 {
+            now += if i % 2 == 0 { 8_000_000 } else { 19_000_000 };
+            observation.presented_at_ns = now;
+            observation.transaction_created_ns = Some(now - 1);
+            observation.kind = if i % 2 == 0 {
+                VrrPresentKind::Primary
+            } else {
+                VrrPresentKind::CursorOnly
+            };
+            recorder.observe_present(observation);
+            if recorder.desktop_cadence_unstable() {
+                break;
+            }
+        }
+        assert!(recorder.desktop_cadence_unstable());
+        assert_eq!(recorder.counters().vrr_predictive_fallback_entries, 1);
+    }
+
+    #[test]
+    fn forecast_requires_the_predicted_swing_to_exceed_threshold() {
+        let mut ring = IntervalRing::default();
+        for v in [10_000_000, 12_100_000, 10_000_000, 14_000_000, 11_600_000] {
+            ring.push(v);
+        }
+        assert_eq!(predict_repeated_swing(&ring), None);
+    }
+
+    #[test]
+    fn periodic_prediction_detects_three_phase_pattern_but_not_ramp() {
+        let ms = 1_000_000;
+        assert_eq!(
+            predict_periodic_swing(&[8 * ms, 19 * ms, 12 * ms, 8 * ms, 19 * ms, 12 * ms, 8 * ms]),
+            Some((19 * ms, 85))
+        );
+        assert_eq!(
+            predict_periodic_swing(&[8 * ms, 10 * ms, 12 * ms, 14 * ms, 16 * ms, 18 * ms, 20 * ms]),
+            None
+        );
+    }
+
+    #[test]
+    fn repeated_plateaus_trigger_fallback_without_treating_one_step_as_instability() {
+        let mut gate = DesktopCadenceGate {
+            predictive_enabled: true,
+            ..Default::default()
+        };
+        let (now, _) = feed(&mut gate, 1_000_000_000, &[16_000_000; 20], false);
+        let (mut now, _) = feed(&mut gate, now, &[16_000_000; 20], true);
+        let mut closed = false;
+        for i in 0..240 {
+            now += if (i / 8) % 2 == 0 {
+                9_000_000
+            } else {
+                19_000_000
+            };
+            if gate.observe_qualified(now, true, REFRESH_165, Some(20_833_333)) == Some(false) {
+                closed = true;
+                break;
+            }
+        }
+        assert!(closed);
+        assert_eq!(
+            gate.last_close_reason,
+            Some(GateCloseReason::RecurrentRateChanges)
+        );
+        assert_eq!(gate.transition_count, 3);
+    }
+
+    #[test]
+    fn sparse_in_range_swings_close_without_predicting_across_lfc_gaps() {
+        let mut gate = DesktopCadenceGate {
+            predictive_enabled: true,
+            ..Default::default()
+        };
+        let (now, _) = feed(&mut gate, 1_000_000_000, &[16_000_000; 20], false);
+        let (mut now, _) = feed(&mut gate, now, &[16_000_000; 20], true);
+        for i in 0..240 {
+            now += [8_000_000, 19_000_000, 8_000_000, 25_000_000][i % 4];
+            if gate.observe_qualified(now, true, REFRESH_165, Some(20_833_333)) == Some(false) {
+                break;
+            }
+        }
+        assert!(!gate.open());
+        assert_eq!(
+            gate.last_close_reason,
+            Some(GateCloseReason::SparsePhysicalSwings)
+        );
+        assert_eq!(gate.predicted_interval_ns, None);
+    }
+
+    #[test]
+    fn sparse_stable_samples_and_lfc_only_do_not_prove_flicker() {
+        let mut gate = DesktopCadenceGate {
+            predictive_enabled: true,
+            ..Default::default()
+        };
+        let (now, _) = feed(&mut gate, 1_000_000_000, &[16_000_000; 20], false);
+        let (mut now, _) = feed(&mut gate, now, &[16_000_000; 20], true);
+        for i in 0..80 {
+            now += if i % 2 == 0 { 16_000_000 } else { 33_000_000 };
+            assert_eq!(
+                gate.observe_qualified(now, true, REFRESH_165, Some(20_833_333)),
+                None
+            );
+        }
+        assert!(gate.open());
+        assert_eq!(gate.intervals.len, 8);
+        assert_eq!(gate.quality_bits.count_ones(), 8);
+        assert_eq!(gate.stable_evidence_ns, 0);
+        for _ in 0..16 {
+            now += 33_000_000;
+            assert_eq!(
+                gate.observe_qualified(now, true, REFRESH_165, Some(20_833_333)),
+                None
+            );
+        }
+        assert_eq!(gate.intervals.len, 0);
+        assert_eq!(gate.estimate.fast_ns, 0);
+        assert!(gate.open());
+    }
+
+    #[test]
+    fn isolated_sparse_rate_step_does_not_close_vrr() {
+        let mut gate = DesktopCadenceGate {
+            predictive_enabled: true,
+            ..Default::default()
+        };
+        let (now, _) = feed(&mut gate, 1_000_000_000, &[12_000_000; 20], false);
+        let (mut now, _) = feed(&mut gate, now, &[9_000_000; 20], true);
+        // Warm sparse history with 9 ms observations. Then make a single
+        // change to 19 ms, keeping the same ambiguous LFC-gap cadence.
+        for interval in [9_000_000, 19_000_000] {
+            for i in 0..32 {
+                now += if i % 4 == 3 { 33_000_000 } else { interval };
+                assert_eq!(
+                    gate.observe_qualified(now, true, REFRESH_165, Some(20_833_333)),
+                    None
+                );
+            }
+        }
+        assert!(gate.open());
+    }
+
+    #[test]
+    fn separate_rate_changes_expire_transition_risk() {
+        let mut gate = DesktopCadenceGate {
+            predictive_enabled: true,
+            ..Default::default()
+        };
+        let (now, _) = feed(&mut gate, 1_000_000_000, &[16_000_000; 20], false);
+        let (mut now, _) = feed(&mut gate, now, &[16_000_000; 20], true);
+        for value in [9_000_000, 19_000_000, 9_000_000] {
+            for _ in 0..180 {
+                now += value;
+                assert_eq!(
+                    gate.observe_qualified(now, true, REFRESH_165, Some(20_833_333)),
+                    None
+                );
+            }
+        }
+        assert!(gate.open());
+    }
+
+    #[test]
+    fn fixed_grid_step_with_jitter_still_requires_requalification() {
+        let mut gate = DesktopCadenceGate::default();
+        let mut now = 1_000_000_000;
+        gate.observe_qualified(now, false, REFRESH_165, None);
+        for i in 0..16 {
+            now += (if i < 8 {
+                2 * REFRESH_165
+            } else {
+                3 * REFRESH_165
+            }) + if i == 3 { 2_000_000 } else { 0 };
+            assert_eq!(gate.observe_qualified(now, false, REFRESH_165, None), None);
+        }
+        assert!(!gate.open());
+        let (_, flips) = feed(&mut gate, now, &[3 * REFRESH_165; 8], false);
+        assert_eq!(flips, [true]);
+    }
+
+    #[test]
+    fn adaptive_rate_step_is_not_periodic_instability() {
+        let mut gate = DesktopCadenceGate {
+            predictive_enabled: true,
+            ..Default::default()
+        };
+        let (now, _) = feed(&mut gate, 1_000_000_000, &[16_000_000; 20], false);
+        let (now, _) = feed(&mut gate, now, &[16_000_000; 20], true);
+        let (_, flips) = feed(&mut gate, now, &[9_000_000; 20], true);
+        assert!(flips.is_empty());
+        assert!(gate.open());
+        assert_eq!(gate.estimate.median_ns, 9_000_000);
+    }
+
+    #[test]
+    fn fixed_rate_step_requires_a_new_stable_window() {
+        let mut gate = DesktopCadenceGate::default();
+        let (now, _) = feed(&mut gate, 1_000_000_000, &[0], false);
+        let (now, _) = feed(&mut gate, now, &[2 * REFRESH_165; 8], false);
+        let (now, flips) = feed(&mut gate, now, &[3 * REFRESH_165; 8], false);
+        assert!(flips.is_empty());
+        assert!(!gate.open());
+        let (_, flips) = feed(&mut gate, now, &[3 * REFRESH_165; 8], false);
+        assert_eq!(flips, [true]);
+    }
+
+    #[test]
+    fn idle_does_not_repay_backoff_but_stable_evidence_does() {
+        let mut gate = DesktopCadenceGate::default();
+        let (now, _) = feed(&mut gate, 1_000_000_000, &[16_666_667; 20], false);
+        let (now, _) = feed(&mut gate, now, &[16_666_667; 20], true);
+        gate.backoff_ns = 16_000_000_000;
+        let now = now + 31_000_000_000;
+        gate.observe_primary(now, true, REFRESH_165);
+        assert_eq!(gate.backoff_ns, 16_000_000_000);
+        let (now, _) = feed(&mut gate, now, &[16_666_667; 2000], true);
+        assert_eq!(gate.backoff_ns, GATE_INITIAL_BACKOFF_NS);
+        assert!(gate.stable_evidence_ns >= GATE_BACKOFF_RESET_NS);
+        gate.close(now, GateCloseReason::RepeatedSwing);
+        assert_eq!(gate.reopen_not_before_ns - now, GATE_INITIAL_BACKOFF_NS);
+    }
+
+    #[test]
+    fn below_floor_gaps_do_not_train_physical_oscillation_estimator() {
+        let mut gate = DesktopCadenceGate::default();
+        let (mut now, _) = feed(&mut gate, 1_000_000_000, &[33_333_333; 20], false);
+        assert!(gate.open());
+        for i in 0..60 {
+            now += if i % 2 == 0 { 33_333_333 } else { 50_000_000 };
+            assert_eq!(
+                gate.observe_qualified(now, true, REFRESH_165, Some(20_833_333)),
+                None
+            );
+        }
+        assert!(gate.open());
+        assert_eq!(gate.intervals.len, 0);
+        assert_eq!(gate.stable_evidence_ns, 0);
+    }
+
+    #[test]
+    fn predictive_gate_forecasts_repeated_swing_before_reactive_threshold() {
+        let ms = 1_000_000;
+        let steady = [16_666_667; 20];
+        let mut predictive = DesktopCadenceGate {
+            predictive_enabled: true,
+            ..Default::default()
+        };
+        let mut reactive = DesktopCadenceGate {
+            predictive_enabled: false,
+            ..Default::default()
+        };
+        let (start, _) = feed(&mut predictive, 1_000_000_000, &steady, false);
+        feed(&mut reactive, 1_000_000_000, &steady, false);
+        let (now, _) = feed(&mut predictive, start, &steady, true);
+        feed(&mut reactive, start, &steady, true);
+        let swing = [16 * ms, 27 * ms, 17 * ms, 25 * ms, 16 * ms];
+        let (now, flips) = feed(&mut predictive, now, &swing[..4], true);
+        assert!(flips.is_empty());
+        assert_eq!(predictive.predicted_interval_ns, None);
+        let (_, flips) = feed(&mut predictive, now, &swing[4..], true);
+        assert_eq!(flips, [false]);
+        assert_eq!(predictive.predicted_interval_ns, Some(26 * ms));
+        assert_eq!(
+            predictive.last_close_reason,
+            Some(GateCloseReason::RepeatedSwing)
+        );
+        let (_, flips) = feed(
+            &mut reactive,
+            start + steady.iter().sum::<u64>(),
+            &swing,
+            true,
+        );
+        assert!(flips.is_empty());
+        assert!(reactive.open());
+    }
+
+    #[test]
+    fn prediction_rejects_spikes_rate_steps_drift_and_idle_gaps() {
+        let ms = 1_000_000;
+        for samples in [
+            [16, 16, 33, 16, 16],
+            [16, 16, 33, 33, 33],
+            [10, 14, 18, 22, 26],
+            [10, 30, 13, 20, 10],
+            [16, 12, 21, 33, 33],
+        ] {
+            let mut ring = IntervalRing::default();
+            for sample in samples {
+                ring.push(sample * ms);
+            }
+            assert_eq!(predict_repeated_swing(&ring), None, "{samples:?}");
+        }
+        let mut gate = DesktopCadenceGate {
+            open: true,
+            predictive_enabled: true,
+            ..Default::default()
+        };
+        let (now, _) = feed(
+            &mut gate,
+            1_000_000_000,
+            &[16 * ms, 10 * ms, 27 * ms, 11 * ms],
+            true,
+        );
+        let (_, flips) = feed(&mut gate, now, &[500 * ms, 27 * ms, 11 * ms], true);
+        assert!(flips.is_empty());
+        assert!(gate.open());
+        assert_eq!(gate.predicted_interval_ns, None);
+    }
+
+    #[test]
+    fn desktop_prediction_does_not_learn_from_owner_or_previous_generation() {
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, Some(48)));
+        let mut now = 1_000_000_000;
+        let sample = |now, generation, uncertainty| {
+            let mut o = present(VrrPresentKind::Primary, now, OutputPresentationMode::Vsync);
+            o.capabilities.policy = VrrPolicy::On;
+            o.output_generation = generation;
+            o.timestamp_uncertainty_ns = Some(uncertainty);
+            o
+        };
+        recorder.set_desktop_context(false, now);
+        for _ in 0..32 {
+            now += 16_666_667;
+            recorder.observe_present(sample(now, 1, 0));
+        }
+        assert!(recorder.desktop_cadence_unstable());
+        recorder.set_desktop_context(true, now);
+        for _ in 0..20 {
+            now += 16_666_667;
+            recorder.observe_present(sample(now, 1, 0));
+        }
+        assert!(!recorder.desktop_cadence_unstable());
+        now += 16_666_667;
+        recorder.observe_present(sample(now, 2, 0));
+        assert!(recorder.desktop_cadence_unstable());
+        for _ in 0..32 {
+            now += 16_666_667;
+            recorder.observe_present(sample(now, 2, 1_000_000));
+        }
+        assert!(recorder.desktop_cadence_unstable());
+        assert_eq!(recorder.desktop_gate.intervals.len, 0);
+        assert_eq!(recorder.counters().vrr_predictive_fallback_entries, 0);
+    }
+
+    #[test]
     fn desktop_gate_opens_for_stable_content_slower_than_the_panel() {
         let mut gate = DesktopCadenceGate::default();
         assert!(!gate.open());
@@ -1740,6 +2811,33 @@ mod tests {
         let (_, flips) = feed(&mut gate, 1_000_000_000, &video, false);
         assert_eq!(flips, [true]);
         assert!(gate.open());
+    }
+
+    #[test]
+    fn policy_change_discards_secondary_owner_prediction_and_hold() {
+        let mut recorder = VrrCadenceRecorder::new(VrrRange::discover(165_000, None, Some(48)));
+        let start = 1_000_000_000;
+        for seq in 1..=8 {
+            let now = start + seq * 16_666_667;
+            let hold = recorder.secondary_hold_mut();
+            hold.observe_scene_owner(now, seq, Some((1, seq)));
+            hold.note_admitted(seq);
+        }
+        let now = start + 8 * 16_666_667 + 1_000_000;
+        assert!(
+            recorder
+                .secondary_hold_mut()
+                .hold_until_ns(now, true, 9)
+                .is_some()
+        );
+        assert!(recorder.secondary_hold().held());
+        recorder.reset_for_output_or_policy(None);
+        assert!(!recorder.secondary_hold().held());
+        assert_eq!(recorder.secondary_hold().wake_deadline_ns(now), None);
+        assert_eq!(
+            recorder.secondary_hold().next_stable_owner_commit_ns(now),
+            None
+        );
     }
 
     #[test]
@@ -1938,6 +3036,7 @@ mod qualified_observation_tests {
                 crtc_property_available: true,
             },
             output_generation: 1,
+            transaction_created_ns: Some(now),
             primary_pending: false,
             cursor_pending: false,
         }

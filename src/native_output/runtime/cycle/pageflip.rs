@@ -2447,6 +2447,8 @@ impl NativeRuntime {
         {
             NativeSessionIo::observe(self, NativeIoOperation::PageflipDrain);
         }
+        let effective_vrr_policy = self.effective_head_vrr_policy();
+        let vrr_policy = &effective_vrr_policy;
         let perf = self.perf;
         let Self {
             server,
@@ -2512,7 +2514,6 @@ impl NativeRuntime {
             event_loop,
             dmabuf_gpu_release_registry,
             drm_reactor_token: _,
-            vrr_policy,
             effective_app_gpu_policy: _,
             queued_redraw_requested,
             known_toplevels: _,
@@ -3062,6 +3063,7 @@ impl NativeRuntime {
                     .flatten();
             let presentation_transaction_id =
                 atomic_transaction_id.or(compatibility_transaction_id);
+            let mut transaction_created_ns = None;
             if let Some(transaction_id) = presentation_transaction_id
                 && let Some(record) =
                     output_transactions.transaction_including_terminal(transaction_id)
@@ -3073,6 +3075,7 @@ impl NativeRuntime {
                     output_epoch.get(),
                     true,
                 ) {
+                    transaction_created_ns = Some(descriptor.created_at().get());
                     let presentation_mode = descriptor.presentation_mode();
                     perf.log("native.output_presentation_confirmed", || {
                         vec![
@@ -3102,6 +3105,18 @@ impl NativeRuntime {
                 matches!(completion, PageFlipCompletionResult::Completed { .. })
                     .then_some(super::super::vrr_cadence::VrrPresentKind::Primary)
             };
+            // Pageflip handling can precede the next scene planning cycle.
+            // Re-evaluate ownership before training. Non-capable outputs
+            // cannot train this governor; avoid expensive scene analysis there.
+            if vrr_present_kind.is_some()
+                && *vrr_policy == VrrPolicy::On
+                && kms_backend.atomic_connector_vrr_capable()
+                && kms_backend.atomic_crtc_vrr_property_available()
+            {
+                let (policy, root) = server.vrr_scene_policy(*vrr_policy, server.fullscreen_render_plan_metrics());
+                vrr_cadence.set_desktop_context(policy == VrrPolicy::On && root.is_none(), compositor_receive_ns);
+            }
+            let desktop_gate_before = vrr_cadence.desktop_cadence_unstable();
             let mut vrr_observation = vrr_present_kind.map(|kind| {
                 let pending_kind = atomic_commit_arbiter.pending_atomic_kind();
                 super::super::vrr_cadence::VrrPresentObservation {
@@ -3123,6 +3138,7 @@ impl NativeRuntime {
                         crtc_property_available: kms_backend.atomic_crtc_vrr_property_available(),
                     },
                     output_generation: output_epoch.get(),
+                    transaction_created_ns,
                     primary_pending: pending_kind.is_some_and(|kind| kind.is_primary()),
                     cursor_pending: pending_kind.is_some_and(|kind| !kind.is_primary()),
                 }
@@ -3916,6 +3932,9 @@ impl NativeRuntime {
                                     NativePerfField::u64("transaction_id", owner.transaction_id.get()),
                                     NativePerfField::u64("abandoned_render_wall_ns", render_times.map_or(0, |(start,end)| end.get().saturating_sub(start.get()))),
                                 ]);
+                                if matches!(owner.reservation, crate::native_output::presentation::transaction::FramePresentationReservation::DeferredVrr(intent) if intent.context().is_some()) {
+                                    vrr_cadence.note_overlap_discarded(presented_at.get());
+                                }
                                 abandon_overtaken_ready(explicit, owner, *output_epoch, scene_history,
                                     frame_pacing, frame_scheduler, server, output_transactions, presented_at)?;
                                 recover_or_arm_suspended_output_ownership(explicit,event_loop,output_render_fence_token)?;
@@ -4108,6 +4127,19 @@ impl NativeRuntime {
                                 physical_valid: variable_physical_violation.is_none(),
                                 prepared_with_overlap: variable.prepared_with_overlap(),
                             });
+                        }
+                        if variable.overlap_context().is_some() {
+                            if variable_physical_violation.is_some() {
+                                vrr_cadence.note_overlap_discarded(presented_at.get());
+                            } else {
+                                // Use actual successor presentation readiness relative to its
+                                // earliest physical opportunity, not render-return time.
+                                let late = match (frame.fence_signal,variable.timing()) {
+                                    (Some((at,FenceTimestampQuality::ExactSyncFile)),oblivion_one::native::presentation_timing::PresentationTiming::VrrWindow { earliest_present,.. }) => Some(at.get().saturating_sub(earliest_present.get())),
+                                    _ => None,
+                                };
+                                vrr_cadence.note_overlap_presented(late);
+                            }
                         }
                         // Variable presentation has no fixed target or commit deadline. Keep
                         // domain-neutral service evidence, and discard any stale fixed miss evidence.
@@ -4871,6 +4903,14 @@ impl NativeRuntime {
                     cursor_before_pageflip,
                     presented_planes.cursor,
                 );
+            }
+            // A cursor-only flip may close the governor with no new client
+            // content. Request one primary reevaluation on a real gate edge;
+            // the scheduler still owns admission and the KMS mode transition.
+            if desktop_gate_before != vrr_cadence.desktop_cadence_unstable()
+                && *vrr_policy == VrrPolicy::On
+            {
+                *queued_redraw_requested = true;
             }
             if let Some(observation) =
                 vrr_observation.filter(|observation| observation.capabilities.relevant())

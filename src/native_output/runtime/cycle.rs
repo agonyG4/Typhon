@@ -198,6 +198,7 @@ impl NativeRuntime {
         {
             return Ok(false);
         }
+        let effective_vrr_policy = self.effective_head_vrr_policy();
         let Some(cursor) = self.head.atomic_cursor.as_mut() else {
             return Ok(false);
         };
@@ -316,7 +317,7 @@ impl NativeRuntime {
             .confirmed_kms_presentation
             .vrr_request_confirmed_for(self.head.output_epoch.get())
             && self.head.kms_backend.atomic_vrr_capable()
-            && !matches!(self.vrr_policy, VrrPolicy::Off)
+            && !matches!(effective_vrr_policy, VrrPolicy::Off)
             && !matches!(&*self.head.scanout, NativeScanoutBackend::AtomicEglGbm(explicit)
                 if explicit.vrr_generation_rejected(self.head.output_epoch.get()))
             && !self.server.has_pending_interactive_visual_work()
@@ -472,7 +473,7 @@ impl NativeRuntime {
             || self.head.scheduled_presentation_target.is_some()
             || self.head.render_latch_target.is_some()
             || self.head.vrr_cadence.secondary_hold().held()
-            || self.vrr_policy == VrrPolicy::Off
+            || self.effective_head_vrr_policy() == VrrPolicy::Off
             || !self
                 .head
                 .confirmed_kms_presentation

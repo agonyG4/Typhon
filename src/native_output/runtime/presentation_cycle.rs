@@ -293,6 +293,8 @@ impl NativeRuntime {
         &mut self,
         cycle: &mut NativeCycleState,
     ) -> NativeResult<()> {
+        let effective_vrr_policy = self.effective_head_vrr_policy();
+        let vrr_policy = &effective_vrr_policy;
         let perf = self.perf;
         let Self {
             server,
@@ -373,7 +375,6 @@ impl NativeRuntime {
             event_loop,
             dmabuf_gpu_release_registry,
             drm_reactor_token: _,
-            vrr_policy,
             effective_app_gpu_policy: _,
             queued_redraw_requested,
             known_toplevels: _,
@@ -412,6 +413,7 @@ impl NativeRuntime {
         #[rustfmt::skip] let (render_generation, _scene_generation, scene_changed, pending_frame_work) = refreshed_published_state(server, *last_rendered_scene_generation);
         let effect_demand = server.effect_frame_demand_snapshot();
         let pacing_now_ns = monotonic_now_ns()?;
+        vrr_cadence.begin_overlap_cycle(pacing_now_ns);
         let slow_cycle_enabled = slow_cycle_trace.enabled();
         let cursor_planning_started_at_ns =
             slow_cycle_enabled.then(monotonic_now_ns).transpose()?;
@@ -597,7 +599,12 @@ impl NativeRuntime {
         );
         let workspace_animation_work =
             server.tick_workspace_overview() | server.workspace_presentation_active();
-        let (fullscreen_metrics, owner) = server.fullscreen_scheduler_observation();
+        let (fullscreen_metrics, scene_vrr_policy, owner) = server.vrr_scheduler_observation(*vrr_policy);
+        let vrr_policy = &scene_vrr_policy;
+        vrr_cadence.set_desktop_context(scene_vrr_policy == VrrPolicy::On && owner.is_none(), scheduler_now.get());
+        if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout {
+            explicit.set_desktop_vrr_cadence_unstable(vrr_cadence.desktop_cadence_unstable());
+        }
         vrr_cadence.secondary_hold_mut().observe_scene_owner(
             scheduler_now.get(),
             server.scene_render_generation(),
@@ -617,7 +624,7 @@ impl NativeRuntime {
                 if explicit.vrr_generation_rejected(output_epoch.get()))
             && vrr_policy
                 .cadence_blocker(
-                    fullscreen_metrics.cadence_owner_active,
+                    owner.is_some(),
                     vrr_cadence.desktop_cadence_unstable(),
                 )
                 .is_none();
@@ -700,7 +707,9 @@ impl NativeRuntime {
         // queued by a render that received demand while in flight is held
         // like any other: live, that demand was the overlay's next frame.
         let secondary_hold_eligible = super::secondary_hold::secondary_hold_enabled()
+            && adaptive_sync_candidate
             && !fullscreen_metrics.solitary_tree_active
+            && (fullscreen_metrics.cadence_owner_active || secondary_hold.stable_cadence())
             && confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
             && !cursor_work_pending
             && !server.has_pending_interactive_visual_work()
@@ -967,9 +976,12 @@ impl NativeRuntime {
         let vrr_overlap_intent = (|| {
             use oblivion_one::native::vrr_window::{
                 VrrOverlapAdmission, VrrOverlapCostInput, VrrOverlapIntent, VrrOverlapPredecessor,
-                qualify_overlap_cost,
+                qualify_overlap_cost, plan_adaptive_overlap_cost, adaptive_render_overlap_enabled,
             };
             let owner_interval = vrr_overlap_owner_interval?;
+            let owner_root = owner?.0;
+            let adaptive_overlap = adaptive_render_overlap_enabled();
+            if adaptive_overlap && !vrr_cadence.overlap_feedback().permits(scheduler_now.get()) { return None; }
             if desired_credit != 1
                 || !adaptive_sync_candidate
                 || async_candidate
@@ -1046,20 +1058,45 @@ impl NativeRuntime {
             let shortest_ns = output_refresh_rate.interval_ns();
             let upper_interval = vrr_cadence.overlap_upper_interval_ns(anchor.get(), shortest_ns);
             let admission_now = MonotonicTimestampNs::new(monotonic_now_ns().ok()?);
-            let cost = upper_interval.ok_or("unstable_physical_cadence").and_then(|upper|
-                qualify_overlap_cost(VrrOverlapCostInput {
-                    now_ns: admission_now.get(),
-                    anchor_ns: anchor.get(),
-                    shortest_interval_ns: shortest_ns,
-                    observed_upper_interval_ns: upper,
+            // Recheck owner receipt freshness at the actual admission instant.
+            if vrr_cadence.secondary_hold().fresh_new_owner_interval(admission_now.get()) != Some(owner_interval) {
+                return None;
+            }
+            let cost = upper_interval.ok_or("unstable_physical_cadence").and_then(|upper| {
+                let input = VrrOverlapCostInput {
+                    now_ns: admission_now.get(), anchor_ns: anchor.get(),
+                    shortest_interval_ns: shortest_ns, observed_upper_interval_ns: upper,
                     preferred_present_ns: preferred_present.get(),
                     render_p90_ns: prediction.p90_recent_render_ns,
-                }).map_err(|reason| match reason {
+                };
+                let result = if adaptive_overlap {
+                    plan_adaptive_overlap_cost(input,&prediction,render_journal.render_sample_count(),vrr_cadence.overlap_feedback().margin_ns())
+                        .and_then(|window| {
+                            if window.starts_at_ns > admission_now.get()
+                                && vrr_cadence.secondary_hold().fresh_new_owner_interval(window.starts_at_ns) == Some(owner_interval)
+                            {
+                                vrr_cadence.arm_overlap_wake(pending.frame.transaction_id.get(),window.starts_at_ns,admission_now.get());
+                            }
+                            window.admit(admission_now.get())
+                        })
+                        .map(|decision| {
+                            perf.log("native.vrr_render_ahead", || vec![
+                                NativePerfField::str("action","adaptive_cost"),
+                                NativePerfField::u64("preparation_ns",decision.preparation_ns),
+                                NativePerfField::u64("margin_ns",decision.margin_ns),
+                                NativePerfField::u64("pressure_cap_ns",decision.pressure_cap_ns),
+                                NativePerfField::u64("sustained_service_ns",prediction.sustained_total_cost_ns),
+                            ]);
+                            decision.cost
+                        })
+                } else { qualify_overlap_cost(input) };
+                result.map_err(|reason| match reason {
                     oblivion_one::native::vrr_window::VrrOverlapCostRejection::InvalidEvidence => "invalid_timing_evidence",
                     oblivion_one::native::vrr_window::VrrOverlapCostRejection::PreparationTooCheap => "preparation_too_cheap",
                     oblivion_one::native::vrr_window::VrrOverlapCostRejection::PredecessorAlreadyEligible => "predecessor_already_eligible",
                     oblivion_one::native::vrr_window::VrrOverlapCostRejection::TooEarly => "too_early",
-                }));
+                })
+            });
             match cost {
                 Ok(decision) => perf.log("native.vrr_render_ahead", || {
                     vec![
@@ -1095,7 +1132,7 @@ impl NativeRuntime {
                 token: pending.token,
                 opportunity: variable.opportunity().id(),
             };
-            VrrOverlapIntent::prepare(
+            let intent = VrrOverlapIntent::prepare(
                 predecessor,
                 admission_now,
                 refresh_interval,
@@ -1114,7 +1151,8 @@ impl NativeRuntime {
                     stable_owner_interval: Some(owner_interval),
                 },
             )
-            .ok()
+            .ok()?;
+            if adaptive_overlap { Some(intent.with_owner_context(owner_root)?.with_owner_generation(server.vrr_owner_generation())) } else { Some(intent) }
         })();
         if let Some(intent) = vrr_overlap_intent {
             perf.log("native.vrr_render_ahead", || {
@@ -1728,6 +1766,9 @@ impl NativeRuntime {
                             NativePerfField::u64("transaction_id", owner.transaction_id.get()),
                         ]
                     });
+                    if owner.reservation.variable().is_some_and(|v| v.overlap_context().is_some()) {
+                        vrr_cadence.note_overlap_discarded(now.get());
+                    }
                     super::cycle::abandon_overtaken_ready(
                         explicit,
                         owner,

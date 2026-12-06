@@ -791,6 +791,13 @@ impl NativeRuntime {
             cursor_animation_deadline_ns,
             wallpaper_deadline_ns,
             secondary_hold_deadline_ns,
+            vrr_overlap_deadline_ns: (self.session.permits_output()
+                && self.shutdown.is_running() && self.head.pending_output_configuration.is_none()
+                && self.head.frame_scheduler.visual_work_queued() && !self.head.scanout.render_worker_busy())
+                .then(|| self.head.scanout.explicit_output_swapchain()
+                    .and_then(|swap|swap.pending_identity())
+                    .and_then(|pending|self.head.vrr_cadence.overlap_wake_ns(pending.frame.transaction_id.get(),now_ns)))
+                .flatten(),
             resize_configure_lead_deadline_ns,
             idle_notification_deadline_ns,
             input_backlog: self.input_epoch.backlog_pending(),
@@ -836,6 +843,7 @@ impl NativeRuntime {
                     NativeDeadlineOwner::ScratchMaintenance => "deadline:scratch_maintenance",
                     NativeDeadlineOwner::CursorAnimation => "deadline:cursor_animation",
                     NativeDeadlineOwner::SecondaryHold => "deadline:secondary_hold",
+                    NativeDeadlineOwner::VrrOverlap => "deadline:vrr_overlap",
                     NativeDeadlineOwner::ResizeConfigureLead => "deadline:resize_configure_lead",
                     NativeDeadlineOwner::IdleNotification => "deadline:idle_notification",
                     NativeDeadlineOwner::HotCorner => "deadline:hot_corner",
