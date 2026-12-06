@@ -3816,6 +3816,30 @@ impl CompositorState {
             })
     }
 
+    /// The focused window went away with `removed_surface_ids`. A child
+    /// returns focus to the window it belongs to; anything else falls back to
+    /// the topmost window.
+    pub(in crate::compositor) fn focus_after_surfaces_removed(
+        &mut self,
+        removed_surface_ids: &[u32],
+    ) {
+        let parent_root = removed_surface_ids.iter().find_map(|surface_id| {
+            let window = self.window(self.window_id_for_surface(*surface_id)?)?;
+            let parent_root = self.window(window.relationships.parent?)?.root_surface_id;
+            (!removed_surface_ids.contains(&parent_root)
+                && self
+                    .renderable_surfaces
+                    .iter()
+                    .any(|surface| surface.surface_id == parent_root))
+            .then_some(parent_root)
+        });
+        if let Some(surface) = parent_root.and_then(|root| self.surface_resource_by_id(root)) {
+            self.focus_surface(surface);
+            return;
+        }
+        let _ = self.focus_topmost_renderable_toplevel();
+    }
+
     pub(in crate::compositor) fn focus_topmost_renderable_toplevel(&mut self) -> bool {
         let Some(window_id) = self.topmost_renderable_toplevel_window_id() else {
             self.xdg_activation_sync_pending = true;

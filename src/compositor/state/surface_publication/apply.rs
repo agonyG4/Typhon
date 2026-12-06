@@ -473,6 +473,7 @@ impl CompositorState {
             && surface_id == root_surface_id
             && matches!(self.surface_role(surface_id), SurfaceRole::XdgToplevel)
         {
+            self.center_child_toplevel_on_parent(surface_id);
             self.begin_window_open_animation_after_surface_tree_publication(surface_id);
         }
         true

@@ -155,7 +155,7 @@ impl CompositorState {
             }) {
                 self.clear_keyboard_focus();
             }
-            let _ = self.focus_topmost_renderable_toplevel();
+            self.focus_after_surfaces_removed(removed_surface_ids);
         }
         self.invalidate_surface_origin_cache();
     }
@@ -279,7 +279,7 @@ impl CompositorState {
             }) {
                 self.clear_keyboard_focus();
             }
-            let _ = self.focus_topmost_renderable_toplevel();
+            self.focus_after_surfaces_removed(&removed_surface_ids);
         }
 
         if self.renderable_surfaces.len() == previous_renderable_count {
