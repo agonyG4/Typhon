@@ -439,6 +439,38 @@ mod vrr_overlap {
     }
 
     #[test]
+    fn adaptive_intent_preserves_exact_owner_and_bounded_lifetime() {
+        let (mut clock, predecessor) = clock_and_predecessor();
+        let intent = prepare(predecessor, eligible())
+            .unwrap()
+            .with_owner_context(77)
+            .unwrap();
+        let intent = intent.with_owner_generation((10, 20));
+        let context = intent.context().unwrap();
+        assert!(context.generation_matches((10, 20)));
+        assert!(!context.generation_matches((12, 20)));
+        assert!(!context.generation_matches((10, 22)));
+        assert_eq!(context.owner_root, 77);
+        assert!(context.still_eligible(Some(77), context.expires_at));
+        assert!(!context.still_eligible(Some(78), context.expires_at));
+        assert!(!context.still_eligible(None, context.expires_at));
+        let late = MonotonicTimestampNs::new(context.expires_at.get() + 1);
+        assert!(!context.still_eligible(Some(77), late));
+        let actual = MonotonicTimestampNs::new(ANCHOR_NS + 7_000_000);
+        let rendered = MonotonicTimestampNs::new(ANCHOR_NS + 6_500_000);
+        settle(&mut clock, actual.get());
+        assert!(
+            intent
+                .bind_after_pageflip(predecessor, actual, rendered, actual, &clock)
+                .is_ok()
+        );
+        assert_eq!(
+            intent.bind_after_pageflip(predecessor, actual, rendered, late, &clock),
+            Err(VrrOverlapRejection::InvalidTiming)
+        );
+    }
+
+    #[test]
     fn overlap_late_render_remains_continuously_eligible_without_grid_rounding() {
         let (mut clock, predecessor) = clock_and_predecessor();
         let intent = prepare(predecessor, eligible()).unwrap();
@@ -600,6 +632,161 @@ mod overlap_cost {
         x.now_ns = A - 1;
         assert_eq!(
             qualify_overlap_cost(x),
+            Err(VrrOverlapCostRejection::InvalidEvidence)
+        );
+    }
+}
+
+mod adaptive_overlap_cost {
+    use super::*;
+    use oblivion_one::native::adaptive_buffering::{AdaptiveRenderJournal, RenderPrediction};
+    use oblivion_one::native::vrr_window::{
+        VrrOverlapCostInput, VrrOverlapCostRejection, VrrOverlapFeedback,
+        plan_adaptive_overlap_cost, qualify_adaptive_overlap_cost,
+    };
+
+    const P: u64 = REFRESH_165_HZ_NS;
+    fn sample_input(elapsed: u64) -> VrrOverlapCostInput {
+        VrrOverlapCostInput {
+            now_ns: ANCHOR_NS + elapsed,
+            anchor_ns: ANCHOR_NS,
+            shortest_interval_ns: P,
+            observed_upper_interval_ns: P + 50_000,
+            preferred_present_ns: ANCHOR_NS + P,
+            render_p90_ns: 700_000,
+        }
+    }
+    fn measured(cost: u64) -> RenderPrediction {
+        let mut journal = AdaptiveRenderJournal::default();
+        for i in 0..8 {
+            journal.record_render_sample(cost, MonotonicTimestampNs::new(ANCHOR_NS + i * P));
+        }
+        assert_eq!(journal.render_sample_count(), 8);
+        journal.prediction_at(
+            MonotonicTimestampNs::new(ANCHOR_NS + 7 * P),
+            Duration::from_nanos(P),
+        )
+    }
+
+    #[test]
+    fn adaptive_margin_widens_or_preserves_admission_window() {
+        let base = measured(700_000);
+        let input = sample_input(2_000_000);
+        let low = plan_adaptive_overlap_cost(input, &base, 8, 0).unwrap();
+        let high = plan_adaptive_overlap_cost(input, &base, 8, 200_000).unwrap();
+        assert!(high.starts_at_ns < low.starts_at_ns);
+        assert_eq!(high.ends_before_ns, low.ends_before_ns);
+        assert_eq!(
+            high.admit(input.now_ns),
+            Err(VrrOverlapCostRejection::TooEarly)
+        );
+        assert!(high.admit(high.starts_at_ns).is_ok());
+        assert_eq!(
+            high.admit(high.ends_before_ns),
+            Err(VrrOverlapCostRejection::PredecessorAlreadyEligible)
+        );
+        assert_eq!(
+            high.admit(high.starts_at_ns).unwrap().cost.remaining_ns,
+            high.decision.cost.max_lead_ns
+        );
+        let expensive = measured(3_000_000);
+        let low = plan_adaptive_overlap_cost(input, &expensive, 8, 0).unwrap();
+        let high = plan_adaptive_overlap_cost(input, &expensive, 8, 200_000).unwrap();
+        assert!(high.starts_at_ns <= low.starts_at_ns);
+    }
+
+    #[test]
+    fn feedback_widens_on_proven_lateness_and_backs_off_after_discards() {
+        let mut f = VrrOverlapFeedback::default();
+        f.presented(None);
+        assert_eq!(f.margin_ns(), 0);
+        f.presented(Some(400_000));
+        f.presented(Some(400_000));
+        f.presented(Some(400_000));
+        assert_eq!(f.margin_ns(), 200_000);
+        f.presented(Some(0));
+        assert_eq!(f.margin_ns(), 195_000);
+        f.discarded(100, P);
+        assert!(f.permits(100));
+        f.discarded(200, P);
+        assert!(!f.permits(200));
+        assert!(f.permits(200 + 4 * P));
+        assert_eq!(f.margin_ns(), 145_000);
+    }
+
+    #[test]
+    fn adaptive_lead_uses_shared_render_cost_not_kms_as_render_work() {
+        let base = measured(700_000);
+        let x = sample_input(P - 300_000);
+        let normal = qualify_adaptive_overlap_cost(x, &base, 8).unwrap();
+        let congested = RenderPrediction {
+            sustained_total_cost_ns: P,
+            kms_dispatch_budget_ns: 5_000_000,
+            ..base
+        };
+        let pressure = qualify_adaptive_overlap_cost(x, &congested, 8).unwrap();
+        assert_eq!(normal.preparation_ns, 700_000);
+        assert_eq!(pressure.preparation_ns, normal.preparation_ns);
+        assert!(pressure.pressure_cap_ns >= normal.pressure_cap_ns);
+        assert!(pressure.cost.max_lead_ns <= P / 3);
+        assert!(pressure.margin_ns <= 250_000);
+    }
+
+    #[test]
+    fn uncertainty_widens_lead_but_outliers_and_pressure_are_bounded() {
+        let base = measured(700_000);
+        let uncertain = RenderPrediction {
+            render_risk_ns: 30_000_000,
+            p95_wake_lateness_ns: 900_000,
+            sustained_total_cost_ns: 2 * P,
+            ..base
+        };
+        let x = sample_input(P - 200_000);
+        let normal = qualify_adaptive_overlap_cost(x, &base, 8).unwrap();
+        let high = qualify_adaptive_overlap_cost(x, &uncertain, 8).unwrap();
+        assert!(high.preparation_ns > normal.preparation_ns);
+        assert!(high.preparation_ns <= 1_050_000);
+        assert!(high.margin_ns >= normal.margin_ns);
+        assert!(high.cost.max_lead_ns <= P / 3);
+        assert_eq!(
+            qualify_adaptive_overlap_cost(sample_input(P - 3_000_000), &uncertain, 8),
+            Err(VrrOverlapCostRejection::TooEarly)
+        );
+    }
+
+    #[test]
+    fn cold_cheap_unqualified_or_already_eligible_predecessor_falls_back() {
+        let base = measured(700_000);
+        let x = sample_input(P - 200_000);
+        assert_eq!(
+            qualify_adaptive_overlap_cost(x, &base, 3),
+            Err(VrrOverlapCostRejection::InvalidEvidence)
+        );
+        assert_eq!(
+            qualify_adaptive_overlap_cost(
+                x,
+                &RenderPrediction {
+                    cold_wake_guard: true,
+                    ..base
+                },
+                8
+            ),
+            Err(VrrOverlapCostRejection::InvalidEvidence)
+        );
+        assert_eq!(
+            qualify_adaptive_overlap_cost(x, &measured(100_000), 8),
+            Err(VrrOverlapCostRejection::PreparationTooCheap)
+        );
+        assert_eq!(
+            qualify_adaptive_overlap_cost(sample_input(P), &base, 8),
+            Err(VrrOverlapCostRejection::PredecessorAlreadyEligible)
+        );
+        let bad = VrrOverlapCostInput {
+            observed_upper_interval_ns: 2 * P,
+            ..x
+        };
+        assert_eq!(
+            qualify_adaptive_overlap_cost(bad, &base, 8),
             Err(VrrOverlapCostRejection::InvalidEvidence)
         );
     }

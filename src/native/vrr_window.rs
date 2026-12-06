@@ -161,6 +161,190 @@ pub fn qualify_overlap_cost(
     })
 }
 
+/// Adaptive preparation uses the same measured render and service prediction
+/// as fixed-refresh buffering. KMS cost is a pressure signal, not work that
+/// can be hidden before the predecessor completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveVrrOverlapDecision {
+    pub cost: VrrOverlapCostDecision,
+    pub preparation_ns: u64,
+    pub margin_ns: u64,
+    pub pressure_cap_ns: u64,
+}
+
+pub fn adaptive_render_overlap_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        render_overlap_flag(std::env::var_os("OBLIVION_ONE_VRR_ADAPTIVE_RENDER_AHEAD").as_deref())
+    })
+}
+
+pub fn plan_adaptive_overlap_cost(
+    input: VrrOverlapCostInput,
+    prediction: &crate::native::adaptive_buffering::RenderPrediction,
+    render_samples: usize,
+    feedback_margin_ns: u64,
+) -> Result<AdaptiveVrrOverlapWindow, VrrOverlapCostRejection> {
+    use VrrOverlapCostRejection::*;
+    const MIN_USEFUL_RENDER_NS: u64 = 250_000;
+    let period = input.shortest_interval_ns;
+    if period == 0
+        || input.now_ns < input.anchor_ns
+        || input.observed_upper_interval_ns < period
+        || input.observed_upper_interval_ns > period.saturating_add(period / 10)
+        || prediction.cold_wake_guard
+        || render_samples < 4
+    {
+        return Err(InvalidEvidence);
+    }
+    let p90 = prediction.p90_recent_render_ns;
+    if p90 < MIN_USEFUL_RENDER_NS {
+        return Err(PreparationTooCheap);
+    }
+    // Bound the response to a single slow render. Do not mistake the
+    // independent/warm-parallel KMS path for speculative render service.
+    let uncertainty = prediction
+        .render_risk_ns
+        .saturating_sub(p90)
+        .min(p90 / 2)
+        .min(period / 8);
+    let preparation_ns = p90.saturating_add(uncertainty);
+    let pressure = prediction.sustained_total_cost_ns.min(period);
+    let low_cap = period / 6;
+    let high_cap = period / 3;
+    let pressure_cap_ns = low_cap.saturating_add(
+        ((u128::from(high_cap - low_cap) * u128::from(pressure)) / u128::from(period)) as u64,
+    );
+    // Wake lateness is uncertainty, not another predicted wake or a KMS
+    // lead. Physical interval variability is already included in upper.
+    let margin_ns = 50_000u64
+        .saturating_add(prediction.p95_wake_lateness_ns / 2)
+        .saturating_add(uncertainty / 4)
+        .saturating_add(feedback_margin_ns)
+        .min(250_000)
+        .min(period / 16);
+    let earliest = input.anchor_ns.checked_add(period).ok_or(InvalidEvidence)?;
+    let upper = input
+        .anchor_ns
+        .checked_add(input.observed_upper_interval_ns)
+        .ok_or(InvalidEvidence)?;
+    if input.preferred_present_ns > upper {
+        return Err(InvalidEvidence);
+    }
+    if input.now_ns >= earliest {
+        return Err(PredecessorAlreadyEligible);
+    }
+    let max_lead_ns = preparation_ns
+        .saturating_add(margin_ns)
+        .min(pressure_cap_ns);
+    let starts_at_ns = upper.saturating_sub(max_lead_ns).max(input.anchor_ns);
+    if starts_at_ns >= earliest {
+        return Err(TooEarly);
+    }
+    Ok(AdaptiveVrrOverlapWindow {
+        starts_at_ns,
+        ends_before_ns: earliest,
+        upper_ns: upper,
+        decision: AdaptiveVrrOverlapDecision {
+            cost: VrrOverlapCostDecision {
+                remaining_ns: upper - input.now_ns,
+                max_lead_ns,
+            },
+            preparation_ns,
+            margin_ns,
+            pressure_cap_ns,
+        },
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdaptiveVrrOverlapWindow {
+    pub starts_at_ns: u64,
+    pub ends_before_ns: u64,
+    pub decision: AdaptiveVrrOverlapDecision,
+    upper_ns: u64,
+}
+
+impl AdaptiveVrrOverlapWindow {
+    pub fn admit(self, now_ns: u64) -> Result<AdaptiveVrrOverlapDecision, VrrOverlapCostRejection> {
+        if now_ns >= self.ends_before_ns {
+            return Err(VrrOverlapCostRejection::PredecessorAlreadyEligible);
+        }
+        if now_ns < self.starts_at_ns {
+            return Err(VrrOverlapCostRejection::TooEarly);
+        }
+        let mut decision = self.decision;
+        decision.cost.remaining_ns = self.upper_ns - now_ns;
+        Ok(decision)
+    }
+}
+
+pub fn qualify_adaptive_overlap_cost(
+    input: VrrOverlapCostInput,
+    prediction: &crate::native::adaptive_buffering::RenderPrediction,
+    render_samples: usize,
+) -> Result<AdaptiveVrrOverlapDecision, VrrOverlapCostRejection> {
+    plan_adaptive_overlap_cost(input, prediction, render_samples, 0)?.admit(input.now_ns)
+}
+
+/// Feedback is bounded and independent per output. It controls speculation,
+/// never KMS credits or the shared render-cost estimator.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VrrOverlapFeedback {
+    margin_ns: u64,
+    discard_streak: u8,
+    cooldown_until_ns: u64,
+}
+impl VrrOverlapFeedback {
+    pub const fn margin_ns(self) -> u64 {
+        self.margin_ns
+    }
+    pub fn permits(self, now_ns: u64) -> bool {
+        now_ns >= self.cooldown_until_ns
+    }
+    pub fn discarded(&mut self, now_ns: u64, period_ns: u64) {
+        self.discard_streak = self.discard_streak.saturating_add(1).min(5);
+        self.margin_ns = self.margin_ns.saturating_sub(25_000);
+        if self.discard_streak >= 2 {
+            let periods = 1u64 << self.discard_streak;
+            self.cooldown_until_ns = now_ns.saturating_add(period_ns.saturating_mul(periods));
+        }
+    }
+    pub fn presented(&mut self, render_ready_lateness_ns: Option<u64>) {
+        self.discard_streak = self.discard_streak.saturating_sub(1);
+        // Only an exact fence proves lateness; no training on uncertain times.
+        if let Some(late) = render_ready_lateness_ns {
+            if late > 100_000 {
+                self.margin_ns = self
+                    .margin_ns
+                    .saturating_add(late.min(100_000))
+                    .min(200_000);
+            } else {
+                self.margin_ns = self.margin_ns.saturating_sub(5_000);
+            }
+        }
+    }
+}
+
+/// Exact owner plus a bounded age for an adaptive speculative frame.
+/// Never used to delay the ordinary reactive path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VrrOverlapContext {
+    pub owner_root: u32,
+    pub owner_generation: Option<(u64, u64)>,
+    pub expires_at: MonotonicTimestampNs,
+}
+
+impl VrrOverlapContext {
+    pub fn still_eligible(self, root: Option<u32>, now: MonotonicTimestampNs) -> bool {
+        root == Some(self.owner_root) && now <= self.expires_at
+    }
+    pub fn generation_matches(self, generation: (u64, u64)) -> bool {
+        self.owner_generation
+            .is_none_or(|expected| expected == generation)
+    }
+}
+
 /// The exact submitted primary whose completion authorizes a prepared VRR
 /// successor. Output lifetime, clock generation and commit identity are
 /// deliberately independent: matching a logical sequence alone is insufficient.
@@ -206,6 +390,7 @@ pub struct VrrOverlapIntent {
     admitted_at: MonotonicTimestampNs,
     shortest_interval: Duration,
     longest_interval: Option<Duration>,
+    context: Option<VrrOverlapContext>,
 }
 
 impl VrrOverlapIntent {
@@ -252,7 +437,32 @@ impl VrrOverlapIntent {
             admitted_at,
             shortest_interval,
             longest_interval,
+            context: None,
         })
+    }
+
+    /// Opt in to bounded-age, exact scene-owner qualification.
+    pub fn with_owner_context(mut self, owner_root: u32) -> Option<Self> {
+        let period = u64::try_from(self.shortest_interval.as_nanos()).ok()?;
+        let expires_at =
+            MonotonicTimestampNs::new(self.admitted_at.get().checked_add(period.checked_mul(2)?)?);
+        self.context = Some(VrrOverlapContext {
+            owner_root,
+            owner_generation: None,
+            expires_at,
+        });
+        Some(self)
+    }
+
+    pub fn with_owner_generation(mut self, generation: (u64, u64)) -> Self {
+        if let Some(context) = self.context.as_mut() {
+            context.owner_generation = Some(generation);
+        }
+        self
+    }
+
+    pub const fn context(self) -> Option<VrrOverlapContext> {
+        self.context
     }
 
     pub const fn predecessor(self) -> VrrOverlapPredecessor {
@@ -276,7 +486,11 @@ impl VrrOverlapIntent {
         if completed != self.predecessor {
             return Err(PredecessorMismatch);
         }
-        if rendered_at < self.admitted_at || now < rendered_at || now < actual_presented_at {
+        if self.context.is_some_and(|context| now > context.expires_at)
+            || rendered_at < self.admitted_at
+            || now < rendered_at
+            || now < actual_presented_at
+        {
             return Err(InvalidTiming);
         }
         let expected = crate::native::buffering::PresentationOpportunityId::new(

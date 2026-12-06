@@ -974,6 +974,8 @@ impl AdaptiveRenderJournal {
         self.upper_render_deviation_ns
     }
 
+    pub fn render_sample_count(&self) -> usize { self.render_samples_ns.len() }
+
     pub(crate) fn p90_recent_render_ns(&self) -> u64 {
         self.render_samples_ns.rank()
     }
