@@ -9,6 +9,7 @@ mod keys;
 mod protocol;
 mod screenshot;
 mod sunshine_input;
+mod typhon_control;
 mod viewer;
 
 use std::{
@@ -219,6 +220,8 @@ pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
         .map_err(|error| io::Error::other(format!("keyboard init: {error:?}")))?;
 
     let mut control = ControlServer::bind(&control_path)?;
+    // Settings and other Eclipse clients find the compositor through this.
+    let typhon_control = typhon_control::bind(environment.runtime(), &options.socket)?;
     let mut session = HeadlessSession {
         server,
         socket: options.socket.clone(),
@@ -227,6 +230,7 @@ pub fn run_headless(options: HeadlessOptions) -> AppResult<()> {
         screenshots: Screenshotter::default(),
         next_frame_ns: monotonic_ns(),
         environment,
+        typhon_control,
         gpu,
         sunshine_input: options
             .sunshine_input
@@ -321,6 +325,9 @@ struct HeadlessSession {
     screenshots: Screenshotter,
     next_frame_ns: u64,
     environment: AgentEnvironment,
+    /// Served on every loop turn, including the inner ones that agent
+    /// commands run while they wait for the desktop to settle.
+    typhon_control: ControlServer,
     gpu: Option<gpu::GpuSession>,
     sunshine_input: Option<sunshine_input::SunshineInput>,
     children: Vec<Child>,
@@ -413,9 +420,10 @@ impl HeadlessSession {
             timeout_ns = timeout_ns.min(deadline.saturating_sub(now));
         }
         let timeout_ms = timeout_ns.div_ceil(1_000_000).clamp(1, 1_000) as libc::c_int;
+        let mut fds = extra_fds.to_vec();
+        fds.extend(self.typhon_control.poll_fds());
         let ready = if let Some(input) = &mut self.sunshine_input {
             input.refresh(now);
-            let mut fds = extra_fds.to_vec();
             fds.extend(input.fds());
             poll_ready(
                 &self.server,
@@ -423,8 +431,12 @@ impl HeadlessSession {
                 timeout_ms.min(input.scan_timeout_ms(now)),
             )?
         } else {
-            poll_ready(&self.server, extra_fds, timeout_ms)?
+            poll_ready(&self.server, &fds, timeout_ms)?
         };
+        let size = self.size;
+        self.typhon_control.service(&ready, &mut |line| {
+            typhon_control::handle(line, size, REFRESH_HZ)
+        });
 
         self.server.tick()?;
         self.server.progress_surface_pacing(monotonic_ns())?;
