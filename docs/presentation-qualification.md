@@ -749,3 +749,14 @@ rising/falling plateaus with jitter, actual alternating plateaus,
 window expiry, invalid timestamps and a swing superimposed on a trend.
 No change to KMS credit or physical timing; flicker improvement requires
 hardware validation.
+
+
+### H5 — EDID declaration and collection validation
+
+Only complete CTA extensions within the base block's declared extension
+count may contribute FreeSync ranges. The complete data-block collection
+is checked before accepting a range, including malformed suffixes and
+contradictory AMD range blocks in the same extension. Valid base range
+limits remain a weaker fallback for incomplete/corrupt extensions.
+Extra extension-count override formats are not interpreted by this
+minimal parser. No new physical timing or LFC claim is introduced.

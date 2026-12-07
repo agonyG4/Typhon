@@ -54,8 +54,12 @@ pub(crate) fn parse_edid_vrr_range(edid: &[u8]) -> Option<EdidVrrRange> {
     if base[..8] != EDID_HEADER || !block_checksum_valid(base) {
         return None;
     }
+    // Only complete extensions advertised by the checksum-valid base
+    // block may supply a range. Trailing bytes/blocks are not authority.
+    // A truncated read can still use the valid base descriptor.
     edid.chunks_exact(EDID_BLOCK_LEN)
         .skip(1)
+        .take(usize::from(base[126]))
         .filter(|block| block[0] == CTA_EXTENSION_TAG && block_checksum_valid(block))
         .find_map(cta_freesync_range)
         .or_else(|| base_range_limits(base))
@@ -69,6 +73,7 @@ fn cta_freesync_range(block: &[u8]) -> Option<EdidVrrRange> {
         return None;
     }
     let mut offset = 4;
+    let mut range = None;
     while offset < data_end {
         let header = block[offset];
         let tag = header >> 5;
@@ -82,16 +87,22 @@ fn cta_freesync_range(block: &[u8]) -> Option<EdidVrrRange> {
                 | (u32::from(payload[2]) << 16);
             if oui == AMD_OUI {
                 // payload[3] = version, [4] = feature caps, [5]/[6] = range.
-                return EdidVrrRange::new(
+                let candidate = EdidVrrRange::new(
                     u32::from(payload[5]),
                     u32::from(payload[6]),
                     EdidVrrRangeSource::FreeSyncVsdb,
-                );
+                )?;
+                // Do not accept contradictory ranges in one extension or
+                // return before checking the rest of its collection.
+                if range.is_some_and(|previous| previous != candidate) {
+                    return None;
+                }
+                range = Some(candidate);
             }
         }
         offset += 1 + len;
     }
-    None
+    range
 }
 
 fn base_range_limits(base: &[u8]) -> Option<EdidVrrRange> {
@@ -217,6 +228,73 @@ mod tests {
                 Some(EdidVrrRangeSource::DisplayRangeLimits)
             );
         }
+    }
+
+    #[test]
+    fn undeclared_extensions_and_incomplete_blocks_cannot_supply_vrr_range() {
+        let mut edid = CRS24B.to_vec();
+        edid[126] = 0;
+        fix_checksum(&mut edid[..EDID_BLOCK_LEN]);
+        assert_eq!(
+            parse_edid_vrr_range(&edid).map(|r| r.source),
+            Some(EdidVrrRangeSource::DisplayRangeLimits)
+        );
+
+        // Only the first extension is declared. A valid-looking second
+        // extension cannot rescue a corrupt first extension.
+        edid[126] = 1;
+        fix_checksum(&mut edid[..EDID_BLOCK_LEN]);
+        edid[EDID_BLOCK_LEN + 10] ^= 0xff;
+        edid.extend_from_slice(&CRS24B[EDID_BLOCK_LEN..]);
+        assert_eq!(
+            parse_edid_vrr_range(&edid).map(|r| r.source),
+            Some(EdidVrrRangeSource::DisplayRangeLimits)
+        );
+        edid[126] = 2;
+        fix_checksum(&mut edid[..EDID_BLOCK_LEN]);
+        assert_eq!(
+            parse_edid_vrr_range(&edid).map(|r| r.source),
+            Some(EdidVrrRangeSource::FreeSyncVsdb)
+        );
+        edid.pop();
+        assert_eq!(
+            parse_edid_vrr_range(&edid).map(|r| r.source),
+            Some(EdidVrrRangeSource::DisplayRangeLimits)
+        );
+    }
+
+    #[test]
+    fn malformed_suffix_or_conflicting_vendor_blocks_reject_cta_range() {
+        let mut edid = CRS24B[..EDID_BLOCK_LEN].to_vec();
+        edid[126] = 1;
+        fix_checksum(&mut edid);
+        let mut cta = [0u8; EDID_BLOCK_LEN];
+        cta[0] = CTA_EXTENSION_TAG;
+        cta[1] = 3;
+        cta[2] = 13;
+        cta[4..12].copy_from_slice(&[0x67, 0x1a, 0, 0, 1, 0, 30, 144]);
+        cta[12] = 0x7f;
+        fix_checksum(&mut cta);
+        edid.extend_from_slice(&cta);
+        assert_eq!(
+            parse_edid_vrr_range(&edid).map(|r| r.source),
+            Some(EdidVrrRangeSource::DisplayRangeLimits)
+        );
+        cta[2] = 20;
+        cta[12..20].copy_from_slice(&[0x67, 0x1a, 0, 0, 1, 0, 40, 144]);
+        fix_checksum(&mut cta);
+        edid[EDID_BLOCK_LEN..].copy_from_slice(&cta);
+        assert_eq!(
+            parse_edid_vrr_range(&edid).map(|r| r.source),
+            Some(EdidVrrRangeSource::DisplayRangeLimits)
+        );
+        cta[18] = 30;
+        fix_checksum(&mut cta);
+        edid[EDID_BLOCK_LEN..].copy_from_slice(&cta);
+        assert_eq!(
+            parse_edid_vrr_range(&edid).map(|r| (r.min_hz, r.max_hz, r.source)),
+            Some((30, 144, EdidVrrRangeSource::FreeSyncVsdb))
+        );
     }
 
     #[test]
