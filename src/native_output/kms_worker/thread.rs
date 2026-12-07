@@ -839,6 +839,11 @@ impl ExecutingDirectCandidateGuard {
 
 impl Drop for ExecutingDirectCandidateGuard {
     fn drop(&mut self) {
+        // Successful transfer already cleared the executing state while
+        // publishing the in-flight identity under the same mutex.
+        if self.transferred {
+            return;
+        }
         let mut state = self
             .shared
             .state
@@ -851,7 +856,7 @@ impl Drop for ExecutingDirectCandidateGuard {
         if state.inflight.is_none() {
             state.phase = KmsWorkerPhase::Idle;
         }
-        if !self.transferred && state.executing_direct_content_key == self.candidate {
+        if state.executing_direct_content_key == self.candidate {
             state.executing_direct_content_key = None;
         }
     }
@@ -1649,7 +1654,13 @@ fn held_wake_at(
                 && model.adaptive_tail_guard_ns() == 0
                 && !model.is_congested_at(monotonic_now_ns())
                 && model.has_warm_dispatch_history();
-            adaptive_held_wake(job.presentation_timing, service_class, qualified, model.dispatch_budget_ns())
+            // Do not perform percentile selection for noneligible jobs.
+            let budget_ns = if qualified && service_class == KmsServiceClass::Primary {
+                model.dispatch_budget_ns()
+            } else {
+                0
+            };
+            adaptive_held_wake(job.presentation_timing, service_class, qualified, budget_ns)
         }
     }
 }

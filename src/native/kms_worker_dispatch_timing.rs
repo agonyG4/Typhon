@@ -162,9 +162,6 @@ impl KmsWorkerDispatchModel {
         self.pending_wake_lateness_ns = Some(lateness_ns);
     }
 
-    /// Scheduling only needs the dispatch budget, not the diagnostic
-    /// percentiles. In the warm path this performs two rank selections
-    /// instead of five, preserving the exact prediction.
     /// EBUSY is evidence of driver congestion, not ordinary dispatch cost.
     /// A short cooldown disables optional late latching without changing
     /// the fixed/variable presentation reservation.
@@ -182,6 +179,9 @@ impl KmsWorkerDispatchModel {
         self.dispatch_duration_ns.len() >= WARM_PAIRED_SAMPLES
     }
 
+    /// Scheduling only needs the dispatch budget, not the diagnostic
+    /// percentiles. In the warm path this performs two rank selections
+    /// instead of five, preserving the exact prediction.
     pub fn dispatch_budget_ns(&self) -> u64 {
         self.dispatch_budget_with_wake(None)
     }
