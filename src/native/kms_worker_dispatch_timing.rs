@@ -158,27 +158,36 @@ impl KmsWorkerDispatchModel {
         self.pending_wake_lateness_ns = Some(lateness_ns);
     }
 
-    pub fn budget(&self) -> KmsWorkerDispatchBudget {
-        let wake_lateness_ns = nearest_rank(&self.wake_lateness_ns, 95);
-        let pre_submit_ns = nearest_rank(&self.pre_submit_ns, 95);
-        let ioctl_duration_ns = nearest_rank(&self.ioctl_duration_ns, 95);
+    /// Scheduling only needs the dispatch budget, not the diagnostic
+    /// percentiles. In the warm path this performs two rank selections
+    /// instead of five, preserving the exact prediction.
+    pub fn dispatch_budget_ns(&self) -> u64 {
+        self.dispatch_budget_with_wake(None)
+    }
+
+    fn dispatch_budget_with_wake(&self, wake_lateness_ns: Option<u64>) -> u64 {
         let dispatch_p95_ns = nearest_rank(&self.dispatch_duration_ns, 95);
-        // Warm: the p95 of the paired wake+dispatch sum, not the sum of two
-        // independent p95s (their tails rarely coincide). Cold: keep the
-        // conservative sum until enough paired samples exist.
+        // Warm: use paired wake+dispatch tails rather than adding independent
+        // percentiles. Cold: retain the conservative sum.
         let dispatch_tail_ns = if self.wake_plus_dispatch_ns.len() >= WARM_PAIRED_SAMPLES {
             nearest_rank(&self.wake_plus_dispatch_ns, 95).max(dispatch_p95_ns)
         } else {
-            wake_lateness_ns.saturating_add(dispatch_p95_ns)
+            wake_lateness_ns
+                .unwrap_or_else(|| nearest_rank(&self.wake_lateness_ns, 95))
+                .saturating_add(dispatch_p95_ns)
         };
-        let dispatch_budget_ns = dispatch_tail_ns
+        dispatch_tail_ns
             .saturating_add(DISPATCH_GUARD_NS)
-            .saturating_add(self.adaptive_tail_guard_ns);
+            .saturating_add(self.adaptive_tail_guard_ns)
+    }
+
+    pub fn budget(&self) -> KmsWorkerDispatchBudget {
+        let wake_lateness_ns = nearest_rank(&self.wake_lateness_ns, 95);
         KmsWorkerDispatchBudget {
             wake_lateness_ns,
-            pre_submit_ns,
-            ioctl_duration_ns,
-            dispatch_budget_ns,
+            pre_submit_ns: nearest_rank(&self.pre_submit_ns, 95),
+            ioctl_duration_ns: nearest_rank(&self.ioctl_duration_ns, 95),
+            dispatch_budget_ns: self.dispatch_budget_with_wake(Some(wake_lateness_ns)),
         }
     }
 
@@ -380,6 +389,42 @@ mod tests {
                 _ => ((step * 73) % 127) as u64,
             };
             push_bounded(&mut samples, sample);
+        }
+    }
+
+    #[test]
+    fn scheduling_budget_matches_full_diagnostics_across_timing_transitions() {
+        for mut model in [
+            KmsWorkerDispatchModel::default(),
+            KmsWorkerDispatchModel::cursor(),
+        ] {
+            assert_eq!(
+                model.dispatch_budget_ns(),
+                model.budget().dispatch_budget_ns
+            );
+            for step in 0..(SAMPLE_CAPACITY as u64 * 4) {
+                let now = 10_000_000 + step * 6_060_606;
+                model.age_tail_guard(now);
+                if step % 3 != 0 {
+                    model.record_fixed_timed_wake((step * 7919) % 500_000);
+                }
+                model.record_worker_service(step * 13, step * 17, (step * 65537) % 700_000);
+                model.observe_submission_deadline(
+                    now,
+                    now + if step % 19 == 0 { 250_000 } else { 0 },
+                    true,
+                    true,
+                );
+                assert_eq!(
+                    model.dispatch_budget_ns(),
+                    model.budget().dispatch_budget_ns
+                );
+            }
+            model.reset_cursor_state();
+            assert_eq!(
+                model.dispatch_budget_ns(),
+                model.budget().dispatch_budget_ns
+            );
         }
     }
 

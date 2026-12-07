@@ -3,7 +3,7 @@
 use crate::native_output::presentation::kms_timing::KmsModeTimingKey;
 use crate::native_output::runtime::AtomicCommitKind;
 pub(crate) use oblivion_one::native::kms_worker_dispatch_timing::{
-    DISPATCH_GUARD_NS, KmsWorkerDispatchBudget, KmsWorkerDispatchModel,
+    DISPATCH_GUARD_NS, KmsWorkerDispatchModel,
     KmsWorkerDispatchTailObservation, dispatch_fairness,
 };
 

@@ -42,7 +42,7 @@ pub(crate) use thread::{
 #[cfg(test)]
 pub(crate) use timing::KmsWorkerDispatchModel;
 pub(crate) use timing::{
-    DISPATCH_GUARD_NS, KmsDispatchModels, KmsServiceClass, KmsWorkerDispatchBudget,
+    DISPATCH_GUARD_NS, KmsDispatchModels, KmsServiceClass,
     KmsWorkerDispatchTailObservation,
 };
 

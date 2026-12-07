@@ -1367,8 +1367,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         shared.metrics.timing.record_dispatch_tail(observation);
                         observation
                     });
-                    let dispatch_budget: super::KmsWorkerDispatchBudget = dispatch_model.budget();
-                    let dispatch_budget_ns = dispatch_budget.dispatch_budget_ns;
+                    let dispatch_budget_ns = dispatch_model.dispatch_budget_ns();
                     shared.metrics.timing.record_service_class_dispatch(
                         service_class,
                         job.output_epoch.get(),
