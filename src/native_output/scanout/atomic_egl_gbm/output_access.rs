@@ -8,6 +8,34 @@ impl AtomicEglGbmScanout {
             .ready_render_fence_is_signaled()
     }
 
+    /// Advertise the GPU completion deadline before handing ownership to the
+    /// KMS worker. Unsupported drivers fall back to ordinary explicit sync
+    /// without repeating the advisory ioctl every frame.
+    pub(crate) fn hint_ready_worker_fence(&mut self, now_ns: u64) {
+        use oblivion_one::native::sync_file::SyncFileDeadlineHint;
+        if !self.deadline_hints_enabled {
+            return;
+        }
+        let result = self
+            .swapchain()
+            .and_then(|swap| swap.hint_ready_worker_fence(now_ns));
+        match result {
+            Ok(Some(SyncFileDeadlineHint::Applied)) => {
+                self.counters.sync_file_deadline_hints_applied += 1;
+            }
+            Ok(None) => {}
+            Ok(Some(SyncFileDeadlineHint::Unsupported)) => {
+                self.counters.sync_file_deadline_hints_unsupported += 1;
+                self.deadline_hints_enabled = false;
+            }
+            Err(error) => {
+                self.counters.sync_file_deadline_hints_failed += 1;
+                self.deadline_hints_enabled = false;
+                eprintln!("native KMS worker sync-file deadline hints disabled: {error}");
+            }
+        }
+    }
+
     pub(crate) fn ready_render_fence_fd(&self) -> Option<RawFd> {
         self.swapchain.as_ref()?.ready_render_fence_fd()
     }

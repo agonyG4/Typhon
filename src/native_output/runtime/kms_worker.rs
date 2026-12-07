@@ -321,6 +321,12 @@ pub(super) fn queue_explicit_composited_frame(
         Ok(permit) => permit,
         Err(error) => return Ok(WorkerQueueOutcome::Unavailable(error)),
     };
+    // Async presentation already waits for render readiness in the reactor.
+    // For explicit synchronous scanout, give the GPU the target before
+    // transferring the fence, while preserving early kernel submission.
+    if !transaction.descriptor().presentation_mode().is_async() {
+        explicit.hint_ready_worker_fence(monotonic_now_ns()?);
+    }
     let queued_at_ns = monotonic_now_ns()?;
     let frozen_cursor_owner_metadata = explicit
         .swapchain()?

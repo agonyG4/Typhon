@@ -16,6 +16,38 @@ fn test_render_fence() -> NativeRenderFence {
     NativeRenderFence::from_submission_fd(unsafe { OwnedFd::from_raw_fd(pipe[0]) })
 }
 
+#[test]
+fn worker_fence_hint_does_not_consume_ready_fence_on_expiry_or_unsupported_driver() {
+    use oblivion_one::native::sync_file::SyncFileDeadlineHint;
+    let mut swap = AtomicOutputSwapchain::from_presented_slots(
+        explicit_slot_set(),
+        OutputSlotId::new(0).unwrap(),
+        1,
+    )
+    .unwrap();
+    let target = test_target(1, 100, PresentationTargetReason::Normal);
+    let slot = swap
+        .acquire_render_slot_for_reservation(1, FramePresentationReservation::Fixed(target))
+        .unwrap();
+    let frame = test_frame(&swap, slot, target);
+    swap.finish_render_owned(frame).unwrap();
+    let fd = swap.ready_render_fence_fd().unwrap();
+    assert_eq!(swap.hint_ready_worker_fence(100).unwrap(), None);
+    // Test fences are pipes, so the real sync-file ioctl returns ENOTTY.
+    assert_eq!(
+        swap.hint_ready_worker_fence(1).unwrap(),
+        Some(SyncFileDeadlineHint::Unsupported)
+    );
+    assert_eq!(swap.ready_render_fence_fd(), Some(fd));
+    let (submission, _) = swap
+        .take_ready_for_worker(
+            PageFlipToken::new(31).unwrap(),
+            MonotonicTimestampNs::new(2),
+        )
+        .unwrap();
+    assert!(fd_is_open(submission.as_raw_fd()));
+}
+
 fn fd_is_open(fd: i32) -> bool {
     (unsafe { libc::fcntl(fd, libc::F_GETFD) }) >= 0
 }
