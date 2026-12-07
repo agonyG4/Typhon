@@ -283,6 +283,7 @@ fn vrr_overlap_expired_during_worker_wait_is_not_submitted() {
         VariablePresentationReservation::try_new(opportunity,PresentationTargetReason::ReactiveDouble).unwrap()
             .with_overlap_origin().with_overlap_context(Some(VrrOverlapContext {
                 owner_root:7,owner_generation:Some((1,1)),
+                output_generation:1,admitted_at:MonotonicTimestampNs::new(queued),
                 expires_at:MonotonicTimestampNs::new(queued+1_000_000),
             }))
     );
@@ -326,6 +327,7 @@ fn vrr_overlap_rejects_owner_generation_changed_before_submit() {
             .with_overlap_origin().with_overlap_context(Some(VrrOverlapContext {
                 owner_root: 7,
                 owner_generation: Some((1,1)),
+                output_generation:1,admitted_at:MonotonicTimestampNs::new(queued),
                 expires_at: MonotonicTimestampNs::new(queued+2_000_000_000),
             }))
     );

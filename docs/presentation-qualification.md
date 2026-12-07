@@ -717,3 +717,16 @@ Single-output behavior is retained. Fullscreen composition/occlusion
 and global interaction/workspace safety guards remain unchanged.
 No physical multi-head qualification or already-admitted ioctl revocation
 is implied.
+
+
+### H3 — Owner-qualified speculative feedback
+
+The overlap context retains its exact owner epoch, physical output
+generation and original admission timestamp through deferred binding.
+Feedback requires the live owner token and the current recorder domain to
+match, with admission at or after the most recent owner and capability
+qualification boundaries. Late completions after an ownership or output
+change settle normally but cannot alter the new owner's margin or
+discard cooldown. The preparation expiry is not a feedback deadline:
+a submitted frame may physically complete after it. Legacy context-free
+overlap remains feedback-free. No new KMS operations or credits.

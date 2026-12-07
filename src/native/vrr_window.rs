@@ -352,6 +352,10 @@ impl VrrOverlapFeedback {
 pub struct VrrOverlapContext {
     pub owner_root: u32,
     pub owner_generation: Option<(u64, u64)>,
+    /// Physical output lifetime and admission timestamp are retained through
+    /// deferred binding, even after the speculative frame is submitted.
+    pub output_generation: u64,
+    pub admitted_at: MonotonicTimestampNs,
     pub expires_at: MonotonicTimestampNs,
 }
 
@@ -469,6 +473,8 @@ impl VrrOverlapIntent {
         self.context = Some(VrrOverlapContext {
             owner_root,
             owner_generation: None,
+            output_generation: self.predecessor.output_generation,
+            admitted_at: self.admitted_at,
             expires_at,
         });
         Some(self)

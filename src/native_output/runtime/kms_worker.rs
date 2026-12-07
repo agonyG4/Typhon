@@ -1727,7 +1727,7 @@ impl NativeRuntime {
                 }
             }
             KmsWorkerEvent::TestRejected { job, error } => {
-                let speculative = job.reservation.overlap_context().is_some();
+                let speculative = job.reservation.overlap_context().map(|context|(context,job.output_id));
                 if matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
                     && let Some(key) = job
                         .owners
@@ -1746,10 +1746,13 @@ impl NativeRuntime {
                     self.head.scanout.note_direct_test_only(duration_ns, true);
                 }
                 self.fail_queued_worker_job(job, error, WorkerRejectionKind::TestOnly)?;
-                if speculative { self.head.vrr_cadence.note_overlap_discarded(monotonic_now_ns()?); }
+                if let Some((context,output)) = speculative {
+                    self.head.vrr_cadence.note_overlap_discarded(context,self.server.vrr_owner_generation(output),
+                        self.head.output_epoch.get(),monotonic_now_ns()?);
+                }
             }
             KmsWorkerEvent::SubmitRejected { job, error } => {
-                let speculative = job.reservation.overlap_context().is_some();
+                let speculative = job.reservation.overlap_context().map(|context|(context,job.output_id));
                 if matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
                     && let Some(key) = job
                         .owners
@@ -1771,16 +1774,22 @@ impl NativeRuntime {
                     self.head.scanout.note_direct_real_submit_attempt(true);
                 }
                 self.fail_queued_worker_job(job, error, WorkerRejectionKind::RealSubmit)?;
-                if speculative { self.head.vrr_cadence.note_overlap_discarded(monotonic_now_ns()?); }
+                if let Some((context,output)) = speculative {
+                    self.head.vrr_cadence.note_overlap_discarded(context,self.server.vrr_owner_generation(output),
+                        self.head.output_epoch.get(),monotonic_now_ns()?);
+                }
             }
             KmsWorkerEvent::BusyExhausted { job, error } => {
-                let speculative = job.reservation.overlap_context().is_some();
+                let speculative = job.reservation.overlap_context().map(|context|(context,job.output_id));
                 self.queued_redraw_requested = true;
                 if matches!(job.kind, AtomicCommitKind::DirectPrimary { .. }) {
                     self.head.scanout.note_direct_real_submit_attempt(true);
                 }
                 self.fail_queued_worker_job(job, error, WorkerRejectionKind::RealSubmit)?;
-                if speculative { self.head.vrr_cadence.note_overlap_discarded(monotonic_now_ns()?); }
+                if let Some((context,output)) = speculative {
+                    self.head.vrr_cadence.note_overlap_discarded(context,self.server.vrr_owner_generation(output),
+                        self.head.output_epoch.get(),monotonic_now_ns()?);
+                }
             }
             KmsWorkerEvent::BusyDeferred {
                 retry_not_before_ns,

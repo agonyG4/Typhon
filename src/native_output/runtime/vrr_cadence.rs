@@ -1347,11 +1347,44 @@ impl VrrCadenceRecorder {
     pub(crate) const fn overlap_feedback(&self)->oblivion_one::native::vrr_window::VrrOverlapFeedback {
         self.overlap_feedback
     }
-    pub(crate) fn note_overlap_discarded(&mut self, now:u64) {
-        if let Some(period)=self.shortest_interval_ns() { self.overlap_feedback.discarded(now,period); }
+    /// Feedback is allowed only for the learning domain that admitted the
+    /// speculation. Terminal settlement itself must never depend on this.
+    fn overlap_feedback_qualified(
+        &self,
+        context: oblivion_one::native::vrr_window::VrrOverlapContext,
+        live_owner_epoch: (u64,u64),
+        live_output_generation: u64,
+        now: u64,
+    ) -> bool {
+        let admitted = context.admitted_at.get();
+        context.owner_generation == Some(live_owner_epoch)
+            && context.output_generation == live_output_generation
+            && self.refresh_control_epoch == Some((live_output_generation,VariableRefreshAvailability::Available))
+            && self.cadence_owner_context.is_some_and(|(policy,root,epoch)| {
+                policy != VrrPolicy::Off && root == Some(context.owner_root) && epoch == live_owner_epoch
+            })
+            && self.cadence_owner_since_ns.is_some_and(|since| admitted >= since)
+            && self.refresh_control_since_ns.is_none_or(|since| admitted >= since)
+            && admitted <= now
     }
-    pub(crate) fn note_overlap_presented(&mut self, now:u64, offset:Option<i64>) {
+
+    pub(crate) fn note_overlap_discarded(
+        &mut self, context: oblivion_one::native::vrr_window::VrrOverlapContext,
+        live_owner_epoch:(u64,u64), live_output_generation:u64, now:u64,
+    ) -> bool {
+        if !self.overlap_feedback_qualified(context,live_owner_epoch,live_output_generation,now) { return false; }
+        let Some(period)=self.shortest_interval_ns() else {return false;};
+        self.overlap_feedback.discarded(now,period);
+        true
+    }
+
+    pub(crate) fn note_overlap_presented(
+        &mut self, context: oblivion_one::native::vrr_window::VrrOverlapContext,
+        live_owner_epoch:(u64,u64), live_output_generation:u64, now:u64, offset:Option<i64>,
+    ) -> bool {
+        if !self.overlap_feedback_qualified(context,live_owner_epoch,live_output_generation,now) { return false; }
         self.overlap_feedback.presented(now,offset);
+        true
     }
 
     pub(crate) const fn secondary_hold(&self) -> &super::secondary_hold::SecondaryFrameHold {
@@ -2666,6 +2699,49 @@ mod tests {
             *now+=interval;
             g.observe(floor_sample(*now),Some(REFRESH_165),Some(20_833_333),true);
         }
+    }
+
+    #[test]
+    fn vrr_feedback_is_scoped_to_live_owner_and_physical_output_lifetime() {
+        use oblivion_one::native::vrr_window::VrrOverlapContext;
+        use oblivion_one::native::presentation_deadline::MonotonicTimestampNs;
+        let mut r=VrrCadenceRecorder::new(VrrRange::discover(165_000,None,Some(48)));
+        let caps=VRR_CAPABLE.control;
+        let now=1_000_000_000;
+        let a=(1,1);
+        let b=(1,2);
+        let ctx=VrrOverlapContext {
+            owner_root:7, owner_generation:Some(a), output_generation:1,
+            admitted_at:MonotonicTimestampNs::new(now),
+            expires_at:MonotonicTimestampNs::new(now+12_000_000),
+        };
+        r.update_refresh_control(1,caps,false,now);
+        r.update_cadence_owner_context(VrrPolicy::Auto,Some(7),a,now);
+        // Physical settlement may occur after the preparation deadline.
+        let late=now+20_000_000;
+        assert!(r.note_overlap_presented(ctx,a,1,late,Some(500_000)));
+        assert_eq!(r.overlap_feedback().margin_ns(),100_000);
+        // Epoch can change before the scheduler refreshes its cached owner.
+        assert!(!r.note_overlap_discarded(ctx,b,1,late));
+        assert_eq!(r.overlap_feedback().margin_ns(),100_000);
+        r.update_cadence_owner_context(VrrPolicy::Auto,Some(8),b,late);
+        for _ in 0..4 {
+            assert!(!r.note_overlap_discarded(ctx,b,1,late));
+            assert!(!r.note_overlap_presented(ctx,b,1,late,Some(500_000)));
+        }
+        assert_eq!(r.overlap_feedback().margin_ns(),0);
+        assert!(r.overlap_feedback().permits(late));
+        // Same root and generation after a physical requalification is
+        // insufficient: the old admission must still be rejected.
+        r.update_refresh_control(1,caps,true,late+1);
+        r.update_refresh_control(1,caps,false,late+2);
+        r.update_cadence_owner_context(VrrPolicy::Auto,Some(7),a,late+2);
+        assert!(!r.note_overlap_presented(ctx,a,1,late+3,Some(500_000)));
+        let fresh=VrrOverlapContext {admitted_at:MonotonicTimestampNs::new(late+2),
+            expires_at:MonotonicTimestampNs::new(late+12_000_000),..ctx};
+        assert!(!r.note_overlap_discarded(fresh,a,2,late+3));
+        assert!(r.note_overlap_presented(fresh,a,1,late+3,Some(500_000)));
+        assert_eq!(r.overlap_feedback().margin_ns(),100_000);
     }
 
     #[test]

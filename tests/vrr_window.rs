@@ -451,6 +451,8 @@ mod vrr_overlap {
         assert!(!context.generation_matches((12, 20)));
         assert!(!context.generation_matches((10, 22)));
         assert_eq!(context.owner_root, 77);
+        assert_eq!(context.output_generation, predecessor.output_generation);
+        assert!(context.admitted_at < context.expires_at);
         assert!(context.still_eligible(Some(77), context.expires_at));
         assert!(!context.still_eligible(Some(78), context.expires_at));
         assert!(!context.still_eligible(None, context.expires_at));

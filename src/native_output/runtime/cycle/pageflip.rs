@@ -1677,8 +1677,9 @@ pub(crate) fn abandon_overtaken_ready(
         output_transactions,
         presented_at,
     )?;
-    if owner.reservation.overlap_context().is_some() {
-        if let Some(recorder) = feedback { recorder.note_overlap_discarded(presented_at.get()); }
+    if let (Some(context),Some(recorder)) = (owner.reservation.overlap_context(),feedback) {
+        recorder.note_overlap_discarded(context,server.vrr_owner_generation(owner.output_id),
+            output_epoch.get(),presented_at.get());
     }
     Ok(())
 }
@@ -4155,9 +4156,10 @@ impl NativeRuntime {
                                 prepared_with_overlap: variable.prepared_with_overlap(),
                             });
                         }
-                        if variable.overlap_context().is_some() {
+                        if let Some(context) = variable.overlap_context() {
+                            let live_epoch=server.vrr_owner_generation(output_transactions.output_id());
                             if variable_physical_violation.is_some() {
-                                vrr_cadence.note_overlap_discarded(presented_at.get());
+                                vrr_cadence.note_overlap_discarded(context,live_epoch,output_epoch.get(),presented_at.get());
                             } else {
                                 // The bound VRR window anchor is the exact predecessor
                                 // completion, not the successor's earliest presentation.
@@ -4168,10 +4170,12 @@ impl NativeRuntime {
                                     }
                                     _ => None,
                                 };
-                                vrr_cadence.note_overlap_presented(presented_at.get(),evidence.map(|(offset,_)|offset));
+                                let learned=vrr_cadence.note_overlap_presented(context,live_epoch,output_epoch.get(),
+                                    presented_at.get(),evidence.map(|(offset,_)|offset));
                                 if let Some((offset,successor_lateness)) = evidence {
                                     perf.log("native.vrr_render_ahead", || vec![
                                         NativePerfField::str("action","feedback"),
+                                        NativePerfField::bool("learned",learned),
                                         NativePerfField::u64("preparation_lateness_ns",offset.max(0) as u64),
                                         NativePerfField::u64("predecessor_slack_ns",offset.saturating_neg().max(0) as u64),
                                         NativePerfField::u64("successor_ready_lateness_ns",successor_lateness),
