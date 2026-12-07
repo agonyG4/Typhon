@@ -650,6 +650,8 @@ impl WorkerShared {
         }
         if job.kind.is_primary()
             && matches!(job.primary, super::KmsPrimaryUpdate::Framebuffer { .. })
+            && !job.presentation_mode().is_async()
+            && job.fixed_target().is_some()
             && let Some(primary_transaction_id) = job.owners.primary_transaction_id()
         {
             return Some(PendingBundleSnapshot::MutablePreFreeze {
