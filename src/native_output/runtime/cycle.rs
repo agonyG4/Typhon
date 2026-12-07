@@ -179,6 +179,90 @@ struct AcquirePrepareOutcome {
     visual_work_created: bool,
 }
 
+/// Only allow a cursor commit to precede an unadmitted primary when the
+/// physical refresh claims are strictly ordered and the earlier commit still
+/// has its planned dispatch/apply window available. This is position-only
+/// work; its preparation has no image upload or framebuffer allocation.
+fn cursor_can_precede_ready_primary(
+    cursor: super::planner::CursorServiceOpportunity,
+    primary: PresentationTarget,
+    now_ns: u64,
+) -> bool {
+    let cursor_claim = cursor.target.physical_claim();
+    let primary_claim = primary.physical_claim();
+    cursor_claim.clock_generation == primary_claim.clock_generation
+        && cursor_claim.sequence < primary_claim.sequence
+        && cursor_claim.presentation_time < primary_claim.presentation_time
+        && cursor.submit_window.target_presentation_ns() == cursor_claim.presentation_time.get()
+        && cursor.submit_window.commit_complete_deadline_ns() > now_ns
+        && now_ns <= cursor.submit_window.worker_wake_at_ns()
+}
+
+#[cfg(test)]
+#[test]
+fn ready_primary_reordering_requires_strict_refresh_order_and_remaining_dispatch_window() {
+    use oblivion_one::native::presentation_deadline::{
+        PrimaryRefreshClaim, PresentationTargetReason, TargetSelectionEvidence,
+    };
+    use crate::native_output::presentation::kms_timing::KmsSubmitWindow;
+    let target = |sequence, timestamp, generation| PresentationTarget {
+        sequence,
+        presentation_time: MonotonicTimestampNs::new(timestamp),
+        submit_not_before: MonotonicTimestampNs::new(0),
+        render_start_deadline: MonotonicTimestampNs::new(0),
+        refresh_interval: Duration::from_nanos(1_000_000),
+        reason: PresentationTargetReason::Normal,
+        clock_generation: generation,
+        estimated: false,
+        predicted_unreachable: false,
+        physical_claim: PrimaryRefreshClaim {
+            sequence,
+            presentation_time: MonotonicTimestampNs::new(timestamp),
+            clock_generation: generation,
+        },
+        selection_evidence: TargetSelectionEvidence {
+            earliest_feasible_sequence: sequence,
+            binding: true,
+        },
+    };
+    let cursor = super::planner::CursorServiceOpportunity {
+        target: target(2, 2_000_000, 1),
+        submit_window: KmsSubmitWindow::try_new(2_000_000, 1_000_000, 200_000, 100_000).unwrap(),
+        service_deadline_ns: 1_600_000,
+        ordering_after_primary: None,
+        prepare_budget_ns: 100_000,
+        dispatch_budget_ns: 200_000,
+        apply_guard_ns: 100_000,
+        total_lead_ns: 400_000,
+    };
+    let primary = target(3, 3_000_000, 1);
+    assert!(cursor_can_precede_ready_primary(cursor, primary, 1_600_000));
+    assert!(cursor_can_precede_ready_primary(cursor, primary, 1_700_000));
+    assert!(!cursor_can_precede_ready_primary(cursor, primary, 1_700_001));
+    assert!(!cursor_can_precede_ready_primary(cursor, target(2, 2_000_000, 1), 1_600_000));
+    assert!(!cursor_can_precede_ready_primary(cursor, target(3, 3_000_000, 2), 1_600_000));
+    assert!(!cursor_can_precede_ready_primary(cursor, target(3, 1_999_999, 1), 1_600_000));
+
+    let mut arbitration = NativeCursorOutputArbitration::default();
+    let later = super::planner::CursorServiceOpportunity {
+        target: primary,
+        submit_window: KmsSubmitWindow::try_new(3_000_000, 2_000_000, 200_000, 100_000).unwrap(),
+        service_deadline_ns: 2_600_000,
+        ..cursor
+    };
+    arbitration.request_hardware_for_opportunity(7, 1_000_000, later);
+    assert!(arbitration.pull_in_independent_cursor_opportunity(cursor, 1_600_000));
+    assert_eq!(arbitration.service_opportunity(), Some(cursor));
+    assert_eq!(arbitration.pending_since_ns(), Some(1_000_000));
+    assert_eq!(arbitration.deadline_ns(), Some(1_600_000));
+    assert!(!arbitration.pull_in_independent_cursor_opportunity(later, 1_600_000));
+}
+
+fn ready_primary_reordering_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_KMS_READY_REORDER").is_some_and(|value| value == "1"))
+}
+
 impl NativeRuntime {
     /// Admit a matured Auto cursor service before potentially expensive scene
     /// acquire/prepare work. This uses the ordinary arbiter and worker path;
@@ -193,11 +277,45 @@ impl NativeRuntime {
             || !self.shutdown.is_running()
             || !self.session.permits_output()
             || self.head.pending_output_configuration.is_some()
-            || self.head.scanout.ready_frame_queued()
             || self.head.atomic_commit_arbiter.atomic_commit_pending()
         {
             return Ok(false);
         }
+        // An unadmitted READY primary can coexist with an earlier cursor
+        // update only if its frozen payload does not own the cursor plane.
+        // Never reorder predictive/variable reservations or kernel-owned work.
+        let ready_primary = if self.head.scanout.ready_frame_queued() {
+            if !ready_primary_reordering_enabled()
+                || self.head.confirmed_kms_presentation.mode != OutputPresentationMode::Vsync
+                || self.head.confirmed_kms_presentation.output_generation != self.head.output_epoch.get()
+                || self.head.frame_pacing.ready_predictive_attempt_id().is_some()
+                || self.head.frame_pacing.ready_worker_submission_reserved()
+            {
+                return Ok(false);
+            }
+            let Some(swapchain) = self.head.scanout.explicit_output_swapchain() else {
+                return Ok(false);
+            };
+            let Some(ready) = swapchain.ready_identity() else { return Ok(false); };
+            let Some(target) = ready.reservation.fixed_target() else { return Ok(false); };
+            let Some(plan) = swapchain.ready_cursor_plan() else { return Ok(false); };
+            use crate::native_output::presentation::plane::{FrozenPrimaryCursorPresentation, PresentedCursorDelivery};
+            if !target.is_binding()
+                || plan.delivery != PresentedCursorDelivery::Hardware
+                || plan.primary_presentation != FrozenPrimaryCursorPresentation::Preserve
+                || swapchain.ready_cursor_plane_owner().is_some()
+                || self.head.scheduled_presentation_target.is_some_and(|scheduled|
+                    scheduled.is_binding() && scheduled.physical_claim() != target.physical_claim())
+                || !self.head.output_transactions.transaction(ready.transaction_id).is_some_and(|record|
+                    record.descriptor().presentation_state_key() == self.head.confirmed_kms_presentation.presentation_state_key()
+                    && matches!(record.descriptor().planes().cursor(), crate::native_output::CursorPlaneAssignment::Unchanged))
+            {
+                return Ok(false);
+            }
+            Some(target)
+        } else {
+            None
+        };
         let effective_vrr_policy = self.effective_head_vrr_policy();
         let Some(cursor) = self.head.atomic_cursor.as_mut() else {
             return Ok(false);
@@ -207,6 +325,8 @@ impl NativeRuntime {
             || !self.head.cursor_output_arbitration.pending()
             || !cursor.needs_submission_for(Some(cursor.desired()))
             || (cursor.desired().visible && cursor.desired().framebuffer_id.is_none())
+            || (ready_primary.is_some()
+                && !super::presentation_cycle::cursor_position_only(cursor.current(), cursor.desired()))
         {
             return Ok(false);
         }
@@ -214,6 +334,14 @@ impl NativeRuntime {
             return Ok(false);
         };
 
+        if ready_primary.is_some()
+            && (worker.queue_depth() != 0
+                || worker.submission_active()
+                || worker.inflight()
+                || worker.pending_cursor_sidecar_id().is_some())
+        {
+            return Ok(false);
+        }
         let now_ns = monotonic_now_ns()?;
         let now = MonotonicTimestampNs::new(now_ns);
         let pending_target = super::planner::pending_fixed_target_for_scanout(&self.head.scanout)?;
@@ -225,10 +353,16 @@ impl NativeRuntime {
             &self.head.presentation_deadline,
             &self.head.cursor_timing,
             now,
-            super::planner::cursor_primary_ordering_target(
-                self.head.scheduled_presentation_target,
-                pending_target,
-            ),
+            if ready_primary.is_some() {
+                // The READY carrier has not been admitted. Independently
+                // prove that an earlier cursor refresh is available.
+                None
+            } else {
+                super::planner::cursor_primary_ordering_target(
+                    self.head.scheduled_presentation_target,
+                    pending_target,
+                )
+            },
             cursor_dispatch_budget_ns,
             self.head.cursor_output_arbitration.service_opportunity(),
             crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker,
@@ -236,6 +370,11 @@ impl NativeRuntime {
                 .confirmed_kms_presentation
                 .vrr_request_confirmed_for(self.head.output_epoch.get()),
         );
+        if let Some(primary) = ready_primary
+            && !candidate.is_some_and(|candidate| cursor_can_precede_ready_primary(candidate, primary, now_ns))
+        {
+            return Ok(false);
+        }
         if let Some(candidate) = candidate {
             if self.head.cursor_output_arbitration.pending()
                 && self.head.cursor_output_arbitration.desired_epoch() == cursor.desired_epoch()
@@ -247,6 +386,10 @@ impl NativeRuntime {
                 self.head
                     .cursor_output_arbitration
                     .request_hardware_for_opportunity(cursor.desired_epoch(), now_ns, candidate);
+            }
+            if ready_primary.is_some() {
+                self.head.cursor_output_arbitration
+                    .pull_in_independent_cursor_opportunity(candidate, now_ns);
             }
         } else if !self
             .head
@@ -267,6 +410,11 @@ impl NativeRuntime {
         let Some(opportunity) = self.head.cursor_output_arbitration.service_opportunity() else {
             return Ok(false);
         };
+        if let Some(primary) = ready_primary
+            && !cursor_can_precede_ready_primary(opportunity, primary, now_ns)
+        {
+            return Ok(false);
+        }
         let attachable_primary = worker.attachable_primary(
             self.head.output_epoch.get(),
             self.head.target.crtc_id,
@@ -276,6 +424,9 @@ impl NativeRuntime {
             && worker.queue_depth() == 0
             && !worker.submission_active()
             && !worker.inflight();
+        if ready_primary.is_some() && !independent_kms_admission {
+            return Ok(false);
+        }
         let queued_kind = self.head.atomic_commit_arbiter.worker_queued_kind();
         let submitted_kind = self.head.atomic_commit_arbiter.kernel_submitted_kind();
         let primary_state = NativeCursorPrimaryState {
@@ -283,7 +434,7 @@ impl NativeRuntime {
                 || self.server.has_pending_frame_prepare_work()
                 || self.head.frame_scheduler.visual_work_queued(),
             ready_primary_carrier_attachable: attachable_primary.is_some(),
-            primary_target_owned: self.head.scanout.ready_frame_queued(),
+            primary_target_owned: self.head.scanout.ready_frame_queued() && ready_primary.is_none(),
             primary_worker_queued: queued_kind.is_some_and(|kind| {
                 matches!(
                     kind,

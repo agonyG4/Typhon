@@ -445,7 +445,6 @@ impl KmsCommitWorkerHandle {
         self.shared.offer_cursor_sidecar(sidecar)
     }
 
-    #[cfg(test)]
     pub(crate) fn pending_cursor_sidecar_id(
         &self,
     ) -> Option<crate::native_output::presentation::plane::CursorSidecarId> {

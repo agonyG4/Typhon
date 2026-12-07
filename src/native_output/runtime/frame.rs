@@ -1937,6 +1937,37 @@ impl NativeCursorOutputArbitration {
         }
     }
 
+    /// Only the READY-primary reordering policy may pull an already planned
+    /// cursor opportunity earlier. Keep the input age and retry backoff;
+    /// never postpone the original freshness deadline.
+    pub(crate) fn pull_in_independent_cursor_opportunity(
+        &mut self,
+        opportunity: CursorServiceOpportunity,
+        now_ns: u64,
+    ) -> bool {
+        let Some(current) = self.service_opportunity else { return false; };
+        let old = current.target.physical_claim();
+        let new = opportunity.target.physical_claim();
+        if !self.pending()
+            || !self.hardware_cursor_pending
+            || opportunity.ordering_after_primary.is_some()
+            || current.submit_window.mode_key() != opportunity.submit_window.mode_key()
+            || old.clock_generation != new.clock_generation
+            || new.sequence >= old.sequence
+            || new.presentation_time >= old.presentation_time
+            || opportunity.submit_window.target_presentation_ns() != new.presentation_time.get()
+            || now_ns > opportunity.submit_window.worker_wake_at_ns()
+        {
+            return false;
+        }
+        self.deadline_ns = Some(self.deadline_ns.map_or(opportunity.service_deadline_ns, |old|
+            old.min(opportunity.service_deadline_ns)));
+        self.service_opportunity = Some(opportunity);
+        self.planning_retry_ns = None;
+        self.vrr_piggyback_until_ns = None;
+        true
+    }
+
     fn request_with_source(
         &mut self,
         epoch: u64,

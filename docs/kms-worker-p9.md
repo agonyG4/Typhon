@@ -6,8 +6,30 @@ dependency readiness. A queued successor cannot satisfy its own prerequisite.
 Cursor fusion remains restricted to the pre-freeze mailbox, with the same
 presentation reservation, validation base and revision ordering. The arbiter,
 swapchain and transaction ledger still own the physical submission capacity.
-General multipane reordering or an overlay-only queue is not enabled by this
-series; those would require a shared admission/ownership redesign.
+## P3/P4 bounded fusion and reordering
+
+Fusion now verifies the cursor transaction's CRTC properties, generation,
+reservation, validation base and cursor revision before combining it with a
+primary. It rejects visible hardware cursor updates over a frozen software
+cursor. When an optional independent cursor was fused into an originally
+cursor-preserving primary and TEST_ONLY rejects the combined request, the
+worker returns that cursor, invalidates dependencies on the fused identity,
+restores the original primary and requires a fresh TEST_ONLY before submission.
+
+Experimental pre-admission cursor reordering is available with
+`TYPHON_KMS_READY_REORDER=1` in the compositor's launch environment. It can
+service position-only hardware cursor work ahead of a later READY primary
+that has not been admitted. It requires fixed-refresh ordering, the same
+clock generation, a remaining dispatch window, no pending KMS commit or
+sidecar, unchanged output properties, no predictive pacing owner, and a
+primary that preserves the cursor plane. Pull-in preserves input age and
+never postpones the original freshness deadline. The ordinary arbiter and
+one-successor capacity remain unchanged.
+
+General multipane reordering or an overlay-only queue is not enabled;
+those require a shared admission/ownership redesign. Reordering remains
+opt-in until real hardware qualification. The tests cover the decision
+boundary and fusion fallback, not physical latency or driver qualification.
 
 ## Adaptive hold policy
 
