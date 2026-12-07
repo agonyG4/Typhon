@@ -1741,6 +1741,63 @@ fn older_cursor_sidecar_cannot_evict_newer_revision_in_same_domain() {
 }
 
 #[test]
+fn independent_fusion_test_rejection_revalidates_and_submits_original_primary() {
+    let executor = Arc::new(RecordingExecutor::accepting());
+    *executor.test_outcomes.lock().unwrap() = VecDeque::from([
+        Err(oblivion_one::native::kms::AtomicKmsErrorKind::TestOnlyRejected),
+        Ok(()),
+    ]);
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let job = test_job(335);
+    let identity = job.identity();
+    let transaction = job.transaction_id;
+    let token = job.token;
+    let mut sidecar = test_sidecar(&job, 902, CursorSidecarCoupling::Independent);
+    sidecar.test_policy = KmsTestOnlyPolicy::Required;
+    let sidecar_id = sidecar.id;
+    let pause = handle.pause_collecting_sidecar_for_test();
+    reserve_for_test(&handle, job.kind).enqueue(job).unwrap();
+    pause.wait_until_selected();
+    assert!(offer_sidecar(&handle, sidecar).is_none());
+    pause.release();
+    let events = wait_for_fence_event(&handle, 335, |event| matches!(event, KmsWorkerEvent::Submitted { .. }));
+    assert!(events.iter().any(|event| matches!(event, KmsWorkerEvent::CursorSidecarReturned { sidecar, .. } if sidecar.id == sidecar_id)));
+    assert!(events.iter().any(|event| matches!(event, KmsWorkerEvent::Submitted { ownership } if ownership.job.identity() == identity && ownership.job.cursor == KmsCursorUpdate::Unchanged)));
+    let requests = executor.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].test_only && requests[0].cursor == KmsCursorUpdate::Disable);
+    assert!(requests[1].test_only && requests[1].cursor == KmsCursorUpdate::Unchanged);
+    assert!(!requests[2].test_only && requests[2].cursor == KmsCursorUpdate::Unchanged);
+    drop(requests);
+    handle.ack_pageflip_identity(identity, transaction).unwrap();
+    assert_eq!(token, identity.token);
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
+#[test]
+fn plane_fusion_refuses_conflicting_crtc_properties() {
+    let job = test_job(335);
+    let mut sidecar = test_sidecar(&job, 902, CursorSidecarCoupling::Independent);
+    assert!(sidecar.can_fuse_with(&job));
+    sidecar.transaction = Arc::new(
+        (*sidecar.transaction).clone().with_presentation_state(
+            oblivion_one::compositor::OutputPresentationMode::Vsync,
+            oblivion_one::compositor::DrmContentType::Game,
+        ).unwrap()
+    );
+    assert!(!sidecar.can_fuse_with(&job));
+}
+
+#[test]
+fn plane_fusion_does_not_claim_sidecar_from_another_crtc() {
+    let job = test_job(335);
+    let mut sidecar = test_sidecar(&job, 902, CursorSidecarCoupling::Independent);
+    sidecar.crtc_id += 1;
+    assert!(!sidecar.can_fuse_with(&job));
+}
+
+#[test]
 fn sidecar_mailbox_replaces_exactly_once_and_never_exceeds_one() {
     let job = test_job(335);
     let first = test_sidecar(&job, 902, CursorSidecarCoupling::Independent);

@@ -901,23 +901,63 @@ fn set_worker_phase(shared: &WorkerShared, phase: KmsWorkerPhase) {
     }
 }
 
+/// Keep a reversible fusion only for an optional independent cursor on a
+/// primary that originally did not write the cursor plane. No buffer or
+/// fence changes hands until TEST_ONLY succeeds.
+struct IndependentFusionFallback {
+    sidecar: CursorSidecar,
+    original_owners: super::KmsBundleOwners,
+    original_delivery: crate::native_output::presentation::plane::PresentedCursorDelivery,
+    original_test_policy: super::KmsCommitTestPolicy,
+}
+
+impl IndependentFusionFallback {
+    fn capture(job: &KmsCommitJob, sidecar: &CursorSidecar) -> Option<Self> {
+        (matches!(sidecar.coupling, super::CursorSidecarCoupling::Independent)
+            && matches!(job.cursor, KmsCursorUpdate::Unchanged)
+            && job.cursor_pin.is_none()
+            && job.owners.cursor().is_none()
+            && matches!(job.primary_cursor_presentation, super::KmsPrimaryCursorPresentation::Preserve)
+            && (job.test_policy.primary == KmsTestOnlyPolicy::Required
+                || sidecar.test_policy == KmsTestOnlyPolicy::Required))
+        .then(|| Self {
+            sidecar: sidecar.clone(),
+            original_owners: job.owners.clone(),
+            original_delivery: job.cursor_delivery,
+            original_test_policy: job.test_policy,
+        })
+    }
+
+    fn restore(self, job: &mut KmsCommitJob) -> CursorSidecar {
+        job.cursor = KmsCursorUpdate::Unchanged;
+        job.cursor_pin = None;
+        job.cursor_delivery = self.original_delivery;
+        job.owners = self.original_owners;
+        job.test_policy = self.original_test_policy;
+        // The fused TEST_ONLY failed, so qualify the original primary again
+        // before a real ioctl; never use the old skip proof for this retry.
+        job.test_policy.primary = KmsTestOnlyPolicy::Required;
+        self.sidecar
+    }
+}
+
 fn collect_cursor_sidecar_before_freeze(
     shared: &Arc<WorkerShared>,
     job: &mut KmsCommitJob,
-) -> (bool, Option<CursorSidecar>) {
+) -> (bool, Option<CursorSidecar>, Option<IndependentFusionFallback>) {
     set_worker_phase(shared, KmsWorkerPhase::CollectingSidecar);
     #[cfg(test)]
     if let Some(pause) = shared.take_collecting_pause_for_test() {
         pause.pause();
     }
 
-    let (running, returned_sidecar) = {
+    let (running, returned_sidecar, fallback) = {
         let mut state = shared
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !matches!(state.lifecycle, KmsWorkerLifecycle::Running) {
-            return (false, None);
+            return (false, None, None);
         }
         let primary_id = job.owners.primary_transaction_id();
         let eligible_job = matches!(job.primary, KmsPrimaryUpdate::Framebuffer { .. })
@@ -936,17 +976,8 @@ fn collect_cursor_sidecar_before_freeze(
                 )
                 | (false, _) => None,
             };
-        let current_cursor_revision = job.owners.cursor().map(|owner| owner.revision);
         let (claimed, rejected) = match claimed {
-            Some(sidecar)
-                if sidecar.validation_base == job.validation_base
-                    && sidecar.transaction.output_id() == job.output_id
-                    && sidecar.transaction.reservation() == job.reservation
-                    && current_cursor_revision
-                        .is_none_or(|revision| sidecar.revision.strictly_newer_than(revision)) =>
-            {
-                (Some(sidecar), None)
-            }
+            Some(sidecar) if sidecar.can_fuse_with(job) => (Some(sidecar), None),
             Some(sidecar) => (None, Some(sidecar)),
             None => (None, None),
         };
@@ -958,6 +989,7 @@ fn collect_cursor_sidecar_before_freeze(
         } else {
             None
         };
+        let fallback = claimed.as_ref().and_then(|sidecar| IndependentFusionFallback::capture(job, sidecar));
         if let Some(sidecar) = claimed {
             shared
                 .metrics
@@ -972,13 +1004,13 @@ fn collect_cursor_sidecar_before_freeze(
         }
         state.phase = KmsWorkerPhase::FrozenForValidation;
         state.executing_primary = None;
-        (true, returned)
+        (true, returned, fallback)
     };
     #[cfg(test)]
     if running && let Some(pause) = shared.take_frozen_pause_for_test() {
         pause.pause();
     }
-    (running, returned_sidecar)
+    (running, returned_sidecar, fallback)
 }
 
 fn attach_sidecar(job: &mut KmsCommitJob, sidecar: CursorSidecar) {
@@ -1046,7 +1078,7 @@ fn publish_terminal_sidecar_return(
 fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
     let mut dispatch_models = KmsDispatchModels::default();
     let rt_worker = scheduling_qos::current_kms_rt_worker();
-    loop {
+    'jobs: loop {
         let Some(work) = take_next_work(&shared) else {
             return;
         };
@@ -1119,7 +1151,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let pre_submit_started_at = actual_worker_wait_returned_at;
-        let (running, returned_sidecar) = collect_cursor_sidecar_before_freeze(&shared, &mut job);
+        let (running, returned_sidecar, mut fusion_fallback) =
+            collect_cursor_sidecar_before_freeze(&shared, &mut job);
         if let Some(sidecar) = returned_sidecar
             && !publish_event(
                 &shared,
@@ -1140,7 +1173,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         }
 
         let mut retries = 0u8;
-        if matches!(job.test_policy.effective(), KmsTestOnlyPolicy::Required) {
+        while matches!(job.test_policy.effective(), KmsTestOnlyPolicy::Required) {
             set_worker_phase(&shared, KmsWorkerPhase::TestOnly);
             let test = {
                 let _fair = scheduling_qos::inhibit_kms_diagnostic_rt(rt_worker);
@@ -1172,9 +1205,34 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
             shared.metrics.timing.record_test_only(test_duration_ns);
             match (test_result, test_duration_ns) {
                 (Ok(Ok(())), duration_ns) => {
-                    job.test_only_duration_ns = Some(duration_ns);
+                    job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(duration_ns));
+                    break;
                 }
                 (Ok(Err(failure)), duration_ns) => {
+                    if failure.error.kind == AtomicKmsErrorKind::TestOnlyRejected
+                        && let Some(fallback) = fusion_fallback.take()
+                    {
+                        let fused_identity = job.identity();
+                        let sidecar = fallback.restore(&mut job);
+                        job.test_only_duration_ns = Some(duration_ns);
+                        {
+                            let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                            state.executing_bundle_identity = Some(job.identity());
+                        }
+                        if !publish_event(&shared, KmsWorkerEvent::CursorSidecarReturned {
+                            sidecar,
+                            reason: CursorSidecarReturnReason::RequiredPrimaryPassedFreeze,
+                        }) {
+                            retain_fatal_job(&shared, job, false);
+                            return;
+                        }
+                        invalidate_queued_dependents(
+                            &shared,
+                            fused_identity,
+                            ValidationBaseInvalidationReason::BundleMismatch,
+                        );
+                        continue;
+                    }
                     job.test_only_duration_ns = Some(duration_ns);
                     shared
                         .metrics
@@ -1201,7 +1259,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     ) {
                         return;
                     }
-                    continue;
+                    continue 'jobs;
                 }
                 (Err(_), duration_ns) => {
                     job.test_only_duration_ns = Some(duration_ns);
@@ -1211,6 +1269,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                 }
             }
         }
+        // Release the extra sidecar reference before the real ioctl.
+        drop(fusion_fallback);
         if matches!(job.test_policy.effective(), KmsTestOnlyPolicy::Required) {
             scheduling_qos::prepare_kms_commit_rt(rt_worker);
         }

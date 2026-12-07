@@ -46,6 +46,36 @@ pub(crate) struct CursorSidecar {
 }
 
 impl CursorSidecar {
+    /// The primary owns the CRTC-wide properties. A sidecar may only add
+    /// a disjoint cursor-plane write, never silently change those properties
+    /// or draw a hardware cursor over pixels that already contain one.
+    pub(crate) fn can_fuse_with(&self, job: &super::KmsCommitJob) -> bool {
+        use crate::native_output::{OutputTransactionContent, PrimaryPlaneAssignment};
+        if self.transaction.output_id() != job.output_id
+            || self.transaction.output_generation() != job.output_epoch.get()
+            || self.crtc_id != job.crtc_id
+            || self.transaction.reservation() != job.reservation
+            || self.validation_base != job.validation_base
+            || self.transaction.presentation_mode() != job.presentation_mode()
+            || self.transaction.content_type() != job.content_type()
+            || !matches!(self.transaction.content(), OutputTransactionContent::PlaneDelta { .. })
+            || !matches!(self.transaction.planes().primary(), PrimaryPlaneAssignment::Unchanged)
+            || matches!(self.assignment, CursorPlaneAssignment::Unchanged)
+            || job.presentation_mode().is_async()
+        {
+            return false;
+        }
+        if matches!(
+            job.primary_cursor_presentation,
+            super::KmsPrimaryCursorPresentation::Promote(state)
+                if state.delivery == PresentedCursorDelivery::Software
+        ) && matches!(self.assignment, CursorPlaneAssignment::Atomic { state: Some(ref state), .. } if state.visible)
+        {
+            return false;
+        }
+        job.owners.cursor().is_none_or(|owner| self.revision.strictly_newer_than(owner.revision))
+    }
+
     pub(crate) fn supersedes(&self, incoming: &Self) -> bool {
         self.transaction.output_id() == incoming.transaction.output_id()
             && self.transaction.output_generation() == incoming.transaction.output_generation()
