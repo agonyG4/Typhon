@@ -1034,6 +1034,15 @@ impl CompositorState {
     pub(in crate::compositor) fn vrr_scene_root(
         &self, metrics: FullscreenRenderPlanMetrics,
     ) -> (Option<u32>, bool) {
+        let viewport = self.presenting_output_viewport().and_then(|(x,y,w,h)| {
+            Some(SurfaceTargetRect::new(x,y,u32::try_from(w).ok()?,u32::try_from(h).ok()?))
+        });
+        self.vrr_scene_root_in_viewport(metrics, viewport)
+    }
+
+    fn vrr_scene_root_in_viewport(
+        &self, metrics: FullscreenRenderPlanMetrics, viewport: Option<SurfaceTargetRect>,
+    ) -> (Option<u32>, bool) {
         use crate::compositor::VrrPolicy;
         if self.session_lock.hides_content()
             || self.workspace_overview_on_presenting_output()
@@ -1043,6 +1052,11 @@ impl CompositorState {
             return (None, true);
         }
         let roots = self.active_scene_presentation_owner_roots_in_order();
+        let targets = self.active_scene_render_targets();
+        let visible = |index: usize| viewport.is_none_or(|output| {
+            targets.get(index).is_some_and(|target| target.intersects(output))
+        });
+        let root_visible = |root| roots.iter().enumerate().any(|(index,&candidate)| candidate == root && visible(index));
         let rule = |root| self.window_id_for_surface(root)
             .and_then(|id| self.window(id))
             .and_then(|window| window.metadata.app_id.as_deref())
@@ -1052,7 +1066,7 @@ impl CompositorState {
         let focused = self.focused_window_id
             .and_then(|id| self.canonical_scene_owner_window_id(id))
             .and_then(|id| self.window(id))
-            .filter(|window| !window.state.is_minimized() && roots.contains(&window.root_surface_id))
+            .filter(|window| !window.state.is_minimized() && root_visible(window.root_surface_id))
             .filter(|_| self.presenting_output.or(self.native_output_id)
                 .zip(self.workspace_manager.focused_output()).is_none_or(|(a,b)| a == b));
         if focused.is_some_and(|window| rule(window.root_surface_id) == Some(VrrPolicy::Off)) {
@@ -1077,7 +1091,9 @@ impl CompositorState {
             || self.focused_surface.as_ref().is_some_and(|surface| {
                 self.layer_surfaces.contains_key(&self.root_surface_id_for_surface(compositor_surface_id(surface)))
             })
-            || !self.active_scene_popup_surface_ids().is_empty()
+            || self.active_scene_popup_surface_ids().iter().any(|&popup| {
+                self.active_scene_surface_index(popup).is_none_or(visible)
+            })
         {
             return (None, false);
         }
@@ -1089,7 +1105,8 @@ impl CompositorState {
         }
         // Require the last managed application in painter order to belong
         // to this owner; a higher competing app must not be throttled.
-        let topmost = roots.iter().rev().find_map(|&candidate| {
+        let topmost = roots.iter().enumerate().rev().find_map(|(index,&candidate)| {
+            if !visible(index) { return None; }
             let id = self.window_id_for_surface(candidate)?;
             let owner_id = self.canonical_scene_owner_window_id(id)?;
             self.window(owner_id).map(|w| w.root_surface_id)
@@ -1101,10 +1118,14 @@ impl CompositorState {
     }
 
     pub(in crate::compositor) fn vrr_owner_content(&self, root: u32) -> Option<(u32, u64)> {
+        let viewport = self.presenting_output_viewport().and_then(|(x,y,w,h)| {
+            Some(SurfaceTargetRect::new(x,y,u32::try_from(w).ok()?,u32::try_from(h).ok()?))
+        });
         let sequence = self.active_scene_surfaces().iter()
             .zip(self.active_scene_presentation_owner_roots_in_order())
-            .filter(|(_, owner)| **owner == root)
-            .map(|(surface, _)| surface.commit_sequence.get())
+            .zip(self.active_scene_render_targets())
+            .filter(|((_, owner), target)| **owner == root && viewport.is_none_or(|output| target.intersects(output)))
+            .map(|((surface, _), _)| surface.commit_sequence.get())
             .max()?;
         Some((root, sequence))
     }

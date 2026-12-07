@@ -48,9 +48,15 @@ impl CompositorState {
     /// Union workspace assignment and known physical membership. Unknown
     /// roots conservatively invalidate all output tokens.
     fn vrr_scope_for_root(&self, root: u32) -> Option<HashSet<OutputId>> {
-        let root = self.root_surface_id_for_surface(root);
-        let mut outputs = self.surface_output_memberships.get(&root)
+        let surface = root;
+        let root = self.presentation_owner_root_for_surface(surface);
+        let mut outputs = self.surface_output_memberships.get(&surface)
             .map(|membership| membership.physical_outputs.clone()).unwrap_or_default();
+        if surface != root {
+            if let Some(membership) = self.surface_output_memberships.get(&root) {
+                outputs.extend(membership.physical_outputs.iter().copied());
+            }
+        }
         if let Some(output) = self.window_id_for_surface(root)
             .and_then(|id| self.workspace_owner_window_id(id))
             .and_then(|id| self.window(id))
@@ -64,6 +70,21 @@ impl CompositorState {
         }
         (!outputs.is_empty()).then_some(outputs)
     }
+    pub(in crate::compositor) fn invalidate_vrr_popup_changes(&self, previous: &[u32], next: &[u32]) {
+        if previous == next { return; }
+        for &surface in previous.iter().chain(next.iter()) {
+            if previous.contains(&surface) == next.contains(&surface) { continue; }
+            // A removed popup can no longer have reliable physical geometry.
+            // If its old scope is unavailable, invalidate conservatively.
+            if let Some(scope) = self.vrr_scope_for_root(surface) {
+                for output in scope { self.vrr_owner_epochs.invalidate(output); }
+            } else {
+                self.vrr_owner_epochs.invalidate_all();
+                return;
+            }
+        }
+    }
+
     pub(in crate::compositor) fn invalidate_vrr_root(&self, root: u32) {
         if let Some(outputs) = self.vrr_scope_for_root(root) {
             for output in outputs { self.vrr_owner_epochs.invalidate(output); }

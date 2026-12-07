@@ -1143,6 +1143,7 @@ impl CompositorState {
         {
             active_resize.superseded_by_move = true;
         }
+        self.invalidate_vrr_root(root_surface_id);
         self.window_interaction = Some(WindowInteraction {
             id,
             window_id,

@@ -890,6 +890,13 @@ impl CompositorState {
         let old_scene_visibility = self
             .window(window_id)
             .is_some_and(|window| self.surface_is_visible_in_active_scene(window.root_surface_id));
+        let app_id_changed = matches!(&delta, crate::xwayland::xwm::X11MetadataDelta::AppId(app_id)
+            if self.window(window_id).is_some_and(|window| &window.metadata.app_id != app_id));
+        if app_id_changed {
+            if let Some(root) = self.window(window_id).map(|window| window.root_surface_id) {
+                self.invalidate_vrr_root(root);
+            }
+        }
         let Some(window) = self.window_mut(window_id) else {
             return false;
         };
@@ -994,6 +1001,9 @@ impl CompositorState {
         }
         if constraints_changed {
             let _ = self.reconcile_tiled_constraints(window_id);
+        }
+        if app_id_changed {
+            self.advance_render_generation(RenderGenerationCause::WindowDecoration);
         }
         true
     }

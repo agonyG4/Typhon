@@ -703,3 +703,17 @@ No additional KMS credit, property write, timer or synthetic refresh is
 introduced. An epoch check cannot revoke an already admitted ioctl.
 The audit is software-only; physical VRR/LFC, multi-output behavior and
 flicker remain unqualified until hardware validation.
+
+
+### H1 / H2 — Semantic epochs and windowed output filtering
+
+Changed XDG/X11 app identity and latched presentation metadata invalidate
+affected output-owner tokens before publishing the new metadata. Popup
+visibility changes and interaction admission invalidate the affected
+scope (unknown membership remains conservative). Windowed VRR now
+filters focused and topmost owners, popup blockers and owner content
+sequence by the presenting logical output's cached render targets.
+Single-output behavior is retained. Fullscreen composition/occlusion
+and global interaction/workspace safety guards remain unchanged.
+No physical multi-head qualification or already-admitted ioctl revocation
+is implied.

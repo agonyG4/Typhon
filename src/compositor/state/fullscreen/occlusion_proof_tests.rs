@@ -695,6 +695,32 @@ fn windowed_vrr_rules_require_the_focused_visible_topmost_owner() {
 }
 
 #[test]
+fn windowed_vrr_ignores_topmost_application_outside_presenting_viewport() {
+    use crate::compositor::VrrPolicy;
+    use crate::wm::{WindowManagementState, WorkspaceLocation};
+    let (mut state, owner, _, _) = fullscreen_owner_fixture();
+    let underlay = WindowId::from_raw(41).unwrap();
+    state.clear_fullscreen_presentation_owner(OWNER_ROOT);
+    let location = WorkspaceLocation::Regular(state.active_workspace());
+    for (id, app) in [(owner, "game"), (underlay, "browser")] {
+        let window = state.window_mut(id).unwrap();
+        window.management = Some(WindowManagementState::new(location));
+        window.metadata.app_id = Some(app.into());
+    }
+    // Owner is last in painter order but physically outside the left output.
+    let width=state.output_size.width;
+    let height=state.output_size.height;
+    state.set_surface_placement(OWNER_ROOT, SurfacePlacement::absolute_root_at(width as i32,0));
+    state.rebuild_active_scene_view();
+    state.app_vrr_rules.insert("browser".into(), VrrPolicy::On);
+    state.focused_window_id = Some(underlay);
+    let metrics = FullscreenRenderPlanMetrics::default();
+    assert_eq!(state.vrr_scene_root_in_viewport(metrics,None),(None,false));
+    assert_eq!(state.vrr_scene_root_in_viewport(metrics,Some(SurfaceTargetRect::new(0,0,width,height))),(Some(UNDERLAY_ROOT),false));
+    assert_eq!(state.vrr_scene_root_in_viewport(metrics,Some(SurfaceTargetRect::new(width as i32,0,width,height))),(None,false));
+}
+
+#[test]
 fn fullscreen_vrr_rule_vetoes_owner_without_changing_composition() {
     use crate::compositor::VrrPolicy;
     let (mut state, owner, _, _) = fullscreen_owner_fixture();

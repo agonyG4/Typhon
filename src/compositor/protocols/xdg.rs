@@ -896,11 +896,12 @@ impl Dispatch<xdg_toplevel::XdgToplevel, XdgToplevelData> for CompositorState {
                     .get(&surface_id)
                     .map(|toplevel| toplevel.window_id);
                 if let Some(window_id) = window_id
-                    && let Some(window) = state.window_mut(window_id)
-                    && window.metadata.app_id.as_deref() != Some(app_id.as_str())
+                    && state.window(window_id).is_some_and(|window| window.metadata.app_id.as_deref() != Some(app_id.as_str()))
                 {
-                    window.metadata.app_id = Some(app_id.clone());
+                    state.invalidate_vrr_root(surface_id);
+                    state.window_mut(window_id).expect("validated window").metadata.app_id = Some(app_id.clone());
                     state.mark_astrea_toplevel_dirty(window_id);
+                    state.advance_render_generation(RenderGenerationCause::WindowDecoration);
                 }
                 state.reconcile_game_decoration(surface_id, old_decoration);
                 state.last_app_id = Some(app_id);

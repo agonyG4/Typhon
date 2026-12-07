@@ -1350,6 +1350,7 @@ impl CompositorState {
             .map(|(index, node)| (node, index))
             .collect();
         let popup_surface_ids = self.active_popup_surface_ids_from_state();
+        self.invalidate_vrr_popup_changes(&self.active_scene_view.popup_surface_ids, &popup_surface_ids);
         let surface_origins = render::surface_origins(&surfaces);
         let surface_render_assignments = render::surface_render_space_assignments(&surfaces, 1.0);
         let previous_selection = self.active_scene_view.selection;
@@ -1452,6 +1453,7 @@ impl CompositorState {
     pub(in crate::compositor) fn refresh_active_scene_popup_view(&mut self) {
         let popup_surface_ids = self.active_popup_surface_ids_from_state();
         if popup_surface_ids != self.active_scene_view.popup_surface_ids {
+            self.invalidate_vrr_popup_changes(&self.active_scene_view.popup_surface_ids, &popup_surface_ids);
             self.invalidate_frame_visibility();
             self.active_scene_view.popup_surface_ids = popup_surface_ids;
             self.advance_interaction_topology_generation();

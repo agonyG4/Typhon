@@ -141,6 +141,9 @@ impl CompositorState {
             None
         };
         let old_decoration = self.game_decoration_snapshot(surface_id);
+        if data.current_presentation() != presentation.metadata {
+            self.invalidate_vrr_root(surface_id);
+        }
         data.apply_presentation(presentation);
         self.reconcile_game_decoration(surface_id, old_decoration);
         data.apply_viewport_change_with_owner(viewport_destination, viewport_error_owner);
