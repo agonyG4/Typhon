@@ -1085,7 +1085,11 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         // The submit window's wake stays the reference for dispatch-tail
         // fairness; the worker itself may wake earlier (see held_wake_at).
         let planned_worker_wake_at = job.presentation_timing.worker_wake_at_ns();
-        let worker_wake_at = held_wake_at(&job.presentation_timing, service_class);
+        let worker_wake_at = held_wake_at(
+            &job,
+            service_class,
+            dispatch_models.model(service_class),
+        );
         let wait_armed = match job.presentation_timing {
             KmsPresentationTiming::Fixed(_) => job
                 .reason()
@@ -1567,19 +1571,76 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
 /// eligible missed none (trace 20261030-115636: 71 late frames vs 6, and
 /// those 6 were late renders). Runtime switchable through
 /// `astreactl presentation set held=...`; cursor deltas always late latch.
-static HELD_COMMITS_LATE_LATCH: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn set_held_commits_late_latch(late_latch: bool) {
-    HELD_COMMITS_LATE_LATCH.store(late_latch, std::sync::atomic::Ordering::Relaxed);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldCommitPolicy {
+    Immediate = 0,
+    LateLatch = 1,
+    Adaptive = 2,
 }
 
-pub(crate) fn held_commits_late_latch() -> bool {
-    HELD_COMMITS_LATE_LATCH.load(std::sync::atomic::Ordering::Relaxed)
+impl HeldCommitPolicy {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Immediate => "immediate",
+            Self::LateLatch => "late_latch",
+            Self::Adaptive => "adaptive",
+        }
+    }
 }
 
-fn held_wake_at(timing: &KmsPresentationTiming, service_class: KmsServiceClass) -> u64 {
-    held_wake_at_with(timing, service_class, held_commits_late_latch())
+static HELD_COMMIT_POLICY: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(HeldCommitPolicy::Immediate as u8);
+
+pub(crate) fn set_held_commit_policy(policy: HeldCommitPolicy) {
+    HELD_COMMIT_POLICY.store(policy as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn held_commit_policy() -> HeldCommitPolicy {
+    match HELD_COMMIT_POLICY.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => HeldCommitPolicy::LateLatch,
+        2 => HeldCommitPolicy::Adaptive,
+        _ => HeldCommitPolicy::Immediate,
+    }
+}
+
+// Adaptive mode is deliberately opt-in. It only holds a qualified primary
+// for a bounded interval and reserves twice the learned dispatch budget.
+fn adaptive_held_wake(
+    timing: KmsPresentationTiming,
+    service_class: KmsServiceClass,
+    qualified: bool,
+    dispatch_budget_ns: u64,
+) -> u64 {
+    if service_class == KmsServiceClass::CursorPlaneDelta {
+        return timing.worker_wake_at_ns();
+    }
+    let earliest = timing.earliest_submit_ns();
+    let Some(window) = timing.fixed_submit_window() else { return earliest; };
+    if !qualified || service_class != KmsServiceClass::Primary {
+        return earliest;
+    }
+    let latest_safe = window.commit_complete_deadline_ns()
+        .saturating_sub(dispatch_budget_ns.saturating_mul(2));
+    earliest.max(latest_safe.min(window.worker_wake_at_ns()).min(earliest.saturating_add(250_000)))
+}
+
+fn held_wake_at(
+    job: &KmsCommitJob,
+    service_class: KmsServiceClass,
+    model: &super::timing::KmsWorkerDispatchModel,
+) -> u64 {
+    match held_commit_policy() {
+        HeldCommitPolicy::Immediate => held_wake_at_with(&job.presentation_timing, service_class, false),
+        HeldCommitPolicy::LateLatch => held_wake_at_with(&job.presentation_timing, service_class, true),
+        HeldCommitPolicy::Adaptive => {
+            let qualified = !job.presentation_mode().is_async()
+                && job.reason() != Some(PresentationTargetReason::ReactiveDouble)
+                && job.test_policy.effective() != KmsTestOnlyPolicy::Required
+                && model.adaptive_tail_guard_ns() == 0
+                && model.has_warm_dispatch_history();
+            adaptive_held_wake(job.presentation_timing, service_class, qualified, model.dispatch_budget_ns())
+        }
+    }
 }
 
 pub(super) fn held_wake_at_with(
@@ -2319,4 +2380,17 @@ mod scaled_primary_probe_tests {
         assert_eq!(handle.direct_content_keys(), (None, None, None));
         assert!(handle.drain_events().is_empty());
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn adaptive_held_commit_respects_slack_and_preserves_cursor_and_direct_policy() {
+    use crate::native_output::presentation::kms_timing::KmsSubmitWindow;
+    let timing = KmsPresentationTiming::Fixed(KmsSubmitWindow::try_new(10_000_000, 8_000_000, 200_000, 500_000).unwrap());
+    assert_eq!(adaptive_held_wake(timing, KmsServiceClass::Primary, true, 200_000), 8_250_000);
+    assert_eq!(adaptive_held_wake(timing, KmsServiceClass::Primary, false, 200_000), 8_000_000);
+    assert_eq!(adaptive_held_wake(timing, KmsServiceClass::Primary, true, 900_000), 8_000_000);
+    assert_eq!(adaptive_held_wake(timing, KmsServiceClass::DirectScanout, true, 200_000), 8_000_000);
+    assert_eq!(adaptive_held_wake(timing, KmsServiceClass::CursorPlaneDelta, false, 200_000), timing.worker_wake_at_ns());
 }

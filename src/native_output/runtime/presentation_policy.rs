@@ -51,12 +51,7 @@ impl NativeRuntime {
             buffering_mode: self.head.adaptive_buffering.mode().as_str().to_string(),
             kms_worker: self.head.kms_commit_worker_policy.as_str().to_string(),
             kms_worker_transport: self.head.kms_commit_worker_transport.as_str().to_string(),
-            held_commits: if crate::native_output::kms_worker::held_commits_late_latch() {
-                "late_latch"
-            } else {
-                "immediate"
-            }
-            .to_string(),
+            held_commits: crate::native_output::kms_worker::held_commit_policy().as_str().to_string(),
             credit_grant: if self.head.adaptive_buffering.sustained_overlap_grants() {
                 "sustained"
             } else {
@@ -111,8 +106,9 @@ impl NativeRuntime {
             .transpose()?;
         let held_late_latch = held_commits
             .map(|value| match value {
-                "late_latch" => Ok(true),
-                "immediate" => Ok(false),
+                "late_latch" => Ok(crate::native_output::kms_worker::HeldCommitPolicy::LateLatch),
+                "immediate" => Ok(crate::native_output::kms_worker::HeldCommitPolicy::Immediate),
+                "adaptive" => Ok(crate::native_output::kms_worker::HeldCommitPolicy::Adaptive),
                 _ => Err(PresentationPolicyError::InvalidHeldCommits),
             })
             .transpose()?;
@@ -137,7 +133,7 @@ impl NativeRuntime {
             self.head.render_latch_target = None;
         }
         if let Some(late_latch) = held_late_latch {
-            crate::native_output::kms_worker::set_held_commits_late_latch(late_latch);
+            crate::native_output::kms_worker::set_held_commit_policy(late_latch);
         }
         if let Some(triple) = triple
             && triple != self.head.triple_buffer_policy

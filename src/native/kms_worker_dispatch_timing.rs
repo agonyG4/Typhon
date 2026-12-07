@@ -161,6 +161,10 @@ impl KmsWorkerDispatchModel {
     /// Scheduling only needs the dispatch budget, not the diagnostic
     /// percentiles. In the warm path this performs two rank selections
     /// instead of five, preserving the exact prediction.
+    pub fn has_warm_dispatch_history(&self) -> bool {
+        self.dispatch_duration_ns.len() >= WARM_PAIRED_SAMPLES
+    }
+
     pub fn dispatch_budget_ns(&self) -> u64 {
         self.dispatch_budget_with_wake(None)
     }
