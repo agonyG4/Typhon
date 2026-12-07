@@ -1443,6 +1443,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     break;
                 }
                 Ok(Err(failure)) if failure.error.kind == AtomicKmsErrorKind::Busy => {
+                    dispatch_models.model_mut(service_class).note_busy(monotonic_now_ns());
                     shared
                         .metrics
                         .busy_deferrals
@@ -1637,6 +1638,7 @@ fn held_wake_at(
                 && job.reason() != Some(PresentationTargetReason::ReactiveDouble)
                 && job.test_policy.effective() != KmsTestOnlyPolicy::Required
                 && model.adaptive_tail_guard_ns() == 0
+                && !model.is_congested_at(monotonic_now_ns())
                 && model.has_warm_dispatch_history();
             adaptive_held_wake(job.presentation_timing, service_class, qualified, model.dispatch_budget_ns())
         }

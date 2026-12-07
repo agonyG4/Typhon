@@ -15,6 +15,7 @@ const CURSOR_DISPATCH_TAIL_MIN_DECAY_NS: u64 = 100_000;
 const CURSOR_DISPATCH_TAIL_AGE_MIN_NS: u64 = 100_000_000;
 const CURSOR_DISPATCH_TAIL_AGE_MAX_NS: u64 = 500_000_000;
 const MAX_DISPATCH_TAIL_GUARD_NS: u64 = 1_000_000;
+const CONGESTION_COOLDOWN_NS: u64 = 250_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
@@ -59,6 +60,7 @@ pub struct KmsWorkerDispatchModel {
     age_window_ns: Option<u64>,
     age_anchor_ns: u64,
     age_anchor_guard_ns: u64,
+    congestion_until_ns: u64,
 }
 
 impl Default for KmsWorkerDispatchModel {
@@ -77,6 +79,7 @@ impl Default for KmsWorkerDispatchModel {
             age_window_ns: None,
             age_anchor_ns: 0,
             age_anchor_guard_ns: 0,
+            congestion_until_ns: 0,
         }
     }
 }
@@ -105,6 +108,7 @@ impl KmsWorkerDispatchModel {
         self.age_window_ns = Some(CURSOR_DISPATCH_TAIL_AGE_MIN_NS);
         self.age_anchor_ns = 0;
         self.age_anchor_guard_ns = 0;
+        self.congestion_until_ns = 0;
     }
 
     pub fn set_cursor_recovery_window(&mut self, refresh_interval_ns: u64) {
@@ -161,6 +165,19 @@ impl KmsWorkerDispatchModel {
     /// Scheduling only needs the dispatch budget, not the diagnostic
     /// percentiles. In the warm path this performs two rank selections
     /// instead of five, preserving the exact prediction.
+    /// EBUSY is evidence of driver congestion, not ordinary dispatch cost.
+    /// A short cooldown disables optional late latching without changing
+    /// the fixed/variable presentation reservation.
+    pub fn note_busy(&mut self, now_ns: u64) {
+        self.congestion_until_ns = self
+            .congestion_until_ns
+            .max(now_ns.saturating_add(CONGESTION_COOLDOWN_NS));
+    }
+
+    pub fn is_congested_at(&self, now_ns: u64) -> bool {
+        now_ns < self.congestion_until_ns
+    }
+
     pub fn has_warm_dispatch_history(&self) -> bool {
         self.dispatch_duration_ns.len() >= WARM_PAIRED_SAMPLES
     }
@@ -430,6 +447,21 @@ mod tests {
                 model.budget().dispatch_budget_ns
             );
         }
+    }
+
+    #[test]
+    fn busy_feedback_extends_cooldown_without_changing_dispatch_budget() {
+        let mut model = KmsWorkerDispatchModel::default();
+        model.record_worker_service(20, 30, 50);
+        let budget = model.dispatch_budget_ns();
+        model.note_busy(10);
+        assert!(model.is_congested_at(10));
+        model.note_busy(100);
+        assert!(model.is_congested_at(100 + CONGESTION_COOLDOWN_NS - 1));
+        assert!(!model.is_congested_at(100 + CONGESTION_COOLDOWN_NS));
+        assert_eq!(model.dispatch_budget_ns(), budget);
+        model.note_busy(u64::MAX - 1);
+        assert!(model.is_congested_at(u64::MAX - 1));
     }
 
     #[test]
