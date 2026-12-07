@@ -698,13 +698,15 @@ mod adaptive_overlap_cost {
     #[test]
     fn feedback_widens_on_proven_lateness_and_backs_off_after_discards() {
         let mut f = VrrOverlapFeedback::default();
-        f.presented(None);
+        f.presented(1, None);
         assert_eq!(f.margin_ns(), 0);
-        f.presented(Some(400_000));
-        f.presented(Some(400_000));
-        f.presented(Some(400_000));
+        f.presented(2, Some(400_000));
+        f.presented(3, Some(400_000));
+        f.presented(4, Some(400_000));
         assert_eq!(f.margin_ns(), 200_000);
-        f.presented(Some(0));
+        f.presented(5, Some(0));
+        assert_eq!(f.margin_ns(), 200_000);
+        f.presented(6, Some(-200_000));
         assert_eq!(f.margin_ns(), 195_000);
         f.discarded(100, P);
         assert!(f.permits(100));
@@ -712,6 +714,21 @@ mod adaptive_overlap_cost {
         assert!(!f.permits(200));
         assert!(f.permits(200 + 4 * P));
         assert_eq!(f.margin_ns(), 145_000);
+    }
+
+    #[test]
+    fn feedback_does_not_reward_partial_overlap_or_compound_stale_discards() {
+        let mut f = VrrOverlapFeedback::default();
+        // Ready 2ms after predecessor, but well before successor.
+        f.presented(1, Some(2_000_000));
+        assert_eq!(f.margin_ns(), 100_000);
+        f.discarded(2, P);
+        f.presented(3, None); // uncertain fence cannot clear a discard
+        f.discarded(4, P);
+        assert!(!f.permits(4));
+        let later = 2_000_000_000;
+        f.discarded(later, P);
+        assert!(f.permits(later));
     }
 
     #[test]

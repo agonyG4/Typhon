@@ -1663,6 +1663,7 @@ pub(crate) fn abandon_overtaken_ready(
     server: &mut OwnCompositorServer,
     output_transactions: &mut OutputTransactionLedger,
     presented_at: MonotonicTimestampNs,
+    feedback: Option<&mut super::super::vrr_cadence::VrrCadenceRecorder>,
 ) -> NativeResult<()> {
     let swapchain = explicit.swapchain_mut()?;
     abandon_overtaken_ready_on_swapchain(
@@ -1675,7 +1676,11 @@ pub(crate) fn abandon_overtaken_ready(
         server,
         output_transactions,
         presented_at,
-    )
+    )?;
+    if owner.reservation.overlap_context().is_some() {
+        if let Some(recorder) = feedback { recorder.note_overlap_discarded(presented_at.get()); }
+    }
+    Ok(())
 }
 
 fn abandon_overtaken_ready_on_swapchain(
@@ -1869,6 +1874,7 @@ pub(crate) fn terminalize_unsubmitted_frame_for_reconfiguration(
             server,
             output_transactions,
             retired_at,
+            None, // Output lifetime is reset by reconfiguration.
         )?;
     } else {
         validate_reconfiguration_frame_ownership(
@@ -3704,6 +3710,7 @@ impl NativeRuntime {
                                     server,
                                     output_transactions,
                                     presented_at,
+                                    Some(vrr_cadence),
                                 );
                                 let suspended_recovery = recover_or_arm_suspended_output_ownership(
                                     explicit,
@@ -3850,6 +3857,7 @@ impl NativeRuntime {
                                 server,
                                 output_transactions,
                                 presented_at,
+                                Some(vrr_cadence),
                             )?;
                         }
                     }
@@ -3932,11 +3940,8 @@ impl NativeRuntime {
                                     NativePerfField::u64("transaction_id", owner.transaction_id.get()),
                                     NativePerfField::u64("abandoned_render_wall_ns", render_times.map_or(0, |(start,end)| end.get().saturating_sub(start.get()))),
                                 ]);
-                                if matches!(owner.reservation, crate::native_output::presentation::transaction::FramePresentationReservation::DeferredVrr(intent) if intent.context().is_some()) {
-                                    vrr_cadence.note_overlap_discarded(presented_at.get());
-                                }
                                 abandon_overtaken_ready(explicit, owner, *output_epoch, scene_history,
-                                    frame_pacing, frame_scheduler, server, output_transactions, presented_at)?;
+                                    frame_pacing, frame_scheduler, server, output_transactions, presented_at, Some(vrr_cadence))?;
                                 recover_or_arm_suspended_output_ownership(explicit,event_loop,output_render_fence_token)?;
                                 *queued_redraw_requested = true;
                             }
@@ -4132,13 +4137,24 @@ impl NativeRuntime {
                             if variable_physical_violation.is_some() {
                                 vrr_cadence.note_overlap_discarded(presented_at.get());
                             } else {
-                                // Use actual successor presentation readiness relative to its
-                                // earliest physical opportunity, not render-return time.
-                                let late = match (frame.fence_signal,variable.timing()) {
-                                    (Some((at,FenceTimestampQuality::ExactSyncFile)),oblivion_one::native::presentation_timing::PresentationTiming::VrrWindow { earliest_present,.. }) => Some(at.get().saturating_sub(earliest_present.get())),
+                                // The bound VRR window anchor is the exact predecessor
+                                // completion, not the successor's earliest presentation.
+                                let evidence = match (frame.fence_signal,variable.timing()) {
+                                    (Some((at,FenceTimestampQuality::ExactSyncFile)),oblivion_one::native::presentation_timing::PresentationTiming::VrrWindow { anchor,earliest_present,.. }) => {
+                                        let offset = (i128::from(at.get())-i128::from(anchor.get())).clamp(i128::from(i64::MIN),i128::from(i64::MAX)) as i64;
+                                        Some((offset,at.get().saturating_sub(earliest_present.get())))
+                                    }
                                     _ => None,
                                 };
-                                vrr_cadence.note_overlap_presented(late);
+                                vrr_cadence.note_overlap_presented(presented_at.get(),evidence.map(|(offset,_)|offset));
+                                if let Some((offset,successor_lateness)) = evidence {
+                                    perf.log("native.vrr_render_ahead", || vec![
+                                        NativePerfField::str("action","feedback"),
+                                        NativePerfField::u64("preparation_lateness_ns",offset.max(0) as u64),
+                                        NativePerfField::u64("predecessor_slack_ns",offset.saturating_neg().max(0) as u64),
+                                        NativePerfField::u64("successor_ready_lateness_ns",successor_lateness),
+                                    ]);
+                                }
                             }
                         }
                         // Variable presentation has no fixed target or commit deadline. Keep

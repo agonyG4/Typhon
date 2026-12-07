@@ -304,6 +304,14 @@ impl FramePresentationReservation {
         }
     }
 
+    pub(crate) const fn overlap_context(self) -> Option<oblivion_one::native::vrr_window::VrrOverlapContext> {
+        match self {
+            Self::Variable(reservation) => reservation.overlap_context(),
+            Self::DeferredVrr(intent) => intent.context(),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn physical_opportunity(self) -> Option<PresentationOpportunity> {
         match self {
             Self::Fixed(target) => Some(target.physical_opportunity()),

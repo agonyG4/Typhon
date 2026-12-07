@@ -362,6 +362,7 @@ pub(crate) struct WorkerShared {
     // Serializes shutdown admission with the complete submit ownership
     // transition: successful ioctl return through WorkerInFlight publication.
     pub(crate) submit_gate: Mutex<()>,
+    pub(crate) vrr_owner_epoch: std::sync::OnceLock<Arc<AtomicU64>>,
     pub(crate) work_wakeup: Condvar,
     // Used only by the worker's planned-submit deadline sleep. Cursor offers,
     // queue traffic and pageflip acks never wake it; only lifecycle exits do.
@@ -683,6 +684,7 @@ impl WorkerShared {
                 primary_geometry_probe_executing: false,
             }),
             submit_gate: Mutex::new(()),
+            vrr_owner_epoch: std::sync::OnceLock::new(),
             work_wakeup: Condvar::new(),
             deadline_wakeup: Condvar::new(),
             results: Mutex::new(VecDeque::new()),

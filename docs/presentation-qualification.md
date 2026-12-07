@@ -572,3 +572,29 @@ The main thread restores exact ownership and terminalizes the expired frame.
 Feedback adjusts lead margin using exact render-fence evidence, and
 repeated speculative discards impose a bounded cooldown. This remains a
 heuristic, and is not a new render-service estimator or a measured gain.
+
+
+### Adaptive VRR Render Ahead V2.1
+
+Preparation feedback measures the exact fence against the predecessor
+pageflip (the bound successor window's anchor). Successor readiness is
+reported separately. A signed 100 us deadband prevents premature margin
+decay near the predecessor; absent exact fence evidence does not reduce
+discard pressure. Discard history expires after one second. READY
+abandonment records feedback after successful terminalization through
+the common recovery helper, except reconfiguration (new output lifetime).
+Worker rejection paths also account for speculative discards.
+
+An armed predecessor-scoped wake remains due until the presentation
+planner consumes it. A deadline that has become due before installation
+is delivered by the existing absolute timerfd, not dropped. Policy
+resets clear both the pending and consumed wake identity.
+
+A shared atomic scene-owner epoch lets the KMS worker reject a changed
+owner generation immediately before submission and on retries, through
+the existing validation-invalidation recovery path. The epoch is
+conservative and compositor-wide; focus changes on another output can
+still invalidate speculation. This check does not revoke an ioctl that
+already passed admission, or substitute for scene/output validation.
+Full hardware qualification and per-output owner epoch isolation remain
+pending.

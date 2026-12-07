@@ -1063,6 +1063,7 @@ impl VrrCadenceRecorder {
             self.overlap_primary_streak = 0;
             self.overlap_generation = None;
             self.overlap_wake = None;
+            self.overlap_wake_consumed = None;
             self.overlap_feedback = Default::default();
         }
         self.desktop_cadence_unstable()
@@ -1079,7 +1080,10 @@ impl VrrCadenceRecorder {
         }
     }
     pub(crate) fn overlap_wake_ns(&self, transaction:u64, now:u64)->Option<u64> {
-        self.overlap_wake.filter(|&(id,at)| id==transaction && at>now).map(|(_,at)|at)
+        // A deadline which becomes due before timer installation is still
+        // live. Absolute timerfd deadlines at/past now wake immediately.
+        self.overlap_wake.filter(|&(id,_)| id==transaction && self.overlap_wake_consumed != Some(id))
+            .map(|(_,at)|at.max(now))
     }
     pub(crate) const fn overlap_feedback(&self)->oblivion_one::native::vrr_window::VrrOverlapFeedback {
         self.overlap_feedback
@@ -1087,8 +1091,8 @@ impl VrrCadenceRecorder {
     pub(crate) fn note_overlap_discarded(&mut self, now:u64) {
         if let Some(period)=self.shortest_interval_ns() { self.overlap_feedback.discarded(now,period); }
     }
-    pub(crate) fn note_overlap_presented(&mut self, late:Option<u64>) {
-        self.overlap_feedback.presented(late);
+    pub(crate) fn note_overlap_presented(&mut self, now:u64, offset:Option<i64>) {
+        self.overlap_feedback.presented(now,offset);
     }
 
     pub(crate) const fn secondary_hold(&self) -> &super::secondary_hold::SecondaryFrameHold {
@@ -1709,8 +1713,10 @@ mod tests {
         r.begin_overlap_cycle(50);
         r.arm_overlap_wake(1,100,50);
         assert_eq!(r.overlap_wake_ns(1,50),Some(100));
-        r.begin_overlap_cycle(100);
-        r.arm_overlap_wake(1,120,100);
+        assert_eq!(r.overlap_wake_ns(1,100),Some(100));
+        assert_eq!(r.overlap_wake_ns(1,101),Some(101));
+        r.begin_overlap_cycle(101);
+        r.arm_overlap_wake(1,120,101);
         assert_eq!(r.overlap_wake_ns(1,100),None);
         r.arm_overlap_wake(2,150,100);
         assert_eq!(r.overlap_wake_ns(2,100),Some(150));

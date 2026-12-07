@@ -162,6 +162,7 @@ pub(crate) enum ValidationBaseInvalidationReason {
     GenerationChanged,
     BundleMismatch,
     SpeculativeExpired,
+    SpeculativeContextChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +200,11 @@ impl KmsWorkerQuiesceHandle {
 }
 
 impl KmsCommitWorkerHandle {
+    pub(crate) fn bind_vrr_owner_epoch(&self, epoch: Arc<std::sync::atomic::AtomicU64>) {
+        // One compositor instance supplies the epoch for this output worker.
+        self.shared.vrr_owner_epoch.get_or_init(|| epoch);
+    }
+
     #[cfg(test)]
     pub(crate) fn with_queued_job_for_test(job: KmsCommitJob) -> Self {
         let result_fd = create_eventfd().expect("test KMS worker eventfd");
@@ -1203,7 +1209,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         let pre_submit_completed_at = monotonic_now_ns();
         loop {
             set_worker_phase(&shared, KmsWorkerPhase::SubmitIoctl);
-            let mut speculative_expired = false;
+            let mut speculative_rejection = None;
             let submission = {
                 let _submit_gate = shared
                     .submit_gate
@@ -1226,9 +1232,17 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     };
                     drop(state);
                     let submit_started_at = monotonic_now_ns();
-                    if job.reservation.variable().and_then(|r|r.overlap_context())
-                        .is_some_and(|context|submit_started_at > context.expires_at.get()) {
-                        speculative_expired = true;
+                    let overlap = job.reservation.overlap_context();
+                    speculative_rejection = overlap.and_then(|context| {
+                        if submit_started_at > context.expires_at.get() {
+                            Some(ValidationBaseInvalidationReason::SpeculativeExpired)
+                        } else if context.owner_generation.is_some_and(|(_,generation)| {
+                            shared.vrr_owner_epoch.get().is_none_or(|epoch| epoch.load(std::sync::atomic::Ordering::Acquire) != generation)
+                        }) {
+                            Some(ValidationBaseInvalidationReason::SpeculativeContextChanged)
+                        } else { None }
+                    });
+                    if speculative_rejection.is_some() {
                         None
                     } else {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1262,13 +1276,13 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     }
                 }
             };
-            if speculative_expired {
+            if let Some(reason) = speculative_rejection {
                 shared.metrics.jobs_rejected.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                 if !publish_terminal_sidecar_return(&shared,job.owners.primary_transaction_id(),CursorSidecarReturnReason::RequiredPrimaryTerminal) { return; }
                 invalidate_queued_dependents(&shared,job.identity(),ValidationBaseInvalidationReason::PredecessorTerminal);
                 if !publish_event(&shared,KmsWorkerEvent::ValidationBaseInvalidated {
                     expected:job.validation_base, job, established:None,
-                    reason:ValidationBaseInvalidationReason::SpeculativeExpired,
+                    reason,
                 }) { return; }
                 break;
             }

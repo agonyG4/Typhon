@@ -420,6 +420,9 @@ pub(super) fn queue_explicit_composited_frame(
         test_policy,
         ready_submit,
     };
+    if reservation.overlap_context().is_some() {
+        worker.bind_vrr_owner_epoch(server.vrr_owner_epoch());
+    }
     let queued_descriptor = output_transactions
         .transaction(transaction_id)
         .ok_or_else(|| io::Error::other("queued worker transaction disappeared"))?;
@@ -1724,6 +1727,7 @@ impl NativeRuntime {
                 }
             }
             KmsWorkerEvent::TestRejected { job, error } => {
+                let speculative = job.reservation.overlap_context().is_some();
                 if matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
                     && let Some(key) = job
                         .owners
@@ -1742,8 +1746,10 @@ impl NativeRuntime {
                     self.head.scanout.note_direct_test_only(duration_ns, true);
                 }
                 self.fail_queued_worker_job(job, error, WorkerRejectionKind::TestOnly)?;
+                if speculative { self.head.vrr_cadence.note_overlap_discarded(monotonic_now_ns()?); }
             }
             KmsWorkerEvent::SubmitRejected { job, error } => {
+                let speculative = job.reservation.overlap_context().is_some();
                 if matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
                     && let Some(key) = job
                         .owners
@@ -1765,13 +1771,16 @@ impl NativeRuntime {
                     self.head.scanout.note_direct_real_submit_attempt(true);
                 }
                 self.fail_queued_worker_job(job, error, WorkerRejectionKind::RealSubmit)?;
+                if speculative { self.head.vrr_cadence.note_overlap_discarded(monotonic_now_ns()?); }
             }
             KmsWorkerEvent::BusyExhausted { job, error } => {
+                let speculative = job.reservation.overlap_context().is_some();
                 self.queued_redraw_requested = true;
                 if matches!(job.kind, AtomicCommitKind::DirectPrimary { .. }) {
                     self.head.scanout.note_direct_real_submit_attempt(true);
                 }
                 self.fail_queued_worker_job(job, error, WorkerRejectionKind::RealSubmit)?;
+                if speculative { self.head.vrr_cadence.note_overlap_discarded(monotonic_now_ns()?); }
             }
             KmsWorkerEvent::BusyDeferred {
                 retry_not_before_ns,
@@ -1861,7 +1870,7 @@ impl NativeRuntime {
                 drop(sidecar);
             }
             KmsWorkerEvent::ValidationBaseInvalidated { job, reason, .. } => {
-                let expired_transaction = (reason == ValidationBaseInvalidationReason::SpeculativeExpired).then_some(job.transaction_id);
+                let expired_transaction = matches!(reason, ValidationBaseInvalidationReason::SpeculativeExpired | ValidationBaseInvalidationReason::SpeculativeContextChanged).then_some(job.transaction_id);
                 let disposition = validation_base_invalidation_disposition(
                     self.session.permits_output(),
                     self.shutdown.is_shutting_down(),
@@ -1887,11 +1896,11 @@ impl NativeRuntime {
                                 &mut self.head.scene_history,&mut self.head.frame_pacing,
                                 &mut self.head.frame_scheduler,&mut self.server,
                                 &mut self.head.output_transactions,now,
+                                Some(&mut self.head.vrr_cadence),
                             )?;
                             super::cycle::recover_or_arm_suspended_output_ownership(
                                 explicit,&mut self.event_loop,&mut self.head.output_render_fence_token,
                             )?;
-                            self.head.vrr_cadence.note_overlap_discarded(now.get());
                             queue_visual_work(&mut self.head.frame_pacing,&mut self.head.frame_scheduler,
                                 now.get(),self.server.render_generation(),NativeVisualWorkQueueReason::OwnershipRecovery)?;
                         }

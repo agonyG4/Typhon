@@ -1766,9 +1766,6 @@ impl NativeRuntime {
                             NativePerfField::u64("transaction_id", owner.transaction_id.get()),
                         ]
                     });
-                    if owner.reservation.variable().is_some_and(|v| v.overlap_context().is_some()) {
-                        vrr_cadence.note_overlap_discarded(now.get());
-                    }
                     super::cycle::abandon_overtaken_ready(
                         explicit,
                         owner,
@@ -1779,6 +1776,7 @@ impl NativeRuntime {
                         server,
                         output_transactions,
                         now,
+                        Some(vrr_cadence),
                     )?;
                     super::cycle::recover_or_arm_suspended_output_ownership(
                         explicit,
@@ -3045,6 +3043,7 @@ impl NativeRuntime {
                                         server,
                                         output_transactions,
                                         MonotonicTimestampNs::new(ready_at_ns),
+                                        Some(vrr_cadence),
                                     )?;
                                     deferred_o1_safely_abandoned = true;
                                 } else {

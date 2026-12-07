@@ -662,6 +662,7 @@ impl NativeRuntime {
                             &mut self.server,
                             &mut self.head.output_transactions,
                             MonotonicTimestampNs::new(settled.ready_at_ns),
+                            Some(&mut self.head.vrr_cadence),
                         )?,
                         _ => {
                             return Err(io::Error::other(
@@ -827,9 +828,6 @@ impl NativeRuntime {
                         NativePerfField::u64("transaction_id", owner.transaction_id.get()),
                     ]
                 });
-                if matches!(owner.reservation, FramePresentationReservation::DeferredVrr(intent) if intent.context().is_some()) {
-                    self.head.vrr_cadence.note_overlap_discarded(now.get());
-                }
                 super::cycle::abandon_overtaken_ready(
                     explicit,
                     owner,
@@ -840,6 +838,7 @@ impl NativeRuntime {
                     &mut self.server,
                     &mut self.head.output_transactions,
                     now,
+                    Some(&mut self.head.vrr_cadence),
                 )?;
                 super::cycle::recover_or_arm_suspended_output_ownership(
                     explicit,

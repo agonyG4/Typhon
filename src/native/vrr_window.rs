@@ -294,6 +294,7 @@ pub struct VrrOverlapFeedback {
     margin_ns: u64,
     discard_streak: u8,
     cooldown_until_ns: u64,
+    last_discard_ns: Option<u64>,
 }
 impl VrrOverlapFeedback {
     pub const fn margin_ns(self) -> u64 {
@@ -302,7 +303,21 @@ impl VrrOverlapFeedback {
     pub fn permits(self, now_ns: u64) -> bool {
         now_ns >= self.cooldown_until_ns
     }
+    fn decay_discard_history(&mut self, now_ns: u64) {
+        // Isolated discards from a previous workload must not compound.
+        if self
+            .last_discard_ns
+            .is_some_and(|last| now_ns < last || now_ns - last > 1_000_000_000)
+        {
+            self.discard_streak = 0;
+            self.last_discard_ns = None;
+            self.cooldown_until_ns = 0;
+        }
+    }
+
     pub fn discarded(&mut self, now_ns: u64, period_ns: u64) {
+        self.decay_discard_history(now_ns);
+        self.last_discard_ns = Some(now_ns);
         self.discard_streak = self.discard_streak.saturating_add(1).min(5);
         self.margin_ns = self.margin_ns.saturating_sub(25_000);
         if self.discard_streak >= 2 {
@@ -310,19 +325,24 @@ impl VrrOverlapFeedback {
             self.cooldown_until_ns = now_ns.saturating_add(period_ns.saturating_mul(periods));
         }
     }
-    pub fn presented(&mut self, render_ready_lateness_ns: Option<u64>) {
+    /// Signed fence offset relative to the actual predecessor pageflip.
+    /// A frame can be ready for its successor without fully hiding render
+    /// service behind the predecessor. Those are different measurements.
+    pub fn presented(&mut self, now_ns: u64, preparation_offset_ns: Option<i64>) {
+        self.decay_discard_history(now_ns);
+        let Some(offset) = preparation_offset_ns else {
+            return;
+        };
         self.discard_streak = self.discard_streak.saturating_sub(1);
-        // Only an exact fence proves lateness; no training on uncertain times.
-        if let Some(late) = render_ready_lateness_ns {
-            if late > 100_000 {
-                self.margin_ns = self
-                    .margin_ns
-                    .saturating_add(late.min(100_000))
-                    .min(200_000);
-            } else {
-                self.margin_ns = self.margin_ns.saturating_sub(5_000);
-            }
+        if offset > 100_000 {
+            self.margin_ns = self
+                .margin_ns
+                .saturating_add((offset as u64).min(100_000))
+                .min(200_000);
+        } else if offset < -100_000 {
+            self.margin_ns = self.margin_ns.saturating_sub(5_000);
         }
+        // Deadband: neither reward nor penalize sub-100 us timing noise.
     }
 }
 

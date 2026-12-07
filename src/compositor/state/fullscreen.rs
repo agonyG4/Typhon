@@ -272,7 +272,7 @@ impl CompositorState {
     pub(in crate::compositor) fn set_fullscreen_presentation_owner(&mut self, surface_id: u32) {
         let changed = self.fullscreen_presentation_roots.last().copied() != Some(surface_id);
         if changed {
-            self.vrr_owner_generation = self.vrr_owner_generation.wrapping_add(1);
+            self.vrr_owner_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
             self.fullscreen_presentation_roots
                 .retain(|&root| root != surface_id);
             self.fullscreen_presentation_roots.push(surface_id);
@@ -298,7 +298,7 @@ impl CompositorState {
         self.fullscreen_presentation_roots
             .retain(|&root| root != surface_id);
         if self.fullscreen_presentation_roots.len() != previous_len {
-            self.vrr_owner_generation = self.vrr_owner_generation.wrapping_add(1);
+            self.vrr_owner_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
             self.refresh_presentation_feedback_eligibility();
             if self.surface_tree_generation.is_none() {
                 self.refresh_effect_scene_summary();
