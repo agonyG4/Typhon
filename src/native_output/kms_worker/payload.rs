@@ -408,6 +408,11 @@ impl KmsCommitJob {
             return Err(KmsCommitPayloadError::TransactionIdentityMismatch);
         }
         self.validate_presentation_timing_domain()?;
+        // A bundle cannot establish its own prerequisite. Compare the stable
+        // token, even if cursor fusion later changes the owner identity.
+        if matches!(self.validation_base, KmsValidationBase::Predecessor(required) if required.token == self.token) {
+            return Err(KmsCommitPayloadError::ValidationBaseMismatch);
+        }
         match self.validation_base {
             KmsValidationBase::Presented {
                 output_id,

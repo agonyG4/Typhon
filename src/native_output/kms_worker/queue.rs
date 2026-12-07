@@ -763,11 +763,7 @@ impl WorkerShared {
                 if state
                     .inflight
                     .is_some_and(|inflight| inflight.bundle == required)
-                    || state.executing_primary.is_some()
-                    || state.queued.front().is_some_and(|job| {
-                        job.kind.is_primary()
-                            && matches!(job.primary, super::KmsPrimaryUpdate::Framebuffer { .. })
-                    })
+                    || state.executing_bundle_identity == Some(required)
                 {
                     ValidationBaseDisposition::Wait
                 } else {
@@ -1350,6 +1346,21 @@ mod cancellation_tests {
             framebuffer_id: 42,
         };
         job
+    }
+
+    #[test]
+    fn orphan_dependency_never_waits_on_itself_or_an_unrelated_primary() {
+        let shared = WorkerShared::new(create_eventfd().unwrap());
+        let mut state = shared.state.lock().unwrap();
+        let required = composited_job(900, 1900).identity();
+        let mut orphan = composited_job(901, 1901);
+        orphan.validation_base = KmsValidationBase::Predecessor(required);
+        state.queued.push_back(orphan);
+        assert_eq!(WorkerShared::validation_base_disposition(&state, KmsValidationBase::Predecessor(required)), ValidationBaseDisposition::Invalidated);
+        state.executing_bundle_identity = Some(composited_job(902, 1902).identity());
+        assert_eq!(WorkerShared::validation_base_disposition(&state, KmsValidationBase::Predecessor(required)), ValidationBaseDisposition::Invalidated);
+        state.executing_bundle_identity = Some(required);
+        assert_eq!(WorkerShared::validation_base_disposition(&state, KmsValidationBase::Predecessor(required)), ValidationBaseDisposition::Wait);
     }
 
     #[test]
