@@ -242,6 +242,7 @@ impl CompositorState {
             return;
         }
         let was_hidden = self.session_lock.hides_content();
+        self.vrr_owner_epochs.invalidate_all();
         self.session_lock.phase = SessionLockPhase::Locked;
         self.session_lock.owner = Some(lock);
         self.session_lock.locked_sent = false;
@@ -260,6 +261,7 @@ impl CompositorState {
     }
 
     fn end_session_lock(&mut self) {
+        self.vrr_owner_epochs.invalidate_all();
         self.session_lock.phase = SessionLockPhase::Unlocked;
         self.session_lock.owner = None;
         self.session_lock.locked_sent = false;
@@ -270,6 +272,7 @@ impl CompositorState {
     }
 
     fn abandon_session_lock(&mut self) {
+        self.vrr_owner_epochs.invalidate_all();
         self.session_lock.phase = SessionLockPhase::Abandoned;
         self.session_lock.owner = None;
         self.session_lock.locked_sent = false;

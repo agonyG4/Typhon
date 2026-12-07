@@ -1165,7 +1165,10 @@ impl CompositorState {
         scene_effect: bool,
     ) -> u64 {
         if matches!(cause, RenderGenerationCause::WorkspaceSwitch | RenderGenerationCause::WorkspaceOverview |
-            RenderGenerationCause::WorkspaceMove | RenderGenerationCause::OutputChange) {
+            RenderGenerationCause::WorkspaceMove | RenderGenerationCause::OutputChange |
+            RenderGenerationCause::SurfaceUnmap | RenderGenerationCause::WindowMode |
+            RenderGenerationCause::WindowStack | RenderGenerationCause::WindowMinimize |
+            RenderGenerationCause::WindowRestore) {
             self.vrr_owner_epochs.invalidate_all();
         }
         if self.layout_batch_depth > 0 {

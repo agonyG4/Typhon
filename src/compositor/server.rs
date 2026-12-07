@@ -2701,10 +2701,10 @@ impl OwnCompositorServer {
 
     pub fn vrr_scheduler_observation(
         &self, policy: VrrPolicy,
-    ) -> (FullscreenRenderPlanMetrics, VrrPolicy, Option<(u32, u64)>) {
+    ) -> (FullscreenRenderPlanMetrics, VrrPolicy, Option<u32>, Option<(u32, u64)>) {
         let metrics = self.state.fullscreen_render_plan_metrics();
         let (policy, root) = self.vrr_scene_policy(policy, metrics);
-        (metrics, policy, root.and_then(|root| self.state.vrr_owner_content(root)))
+        (metrics, policy, root, root.and_then(|root| self.state.vrr_owner_content(root)))
     }
 
     pub fn fullscreen_cadence_owner_content(&self) -> Option<(u32, u64)> {

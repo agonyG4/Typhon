@@ -599,14 +599,18 @@ impl NativeRuntime {
         );
         let workspace_animation_work =
             server.tick_workspace_overview() | server.workspace_presentation_active();
-        let (fullscreen_metrics, scene_vrr_policy, owner) = server.vrr_scheduler_observation(*vrr_policy);
+        let (fullscreen_metrics, scene_vrr_policy, owner_root, owner) = server.vrr_scheduler_observation(*vrr_policy);
         let refresh_control = kms_backend.refresh_control_capabilities();
         let generation_rejected = matches!(&**scanout, NativeScanoutBackend::AtomicEglGbm(explicit)
             if explicit.vrr_generation_rejected(output_epoch.get()));
         let refresh_availability = vrr_cadence.update_refresh_control(
             output_epoch.get(),refresh_control,generation_rejected,scheduler_now.get());
         let vrr_policy = &scene_vrr_policy;
-        vrr_cadence.set_desktop_context(refresh_availability.available() && scene_vrr_policy == VrrPolicy::On && owner.is_none(), scheduler_now.get());
+        if refresh_availability.available() {
+            vrr_cadence.update_cadence_owner_context(scene_vrr_policy,owner_root,
+                server.vrr_owner_generation(output_transactions.output_id()),scheduler_now.get());
+        }
+        vrr_cadence.set_desktop_context(refresh_availability.available() && scene_vrr_policy == VrrPolicy::On && owner_root.is_none(), scheduler_now.get());
         if let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout {
             explicit.set_desktop_vrr_cadence_unstable(vrr_cadence.desktop_cadence_unstable());
         }

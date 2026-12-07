@@ -3120,12 +3120,17 @@ impl NativeRuntime {
                 if explicit.vrr_generation_rejected(output_epoch.get()));
             let availability = vrr_cadence.update_refresh_control(
                 output_epoch.get(),control,generation_rejected,compositor_receive_ns);
-            if vrr_present_kind.is_some()
-                && *vrr_policy == VrrPolicy::On
-                && availability.available()
-            {
-                let (policy, root) = server.vrr_scene_policy(*vrr_policy, server.fullscreen_render_plan_metrics());
-                vrr_cadence.set_desktop_context(policy == VrrPolicy::On && root.is_none(), compositor_receive_ns);
+            let mut observed_policy = *vrr_policy;
+            if vrr_present_kind.is_some() && *vrr_policy != VrrPolicy::Off && availability.available() {
+                let epoch=server.vrr_owner_generation(output_transactions.output_id());
+                if *vrr_policy == VrrPolicy::On || !vrr_cadence.cadence_owner_epoch_matches(epoch) {
+                    let (policy, root) = server.vrr_scene_policy(*vrr_policy, server.fullscreen_render_plan_metrics());
+                    vrr_cadence.update_cadence_owner_context(policy,root,epoch,compositor_receive_ns);
+                    vrr_cadence.set_desktop_context(policy == VrrPolicy::On && root.is_none(), compositor_receive_ns);
+                    observed_policy=policy;
+                } else {
+                    observed_policy=vrr_cadence.cadence_owner_policy().unwrap_or(*vrr_policy);
+                }
             }
             let mut vrr_observation = vrr_present_kind.map(|kind| {
                 let pending_kind = atomic_commit_arbiter.pending_atomic_kind();
@@ -3143,7 +3148,7 @@ impl NativeRuntime {
                     physical_qualified: cursor_commit && cursor_physical_qualified,
                     confirmed_mode: confirmed_kms_presentation.mode,
                     capabilities: super::super::vrr_cadence::VrrCapabilities {
-                        policy: *vrr_policy,
+                        policy: observed_policy,
                         control,
                         generation_rejected,
                     },

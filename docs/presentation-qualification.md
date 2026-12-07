@@ -682,3 +682,24 @@ no synthetic refresh is generated, and no service deadline is derived
 from the EDID minimum. Trace fields expose band, stable side, crossing
 count, active guard and desktop fallbacks. Physical LFC remains the
 driver/panel's responsibility; hardware flicker improvement is unmeasured.
+
+
+### P5.5 — Synchronization audit
+
+Cadence learning is scoped to the effective policy, exact root and
+output-local owner epoch. A change invalidates floor learning, desktop
+prediction, secondary hold, overlap feedback and pending speculative
+wake without deleting physical KMS settlement evidence. Transactions
+created before the new scope cannot qualify learning. Planner and
+pageflip paths agree on the root independently of published content
+sequence. Auto pageflips reuse the cached policy on an unchanged epoch;
+On and changed epochs re-evaluate the scene. Structural visibility
+changes conservatively invalidate owner tokens. Session lock transitions
+invalidate before changing phase. A qualified cursor-only completion
+breaks the floor sample chain but cannot immediately cancel a proven
+250 ms guard; it cannot extend that guard either.
+
+No additional KMS credit, property write, timer or synthetic refresh is
+introduced. An epoch check cannot revoke an already admitted ioctl.
+The audit is software-only; physical VRR/LFC, multi-output behavior and
+flicker remain unqualified until hardware validation.

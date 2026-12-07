@@ -874,6 +874,7 @@ struct FloorTransitionGovernor {
     crossing_count: usize,
     next_crossing: usize,
     last_sample_ns: Option<u64>,
+    guard_until_ns: Option<u64>,
 }
 
 impl FloorTransitionGovernor {
@@ -892,13 +893,24 @@ impl FloorTransitionGovernor {
     }
 
     fn unstable(&self, now: u64) -> bool {
-        self.fresh(now) && self.recent_crossings(now) >= FLOOR_CROSSINGS
+        self.guard_until_ns.is_some_and(|until| now < until)
+            || (self.fresh(now) && self.recent_crossings(now) >= FLOOR_CROSSINGS)
     }
 
     fn observe(&mut self, current: VrrPresentObservation, shortest: Option<u64>, longest: Option<u64>, qualified: bool) {
         let (Some(shortest), Some(floor)) = (shortest, longest) else {
             self.reset(); return;
         };
+        if qualified && current.physical_qualified
+            && current.kind == VrrPresentKind::CursorOnly
+            && current.confirmed_mode == OutputPresentationMode::AdaptiveSync
+            && current.timestamp_uncertainty_ns.is_some_and(|u|u<=VRR_FLOOR_TOLERANCE_NS)
+        {
+            let until=self.guard_until_ns.filter(|until|current.presented_at_ns<*until);
+            self.reset();
+            self.guard_until_ns=until;
+            return;
+        }
         if !qualified || !current.physical_qualified
             || current.kind != VrrPresentKind::Primary
             || current.confirmed_mode != OutputPresentationMode::AdaptiveSync
@@ -953,6 +965,9 @@ impl FloorTransitionGovernor {
             self.crossing_count=(self.crossing_count+1).min(FLOOR_CROSSINGS);
         }
         self.stable_side=band;
+        if self.recent_crossings(now) >= FLOOR_CROSSINGS {
+            self.guard_until_ns=Some(now.saturating_add(GATE_IDLE_GAP_NS));
+        }
     }
 }
 
@@ -1021,6 +1036,8 @@ pub(crate) struct VrrCadenceRecorder {
     refresh_control_epoch: Option<(u64, VariableRefreshAvailability)>,
     refresh_control_since_ns: Option<u64>,
     floor_transition: FloorTransitionGovernor,
+    cadence_owner_context: Option<(VrrPolicy, Option<u32>, (u64,u64))>,
+    cadence_owner_since_ns: Option<u64>,
     /// Holds secondary-only frames for a fullscreen cadence owner.
     secondary_hold: super::secondary_hold::SecondaryFrameHold,
     /// Pointer-change-to-pageflip age of the latest cursor-only present.
@@ -1073,6 +1090,8 @@ impl VrrCadenceRecorder {
             refresh_control_epoch: None,
             refresh_control_since_ns: None,
             floor_transition: FloorTransitionGovernor::default(),
+            cadence_owner_context: None,
+            cadence_owner_since_ns: None,
             secondary_hold: super::secondary_hold::SecondaryFrameHold::default(),
             last_cursor_age_ns: None,
             counters: VrrCadenceCounters::default(),
@@ -1172,6 +1191,8 @@ impl VrrCadenceRecorder {
                 self.desktop_gate.break_training();
             }
             self.refresh_control_since_ns = Some(now_ns);
+            self.cadence_owner_context = None;
+            self.cadence_owner_since_ns = None;
             self.floor_transition.reset();
             self.reset_floor_evidence();
             self.last_physical_present_ns = None;
@@ -1249,6 +1270,8 @@ impl VrrCadenceRecorder {
         } else {
             self.reset_desktop_gate();
             self.desktop_context_since_ns = None;
+            self.cadence_owner_context = None;
+            self.cadence_owner_since_ns = None;
             self.floor_transition.reset();
             self.reset_floor_evidence();
             // A pending secondary hold was earned under the previous policy.
@@ -1260,6 +1283,42 @@ impl VrrCadenceRecorder {
             self.overlap_feedback = Default::default();
         }
         self.desktop_cadence_unstable()
+    }
+
+    /// A cadence owner's root and output-local generation form the learning
+    /// domain. No receipt, prediction, hold or speculative credit crosses it.
+    /// The physical pageflip anchors remain valid for actual KMS settlement.
+    pub(crate) fn update_cadence_owner_context(
+        &mut self, policy: VrrPolicy, root: Option<u32>,
+        generation: (u64,u64), now_ns:u64,
+    ) {
+        let next = (policy,root,generation);
+        if self.cadence_owner_context == Some(next) { return; }
+        self.cadence_owner_context = Some(next);
+        self.cadence_owner_since_ns = Some(now_ns);
+        self.floor_transition.reset();
+        self.desktop_gate.open = false;
+        self.desktop_gate.break_training();
+        self.secondary_hold = Default::default();
+        self.overlap_primary_streak = 0;
+        self.overlap_generation = None;
+        self.overlap_wake = None;
+        self.overlap_wake_consumed = None;
+        self.overlap_feedback = Default::default();
+        self.reset_floor_evidence();
+    }
+
+    pub(crate) fn cadence_owner_policy(&self) -> Option<VrrPolicy> {
+        self.cadence_owner_context.map(|(policy,_,_)|policy)
+    }
+
+    pub(crate) fn cadence_owner_epoch_matches(&self, generation:(u64,u64)) -> bool {
+        self.cadence_owner_context.is_some_and(|(_,_,epoch)| epoch == generation)
+    }
+
+    fn owner_transaction_qualified(&self, observation: VrrPresentObservation) -> bool {
+        self.cadence_owner_since_ns.is_none_or(|since| observation.transaction_created_ns
+            .is_some_and(|created| created >= since && created <= observation.presented_at_ns))
     }
 
     /// During repeated qualified floor excursions, do not defer unrelated
@@ -1363,7 +1422,8 @@ impl VrrCadenceRecorder {
             observation.output_generation, observation.capabilities.control,
             observation.capabilities.generation_rejected, now,
         );
-        let control_transaction_qualified = self.refresh_transaction_qualified(observation);
+        let control_transaction_qualified = self.refresh_transaction_qualified(observation)
+            && self.owner_transaction_qualified(observation);
         // Only bounded, forward observations may train or anchor the scheduler.
         // Transaction/cursor settlement must still happen for an uncertain event.
         let valid_time = observation.physical_qualified
@@ -1535,7 +1595,8 @@ impl VrrCadenceRecorder {
 
     /// Trace-only evidence, never used by scheduler or KMS admission.
     pub(crate) fn observe_floor_diagnostics(&mut self, observation: VrrPresentObservation) {
-        if !observation.capabilities.relevant() || !self.refresh_transaction_qualified(observation) {
+        if !observation.capabilities.relevant() || !self.refresh_transaction_qualified(observation)
+            || !self.owner_transaction_qualified(observation) {
             self.reset_floor_evidence();
             return;
         }
@@ -2605,6 +2666,61 @@ mod tests {
             *now+=interval;
             g.observe(floor_sample(*now),Some(REFRESH_165),Some(20_833_333),true);
         }
+    }
+
+    #[test]
+    fn vrr_owner_context_switch_cannot_reuse_old_transaction_training() {
+        let mut r=VrrCadenceRecorder::new(VrrRange::discover(165_000,None,Some(48)));
+        let mut now=1_000_000_000;
+        r.update_cadence_owner_context(VrrPolicy::Auto,Some(7),(1,1),now);
+        for _ in 0..6 {
+            now+=REFRESH_165;
+            r.observe_scheduler_present(floor_sample(now));
+        }
+        assert!(r.overlap_upper_interval_ns(now,REFRESH_165).is_some());
+        r.arm_overlap_wake(9,now+100,now);
+        let old=now;
+        now+=1;
+        r.update_cadence_owner_context(VrrPolicy::Auto,Some(8),(1,2),now);
+        assert!(r.overlap_wake_ns(9,now).is_none());
+        assert!(r.has_recorded_physical_anchor(old));
+        for _ in 0..8 {
+            now+=REFRESH_165;
+            let mut o=floor_sample(now);
+            o.transaction_created_ns=Some(old);
+            r.observe_scheduler_present(o);
+            assert!(r.overlap_upper_interval_ns(now,REFRESH_165).is_none());
+        }
+        for i in 0..5 {
+            now+=REFRESH_165;
+            r.observe_scheduler_present(floor_sample(now));
+            assert_eq!(r.overlap_upper_interval_ns(now,REFRESH_165).is_some(),i==4);
+        }
+        // ABA on the same root is still a different generation.
+        r.update_cadence_owner_context(VrrPolicy::Auto,Some(7),(1,3),now);
+        assert!(r.overlap_upper_interval_ns(now,REFRESH_165).is_none());
+    }
+
+    #[test]
+    fn vrr_floor_guard_survives_cursor_without_extending_or_bridging_evidence() {
+        let mut g=FloorTransitionGovernor::default();
+        let mut now=1_000_000_000;
+        feed_floor(&mut g,&mut now,19_500_000,10);
+        for side in [22_200_000,19_500_000,22_200_000,19_500_000] {
+            feed_floor(&mut g,&mut now,side,3);
+        }
+        assert!(g.unstable(now));
+        let deadline=g.guard_until_ns.unwrap();
+        for _ in 0..5 {
+            now+=1_000_000;
+            let mut cursor=floor_sample(now);
+            cursor.kind=VrrPresentKind::CursorOnly;
+            g.observe(cursor,Some(REFRESH_165),Some(20_833_333),true);
+            assert!(g.unstable(now));
+            assert_eq!(g.guard_until_ns,Some(deadline));
+            assert_eq!(g.recent_crossings(now),0);
+        }
+        assert!(!g.unstable(deadline));
     }
 
     #[test]
