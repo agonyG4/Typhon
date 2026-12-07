@@ -1726,6 +1726,21 @@ fn coupled_sidecar_offered_after_freeze_is_returned_when_primary_completes() {
 }
 
 #[test]
+fn older_cursor_sidecar_cannot_evict_newer_revision_in_same_domain() {
+    let job = test_job(335);
+    let older = test_sidecar(&job, 902, CursorSidecarCoupling::Independent);
+    let mut newer = test_sidecar(&job, 903, CursorSidecarCoupling::Independent);
+    newer.revision = newer.revision.advance_motion();
+    let shared = Arc::new(super::queue::WorkerShared::new(super::queue::create_eventfd().unwrap()));
+    assert!(shared.offer_cursor_sidecar(newer.clone()).unwrap().is_none());
+    let rejected = shared.offer_cursor_sidecar(older).unwrap_err();
+    assert_eq!(rejected.reason, super::KmsWorkerAdmissionError::DuplicateCandidate);
+    assert_eq!(shared.state.lock().unwrap().cursor_sidecar.pending().unwrap().id, newer.id);
+    let other = test_sidecar(&job, 904, CursorSidecarCoupling::MustBundleWith(job.transaction_id));
+    assert!(!newer.supersedes(&other));
+}
+
+#[test]
 fn sidecar_mailbox_replaces_exactly_once_and_never_exceeds_one() {
     let job = test_job(335);
     let first = test_sidecar(&job, 902, CursorSidecarCoupling::Independent);

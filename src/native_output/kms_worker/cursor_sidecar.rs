@@ -45,6 +45,18 @@ pub(crate) struct CursorSidecar {
     pub(crate) validation_base: KmsValidationBase,
 }
 
+impl CursorSidecar {
+    pub(crate) fn supersedes(&self, incoming: &Self) -> bool {
+        self.transaction.output_id() == incoming.transaction.output_id()
+            && self.transaction.output_generation() == incoming.transaction.output_generation()
+            && self.crtc_id == incoming.crtc_id
+            && self.deadline == incoming.deadline
+            && self.validation_base == incoming.validation_base
+            && self.coupling == incoming.coupling
+            && self.revision.strictly_newer_than(incoming.revision)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct CursorSidecarMailbox {
     pending: Option<CursorSidecar>,

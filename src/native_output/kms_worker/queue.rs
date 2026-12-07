@@ -889,6 +889,14 @@ impl WorkerShared {
                 reason,
             });
         }
+        // Coalesce only within the same presentation domain. A stale update
+        // must not evict a newer cursor revision with the same obligations.
+        if state.cursor_sidecar.pending().is_some_and(|pending| pending.supersedes(&sidecar)) {
+            return Err(CursorSidecarOfferError {
+                sidecar: Box::new(sidecar),
+                reason: KmsWorkerAdmissionError::DuplicateCandidate,
+            });
+        }
         let replaced = state.cursor_sidecar.offer(sidecar);
         self.metrics
             .cursor_sidecars_materialized
