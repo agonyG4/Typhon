@@ -1506,8 +1506,11 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     } else {
                         Duration::from_micros(400)
                     };
-                    let retry_not_before_ns = monotonic_now_ns()
-                        .saturating_add(u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX));
+                    let retry_not_before_ns = retry_wake_at(
+                        monotonic_now_ns(),
+                        u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX),
+                        job.reservation.overlap_context().map(|context| context.expires_at.get()),
+                    );
                     if !publish_event(
                         &shared,
                         KmsWorkerEvent::BusyDeferred {
@@ -1606,6 +1609,13 @@ pub(crate) fn held_commit_policy() -> HeldCommitPolicy {
 
 // Adaptive mode is deliberately opt-in. It only holds a qualified primary
 // for a bounded interval and reserves twice the learned dispatch budget.
+// A speculative job must return to validation as soon as its lease expires,
+// even if a normal EBUSY backoff would sleep longer.
+fn retry_wake_at(now_ns: u64, delay_ns: u64, expiry_ns: Option<u64>) -> u64 {
+    let normal = now_ns.saturating_add(delay_ns);
+    expiry_ns.map_or(normal, |expiry| normal.min(expiry.saturating_add(1).max(now_ns)))
+}
+
 fn adaptive_held_wake(
     timing: KmsPresentationTiming,
     service_class: KmsServiceClass,
@@ -2395,4 +2405,15 @@ fn adaptive_held_commit_respects_slack_and_preserves_cursor_and_direct_policy() 
     assert_eq!(adaptive_held_wake(timing, KmsServiceClass::Primary, true, 900_000), 8_000_000);
     assert_eq!(adaptive_held_wake(timing, KmsServiceClass::DirectScanout, true, 200_000), 8_000_000);
     assert_eq!(adaptive_held_wake(timing, KmsServiceClass::CursorPlaneDelta, false, 200_000), timing.worker_wake_at_ns());
+}
+
+
+#[cfg(test)]
+#[test]
+fn speculative_retry_wakes_at_expiry_without_extending_lease() {
+    assert_eq!(retry_wake_at(100, 400, None), 500);
+    assert_eq!(retry_wake_at(100, 400, Some(200)), 201);
+    assert_eq!(retry_wake_at(100, 400, Some(50)), 100);
+    assert_eq!(retry_wake_at(100, 400, Some(900)), 500);
+    assert_eq!(retry_wake_at(u64::MAX - 1, 400, Some(u64::MAX)), u64::MAX);
 }
