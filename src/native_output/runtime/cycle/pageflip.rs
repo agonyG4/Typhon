@@ -3114,15 +3114,19 @@ impl NativeRuntime {
             // Pageflip handling can precede the next scene planning cycle.
             // Re-evaluate ownership before training. Non-capable outputs
             // cannot train this governor; avoid expensive scene analysis there.
+            let desktop_gate_before = vrr_cadence.desktop_cadence_unstable();
+            let control = kms_backend.refresh_control_capabilities();
+            let generation_rejected = matches!(&**scanout, NativeScanoutBackend::AtomicEglGbm(explicit)
+                if explicit.vrr_generation_rejected(output_epoch.get()));
+            let availability = vrr_cadence.update_refresh_control(
+                output_epoch.get(),control,generation_rejected,compositor_receive_ns);
             if vrr_present_kind.is_some()
                 && *vrr_policy == VrrPolicy::On
-                && kms_backend.atomic_connector_vrr_capable()
-                && kms_backend.atomic_crtc_vrr_property_available()
+                && availability.available()
             {
                 let (policy, root) = server.vrr_scene_policy(*vrr_policy, server.fullscreen_render_plan_metrics());
                 vrr_cadence.set_desktop_context(policy == VrrPolicy::On && root.is_none(), compositor_receive_ns);
             }
-            let desktop_gate_before = vrr_cadence.desktop_cadence_unstable();
             let mut vrr_observation = vrr_present_kind.map(|kind| {
                 let pending_kind = atomic_commit_arbiter.pending_atomic_kind();
                 super::super::vrr_cadence::VrrPresentObservation {
@@ -3140,8 +3144,8 @@ impl NativeRuntime {
                     confirmed_mode: confirmed_kms_presentation.mode,
                     capabilities: super::super::vrr_cadence::VrrCapabilities {
                         policy: *vrr_policy,
-                        connector_capable: kms_backend.atomic_connector_vrr_capable(),
-                        crtc_property_available: kms_backend.atomic_crtc_vrr_property_available(),
+                        control,
+                        generation_rejected,
                     },
                     output_generation: output_epoch.get(),
                     transaction_created_ns,
@@ -3421,6 +3425,12 @@ impl NativeRuntime {
                     )?;
                     let physical_claim = prepared_physical.claim();
                     presentation_deadline.commit_presented(prepared_physical);
+                    if let Some(observation) = vrr_observation.as_mut() {
+                        observation.capabilities.generation_rejected = matches!(&**scanout, NativeScanoutBackend::AtomicEglGbm(explicit)
+                            if explicit.vrr_generation_rejected(output_epoch.get()));
+                        vrr_cadence.update_refresh_control(output_epoch.get(),control,
+                            observation.capabilities.generation_rejected,compositor_receive_ns);
+                    }
                     observe_qualified_pageflip_cadence(
                         vrr_cadence,
                         &mut vrr_observation,
@@ -3865,6 +3875,11 @@ impl NativeRuntime {
                     // receipt anchor on rejection and the exact variable
                     // opportunity. Do not round the gap into fixed refreshes.
                     presentation_deadline.commit_presented(prepared_physical);
+                    if let Some(observation) = vrr_observation.as_mut() {
+                        observation.capabilities.generation_rejected = explicit.vrr_generation_rejected(output_epoch.get());
+                        vrr_cadence.update_refresh_control(output_epoch.get(),control,
+                            observation.capabilities.generation_rejected,compositor_receive_ns);
+                    }
                     observe_qualified_pageflip_cadence(
                         vrr_cadence,
                         &mut vrr_observation,
@@ -4929,7 +4944,9 @@ impl NativeRuntime {
                 *queued_redraw_requested = true;
             }
             if let Some(observation) =
-                vrr_observation.filter(|observation| observation.capabilities.relevant())
+                vrr_observation.filter(|observation| observation.capabilities.policy != VrrPolicy::Off
+                    && (observation.capabilities.control.variable_supported()
+                        || observation.confirmed_mode.uses_vrr()))
             {
                 perf.log("native.vrr_cadence", || {
                     vrr_cadence.observe_floor_diagnostics(observation);

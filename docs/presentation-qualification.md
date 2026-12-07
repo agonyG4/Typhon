@@ -639,3 +639,20 @@ These are not measurements of the instantaneous panel refresh. The existing
 global, connector and application get/set responses retain their wire shape.
 There are no new property writes, timers, modesets, or changes to the
 cadence governor or Adaptive Triple Buffering.
+
+
+### P5.3 — Live refresh qualification and cadence governor
+
+The planner and pageflip recorder consume the same typed variable-refresh
+availability (connector unsupported, CRTC control missing, physical
+generation rejected, or available). The configured policy and confirmed
+KMS presentation mode remain separate. A capability/qualification edge
+or new output generation invalidates cadence evidence, secondary holds,
+speculative wake and overlap feedback. Same-generation transitions retain
+the desktop flicker cooldown; changes to passive signalling support alone
+do not invalidate the pageflip timing mechanism. Training after a changed
+qualification requires an exact transaction created after the change.
+Both direct and composited primary settlements refresh generation rejection
+before training or binding new speculative work. Existing physical settlement
+is not replaced by a prediction. Trace fields expose method, availability
+and passive capability; no new DRM property writes or timing pulses.

@@ -43,7 +43,46 @@ impl RefreshControlMethod {
         }
     }
 }
+/// Runtime qualification of the currently bound output generation. This
+/// is separate from policy and from a successful KMS presentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VariableRefreshAvailability {
+    Available,
+    ConnectorUnsupported,
+    CrtcControlMissing,
+    GenerationRejected,
+}
+
+impl VariableRefreshAvailability {
+    pub const fn available(self) -> bool {
+        matches!(self, Self::Available)
+    }
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::ConnectorUnsupported => "connector_not_vrr_capable",
+            Self::CrtcControlMissing => "crtc_vrr_property_missing",
+            Self::GenerationRejected => "generation_rejected",
+        }
+    }
+}
+
 impl RefreshControlCapabilities {
+    pub const fn variable_availability(
+        self,
+        generation_rejected: bool,
+    ) -> VariableRefreshAvailability {
+        if !self.connector_vrr {
+            VariableRefreshAvailability::ConnectorUnsupported
+        } else if !self.crtc_vrr {
+            VariableRefreshAvailability::CrtcControlMissing
+        } else if generation_rejected {
+            VariableRefreshAvailability::GenerationRejected
+        } else {
+            VariableRefreshAvailability::Available
+        }
+    }
+
     pub const fn variable_supported(self) -> bool {
         self.connector_vrr && self.crtc_vrr
     }
@@ -79,6 +118,30 @@ impl RefreshControlCapabilities {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vrr_generation_rejection_does_not_change_hardware_capabilities() {
+        let caps = RefreshControlCapabilities {
+            connector_vrr: true,
+            crtc_vrr: true,
+            passive_connector: true,
+            passive_crtc: true,
+        };
+        assert_eq!(
+            caps.variable_availability(false),
+            VariableRefreshAvailability::Available
+        );
+        assert_eq!(
+            caps.variable_availability(true),
+            VariableRefreshAvailability::GenerationRejected
+        );
+        assert!(caps.passive_signalling_supported());
+        assert_eq!(caps.method(), RefreshControlMethod::PageflipDriven);
+        assert_eq!(
+            RefreshControlCapabilities::default().variable_availability(true),
+            VariableRefreshAvailability::ConnectorUnsupported
+        );
+    }
+
     #[test]
     fn vrr_control_resolves_all_capability_combinations_without_inventing_exact_rate() {
         for bits in 0..16 {

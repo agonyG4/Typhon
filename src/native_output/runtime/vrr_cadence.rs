@@ -10,6 +10,7 @@ use crate::native_output::output::{EdidVrrRange, EdidVrrRangeSource};
 use crate::native_output::perf::NativePerfField;
 use crate::native_output::scanout::VariableReservationFallback;
 use oblivion_one::compositor::{OutputPresentationMode, VrrPolicy};
+use oblivion_one::native::refresh_control::{RefreshControlCapabilities, VariableRefreshAvailability};
 
 const RECENT_INTERVALS: usize = 16;
 const RECENT_PRESENTS: usize = 4;
@@ -98,16 +99,18 @@ impl VrrPresentKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VrrCapabilities {
     pub(crate) policy: VrrPolicy,
-    pub(crate) connector_capable: bool,
-    pub(crate) crtc_property_available: bool,
+    pub(crate) control: RefreshControlCapabilities,
+    pub(crate) generation_rejected: bool,
 }
 
 impl VrrCapabilities {
     /// Whether VRR could ever be enabled on this output.
     pub(crate) const fn relevant(self) -> bool {
-        !matches!(self.policy, VrrPolicy::Off)
-            && self.connector_capable
-            && self.crtc_property_available
+        !matches!(self.policy, VrrPolicy::Off) && self.availability().available()
+    }
+
+    pub(crate) const fn availability(self) -> VariableRefreshAvailability {
+        self.control.variable_availability(self.generation_rejected)
     }
 }
 
@@ -888,6 +891,8 @@ pub(crate) struct VrrCadenceRecorder {
     desktop_context: bool,
     desktop_context_since_ns: Option<u64>,
     desktop_generation: Option<u64>,
+    refresh_control_epoch: Option<(u64, VariableRefreshAvailability)>,
+    refresh_control_since_ns: Option<u64>,
     /// Holds secondary-only frames for a fullscreen cadence owner.
     secondary_hold: super::secondary_hold::SecondaryFrameHold,
     /// Pointer-change-to-pageflip age of the latest cursor-only present.
@@ -937,6 +942,8 @@ impl VrrCadenceRecorder {
             desktop_context: true,
             desktop_context_since_ns: None,
             desktop_generation: None,
+            refresh_control_epoch: None,
+            refresh_control_since_ns: None,
             secondary_hold: super::secondary_hold::SecondaryFrameHold::default(),
             last_cursor_age_ns: None,
             counters: VrrCadenceCounters::default(),
@@ -975,7 +982,8 @@ impl VrrCadenceRecorder {
         shortest_ns: u64,
     ) -> Option<u64> {
         const REQUIRED: usize = 4;
-        if shortest_ns == 0
+        if self.refresh_control_epoch.is_some_and(|(_,availability)| !availability.available())
+            || shortest_ns == 0
             || self.last_primary_present_ns != Some(anchor_ns)
             || self.last_physical_present_ns != Some(anchor_ns)
             || self.last_confirmed_vrr != Some(true)
@@ -1011,6 +1019,56 @@ impl VrrCadenceRecorder {
             .copied()
             .filter(|present| *present < before_ns)
             .max()
+    }
+
+    /// Qualify the live method before policy admission or pageflip training.
+    /// Passive capability alone does not change the timing mechanism.
+    pub(crate) fn update_refresh_control(
+        &mut self, generation: u64, caps: RefreshControlCapabilities,
+        generation_rejected: bool, now_ns: u64,
+    ) -> VariableRefreshAvailability {
+        let availability = caps.variable_availability(generation_rejected);
+        let next = (generation, availability);
+        if let Some(previous) = self.refresh_control_epoch
+            && previous != next
+        {
+            // No learned cadence, speculative wake or physical interval may
+            // bridge a different live qualification. Keep the same-generation
+            // flicker cooldown; a new output lifetime starts cold.
+            if previous.0 != generation {
+                self.reset_desktop_gate();
+            } else {
+                self.desktop_gate.open = false;
+                self.desktop_gate.break_training();
+            }
+            self.refresh_control_since_ns = Some(now_ns);
+            self.reset_floor_evidence();
+            self.last_physical_present_ns = None;
+            self.last_primary_present_ns = None;
+            self.last_cursor_present_ns = None;
+            self.recent_presents_ns = [None; RECENT_PRESENTS];
+            self.recent_content_intervals.clear();
+            self.recent_physical_intervals.clear();
+            self.physical_interval_interrupted = true;
+            self.last_confirmed_vrr = None;
+            self.quiescent_since_ns = None;
+            self.secondary_hold = Default::default();
+            self.overlap_primary_streak = 0;
+            self.overlap_generation = None;
+            self.overlap_wake = None;
+            self.overlap_wake_consumed = None;
+            self.overlap_feedback = Default::default();
+        }
+        self.refresh_control_epoch = Some(next);
+        availability
+    }
+
+    fn refresh_transaction_qualified(&self, observation: VrrPresentObservation) -> bool {
+        self.refresh_control_since_ns.is_none_or(|since| {
+            observation.transaction_created_ns.is_some_and(|created| {
+                created >= since && created <= observation.presented_at_ns
+            })
+        })
     }
 
     /// Whether the desktop cadence gate currently blocks `VRR=on` outside a
@@ -1153,14 +1211,19 @@ impl VrrCadenceRecorder {
 
     #[cfg(test)]
     fn observe_present(&mut self, observation: VrrPresentObservation) {
-        self.observe_floor_diagnostics(observation);
         self.observe_scheduler_present(observation);
+        self.observe_floor_diagnostics(observation);
     }
 
     /// Confirmed presentation bookkeeping, independent of trace enablement.
     pub(crate) fn observe_scheduler_present(&mut self, observation: VrrPresentObservation) {
         let now = observation.presented_at_ns;
         let vrr_active = observation.confirmed_mode.uses_vrr();
+        let availability = self.update_refresh_control(
+            observation.output_generation, observation.capabilities.control,
+            observation.capabilities.generation_rejected, now,
+        );
+        let control_transaction_qualified = self.refresh_transaction_qualified(observation);
         // Only bounded, forward observations may train or anchor the scheduler.
         // Transaction/cursor settlement must still happen for an uncertain event.
         let valid_time = observation.physical_qualified
@@ -1172,6 +1235,9 @@ impl VrrCadenceRecorder {
         // evidence, not just a recent history that may include fixed/async
         // presentations, cursor flips, or unknown timestamp quality.
         if valid_time
+            && availability.available()
+            && observation.capabilities.relevant()
+            && control_transaction_qualified
             && observation.kind == VrrPresentKind::Primary
             && observation.confirmed_mode == OutputPresentationMode::AdaptiveSync
             && observation
@@ -1210,6 +1276,7 @@ impl VrrCadenceRecorder {
             self.desktop_generation = Some(observation.output_generation);
         }
         let desktop_qualified = valid_time
+            && control_transaction_qualified
             && self.desktop_transaction_qualified(observation)
             && observation
                 .timestamp_uncertainty_ns
@@ -1309,7 +1376,7 @@ impl VrrCadenceRecorder {
 
     /// Trace-only evidence, never used by scheduler or KMS admission.
     pub(crate) fn observe_floor_diagnostics(&mut self, observation: VrrPresentObservation) {
-        if !observation.capabilities.relevant() {
+        if !observation.capabilities.relevant() || !self.refresh_transaction_qualified(observation) {
             self.reset_floor_evidence();
             return;
         }
@@ -1413,10 +1480,8 @@ impl VrrCadenceRecorder {
         let capabilities = observation.capabilities;
         if matches!(capabilities.policy, VrrPolicy::Off) {
             "policy_disabled"
-        } else if !capabilities.connector_capable {
-            "connector_not_vrr_capable"
-        } else if !capabilities.crtc_property_available {
-            "crtc_vrr_property_missing"
+        } else if !capabilities.availability().available() {
+            capabilities.availability().as_str()
         } else if observation.confirmed_mode.uses_vrr() {
             "adaptive_sync_confirmed"
         } else {
@@ -1441,13 +1506,16 @@ impl VrrCadenceRecorder {
                 observation.capabilities.policy.as_str(),
             ),
             NativePerfField::str("effective_mode", observation.confirmed_mode.as_str()),
+            NativePerfField::str("refresh_control_method", observation.capabilities.control.method().as_str()),
+            NativePerfField::str("refresh_control_availability", observation.capabilities.availability().as_str()),
+            NativePerfField::bool("passive_vrr_supported", observation.capabilities.control.passive_signalling_supported()),
             NativePerfField::bool(
                 "vrr_connector_capable",
-                observation.capabilities.connector_capable,
+                observation.capabilities.control.connector_vrr,
             ),
             NativePerfField::bool(
                 "vrr_crtc_property_available",
-                observation.capabilities.crtc_property_available,
+                observation.capabilities.control.crtc_vrr,
             ),
             NativePerfField::u64("min_hz", self.range.min_hz.map_or(0, u64::from)),
             NativePerfField::u64("max_millihz", u64::from(self.range.max_millihz)),
@@ -1649,8 +1717,8 @@ mod tests {
 
     const VRR_CAPABLE: VrrCapabilities = VrrCapabilities {
         policy: VrrPolicy::Auto,
-        connector_capable: true,
-        crtc_property_available: true,
+        control: RefreshControlCapabilities { connector_vrr:true, crtc_vrr:true, passive_connector:false, passive_crtc:false },
+        generation_rejected: false,
     };
 
     #[test]
@@ -2197,12 +2265,12 @@ mod tests {
             VrrCadenceRecorder::reason(&observation),
             "fixed_vsync_confirmed"
         );
-        observation.capabilities.crtc_property_available = false;
+        observation.capabilities.control.crtc_vrr = false;
         assert_eq!(
             VrrCadenceRecorder::reason(&observation),
             "crtc_vrr_property_missing"
         );
-        observation.capabilities.connector_capable = false;
+        observation.capabilities.control.connector_vrr = false;
         assert_eq!(
             VrrCadenceRecorder::reason(&observation),
             "connector_not_vrr_capable"
@@ -2325,11 +2393,82 @@ mod tests {
                     OutputPresentationMode::Vsync,
                 );
                 observation.capabilities.policy = policy;
-                observation.capabilities.connector_capable = capable;
+                observation.capabilities.control.connector_vrr = capable;
                 recorder.observe_present(observation);
             }
             assert_eq!(!recorder.desktop_cadence_unstable(), expected_open);
         }
+    }
+
+    #[test]
+    fn vrr_rejected_generation_never_earns_overlap_and_recovery_requires_new_history() {
+        let mut r=VrrCadenceRecorder::new(VrrRange::discover(165_000,None,Some(48)));
+        let mut now=1_000_000_000;
+        let caps=VRR_CAPABLE.control;
+        for _ in 0..6 {
+            now+=REFRESH_165;
+            r.observe_scheduler_present(present(VrrPresentKind::Primary,now,OutputPresentationMode::AdaptiveSync));
+        }
+        assert!(r.overlap_upper_interval_ns(now,REFRESH_165).is_some());
+        r.arm_overlap_wake(9,now+100,now);
+        r.update_refresh_control(1,caps,true,now);
+        assert!(r.overlap_wake_ns(9,now).is_none());
+        assert!(!r.has_recorded_physical_anchor(now));
+        for _ in 0..8 {
+            now+=REFRESH_165;
+            let mut o=present(VrrPresentKind::Primary,now,OutputPresentationMode::AdaptiveSync);
+            o.capabilities.generation_rejected=true;
+            r.observe_scheduler_present(o);
+            assert!(r.overlap_upper_interval_ns(now,REFRESH_165).is_none());
+        }
+        r.update_refresh_control(2,caps,false,now);
+        for i in 0..5 {
+            now+=REFRESH_165;
+            let mut o=present(VrrPresentKind::Primary,now,OutputPresentationMode::AdaptiveSync);
+            o.output_generation=2;
+            r.observe_scheduler_present(o);
+            assert_eq!(r.overlap_upper_interval_ns(now,REFRESH_165).is_some(),i==4);
+        }
+    }
+
+    #[test]
+    fn vrr_control_loss_requires_fresh_transaction_and_cadence_evidence() {
+        let mut r=VrrCadenceRecorder::new(VrrRange::discover(165_000,None,Some(48)));
+        let mut now=1_000_000_000;
+        let mut caps=VRR_CAPABLE.control;
+        let sample=|now,created,control,rejected| {
+            let mut o=present(VrrPresentKind::Primary,now,OutputPresentationMode::Vsync);
+            o.capabilities.policy=VrrPolicy::On;
+            o.capabilities.control=control;
+            o.capabilities.generation_rejected=rejected;
+            o.transaction_created_ns=Some(created);
+            o
+        };
+        for _ in 0..20 { now+=16_666_667; r.observe_scheduler_present(sample(now,now,caps,false)); }
+        assert!(!r.desktop_cadence_unstable());
+        let generation=sample(now,now,caps,false).output_generation;
+        caps.passive_connector=true;
+        caps.passive_crtc=true;
+        r.update_refresh_control(generation,caps,false,now);
+        assert!(!r.desktop_cadence_unstable());
+        now+=1;
+        caps.crtc_vrr=false;
+        assert!(!r.update_refresh_control(generation,caps,false,now).available());
+        assert!(r.desktop_cadence_unstable());
+        assert!(r.recent_physical_intervals.len==0);
+        assert!(r.overlap_upper_interval_ns(now,REFRESH_165).is_none());
+        let old=now;
+        now+=1;
+        caps.crtc_vrr=true;
+        r.update_refresh_control(generation,caps,false,now);
+        for _ in 0..24 {now+=16_666_667;r.observe_scheduler_present(sample(now,old,caps,false));}
+        assert!(r.desktop_cadence_unstable());
+        for _ in 0..20 {now+=16_666_667;r.observe_scheduler_present(sample(now,now,caps,false));}
+        assert!(!r.desktop_cadence_unstable());
+        assert!(!r.update_refresh_control(generation,caps,true,now).available());
+        assert!(r.desktop_cadence_unstable());
+        for _ in 0..20 {now+=16_666_667;r.observe_scheduler_present(sample(now,now,caps,true));}
+        assert!(r.desktop_cadence_unstable());
     }
 
     #[test]
@@ -3040,8 +3179,8 @@ mod qualified_observation_tests {
             confirmed_mode: OutputPresentationMode::AdaptiveSync,
             capabilities: VrrCapabilities {
                 policy: VrrPolicy::On,
-                connector_capable: true,
-                crtc_property_available: true,
+                control: RefreshControlCapabilities { connector_vrr:true, crtc_vrr:true, passive_connector:false, passive_crtc:false },
+                generation_rejected: false,
             },
             output_generation: 1,
             transaction_created_ns: Some(now),
