@@ -15,11 +15,17 @@ fi
 extract_last() {
     local key=$1
     awk -v key="$key" '
-        index($0, key "=") {
-            value = substr($0, index($0, key "=") + length(key) + 1)
-            sub(/[ ,}].*/, "", value)
+        {
+            for (i = 1; i <= NF; ++i) {
+                field = $i
+                sub(/^[{,]/, "", field)
+                if (index(field, key "=") == 1) {
+                    value = substr(field, length(key) + 2)
+                    sub(/[,}].*/, "", value)
+                }
+            }
         }
-        END { print value == "" ? "0" : value }
+        END { print value }
     ' "$log_path"
 }
 
@@ -50,16 +56,36 @@ printf 'kms-worker core_capacity=%s jobs=%s/%s queue_full=%s busy=%s/%s mismatch
     "$max_input_drain" "$max_submit"
 
 failed=0
-for value in "$mismatches" "$timeouts" "$fatal" "$queue_depth" "$runtime_queue_depth" \
-    "$kernel_inflight" "$inflight"; do
-    if [[ "$value" =~ ^[0-9]+$ ]] && (( value != 0 )); then
+# An empty or truncated log is not a successful qualification. Require
+# actual completed worker traffic and every safety/ownership counter.
+for key in jobs_enqueued jobs_submitted queue_full busy_deferrals busy_exhausted mismatches timeouts fatal shutdown_abandons queue_depth runtime_queue_depth runtime_queue_depth_max kernel_inflight; do
+    value=${!key}
+    if [[ ! "$value" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        printf 'kms-worker qualification: missing/invalid %s=%s
+' "$key" "$value" >&2
         failed=1
     fi
 done
-if [[ "$runtime_queue_depth_max" =~ ^[0-9]+$ ]] && (( runtime_queue_depth_max > core_capacity )); then
+for key in active inflight; do
+    value=${!key}
+    case "$value" in
+        false|0) ;;
+        true|1) failed=1 ;;
+        *) printf 'kms-worker qualification: missing/invalid %s=%s
+' "$key" "$value" >&2; failed=1 ;;
+    esac
+done
+
+if [[ "$jobs_enqueued" == 0 || "$jobs_submitted" == 0 ]]; then
+    echo 'kms-worker qualification: no completed worker traffic' >&2
     failed=1
 fi
-if [[ "$active" == "true" ]]; then
+for value in "$mismatches" "$timeouts" "$fatal" "$queue_depth" "$runtime_queue_depth"     "$kernel_inflight" "$shutdown_abandons" "$busy_exhausted"; do
+    if [[ "$value" != 0 ]]; then
+        failed=1
+    fi
+done
+if [[ "$runtime_queue_depth_max" =~ ^(0|[1-9][0-9]*)$ ]] && (( runtime_queue_depth_max > core_capacity )); then
     failed=1
 fi
 
