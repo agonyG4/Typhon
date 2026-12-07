@@ -699,8 +699,9 @@ impl NativeRuntime {
                 monotonic_now_ns()?,
             );
         }
+        let floor_transition_unstable = vrr_cadence.floor_transition_unstable(scheduler_now.get());
         let secondary_hold = vrr_cadence.secondary_hold_mut();
-        let vrr_overlap_owner_interval = if vrr_overlap_enabled() {
+        let vrr_overlap_owner_interval = if vrr_overlap_enabled() && !floor_transition_unstable {
             secondary_hold.fresh_new_owner_interval(scheduler_now.get())
         } else {
             None
@@ -711,6 +712,7 @@ impl NativeRuntime {
         // like any other: live, that demand was the overlay's next frame.
         let secondary_hold_eligible = super::secondary_hold::secondary_hold_enabled()
             && adaptive_sync_candidate
+            && !floor_transition_unstable
             && !fullscreen_metrics.solitary_tree_active
             && (fullscreen_metrics.cadence_owner_active || secondary_hold.stable_cadence())
             && confirmed_kms_presentation.vrr_request_confirmed_for(output_epoch.get())
@@ -1741,6 +1743,8 @@ impl NativeRuntime {
                 let rejection =
                     if !worker_mode || *triple_buffer_policy == AdaptiveTripleBufferPolicy::Off {
                         Some("transport_or_buffer_policy_changed")
+                    } else if vrr_cadence.floor_transition_unstable(scheduler_now.get()) {
+                        Some("floor_transition_guard")
                     } else if cursor_state_changed
                         || cursor_work_pending
                         || client_cursor_software_work

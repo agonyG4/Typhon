@@ -656,3 +656,29 @@ Both direct and composited primary settlements refresh generation rejection
 before training or binding new speculative work. Existing physical settlement
 is not replaced by a prediction. Trace fields expose method, availability
 and passive capability; no new DRM property writes or timing pulses.
+
+
+### P5.4 — Hysteretic floor-transition governor
+
+A fixed-size, per-output state machine separately classifies qualified,
+consecutive AdaptiveSync primary completion gaps as in-range, boundary,
+or below-floor relative to the known nominal VRR floor. It uses a 5%
+period deadband (at least 200 us), three consecutive samples to establish
+a side, four established crossings in a rolling one-second window, and
+a 250 ms freshness limit. It ignores the first three intervals after
+a broken chain. Unknown range, uncertain/invalid timestamps, cursor-only
+completions, mode/qualification changes and long gaps reset the chain.
+Stable below-floor cadence and near-boundary jitter do not prove
+instability. Raw DRM sequence counts remain advisory, not LFC proof.
+
+Repeated confirmed crossings can close the existing predictive desktop
+gate under the On policy; the existing cooldown and requalification
+remain authoritative. Cadence owners (including games) retain reactive
+VRR: during a fresh crossing guard, secondary-only holds and speculative
+overlap admission/binding are disabled. Cursor piggyback remains
+unchanged to avoid gratuitous cursor-only flips. The feature follows
+the existing predictive-governor opt-out. No panel frequency is inferred,
+no synthetic refresh is generated, and no service deadline is derived
+from the EDID minimum. Trace fields expose band, stable side, crossing
+count, active guard and desktop fallbacks. Physical LFC remains the
+driver/panel's responsibility; hardware flicker improvement is unmeasured.

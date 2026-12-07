@@ -782,6 +782,8 @@ impl NativeRuntime {
             || swapchain.worker_queued_identity().is_some()
         {
             Some("predecessor_changed")
+        } else if self.head.vrr_cadence.floor_transition_unstable(monotonic_now_ns()?) {
+            Some("floor_transition_guard")
         } else if !super::presentation_ready::vrr_overlap_predecessor_qualified(
             swapchain,
             &self.head.vrr_cadence,

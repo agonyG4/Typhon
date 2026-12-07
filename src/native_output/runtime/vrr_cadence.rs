@@ -280,6 +280,7 @@ enum GateCloseReason {
     PeriodicSwing,
     RecurrentRateChanges,
     SparsePhysicalSwings,
+    RepeatedFloorCrossings,
 }
 
 impl GateCloseReason {
@@ -290,6 +291,7 @@ impl GateCloseReason {
             Self::PeriodicSwing => "predicted_periodic_swing",
             Self::RecurrentRateChanges => "recurrent_rate_changes",
             Self::SparsePhysicalSwings => "sparse_physical_swings",
+            Self::RepeatedFloorCrossings => "repeated_floor_crossings",
         }
     }
 }
@@ -830,6 +832,130 @@ impl VrrPageflipEvidence {
     }
 }
 
+/// A pageflip interval relative to the advertised floor, not the physical
+/// panel rate. The deadband intentionally exceeds timestamp uncertainty.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum FloorBand {
+    #[default]
+    Unknown,
+    InRange,
+    Boundary,
+    BelowFloor,
+}
+
+impl FloorBand {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::InRange => "in_range",
+            Self::Boundary => "boundary",
+            Self::BelowFloor => "below_floor",
+        }
+    }
+}
+
+const FLOOR_SIDE_SAMPLES: u8 = 3;
+const FLOOR_CROSSINGS: usize = 4;
+const FLOOR_CROSSING_WINDOW_NS: u64 = 1_000_000_000;
+
+/// A small hysteretic guard for *observed primary completion intervals*.
+/// Repeated floor crossings are evidence of cadence instability, never
+/// proof of LFC activity or the panel's instantaneous scan frequency.
+/// Cursor-only, fixed/async, idle and uncertain events break the chain.
+#[derive(Debug, Clone, Copy, Default)]
+struct FloorTransitionGovernor {
+    previous: Option<VrrPresentObservation>,
+    last_band: FloorBand,
+    stable_side: FloorBand,
+    candidate: FloorBand,
+    candidate_count: u8,
+    settle_remaining: u8,
+    crossings: [u64; FLOOR_CROSSINGS],
+    crossing_count: usize,
+    next_crossing: usize,
+    last_sample_ns: Option<u64>,
+}
+
+impl FloorTransitionGovernor {
+    fn reset(&mut self) {
+        *self = Self { settle_remaining: GATE_SETTLE_INTERVALS as u8, ..Self::default() };
+    }
+
+    fn recent_crossings(&self, now: u64) -> usize {
+        self.crossings[..self.crossing_count].iter()
+            .filter(|&&at| now.checked_sub(at).is_some_and(|age| age <= FLOOR_CROSSING_WINDOW_NS))
+            .count()
+    }
+
+    fn fresh(&self, now: u64) -> bool {
+        self.last_sample_ns.is_some_and(|at| now.checked_sub(at).is_some_and(|age| age <= GATE_IDLE_GAP_NS))
+    }
+
+    fn unstable(&self, now: u64) -> bool {
+        self.fresh(now) && self.recent_crossings(now) >= FLOOR_CROSSINGS
+    }
+
+    fn observe(&mut self, current: VrrPresentObservation, shortest: Option<u64>, longest: Option<u64>, qualified: bool) {
+        let (Some(shortest), Some(floor)) = (shortest, longest) else {
+            self.reset(); return;
+        };
+        if !qualified || !current.physical_qualified
+            || current.kind != VrrPresentKind::Primary
+            || current.confirmed_mode != OutputPresentationMode::AdaptiveSync
+            || current.timestamp_uncertainty_ns.is_none_or(|u|u > VRR_FLOOR_TOLERANCE_NS)
+            || floor <= shortest {
+            self.reset(); return;
+        }
+        let previous = self.previous.replace(current);
+        let Some(previous) = previous else {
+            self.settle_remaining = GATE_SETTLE_INTERVALS as u8;
+            return;
+        };
+        let evidence = VrrPageflipEvidence::classify(Some(previous),current,Some(shortest),Some(floor));
+        if !matches!(evidence.floor, VrrFloorEvidence::AtOrAboveFloor) && !evidence.floor.below_floor() {
+            self.reset();
+            self.previous=Some(current);
+            return;
+        }
+        let interval = evidence.interval_ns.expect("classified interval");
+        if self.settle_remaining > 0 {
+            self.settle_remaining -= 1;
+            return;
+        }
+        let now = current.presented_at_ns;
+        // 5% of the nominal floor period, at least twice the timestamp
+        // tolerance. For a very narrow range, no safe in-range band exists.
+        let deadband = (floor/20).max(2*VRR_FLOOR_TOLERANCE_NS);
+        let band = if interval < floor.saturating_sub(deadband) {
+            FloorBand::InRange
+        } else if interval > floor.saturating_add(deadband) {
+            FloorBand::BelowFloor
+        } else {
+            FloorBand::Boundary
+        };
+        self.last_band=band;
+        self.last_sample_ns=Some(now);
+        if band == FloorBand::Boundary {
+            self.candidate=FloorBand::Unknown;
+            self.candidate_count=0;
+            return;
+        }
+        if self.candidate != band {
+            self.candidate=band;
+            self.candidate_count=1;
+        } else {
+            self.candidate_count=self.candidate_count.saturating_add(1).min(FLOOR_SIDE_SAMPLES);
+        }
+        if self.candidate_count < FLOOR_SIDE_SAMPLES || self.stable_side == band { return; }
+        if self.stable_side != FloorBand::Unknown {
+            self.crossings[self.next_crossing]=now;
+            self.next_crossing=(self.next_crossing+1)%FLOOR_CROSSINGS;
+            self.crossing_count=(self.crossing_count+1).min(FLOOR_CROSSINGS);
+        }
+        self.stable_side=band;
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VrrCadenceCounters {
     pub(crate) vrr_window_opportunities: u64,
@@ -844,6 +970,7 @@ pub(crate) struct VrrCadenceCounters {
     pub(crate) vrr_idle_fixed_fallback_exits: u64,
     pub(crate) vrr_predictive_fallback_entries: u64,
     pub(crate) vrr_state_transitions: u64,
+    pub(crate) vrr_floor_transition_fallback_entries: u64,
     /// Pageflip gaps beyond the nominal VRR floor, not LFC failures.
     pub(crate) vrr_range_floor_events: u64,
     pub(crate) vrr_above_ceiling_events: u64,
@@ -893,6 +1020,7 @@ pub(crate) struct VrrCadenceRecorder {
     desktop_generation: Option<u64>,
     refresh_control_epoch: Option<(u64, VariableRefreshAvailability)>,
     refresh_control_since_ns: Option<u64>,
+    floor_transition: FloorTransitionGovernor,
     /// Holds secondary-only frames for a fullscreen cadence owner.
     secondary_hold: super::secondary_hold::SecondaryFrameHold,
     /// Pointer-change-to-pageflip age of the latest cursor-only present.
@@ -944,6 +1072,7 @@ impl VrrCadenceRecorder {
             desktop_generation: None,
             refresh_control_epoch: None,
             refresh_control_since_ns: None,
+            floor_transition: FloorTransitionGovernor::default(),
             secondary_hold: super::secondary_hold::SecondaryFrameHold::default(),
             last_cursor_age_ns: None,
             counters: VrrCadenceCounters::default(),
@@ -982,7 +1111,8 @@ impl VrrCadenceRecorder {
         shortest_ns: u64,
     ) -> Option<u64> {
         const REQUIRED: usize = 4;
-        if self.refresh_control_epoch.is_some_and(|(_,availability)| !availability.available())
+        if self.floor_transition_unstable(anchor_ns)
+            || self.refresh_control_epoch.is_some_and(|(_,availability)| !availability.available())
             || shortest_ns == 0
             || self.last_primary_present_ns != Some(anchor_ns)
             || self.last_physical_present_ns != Some(anchor_ns)
@@ -1042,6 +1172,7 @@ impl VrrCadenceRecorder {
                 self.desktop_gate.break_training();
             }
             self.refresh_control_since_ns = Some(now_ns);
+            self.floor_transition.reset();
             self.reset_floor_evidence();
             self.last_physical_present_ns = None;
             self.last_primary_present_ns = None;
@@ -1090,6 +1221,7 @@ impl VrrCadenceRecorder {
         if self.desktop_context != desktop || self.desktop_context_since_ns.is_none() {
             self.desktop_context = desktop;
             self.desktop_context_since_ns = Some(now_ns);
+            self.floor_transition.reset();
             self.desktop_gate.open = false;
             self.desktop_gate.break_training();
         }
@@ -1117,6 +1249,7 @@ impl VrrCadenceRecorder {
         } else {
             self.reset_desktop_gate();
             self.desktop_context_since_ns = None;
+            self.floor_transition.reset();
             self.reset_floor_evidence();
             // A pending secondary hold was earned under the previous policy.
             self.secondary_hold = super::secondary_hold::SecondaryFrameHold::default();
@@ -1127,6 +1260,13 @@ impl VrrCadenceRecorder {
             self.overlap_feedback = Default::default();
         }
         self.desktop_cadence_unstable()
+    }
+
+    /// During repeated qualified floor excursions, do not defer unrelated
+    /// visual work or speculate about a successor. The reactive path and
+    /// driver LFC remain authoritative, especially for a game owner.
+    pub(crate) fn floor_transition_unstable(&self, now_ns: u64) -> bool {
+        self.desktop_gate.predictive_enabled && self.floor_transition.unstable(now_ns)
     }
 
     pub(crate) fn begin_overlap_cycle(&mut self, now_ns:u64) {
@@ -1231,6 +1371,14 @@ impl VrrCadenceRecorder {
             && self
                 .last_physical_present_ns
                 .is_none_or(|previous| now > previous);
+        self.floor_transition.observe(
+            observation,self.nominal_shortest_ns,self.nominal_longest_ns,
+            valid_time && control_transaction_qualified && observation.capabilities.relevant(),
+        );
+        // Do not preserve an armed speculative wake over a proven transition.
+        if self.floor_transition_unstable(now) {
+            self.overlap_wake = None;
+        }
         // The overlap gate needs contiguous near-ceiling physical primary
         // evidence, not just a recent history that may include fixed/async
         // presentations, cursor flips, or unknown timestamp quality.
@@ -1321,6 +1469,17 @@ impl VrrCadenceRecorder {
             if observation.kind == VrrPresentKind::Primary || self.desktop_gate.open() {
                 self.desktop_gate.break_training();
             }
+        }
+        if desktop_qualified && self.desktop_gate.open()
+            && observation.kind == VrrPresentKind::Primary
+            && observation.confirmed_mode == OutputPresentationMode::AdaptiveSync
+            && self.desktop_gate.settle_remaining == 0
+            && self.floor_transition_unstable(now)
+        {
+            self.desktop_gate.close(now, GateCloseReason::RepeatedFloorCrossings);
+            self.counters.vrr_idle_fixed_fallback_entries += 1;
+            self.counters.vrr_predictive_fallback_entries += 1;
+            self.counters.vrr_floor_transition_fallback_entries += 1;
         }
         match observation.kind {
             VrrPresentKind::Primary => {
@@ -1630,6 +1789,11 @@ impl VrrCadenceRecorder {
                 self.primary_gap_below_floor,
             ),
             NativePerfField::str("vrr_floor_evidence", evidence.floor.as_str()),
+            NativePerfField::str("vrr_floor_transition_band", self.floor_transition.last_band.as_str()),
+            NativePerfField::str("vrr_floor_stable_side", self.floor_transition.stable_side.as_str()),
+            NativePerfField::u64("vrr_floor_recent_crossings", self.floor_transition.recent_crossings(observation.presented_at_ns) as u64),
+            NativePerfField::bool("vrr_floor_transition_guard", self.floor_transition_unstable(observation.presented_at_ns)),
+            NativePerfField::u64("vrr_floor_transition_fallback_entries", counters.vrr_floor_transition_fallback_entries),
             NativePerfField::u64(
                 "vrr_above_ceiling_events",
                 counters.vrr_above_ceiling_events,
@@ -2428,6 +2592,116 @@ mod tests {
             o.output_generation=2;
             r.observe_scheduler_present(o);
             assert_eq!(r.overlap_upper_interval_ns(now,REFRESH_165).is_some(),i==4);
+        }
+    }
+
+    // Use primary completion gaps, not an inferred physical panel Hz.
+    fn floor_sample(now:u64) -> VrrPresentObservation {
+        present(VrrPresentKind::Primary,now,OutputPresentationMode::AdaptiveSync)
+    }
+
+    fn feed_floor(g:&mut FloorTransitionGovernor, now:&mut u64, interval:u64, count:usize) {
+        for _ in 0..count {
+            *now+=interval;
+            g.observe(floor_sample(*now),Some(REFRESH_165),Some(20_833_333),true);
+        }
+    }
+
+    #[test]
+    fn vrr_floor_transition_hysteresis_ignores_boundary_noise_and_stable_low_rate() {
+        let mut g=FloorTransitionGovernor::default();
+        let mut now=1_000_000_000;
+        feed_floor(&mut g,&mut now,16_000_000,10);
+        assert_eq!(g.stable_side,FloorBand::InRange);
+        for i in 0..80 {
+            feed_floor(&mut g,&mut now,if i%2==0 {20_500_000} else {21_100_000},1);
+        }
+        assert_eq!(g.last_band,FloorBand::Boundary);
+        assert_eq!(g.recent_crossings(now),0);
+        assert!(!g.unstable(now));
+        feed_floor(&mut g,&mut now,33_333_333,10);
+        assert_eq!(g.stable_side,FloorBand::BelowFloor);
+        assert_eq!(g.recent_crossings(now),1);
+        feed_floor(&mut g,&mut now,33_333_333,80);
+        assert_eq!(g.recent_crossings(now),0);
+        assert!(!g.unstable(now));
+    }
+
+    #[test]
+    fn vrr_floor_transition_guard_requires_four_confirmed_crossings_in_live_window() {
+        let mut g=FloorTransitionGovernor::default();
+        let mut now=1_000_000_000;
+        feed_floor(&mut g,&mut now,19_500_000,10);
+        for side in [22_200_000,19_500_000,22_200_000,19_500_000] {
+            feed_floor(&mut g,&mut now,side,2);
+            assert!(!g.unstable(now));
+            feed_floor(&mut g,&mut now,side,1);
+        }
+        assert!(g.unstable(now));
+        assert_eq!(g.recent_crossings(now),4);
+        assert!(!g.unstable(now+GATE_IDLE_GAP_NS+1));
+        // A pause must not bridge cadence histories.
+        feed_floor(&mut g,&mut now,GATE_IDLE_GAP_NS+1,1);
+        assert_eq!(g.recent_crossings(now),0);
+        assert!(!g.unstable(now));
+    }
+
+    #[test]
+    fn vrr_floor_transition_never_bridges_cursor_unknown_range_or_unqualified_time() {
+        let mut g=FloorTransitionGovernor::default();
+        let mut now=1_000_000_000;
+        feed_floor(&mut g,&mut now,16_000_000,10);
+        feed_floor(&mut g,&mut now,33_000_000,3);
+        assert_eq!(g.recent_crossings(now),1);
+        let mut cursor=floor_sample(now+1_000_000);
+        cursor.kind=VrrPresentKind::CursorOnly;
+        g.observe(cursor,Some(REFRESH_165),Some(20_833_333),true);
+        assert_eq!(g.stable_side,FloorBand::Unknown);
+        assert_eq!(g.recent_crossings(now+1_000_000),0);
+        now+=1_000_000;
+        feed_floor(&mut g,&mut now,16_000_000,10);
+        g.observe(floor_sample(now+33_000_000),Some(REFRESH_165),None,true);
+        assert_eq!(g.stable_side,FloorBand::Unknown);
+        now+=33_000_000;
+        feed_floor(&mut g,&mut now,16_000_000,10);
+        let mut uncertain=floor_sample(now+33_000_000);
+        uncertain.timestamp_uncertainty_ns=Some(100_001);
+        g.observe(uncertain,Some(REFRESH_165),Some(20_833_333),true);
+        assert_eq!(g.stable_side,FloorBand::Unknown);
+        now+=33_000_000;
+        feed_floor(&mut g,&mut now,16_000_000,10);
+        g.observe(floor_sample(now+33_000_000),Some(REFRESH_165),Some(20_833_333),false);
+        assert_eq!(g.stable_side,FloorBand::Unknown);
+    }
+
+    #[test]
+    fn vrr_floor_transition_fallback_is_desktop_only_and_does_not_infer_lfc() {
+        for desktop in [true,false] {
+            let mut r=VrrCadenceRecorder::new(VrrRange::discover(165_000,None,Some(48)));
+            r.desktop_gate.predictive_enabled=true;
+            let mut now=1_000_000_000;
+            r.set_desktop_context(desktop,now);
+            for _ in 0..20 {
+                now+=16_666_667;
+                let mut o=present(VrrPresentKind::Primary,now,OutputPresentationMode::Vsync);
+                o.capabilities.policy=VrrPolicy::On;
+                r.observe_scheduler_present(o);
+            }
+            assert_eq!(!r.desktop_cadence_unstable(),desktop);
+            for interval in std::iter::repeat_n(19_500_000,10)
+                .chain([22_200_000,19_500_000,22_200_000,19_500_000].into_iter().flat_map(|v|std::iter::repeat_n(v,3))) {
+                now+=interval;
+                let mut o=floor_sample(now);
+                o.capabilities.policy=VrrPolicy::On;
+                r.observe_scheduler_present(o);
+            }
+            assert!(r.floor_transition_unstable(now));
+            assert_eq!(r.counters.vrr_floor_transition_fallback_entries,u64::from(desktop));
+            if desktop {
+                assert_eq!(r.desktop_gate.last_close_reason,Some(GateCloseReason::RepeatedFloorCrossings));
+                assert!(r.desktop_cadence_unstable());
+            }
+            assert_eq!(r.counters.vrr_service_pulses_attempted,0);
         }
     }
 
