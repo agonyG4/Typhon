@@ -54,6 +54,7 @@ pub fn display_vrr_snapshot(policy: VrrPolicy, source: VrrPolicySource) -> Displ
         inherited: None,
         supported: None,
         active: None,
+        refresh_control: None,
     }
 }
 

@@ -1068,6 +1068,33 @@ fn atomic_presentation_state_and_test_only_real_requests_match_for_all_modes() {
 }
 
 #[test]
+fn vrr_control_uses_only_existing_atomic_properties_and_rejects_malformed_capability() {
+    use crate::compositor::OutputPresentationMode::{AdaptiveSync,Vsync};
+    let mut pipeline=presentation_state_pipeline();
+    let mut connector=complete_connector_properties();
+    connector.push(property(20,"vrr_capable",1));
+    connector.push(property(22,"passive_vrr_capable",1));
+    let mut crtc=complete_crtc_properties();
+    crtc.push(property(21,"PASSIVE_VRR_DISABLED",0));
+    pipeline.connector_props=AtomicConnectorProperties::discover(&connector).unwrap();
+    pipeline.crtc_props=AtomicCrtcProperties::discover(&crtc).unwrap();
+    assert!(pipeline.refresh_control_capabilities().passive_signalling_supported());
+    for (mode,expected) in [(AdaptiveSync,1),(Vsync,0)] {
+        let mut request=AtomicRequest::new();
+        request.set_presentation_state(&pipeline,mode,DrmContentType::Graphics).unwrap();
+        let serialized=request.serialize();
+        assert!(!serialized.properties.contains(&21));
+        let vrr_property=pipeline.crtc_props.vrr_enabled.unwrap().0.get();
+        assert_eq!(serialized.properties.iter().zip(&serialized.values)
+            .find_map(|(&id,&value)|(id==vrr_property).then_some(value)),Some(expected));
+    }
+    pipeline.connector_props.vrr_capable_value=Some(2);
+    assert!(!pipeline.refresh_control_capabilities().variable_supported());
+    let error=AtomicRequest::new().set_presentation_state(&pipeline,AdaptiveSync,DrmContentType::Graphics).unwrap_err();
+    assert_eq!(error.kind,AtomicKmsErrorKind::Unsupported);
+}
+
+#[test]
 fn adaptive_presentation_requires_vrr_capability_and_programs_the_crtc_property() {
     use crate::compositor::OutputPresentationMode::{AdaptiveAsync, AdaptiveSync};
 

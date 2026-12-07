@@ -620,3 +620,22 @@ VRR_ENABLED and PASSIVE_VRR_DISABLED but not passive_vrr_capable. No
 explicit target-Hz control was observed in the exposed properties.
 The existing pageflip-driven policy is retained. Hardware and multi-output
 validation remain pending.
+
+
+### P5.2 — Capability-driven refresh control
+
+The typed RefreshControlCapabilities/Request/Plan layer resolves fixed-rate
+and variable presentation requests before atomic property programming. The
+only supported variable mechanism today is pageflip-driven VRR. Exact
+millihertz requests explicitly fail, rather than silently changing modes,
+issuing dummy pageflips, or inventing KMS properties. Connector capability
+must be exactly one, matching atomic request validation. Passive signalling
+is discovered independently and is not an explicit refresh-rate mechanism.
+
+Use `astreactl vrr capabilities connector=DP-1` for an opt-in diagnostic.
+It reports the available mechanism, explicit-rate and passive-signalling
+support, nominal active-mode frequency and configured minimum/range source.
+These are not measurements of the instantaneous panel refresh. The existing
+global, connector and application get/set responses retain their wire shape.
+There are no new property writes, timers, modesets, or changes to the
+cadence governor or Adaptive Triple Buffering.

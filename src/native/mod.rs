@@ -21,6 +21,7 @@ pub mod presentation_timing;
 pub mod scheduler;
 #[doc(hidden)]
 pub mod sync_file;
+pub mod refresh_control;
 pub mod vrr_window;
 
 #[cfg(test)]

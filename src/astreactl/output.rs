@@ -295,14 +295,23 @@ pub fn human(result: &AstreactlResult) -> String {
                 return format!("{base} — app {}{}", sanitize_terminal_text(app),
                     if snapshot.inherited == Some(true) { " (default)" } else { "" });
             }
-            match &snapshot.connector {
+            let base = match &snapshot.connector {
                 Some(connector) => format!("{base} — {}{}; supported: {}; active: {}",
                     sanitize_terminal_text(connector),
                     if snapshot.inherited == Some(true) { " (inherited)" } else { "" },
                     snapshot.supported.unwrap_or(false),
                     snapshot.active.unwrap_or(false)),
                 None => base,
-            }
+            };
+            if let Some(caps) = &snapshot.refresh_control {
+                format!("{base}
+Refresh control: {}; explicit target: {}; passive signalling: {}
+Active mode: {:.3} Hz; configured minimum: {}; range source: {}",
+                    caps.method.as_str(),caps.explicit_rate_supported,caps.passive_signalling_supported,
+                    f64::from(caps.active_mode_millihz)/1000.0,
+                    caps.configured_min_hz.map_or_else(|| "unknown".into(),|hz|format!("{hz} Hz")),
+                    sanitize_terminal_text(&caps.range_source))
+            } else { base }
         },
         AstreactlResult::WallpaperColor(value) => value.to_string(),
         AstreactlResult::WallframeSnapshot(snapshot) => format!(

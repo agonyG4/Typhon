@@ -125,7 +125,7 @@ fn run(args: Vec<String>) -> Result<u8, AstreactlError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|vrr get [connector=NAME|app=ID]|vrr set off|auto|on|inherit [connector=NAME|app=ID]|wallpaper ...|wallframe snapshot PATH|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
+                    "astreactl [global options] <version|status|doctor|performance|outputs|windows|activewindow|window decoration-policy ID server|client-preference|keyboard config|keyboard configure|keyboard layout|keyboard next|keyboard previous|keyboard set INDEX|cursor ...|decoration ...|effects reload|effects planner legacy|regional|effects retained [on|off]|blur ...|corners get|corners set RADIUS|animation get|animation set JSON|presentation get|presentation set triple=MODE worker=MODE|presentation trace start PATH|presentation trace stop|vrr get [connector=NAME|app=ID]|vrr capabilities connector=NAME|vrr set off|auto|on|inherit [connector=NAME|app=ID]|wallpaper ...|wallframe snapshot PATH|agent start|stop|view|screenshot PATH|click X Y|type TEXT|key COMBO|shortcut NAME|run -- CMD|info ...>"
                 );
                 return Ok(0);
             }
@@ -505,7 +505,7 @@ fn parse_nightshift_command(
 fn parse_vrr_command(
     positionals: &[String],
 ) -> Result<(&'static str, &'static str, serde_json::Value), AstreactlError> {
-    const USAGE: &str = "vrr get [connector=NAME|app=ID] | set off|auto|on|inherit [connector=NAME|app=ID]";
+    const USAGE: &str = "vrr get [connector=NAME|app=ID] | capabilities connector=NAME | set off|auto|on|inherit [connector=NAME|app=ID]";
     let mut values: Vec<&str> = positionals.iter().map(String::as_str).collect();
     let scope = values.last().and_then(|v| {
         v.strip_prefix("connector=").map(|name| ("connector", name))
@@ -524,6 +524,10 @@ fn parse_vrr_command(
     }
     let policy = match values[..] {
         ["get"] => return Ok(("vrr", "display.vrr.get", serde_json::Value::Object(args))),
+        ["capabilities"] if scope.is_some_and(|(key,_)|key=="connector") => {
+            args.insert("capabilities".into(),serde_json::json!(true));
+            return Ok(("vrr","display.vrr.get",serde_json::Value::Object(args)));
+        }
         ["set", policy] | [policy] => policy,
         _ => return Err(AstreactlError::Usage(USAGE.into())),
     };
@@ -1536,6 +1540,11 @@ mod tests {
                 assert_eq!(request, serde_json::json!({"policy": policy}));
             }
         }
+        let (_, wire, request) = parse_vrr_command(&args(&["capabilities", "connector=DP-1"])).unwrap();
+        assert_eq!(wire,"display.vrr.get");
+        assert_eq!(request,serde_json::json!({"connector":"DP-1","capabilities":true}));
+        assert!(parse_vrr_command(&args(&["capabilities"])).is_err());
+        assert!(parse_vrr_command(&args(&["capabilities","app=game"])).is_err());
         let (_, wire, request) = parse_vrr_command(&args(&["get", "connector=DP-1"])).unwrap();
         assert_eq!(wire, "display.vrr.get");
         assert_eq!(request, serde_json::json!({"connector":"DP-1"}));

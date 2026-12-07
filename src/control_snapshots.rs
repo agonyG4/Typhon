@@ -1321,6 +1321,20 @@ pub struct DisplayVrrSnapshot {
     pub supported: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_control: Option<RefreshControlSnapshot>,
+}
+
+/// Capabilities of a connector/CRTC pair, not measured instantaneous Hz.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RefreshControlSnapshot {
+    pub method: crate::native::refresh_control::RefreshControlMethod,
+    pub explicit_rate_supported: bool,
+    pub passive_signalling_supported: bool,
+    pub active_mode_millihz: u32,
+    pub configured_min_hz: Option<u32>,
+    pub range_source: String,
 }
 
 /// Rounded window corner configuration as reported by `astreactl corners`.

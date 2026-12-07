@@ -510,6 +510,23 @@ mod tests {
     }
 
     #[test]
+    fn vrr_capabilities_response_reports_transport_without_claiming_instantaneous_hz() {
+        let wire=serde_json::json!({
+            "policy":"auto","source":"saved","connector":"DP-1","supported":true,"active":false,
+            "refreshControl":{
+                "method":"pageflip_driven","explicitRateSupported":false,"passiveSignallingSupported":false,
+                "activeModeMillihz":164999,"configuredMinHz":48,"rangeSource":"edid"
+            }
+        });
+        let decoded=decode_command_result("display.vrr.get",ControlResponse::success(1,wire.clone())).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(),wire);
+        let human=crate::astreactl::output::human(&decoded);
+        assert!(human.contains("pageflip_driven"));
+        assert!(human.contains("explicit target: false"));
+        assert!(human.contains("164.999 Hz"));
+    }
+
+    #[test]
     fn display_vrr_response_round_trips_to_the_same_json_line() {
         for command in ["display.vrr.get", "display.vrr.set"] {
             let wire = serde_json::json!({"policy": "auto", "source": "saved"});

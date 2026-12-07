@@ -13,6 +13,7 @@ use oblivion_one::display_vrr::{
 struct DisplayVrrArgs {
     policy: Option<String>,
     connector: Option<String>,
+    capabilities: Option<bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -26,6 +27,9 @@ fn requested_policy(
     command: ControlCommand,
     args: serde_json::Value,
 ) -> Result<(Option<String>, VrrRequest), &'static str> {
+    if args.get("capabilities").is_some_and(|v| !v.is_boolean()) {
+        return Err("invalid_capabilities");
+    }
     if args
         .get("connector")
         .is_some_and(|value| !value.is_string())
@@ -39,6 +43,10 @@ fn requested_policy(
         .is_some_and(|c| !valid_vrr_connector(c))
     {
         return Err("invalid_connector");
+    }
+    if args.capabilities.is_some()
+        && (command != ControlCommand::DisplayVrrGet || args.connector.is_none()) {
+        return Err("capabilities_require_connector_get");
     }
     let action = match (command, args.policy.as_deref()) {
         (ControlCommand::DisplayVrrSet, Some("inherit")) if args.connector.is_some() => {
@@ -154,6 +162,7 @@ impl NativeRuntime {
         if request.args.get("appId").is_some() {
             return self.dispatch_app_vrr_command(command, request);
         }
+        let include_capabilities = request.args.get("capabilities").and_then(|v| v.as_bool()) == Some(true);
         let (connector, action) = match requested_policy(command, request.args) {
             Ok(value) => value,
             Err(detail) => {
@@ -241,6 +250,18 @@ impl NativeRuntime {
                 head.confirmed_kms_presentation
                     .vrr_request_confirmed_for(head.output_epoch.get()),
             );
+            if include_capabilities {
+                let caps = head.kms_backend.refresh_control_capabilities();
+                let range = head.vrr_cadence.range();
+                snapshot.refresh_control = Some(oblivion_one::control_snapshots::RefreshControlSnapshot {
+                    method: caps.method(),
+                    explicit_rate_supported: false,
+                    passive_signalling_supported: caps.passive_signalling_supported(),
+                    active_mode_millihz: range.max_millihz,
+                    configured_min_hz: range.min_hz,
+                    range_source: range.source.as_str().into(),
+                });
+            }
             snapshot.connector = Some(connector);
             return match serde_json::to_value(snapshot) {
                 Ok(result) => ControlResponse::success(request.id, result),
@@ -339,5 +360,12 @@ mod tests {
         }
         assert!(get(serde_json::json!({"policy":"on"})).is_err());
         assert!(get(serde_json::json!({"extra":1})).is_err());
+        assert_eq!(get(serde_json::json!({"connector":"DP-1","capabilities":true})),Ok((Some("DP-1".into()),VrrRequest::Get)));
+        for args in [
+            serde_json::json!({"capabilities":true}),
+            serde_json::json!({"connector":"DP-1","capabilities":null}),
+            serde_json::json!({"connector":"DP-1","capabilities":"true"}),
+        ] { assert!(get(args).is_err()); }
+        assert!(set(serde_json::json!({"connector":"DP-1","policy":"on","capabilities":true})).is_err());
     }
 }

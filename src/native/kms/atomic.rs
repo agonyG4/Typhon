@@ -476,26 +476,24 @@ impl AtomicRequest {
         presentation_mode: crate::compositor::OutputPresentationMode,
         content_type: crate::compositor::DrmContentType,
     ) -> Result<(), AtomicKmsError> {
+        use crate::native::refresh_control::{RefreshControlRequest, RefreshControlPlan, RefreshControlRejection};
+        let request = if presentation_mode.uses_vrr() { RefreshControlRequest::Variable } else { RefreshControlRequest::Fixed };
+        let plan = pipeline.refresh_control_capabilities().resolve(request).map_err(|reason| match reason {
+            RefreshControlRejection::ConnectorUnsupported => AtomicKmsError::new(
+                AtomicKmsErrorKind::Unsupported,
+                "Adaptive presentation requires a live connector vrr_capable value of true",
+            ),
+            RefreshControlRejection::CrtcControlMissing => AtomicKmsError::new(
+                AtomicKmsErrorKind::MissingProperty,
+                "Adaptive presentation requires the CRTC VRR_ENABLED property",
+            ),
+            RefreshControlRejection::ExactRateUnsupported => AtomicKmsError::new(
+                AtomicKmsErrorKind::Unsupported,
+                "Explicit refresh-rate control is unavailable",
+            ),
+        })?;
         self.set_connector_content_type(pipeline, content_type.as_str())?;
-        if presentation_mode.uses_vrr() {
-            if pipeline.connector_props.vrr_capable.is_none()
-                || pipeline.connector_props.vrr_capable_value != Some(1)
-            {
-                return Err(AtomicKmsError::new(
-                    AtomicKmsErrorKind::Unsupported,
-                    "Adaptive presentation requires a live connector vrr_capable value of true",
-                ));
-            }
-            let Some(property) = pipeline.crtc_props.vrr_enabled else {
-                return Err(AtomicKmsError::new(
-                    AtomicKmsErrorKind::MissingProperty,
-                    "Adaptive presentation requires the CRTC VRR_ENABLED property",
-                ));
-            };
-            self.set_crtc(pipeline.crtc, property, 1)?;
-        } else {
-            self.set_crtc_vrr_enabled(pipeline, false)?;
-        }
+        self.set_crtc_vrr_enabled(pipeline, plan == RefreshControlPlan::PageflipDriven)?;
         self.set_managed_crtc_ctm(pipeline)?;
         Ok(())
     }
@@ -1088,6 +1086,19 @@ pub struct AtomicPipelineProperties {
     /// the mode size (virtual resolution). The cursor plane is placed in CRTC
     /// coordinates, so its position follows this scaling; its image does not.
     pub primary_scaling: Option<AtomicPrimaryScaling>,
+}
+
+impl AtomicPipelineProperties {
+    pub fn refresh_control_capabilities(&self) -> crate::native::refresh_control::RefreshControlCapabilities {
+        crate::native::refresh_control::RefreshControlCapabilities {
+            connector_vrr: self.connector_props.vrr_capable.is_some()
+                && self.connector_props.vrr_capable_value == Some(1),
+            crtc_vrr: self.crtc_props.vrr_enabled.is_some(),
+            passive_connector: self.connector_props.passive_vrr_capable.is_some()
+                && self.connector_props.passive_vrr_capable_value == Some(1),
+            passive_crtc: self.crtc_props.passive_vrr_disabled.is_some(),
+        }
+    }
 }
 
 /// Primary-plane scaling from a composed frame size to the CRTC mode size.

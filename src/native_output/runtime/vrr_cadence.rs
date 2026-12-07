@@ -948,6 +948,8 @@ impl VrrCadenceRecorder {
         self.counters
     }
 
+    pub(crate) const fn range(&self) -> VrrRange { self.range }
+
     /// Shortest physical interval the panel allows (1 / max refresh).
     fn shortest_interval_ns(&self) -> Option<u64> {
         self.active_shortest_ns

@@ -48,21 +48,12 @@ impl AtomicDiscovery {
     /// The connector property is a capability bit, while CRTC VRR_ENABLED is
     /// the atomic control used by this backend. Both are required.
     pub fn vrr_capable(&self) -> bool {
-        self.pipeline.connector_props.vrr_capable.is_some()
-            && self
-                .pipeline
-                .connector_props
-                .vrr_capable_value
-                .is_some_and(|value| value != 0)
-            && self.pipeline.crtc_props.vrr_enabled.is_some()
+        self.pipeline.refresh_control_capabilities().variable_supported()
     }
 
     /// Passive signalling is not a programmable instantaneous refresh rate.
     pub fn passive_vrr_capable(&self) -> bool {
-        self.vrr_capable()
-            && self.pipeline.connector_props.passive_vrr_capable.is_some()
-            && self.pipeline.connector_props.passive_vrr_capable_value == Some(1)
-            && self.pipeline.crtc_props.passive_vrr_disabled.is_some()
+        self.pipeline.refresh_control_capabilities().passive_signalling_supported()
     }
 
     pub(crate) fn refresh_live_pipeline_state(&mut self, refreshed: &AtomicDiscovery) {
@@ -1881,34 +1872,23 @@ impl KmsBackendSelection {
 
     /// Atomic VRR needs both the live connector capability value and the CRTC
     /// programming property. Legacy KMS has no independently qualified path.
-    pub fn atomic_vrr_capable(&self) -> bool {
+    pub fn refresh_control_capabilities(&self) -> crate::native::refresh_control::RefreshControlCapabilities {
         match &self.backend {
-            KmsDisplayBackend::Atomic(backend) => backend.discovery().vrr_capable(),
-            KmsDisplayBackend::Legacy(_) => false,
+            KmsDisplayBackend::Atomic(backend) => backend.discovery().pipeline.refresh_control_capabilities(),
+            KmsDisplayBackend::Legacy(_) => Default::default(),
         }
+    }
+
+    pub fn atomic_vrr_capable(&self) -> bool {
+        self.refresh_control_capabilities().variable_supported()
     }
 
     pub fn atomic_connector_vrr_capable(&self) -> bool {
-        match &self.backend {
-            KmsDisplayBackend::Atomic(backend) => {
-                let properties = &backend.discovery().pipeline.connector_props;
-                properties.vrr_capable.is_some()
-                    && properties.vrr_capable_value.is_some_and(|value| value != 0)
-            }
-            KmsDisplayBackend::Legacy(_) => false,
-        }
+        self.refresh_control_capabilities().connector_vrr
     }
 
     pub fn atomic_crtc_vrr_property_available(&self) -> bool {
-        match &self.backend {
-            KmsDisplayBackend::Atomic(backend) => backend
-                .discovery()
-                .pipeline
-                .crtc_props
-                .vrr_enabled
-                .is_some(),
-            KmsDisplayBackend::Legacy(_) => false,
-        }
+        self.refresh_control_capabilities().crtc_vrr
     }
 
     pub fn resolved_content_type(&self, requested: DrmContentType) -> DrmContentType {
