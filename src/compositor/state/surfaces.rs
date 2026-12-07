@@ -1164,6 +1164,10 @@ impl CompositorState {
         cause: RenderGenerationCause,
         scene_effect: bool,
     ) -> u64 {
+        if matches!(cause, RenderGenerationCause::WorkspaceSwitch | RenderGenerationCause::WorkspaceOverview |
+            RenderGenerationCause::WorkspaceMove | RenderGenerationCause::OutputChange) {
+            self.vrr_owner_epochs.invalidate_all();
+        }
         if self.layout_batch_depth > 0 {
             self.layout_batch_scene_effect |= scene_effect;
             return self.next_render_generation_value();

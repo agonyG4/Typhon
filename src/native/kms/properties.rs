@@ -215,6 +215,8 @@ pub struct AtomicConnectorProperties {
     pub crtc_id: ConnectorPropertyId,
     pub vrr_capable: Option<ConnectorPropertyId>,
     pub vrr_capable_value: Option<u64>,
+    pub passive_vrr_capable: Option<ConnectorPropertyId>,
+    pub passive_vrr_capable_value: Option<u64>,
     pub content_type: Option<ConnectorPropertyId>,
     pub content_type_value: Option<u64>,
     pub content_type_enums: Option<Vec<DrmPropertyEnum>>,
@@ -229,10 +231,13 @@ impl AtomicConnectorProperties {
         let vrr_capable_property = properties
             .iter()
             .find(|property| property.name().eq_ignore_ascii_case("vrr_capable"));
+        let passive = properties.iter().find(|p|p.name().eq_ignore_ascii_case("passive_vrr_capable"));
         Ok(Self {
             crtc_id: ConnectorPropertyId(set.required("CRTC_ID")?),
             vrr_capable: vrr_capable_property.map(|property| ConnectorPropertyId(property.id())),
             vrr_capable_value: vrr_capable_property.map(|property| property.value),
+            passive_vrr_capable: passive.map(|p|ConnectorPropertyId(p.id())),
+            passive_vrr_capable_value: passive.map(|p|p.value),
             content_type: content_type_property.map(|property| ConnectorPropertyId(property.id())),
             content_type_value: content_type_property.map(|property| property.value),
             content_type_enums: content_type_property.map(|property| property.enums.clone()),
@@ -254,6 +259,7 @@ pub struct AtomicCrtcProperties {
     pub mode_id: CrtcPropertyId,
     pub out_fence_ptr: Option<CrtcPropertyId>,
     pub vrr_enabled: Option<CrtcPropertyId>,
+    pub passive_vrr_disabled: Option<CrtcPropertyId>,
     pub gamma_lut: Option<CrtcPropertyId>,
     pub degamma_lut: Option<CrtcPropertyId>,
     pub ctm: Option<CrtcPropertyId>,
@@ -267,6 +273,7 @@ impl AtomicCrtcProperties {
             mode_id: CrtcPropertyId(set.required("MODE_ID")?),
             out_fence_ptr: set.optional("OUT_FENCE_PTR").map(CrtcPropertyId),
             vrr_enabled: set.optional("VRR_ENABLED").map(CrtcPropertyId),
+            passive_vrr_disabled: set.optional("PASSIVE_VRR_DISABLED").map(CrtcPropertyId),
             gamma_lut: set.optional("GAMMA_LUT").map(CrtcPropertyId),
             degamma_lut: set.optional("DEGAMMA_LUT").map(CrtcPropertyId),
             ctm: set.optional("CTM").map(CrtcPropertyId),

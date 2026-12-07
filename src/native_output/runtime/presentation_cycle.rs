@@ -1152,7 +1152,7 @@ impl NativeRuntime {
                 },
             )
             .ok()?;
-            if adaptive_overlap { Some(intent.with_owner_context(owner_root)?.with_owner_generation(server.vrr_owner_generation())) } else { Some(intent) }
+            if adaptive_overlap { Some(intent.with_owner_context(owner_root)?.with_owner_generation(server.vrr_owner_generation(output_transactions.output_id()))) } else { Some(intent) }
         })();
         if let Some(intent) = vrr_overlap_intent {
             perf.log("native.vrr_render_ahead", || {

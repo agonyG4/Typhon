@@ -1146,7 +1146,9 @@ impl CompositorState {
         else {
             return;
         };
+        let previous_output = self.workspace_manager.focused_output();
         if self.workspace_manager.focus_output(output_id) {
+            self.invalidate_vrr_output_focus(previous_output,Some(output_id));
             self.publish_workspace_state();
         }
     }

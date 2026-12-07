@@ -598,3 +598,25 @@ still invalidate speculation. This check does not revoke an ioctl that
 already passed admission, or substitute for scene/output validation.
 Full hardware qualification and per-output owner epoch isolation remain
 pending.
+
+
+### P5.0 / P5.1 — Output epochs and DRM capability discovery
+
+Speculative owner tokens are now identified by (logical output ID, epoch).
+Each KMS worker observes the token of its output. Focus and fullscreen
+ownership changes invalidate known affected outputs using workspace
+assignment and surface membership; ambiguous scopes, workspace transitions,
+policy and topology changes remain conservative. Retiring an output also
+invalidates its old token. The worker checks the logical output identity
+as well as the epoch before ioctl admission. No change to KMS credit.
+
+Passive VRR capability discovery records the connector advertisement and
+the CRTC control independently; support requires both and ordinary VRR.
+A CRTC exposing PASSIVE_VRR_DISABLED alone is not sufficient. Passive
+signalling keeps the link in VRR mode during fixed-rate operation; it is
+not an instantaneous refresh-rate selector. No new atomic property writes
+are enabled. The current NVIDIA DP-1 (620.85.02, CachyOS 7.3.7-2) exposes
+VRR_ENABLED and PASSIVE_VRR_DISABLED but not passive_vrr_capable. No
+explicit target-Hz control was observed in the exposed properties.
+The existing pageflip-driven policy is retained. Hardware and multi-output
+validation remain pending.

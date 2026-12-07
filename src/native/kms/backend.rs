@@ -57,6 +57,14 @@ impl AtomicDiscovery {
             && self.pipeline.crtc_props.vrr_enabled.is_some()
     }
 
+    /// Passive signalling is not a programmable instantaneous refresh rate.
+    pub fn passive_vrr_capable(&self) -> bool {
+        self.vrr_capable()
+            && self.pipeline.connector_props.passive_vrr_capable.is_some()
+            && self.pipeline.connector_props.passive_vrr_capable_value == Some(1)
+            && self.pipeline.crtc_props.passive_vrr_disabled.is_some()
+    }
+
     pub(crate) fn refresh_live_pipeline_state(&mut self, refreshed: &AtomicDiscovery) {
         // Keep the original snapshot for final restoration. Only the live
         // properties used by current-generation runtime decisions are replaced.

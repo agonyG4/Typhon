@@ -421,7 +421,7 @@ pub(super) fn queue_explicit_composited_frame(
         ready_submit,
     };
     if reservation.overlap_context().is_some() {
-        worker.bind_vrr_owner_epoch(server.vrr_owner_epoch());
+        worker.bind_vrr_owner_epoch(server.vrr_owner_epoch(output_transactions.output_id()));
     }
     let queued_descriptor = output_transactions
         .transaction(transaction_id)

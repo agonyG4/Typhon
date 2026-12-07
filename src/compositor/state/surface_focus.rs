@@ -94,7 +94,7 @@ impl CompositorState {
             .is_some_and(|current| same_surface_resource(current, &surface));
         if changed && desktop_window_changed {
             self.focus_generation = advance_nonzero_serial(self.focus_generation);
-            self.vrr_owner_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.invalidate_vrr_focus_roots(old_surface_id, new_surface_id);
             pointer_debug_log(format!(
                 "focus change reason={} old={:?} new={}",
                 reason, old_surface_id, new_surface_id

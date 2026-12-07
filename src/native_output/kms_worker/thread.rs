@@ -1236,7 +1236,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     speculative_rejection = overlap.and_then(|context| {
                         if submit_started_at > context.expires_at.get() {
                             Some(ValidationBaseInvalidationReason::SpeculativeExpired)
-                        } else if context.owner_generation.is_some_and(|(_,generation)| {
+                        } else if context.owner_generation.is_some_and(|(output,generation)| {
+                            output != job.output_id.get() ||
                             shared.vrr_owner_epoch.get().is_none_or(|epoch| epoch.load(std::sync::atomic::Ordering::Acquire) != generation)
                         }) {
                             Some(ValidationBaseInvalidationReason::SpeculativeContextChanged)

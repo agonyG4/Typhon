@@ -11,6 +11,104 @@
 
 use super::*;
 
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+impl VrrOwnerEpochs {
+    fn epoch(&self, output: OutputId) -> Arc<AtomicU64> {
+        self.epochs.borrow_mut().entry(output).or_default().clone()
+    }
+    fn invalidate(&self, output: OutputId) {
+        if let Some(epoch) = self.epochs.borrow().get(&output) {
+            epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+    pub(in crate::compositor) fn invalidate_all(&self) {
+        for epoch in self.epochs.borrow().values() { epoch.fetch_add(1, Ordering::Release); }
+    }
+    fn retire(&self, output: OutputId) {
+        if let Some(epoch) = self.epochs.borrow_mut().remove(&output) {
+            epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+impl CompositorState {
+    pub(in crate::compositor) fn vrr_owner_epoch_for_output(&self, output: OutputId) -> Arc<AtomicU64> {
+        self.vrr_owner_epochs.epoch(output)
+    }
+    pub(in crate::compositor) fn invalidate_vrr_output_focus(&self, old: Option<OutputId>, new: Option<OutputId>) {
+        match (old,new) {
+            (Some(a),Some(b)) => {
+                self.vrr_owner_epochs.invalidate(a);
+                if a!=b { self.vrr_owner_epochs.invalidate(b); }
+            }
+            _ => self.vrr_owner_epochs.invalidate_all(),
+        }
+    }
+    /// Union workspace assignment and known physical membership. Unknown
+    /// roots conservatively invalidate all output tokens.
+    fn vrr_scope_for_root(&self, root: u32) -> Option<HashSet<OutputId>> {
+        let root = self.root_surface_id_for_surface(root);
+        let mut outputs = self.surface_output_memberships.get(&root)
+            .map(|membership| membership.physical_outputs.clone()).unwrap_or_default();
+        if let Some(output) = self.window_id_for_surface(root)
+            .and_then(|id| self.workspace_owner_window_id(id))
+            .and_then(|id| self.window(id))
+            .and_then(|window| window.management)
+            .and_then(|management| management.regular_workspace())
+            .and_then(|workspace| self.workspace_manager.workspace_output(workspace)) {
+            outputs.insert(output);
+        }
+        if outputs.is_empty() && self.logical_output_ids.len()==1 {
+            outputs.extend(self.logical_output_ids.iter().copied());
+        }
+        (!outputs.is_empty()).then_some(outputs)
+    }
+    pub(in crate::compositor) fn invalidate_vrr_root(&self, root: u32) {
+        if let Some(outputs) = self.vrr_scope_for_root(root) {
+            for output in outputs { self.vrr_owner_epochs.invalidate(output); }
+        } else { self.vrr_owner_epochs.invalidate_all(); }
+    }
+    pub(in crate::compositor) fn invalidate_vrr_focus_roots(&self, old: Option<u32>, new: u32) {
+        let Some(mut outputs) = self.vrr_scope_for_root(new) else {
+            self.vrr_owner_epochs.invalidate_all(); return;
+        };
+        if let Some(old) = old {
+            let Some(old_outputs) = self.vrr_scope_for_root(old) else {
+                self.vrr_owner_epochs.invalidate_all(); return;
+            };
+            outputs.extend(old_outputs);
+        }
+        if let Some(focused) = self.workspace_manager.focused_output() { outputs.insert(focused); }
+        for output in outputs { self.vrr_owner_epochs.invalidate(output); }
+    }
+    pub(in crate::compositor) fn retire_vrr_output(&self, output: OutputId) {
+        self.vrr_owner_epochs.retire(output);
+    }
+}
+
+#[cfg(test)]
+mod vrr_epoch_tests {
+    use super::*;
+    #[test]
+    fn vrr_owner_epochs_isolate_outputs_and_retire_old_worker_tokens() {
+        let epochs=VrrOwnerEpochs::default();
+        let a=OutputId::from_raw(1).unwrap();
+        let b=OutputId::from_raw(2).unwrap();
+        let ea=epochs.epoch(a);
+        let eb=epochs.epoch(b);
+        epochs.invalidate(b);
+        assert_eq!(ea.load(Ordering::Acquire),0);
+        assert_eq!(eb.load(Ordering::Acquire),1);
+        epochs.invalidate_all();
+        assert_eq!(ea.load(Ordering::Acquire),1);
+        assert_eq!(eb.load(Ordering::Acquire),2);
+        epochs.retire(b);
+        assert_eq!(eb.load(Ordering::Acquire),3);
+        assert!(!Arc::ptr_eq(&eb,&epochs.epoch(b)));
+    }
+}
+
 type OutputFrameSlots = (
     Option<CompositorFrameBatchId>,
     Option<CompositorFrameBatchId>,

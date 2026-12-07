@@ -271,7 +271,7 @@ pub(super) fn vrr_overlap_rejection(
         let Some(now) = monotonic_now_ns().ok().map(MonotonicTimestampNs::new) else {
             return Some("clock_unavailable");
         };
-        if !context.still_eligible(vrr_owner, now) || !context.generation_matches(server.vrr_owner_generation()) {
+        if !context.still_eligible(vrr_owner, now) || !context.generation_matches(server.vrr_owner_generation(output_transactions.output_id())) {
             return Some("cadence_owner_changed_or_expired");
         }
     }

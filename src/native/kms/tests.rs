@@ -169,6 +169,29 @@ fn atomic_vrr_requires_connector_true_and_crtc_property() {
 }
 
 #[test]
+fn passive_vrr_requires_both_connector_advertisement_and_crtc_control() {
+    let mut d=discovery();
+    let mut c=complete_connector_properties();
+    c.push(property(20,"vrr_capable",1));
+    let mut crtc=complete_crtc_properties();
+    crtc.push(property(21,"PASSIVE_VRR_DISABLED",0));
+    d.pipeline.crtc_props=AtomicCrtcProperties::discover(&crtc).unwrap();
+    d.pipeline.connector_props=AtomicConnectorProperties::discover(&c).unwrap();
+    assert!(d.vrr_capable());
+    assert!(!d.passive_vrr_capable());
+    for value in [0,1,2] {
+        let mut props=c.clone();
+        props.push(property(22,"passive_vrr_capable",value));
+        d.pipeline.connector_props=AtomicConnectorProperties::discover(&props).unwrap();
+        assert_eq!(d.passive_vrr_capable(),value==1);
+    }
+    c.push(property(22,"passive_vrr_capable",1));
+    d.pipeline.connector_props=AtomicConnectorProperties::discover(&c).unwrap();
+    d.pipeline.crtc_props.passive_vrr_disabled=None;
+    assert!(!d.passive_vrr_capable());
+}
+
+#[test]
 fn recovery_refreshes_live_vrr_capability_across_generation_rebinds_only() {
     fn with_live_vrr(
         discovered: &mut AtomicDiscovery,

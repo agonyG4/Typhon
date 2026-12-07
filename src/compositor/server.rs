@@ -2670,12 +2670,12 @@ impl OwnCompositorServer {
         self.state.fullscreen_scheduler_observation()
     }
 
-    pub fn vrr_owner_generation(&self) -> (u64,u64) {
-        (self.state.focus_generation,self.state.vrr_owner_generation.load(std::sync::atomic::Ordering::Acquire))
+    pub fn vrr_owner_generation(&self, output: OutputId) -> (u64,u64) {
+        (output.get(),self.vrr_owner_epoch(output).load(std::sync::atomic::Ordering::Acquire))
     }
 
-    pub fn vrr_owner_epoch(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
-        self.state.vrr_owner_generation.clone()
+    pub fn vrr_owner_epoch(&self, output: OutputId) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.state.vrr_owner_epoch_for_output(output)
     }
 
     pub fn app_vrr_rules(&self) -> &crate::display_vrr::AppVrrRules {
@@ -2685,7 +2685,6 @@ impl OwnCompositorServer {
     pub fn set_app_vrr_rules(&mut self, rules: crate::display_vrr::AppVrrRules) {
         if self.state.app_vrr_rules != rules {
             self.state.app_vrr_rules = rules;
-            self.state.vrr_owner_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
             self.note_output_presentation_policy_change();
         }
     }

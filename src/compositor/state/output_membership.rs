@@ -278,6 +278,7 @@ impl CompositorState {
         for binding in &bindings {
             self.forget_output_binding(&binding.resource, "logical_output_withdrawal");
         }
+        self.retire_vrr_output(output_id);
         self.logical_output_ids.remove(&output_id);
         self.logical_outputs.remove(&output_id);
         let previously_focused = self.workspace_manager.focused_output();

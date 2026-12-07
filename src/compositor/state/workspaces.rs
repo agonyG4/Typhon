@@ -782,6 +782,7 @@ impl CompositorState {
         }
         self.close_workspace_overview();
         self.restore_desktop_reveal("workspace-switch");
+        let previous_output = self.workspace_manager.focused_output();
         let outcome = self.workspace_manager.activate(workspace);
         let previous_workspace = match outcome {
             WorkspaceSwitchOutcome::Changed { previous, .. } => {
@@ -789,6 +790,7 @@ impl CompositorState {
                 previous
             }
             WorkspaceSwitchOutcome::FocusedOutput { .. } => {
+                self.invalidate_vrr_output_focus(previous_output,self.workspace_manager.focused_output());
                 self.focus_workspace_on_focused_output();
                 return outcome;
             }
