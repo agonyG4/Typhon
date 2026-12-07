@@ -730,3 +730,22 @@ change settle normally but cannot alter the new owner's margin or
 discard cooldown. The preparation expiry is not a feedback deadline:
 a submitted frame may physically complete after it. Legacy context-free
 overlap remains feedback-free. No new KMS operations or credits.
+
+
+### H4 — Directional rate-transition classification
+
+Coherent plateau changes are now classified by the direction of their
+mean interval change. Consecutive changes in the same direction coalesce
+into one run; the recurrence fallback requires three alternating runs
+(two reversals) within a single rolling one-second window. Old runs expire
+independently, rather than extending evidence indefinitely through a
+chain of pairwise-close transitions. A bounded three-timestamp history
+requires no allocation. Breaks in qualification reset the history.
+The periodic predictors, sparse/reactive deviation fallback, floor
+guard, fixed-grid reopening and backoff retain their existing rules.
+The existing rate-transitions trace now counts directional runs; separate
+fields report reversals and the latest direction. Tests cover monotonic
+rising/falling plateaus with jitter, actual alternating plateaus,
+window expiry, invalid timestamps and a swing superimposed on a trend.
+No change to KMS credit or physical timing; flicker improvement requires
+hardware validation.

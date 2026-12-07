@@ -200,6 +200,7 @@ const GATE_MAX_BACKOFF_NS: u64 = 60_000_000_000;
 /// gradual rate change, or an idle gap.
 const GATE_PREDICTIVE_SAMPLES: usize = 5;
 const GATE_TRANSITION_WINDOW_NS: u64 = 1_000_000_000;
+const GATE_DIRECTION_RUNS: usize = 3;
 const GATE_MIN_SPARSE_SAMPLES: usize = 8;
 const GATE_RISK_THRESHOLD: u8 = 75;
 const GATE_QUALITY_WINDOW: usize = 16;
@@ -234,8 +235,7 @@ pub(crate) struct DesktopCadenceGate {
     quality_bits: u16,
     quality_count: usize,
     contiguous: usize,
-    last_transition_ns: Option<u64>,
-    transition_count: u8,
+    rate_transitions: DirectionalRateTransitions,
     /// VRR intervals still to skip after opening.
     settle_remaining: usize,
     predictive_enabled: bool,
@@ -257,8 +257,7 @@ impl Default for DesktopCadenceGate {
             quality_bits: 0,
             quality_count: 0,
             contiguous: 0,
-            last_transition_ns: None,
-            transition_count: 0,
+            rate_transitions: DirectionalRateTransitions::default(),
             settle_remaining: 0,
             predictive_enabled: predictive_governor_enabled(),
             predicted_interval_ns: None,
@@ -387,6 +386,81 @@ impl CadenceEstimate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateDirection {
+    ShorterInterval,
+    LongerInterval,
+}
+
+impl RateDirection {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ShorterInterval => "shorter_interval",
+            Self::LongerInterval => "longer_interval",
+        }
+    }
+}
+
+/// A bounded rolling history of alternating directions, not a count of
+/// every rate step. Consecutive steps in one direction represent one run.
+/// Three live runs mean two reversals, matching the original three-step
+/// threshold for alternating plateaus without penalizing monotonic changes.
+#[derive(Debug, Clone, Copy, Default)]
+struct DirectionalRateTransitions {
+    timestamps: [u64; GATE_DIRECTION_RUNS],
+    count: usize,
+    direction: Option<RateDirection>,
+}
+
+impl DirectionalRateTransitions {
+    fn expire(&mut self, now: u64) {
+        let retained = self.timestamps[..self.count]
+            .iter()
+            .position(|&at| now.checked_sub(at).is_some_and(|age| age <= GATE_TRANSITION_WINDOW_NS));
+        match retained {
+            Some(first) => {
+                self.timestamps.copy_within(first..self.count, 0);
+                self.count -= first;
+            }
+            None => *self = Self::default(),
+        }
+    }
+
+    fn observe(&mut self, now: u64, direction: RateDirection) {
+        // Reject non-forward transition timestamps rather than joining
+        // two histories. The gate also validates every input timestamp.
+        if self.count > 0 && now <= self.timestamps[self.count - 1] {
+            *self = Self::default();
+        }
+        self.expire(now);
+        if self.direction == Some(direction) && self.count > 0 {
+            self.timestamps[self.count - 1] = now;
+            return;
+        }
+        if self.count == GATE_DIRECTION_RUNS {
+            self.timestamps.copy_within(1..GATE_DIRECTION_RUNS, 0);
+            self.count -= 1;
+        }
+        self.timestamps[self.count] = now;
+        self.count += 1;
+        self.direction = Some(direction);
+    }
+
+    fn risk(self) -> u8 {
+        (self.count as u8).saturating_mul(30)
+    }
+
+    fn reversals(self) -> usize {
+        self.count.saturating_sub(1)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CadenceStep {
+    split: usize,
+    direction: RateDirection,
+}
+
 /// Distinguish two coherent plateaus from quantization that alternates
 /// throughout the window (e.g. 60 fps on a 165 Hz fixed grid).
 fn cadence_step(
@@ -394,7 +468,7 @@ fn cadence_step(
     tolerance: u64,
     minimum_change: u64,
     min_new_samples: usize,
-) -> Option<usize> {
+) -> Option<CadenceStep> {
     let coherent =
         |part: &[u64]| part.iter().max().unwrap() - part.iter().min().unwrap() <= tolerance;
     let avg = |part: &[u64]| part.iter().sum::<u64>() / part.len() as u64;
@@ -404,9 +478,23 @@ fn cadence_step(
     if values.len() < 4 + min_new_samples {
         return None;
     }
-    (4..=values.len() - min_new_samples).find(|&split| {
+    (4..=values.len() - min_new_samples).find_map(|split| {
         let (a, b) = values.split_at(split);
-        coherent(a) && coherent(b) && avg(a).abs_diff(avg(b)) >= minimum_change
+        if !coherent(a) || !coherent(b) {
+            return None;
+        }
+        let (previous, next) = (avg(a), avg(b));
+        if previous == next || previous.abs_diff(next) < minimum_change {
+            return None;
+        }
+        Some(CadenceStep {
+            split,
+            direction: if next < previous {
+                RateDirection::ShorterInterval
+            } else {
+                RateDirection::LongerInterval
+            },
+        })
     })
 }
 
@@ -425,8 +513,7 @@ impl DesktopCadenceGate {
         self.quality_bits = 0;
         self.quality_count = 0;
         self.contiguous = 0;
-        self.last_transition_ns = None;
-        self.transition_count = 0;
+        self.rate_transitions = DirectionalRateTransitions::default();
         self.stable_evidence_ns = 0;
         self.settle_remaining = if self.open { GATE_SETTLE_INTERVALS } else { 0 };
     }
@@ -460,17 +547,9 @@ impl DesktopCadenceGate {
         }
     }
 
-    fn note_rate_transition(&mut self, now: u64) -> bool {
-        self.transition_count = if self
-            .last_transition_ns
-            .is_some_and(|last| now.saturating_sub(last) <= GATE_TRANSITION_WINDOW_NS)
-        {
-            self.transition_count.saturating_add(1)
-        } else {
-            1
-        };
-        self.last_transition_ns = Some(now);
-        self.confidence = self.transition_count.saturating_mul(30).min(100);
+    fn note_rate_transition(&mut self, now: u64, direction: RateDirection) -> bool {
+        self.rate_transitions.observe(now, direction);
+        self.confidence = self.rate_transitions.risk();
         self.confidence >= GATE_RISK_THRESHOLD
     }
 
@@ -511,13 +590,7 @@ impl DesktopCadenceGate {
             return None;
         }
         if self.open {
-            if self
-                .last_transition_ns
-                .is_some_and(|last| now.saturating_sub(last) > GATE_TRANSITION_WINDOW_NS)
-            {
-                self.last_transition_ns = None;
-                self.transition_count = 0;
-            }
+            self.rate_transitions.expire(now);
             // An ambiguous below-floor interval is not a bad timestamp.
             // It breaks periodic phase and stable-time recovery, but leaves
             // bounded, independently measured in-range evidence available.
@@ -582,19 +655,19 @@ impl DesktopCadenceGate {
                 .count();
             if self.predictive_enabled
                 && (!sparse || sparse_qualified)
-                && let Some(split) = cadence_step(
+                && let Some(step) = cadence_step(
                     values,
                     (median / 10).max(500_000),
                     (median / 5).max(2_000_000),
                     if sparse { 3 } else { 4 },
                 )
             {
-                if self.note_rate_transition(now) {
+                if self.note_rate_transition(now, step.direction) {
                     return self.close(now, GateCloseReason::RecurrentRateChanges);
                 }
                 self.intervals.clear();
                 self.estimate = CadenceEstimate::default();
-                for &v in &values[split..] {
+                for &v in &values[step.split..] {
                     self.intervals.push(v);
                     self.estimate.observe(v);
                 }
@@ -614,7 +687,7 @@ impl DesktopCadenceGate {
                 self.stable_evidence_ns = 0;
                 return None;
             }
-            let transition_risk = self.transition_count.saturating_mul(30).min(100);
+            let transition_risk = self.rate_transitions.risk();
             // Confidence integrates sample count/quality and deviations.
             // Three corroborating in-range deviations in a full 16-event
             // sparse window are enough to request a conservative fallback.
@@ -660,7 +733,7 @@ impl DesktopCadenceGate {
         if !(stable && slower_than_panel) {
             return None;
         }
-        if let Some(split) = cadence_step(
+        if let Some(step) = cadence_step(
             &values,
             (refresh_ns / 2).max(500_000),
             refresh_ns.saturating_mul(3) / 4,
@@ -668,7 +741,7 @@ impl DesktopCadenceGate {
         ) {
             self.intervals.clear();
             self.estimate = CadenceEstimate::default();
-            for &value in &values[split..] {
+            for &value in &values[step.split..] {
                 self.intervals.push(value);
                 self.estimate.observe(value);
             }
@@ -681,8 +754,7 @@ impl DesktopCadenceGate {
         self.quality_bits = 0;
         self.quality_count = 0;
         self.contiguous = 0;
-        self.transition_count = 0;
-        self.last_transition_ns = None;
+        self.rate_transitions = DirectionalRateTransitions::default();
         self.intervals.clear();
         self.estimate = CadenceEstimate::default();
         self.last_primary_ns = None;
@@ -1862,7 +1934,15 @@ impl VrrCadenceRecorder {
             ),
             NativePerfField::u64(
                 "vrr_gate_rate_transitions",
-                u64::from(self.desktop_gate.transition_count),
+                self.desktop_gate.rate_transitions.count as u64,
+            ),
+            NativePerfField::u64(
+                "vrr_gate_rate_reversals",
+                self.desktop_gate.rate_transitions.reversals() as u64,
+            ),
+            NativePerfField::str(
+                "vrr_gate_rate_direction",
+                self.desktop_gate.rate_transitions.direction.map_or("unknown", RateDirection::as_str),
             ),
             NativePerfField::bool("primary_pending", observation.primary_pending),
             NativePerfField::bool("cursor_pending", observation.cursor_pending),
@@ -3125,7 +3205,88 @@ mod tests {
             gate.last_close_reason,
             Some(GateCloseReason::RecurrentRateChanges)
         );
-        assert_eq!(gate.transition_count, 3);
+        assert_eq!(gate.rate_transitions.count, 3);
+        assert_eq!(gate.rate_transitions.reversals(), 2);
+    }
+
+    #[test]
+    fn vrr_monotonic_plateaus_do_not_trigger_recurrent_fallback() {
+        for plateaus in [
+            [7_000_000, 10_000_000, 14_000_000, 19_000_000],
+            [19_000_000, 14_000_000, 10_000_000, 7_000_000],
+        ] {
+            let mut gate = DesktopCadenceGate {
+                open: true,
+                predictive_enabled: true,
+                ..Default::default()
+            };
+            let mut now = 1_000_000_000;
+            gate.observe_qualified(now, true, REFRESH_165, Some(20_833_333));
+            for interval in plateaus {
+                for i in 0..16 {
+                    // Small bounded jitter must not manufacture a reversal.
+                    now += interval + (i % 3) * 50_000;
+                    assert_eq!(gate.observe_qualified(now,true,REFRESH_165,Some(20_833_333)),None);
+                }
+            }
+            assert!(gate.open());
+            assert_eq!(gate.rate_transitions.count,1);
+            assert_eq!(gate.rate_transitions.reversals(),0);
+        }
+    }
+
+    #[test]
+    fn vrr_directional_transition_window_is_rolling_not_pairwise() {
+        use RateDirection::*;
+        let mut history=DirectionalRateTransitions::default();
+        let ms=1_000_000;
+        history.observe(100*ms,LongerInterval);
+        history.observe(700*ms,ShorterInterval);
+        history.observe(1300*ms,LongerInterval);
+        // Both adjacent gaps are under 1s, but the three runs do not
+        // fit in a single rolling second.
+        assert_eq!(history.count,2);
+        assert_eq!(history.reversals(),1);
+        assert!(history.risk()<GATE_RISK_THRESHOLD);
+        history.observe(1400*ms,ShorterInterval);
+        assert_eq!(history.reversals(),2);
+        assert!(history.risk()>=GATE_RISK_THRESHOLD);
+        history.expire(2401*ms);
+        assert_eq!(history.count,0);
+        assert_eq!(history.direction,None);
+    }
+
+    #[test]
+    fn vrr_directional_transitions_coalesce_monotonic_runs_and_reset_invalid_time() {
+        use RateDirection::*;
+        let mut history=DirectionalRateTransitions::default();
+        for now in 1..=20 {
+            history.observe(now,LongerInterval);
+        }
+        assert_eq!(history.count,1);
+        assert_eq!(history.risk(),30);
+        history.observe(21,ShorterInterval);
+        history.observe(22,ShorterInterval);
+        assert_eq!(history.reversals(),1);
+        history.observe(23,LongerInterval);
+        assert_eq!(history.reversals(),2);
+        assert_eq!(history.risk(),90);
+        history.observe(23,ShorterInterval);
+        assert_eq!(history.count,1);
+        assert_eq!(history.direction,Some(ShorterInterval));
+    }
+
+    #[test]
+    fn vrr_directional_guard_does_not_hide_swing_on_a_rising_trend() {
+        let mut gate=DesktopCadenceGate {open:true,predictive_enabled:true,..Default::default()};
+        let mut now=1_000_000_000;
+        gate.observe_qualified(now,true,REFRESH_165,Some(20_833_333));
+        for i in 0..28 {
+            now+=7_000_000+i*450_000+if i%2==0 {3_000_000} else {0};
+            if gate.observe_qualified(now,true,REFRESH_165,Some(20_833_333))==Some(false) {break;}
+        }
+        assert!(!gate.open());
+        assert_eq!(gate.last_close_reason,Some(GateCloseReason::RepeatedSwing));
     }
 
     #[test]
