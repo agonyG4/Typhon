@@ -12,23 +12,15 @@ pub(super) fn invalidate_queued_dependents(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let established = state.established_base;
-        let mut returned = Vec::new();
-        let mut retained = VecDeque::with_capacity(state.queued.len());
-        while let Some(job) = state.queued.pop_front() {
-            let dependent = matches!(
-                job.validation_base,
-                KmsValidationBase::Predecessor(required) if required == predecessor
-            );
-            if dependent {
-                returned.push(job);
-            } else {
-                retained.push_back(job);
-            }
-        }
-        state.queued = retained;
+        // The queue is bounded to one successor. Remove in place instead of
+        // rebuilding and reallocating the entire queue on invalidation.
+        let returned = state.queued.iter().position(|job| matches!(
+            job.validation_base,
+            KmsValidationBase::Predecessor(required) if required == predecessor
+        )).and_then(|index| state.queued.remove(index));
         (established, returned)
     };
-    for job in returned {
+    if let Some(job) = returned {
         if !publish_event(
             shared,
             KmsWorkerEvent::ValidationBaseInvalidated {

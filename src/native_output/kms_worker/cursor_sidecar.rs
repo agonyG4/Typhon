@@ -64,23 +64,16 @@ pub(crate) struct CursorSidecarMailbox {
 
 impl CursorSidecarMailbox {
     pub(crate) fn offer(&mut self, sidecar: CursorSidecar) -> Option<CursorSidecar> {
-        let incoming_assignment = sidecar.assignment.clone();
-        let incoming = (
-            sidecar.id,
-            sidecar.transaction.id(),
-            sidecar.revision,
-            sidecar.cursor_delivery,
-            incoming_assignment,
-        );
         let replaced = self.pending.replace(sidecar);
         crate::pointer_debug::cursor_presentation_log_lazy(|| {
+            let incoming = self.pending.as_ref().expect("sidecar was inserted");
             format!(
                 "event=cursor_sidecar_replacement incoming_id={} incoming_transaction_id={} incoming_revision={:?} incoming_delivery={:?} incoming_assignment={:?} replaced={:?}",
-                incoming.0.get(),
-                incoming.1.get(),
-                incoming.2,
-                incoming.3,
-                incoming.4,
+                incoming.id.get(),
+                incoming.transaction.id().get(),
+                incoming.revision,
+                incoming.cursor_delivery,
+                &incoming.assignment,
                 replaced.as_ref().map(|sidecar| (
                     sidecar.id.get(),
                     sidecar.transaction.id().get(),
