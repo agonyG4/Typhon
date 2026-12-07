@@ -33,7 +33,6 @@ use oblivion_one::native::kms::{
 use oblivion_one::native::presentation_deadline::{MonotonicTimestampNs, PresentationTargetReason};
 use oblivion_one::native::scheduling_qos;
 use std::{
-    collections::VecDeque,
     io,
     os::fd::{AsRawFd, OwnedFd},
     sync::{Arc, Mutex, mpsc},

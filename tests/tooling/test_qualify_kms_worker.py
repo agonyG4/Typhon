@@ -27,8 +27,7 @@ BASE = {
 class QualificationTests(unittest.TestCase):
     def qualify(self, fields, prefix=""):
         with tempfile.NamedTemporaryFile(mode="w") as log:
-            log.write(prefix + " ".join(f"{key}={value}" for key, value in fields.items()) + "
-")
+            log.write(prefix + " ".join(f"{key}={value}" for key, value in fields.items()) + chr(10))
             log.flush()
             return subprocess.run(["bash", str(SCRIPT), log.name], capture_output=True, text=True)
 
@@ -52,8 +51,7 @@ class QualificationTests(unittest.TestCase):
                 self.assertNotEqual(self.qualify({**BASE, key: value}).returncode, 0)
 
     def test_exact_key_and_final_values(self):
-        self.assertEqual(self.qualify(BASE, "worker_jobs_submitted=0
-").returncode, 0)
+        self.assertEqual(self.qualify(BASE, "worker_jobs_submitted=0" + chr(10)).returncode, 0)
         fields = {k: v for k, v in BASE.items() if k != "worker_inflight"}
         self.assertNotEqual(self.qualify(fields, "not_worker_inflight=false ").returncode, 0)
 
