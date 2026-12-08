@@ -30,6 +30,7 @@ pub(crate) struct KmsCursorOwner {
 pub(crate) struct KmsBundleOwners {
     primary: Option<KmsPrimaryOwner>,
     cursor: Option<KmsCursorOwner>,
+    overlay: Option<Arc<OutputTransaction>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,7 @@ pub(crate) struct KmsCommitBundleIdentity {
     pub(crate) crtc_id: u32,
     pub(crate) primary_transaction_id: Option<OutputTransactionId>,
     pub(crate) cursor_transaction_id: Option<OutputTransactionId>,
+    pub(crate) overlay_transaction_id: Option<OutputTransactionId>,
 }
 
 impl KmsBundleOwners {
@@ -57,7 +59,7 @@ impl KmsBundleOwners {
         primary: Option<KmsPrimaryOwner>,
         cursor: Option<KmsCursorOwner>,
     ) -> Result<Self, KmsBundleOwnerError> {
-        let owners = Self { primary, cursor };
+        let owners = Self { primary, cursor, overlay: None };
         let Some(first) = owners
             .primary
             .as_ref()
@@ -99,6 +101,7 @@ impl KmsBundleOwners {
         Self {
             primary: None,
             cursor: None,
+            overlay: None,
         }
     }
 
@@ -108,8 +111,17 @@ impl KmsBundleOwners {
         cursor_revision: Option<CursorRevision>,
         capability_key: Option<CursorCapabilityKey>,
     ) -> Result<Self, KmsBundleOwnerError> {
+        if matches!(kind, AtomicCommitKind::OverlayRetirement { .. }) {
+            if cursor_revision.is_some() || capability_key.is_some()
+                || !matches!(transaction.content(), crate::native_output::OutputTransactionContent::OverlayRetirement { .. })
+                || !matches!(transaction.planes().cursor(), CursorPlaneAssignment::Unchanged)
+            {
+                return Err(KmsBundleOwnerError::CursorRevisionMismatch);
+            }
+            return Ok(Self { primary: None, cursor: None, overlay: Some(transaction) });
+        }
         let primary =
-            (!matches!(kind, AtomicCommitKind::PlaneDelta { .. })).then(|| KmsPrimaryOwner {
+            kind.is_primary().then(|| KmsPrimaryOwner {
                 transaction: Arc::clone(&transaction),
                 trace_reveal: None,
             });
@@ -168,7 +180,15 @@ impl KmsBundleOwners {
         self.cursor.as_ref().map(|owner| owner.transaction.id())
     }
 
+    pub(crate) fn overlay(&self) -> Option<&Arc<OutputTransaction>> {
+        self.overlay.as_ref()
+    }
+
+    pub(crate) fn overlay_transaction_id(&self) -> Option<OutputTransactionId> {
+        self.overlay.as_ref().map(|owner| owner.id())
+    }
+
     pub(crate) const fn is_legacy_unchecked(&self) -> bool {
-        self.primary.is_none() && self.cursor.is_none()
+        self.primary.is_none() && self.cursor.is_none() && self.overlay.is_none()
     }
 }

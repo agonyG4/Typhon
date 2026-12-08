@@ -975,7 +975,7 @@ fn presented_primary_from_worker_job(
                 framebuffer_id,
             })
         }
-        AtomicCommitKind::PlaneDelta { .. } => None,
+        AtomicCommitKind::PlaneDelta { .. } | AtomicCommitKind::OverlayRetirement { .. } => None,
     }
 }
 
@@ -2079,7 +2079,7 @@ fn retire_direct_entry_future_composited_owners(
             }
             retirement.worker_frame_id = Some(frame_id);
         }
-        Some(AtomicCommitKind::DirectPrimary { .. } | AtomicCommitKind::PlaneDelta { .. })
+        Some(AtomicCommitKind::DirectPrimary { .. } | AtomicCommitKind::PlaneDelta { .. } | AtomicCommitKind::OverlayRetirement { .. })
         | None => {
             if worker_owner.is_some() {
                 return Err(io::Error::other(
@@ -2813,6 +2813,46 @@ impl NativeRuntime {
                 }) => Some(transaction_id),
                 _ => None,
             };
+            let overlay_retirement = match atomic_completion {
+                Some(AtomicCommitCompletion::Completed { kind: AtomicCommitKind::OverlayRetirement { transaction_id }, .. }) => Some(transaction_id),
+                _ => None,
+            };
+            if let Some(transaction_id) = overlay_retirement {
+                let token = PageFlipToken::new(pageflip.user_data).ok_or_else(|| io::Error::other("zero overlay pageflip token"))?;
+                let descriptor = output_transactions.transaction(transaction_id)
+                    .ok_or_else(|| io::Error::other("overlay retirement transaction missing"))?.descriptor();
+                let OutputTransactionContent::OverlayRetirement { primary_token, plane_revision } = descriptor.content() else {
+                    return Err(io::Error::other("overlay retirement content mismatch").into());
+                };
+                let ownership = submitted_worker_ownership.iter().find(|ownership|
+                    ownership.job.token == token && ownership.job.transaction_id == transaction_id
+                        && ownership.job.output_id == output_transactions.output_id()
+                        && ownership.job.output_epoch == *output_epoch
+                        && ownership.job.crtc_id == target.crtc_id)
+                    .ok_or_else(|| io::Error::other("overlay retirement lacks exact submitted owner"))?;
+                ownership.job.validate_submitted_against(descriptor).map_err(|error|
+                    io::Error::other(format!("overlay retirement completion payload: {error:?}")))?;
+                let mut next_planes = *presented_planes;
+                if !next_planes.confirm_overlay_retirement(primary_token, plane_revision) {
+                    return Err(io::Error::other("overlay retirement presented base changed").into());
+                }
+                complete_presented_output_transaction(output_transactions, &mut self.presentation_trace,
+                    transaction_id, token, output_epoch.get(),
+                    MonotonicTimestampNs::new(compositor_receive_ns), Some(u64::from(pageflip.sequence)),
+                    |obligations| {
+                        debug_assert!(obligations.frame_batch_id().is_none());
+                        debug_assert!(obligations.direct_surface_id().is_none());
+                        debug_assert!(obligations.presentation_feedback_batch_id().is_none());
+                        Ok(())
+                    })?;
+                *presented_planes = next_planes;
+                let before = monotonic_now_ns()?;
+                let sample = sample_clock_microseconds(*drm_timestamp_clock)?;
+                let after = monotonic_now_ns()?;
+                let estimate = estimate_pageflip_timestamp(*drm_timestamp_clock, pageflip.timestamp.seconds,
+                    pageflip.timestamp.microseconds, sample, before, after, compositor_receive_ns);
+                presentation_deadline.commit_presented(presentation_deadline.prepare_presented(estimate.presented_at));
+            }
             let mut cursor_timestamp_estimate = None;
             let mut cursor_physical_qualified = false;
             if cursor_commit {
@@ -4746,17 +4786,14 @@ impl NativeRuntime {
             {
                 let path_completed = match kind {
                     AtomicCommitKind::PlaneDelta { .. } => cursor_commit,
+                    AtomicCommitKind::OverlayRetirement { .. } => overlay_retirement.is_some(),
                     AtomicCommitKind::CompositedPrimary { .. }
                     | AtomicCommitKind::DirectPrimary { .. } => {
                         matches!(completion, PageFlipCompletionResult::Completed { .. })
                     }
                 };
                 if path_completed && let Some(worker) = kms_commit_worker.as_ref() {
-                    let transaction_id = match kind {
-                        AtomicCommitKind::CompositedPrimary { transaction_id, .. }
-                        | AtomicCommitKind::DirectPrimary { transaction_id, .. }
-                        | AtomicCommitKind::PlaneDelta { transaction_id, .. } => transaction_id,
-                    };
+                    let transaction_id = kind.transaction_id();
                     let pageflip_token = PageFlipToken::new(pageflip.user_data)
                         .ok_or_else(|| io::Error::other("pageflip token is zero"))?;
                     let worker_promotion = submitted_worker_ownership
@@ -4791,6 +4828,11 @@ impl NativeRuntime {
                         let retired = std::mem::take(&mut ownership.job.overlay)
                             .complete(|attached, detached| scanout.complete_overlay_flip(attached, detached));
                         drop(retired);
+                        if overlay_retirement.is_some()
+                            && let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut **scanout
+                        {
+                            explicit.forget_retired_overlay_plan();
+                        }
                     }
                     let sidecar_transaction_id = worker_promotion
                         .as_ref()

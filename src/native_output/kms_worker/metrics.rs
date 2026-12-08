@@ -269,6 +269,8 @@ pub(crate) struct WorkerTimingMetrics {
     cursor_dispatch_generation: AtomicU64,
     direct_dispatch_budget_ns: AtomicU64,
     direct_dispatch_tail_guard_ns: AtomicU64,
+    overlay_dispatch_budget_ns: AtomicU64,
+    overlay_dispatch_tail_guard_ns: AtomicU64,
     late_before_ioctl: AtomicU64,
     late_after_ioctl: AtomicU64,
     test_only_count: AtomicU64,
@@ -299,6 +301,8 @@ pub(crate) struct WorkerTimingSnapshot {
     pub(crate) cursor_dispatch_generation: u64,
     pub(crate) direct_dispatch_budget_ns: u64,
     pub(crate) direct_dispatch_tail_guard_ns: u64,
+    pub(crate) overlay_dispatch_budget_ns: u64,
+    pub(crate) overlay_dispatch_tail_guard_ns: u64,
     pub(crate) late_before_ioctl: u64,
     pub(crate) late_after_ioctl: u64,
     pub(crate) test_only_count: u64,
@@ -383,6 +387,7 @@ impl WorkerTimingMetrics {
                 &self.direct_dispatch_budget_ns,
                 &self.direct_dispatch_tail_guard_ns,
             ),
+            KmsServiceClass::OverlayRetirement => (&self.overlay_dispatch_budget_ns, &self.overlay_dispatch_tail_guard_ns),
         };
         budget.store(budget_ns, Ordering::Relaxed);
         tail.store(tail_guard_ns, Ordering::Relaxed);
@@ -427,6 +432,7 @@ impl WorkerTimingMetrics {
             KmsServiceClass::DirectScanout => {
                 self.direct_dispatch_budget_ns.load(Ordering::Relaxed)
             }
+            KmsServiceClass::OverlayRetirement => self.overlay_dispatch_budget_ns.load(Ordering::Relaxed),
         }
     }
 
@@ -463,6 +469,8 @@ impl WorkerTimingMetrics {
             direct_dispatch_tail_guard_ns: self
                 .direct_dispatch_tail_guard_ns
                 .load(Ordering::Relaxed),
+            overlay_dispatch_budget_ns: self.overlay_dispatch_budget_ns.load(Ordering::Relaxed),
+            overlay_dispatch_tail_guard_ns: self.overlay_dispatch_tail_guard_ns.load(Ordering::Relaxed),
             late_before_ioctl: self.late_before_ioctl.load(Ordering::Relaxed),
             late_after_ioctl: self.late_after_ioctl.load(Ordering::Relaxed),
             test_only_count: self.test_only_count.load(Ordering::Relaxed),

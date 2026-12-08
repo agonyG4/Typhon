@@ -160,10 +160,10 @@ impl NativeRuntime {
         &mut self,
         ownership: &KmsSubmittedOwnership,
     ) -> NativeResult<Option<SubmittedWorkerPacingState>> {
-        if matches!(ownership.job.kind, AtomicCommitKind::PlaneDelta { .. }) {
+        if !ownership.job.kind.is_primary() {
             if ownership.job.pacing_ticket.is_some() {
                 let error = io::Error::other(
-                    "cursor-only worker submission unexpectedly carried pacing ownership",
+                    "plane-only worker submission unexpectedly carried pacing ownership",
                 );
                 if let Some(ticket) = ownership.job.pacing_ticket
                     && !self

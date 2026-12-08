@@ -370,6 +370,16 @@ impl PresentedPlaneSnapshot {
         self.rebase_after_synchronous_modeset(cursor);
     }
 
+    pub(crate) fn confirm_overlay_retirement(&mut self, primary_token: PageFlipToken, revision: PlaneStateRevision) -> bool {
+        if self.revision != revision
+            || !matches!(self.primary, Some(PresentedPrimaryState::Composed { token, .. }) if token == primary_token)
+        {
+            return false;
+        }
+        self.revision = self.revision.next();
+        true
+    }
+
     pub(crate) fn promote_cursor(
         &mut self,
         promotion: &PresentedCursorPromotion,

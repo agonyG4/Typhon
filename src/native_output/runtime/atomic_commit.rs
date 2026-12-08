@@ -15,6 +15,9 @@ pub(crate) enum AtomicCommitKind {
         direct_token: PageFlipToken,
         framebuffer_id: u32,
     },
+    OverlayRetirement {
+        transaction_id: OutputTransactionId,
+    },
     PlaneDelta {
         transaction_id: OutputTransactionId,
         cursor_epoch: u64,
@@ -27,7 +30,8 @@ impl AtomicCommitKind {
         match self {
             Self::CompositedPrimary { transaction_id, .. }
             | Self::DirectPrimary { transaction_id, .. }
-            | Self::PlaneDelta { transaction_id, .. } => transaction_id,
+            | Self::PlaneDelta { transaction_id, .. }
+            | Self::OverlayRetirement { transaction_id } => transaction_id,
         }
     }
 

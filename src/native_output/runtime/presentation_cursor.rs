@@ -1249,6 +1249,7 @@ mod tests {
             crtc_id: 7,
             primary_transaction_id: Some(transaction_id),
             cursor_transaction_id: None,
+            overlay_transaction_id: None,
         };
         AttachablePrimary {
             transaction_id,

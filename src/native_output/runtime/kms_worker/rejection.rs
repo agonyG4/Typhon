@@ -67,7 +67,7 @@ pub(in crate::native_output::runtime) fn drop_queued_worker_job_with_reason_part
             .ok_or_else(|| io::Error::other("queued cursor job has no cursor"))?;
         cursor.cancel_worker_submission(job.transaction_id, job.token, cursor_epoch)?;
         cursor_output_arbitration.clear_pending();
-    } else {
+    } else if job.kind.is_primary() {
         if drop_reason == OutputTransactionDropReason::SafeAbandonment
             && job.ready_submit
             && matches!(job.reservation, FramePresentationReservation::Fixed(_))
@@ -420,6 +420,9 @@ impl NativeRuntime {
         &mut self,
         mut job: KmsCommitJob,
     ) -> NativeResult<()> {
+        if matches!(job.kind, AtomicCommitKind::OverlayRetirement { .. }) {
+            return self.reject_overlay_retirement(job);
+        }
         let sidecar_transaction_id = job
             .owners
             .cursor()
@@ -706,12 +709,28 @@ impl NativeRuntime {
         Ok(())
     }
 
+    fn reject_overlay_retirement(&mut self, job: KmsCommitJob) -> NativeResult<()> {
+        if self.head.atomic_commit_arbiter.reject_worker_queued(job.token).is_none() {
+            return Err(io::Error::other("overlay retirement lost its queued owner").into());
+        }
+        settle_failed_output_transaction(&mut self.head.output_transactions,
+            job.transaction_id, OutputTransactionFailureStage::KmsSubmit,
+            MonotonicTimestampNs::new(monotonic_now_ns()?), |_| Ok(()))?;
+        // Keep the currently presented overlay leases. A normal primary
+        // composition can remove them; do not spin a maintenance retry.
+        self.queued_redraw_requested = true;
+        Ok(())
+    }
+
     pub(super) fn fail_queued_worker_job(
         &mut self,
         mut job: KmsCommitJob,
         error: AtomicKmsError,
         rejection_kind: WorkerRejectionKind,
     ) -> NativeResult<()> {
+        if matches!(job.kind, AtomicCommitKind::OverlayRetirement { .. }) {
+            return self.reject_overlay_retirement(job);
+        }
         self.head.scene_history.discard_submission(job.token.get());
         if matches!(job.kind, AtomicCommitKind::DirectPrimary { .. }) {
             return self.reject_direct_worker_job(job, error, rejection_kind);
@@ -751,7 +770,8 @@ impl NativeRuntime {
             .or(match job.kind {
                 AtomicCommitKind::PlaneDelta { cursor_epoch, .. } => Some(cursor_epoch),
                 AtomicCommitKind::CompositedPrimary { .. }
-                | AtomicCommitKind::DirectPrimary { .. } => None,
+                | AtomicCommitKind::DirectPrimary { .. }
+                | AtomicCommitKind::OverlayRetirement { .. } => None,
             });
         let cursor_capability_key = job.owners.cursor().and_then(|owner| owner.capability_key);
         if let Some(cursor_epoch) = cursor_epoch {
@@ -1007,7 +1027,7 @@ impl NativeRuntime {
                 .ok_or_else(|| io::Error::other("queued cursor job has no cursor"))?;
             cursor.cancel_worker_submission(job.transaction_id, job.token, cursor_epoch)?;
             self.head.cursor_output_arbitration.clear_pending();
-        } else {
+        } else if job.kind.is_primary() {
             if !self
                 .head
                 .frame_pacing

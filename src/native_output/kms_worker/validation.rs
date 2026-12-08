@@ -184,6 +184,7 @@ impl KmsCommitWorkerHandle {
         if inflight.bundle.id != identity.id
             || inflight.bundle.primary_transaction_id != identity.primary_transaction_id
             || inflight.bundle.cursor_transaction_id != identity.cursor_transaction_id
+            || inflight.bundle.overlay_transaction_id != identity.overlay_transaction_id
         {
             let predecessor = inflight.bundle;
             drop(state);
@@ -220,11 +221,13 @@ impl KmsCommitWorkerHandle {
                 .metrics
                 .cursor_pageflip_acks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        } else {
+        } else if inflight.kind.is_primary() {
             self.shared
                 .metrics
                 .primary_pageflip_acks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.shared.metrics.overlay_pageflip_acks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let returned_sidecar = state
             .cursor_sidecar

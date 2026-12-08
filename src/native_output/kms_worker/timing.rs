@@ -12,6 +12,7 @@ pub(crate) enum KmsServiceClass {
     Primary,
     CursorPlaneDelta,
     DirectScanout,
+    OverlayRetirement,
 }
 
 impl KmsServiceClass {
@@ -20,6 +21,7 @@ impl KmsServiceClass {
             AtomicCommitKind::CompositedPrimary { .. } => Self::Primary,
             AtomicCommitKind::PlaneDelta { .. } => Self::CursorPlaneDelta,
             AtomicCommitKind::DirectPrimary { .. } => Self::DirectScanout,
+            AtomicCommitKind::OverlayRetirement { .. } => Self::OverlayRetirement,
         }
     }
 }
@@ -29,6 +31,7 @@ pub(crate) struct KmsDispatchModels {
     primary: KmsWorkerDispatchModel,
     cursor: KmsWorkerDispatchModel,
     direct: KmsWorkerDispatchModel,
+    overlay: KmsWorkerDispatchModel,
     cursor_generation: Option<u64>,
     cursor_mode_key: Option<KmsModeTimingKey>,
 }
@@ -39,6 +42,7 @@ impl Default for KmsDispatchModels {
             primary: KmsWorkerDispatchModel::default(),
             cursor: KmsWorkerDispatchModel::cursor(),
             direct: KmsWorkerDispatchModel::default(),
+            overlay: KmsWorkerDispatchModel::default(),
             cursor_generation: None,
             cursor_mode_key: None,
         }
@@ -51,6 +55,7 @@ impl KmsDispatchModels {
             KmsServiceClass::Primary => &mut self.primary,
             KmsServiceClass::CursorPlaneDelta => &mut self.cursor,
             KmsServiceClass::DirectScanout => &mut self.direct,
+            KmsServiceClass::OverlayRetirement => &mut self.overlay,
         }
     }
 
@@ -59,6 +64,7 @@ impl KmsDispatchModels {
             KmsServiceClass::Primary => &self.primary,
             KmsServiceClass::CursorPlaneDelta => &self.cursor,
             KmsServiceClass::DirectScanout => &self.direct,
+            KmsServiceClass::OverlayRetirement => &self.overlay,
         }
     }
 

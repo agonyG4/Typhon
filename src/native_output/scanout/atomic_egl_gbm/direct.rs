@@ -320,6 +320,7 @@ impl AtomicEglGbmScanout {
         kms: &KmsBackendSelection,
         server: &mut OwnCompositorServer,
         primary_framebuffer: FramebufferId,
+        primary_token: PageFlipToken,
         rendered_scene: Option<&crate::native_output::output::NativeSceneSnapshot>,
     ) -> crate::native_output::kms_worker::KmsOverlayUpdate {
         use crate::native_output::kms_worker::KmsOverlayUpdate;
@@ -368,7 +369,7 @@ impl AtomicEglGbmScanout {
         for candidate in candidates {
             if chosen.len() >= overlays.len() { break; }
             if let Some((plane_id, attachment)) = self.plan_overlay_candidate(
-                kms, server, primary_framebuffer, rendered_scene, candidate,
+                kms, server, primary_framebuffer, primary_token, rendered_scene, candidate,
                 multi, &previous_offers, &chosen,
             ) {
                 chosen.push(plane_id);
@@ -393,6 +394,7 @@ impl AtomicEglGbmScanout {
         kms: &KmsBackendSelection,
         server: &mut OwnCompositorServer,
         primary_framebuffer: FramebufferId,
+        primary_token: PageFlipToken,
         rendered_scene: Option<&crate::native_output::output::NativeSceneSnapshot>,
         candidate: oblivion_one::compositor::OverlayPromotionCandidate,
         multi: bool,
@@ -574,20 +576,34 @@ impl AtomicEglGbmScanout {
         let Some(plane_id) = selected else {
             return None;
         };
+        let lease = OverlayPlaneLease::new(
+            plane_id, candidate.surface_id, geometry, candidate.buffer.clone(), framebuffer,
+            std::sync::Arc::clone(&self.direct.live_lease_count), server.kms_buffer_owners(),
+        );
+        let lease = if multi { lease.with_equivalent_primary(primary_token) } else { lease };
         let attachment = KmsOverlayUpdate::Attach {
             framebuffer: framebuffer_id,
             geometry,
-            lease: OverlayPlaneLease::new(
-                plane_id,
-                candidate.surface_id,
-                geometry,
-                candidate.buffer.clone(),
-                framebuffer,
-                std::sync::Arc::clone(&self.direct.live_lease_count),
-                server.kms_buffer_owners(),
-            ),
+            lease,
         };
         Some((plane_id, attachment))
+    }
+
+    /// Optional A/B switch retirement may use a plane-only commit even
+    /// when no frame is dirty. The primary must be the proven equivalent
+    /// frame for every visible overlay; otherwise normal composition wins.
+    pub(crate) fn overlay_retirement_planes(&mut self, primary_token: PageFlipToken) -> Option<Vec<u32>> {
+        if self.direct.overlay_ownership.presented_plane_ids().next().is_none()
+            || !self.direct.overlay_promotion_switched_off()
+        { return None; }
+        self.direct.overlay_ownership.equivalent_retirement_planes(primary_token)
+    }
+
+    pub(crate) fn forget_retired_overlay_plan(&mut self) {
+        self.direct.overlay_attached_plane = None;
+        self.direct.overlay_multi_planned.clear();
+        self.direct.overlay_promotion_last = None;
+        self.direct.overlay_multi_offers.clear();
     }
 
     /// A direct primary commit replaces the composition the overlay sat on, so

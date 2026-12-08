@@ -1268,6 +1268,9 @@ impl NativeRuntime {
             )?;
             let _ = self.service_matured_auto_cursor_before_prepare(&cycle)?;
         }
+        if !cycle.redraw_requested && !cycle.frame_submitted && !cycle.frame_rendered {
+            let _ = self.service_idle_overlay_retirement()?;
+        }
         let prepare_outcome = if prepare_operation_plan.service_acquire_and_prepare {
             let slow_phase_started_at_ns = slow_cycle_enabled.then(monotonic_now_ns).transpose()?;
             let phase_started_at_ns = self

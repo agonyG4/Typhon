@@ -1318,6 +1318,9 @@ impl NativeRuntime {
                         "worker_primary_pageflip_acks",
                         metrics.primary_pageflip_acks,
                     ),
+                    NativePerfField::u64("worker_overlay_pageflip_acks", metrics.overlay_pageflip_acks),
+                    NativePerfField::u64("worker_overlay_dispatch_budget_ns", metrics.timing.overlay_dispatch_budget_ns),
+                    NativePerfField::u64("worker_overlay_dispatch_tail_guard_ns", metrics.timing.overlay_dispatch_tail_guard_ns),
                     NativePerfField::u64(
                         "worker_duplicate_pageflip_acks",
                         metrics.duplicate_pageflip_acks,

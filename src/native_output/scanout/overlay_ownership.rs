@@ -26,6 +26,7 @@ pub(crate) struct OverlayPlaneLease {
     plane_id: u32,
     surface_id: u32,
     geometry: AtomicPlaneGeometry,
+    equivalent_primary: Option<PageFlipToken>,
     _buffer: DmabufBufferHandle,
     framebuffer: Arc<ImportedDirectFramebuffer>,
     live_lease_count: Arc<AtomicU64>,
@@ -48,11 +49,20 @@ impl OverlayPlaneLease {
             plane_id,
             surface_id,
             geometry,
+            equivalent_primary: None,
             _buffer: buffer,
             framebuffer,
             live_lease_count,
             _buffer_use: buffer_use,
         }
+    }
+
+    /// The planner has matched this buffer and exact placement against
+    /// the immutable composed primary. The proof travels with the lease,
+    /// and becomes usable only after that primary's confirmed pageflip.
+    pub(crate) fn with_equivalent_primary(mut self, token: PageFlipToken) -> Self {
+        self.equivalent_primary = Some(token);
+        self
     }
 
     pub(crate) const fn plane_id(&self) -> u32 {
@@ -121,6 +131,17 @@ impl OverlayPlaneOwnership {
 
     pub(crate) fn presented_lease(&self, plane_id: u32) -> Option<&OverlayPlaneLease> {
         self.presented.get(&plane_id)
+    }
+
+    /// Only detach planes whose current pixels are already carried by the
+    /// exact primary that remains on screen. No inferred buffer equivalence.
+    pub(crate) fn equivalent_retirement_planes(&self, token: PageFlipToken) -> Option<Vec<u32>> {
+        if self.submitted.is_some() || !self.suspended.is_empty() || self.presented.is_empty()
+            || self.presented.values().any(|lease| lease.equivalent_primary != Some(token))
+        {
+            return None;
+        }
+        Some(self.presented.keys().copied().collect())
     }
 
     pub(crate) fn has_submitted(&self) -> bool {
@@ -352,6 +373,25 @@ mod tests {
         drop(retired);
         assert_eq!(first_cleanup.load(Ordering::Acquire), 1);
         assert_eq!(live.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn independent_retirement_requires_every_plane_to_match_current_primary() {
+        let live = Arc::new(AtomicU64::new(0));
+        let mut ownership = OverlayPlaneOwnership::default();
+        let (first, cleanup) = lease(8, 70, &live);
+        let (second, _) = lease(9, 71, &live);
+        ownership.present_completed(Some(first.with_equivalent_primary(token(1))), None);
+        assert_eq!(ownership.equivalent_retirement_planes(token(1)), Some(vec![8]));
+        assert!(ownership.equivalent_retirement_planes(token(2)).is_none());
+        ownership.present_completed(Some(second), None);
+        assert!(ownership.equivalent_retirement_planes(token(1)).is_none());
+        drop(ownership.present_completed(None, Some(9)));
+        assert_eq!(cleanup.load(Ordering::Acquire), 0);
+        assert_eq!(ownership.equivalent_retirement_planes(token(1)), Some(vec![8]));
+        drop(ownership.present_completed(None, Some(8)));
+        assert_eq!(cleanup.load(Ordering::Acquire), 1);
+        assert!(ownership.equivalent_retirement_planes(token(1)).is_none());
     }
 
     #[test]

@@ -476,7 +476,7 @@ impl OutputTransactionLedger {
                 self.counters.built_direct = self.counters.built_direct.saturating_add(1);
             }
             OutputTransactionContent::CompatibilityImmediate { .. } => {}
-            OutputTransactionContent::PlaneDelta { .. } => {
+            OutputTransactionContent::PlaneDelta { .. } | OutputTransactionContent::OverlayRetirement { .. } => {
                 self.counters.built_plane_delta = self.counters.built_plane_delta.saturating_add(1);
             }
         }
@@ -780,7 +780,7 @@ impl OutputTransactionLedger {
             OutputTransactionContent::Direct { .. } => {
                 counters.queued_direct = counters.queued_direct.saturating_add(1)
             }
-            OutputTransactionContent::PlaneDelta { .. } => {
+            OutputTransactionContent::PlaneDelta { .. } | OutputTransactionContent::OverlayRetirement { .. } => {
                 counters.queued_plane_delta = counters.queued_plane_delta.saturating_add(1)
             }
             OutputTransactionContent::CompatibilityImmediate { .. } => {
@@ -823,7 +823,7 @@ impl OutputTransactionLedger {
             OutputTransactionContent::Direct { .. } => {
                 self.counters.queued_direct = self.counters.queued_direct.saturating_sub(1)
             }
-            OutputTransactionContent::PlaneDelta { .. } => {
+            OutputTransactionContent::PlaneDelta { .. } | OutputTransactionContent::OverlayRetirement { .. } => {
                 self.counters.queued_plane_delta =
                     self.counters.queued_plane_delta.saturating_sub(1)
             }
@@ -879,7 +879,7 @@ impl OutputTransactionLedger {
             OutputTransactionContent::Direct { .. } => {
                 counters.submitted_direct = counters.submitted_direct.saturating_add(1)
             }
-            OutputTransactionContent::PlaneDelta { .. } => {
+            OutputTransactionContent::PlaneDelta { .. } | OutputTransactionContent::OverlayRetirement { .. } => {
                 counters.submitted_plane_delta = counters.submitted_plane_delta.saturating_add(1)
             }
             OutputTransactionContent::CompatibilityImmediate { .. } => {}
@@ -1775,7 +1775,7 @@ impl OutputTransactionLedger {
                         self.counters.presented_direct =
                             self.counters.presented_direct.saturating_add(1)
                     }
-                    OutputTransactionContent::PlaneDelta { .. } => {
+                    OutputTransactionContent::PlaneDelta { .. } | OutputTransactionContent::OverlayRetirement { .. } => {
                         self.counters.presented_plane_delta =
                             self.counters.presented_plane_delta.saturating_add(1)
                     }

@@ -78,6 +78,7 @@ fn predecessor(value: u64) -> crate::native_output::kms_worker::KmsCommitBundleI
         crtc_id: 7,
         primary_transaction_id: Some(transaction_id(value)),
         cursor_transaction_id: None,
+        overlay_transaction_id: None,
     }
 }
 

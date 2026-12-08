@@ -126,7 +126,7 @@ fn commit_snapshot(
             }
             (transaction_id, None, Some(framebuffer_id))
         }
-        AtomicCommitKind::PlaneDelta { transaction_id, .. } => (transaction_id, None, None),
+        AtomicCommitKind::PlaneDelta { transaction_id, .. } | AtomicCommitKind::OverlayRetirement { transaction_id } => (transaction_id, None, None),
     };
     let record = record_for_active_owner(ledger, owner, transaction_id)?;
     validate_state(record, owner, expected_state)?;
@@ -269,6 +269,18 @@ fn commit_snapshot(
                 key,
                 framebuffer_id,
             }
+        }
+        (
+            AtomicCommitKind::OverlayRetirement { .. },
+            OutputTransactionContent::OverlayRetirement { .. },
+            PrimaryPlaneAssignment::Unchanged,
+        ) => {
+            if swapchain_role.is_some() || descriptor.planes().detached_overlays().is_empty()
+                || !matches!(descriptor.planes().cursor(), CursorPlaneAssignment::Unchanged)
+            {
+                return Err(identity_mismatch(owner, "overlay_retirement", transaction_id));
+            }
+            PipelineCommitKind::OverlayRetirement { transaction_id }
         }
         (
             AtomicCommitKind::PlaneDelta {

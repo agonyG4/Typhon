@@ -454,6 +454,28 @@ impl AtomicCommitSubmitter {
         }
     }
 
+    /// Submit an overlay-only atomic update. The worker is responsible for
+    /// qualifying the immutable plane set and the exact presented primary.
+    pub fn submit_overlay_only(
+        &self,
+        updates: &[super::AtomicOverlayUpdate],
+        token: PageFlipToken,
+        test_only: bool,
+    ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
+        let request = AtomicRequest::overlay_only(&self.pipeline, updates)?;
+        let submission = if test_only {
+            AtomicSubmission::test_only(request)
+        } else {
+            AtomicSubmission::page_flip(request, token)
+        };
+        self.submit_request(
+            &submission,
+            if test_only { AtomicKmsErrorKind::TestOnlyRejected } else { AtomicKmsErrorKind::FlipRejected },
+            "runtime atomic overlay-only update",
+        )?;
+        Ok(AtomicFlipSubmission { out_fence: None, omitted_properties: 0 })
+    }
+
     pub fn submit_cursor(
         &self,
         cursor: Option<&AtomicCursorVisualState>,

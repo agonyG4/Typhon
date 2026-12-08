@@ -1067,7 +1067,7 @@ pub(super) fn register_primary_transaction(
             OutputTransactionContent::Composited { frame_id, .. }
             | OutputTransactionContent::Direct { frame_id, .. } => Some(frame_id),
             OutputTransactionContent::CompatibilityImmediate { frame_id } => Some(frame_id),
-            OutputTransactionContent::PlaneDelta { .. } => None,
+            OutputTransactionContent::PlaneDelta { .. } | OutputTransactionContent::OverlayRetirement { .. } => None,
         })
         .unwrap_or(frame_index);
     let registered = match register_atomic_primary_submission(

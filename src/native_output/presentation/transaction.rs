@@ -18,7 +18,7 @@ use oblivion_one::native::presentation_timing::PresentationTiming;
 use oblivion_one::native::scheduler::NativeOutputPacingMode;
 
 use super::async_validation::CompositedPresentationValidationKey;
-use super::plane::{CursorSidecarId, PlaneWriteSet};
+use super::plane::{CursorSidecarId, PlaneWriteSet, PlaneStateRevision};
 use crate::native_output::scanout::{CursorContentKey, OutputSlotId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -104,6 +104,7 @@ impl OutputTransactionAllocator {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutputTransactionBuildError {
+    InvalidOverlayRetirement,
     ZeroOutputGeneration,
     MissingFrameBatch,
     MissingDirectSurface,
@@ -402,6 +403,10 @@ pub(crate) enum OutputTransactionContent {
     CompatibilityImmediate {
         frame_id: u64,
     },
+    OverlayRetirement {
+        primary_token: PageFlipToken,
+        plane_revision: PlaneStateRevision,
+    },
     PlaneDelta {
         changed: PlaneWriteSet,
         cursor_sidecar_id: CursorSidecarId,
@@ -448,6 +453,7 @@ pub(crate) struct OutputPlanePlan {
     primary: PrimaryPlaneAssignment,
     cursor: CursorPlaneAssignment,
     overlays: Vec<OverlayPlaneAssignment>,
+    detached_overlays: Vec<u32>,
 }
 
 impl OutputPlanePlan {
@@ -477,6 +483,7 @@ impl OutputPlanePlan {
             primary,
             cursor,
             overlays,
+            detached_overlays: Vec::new(),
         })
     }
 
@@ -491,6 +498,11 @@ impl OutputPlanePlan {
     pub(crate) fn overlays(&self) -> &[OverlayPlaneAssignment] {
         &self.overlays
     }
+
+    pub(crate) fn detached_overlays(&self) -> &[u32] {
+        &self.detached_overlays
+    }
+
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1041,6 +1053,39 @@ impl OutputTransaction {
         )
     }
 
+    /// Retirement is a visual no-op: the exact composed primary already
+    /// contains the pixels beneath these overlays. No client obligations
+    /// are manufactured for this maintenance transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn overlay_retirement(
+        output_id: OutputId,
+        id: OutputTransactionId,
+        output_generation: u64,
+        created_at: MonotonicTimestampNs,
+        target: PresentationTarget,
+        primary_token: PageFlipToken,
+        plane_revision: PlaneStateRevision,
+        mut planes_to_detach: Vec<u32>,
+        content_type: DrmContentType,
+    ) -> Result<Self, OutputTransactionBuildError> {
+        planes_to_detach.sort_unstable();
+        if planes_to_detach.is_empty() || planes_to_detach[0] == 0
+            || planes_to_detach.windows(2).any(|pair| pair[0] == pair[1])
+            || !target.is_binding()
+        {
+            return Err(OutputTransactionBuildError::InvalidOverlayRetirement);
+        }
+        let mut plan = OutputPlanePlan::new(PrimaryPlaneAssignment::Unchanged,
+            CursorPlaneAssignment::Unchanged, Vec::new())?;
+        plan.detached_overlays = planes_to_detach;
+        Self::build(output_id, id, output_generation, created_at,
+            FramePresentationReservation::Fixed(target), NativeOutputPacingMode::ReactiveDouble,
+            OutputTransactionContent::OverlayRetirement { primary_token, plane_revision },
+            plan, OutputSynchronizationPlan::new(OutputAcquirePlan::None, OutputReleasePlan::Pageflip),
+            OutputProtocolObligations::plane_delta())?
+            .with_presentation_state(OutputPresentationMode::Vsync, content_type)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build(
         output_id: OutputId,
@@ -1084,6 +1129,15 @@ impl OutputTransaction {
                 }
                 if !matches!(planes.primary, PrimaryPlaneAssignment::Disabled) {
                     return Err(OutputTransactionBuildError::DirectPrimaryForCompositedContent);
+                }
+            }
+            OutputTransactionContent::OverlayRetirement { .. } => {
+                if obligations.frame_batch_id.is_some() || obligations.direct_surface_id.is_some()
+                    || !matches!(planes.primary, PrimaryPlaneAssignment::Unchanged)
+                    || !matches!(planes.cursor, CursorPlaneAssignment::Unchanged)
+                    || !planes.overlays.is_empty() || planes.detached_overlays.is_empty()
+                {
+                    return Err(OutputTransactionBuildError::InvalidOverlayRetirement);
                 }
             }
             OutputTransactionContent::PlaneDelta { changed, .. } => {
@@ -1335,7 +1389,8 @@ impl OutputTransaction {
             OutputTransactionContent::Direct { key, .. } => Some(key),
             OutputTransactionContent::Composited { .. }
             | OutputTransactionContent::CompatibilityImmediate { .. }
-            | OutputTransactionContent::PlaneDelta { .. } => None,
+            | OutputTransactionContent::PlaneDelta { .. }
+            | OutputTransactionContent::OverlayRetirement { .. } => None,
         }
     }
 
@@ -1347,7 +1402,8 @@ impl OutputTransaction {
             } => equivalent_direct_key,
             OutputTransactionContent::Direct { .. }
             | OutputTransactionContent::CompatibilityImmediate { .. }
-            | OutputTransactionContent::PlaneDelta { .. } => None,
+            | OutputTransactionContent::PlaneDelta { .. }
+            | OutputTransactionContent::OverlayRetirement { .. } => None,
         }
     }
 
@@ -1393,7 +1449,8 @@ impl OutputTransaction {
             } => Some((frame_id, render_generation, pool_generation)),
             OutputTransactionContent::Direct { .. }
             | OutputTransactionContent::CompatibilityImmediate { .. }
-            | OutputTransactionContent::PlaneDelta { .. } => None,
+            | OutputTransactionContent::PlaneDelta { .. }
+            | OutputTransactionContent::OverlayRetirement { .. } => None,
         }
     }
 }

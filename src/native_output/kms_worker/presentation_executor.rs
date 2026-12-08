@@ -54,10 +54,9 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                     &overlay,
                 )
                 .map(|_| ()),
-            KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => Err(AtomicKmsError::new(
-                AtomicKmsErrorKind::Unsupported,
-                "overlay-only commits are not supported yet",
-            )),
+            KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => {
+                self.submitter.submit_overlay_only(&overlay, job.token, true).map(|_| ())
+            },
             KmsPrimaryUpdate::Framebuffer { framebuffer, .. } if touch_cursor => {
                 self.submitter.test_primary_with_presentation(
                     *framebuffer,
@@ -121,6 +120,7 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                     cursor_epoch,
                     ..
                 } => Some(cursor_epoch),
+                crate::native_output::runtime::AtomicCommitKind::OverlayRetirement { .. } => None,
                 crate::native_output::runtime::AtomicCommitKind::CompositedPrimary { .. }
                 | crate::native_output::runtime::AtomicCommitKind::DirectPrimary { .. } => job
                     .owners
@@ -183,10 +183,9 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                 &overlay,
                 confirmed,
             ),
-            KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => Err(AtomicKmsError::new(
-                AtomicKmsErrorKind::Unsupported,
-                "overlay-only commits are not supported yet",
-            )),
+            KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => {
+                self.submitter.submit_overlay_only(&overlay, job.token, false)
+            },
             KmsPrimaryUpdate::Unchanged => self.submitter.submit_cursor(
                 cursor,
                 job.token,

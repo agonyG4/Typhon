@@ -78,11 +78,12 @@ impl CommitDependencies {
 }
 
 /// A physical refresh claim cannot be overtaken by an equal or later claim.
-/// Estimates/non-binding targets cannot prove independent presentation.
+/// The primary must own a binding claim. An earlier cursor can be advisory
+/// if its fixed-grid physical opportunity is known (not estimated).
 pub(crate) fn fixed_refresh_precedes(earlier: PresentationTarget, later: PresentationTarget) -> bool {
     let a = earlier.physical_claim();
     let b = later.physical_claim();
-    earlier.is_binding() && later.is_binding()
+    !earlier.estimated && later.is_binding()
         && a.clock_generation == b.clock_generation
         && a.sequence < b.sequence
         && a.presentation_time < b.presentation_time

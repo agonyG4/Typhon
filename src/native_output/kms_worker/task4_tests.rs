@@ -729,6 +729,7 @@ fn cursor_job_keeps_immutable_presented_or_predecessor_validation_base() {
         crtc_id: job.crtc_id,
         primary_transaction_id: Some(job.transaction_id),
         cursor_transaction_id: None,
+        overlay_transaction_id: None,
     };
     assert_ne!(
         KmsValidationBase::Presented {
@@ -754,6 +755,7 @@ fn predecessor_validation_base_must_match_job_output_identity() {
         crtc_id: job.crtc_id + 1,
         primary_transaction_id: Some(job.transaction_id),
         cursor_transaction_id: None,
+        overlay_transaction_id: None,
     });
     let transaction = crate::native_output::OutputTransaction::cursor_plane_delta(
         job.output_id,
@@ -2378,6 +2380,120 @@ fn direct_test_only_does_not_consume_input_fence() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(fd_is_closed_or_reused(raw_fd, original_identity.as_deref()));
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
+fn overlay_retirement_job() -> (KmsCommitJob, crate::native_output::OutputTransaction) {
+    use crate::native_output::presentation::{pipeline::PresentedPrimaryState, plane::{PresentedPlaneSnapshot, PlanePageflipIdentity}, transaction::FramePresentationReservation};
+    use crate::native_output::runtime::AtomicCommitKind;
+    use oblivion_one::native::{kms::PageFlipToken, presentation_deadline::PresentationTargetReason};
+    let mut job = test_job(7001);
+    let primary_token = PageFlipToken::new(7000).unwrap();
+    let mut target = fixed_target(&job);
+    target.reason = PresentationTargetReason::Normal;
+    target.estimated = false;
+    target.selection_evidence.binding = true;
+    job.reservation = FramePresentationReservation::Fixed(target);
+    let snapshot = PresentedPlaneSnapshot::legacy(Some(PresentedPrimaryState::Composed {
+        transaction_id: test_job(7000).transaction_id,
+        token: primary_token,
+        pageflip: PlanePageflipIdentity::from_pageflip(primary_token, job.output_epoch.get(), job.crtc_id),
+        slot: crate::native_output::scanout::OutputSlotId::new(0).unwrap(),
+        framebuffer_id: 42,
+        pool_generation: 1,
+        presentation_serial: 1,
+    }));
+    job.validation_base = KmsValidationBase::Presented { snapshot, output_id: job.output_id, output_generation: job.output_epoch.get(), crtc_id: job.crtc_id };
+    let descriptor = crate::native_output::OutputTransaction::overlay_retirement(
+        job.output_id, job.transaction_id, job.output_epoch.get(), job.queued_at, target,
+        primary_token, snapshot.revision, vec![8, 9], oblivion_one::compositor::DrmContentType::Graphics,
+    ).unwrap();
+    job.kind = AtomicCommitKind::OverlayRetirement { transaction_id: job.transaction_id };
+    job.owners = KmsBundleOwners::for_transaction(job.kind, Arc::new(descriptor.clone()), None, None).unwrap();
+    job.primary = KmsPrimaryUpdate::Unchanged;
+    job.overlay = super::KmsOverlayUpdate::try_batch(vec![super::KmsOverlayUpdate::Detach { plane_id: 8 }, super::KmsOverlayUpdate::Detach { plane_id: 9 }]).unwrap();
+    job.test_policy.primary = KmsTestOnlyPolicy::Required;
+    (job, descriptor)
+}
+
+#[test]
+fn overlay_retirement_requires_exact_proof_and_plane_set() {
+    let (mut job, descriptor) = overlay_retirement_job();
+    assert!(job.validate_against(&descriptor).is_ok());
+    assert_eq!(job.identity().overlay_transaction_id, Some(job.transaction_id));
+    assert_eq!(job.identity().primary_transaction_id, None);
+    assert_eq!(job.identity().cursor_transaction_id, None);
+    let KmsValidationBase::Presented { mut snapshot, .. } = job.validation_base else { unreachable!() };
+    let before = snapshot;
+    let primary_token = before.primary.unwrap().pageflip_identity().token;
+    assert!(!snapshot.confirm_overlay_retirement(job.token, before.revision));
+    assert_eq!(snapshot, before);
+    assert!(snapshot.confirm_overlay_retirement(primary_token, before.revision));
+    assert_eq!(snapshot.primary, before.primary);
+    assert_eq!(snapshot.cursor, before.cursor);
+    assert_ne!(snapshot.revision, before.revision);
+    assert!(!snapshot.confirm_overlay_retirement(primary_token, before.revision));
+    job.overlay = super::KmsOverlayUpdate::Detach { plane_id: 8 };
+    assert_eq!(job.validate_executable_contract(), Err(super::KmsCommitPayloadError::OverlayResourceMismatch));
+    let (mut job, _) = overlay_retirement_job();
+    job.test_policy.primary = KmsTestOnlyPolicy::Skip;
+    assert!(job.validate_executable_contract().is_err());
+    let (mut job, _) = overlay_retirement_job();
+    job.validation_base = KmsValidationBase::Predecessor(test_job(7000).identity());
+    assert!(job.validate_executable_contract().is_err());
+}
+
+#[test]
+fn overlay_retirement_is_tested_submitted_and_acknowledged_without_primary_or_cursor_ownership() {
+    let (job, descriptor) = overlay_retirement_job();
+    let identity = job.identity();
+    let tx = job.transaction_id;
+    let token = job.token;
+    let mut ledger = crate::native_output::presentation::ledger::OutputTransactionLedger::new();
+    ledger.insert(descriptor.clone()).unwrap();
+    ledger.mark_queued(tx, job.output_epoch.get(), job.queued_at).unwrap();
+    let executor = Arc::new(RecordingExecutor::accepting());
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    reserve_for_test(&handle, job.kind).enqueue(job).unwrap();
+    let events = wait_for_fence_event(&handle, token.get(), |event| matches!(event, KmsWorkerEvent::Submitted { .. }));
+    let ownership = events.iter().find_map(|event| match event { KmsWorkerEvent::Submitted { ownership } => Some(ownership), _ => None }).unwrap();
+    assert!(ownership.job.validate_submitted_against(&descriptor).is_ok());
+    ledger.mark_submitted(tx, token, ownership.submit_returned_at).unwrap();
+    let requests = executor.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].test_only && !requests[1].test_only);
+    drop(requests);
+    let mut wrong = identity;
+    wrong.overlay_transaction_id = None;
+    assert!(handle.ack_pageflip_identity(wrong, tx).is_err());
+    assert!(handle.inflight());
+    handle.ack_pageflip_identity(identity, tx).unwrap();
+    let accepted = ledger.accept_presented(tx, token, identity.output_generation,
+        ownership.submit_returned_at, Some(7001)).unwrap();
+    assert!(accepted.obligations().frame_batch_id().is_none());
+    assert!(accepted.obligations().presentation_feedback_batch_id().is_none());
+    ledger.finalize_terminal(accepted).unwrap();
+    let metrics = handle.metrics_snapshot();
+    assert_eq!(metrics.overlay_pageflip_acks, 1);
+    assert_eq!(metrics.primary_pageflip_acks, 0);
+    assert_eq!(metrics.cursor_pageflip_acks, 0);
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
+#[test]
+fn overlay_retirement_rejected_test_does_not_submit() {
+    let (job, _) = overlay_retirement_job();
+    let executor = Arc::new(RecordingExecutor::accepting());
+    *executor.test_outcomes.lock().unwrap() = VecDeque::from([Err(oblivion_one::native::kms::AtomicKmsErrorKind::TestOnlyRejected)]);
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let token = job.token;
+    reserve_for_test(&handle, job.kind).enqueue(job).unwrap();
+    let events = wait_for_fence_event(&handle, token.get(), |event| matches!(event, KmsWorkerEvent::TestRejected { .. }));
+    assert!(events.iter().any(|event| matches!(event, KmsWorkerEvent::TestRejected { job, .. } if job.token == token)));
+    assert_eq!(executor.requests.lock().unwrap().len(), 1);
+    assert!(!handle.inflight());
     handle.request_quiesce();
     handle.join().unwrap();
 }

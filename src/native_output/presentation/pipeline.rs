@@ -111,6 +111,9 @@ pub(crate) enum PipelineCommitKind {
         key: DirectScanoutCandidateKey,
         framebuffer_id: u32,
     },
+    OverlayRetirement {
+        transaction_id: OutputTransactionId,
+    },
     PlaneDelta {
         transaction_id: OutputTransactionId,
         cursor_epoch: u64,
@@ -123,18 +126,19 @@ impl PipelineCommitKind {
         match self {
             Self::CompositedPrimary { transaction_id, .. }
             | Self::DirectPrimary { transaction_id, .. }
-            | Self::PlaneDelta { transaction_id, .. } => transaction_id,
+            | Self::PlaneDelta { transaction_id, .. }
+            | Self::OverlayRetirement { transaction_id } => transaction_id,
         }
     }
 
     pub(crate) const fn is_primary(self) -> bool {
-        !matches!(self, Self::PlaneDelta { .. })
+        matches!(self, Self::CompositedPrimary { .. } | Self::DirectPrimary { .. })
     }
 
     pub(crate) const fn compositor_slot(self) -> Option<OutputSlotId> {
         match self {
             Self::CompositedPrimary { slot, .. } => Some(slot),
-            Self::DirectPrimary { .. } | Self::PlaneDelta { .. } => None,
+            Self::DirectPrimary { .. } | Self::PlaneDelta { .. } | Self::OverlayRetirement { .. } => None,
         }
     }
 }
@@ -289,7 +293,7 @@ impl OutputPipelineSnapshot {
 
     pub(crate) fn kernel_plane_delta(&self) -> bool {
         self.kernel_submitted
-            .is_some_and(|commit| matches!(commit.kind, PipelineCommitKind::PlaneDelta { .. }))
+            .is_some_and(|commit| !commit.kind.is_primary())
     }
 
     pub(crate) const fn direct_active(&self) -> bool {

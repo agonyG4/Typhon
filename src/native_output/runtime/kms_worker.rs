@@ -426,7 +426,7 @@ pub(super) fn queue_explicit_composited_frame(
         {
             explicit.overlay_detach_for_direct()
         } else {
-            explicit.plan_overlay_update(kms_backend, server, framebuffer, rendered_scene)
+            explicit.plan_overlay_update(kms_backend, server, framebuffer, token, rendered_scene)
         },
         test_only_duration_ns: None,
         pacing_ticket,
@@ -996,6 +996,89 @@ impl NativeRuntime {
         Ok(())
     }
 
+    /// Low-priority, independent overlay retirement. It never competes with
+    /// a pending primary or cursor, and never claims new visible content.
+    pub(super) fn service_idle_overlay_retirement(&mut self) -> NativeResult<bool> {
+        use crate::native_output::kms_worker::{KmsOverlayUpdate, KmsServiceClass};
+        use crate::native_output::presentation::pipeline::PresentedPrimaryState;
+        if !self.shutdown.is_running() || !self.session.permits_output()
+            || self.head.kms_commit_worker_transport != crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker
+            || self.head.confirmed_kms_presentation.mode != OutputPresentationMode::Vsync
+            || self.head.confirmed_kms_presentation.output_generation != self.head.output_epoch.get()
+            || self.head.pending_output_configuration.is_some()
+            || self.head.atomic_commit_arbiter.atomic_commit_pending()
+            || self.queued_redraw_requested || self.server.has_unowned_frame_work()
+            || self.server.has_pending_frame_prepare_work()
+            || self.head.cursor_output_arbitration.pending()
+            || self.head.scanout.render_worker_busy()
+            || self.head.scanout.output_render_in_progress()
+            || self.head.scanout.ready_frame_queued()
+            || self.head.frame_scheduler.visual_work_queued()
+            || self.head.frame_scheduler.protocol_work_queued()
+            || self.head.frame_scheduler.worker_submission_queued()
+            || self.head.scheduled_presentation_target.is_some()
+            || self.head.render_latch_target.is_some()
+        { return Ok(false); }
+        let Some(worker) = self.head.kms_commit_worker.as_ref() else { return Ok(false); };
+        let snapshot = self.head.presented_planes;
+        let Some(PresentedPrimaryState::Composed { token: primary_token, pageflip, .. }) = snapshot.primary else { return Ok(false); };
+        let generation = self.head.output_epoch.get();
+        let crtc_id = self.head.target.crtc_id;
+        let output_id = self.head.output_id;
+        if pageflip.output_id != output_id || pageflip.output_epoch != self.head.output_epoch || pageflip.crtc_id != crtc_id {
+            return Ok(false);
+        }
+        let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *self.head.scanout else { return Ok(false); };
+        let Some(planes) = explicit.overlay_retirement_planes(primary_token) else { return Ok(false); };
+        if !worker.independent_admission_idle() { return Ok(false); }
+        let now = MonotonicTimestampNs::new(monotonic_now_ns()?);
+        let budget = worker.dispatch_budget_ns(KmsServiceClass::OverlayRetirement, generation).max(1_000_000);
+        let mut planner = self.head.presentation_deadline;
+        let Some(target) = planner.plan_normal(now, Duration::from_nanos(budget.saturating_mul(2)
+            .saturating_add(self.head.presentation_timing.apply_guard_ns()))) else { return Ok(false); };
+        if target.estimated { return Ok(false); }
+        let Ok(window) = self.head.presentation_timing.submit_window(
+            target.presentation_time.get(), target.submit_not_before().get().max(now.get()), budget,
+        ) else { return Ok(false); };
+        if now.get() > window.worker_wake_at_ns() { return Ok(false); }
+        let Ok(permit) = worker.try_reserve_admission_slot() else { return Ok(false); };
+        let transaction_id = self.head.output_transactions.allocate_id().map_err(io::Error::other)?;
+        let token = PageFlipToken::new(allocate_native_page_flip_token()).expect("nonzero pageflip token");
+        let kind = AtomicCommitKind::OverlayRetirement { transaction_id };
+        let descriptor = OutputTransaction::overlay_retirement(output_id, transaction_id, generation,
+            now, target, primary_token, snapshot.revision, planes.clone(),
+            self.head.confirmed_kms_presentation.content_type).map_err(io::Error::other)?;
+        let owners = KmsBundleOwners::for_transaction(kind, Arc::new(descriptor.clone()), None, None)
+            .map_err(|error| io::Error::other(format!("overlay retirement owner: {error:?}")))?;
+        let overlay = KmsOverlayUpdate::try_batch(planes.into_iter().map(|plane_id|
+            KmsOverlayUpdate::Detach { plane_id }).collect())
+            .map_err(|_| io::Error::other("invalid overlay retirement plane set"))?;
+        let job = KmsCommitJob {
+            bundle_id: crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(token),
+            owners, output_id, transaction_id, token, output_epoch: self.head.output_epoch, crtc_id, kind,
+            reservation: FramePresentationReservation::Fixed(target),
+            presentation_timing: KmsPresentationTiming::Fixed(window),
+            validation_base: KmsValidationBase::Presented { snapshot, output_id, output_generation: generation, crtc_id },
+            queued_at: now, primary: KmsPrimaryUpdate::Unchanged, cursor: KmsCursorUpdate::Unchanged,
+            cursor_delivery: snapshot.cursor.delivery, primary_cursor_presentation: KmsPrimaryCursorPresentation::Preserve,
+            cursor_pin: None, direct_primary_lease: None, overlay, test_only_duration_ns: None,
+            pacing_ticket: None, test_policy: KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Required), ready_submit: false,
+        };
+        job.validate_against(&descriptor).map_err(|error| io::Error::other(format!("overlay retirement payload: {error:?}")))?;
+        self.head.output_transactions.insert(descriptor).map_err(io::Error::other)?;
+        let queued = self.head.output_transactions.mark_queued(transaction_id, generation, now)
+            .map_err(io::Error::other)
+            .and_then(|_| self.head.atomic_commit_arbiter.reserve_worker_queued(token, generation, crtc_id, kind, now.get()).map_err(io::Error::other));
+        if queued.is_err() || permit.enqueue(job).is_err() {
+            self.head.atomic_commit_arbiter.reject_worker_queued(token);
+            settle_failed_output_transaction(&mut self.head.output_transactions, transaction_id,
+                OutputTransactionFailureStage::BackendOwnershipTransfer, now, |_| Ok(()))?;
+            self.queued_redraw_requested = true;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn validate_submitted_ownership(&self, ownership: &KmsSubmittedOwnership) -> NativeResult<()> {
         let job = &ownership.job;
         if job.output_epoch != self.head.output_epoch
@@ -1410,6 +1493,7 @@ impl NativeRuntime {
                 } else {
                     match kind {
                         AtomicCommitKind::PlaneDelta { cursor_epoch, .. } => Some(cursor_epoch),
+                        AtomicCommitKind::OverlayRetirement { .. } => None,
                         AtomicCommitKind::CompositedPrimary { .. }
                         | AtomicCommitKind::DirectPrimary { .. } => {
                             match transaction.planes().cursor() {

@@ -43,9 +43,22 @@ to enabled; set TYPHON_OVERLAY_PROMOTION=0 to disable all promotion, or
 TYPHON_MULTI_OVERLAY=0 to retain single-window promotion. No launch profile
 is required. Combined test rejection falls back to the composed primary
 and detaches optional overlays, with a 500 ms cooldown.
-General multipane reordering and an overlay-only queue still require a shared
-admission/ownership redesign. Confirmed primary property deltas also default
-to enabled; set TYPHON_KMS_PROPERTY_DELTAS=0 to retain full property writes.
+The P4 follow-up adds explicit resource dependency checks, exact-output
+sidecar selection, same-frame disjoint overlay fusion and deadline-budgeted
+fallback to the largest overlay. Independent overlay retirement has its own
+ledger transaction, bundle owner, timing model, atomic arbiter identity,
+TEST_ONLY request and pageflip acknowledgement. It is admitted only on an
+idle fixed-refresh lane when the overlay A/B switch is off and every visible
+overlay lease identifies the exact equivalent composed primary. No primary
+or cursor write, render, frame callback or new content publication is needed.
+Rejection retains the visible leases and requests ordinary composition.
+A stale or missing equivalence proof blocks retirement. Content-changing
+overlay-only updates remain unsupported: the composed primary still includes
+the client pixels and would become stale for capture and fallback. General
+reordering of arbitrary independent queued transactions is likewise not
+enabled; physical admission remains bounded to a single successor.
+Confirmed primary property deltas default to enabled; set
+TYPHON_KMS_PROPERTY_DELTAS=0 to retain full property writes.
 Hardware qualification and physical latency measurements remain outstanding.
 
 ## Adaptive hold policy

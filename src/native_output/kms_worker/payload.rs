@@ -482,6 +482,7 @@ impl KmsCommitJob {
                     .cursor()
                     .map(|owner| owner.transaction.presentation_mode())
             })
+            .or_else(|| self.owners.overlay().map(|owner| owner.presentation_mode()))
             .unwrap_or(OutputPresentationMode::Vsync)
     }
 
@@ -494,13 +495,14 @@ impl KmsCommitJob {
                     .cursor()
                     .map(|owner| owner.transaction.content_type())
             })
+            .or_else(|| self.owners.overlay().map(|owner| owner.content_type()))
             .unwrap_or(DrmContentType::Graphics)
     }
 
     pub(crate) fn primary_frame_id(&self) -> Option<u64> {
         match self.kind {
             AtomicCommitKind::CompositedPrimary { frame_id, .. } => Some(frame_id),
-            AtomicCommitKind::DirectPrimary { .. } | AtomicCommitKind::PlaneDelta { .. } => None,
+            AtomicCommitKind::DirectPrimary { .. } | AtomicCommitKind::PlaneDelta { .. } | AtomicCommitKind::OverlayRetirement { .. } => None,
         }
     }
 
@@ -513,6 +515,7 @@ impl KmsCommitJob {
             crtc_id: self.crtc_id,
             primary_transaction_id: self.owners.primary_transaction_id(),
             cursor_transaction_id: self.owners.cursor_transaction_id(),
+            overlay_transaction_id: self.owners.overlay_transaction_id(),
         }
     }
 
@@ -535,7 +538,9 @@ impl KmsCommitJob {
 
     pub(crate) fn validate_executable_contract(&self) -> Result<(), KmsCommitPayloadError> {
         self.validate_pacing_ownership()?;
-        if !self.overlay.is_unchanged()
+        if matches!(self.kind, AtomicCommitKind::OverlayRetirement { .. }) {
+            self.validate_overlay_retirement()?;
+        } else if !self.overlay.is_unchanged()
             && (matches!(self.primary, KmsPrimaryUpdate::Unchanged)
                 || self.presentation_mode().is_async()
                 || self.overlay.kms_updates().is_err())
@@ -585,6 +590,7 @@ impl KmsCommitJob {
                     .primary()
                     .map(|owner| owner.transaction.as_ref()),
                 self.owners.cursor().map(|owner| owner.transaction.as_ref()),
+                self.owners.overlay().map(|owner| owner.as_ref()),
             ]
             .into_iter()
             .flatten()
@@ -597,8 +603,9 @@ impl KmsCommitJob {
                 }
                 self.validate_reservation_owner(owner.reservation())?;
             }
-            let expected_legacy_owner = if matches!(self.kind, AtomicCommitKind::PlaneDelta { .. })
-            {
+            let expected_legacy_owner = if matches!(self.kind, AtomicCommitKind::OverlayRetirement { .. }) {
+                self.owners.overlay_transaction_id()
+            } else if matches!(self.kind, AtomicCommitKind::PlaneDelta { .. }) {
                 self.owners.cursor_transaction_id()
             } else {
                 self.owners.primary_transaction_id()
@@ -607,6 +614,36 @@ impl KmsCommitJob {
                 return Err(KmsCommitPayloadError::OwnerIdentityMismatch);
             }
         }
+        Ok(())
+    }
+
+    fn validate_overlay_retirement(&self) -> Result<(), KmsCommitPayloadError> {
+        use oblivion_one::native::kms::AtomicOverlayUpdate;
+        use crate::native_output::presentation::pipeline::PresentedPrimaryState;
+        let invalid = KmsCommitPayloadError::OverlayResourceMismatch;
+        let owner = self.owners.overlay().ok_or(invalid)?;
+        let OutputTransactionContent::OverlayRetirement { primary_token, plane_revision } = owner.content() else { return Err(invalid); };
+        let KmsValidationBase::Presented { snapshot, .. } = self.validation_base else { return Err(invalid); };
+        if !matches!(snapshot.primary, Some(PresentedPrimaryState::Composed { token, .. }) if token == primary_token)
+            || snapshot.revision != plane_revision
+            || !matches!(self.primary, KmsPrimaryUpdate::Unchanged)
+            || !matches!(self.cursor, KmsCursorUpdate::Unchanged)
+            || self.cursor_delivery != snapshot.cursor.delivery
+            || self.pacing_ticket.is_some() || self.ready_submit
+            || self.cursor_pin.is_some() || self.direct_primary_lease.is_some()
+            || !matches!(self.primary_cursor_presentation, KmsPrimaryCursorPresentation::Preserve)
+            || owner.obligations().presentation_feedback_batch_id().is_some()
+            || self.owners.primary().is_some() || self.owners.cursor().is_some()
+            || self.presentation_mode() != OutputPresentationMode::Vsync
+            || self.test_policy.effective() != KmsTestOnlyPolicy::Required
+            || !self.fixed_target().is_some_and(|target| target.is_binding() && !target.estimated
+                && self.fixed_submit_window().is_some_and(|window| window.target_presentation_ns() == target.presentation_time.get()))
+        { return Err(invalid); }
+        let updates = self.overlay.kms_updates().map_err(|_| invalid)?;
+        let detached = owner.planes().detached_overlays();
+        if updates.is_empty() || updates.len() != detached.len()
+            || updates.iter().any(|update| !matches!(update, AtomicOverlayUpdate::Detach { plane_id } if detached.contains(&plane_id.get())))
+        { return Err(invalid); }
         Ok(())
     }
 
@@ -715,6 +752,10 @@ impl KmsCommitJob {
                 OutputTransactionContent::PlaneDelta { .. },
                 KmsPrimaryUpdate::Unchanged,
             ) => {}
+            (AtomicCommitKind::OverlayRetirement { .. },
+                OutputTransactionContent::OverlayRetirement { .. }, KmsPrimaryUpdate::Unchanged)
+                if self.owners.overlay().is_some_and(|owner| owner.as_ref() == transaction) => {}
+
             (
                 AtomicCommitKind::CompositedPrimary { .. } | AtomicCommitKind::DirectPrimary { .. },
                 OutputTransactionContent::CompatibilityImmediate { .. },
@@ -856,7 +897,8 @@ fn kind_transaction_id(kind: AtomicCommitKind) -> OutputTransactionId {
     match kind {
         AtomicCommitKind::CompositedPrimary { transaction_id, .. }
         | AtomicCommitKind::DirectPrimary { transaction_id, .. }
-        | AtomicCommitKind::PlaneDelta { transaction_id, .. } => transaction_id,
+        | AtomicCommitKind::PlaneDelta { transaction_id, .. }
+        | AtomicCommitKind::OverlayRetirement { transaction_id } => transaction_id,
     }
 }
 
