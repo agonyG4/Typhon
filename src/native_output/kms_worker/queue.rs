@@ -373,6 +373,9 @@ pub(crate) struct WorkerShared {
     // Used only by the worker's planned-submit deadline sleep. Cursor offers,
     // queue traffic and pageflip acks never wake it; only lifecycle exits do.
     pub(crate) deadline_wakeup: Condvar,
+    // Optional interrupt for the bounded fence-aware adaptive hold. The
+    // descriptor is never drained: a quiescing worker cannot restart.
+    pub(crate) deadline_cancel_fd: Option<OwnedFd>,
     pub(crate) results: Mutex<VecDeque<KmsWorkerEvent>>,
     pub(crate) fatal_jobs: Mutex<Vec<KmsWorkerFatalJob>>,
     pub(crate) result_fd: OwnedFd,
@@ -742,6 +745,7 @@ impl WorkerShared {
             vrr_owner_epoch: std::sync::OnceLock::new(),
             work_wakeup: Condvar::new(),
             deadline_wakeup: Condvar::new(),
+            deadline_cancel_fd: create_eventfd().ok(),
             results: Mutex::new(VecDeque::new()),
             fatal_jobs: Mutex::new(Vec::new()),
             result_fd,
@@ -1117,6 +1121,9 @@ impl WorkerShared {
         }
         self.work_wakeup.notify_all();
         self.deadline_wakeup.notify_all();
+        if let Some(fd) = &self.deadline_cancel_fd {
+            let _ = notify_eventfd(fd);
+        }
         self.metrics.quiesce_count.fetch_add(1, Ordering::Relaxed);
         self.metrics.quiesce_ns_total.fetch_add(
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -1160,6 +1167,9 @@ impl WorkerShared {
         drop(state);
         self.work_wakeup.notify_all();
         self.deadline_wakeup.notify_all();
+        if let Some(fd) = &self.deadline_cancel_fd {
+            let _ = notify_eventfd(fd);
+        }
         self.metrics
             .shutdown_admission_stops
             .fetch_add(1, Ordering::Relaxed);
@@ -1222,6 +1232,9 @@ impl WorkerShared {
         drop(state);
         self.work_wakeup.notify_all();
         self.deadline_wakeup.notify_all();
+        if let Some(fd) = &self.deadline_cancel_fd {
+            let _ = notify_eventfd(fd);
+        }
         if inflight.is_some() {
             self.metrics
                 .shutdown_inflight_abandons

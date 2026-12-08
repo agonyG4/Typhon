@@ -1192,10 +1192,6 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
             job.fixed_submit_window().and_then(|window| window.mode_key()),
         );
         if service_class == KmsServiceClass::CursorPlaneDelta {
-            let mode_key = job
-                .fixed_submit_window()
-                .and_then(|window| window.mode_key());
-            dispatch_models.rebind_cursor_timing_domain(job.output_epoch.get(), mode_key);
             if let FramePresentationReservation::Fixed(target) = job.reservation {
                 dispatch_models
                     .model_mut(service_class)
@@ -1230,7 +1226,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
             }
         };
         let actual_worker_wait_returned_at = if wait_armed {
-            let Some(returned_at) = wait_until_or_quiesce(&shared, worker_wake_at) else {
+            let Some(returned_at) = wait_for_job_wake(&shared, &job, service_class, worker_wake_at) else {
                 drop(executing);
                 quiesce_with_jobs(&shared, vec![job]);
                 return;
@@ -2276,6 +2272,76 @@ fn wait_for_pageflip_or_quiesce(
     }
 }
 
+/// Only the adaptive, optional hold may finish on render readiness.
+/// The physical not-before bound and explicit LateLatch policy are unchanged.
+/// In particular, a fence that remains pending is still transferred to DRM
+/// at the planned wake; userspace never extends the KMS deadline.
+fn wait_for_job_wake(
+    shared: &Arc<WorkerShared>,
+    job: &KmsCommitJob,
+    class: KmsServiceClass,
+    deadline_ns: u64,
+) -> Option<u64> {
+    let earliest = job.presentation_timing.earliest_submit_ns();
+    if held_commit_policy() == HeldCommitPolicy::Adaptive
+        && class == KmsServiceClass::Primary
+        && job.presentation_mode() == oblivion_one::compositor::OutputPresentationMode::Vsync
+        && deadline_ns > earliest
+        && deadline_ns - earliest <= 250_000
+        && let KmsPrimaryUpdate::Framebuffer { in_fence: Some(fence), .. } = &job.primary
+        && shared.deadline_cancel_fd.is_some()
+    {
+        wait_until_or_quiesce(shared, earliest)?;
+        return wait_for_fence_or_deadline(shared, fence, deadline_ns);
+    }
+    wait_until_or_quiesce(shared, deadline_ns)
+}
+
+fn wait_for_fence_or_deadline(
+    shared: &Arc<WorkerShared>,
+    fence: &OwnedFd,
+    deadline_ns: u64,
+) -> Option<u64> {
+    let Some(cancel) = &shared.deadline_cancel_fd else {
+        return wait_until_or_quiesce(shared, deadline_ns);
+    };
+    loop {
+        let now = monotonic_now_ns();
+        if now >= deadline_ns {
+            return wait_until_or_quiesce(shared, now);
+        }
+        let duration = Duration::from_nanos(deadline_ns - now);
+        let timeout = libc::timespec {
+            tv_sec: duration.as_secs() as libc::time_t,
+            tv_nsec: duration.subsec_nanos() as libc::c_long,
+        };
+        let mut fds = [
+            libc::pollfd { fd: cancel.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: fence.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        // SAFETY: both descriptors remain owned for the call and the two
+        // pollfd entries and timeout are valid for their entire lifetime.
+        let result = unsafe {
+            libc::ppoll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, &timeout, std::ptr::null())
+        };
+        if result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if result > 0 && fds[0].revents != 0 {
+            // The lifecycle remains authoritative, not the notification.
+            return wait_until_or_quiesce(shared, deadline_ns);
+        }
+        if result > 0 && fds[1].revents & libc::POLLIN != 0
+            && fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0
+        {
+            return wait_until_or_quiesce(shared, monotonic_now_ns());
+        }
+        // Timeout, bad/failed fence, or unsupported poll: preserve the
+        // previous timed submission contract and let DRM handle the fence.
+        return wait_until_or_quiesce(shared, deadline_ns);
+    }
+}
+
 // Sleeps until `deadline_ns` or a lifecycle exit. It waits on the dedicated
 // `deadline_wakeup` condvar, so queue traffic, cursor sidecar offers and
 // pageflip notifications (all on `work_wakeup`) cannot wake it. Every writer
@@ -2696,6 +2762,30 @@ fn adaptive_held_commit_respects_slack_and_preserves_cursor_and_direct_policy() 
     assert_eq!(adaptive_held_wake(timing, KmsServiceClass::CursorPlaneDelta, false, 200_000), timing.worker_wake_at_ns());
 }
 
+
+#[cfg(test)]
+#[test]
+fn fence_wait_is_interruptible_and_does_not_consume_fence() {
+    let shared = Arc::new(WorkerShared::new(create_eventfd().unwrap()));
+    let fence = create_eventfd().unwrap();
+    let deadline = monotonic_now_ns().saturating_add(1_000_000_000);
+    notify_eventfd(&fence).unwrap();
+    assert!(wait_for_fence_or_deadline(&shared, &fence, deadline).unwrap() < deadline);
+    // A second observation proves readiness wasn't consumed.
+    assert!(wait_for_fence_or_deadline(&shared, &fence, deadline).unwrap() < deadline);
+    let pending = create_eventfd().unwrap();
+    shared.request_quiesce();
+    assert!(wait_for_fence_or_deadline(&shared, &pending, deadline).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn pending_fence_does_not_extend_optional_hold() {
+    let shared = Arc::new(WorkerShared::new(create_eventfd().unwrap()));
+    let fence = create_eventfd().unwrap();
+    let deadline = monotonic_now_ns().saturating_add(100_000);
+    assert!(wait_for_fence_or_deadline(&shared, &fence, deadline).unwrap() >= deadline);
+}
 
 #[cfg(test)]
 #[test]

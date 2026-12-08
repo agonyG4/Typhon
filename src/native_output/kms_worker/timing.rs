@@ -32,8 +32,6 @@ pub(crate) struct KmsDispatchModels {
     cursor: KmsWorkerDispatchModel,
     direct: KmsWorkerDispatchModel,
     overlay: KmsWorkerDispatchModel,
-    cursor_generation: Option<u64>,
-    cursor_mode_key: Option<KmsModeTimingKey>,
     service_domains: [Option<DispatchDomain>; 4],
 }
 
@@ -52,8 +50,6 @@ impl Default for KmsDispatchModels {
             cursor: KmsWorkerDispatchModel::cursor(),
             direct: KmsWorkerDispatchModel::default(),
             overlay: KmsWorkerDispatchModel::default(),
-            cursor_generation: None,
-            cursor_mode_key: None,
             service_domains: [None; 4],
         }
     }
@@ -102,27 +98,17 @@ impl KmsDispatchModels {
         let next = DispatchDomain { output, generation, crtc, mode };
         if previous != Some(next) {
             if previous.is_some() {
-                self.model_mut(class).reset_dispatch_state();
+                if class == KmsServiceClass::CursorPlaneDelta {
+                    self.cursor.reset_cursor_state();
+                } else {
+                    self.model_mut(class).reset_dispatch_state();
+                }
             }
             self.service_domains[index] = Some(next);
         }
     }
 
-    pub(crate) fn rebind_cursor_generation(&mut self, generation: u64) {
-        self.rebind_cursor_timing_domain(generation, None);
-    }
 
-    pub(crate) fn rebind_cursor_timing_domain(
-        &mut self,
-        generation: u64,
-        mode_key: Option<KmsModeTimingKey>,
-    ) {
-        if self.cursor_generation != Some(generation) || self.cursor_mode_key != mode_key {
-            self.cursor.reset_cursor_state();
-            self.cursor_generation = Some(generation);
-            self.cursor_mode_key = mode_key;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -182,7 +168,7 @@ mod tests {
     #[test]
     fn output_generation_rebind_resets_cursor_dispatch_history() {
         let mut models = KmsDispatchModels::default();
-        models.rebind_cursor_generation(3);
+        models.bind_service_domain(KmsServiceClass::CursorPlaneDelta, oblivion_one::core::OutputId::from_raw(1).unwrap(), 3, 7, None);
         let cursor = models.model_mut(KmsServiceClass::CursorPlaneDelta);
         cursor.record_fixed_timed_wake(10_000_000);
         cursor.record_worker_service(2_000_000, 3_000_000, 4_000_000);
@@ -194,7 +180,7 @@ mod tests {
                 > 0
         );
 
-        models.rebind_cursor_generation(4);
+        models.bind_service_domain(KmsServiceClass::CursorPlaneDelta, oblivion_one::core::OutputId::from_raw(1).unwrap(), 4, 7, None);
 
         let cursor = models.model(KmsServiceClass::CursorPlaneDelta);
         assert_eq!(cursor.adaptive_tail_guard_ns(), 0);
@@ -213,7 +199,7 @@ mod tests {
         let second_mode = KmsModeTiming::from_mode(&changed_mode, 16_000_000).key();
 
         let mut models = KmsDispatchModels::default();
-        models.rebind_cursor_timing_domain(3, Some(first_mode));
+        models.bind_service_domain(KmsServiceClass::CursorPlaneDelta, oblivion_one::core::OutputId::from_raw(1).unwrap(), 3, 7, Some(first_mode));
         let cursor = models.model_mut(KmsServiceClass::CursorPlaneDelta);
         cursor.record_fixed_timed_wake(10_000_000);
         cursor.record_worker_service(2_000_000, 3_000_000, 4_000_000);
@@ -225,7 +211,7 @@ mod tests {
                 > 0
         );
 
-        models.rebind_cursor_timing_domain(3, Some(second_mode));
+        models.bind_service_domain(KmsServiceClass::CursorPlaneDelta, oblivion_one::core::OutputId::from_raw(1).unwrap(), 3, 7, Some(second_mode));
 
         let cursor = models.model(KmsServiceClass::CursorPlaneDelta);
         assert_eq!(cursor.adaptive_tail_guard_ns(), 0);

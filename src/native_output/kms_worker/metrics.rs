@@ -244,6 +244,42 @@ fn histogram_percentiles_share_one_bucket_pass() {
     );
 }
 
+/// Single-writer publication, bounded lock-free readers. A scheduler can
+/// never pair a new budget with an old output generation. If publication
+/// races a read, keep the conservative caller fallback instead of spinning.
+#[derive(Debug, Default)]
+struct PublishedDispatchBudget {
+    sequence: AtomicU64,
+    generation: AtomicU64,
+    budget: AtomicU64,
+    tail: AtomicU64,
+}
+
+impl PublishedDispatchBudget {
+    fn publish(&self, generation: u64, budget: u64, tail: u64) {
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+        self.generation.store(generation, Ordering::SeqCst);
+        self.budget.store(budget, Ordering::SeqCst);
+        self.tail.store(tail, Ordering::SeqCst);
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn read(&self) -> Option<(u64, u64, u64)> {
+        let before = self.sequence.load(Ordering::SeqCst);
+        if before & 1 != 0 { return None; }
+        let sample = (
+            self.generation.load(Ordering::SeqCst),
+            self.budget.load(Ordering::SeqCst),
+            self.tail.load(Ordering::SeqCst),
+        );
+        (before == self.sequence.load(Ordering::SeqCst)).then_some(sample)
+    }
+
+    fn budget_for(&self, generation: u64) -> u64 {
+        self.read().filter(|sample| sample.0 == generation).map_or(0, |sample| sample.1)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct WorkerTimingMetrics {
     submit_wake_lateness: AtomicSignedTimingSummary,
@@ -262,15 +298,10 @@ pub(crate) struct WorkerTimingMetrics {
     dispatch_tail_guard_increases: AtomicU64,
     dispatch_tail_guard_decays: AtomicU64,
     dispatch_tail_guard_cap_hits: AtomicU64,
-    primary_dispatch_budget_ns: AtomicU64,
-    primary_dispatch_tail_guard_ns: AtomicU64,
-    cursor_dispatch_budget_ns: AtomicU64,
-    cursor_dispatch_tail_guard_ns: AtomicU64,
-    cursor_dispatch_generation: AtomicU64,
-    direct_dispatch_budget_ns: AtomicU64,
-    direct_dispatch_tail_guard_ns: AtomicU64,
-    overlay_dispatch_budget_ns: AtomicU64,
-    overlay_dispatch_tail_guard_ns: AtomicU64,
+    primary_dispatch: PublishedDispatchBudget,
+    cursor_dispatch: PublishedDispatchBudget,
+    direct_dispatch: PublishedDispatchBudget,
+    overlay_dispatch: PublishedDispatchBudget,
     late_before_ioctl: AtomicU64,
     late_after_ioctl: AtomicU64,
     test_only_count: AtomicU64,
@@ -374,27 +405,7 @@ impl WorkerTimingMetrics {
         budget_ns: u64,
         tail_guard_ns: u64,
     ) {
-        let (budget, tail) = match class {
-            KmsServiceClass::Primary => (
-                &self.primary_dispatch_budget_ns,
-                &self.primary_dispatch_tail_guard_ns,
-            ),
-            KmsServiceClass::CursorPlaneDelta => (
-                &self.cursor_dispatch_budget_ns,
-                &self.cursor_dispatch_tail_guard_ns,
-            ),
-            KmsServiceClass::DirectScanout => (
-                &self.direct_dispatch_budget_ns,
-                &self.direct_dispatch_tail_guard_ns,
-            ),
-            KmsServiceClass::OverlayDelta => (&self.overlay_dispatch_budget_ns, &self.overlay_dispatch_tail_guard_ns),
-        };
-        budget.store(budget_ns, Ordering::Relaxed);
-        tail.store(tail_guard_ns, Ordering::Relaxed);
-        if class == KmsServiceClass::CursorPlaneDelta {
-            self.cursor_dispatch_generation
-                .store(generation, Ordering::Relaxed);
-        }
+        self.service_dispatch(class).publish(generation, budget_ns, tail_guard_ns);
     }
 
     pub(crate) fn record_pageflip_ack_delay(&self, delay_ns: u64) {
@@ -410,33 +421,29 @@ impl WorkerTimingMetrics {
         self.test_only_duration.record(duration_ns);
     }
 
-    /// Scheduler-only read: never walk diagnostic histograms just to obtain
-    /// the published service budget. Preserve the existing generation gate.
+    fn service_dispatch(&self, class: KmsServiceClass) -> &PublishedDispatchBudget {
+        match class {
+            KmsServiceClass::Primary => &self.primary_dispatch,
+            KmsServiceClass::CursorPlaneDelta => &self.cursor_dispatch,
+            KmsServiceClass::DirectScanout => &self.direct_dispatch,
+            KmsServiceClass::OverlayDelta => &self.overlay_dispatch,
+        }
+    }
+
+    /// Scheduler-only read: no histograms, lock, retry, or stale generation.
     pub(crate) fn service_dispatch_budget_ns(
         &self,
         class: KmsServiceClass,
         generation: u64,
     ) -> u64 {
-        match class {
-            KmsServiceClass::Primary => self.primary_dispatch_budget_ns.load(Ordering::Relaxed),
-            KmsServiceClass::CursorPlaneDelta => {
-                // Same advisory read order as the full snapshot. Generation
-                // mismatch falls back to the existing minimum dispatch guard.
-                let budget = self.cursor_dispatch_budget_ns.load(Ordering::Relaxed);
-                if self.cursor_dispatch_generation.load(Ordering::Relaxed) == generation {
-                    budget
-                } else {
-                    0
-                }
-            }
-            KmsServiceClass::DirectScanout => {
-                self.direct_dispatch_budget_ns.load(Ordering::Relaxed)
-            }
-            KmsServiceClass::OverlayDelta => self.overlay_dispatch_budget_ns.load(Ordering::Relaxed),
-        }
+        self.service_dispatch(class).budget_for(generation)
     }
 
     pub(crate) fn snapshot(&self) -> WorkerTimingSnapshot {
+        let primary = self.primary_dispatch.read().unwrap_or_default();
+        let cursor = self.cursor_dispatch.read().unwrap_or_default();
+        let direct = self.direct_dispatch.read().unwrap_or_default();
+        let overlay = self.overlay_dispatch.read().unwrap_or_default();
         WorkerTimingSnapshot {
             submit_wake_lateness: self.submit_wake_lateness.snapshot(),
             pre_submit_duration: self.pre_submit_duration.snapshot(),
@@ -456,21 +463,15 @@ impl WorkerTimingMetrics {
                 .load(Ordering::Relaxed),
             dispatch_tail_guard_decays: self.dispatch_tail_guard_decays.load(Ordering::Relaxed),
             dispatch_tail_guard_cap_hits: self.dispatch_tail_guard_cap_hits.load(Ordering::Relaxed),
-            primary_dispatch_budget_ns: self.primary_dispatch_budget_ns.load(Ordering::Relaxed),
-            primary_dispatch_tail_guard_ns: self
-                .primary_dispatch_tail_guard_ns
-                .load(Ordering::Relaxed),
-            cursor_dispatch_budget_ns: self.cursor_dispatch_budget_ns.load(Ordering::Relaxed),
-            cursor_dispatch_tail_guard_ns: self
-                .cursor_dispatch_tail_guard_ns
-                .load(Ordering::Relaxed),
-            cursor_dispatch_generation: self.cursor_dispatch_generation.load(Ordering::Relaxed),
-            direct_dispatch_budget_ns: self.direct_dispatch_budget_ns.load(Ordering::Relaxed),
-            direct_dispatch_tail_guard_ns: self
-                .direct_dispatch_tail_guard_ns
-                .load(Ordering::Relaxed),
-            overlay_dispatch_budget_ns: self.overlay_dispatch_budget_ns.load(Ordering::Relaxed),
-            overlay_dispatch_tail_guard_ns: self.overlay_dispatch_tail_guard_ns.load(Ordering::Relaxed),
+            primary_dispatch_budget_ns: primary.1,
+            primary_dispatch_tail_guard_ns: primary.2,
+            cursor_dispatch_budget_ns: cursor.1,
+            cursor_dispatch_tail_guard_ns: cursor.2,
+            cursor_dispatch_generation: cursor.0,
+            direct_dispatch_budget_ns: direct.1,
+            direct_dispatch_tail_guard_ns: direct.2,
+            overlay_dispatch_budget_ns: overlay.1,
+            overlay_dispatch_tail_guard_ns: overlay.2,
             late_before_ioctl: self.late_before_ioctl.load(Ordering::Relaxed),
             late_after_ioctl: self.late_after_ioctl.load(Ordering::Relaxed),
             test_only_count: self.test_only_count.load(Ordering::Relaxed),
@@ -565,7 +566,25 @@ mod scheduler_budget_tests {
     use super::*;
 
     #[test]
-    fn fast_budget_matches_full_snapshot_and_preserves_cursor_generation() {
+    fn concurrent_generation_publication_never_mixes_samples() {
+        let budget = PublishedDispatchBudget::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for generation in 1..10_000 {
+                    budget.publish(generation, generation * 100, generation * 10);
+                }
+            });
+            for _ in 0..10_000 {
+                if let Some((generation, cost, tail)) = budget.read() {
+                    assert_eq!(cost, generation * 100);
+                    assert_eq!(tail, generation * 10);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn fast_budget_matches_full_snapshot_and_preserves_all_generations() {
         let metrics = WorkerTimingMetrics::default();
         assert_eq!(
             metrics.service_dispatch_budget_ns(KmsServiceClass::Primary, 1),
@@ -575,8 +594,14 @@ mod scheduler_budget_tests {
         metrics.record_service_class_dispatch(KmsServiceClass::CursorPlaneDelta, 7, 234_000, 8_000);
         metrics.record_service_class_dispatch(KmsServiceClass::DirectScanout, 1, 345_000, 7_000);
         let snapshot = metrics.snapshot();
+        for class in [KmsServiceClass::Primary, KmsServiceClass::DirectScanout, KmsServiceClass::OverlayDelta] {
+            assert_eq!(metrics.service_dispatch_budget_ns(class, 99), 0);
+        }
+        metrics.record_service_class_dispatch(KmsServiceClass::OverlayDelta, 7, 333_000, 1);
+        assert_eq!(metrics.service_dispatch_budget_ns(KmsServiceClass::OverlayDelta, 7), 333_000);
+        assert_eq!(metrics.service_dispatch_budget_ns(KmsServiceClass::OverlayDelta, 8), 0);
         assert_eq!(
-            metrics.service_dispatch_budget_ns(KmsServiceClass::Primary, 99),
+            metrics.service_dispatch_budget_ns(KmsServiceClass::Primary, 1),
             snapshot.primary_dispatch_budget_ns
         );
         assert_eq!(
@@ -588,7 +613,7 @@ mod scheduler_budget_tests {
             0
         );
         assert_eq!(
-            metrics.service_dispatch_budget_ns(KmsServiceClass::DirectScanout, 99),
+            metrics.service_dispatch_budget_ns(KmsServiceClass::DirectScanout, 1),
             snapshot.direct_dispatch_budget_ns
         );
         metrics.record_service_class_dispatch(KmsServiceClass::CursorPlaneDelta, 8, 456_000, 0);
