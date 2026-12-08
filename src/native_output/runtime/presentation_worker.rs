@@ -1813,6 +1813,7 @@ pub(super) fn finish_direct_worker_queued(
     .map_err(|error| io::Error::other(format!("invalid direct cursor owner: {error:?}")))?;
     owners.set_cursor_trace_reveal(trace_snapshot);
     let mut job = KmsCommitJob {
+        primary_coverage: Default::default(),
         bundle_id:
             crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(
                 commit_token,

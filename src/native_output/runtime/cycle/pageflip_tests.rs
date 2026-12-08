@@ -2743,6 +2743,7 @@ fn worker_composited_job() -> (KmsCommitJob, AtomicOutputSwapchain) {
     };
     let owners = KmsBundleOwners::for_transaction(kind, transaction, None, None).unwrap();
     let job = KmsCommitJob {
+        primary_coverage: Default::default(),
         bundle_id: KmsCommitBundleId::from_pageflip_token(token),
         owners,
         output_id: oblivion_one::core::OutputId::from_raw(1).expect("nonzero output id"),
@@ -2993,6 +2994,7 @@ fn queue_fixture_ready_as_worker(
     let owners = KmsBundleOwners::for_transaction(kind, worker_transaction, None, None).unwrap();
     let earliest = MonotonicTimestampNs::new(1_006_060_606);
     let job = KmsCommitJob {
+        primary_coverage: Default::default(),
         bundle_id: KmsCommitBundleId::from_pageflip_token(token),
         owners,
         output_id: owner.output_id,

@@ -51,7 +51,8 @@ impl CursorSidecar {
     /// or draw a hardware cursor over pixels that already contain one.
     pub(crate) fn can_fuse_with(&self, job: &super::KmsCommitJob) -> bool {
         use crate::native_output::{OutputTransactionContent, PrimaryPlaneAssignment};
-        if self.transaction.output_id() != job.output_id
+        if !job.primary_coverage.is_complete()
+            || self.transaction.output_id() != job.output_id
             || self.transaction.output_generation() != job.output_epoch.get()
             || self.crtc_id != job.crtc_id
             || self.transaction.reservation() != job.reservation

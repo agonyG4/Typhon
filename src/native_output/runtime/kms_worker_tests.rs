@@ -316,6 +316,7 @@ fn test_uncertain_direct_job(lease: DirectPrimaryLease) -> KmsCommitJob {
     let transaction_id =
         OutputTransactionId::new(std::num::NonZeroU64::new(70).expect("test transaction ID"));
     KmsCommitJob {
+        primary_coverage: Default::default(),
         bundle_id:
             crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(token),
         owners: KmsBundleOwners::legacy_unchecked(),

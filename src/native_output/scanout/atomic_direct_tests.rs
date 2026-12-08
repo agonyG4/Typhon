@@ -800,6 +800,7 @@ fn worker_queue_owns_direct_resource_before_submit() {
     let key = test_key();
     let (lease, cleanup_count) = DirectPrimaryLease::test_fixture_with_probe(key, 42);
     let job = KmsCommitJob {
+        primary_coverage: Default::default(),
         bundle_id:
             crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(
                 PageFlipToken::new(80).unwrap(),

@@ -68,6 +68,7 @@ impl<'a> FramePipeline<'a> {
         mut request: EglSceneDrawRequest<'_>,
         buffer_age: super::super::damage::BufferAge,
         framebuffer_origin: super::super::OutputFramebufferOrigin,
+        primary_coverage: super::super::primary_coverage::PrimaryCoverage,
     ) -> RendererResult<super::types::EglFrameOutcome> {
         #[cfg(feature = "vulkan-yuv")]
         self.resources
@@ -112,6 +113,14 @@ impl<'a> FramePipeline<'a> {
         };
 
         self.plan_effect_demand(&request, &mut planned);
+        if !primary_coverage.is_complete() {
+            if !matches!(planned.execution_plan.as_ref(), oblivion_one::effects::FrameExecutionPlan::LegacyScene)
+                || self.lifecycle.has_active_samples()
+                || !primary_coverage.constrain_repaint(&mut planned.plan, self.scene.current_size)
+            {
+                return Err(std::io::Error::other("split primary lost render eligibility").into());
+            }
+        }
         let consumers = self.plan_consumers(&request, &mut planned);
         let realization = self.realize_consumers(egl, egl_display, &request, &planned, &consumers);
         if realization.is_err() {
@@ -186,7 +195,7 @@ impl<'a> FramePipeline<'a> {
             );
             self.trace_probe_pixel(&request, x, y, framebuffer_origin);
         }
-        Ok(self.settle_frame(planned))
+        Ok(self.settle_frame(planned, primary_coverage))
     }
 }
 

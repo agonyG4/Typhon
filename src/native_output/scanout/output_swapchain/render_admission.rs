@@ -291,6 +291,9 @@ impl AtomicOutputSwapchain {
 
     pub(crate) fn finish_render_owned(&mut self, frame: RenderedOutputFrame) -> io::Result<u64> {
         self.ensure_operational()?;
+        if !frame.scene_commit.primary_is_complete() {
+            return Err(io::Error::other("split primary requires inseparable KMS overlay ownership"));
+        }
         if self.rendering != Some(frame.slot) {
             return Err(io::Error::other(
                 "finished output slot does not match active rendering ownership",

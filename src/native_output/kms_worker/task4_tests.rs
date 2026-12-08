@@ -2533,3 +2533,116 @@ fn overlay_retirement_rejected_test_does_not_submit() {
     handle.request_quiesce();
     handle.join().unwrap();
 }
+
+#[test]
+fn required_split_overlay_rejection_cannot_fall_back_to_incomplete_primary() {
+    use crate::egl_renderer::primary_coverage::PrimaryCoverage;
+    use crate::native_output::scanout::{OverlayPlaneLease, KmsBufferOwners, test_direct_primary_framebuffer};
+    use oblivion_one::native::{kms::{AtomicKmsErrorKind, AtomicPlaneGeometry, FramebufferId}, presentation_deadline::PresentationTargetReason};
+    let executor = Arc::new(RecordingExecutor::accepting());
+    *executor.test_outcomes.lock().unwrap() = VecDeque::from([Err(AtomicKmsErrorKind::TestOnlyRejected)]);
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let mut job = test_job(7100);
+    job.kind = crate::native_output::runtime::AtomicCommitKind::CompositedPrimary {
+        transaction_id: job.transaction_id, frame_id: 7100, framebuffer_id: 42,
+    };
+    let mut target = fixed_target(&job);
+    target.reason = PresentationTargetReason::Normal;
+    target.estimated = false;
+    target.selection_evidence.binding = true;
+    job.reservation = crate::native_output::FramePresentationReservation::Fixed(target);
+    job.test_policy.primary = KmsTestOnlyPolicy::Required;
+    let geometry = AtomicPlaneGeometry::window_at(10,10,20,20).unwrap();
+    let live = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (fb, buffer, cleanup) = test_direct_primary_framebuffer(70);
+    job.overlay = super::KmsOverlayUpdate::Attach {
+        framebuffer: FramebufferId::new(70).unwrap(), geometry,
+        lease: OverlayPlaneLease::new(8, 1, geometry, buffer, fb, live.clone(), &KmsBufferOwners::default()),
+    };
+    job.primary_coverage = PrimaryCoverage::split(100,100,&job.overlay.kms_updates().unwrap()).unwrap();
+    assert!(job.validate_executable_contract().is_ok());
+    let overlay = std::mem::take(&mut job.overlay);
+    assert_eq!(job.validate_executable_contract(), Err(super::KmsCommitPayloadError::MissingRequiredOverlayCoverage));
+    job.overlay = overlay;
+    let token = job.token;
+    reserve_for_test(&handle, job.kind).enqueue(job).unwrap();
+    let events = wait_for_fence_event(&handle, token.get(), |event| matches!(event, KmsWorkerEvent::TestRejected { .. }));
+    assert!(events.iter().any(|event| matches!(event, KmsWorkerEvent::TestRejected { job, .. }
+        if !job.primary_coverage.is_complete() && job.primary_coverage.covers_with(&job.overlay.kms_updates().unwrap()))));
+    assert_eq!(executor.requests.lock().unwrap().len(), 1);
+    assert!(!handle.inflight());
+    assert_eq!(live.load(std::sync::atomic::Ordering::Acquire), 1);
+    drop(events);
+    assert_eq!(cleanup.load(std::sync::atomic::Ordering::Acquire), 1);
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
+#[test]
+fn overlay_property_delta_evidence_is_published_only_after_exact_pageflip() {
+    use crate::native_output::scanout::{OverlayPlaneLease, KmsBufferOwners, test_direct_primary_framebuffer};
+    use oblivion_one::native::kms::{AtomicOverlayUpdate, AtomicPlaneGeometry, FramebufferId};
+    #[derive(Default)]
+    struct DeltaExecutor {
+        proofs: Mutex<Vec<Vec<AtomicOverlayUpdate>>>,
+    }
+    impl KmsCommitExecutor for DeltaExecutor {
+        fn property_deltas_enabled(&self) -> bool { true }
+        fn submit(&self, _: &KmsCommitJob) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+            self.proofs.lock().unwrap().push(Vec::new());
+            Ok(KmsWorkerSubmission { out_fence: None, omitted_properties: 0 })
+        }
+        fn submit_with_confirmed_planes(&self, _: &KmsCommitJob,
+            _: Option<(oblivion_one::compositor::OutputPresentationMode, oblivion_one::compositor::DrmContentType)>,
+            overlays: &[AtomicOverlayUpdate]) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+            self.proofs.lock().unwrap().push(overlays.to_vec());
+            Ok(KmsWorkerSubmission { out_fence: None, omitted_properties: 0 })
+        }
+    }
+    let executor = Arc::new(DeltaExecutor::default());
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let (fb, buffer, _cleanup) = test_direct_primary_framebuffer(70);
+    let live = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let owners = KmsBufferOwners::default();
+    let geometry = AtomicPlaneGeometry::window_at(10,10,20,20).unwrap();
+    let make = |token| {
+        let mut job = test_job(token);
+        job.kind = crate::native_output::runtime::AtomicCommitKind::CompositedPrimary {
+            transaction_id: job.transaction_id, frame_id: token, framebuffer_id: 42,
+        };
+        job.overlay = super::KmsOverlayUpdate::Attach {
+            framebuffer: FramebufferId::new(70).unwrap(), geometry,
+            lease: OverlayPlaneLease::new(8,1,geometry,buffer.clone(),fb.clone(),live.clone(),&owners),
+        };
+        job
+    };
+    let first = make(7200);
+    let first_identity = first.identity();
+    let first_tx = first.transaction_id;
+    let attach = first.overlay.kms_update().unwrap();
+    reserve_for_test(&handle, first.kind).enqueue(first).unwrap();
+    let first_events = wait_for_fence_event(&handle,7200,|event| matches!(event,KmsWorkerEvent::Submitted{..}));
+    assert_eq!(handle.overlay_delta_state_for_test(), (vec![], vec![attach]));
+    let mut second = make(7201);
+    let second_identity = second.identity();
+    let second_tx = second.transaction_id;
+    second.validation_base = KmsValidationBase::Predecessor(first_identity);
+    reserve_for_test(&handle,second.kind).enqueue(second).unwrap();
+    handle.ack_pageflip_identity(first_identity,first_tx).unwrap();
+    let second_events = wait_for_fence_event(&handle,7201,|event| matches!(event,KmsWorkerEvent::Submitted{..}));
+    assert_eq!(*executor.proofs.lock().unwrap(), vec![vec![],vec![attach]]);
+    handle.ack_pageflip_identity(second_identity,second_tx).unwrap();
+    handle.disable_property_deltas();
+    assert_eq!(handle.overlay_delta_state_for_test(), (vec![], vec![]));
+    let mut third = make(7202);
+    third.validation_base = KmsValidationBase::Predecessor(second_identity);
+    let third_identity = third.identity();
+    let third_tx = third.transaction_id;
+    reserve_for_test(&handle,third.kind).enqueue(third).unwrap();
+    let third_events = wait_for_fence_event(&handle,7202,|event| matches!(event,KmsWorkerEvent::Submitted{..}));
+    assert_eq!(*executor.proofs.lock().unwrap(), vec![vec![],vec![attach],vec![]]);
+    handle.ack_pageflip_identity(third_identity,third_tx).unwrap();
+    drop((first_events,second_events,third_events));
+    handle.request_quiesce();
+    handle.join().unwrap();
+}

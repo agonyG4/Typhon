@@ -457,6 +457,10 @@ pub(crate) struct WorkerState {
     pub(crate) cursor_sidecar: CursorSidecarMailbox,
     pub(crate) established_base: Option<EstablishedKmsBase>,
     pub(crate) confirmed_presentation: Option<ConfirmedPresentationProperties>,
+    // Only acknowledged hardware state may suppress an overlay property
+    // write. Pending assignments remain private until the exact flip ACK.
+    pub(crate) confirmed_overlays: ConfirmedOverlayAssignments,
+    pub(crate) pending_overlays: ConfirmedOverlayAssignments,
     pub(crate) property_deltas_enabled: bool,
     pub(crate) primary_geometry_probe: Option<KmsPrimaryGeometryProbe>,
     pub(crate) primary_geometry_probe_executing: bool,
@@ -478,7 +482,35 @@ pub(crate) struct ConfirmedPresentationProperties {
         oblivion_one::compositor::DrmContentType,
     ),
 }
+/// The currently confirmed overlay writes, not client buffer ownership.
+/// A live presented lease keeps its framebuffer ID from being recycled.
+/// Keep only attachments: absence from this list does not prove a detach.
+pub(crate) type ConfirmedOverlayAssignments =
+    smallvec::SmallVec<[oblivion_one::native::kms::AtomicOverlayUpdate; 4]>;
+
+pub(crate) fn next_overlay_assignments(
+    mut confirmed: ConfirmedOverlayAssignments,
+    updates: &[oblivion_one::native::kms::AtomicOverlayUpdate],
+) -> ConfirmedOverlayAssignments {
+    use oblivion_one::native::kms::AtomicOverlayUpdate;
+    for &update in updates {
+        confirmed.retain(|existing| existing.plane_id() != update.plane_id());
+        if matches!(update, AtomicOverlayUpdate::Attach { .. }) {
+            confirmed.push(update);
+        }
+    }
+    confirmed
+}
+
 impl ConfirmedPresentationProperties {
+    pub(crate) fn exact_overlay_domain(self, job: &KmsCommitJob) -> bool {
+        self.bundle.output_id == job.output_id
+            && self.bundle.output_generation == job.output_epoch.get()
+            && self.bundle.crtc_id == job.crtc_id
+            && self.values == (job.presentation_mode(), job.content_type())
+            && !job.presentation_mode().is_async()
+    }
+
     pub(crate) fn for_job(
         self,
         job: &KmsCommitJob,
@@ -497,6 +529,8 @@ impl ConfirmedPresentationProperties {
 }
 impl WorkerShared {
     pub(crate) fn invalidate_presentation_properties_locked(&self, state: &mut WorkerState) {
+        state.confirmed_overlays.clear();
+        state.pending_overlays.clear();
         if state.confirmed_presentation.take().is_some() {
             self.metrics
                 .property_delta_invalidations
@@ -695,6 +729,8 @@ impl WorkerShared {
                 cursor_sidecar: CursorSidecarMailbox::default(),
                 established_base: None,
                 confirmed_presentation: None,
+                confirmed_overlays: Default::default(),
+                pending_overlays: Default::default(),
                 property_deltas_enabled: enabled,
                 primary_geometry_probe: None,
                 primary_geometry_probe_executing: false,
@@ -1469,5 +1505,30 @@ mod cancellation_tests {
             shared.cancel_queued_primary(token, transaction_id, 1, 7, reservation, 1903),
             KmsWorkerQueuedCancellation::Cancelled(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod overlay_assignment_delta_tests {
+    use super::*;
+    use oblivion_one::native::kms::{AtomicOverlayUpdate, AtomicPlaneGeometry, FramebufferId, PlaneId};
+
+    #[test]
+    fn confirmed_overlay_updates_preserve_unaffected_planes_and_remove_detaches() {
+        let attach = |plane, framebuffer| AtomicOverlayUpdate::Attach {
+            plane_id: PlaneId::new(plane).unwrap(),
+            framebuffer: FramebufferId::new(framebuffer).unwrap(),
+            geometry: AtomicPlaneGeometry::fullscreen(320, 240).unwrap(),
+        };
+        let a = attach(8, 70);
+        let b = attach(9, 71);
+        let c = attach(8, 72);
+        let known = next_overlay_assignments(Default::default(), &[a, b]);
+        assert_eq!(known.as_slice(), &[a, b]);
+        let next = next_overlay_assignments(known.clone(), &[c]);
+        assert_eq!(next.as_slice(), &[b, c]);
+        let next = next_overlay_assignments(next, &[AtomicOverlayUpdate::Detach { plane_id: PlaneId::new(9).unwrap() }]);
+        assert_eq!(next.as_slice(), &[c]);
+        assert_eq!(next_overlay_assignments(known.clone(), &[]), known);
     }
 }

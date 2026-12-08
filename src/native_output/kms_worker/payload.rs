@@ -28,6 +28,7 @@ use std::os::fd::OwnedFd;
 
 #[derive(Debug)]
 pub(crate) struct KmsCommitJob {
+    pub(crate) primary_coverage: crate::egl_renderer::primary_coverage::PrimaryCoverage,
     pub(crate) bundle_id: KmsCommitBundleId,
     pub(crate) owners: KmsBundleOwners,
     pub(crate) output_id: OutputId,
@@ -432,6 +433,7 @@ pub(crate) enum KmsCommitPayloadError {
     ValidationBaseMismatch,
     PacingReadySubmitMismatch,
     OverlayResourceMismatch,
+    MissingRequiredOverlayCoverage,
 }
 
 impl KmsCommitJob {
@@ -543,6 +545,17 @@ impl KmsCommitJob {
 
     pub(crate) fn validate_executable_contract(&self) -> Result<(), KmsCommitPayloadError> {
         self.validate_pacing_ownership()?;
+        if !self.primary_coverage.is_complete()
+            && (!matches!(self.kind, AtomicCommitKind::CompositedPrimary { .. })
+                || !matches!(self.primary, KmsPrimaryUpdate::Framebuffer { .. })
+                || self.presentation_mode() != OutputPresentationMode::Vsync
+                || self.cursor_delivery == PresentedCursorDelivery::Software
+                || self.test_policy.effective() != KmsTestOnlyPolicy::Required
+                || !self.fixed_target().is_some_and(|target| target.is_binding() && !target.estimated)
+                || !self.overlay.kms_updates().is_ok_and(|updates| self.primary_coverage.covers_with(&updates)))
+        {
+            return Err(KmsCommitPayloadError::MissingRequiredOverlayCoverage);
+        }
         if matches!(self.kind, AtomicCommitKind::OverlayRetirement { .. }) {
             self.validate_overlay_retirement()?;
         } else if !self.overlay.is_unchanged()

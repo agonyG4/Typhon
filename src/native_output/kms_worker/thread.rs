@@ -73,6 +73,15 @@ pub(crate) trait KmsCommitExecutor: Send + Sync {
     }
 
     fn submit(&self, job: &KmsCommitJob) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure>;
+    fn submit_with_confirmed_planes(
+        &self,
+        job: &KmsCommitJob,
+        confirmed: Option<(oblivion_one::compositor::OutputPresentationMode, DrmContentType)>,
+        _overlays: &[oblivion_one::native::kms::AtomicOverlayUpdate],
+    ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+        self.submit_with_confirmed_presentation(job, confirmed)
+    }
+
     fn submit_with_confirmed_presentation(
         &self,
         job: &KmsCommitJob,
@@ -269,6 +278,12 @@ impl KmsCommitWorkerHandle {
             property_deltas: std::env::var_os("TYPHON_KMS_PROPERTY_DELTAS")
                 .is_none_or(|v| v == "1"),
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overlay_delta_state_for_test(&self) -> (Vec<oblivion_one::native::kms::AtomicOverlayUpdate>, Vec<oblivion_one::native::kms::AtomicOverlayUpdate>) {
+        let state = self.shared.state.lock().unwrap();
+        (state.confirmed_overlays.to_vec(), state.pending_overlays.to_vec())
     }
 
     pub(crate) fn disable_property_deltas(&self) {
@@ -825,6 +840,19 @@ impl ExecutingDirectCandidateGuard {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.pending_overlays = if state.property_deltas_enabled {
+            let previous = if state.confirmed_presentation.is_some_and(|proof| proof.exact_overlay_domain(job)) {
+                state.confirmed_overlays.clone()
+            } else {
+                Default::default()
+            };
+            match job.overlay.kms_updates() {
+                Ok(updates) => super::queue::next_overlay_assignments(previous, &updates),
+                Err(_) => Default::default(),
+            }
+        } else {
+            Default::default()
+        };
         state.inflight = Some(WorkerInFlight {
             bundle: job.identity(),
             presentation_properties: state
@@ -1189,7 +1217,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         let mut retries = 0u8;
         // A rejected combined configuration is not a permanent per-plane
         // failure. Cool down optional promotion without stalling frames.
-        if matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
+        if job.primary_coverage.is_complete()
+            && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
             && monotonic_now_ns() < overlay_batch_cooldown_until_ns
         {
             job.overlay.discard_batch_attachments();
@@ -1260,6 +1289,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         continue;
                     }
                     if failure.error.kind == AtomicKmsErrorKind::TestOnlyRejected
+                        && job.primary_coverage.is_complete()
                         && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
                         && job.fixed_target().is_some_and(|target| target.is_binding())
                         && job.fixed_submit_window().is_some_and(|window| {
@@ -1279,6 +1309,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         continue;
                     }
                     if failure.error.kind == AtomicKmsErrorKind::TestOnlyRejected
+                        && job.primary_coverage.is_complete()
                         && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
                         && job.overlay.discard_batch_attachments()
                     {
@@ -1353,6 +1384,14 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     } else {
                         None
                     };
+                    let confirmed_overlays = if deltas_enabled
+                        && !job.overlay.is_unchanged()
+                        && state.confirmed_presentation.is_some_and(|proof| proof.exact_overlay_domain(&job))
+                    {
+                        state.confirmed_overlays.clone()
+                    } else {
+                        Default::default()
+                    };
                     drop(state);
                     let submit_started_at = monotonic_now_ns();
                     let overlap = job.reservation.overlap_context();
@@ -1371,7 +1410,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     } else {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if deltas_enabled {
-                            executor.submit_with_confirmed_presentation(&job, confirmed)
+                            executor.submit_with_confirmed_planes(&job, confirmed, &confirmed_overlays)
                         } else {
                             executor.submit(&job)
                         }

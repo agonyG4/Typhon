@@ -39,6 +39,7 @@ mod effects;
 mod egl_support;
 mod frame;
 mod geometry;
+pub(crate) mod primary_coverage;
 pub(crate) mod gl_call_count;
 pub(crate) mod gl_dedup;
 mod lifecycle;
@@ -187,6 +188,8 @@ impl EffectExecutionTargets {
 }
 
 pub(crate) struct GlesSceneRenderer {
+    incomplete_primary_targets: smallvec::SmallVec<[glow::Framebuffer; 4]>,
+    incomplete_target_tracking_overflow: bool,
     cursor_image: std::sync::Arc<CompositorCursorImage>,
     gl: glow::Context,
     effect_runtime: EffectRuntime,
@@ -486,6 +489,8 @@ impl GlesSceneRenderer {
             },
         );
         Ok(Self {
+            incomplete_primary_targets: Default::default(),
+            incomplete_target_tracking_overflow: false,
             gl,
             effect_runtime,
             scene_state: SceneRenderState {
@@ -1292,6 +1297,7 @@ impl GlesSceneRenderer {
             request,
             buffer_age,
             OutputFramebufferOrigin::BottomLeft,
+            primary_coverage::PrimaryCoverage::Complete,
         )
     }
 
@@ -1301,8 +1307,48 @@ impl GlesSceneRenderer {
         egl: &EglInstance,
         egl_display: egl::Display,
         target: EglOutputRenderTarget,
-        mut request: EglSceneDrawRequest<'_>,
+        request: EglSceneDrawRequest<'_>,
     ) -> RendererResult<EglFrameOutcome> {
+        self.draw_scene_to_target_with_coverage(egl, egl_display, target, request,
+            primary_coverage::PrimaryCoverage::Complete)
+    }
+
+    /// Experimental renderer boundary: a split result carries explicit
+    /// incomplete-primary evidence. The runtime still rejects admission
+    /// until required overlay ownership and repair continuation are wired.
+    pub(crate) fn draw_scene_to_target_with_coverage(
+        &mut self,
+        egl: &EglInstance,
+        egl_display: egl::Display,
+        mut target: EglOutputRenderTarget,
+        mut request: EglSceneDrawRequest<'_>,
+        coverage: primary_coverage::PrimaryCoverage,
+    ) -> RendererResult<EglFrameOutcome> {
+        if !coverage.is_complete() {
+            if !request.effects.is_empty() || !request.lifecycle.samples.is_empty()
+                || request.window_preview.is_some() || request.capture_cursor.is_some()
+                || request.client_cursor.is_some() || !request.external_overlay_surface_ids.is_empty()
+                || request.output_scale != 1.0 || self.effect_runtime.capture_in_progress
+            {
+                return Err(std::io::Error::other("split primary incompatible with capture/effects/cursor").into());
+            }
+            // A split target is incomplete even if rendering subsequently
+            // fails. Bound the debt table; overflow forces full repair.
+            if !self.incomplete_primary_targets.contains(&target.framebuffer) {
+                if self.incomplete_primary_targets.len() < 8 {
+                    self.incomplete_primary_targets.push(target.framebuffer);
+                } else {
+                    self.incomplete_target_tracking_overflow = true;
+                }
+            }
+        }
+        if !coverage.is_complete() || self.incomplete_target_tracking_overflow
+            || self.incomplete_primary_targets.contains(&target.framebuffer)
+        {
+            request.current_damage = Some(OutputDamage::Full);
+            target.buffer_age = damage::BufferAge::Value(0);
+        }
+        let complete = coverage.is_complete();
         request.width = target.width;
         request.height = target.height;
         let previous_output_framebuffer = self.scene_state.active_output_framebuffer;
@@ -1321,7 +1367,11 @@ impl GlesSceneRenderer {
             request,
             target.buffer_age,
             target.framebuffer_origin,
+            coverage,
         );
+        if complete && matches!(&result, Ok(EglFrameOutcome::Rendered { commit, .. }) if commit.primary_is_complete()) {
+            self.incomplete_primary_targets.retain(|fb| *fb != target.framebuffer);
+        }
         unsafe {
             self.gl
                 .bind_framebuffer(glow::FRAMEBUFFER, previous_output_framebuffer);
@@ -1338,6 +1388,7 @@ impl GlesSceneRenderer {
         request: EglSceneDrawRequest<'_>,
         buffer_age: BufferAge,
         framebuffer_origin: OutputFramebufferOrigin,
+        primary_coverage: primary_coverage::PrimaryCoverage,
     ) -> RendererResult<EglFrameOutcome> {
         #[cfg(feature = "wallpaper-runtime")]
         let (mut request, mut wallpaper_revision, mut wallpaper_dirty) = {
@@ -1446,7 +1497,7 @@ impl GlesSceneRenderer {
             pipeline.set_wallpaper_dirty(wallpaper_dirty, wallpaper_full_damage);
             pipeline
         };
-        let outcome = pipeline.render(egl, egl_display, request, buffer_age, framebuffer_origin);
+        let outcome = pipeline.render(egl, egl_display, request, buffer_age, framebuffer_origin, primary_coverage);
         #[cfg(feature = "wallpaper-runtime")]
         let outcome = outcome.map(|mut outcome| {
             if let EglFrameOutcome::Rendered { commit, .. } = &mut outcome {
@@ -1489,6 +1540,11 @@ impl GlesSceneRenderer {
             }
         } else {
             presented_transition_damage
+        };
+        let presented_transition_damage = if frame.primary_is_complete() {
+            presented_transition_damage
+        } else {
+            OutputDamage::Full
         };
         self.scene_state
             .repaint_planner

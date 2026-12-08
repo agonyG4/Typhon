@@ -61,6 +61,10 @@ impl AtomicOutputSwapchain {
             .map(AsRawFd::as_raw_fd)
     }
 
+    pub(crate) fn ready_primary_coverage(&self) -> Option<&crate::egl_renderer::primary_coverage::PrimaryCoverage> {
+        self.ready.as_ref().map(|frame| frame.scene_commit.primary_coverage())
+    }
+
     pub(crate) fn take_ready_overlay_plan(&mut self) -> Option<Box<crate::native_output::scanout::FrozenOverlayPlan>> {
         self.ready.as_mut()?.overlay_plan.take()
     }

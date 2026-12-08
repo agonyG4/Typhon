@@ -191,6 +191,7 @@ pub(super) fn test_job(token: u64) -> KmsCommitJob {
         std::num::NonZeroU64::new(token).expect("test transaction ID is nonzero"),
     );
     KmsCommitJob {
+        primary_coverage: Default::default(),
         bundle_id:
             crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(
                 oblivion_one::native::kms::PageFlipToken::new(token).unwrap(),

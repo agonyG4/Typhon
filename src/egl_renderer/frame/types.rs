@@ -208,6 +208,7 @@ pub(crate) struct EglOutputRenderTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EglSceneFrameCommit {
+    pub(in crate::egl_renderer) primary_coverage: super::super::primary_coverage::PrimaryCoverage,
     #[cfg(feature = "wallpaper-runtime")]
     pub(in crate::egl_renderer) wallpaper_revision: Option<u64>,
     #[cfg(feature = "wallpaper-runtime")]
@@ -218,6 +219,14 @@ pub(crate) struct EglSceneFrameCommit {
 }
 
 impl EglSceneFrameCommit {
+    pub(crate) fn primary_is_complete(&self) -> bool {
+        self.primary_coverage.is_complete()
+    }
+
+    pub(crate) fn primary_coverage(&self) -> &super::super::primary_coverage::PrimaryCoverage {
+        &self.primary_coverage
+    }
+
     pub(crate) const fn repaint_plan(&self) -> &RepaintPlan {
         &self.repaint_plan
     }
@@ -225,6 +234,7 @@ impl EglSceneFrameCommit {
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
         Self {
+            primary_coverage: Default::default(),
             #[cfg(feature = "wallpaper-runtime")]
             wallpaper_revision: None,
             #[cfg(feature = "wallpaper-runtime")]

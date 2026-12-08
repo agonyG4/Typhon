@@ -94,6 +94,18 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             oblivion_one::compositor::DrmContentType,
         )>,
     ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+        self.submit_with_confirmed_planes(job, confirmed, &[])
+    }
+
+    fn submit_with_confirmed_planes(
+        &self,
+        job: &KmsCommitJob,
+        confirmed: Option<(
+            oblivion_one::compositor::OutputPresentationMode,
+            oblivion_one::compositor::DrmContentType,
+        )>,
+        confirmed_overlays: &[oblivion_one::native::kms::AtomicOverlayUpdate],
+    ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
         let confirmed = if self.property_deltas {
             confirmed
         } else {
@@ -165,7 +177,14 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             }
             _ => None,
         };
-        let overlay = job.overlay.kms_updates().map_err(|error| KmsWorkerSubmitFailure { error })?;
+        let mut overlay = job.overlay.kms_updates().map_err(|error| KmsWorkerSubmitFailure { error })?;
+        // Preserve the logical attachment/lease for completion, but omit
+        // the ioctl assignments when the exact plane is already scanning
+        // the same framebuffer at the same geometry. TEST_ONLY still sees
+        // the complete request. Detaches are never omitted.
+        if self.property_deltas && matches!(job.primary, KmsPrimaryUpdate::Framebuffer { .. }) {
+            omit_confirmed_overlay_writes(&mut overlay, confirmed_overlays);
+        }
         let submission = match &job.primary {
             KmsPrimaryUpdate::Framebuffer {
                 framebuffer,
@@ -200,5 +219,38 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                 omitted_properties: submission.omitted_properties,
             })
             .map_err(|error| KmsWorkerSubmitFailure { error })
+    }
+}
+
+fn omit_confirmed_overlay_writes(
+    updates: &mut smallvec::SmallVec<[oblivion_one::native::kms::AtomicOverlayUpdate; 4]>,
+    confirmed: &[oblivion_one::native::kms::AtomicOverlayUpdate],
+) {
+    use oblivion_one::native::kms::AtomicOverlayUpdate;
+    updates.retain(|update| !matches!(update, AtomicOverlayUpdate::Attach { .. })
+        || !confirmed.contains(update));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oblivion_one::native::kms::{AtomicOverlayUpdate, AtomicPlaneGeometry, FramebufferId, PlaneId};
+
+    #[test]
+    fn only_exact_confirmed_attachment_writes_are_omitted() {
+        let attach = AtomicOverlayUpdate::Attach {
+            plane_id: PlaneId::new(8).unwrap(),
+            framebuffer: FramebufferId::new(70).unwrap(),
+            geometry: AtomicPlaneGeometry::fullscreen(320, 240).unwrap(),
+        };
+        let different = AtomicOverlayUpdate::Attach {
+            plane_id: PlaneId::new(9).unwrap(),
+            framebuffer: FramebufferId::new(70).unwrap(),
+            geometry: AtomicPlaneGeometry::fullscreen(320, 240).unwrap(),
+        };
+        let detach = AtomicOverlayUpdate::Detach { plane_id: PlaneId::new(10).unwrap() };
+        let mut updates = smallvec::smallvec![attach, different, detach];
+        omit_confirmed_overlay_writes(&mut updates, &[attach, detach]);
+        assert_eq!(updates.as_slice(), &[different, detach]);
     }
 }

@@ -395,3 +395,4 @@ mod screencopy_blit;
 
 mod effect_session;
 mod presentation_clip;
+mod primary_coverage;

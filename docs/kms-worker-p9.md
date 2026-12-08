@@ -130,3 +130,31 @@ reordering are still not enabled. A future split-primary path must carry
 separate physical-scene and primary-content histories, reconstruct capture
 from all visible layers, and rerender before any fallback that exposes a
 previously excluded region. Hardware qualification remains outstanding.
+
+### Split primary renderer and confirmed overlay property deltas
+
+The renderer now distinguishes a complete primary from one with required
+opaque overlay coverage. It computes an exact bounded complement and
+scissors the GLES repair to it, retaining full logical damage. Incomplete
+render targets carry repair debt independently of buffer age. The next
+complete render of that target forces full repair, including after a
+discarded split frame. A pixel-by-pixel offscreen GLES regression verifies
+that excluded pixels are not written and that full reconstruction restores
+the reference image.
+
+The split coverage travels in the KMS payload contract. Every required
+attachment must match the exact plane, framebuffer and geometry; optional
+overlay cooldown and subset fallbacks cannot remove required attachments.
+Cursor fusion is conservatively disabled for split primaries. Screencopy
+does not blit an incomplete primary. The swapchain still refuses split
+frames at production admission until the runtime can guarantee a full
+repair/retry on stale plans or rejection. This is not yet content-changing
+overlay-only presentation or general independent queue reordering.
+
+On the normal full-primary path, the worker now retains exact confirmed
+overlay assignments separately from in-flight assignments, and publishes
+them only at matching pageflip ACK. Identical attachment writes can be
+omitted from the real ioctl without removing the logical lease or changing
+the TEST_ONLY request. Detaches are never elided. Rediscovery, output
+lifetime or mode changes, and submission errors invalidate the applicable
+proof. This uses the existing default-enabled KMS property-delta policy.

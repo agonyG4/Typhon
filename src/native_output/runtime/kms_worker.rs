@@ -332,6 +332,8 @@ pub(super) fn queue_explicit_composited_frame(
         .swapchain()?
         .ready_cursor_plane_owner()
         .map(|owner| (owner.revision, owner.capability_key));
+    let primary_coverage = explicit.swapchain()?.ready_primary_coverage()
+        .ok_or_else(|| io::Error::other("READY frame has no primary coverage evidence"))?.clone();
     let overlay_plan = explicit.swapchain_mut()?.take_ready_overlay_plan();
     let in_fence_and_owner = explicit
         .swapchain_mut()?
@@ -397,6 +399,7 @@ pub(super) fn queue_explicit_composited_frame(
     .map_err(|error| io::Error::other(format!("invalid ready cursor owner: {error:?}")))?;
     owners.set_cursor_trace_reveal(frozen_cursor_trace_reveal);
     let job = KmsCommitJob {
+        primary_coverage,
         bundle_id:
             crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(token),
         owners,
@@ -646,6 +649,7 @@ pub(super) fn queue_atomic_compatibility_frame(
     .map_err(|error| io::Error::other(format!("invalid compatibility cursor owner: {error:?}")))?;
     owners.set_cursor_trace_reveal(cursor_reveal_trace);
     let job = KmsCommitJob {
+        primary_coverage: Default::default(),
         bundle_id:
             crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(token),
         owners,
@@ -1054,6 +1058,7 @@ impl NativeRuntime {
             KmsOverlayUpdate::Detach { plane_id }).collect())
             .map_err(|_| io::Error::other("invalid overlay retirement plane set"))?;
         let job = KmsCommitJob {
+            primary_coverage: Default::default(),
             bundle_id: crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(token),
             owners, output_id, transaction_id, token, output_epoch: self.head.output_epoch, crtc_id, kind,
             reservation: FramePresentationReservation::Fixed(target),

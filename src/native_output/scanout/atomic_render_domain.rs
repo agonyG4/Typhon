@@ -704,7 +704,7 @@ impl AtomicRenderDomain {
                 // Blit before the fence export so the frame fence covers the
                 // client copies too.
                 let mut screencopy_targets = std::mem::take(&mut frozen_frame.screencopy_targets);
-                if !screencopy_targets.is_empty()
+                if commit.primary_is_complete() && !screencopy_targets.is_empty()
                     && let (Some(gl), Some(scene)) = (self.gl.as_ref(), self.scene.as_mut())
                 {
                     scheduling_qos::set_render_rt_phase(
