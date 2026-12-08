@@ -1119,6 +1119,9 @@ fn publish_terminal_sidecar_return(
 fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
     let mut dispatch_models = KmsDispatchModels::default();
     let mut overlay_batch_cooldown_until_ns = 0;
+    let mut overlay_test_cache = super::test_cache::OptionalOverlayTestCache::default();
+    let overlay_test_cache_enabled = std::env::var_os("TYPHON_KMS_OVERLAY_TEST_CACHE")
+        .is_none_or(|value| value == "1");
     let rt_worker = scheduling_qos::current_kms_rt_worker();
     'jobs: loop {
         let Some(work) = take_next_work(&shared) else {
@@ -1131,6 +1134,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         } = match work {
             WorkerWork::Job(job) => job,
             WorkerWork::PrimaryGeometryProbe(probe) => {
+                overlay_test_cache.clear();
                 let _fair = scheduling_qos::inhibit_kms_diagnostic_rt(rt_worker);
                 run_primary_geometry_probe(&shared, &executor, probe);
                 continue;
@@ -1223,12 +1227,26 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         {
             job.overlay.discard_batch_attachments();
         }
+        // Only the extra test imposed by optional overlay promotion can
+        // be reused. The original caller-required policy is never bypassed.
+        let mut overlay_test_key = if overlay_test_cache_enabled && job.overlay.requires_combined_test()
+            && job.test_policy.effective() == KmsTestOnlyPolicy::Skip
+        {
+            let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            super::test_cache::OptionalOverlayTestKey::for_job(&job, &state)
+        } else { None };
+        let cached_overlay_test = if let Some(key) = &overlay_test_key {
+            overlay_test_cache.lookup(key)
+        } else {
+            overlay_test_cache.clear();
+            false
+        };
         // Per-plane probe success is not proof of a multi-plane configuration.
         // Qualify the full immutable batch with the actual primary and cursor.
         if job.overlay.requires_combined_test() {
             job.test_policy.primary = KmsTestOnlyPolicy::Required;
         }
-        while matches!(job.test_policy.effective(), KmsTestOnlyPolicy::Required) {
+        while !cached_overlay_test && matches!(job.test_policy.effective(), KmsTestOnlyPolicy::Required) {
             set_worker_phase(&shared, KmsWorkerPhase::TestOnly);
             let test = {
                 let _fair = scheduling_qos::inhibit_kms_diagnostic_rt(rt_worker);
@@ -1264,6 +1282,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     break;
                 }
                 (Ok(Err(failure)), duration_ns) => {
+                    overlay_test_key = None;
+                    overlay_test_cache.clear();
                     if failure.error.kind == AtomicKmsErrorKind::TestOnlyRejected
                         && let Some(fallback) = fusion_fallback.take()
                     {
@@ -1361,6 +1381,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
             scheduling_qos::prepare_kms_commit_rt(rt_worker);
         }
         let pre_submit_completed_at = monotonic_now_ns();
+        let mut revalidate_cached_retry = false;
         loop {
             set_worker_phase(&shared, KmsWorkerPhase::SubmitIoctl);
             let mut speculative_rejection = None;
@@ -1377,6 +1398,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     None
                 } else {
                     let deltas_enabled = state.property_deltas_enabled;
+                    let cached_confirmation_valid = cached_overlay_test
+                        && overlay_test_key.as_ref().is_some_and(|key| key.confirmation_still_matches(&state));
                     let confirmed = if deltas_enabled {
                         state
                             .confirmed_presentation
@@ -1409,6 +1432,19 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         None
                     } else {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if cached_overlay_test && (!cached_confirmation_valid || revalidate_cached_retry) {
+                            let _fair = scheduling_qos::inhibit_kms_diagnostic_rt(rt_worker);
+                            let started = monotonic_now_ns();
+                            let test = executor.test_only(&job);
+                            let elapsed = monotonic_now_ns().saturating_sub(started);
+                            shared.metrics.timing.record_test_only(elapsed);
+                            job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(elapsed));
+                            overlay_test_key = None;
+                            overlay_test_cache.clear();
+                            test?;
+                        } else if cached_overlay_test {
+                            shared.metrics.overlay_test_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         if deltas_enabled {
                             executor.submit_with_confirmed_planes(&job, confirmed, &confirmed_overlays)
                         } else {
@@ -1431,6 +1467,11 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                                 shared.invalidate_presentation_properties_locked(&mut state);
                             }
                         }
+                    }
+                    if !matches!(&result, Ok(Ok(_))) {
+                        revalidate_cached_retry = cached_overlay_test;
+                        overlay_test_key = None;
+                        overlay_test_cache.clear();
                     }
                     if matches!(&result, Ok(Ok(_))) {
                         executing.transfer_to_inflight(&job, submit_returned_at);
@@ -1455,6 +1496,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
             };
             match submission {
                 Ok(Ok(submission)) => {
+                    if let Some(key) = overlay_test_key.take() {
+                        overlay_test_cache.record_submission(key, job.token);
+                    }
                     if let KmsPrimaryUpdate::Framebuffer { in_fence, .. } = &mut job.primary {
                         // The ioctl has consumed the input-fence contract. The
                         // fence must not remain owned while waiting for the pageflip.

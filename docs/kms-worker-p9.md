@@ -228,3 +228,23 @@ rejects fresh damage on other surfaces and rechecks source/destination
 bounds. Switching promotion off requests a full recomposition if the
 displayed overlay no longer has equivalent pixels in the current primary.
 Hardware qualification remains outstanding.
+
+### Optional overlay TEST_ONLY transition cache
+
+A bounded worker-local cache reuses the redundant overlay qualification only
+for an exact previously tested primary framebuffer transition within the same
+pool, output epoch, CRTC, fixed-clock generation, content type, cursor state
+and confirmed overlay attachment set. Entries require a successful real
+submission and the next lookup must prove its exact pageflip-confirmed
+predecessor. No format-only equivalence is inferred. Required caller tests,
+split primaries, independent overlay commits, cursor writes, detaches, VRR,
+async presentation and predecessor-only validation bases remain uncached.
+State changes, probes and failures break the chain; a cached attempt that
+loses its confirmation or retries after EBUSY must execute TEST_ONLY again.
+The real atomic ioctl remains authoritative. The cache retains at most eight
+transitions inline and is enabled by default; set
+TYPHON_KMS_OVERLAY_TEST_CACHE=0 to disable. Observe
+worker_overlay_test_cache_hits in native performance telemetry (and
+overlay_test_cache_hits in the control snapshot). Dynamic overlay buffers
+do not share cache entries, and physical hit rate/latency gains require
+measurement.

@@ -2695,3 +2695,93 @@ fn overlay_property_delta_evidence_is_published_only_after_exact_pageflip() {
     handle.request_quiesce();
     handle.join().unwrap();
 }
+
+#[test]
+fn optional_overlay_test_cache_reuses_only_confirmed_framebuffer_transitions() {
+    use crate::native_output::presentation::{
+        pipeline::PresentedPrimaryState, plane::{PresentedPlaneSnapshot,PlanePageflipIdentity,PlaneStateRevision},
+    };
+    use crate::native_output::scanout::{OverlayPlaneLease,KmsBufferOwners,test_direct_primary_framebuffer};
+    use oblivion_one::native::{kms::{AtomicPlaneGeometry,FramebufferId,PageFlipToken},
+        presentation_deadline::PresentationTargetReason};
+    use std::num::NonZeroU64;
+    #[derive(Default)]
+    struct CacheExecutor { tests: Mutex<Vec<u64>>, submits: Mutex<Vec<u64>> }
+    impl KmsCommitExecutor for CacheExecutor {
+        fn property_deltas_enabled(&self) -> bool { true }
+        fn test_only(&self, job: &KmsCommitJob) -> Result<(),KmsWorkerSubmitFailure> {
+            self.tests.lock().unwrap().push(job.token.get());
+            Ok(())
+        }
+        fn submit(&self, job: &KmsCommitJob) -> Result<KmsWorkerSubmission,KmsWorkerSubmitFailure> {
+            self.submits.lock().unwrap().push(job.token.get());
+            Ok(KmsWorkerSubmission{out_fence:None,omitted_properties:0})
+        }
+    }
+    let executor = Arc::new(CacheExecutor::default());
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let (fb,buffer,_cleanup) = test_direct_primary_framebuffer(70);
+    let live = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let owners = KmsBufferOwners::default();
+    let geometry = AtomicPlaneGeometry::window_at(10,10,20,20).unwrap();
+    let mut prior_token = None;
+    let mut prior_fb = 0;
+    for (index, framebuffer) in [41,42,41,42,41,42].into_iter().enumerate() {
+        let raw = 8100 + index as u64;
+        let mut job = test_job(raw);
+        job.kind = crate::native_output::runtime::AtomicCommitKind::CompositedPrimary {
+            transaction_id:job.transaction_id,frame_id:raw,framebuffer_id:framebuffer,
+        };
+        let mut target = fixed_target(&job);
+        target.reason = PresentationTargetReason::Normal;
+        target.estimated = false;
+        target.selection_evidence.binding = true;
+        job.reservation = crate::native_output::FramePresentationReservation::Fixed(target);
+        let revision = PlaneStateRevision::new(NonZeroU64::new(index as u64+1).unwrap());
+        let primary = prior_token.map(|token: PageFlipToken| PresentedPrimaryState::Composed {
+            transaction_id:test_job(token.get()).transaction_id,token,
+            pageflip:PlanePageflipIdentity::from_pageflip(token,1,job.crtc_id),
+            slot:crate::native_output::OutputSlotId::new(0).unwrap(),
+            framebuffer_id:prior_fb,pool_generation:1,presentation_serial:index as u64,
+        });
+        let mut snapshot = PresentedPlaneSnapshot::legacy(primary);
+        snapshot.revision = revision;
+        job.validation_base = KmsValidationBase::Presented {
+            snapshot,output_id:job.output_id,output_generation:1,crtc_id:job.crtc_id,
+        };
+        job.primary = KmsPrimaryUpdate::Framebuffer {
+            framebuffer:FramebufferId::new(framebuffer).unwrap(),in_fence:None,request_out_fence:false,
+        };
+        let descriptor = crate::native_output::OutputTransaction::composited(
+            job.output_id,job.transaction_id,1,job.queued_at,target,
+            oblivion_one::native::scheduler::NativeOutputPacingMode::ReactiveDouble,
+            raw,raw,1,crate::native_output::OutputSlotId::new(0).unwrap(),framebuffer,None,
+            oblivion_one::compositor::CompositorFrameBatchId::new(NonZeroU64::new(raw).unwrap()),
+        ).unwrap();
+        job.owners = KmsBundleOwners::for_transaction(job.kind,Arc::new(descriptor),None,None).unwrap();
+        job.test_policy = KmsCommitTestPolicy::from_primary(if index==4 {KmsTestOnlyPolicy::Required} else {KmsTestOnlyPolicy::Skip});
+        job.overlay = super::KmsOverlayUpdate::Attach {
+            framebuffer:FramebufferId::new(70).unwrap(),geometry,
+            lease:OverlayPlaneLease::new(8,1,geometry,buffer.clone(),fb.clone(),live.clone(),&owners),
+        };
+        handle.set_established_presented_base(revision,1,job.crtc_id);
+        let identity = job.identity();
+        let tx = job.transaction_id;
+        let token = job.token;
+        reserve_for_test(&handle,job.kind).enqueue(job).unwrap();
+        let events = wait_for_fence_event(&handle,raw,|event| matches!(event,KmsWorkerEvent::Submitted{..}));
+        assert!(events.iter().any(|event| matches!(event,KmsWorkerEvent::Submitted{..})));
+        handle.ack_pageflip_identity(identity,tx).unwrap();
+        prior_token = Some(token);
+        prior_fb = framebuffer;
+        // Explicitly required tests break the cache chain, and disabling
+        // property-delta proof cannot preserve a cached transition.
+        if index==4 { handle.disable_property_deltas(); }
+        drop(events);
+    }
+    assert_eq!(*executor.submits.lock().unwrap(),vec![8100,8101,8102,8103,8104,8105]);
+    assert_eq!(*executor.tests.lock().unwrap(),vec![8100,8101,8102,8104,8105]);
+    assert_eq!(handle.metrics_snapshot().overlay_test_cache_hits,1);
+    handle.request_quiesce();
+    handle.join().unwrap();
+}

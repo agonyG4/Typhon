@@ -1053,6 +1053,8 @@ pub struct KmsPerformanceSnapshot {
     #[serde(default)]
     pub property_delta_omissions: u64,
     #[serde(default)]
+    pub overlay_test_cache_hits: u64,
+    #[serde(default)]
     pub property_delta_invalidations: u64,
     #[serde(default)]
     pub cursor_sidecar_promotion_deferrals: u64,

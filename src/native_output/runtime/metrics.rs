@@ -512,6 +512,7 @@ impl NativeRuntime {
                 worker_eventfd_writes: worker.eventfd_writes,
                 worker_eventfd_coalesced: worker.eventfd_coalesced,
                 property_delta_omissions: worker.property_delta_omissions,
+                overlay_test_cache_hits: worker.overlay_test_cache_hits,
                 property_delta_invalidations: worker.property_delta_invalidations,
                 cursor_sidecar_promotion_deferrals: worker.cursor_sidecar_promotion_deferrals,
                 cursor_sidecars_claimed: worker.cursor_sidecars_claimed,
@@ -1319,6 +1320,7 @@ impl NativeRuntime {
                         metrics.primary_pageflip_acks,
                     ),
                     NativePerfField::u64("worker_overlay_pageflip_acks", metrics.overlay_pageflip_acks),
+                    NativePerfField::u64("worker_overlay_test_cache_hits", metrics.overlay_test_cache_hits),
                     NativePerfField::u64("worker_overlay_dispatch_budget_ns", metrics.timing.overlay_dispatch_budget_ns),
                     NativePerfField::u64("worker_overlay_dispatch_tail_guard_ns", metrics.timing.overlay_dispatch_tail_guard_ns),
                     NativePerfField::u64(

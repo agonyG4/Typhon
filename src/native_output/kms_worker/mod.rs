@@ -8,6 +8,7 @@ mod payload;
 mod policy;
 mod queue;
 mod thread;
+mod test_cache;
 mod timing;
 
 pub(crate) use metrics::{
