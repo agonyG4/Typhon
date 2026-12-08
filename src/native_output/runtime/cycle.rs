@@ -188,11 +188,7 @@ fn cursor_can_precede_ready_primary(
     primary: PresentationTarget,
     now_ns: u64,
 ) -> bool {
-    let cursor_claim = cursor.target.physical_claim();
-    crate::native_output::kms_worker::fixed_refresh_precedes(cursor.target, primary)
-        && cursor.submit_window.target_presentation_ns() == cursor_claim.presentation_time.get()
-        && cursor.submit_window.commit_complete_deadline_ns() > now_ns
-        && now_ns <= cursor.submit_window.worker_wake_at_ns()
+    super::kms_worker::independent_plane_can_precede_ready(cursor.target, cursor.submit_window, primary, now_ns)
 }
 
 #[cfg(test)]
@@ -255,7 +251,7 @@ fn ready_primary_reordering_requires_strict_refresh_order_and_remaining_dispatch
     assert!(!arbitration.pull_in_independent_cursor_opportunity(later, 1_600_000));
 }
 
-fn ready_primary_reordering_enabled() -> bool {
+pub(super) fn ready_primary_reordering_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("TYPHON_KMS_READY_REORDER").is_none_or(|value| value == "1"))
 }
@@ -1343,7 +1339,8 @@ impl NativeRuntime {
         }
         self.stage_gpu_screencopy_requests(&mut cycle)?;
         self.release_superseded_dmabufs_at_last_use();
-        cycle.redraw_requested |= self.service_wallpaper_tick(monotonic_now_ns()?);
+        let wallpaper_changed = self.service_wallpaper_tick(monotonic_now_ns()?);
+        cycle.redraw_requested |= wallpaper_changed;
         let presentation_now_ns = monotonic_now_ns()?;
         let presentation_state = self.native_runtime_state(&cycle, presentation_now_ns);
         let presentation_operation_plan =
@@ -1388,7 +1385,13 @@ impl NativeRuntime {
                 NativeInputRoutingGuardCheckpoint::BeforePresentation,
             )?;
         }
-        if presentation_work {
+        let overlay_refresh_queued = presentation_work && !wallpaper_changed
+            && !routing_guard.armed() && self.service_overlay_refresh()?;
+        if overlay_refresh_queued {
+            cycle.frame_submitted = true;
+        } else if presentation_work && self.head.scene_history.overlay_scene_pending() {
+            self.queued_redraw_requested |= cycle.redraw_requested;
+        } else if presentation_work {
             render_attempted = true;
             let phase_started_at_ns = self
                 .pointer_timing

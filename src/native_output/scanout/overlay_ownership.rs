@@ -27,6 +27,7 @@ pub(crate) struct OverlayPlaneLease {
     surface_id: u32,
     geometry: AtomicPlaneGeometry,
     equivalent_primary: Option<PageFlipToken>,
+    refresh_primary: Option<PageFlipToken>,
     _buffer: DmabufBufferHandle,
     framebuffer: Arc<ImportedDirectFramebuffer>,
     live_lease_count: Arc<AtomicU64>,
@@ -50,6 +51,7 @@ impl OverlayPlaneLease {
             surface_id,
             geometry,
             equivalent_primary: None,
+            refresh_primary: None,
             _buffer: buffer,
             framebuffer,
             live_lease_count,
@@ -63,6 +65,23 @@ impl OverlayPlaneLease {
     pub(crate) fn with_equivalent_primary(mut self, token: PageFlipToken) -> Self {
         self.equivalent_primary = Some(token);
         self
+    }
+
+    pub(crate) fn with_refresh_primary(mut self, token: PageFlipToken) -> Self {
+        self.refresh_primary = Some(token);
+        self
+    }
+
+    pub(crate) fn set_refresh_primary(&mut self, token: PageFlipToken) {
+        self.refresh_primary = Some(token);
+    }
+
+    pub(crate) fn refresh_matches(&self, token: PageFlipToken, surface: u32, geometry: AtomicPlaneGeometry) -> bool {
+        self.refresh_primary == Some(token) && self.surface_id == surface && self.geometry == geometry
+    }
+
+    pub(crate) fn buffer_id(&self) -> u64 {
+        self.framebuffer.key.buffer_id().get()
     }
 
     pub(crate) const fn plane_id(&self) -> u32 {

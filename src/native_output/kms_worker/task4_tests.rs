@@ -2445,12 +2445,61 @@ fn overlay_retirement_job() -> (KmsCommitJob, crate::native_output::OutputTransa
         job.output_id, job.transaction_id, job.output_epoch.get(), job.queued_at, target,
         primary_token, snapshot.revision, vec![8, 9], oblivion_one::compositor::DrmContentType::Graphics,
     ).unwrap();
-    job.kind = AtomicCommitKind::OverlayRetirement { transaction_id: job.transaction_id };
+    job.kind = AtomicCommitKind::OverlayDelta { transaction_id: job.transaction_id };
     job.owners = KmsBundleOwners::for_transaction(job.kind, Arc::new(descriptor.clone()), None, None).unwrap();
     job.primary = KmsPrimaryUpdate::Unchanged;
     job.overlay = super::KmsOverlayUpdate::try_batch(vec![super::KmsOverlayUpdate::Detach { plane_id: 8 }, super::KmsOverlayUpdate::Detach { plane_id: 9 }]).unwrap();
     job.test_policy.primary = KmsTestOnlyPolicy::Required;
     (job, descriptor)
+}
+
+#[test]
+fn overlay_refresh_owns_frame_batch_and_submits_only_exact_attachment() {
+    use crate::native_output::presentation::transaction::OverlayPlaneAssignment;
+    use crate::native_output::scanout::{OverlayPlaneLease,KmsBufferOwners,test_direct_primary_framebuffer};
+    use oblivion_one::native::kms::{AtomicPlaneGeometry,FramebufferId,AtomicOverlayUpdate};
+    let (mut job,_) = overlay_retirement_job();
+    let KmsValidationBase::Presented {snapshot,..} = job.validation_base else { unreachable!() };
+    let primary_token = snapshot.primary.unwrap().pageflip_identity().token;
+    let geometry = AtomicPlaneGeometry::window_at(10,10,20,20).unwrap();
+    let (fb,buffer,cleanup) = test_direct_primary_framebuffer(70);
+    let live = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let lease = OverlayPlaneLease::new(8,1,geometry,buffer,fb,live.clone(),&KmsBufferOwners::default()).with_refresh_primary(primary_token);
+    let batch = oblivion_one::compositor::CompositorFrameBatchId::new(std::num::NonZeroU64::new(1).unwrap());
+    let descriptor = crate::native_output::OutputTransaction::overlay_refresh(
+        job.output_id,job.transaction_id,job.output_epoch.get(),job.queued_at,fixed_target(&job),
+        primary_token,snapshot.revision,10,vec![OverlayPlaneAssignment{plane_id:8,framebuffer_id:70,geometry}],
+        batch,oblivion_one::compositor::DrmContentType::Graphics).unwrap();
+    job.owners = KmsBundleOwners::for_transaction(job.kind,Arc::new(descriptor.clone()),None,None).unwrap();
+    job.overlay = super::KmsOverlayUpdate::Attach {framebuffer:FramebufferId::new(70).unwrap(),geometry,lease};
+    assert!(job.validate_against(&descriptor).is_ok());
+    let attachment = std::mem::replace(&mut job.overlay,super::KmsOverlayUpdate::Detach{plane_id:8});
+    assert!(job.validate_executable_contract().is_err());
+    job.overlay = attachment;
+    let identity = job.identity();
+    let tx = job.transaction_id;
+    let token = job.token;
+    let mut ledger = crate::native_output::presentation::ledger::OutputTransactionLedger::new();
+    ledger.insert(descriptor.clone()).unwrap();
+    ledger.mark_queued(tx,job.output_epoch.get(),job.queued_at).unwrap();
+    let executor = Arc::new(RecordingExecutor::accepting());
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    reserve_for_test(&handle,job.kind).enqueue(job).unwrap();
+    let events = wait_for_fence_event(&handle,token.get(),|event| matches!(event,KmsWorkerEvent::Submitted{..}));
+    let ownership = events.iter().find_map(|event|match event {KmsWorkerEvent::Submitted{ownership}=>Some(ownership),_=>None}).unwrap();
+    assert!(ownership.job.validate_submitted_against(&descriptor).is_ok());
+    assert!(matches!(ownership.job.overlay.kms_update(),Some(AtomicOverlayUpdate::Attach{..})));
+    ledger.mark_submitted(tx,token,ownership.submit_returned_at).unwrap();
+    assert_eq!(executor.requests.lock().unwrap().len(),2);
+    handle.ack_pageflip_identity(identity,tx).unwrap();
+    let accepted = ledger.accept_presented(tx,token,identity.output_generation,ownership.submit_returned_at,Some(7001)).unwrap();
+    assert_eq!(accepted.obligations().frame_batch_id(),Some(batch));
+    ledger.finalize_terminal(accepted).unwrap();
+    assert_eq!(live.load(std::sync::atomic::Ordering::Acquire),1);
+    drop(events);
+    assert_eq!(cleanup.load(std::sync::atomic::Ordering::Acquire),1);
+    handle.request_quiesce();
+    handle.join().unwrap();
 }
 
 #[test]

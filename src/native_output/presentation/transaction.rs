@@ -104,7 +104,7 @@ impl OutputTransactionAllocator {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutputTransactionBuildError {
-    InvalidOverlayRetirement,
+    InvalidOverlayDelta,
     ZeroOutputGeneration,
     MissingFrameBatch,
     MissingDirectSurface,
@@ -403,9 +403,10 @@ pub(crate) enum OutputTransactionContent {
     CompatibilityImmediate {
         frame_id: u64,
     },
-    OverlayRetirement {
+    OverlayDelta {
         primary_token: PageFlipToken,
         plane_revision: PlaneStateRevision,
+        refresh_frame_id: Option<u64>,
     },
     PlaneDelta {
         changed: PlaneWriteSet,
@@ -1073,17 +1074,45 @@ impl OutputTransaction {
             || planes_to_detach.windows(2).any(|pair| pair[0] == pair[1])
             || !target.is_binding()
         {
-            return Err(OutputTransactionBuildError::InvalidOverlayRetirement);
+            return Err(OutputTransactionBuildError::InvalidOverlayDelta);
         }
         let mut plan = OutputPlanePlan::new(PrimaryPlaneAssignment::Unchanged,
             CursorPlaneAssignment::Unchanged, Vec::new())?;
         plan.detached_overlays = planes_to_detach;
         Self::build(output_id, id, output_generation, created_at,
             FramePresentationReservation::Fixed(target), NativeOutputPacingMode::ReactiveDouble,
-            OutputTransactionContent::OverlayRetirement { primary_token, plane_revision },
+            OutputTransactionContent::OverlayDelta { primary_token, plane_revision, refresh_frame_id: None },
             plan, OutputSynchronizationPlan::new(OutputAcquirePlan::None, OutputReleasePlan::Pageflip),
             OutputProtocolObligations::plane_delta())?
             .with_presentation_state(OutputPresentationMode::Vsync, content_type)
+    }
+
+    /// A content-changing overlay commit preserves the primary and cursor.
+    /// Its physical scene proof is retained by the reactor until pageflip.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn overlay_refresh(
+        output_id: OutputId,
+        id: OutputTransactionId,
+        output_generation: u64,
+        created_at: MonotonicTimestampNs,
+        target: PresentationTarget,
+        primary_token: PageFlipToken,
+        plane_revision: PlaneStateRevision,
+        frame_id: u64,
+        attachments: Vec<OverlayPlaneAssignment>,
+        frame_batch: CompositorFrameBatchId,
+        content_type: DrmContentType,
+    ) -> Result<Self, OutputTransactionBuildError> {
+        if !target.is_binding() || target.estimated || attachments.is_empty() || frame_id == 0 {
+            return Err(OutputTransactionBuildError::InvalidOverlayDelta);
+        }
+        Self::build(output_id,id,output_generation,created_at,
+            FramePresentationReservation::Fixed(target),NativeOutputPacingMode::ReactiveDouble,
+            OutputTransactionContent::OverlayDelta { primary_token, plane_revision, refresh_frame_id: Some(frame_id) },
+            OutputPlanePlan::new(PrimaryPlaneAssignment::Unchanged, CursorPlaneAssignment::Unchanged, attachments)?,
+            OutputSynchronizationPlan::new(OutputAcquirePlan::None,OutputReleasePlan::Pageflip),
+            OutputProtocolObligations::composited(frame_batch))?
+            .with_presentation_state(OutputPresentationMode::Vsync,content_type)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1131,13 +1160,17 @@ impl OutputTransaction {
                     return Err(OutputTransactionBuildError::DirectPrimaryForCompositedContent);
                 }
             }
-            OutputTransactionContent::OverlayRetirement { .. } => {
-                if obligations.frame_batch_id.is_some() || obligations.direct_surface_id.is_some()
+            OutputTransactionContent::OverlayDelta { refresh_frame_id, .. } => {
+                let valid_planes = if refresh_frame_id.is_some() {
+                    obligations.frame_batch_id.is_some() && !planes.overlays.is_empty() && planes.detached_overlays.is_empty()
+                } else {
+                    obligations.frame_batch_id.is_none() && planes.overlays.is_empty() && !planes.detached_overlays.is_empty()
+                };
+                if !valid_planes || obligations.direct_surface_id.is_some()
                     || !matches!(planes.primary, PrimaryPlaneAssignment::Unchanged)
                     || !matches!(planes.cursor, CursorPlaneAssignment::Unchanged)
-                    || !planes.overlays.is_empty() || planes.detached_overlays.is_empty()
                 {
-                    return Err(OutputTransactionBuildError::InvalidOverlayRetirement);
+                    return Err(OutputTransactionBuildError::InvalidOverlayDelta);
                 }
             }
             OutputTransactionContent::PlaneDelta { changed, .. } => {
@@ -1390,7 +1423,7 @@ impl OutputTransaction {
             OutputTransactionContent::Composited { .. }
             | OutputTransactionContent::CompatibilityImmediate { .. }
             | OutputTransactionContent::PlaneDelta { .. }
-            | OutputTransactionContent::OverlayRetirement { .. } => None,
+            | OutputTransactionContent::OverlayDelta { .. } => None,
         }
     }
 
@@ -1403,7 +1436,7 @@ impl OutputTransaction {
             OutputTransactionContent::Direct { .. }
             | OutputTransactionContent::CompatibilityImmediate { .. }
             | OutputTransactionContent::PlaneDelta { .. }
-            | OutputTransactionContent::OverlayRetirement { .. } => None,
+            | OutputTransactionContent::OverlayDelta { .. } => None,
         }
     }
 
@@ -1450,7 +1483,7 @@ impl OutputTransaction {
             OutputTransactionContent::Direct { .. }
             | OutputTransactionContent::CompatibilityImmediate { .. }
             | OutputTransactionContent::PlaneDelta { .. }
-            | OutputTransactionContent::OverlayRetirement { .. } => None,
+            | OutputTransactionContent::OverlayDelta { .. } => None,
         }
     }
 }

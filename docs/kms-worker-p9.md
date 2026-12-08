@@ -187,3 +187,35 @@ updates and arbitrary cross-transaction reordering still require physical
 scene, feedback, and ownership proofs; equivalent-primary overlay retirement
 remains the supported independent overlay commit. No physical performance
 improvement is asserted by these software tests.
+
+### P4.9/P4.12: content-only overlay delta and shared pre-admission ordering
+
+The overlay-only transaction lane now carries retirement or replacement.
+A refresh is restricted to a single active output, fixed Vsync, a complete
+opaque surface at its unchanged full-surface placement, and an exact
+presented primary-token lease. The frozen scene must differ only in the
+new buffer and commit/content identities of the refreshed surfaces. A
+strict consecutive scene generation and all normal scanout/format proofs
+are required; effects, animations, capture, active timing obligations,
+software cursor, partial surface coverage and existing primary work defer
+to normal composition.
+
+The independent job owns the exact attachments and a compositor frame
+batch. TEST_ONLY validates the real plane-only request. Only a matching
+pageflip advances the physical scene and settles the callbacks/damage and
+presentation feedback. Rejection retains the previous scene/leases,
+restores the frame batch, and requests full composition. The renderer
+damage history is invalidated before admission, so any subsequent primary
+composition can rebuild the stale pixels. A replacement lease never
+inherits equivalence for visual-no-op retirement.
+
+Enable the experimental content refresh path with
+TYPHON_KMS_OVERLAY_REFRESH=1. Existing overlay promotion and
+TYPHON_KMS_READY_REORDER defaults remain unchanged. Cursor and equivalent
+overlay retirement now share the strict earlier-refresh/dispatch-window
+predicate when preceding an unadmitted READY primary. Retirement additionally
+requires a complete READY image and matching presentation state. The
+physical queue remains bounded to a single successor: this is guarded
+pre-admission reordering, not arbitrary permutation of multiple already
+admitted transactions. Hardware qualification and comparative benchmarks
+are still required.

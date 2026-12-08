@@ -387,7 +387,7 @@ impl WorkerTimingMetrics {
                 &self.direct_dispatch_budget_ns,
                 &self.direct_dispatch_tail_guard_ns,
             ),
-            KmsServiceClass::OverlayRetirement => (&self.overlay_dispatch_budget_ns, &self.overlay_dispatch_tail_guard_ns),
+            KmsServiceClass::OverlayDelta => (&self.overlay_dispatch_budget_ns, &self.overlay_dispatch_tail_guard_ns),
         };
         budget.store(budget_ns, Ordering::Relaxed);
         tail.store(tail_guard_ns, Ordering::Relaxed);
@@ -432,7 +432,7 @@ impl WorkerTimingMetrics {
             KmsServiceClass::DirectScanout => {
                 self.direct_dispatch_budget_ns.load(Ordering::Relaxed)
             }
-            KmsServiceClass::OverlayRetirement => self.overlay_dispatch_budget_ns.load(Ordering::Relaxed),
+            KmsServiceClass::OverlayDelta => self.overlay_dispatch_budget_ns.load(Ordering::Relaxed),
         }
     }
 

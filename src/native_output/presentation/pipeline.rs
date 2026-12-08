@@ -111,7 +111,7 @@ pub(crate) enum PipelineCommitKind {
         key: DirectScanoutCandidateKey,
         framebuffer_id: u32,
     },
-    OverlayRetirement {
+    OverlayDelta {
         transaction_id: OutputTransactionId,
     },
     PlaneDelta {
@@ -127,7 +127,7 @@ impl PipelineCommitKind {
             Self::CompositedPrimary { transaction_id, .. }
             | Self::DirectPrimary { transaction_id, .. }
             | Self::PlaneDelta { transaction_id, .. }
-            | Self::OverlayRetirement { transaction_id } => transaction_id,
+            | Self::OverlayDelta { transaction_id } => transaction_id,
         }
     }
 
@@ -138,7 +138,7 @@ impl PipelineCommitKind {
     pub(crate) const fn compositor_slot(self) -> Option<OutputSlotId> {
         match self {
             Self::CompositedPrimary { slot, .. } => Some(slot),
-            Self::DirectPrimary { .. } | Self::PlaneDelta { .. } | Self::OverlayRetirement { .. } => None,
+            Self::DirectPrimary { .. } | Self::PlaneDelta { .. } | Self::OverlayDelta { .. } => None,
         }
     }
 }

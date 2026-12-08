@@ -345,6 +345,17 @@ impl FrozenOverlayPlan {
     }
 }
 
+fn full_surface_overlay_geometry(candidate: &oblivion_one::compositor::OverlayPromotionCandidate)
+    -> Option<oblivion_one::native::kms::AtomicPlaneGeometry>
+{
+    if candidate.promoted != candidate.target { return None; }
+    let target = candidate.target;
+    oblivion_one::native::kms::AtomicPlaneGeometry::window_at(
+        u32::try_from(target.x()).ok()?, u32::try_from(target.y()).ok()?,
+        target.width(), target.height(),
+    ).ok()
+}
+
 fn overlay_region_in_bounds(
     geometry: oblivion_one::native::kms::AtomicPlaneGeometry,
     buffer_width: u32, buffer_height: u32, output_width: u32, output_height: u32,
@@ -624,9 +635,13 @@ impl AtomicEglGbmScanout {
         use crate::native_output::kms_worker::KmsOverlayUpdate;
         let mut plan = plan;
         if let Some(frozen) = plan.as_mut()
-            && let Some(required) = frozen.required.take()
+            && let Some(mut required) = frozen.required.take()
         {
             if frozen.matches(identity, output_epoch, frozen.render_generation, frozen.scene_generation) {
+                let full_planes: smallvec::SmallVec<[u32; 4]> = frozen.candidates.iter()
+                    .filter_map(|(candidate,plane)| (full_surface_overlay_geometry(&candidate.candidate)
+                        == Some(candidate.geometry)).then_some(*plane)).collect();
+                required.anchor_refresh_primary(primary_token,&full_planes);
                 let chosen: smallvec::SmallVec<[u32; 4]> = required.kms_updates()
                     .expect("prevalidated required attachments").iter().map(|update| update.plane_id().get()).collect();
                 let detaches = KmsOverlayUpdate::try_batch(self.direct.overlay_planes_to_detach_except(&chosen)
@@ -660,6 +675,7 @@ impl AtomicEglGbmScanout {
                 candidate.opaque_alias.then_some(frozen.scanout_fourcc),
             ) else { continue; };
             let Some(framebuffer_id) = FramebufferId::new(framebuffer.framebuffer.get()) else { continue; };
+            let full_surface = full_surface_overlay_geometry(&candidate) == Some(frozen.geometry);
             let lease = OverlayPlaneLease::new(
                 plane_id, candidate.surface_id, frozen.geometry, candidate.buffer, framebuffer,
                 std::sync::Arc::clone(&self.direct.live_lease_count), server.kms_buffer_owners(),
@@ -669,6 +685,7 @@ impl AtomicEglGbmScanout {
             let lease = if super::super::atomic_direct::multi_overlay_enabled() {
                 lease.with_equivalent_primary(primary_token)
             } else { lease };
+            let lease = if full_surface { lease.with_refresh_primary(primary_token) } else { lease };
             chosen.push(plane_id);
             attachments.push(KmsOverlayUpdate::Attach { framebuffer: framebuffer_id, geometry: frozen.geometry, lease });
         }
@@ -816,6 +833,66 @@ impl AtomicEglGbmScanout {
         if eligible_planes.is_empty() { return None; }
         let buffer_use = server.kms_buffer_owners().acquire(candidate.buffer_identity.id().get());
         Some(FrozenOverlayCandidate { candidate, geometry, scanout_fourcc, eligible_planes, _buffer_use: buffer_use })
+    }
+
+    pub(crate) fn has_refreshable_overlay(&self, primary_token: PageFlipToken) -> bool {
+        self.direct.overlay_ownership.presented_plane_ids().any(|id|
+            self.direct.overlay_ownership.presented_lease(id).is_some_and(|lease|
+                lease.refresh_matches(primary_token,lease.surface_id(),lease.geometry())))
+    }
+
+    /// Refresh exactly the same full opaque surface, on exactly its existing
+    /// plane. Reject any geometry/format/identity change that needs a primary.
+    pub(crate) fn prepare_overlay_refresh(
+        &mut self,
+        kms: &KmsBackendSelection,
+        server: &OwnCompositorServer,
+        primary_token: PageFlipToken,
+        previous: &crate::native_output::output::NativeSceneSnapshot,
+        next: &crate::native_output::output::NativeSceneSnapshot,
+        changed: &[u32],
+    ) -> Option<crate::native_output::kms_worker::KmsOverlayUpdate> {
+        use crate::native_output::kms_worker::KmsOverlayUpdate;
+        if self.direct.split_primary_inhibited || self.direct.overlay_promotion_switched_off()
+            || changed.is_empty() || changed.len() > 8 || self.has_staged_gpu_screencopy()
+        { return None; }
+        let atomic = kms.atomic()?;
+        let candidates = server.overlay_promotion_scene_candidates(8).ok()?;
+        let mut attachments = Vec::with_capacity(changed.len());
+        for &surface_id in changed {
+            let candidate = candidates.iter().find(|candidate| candidate.surface_id == surface_id)?;
+            let geometry = full_surface_overlay_geometry(candidate)?;
+            let old = previous.surfaces.iter().find(|surface| surface.surface_id == surface_id)?;
+            let new = next.surfaces.iter().find(|surface| surface.surface_id == surface_id)?;
+            let bounds = crate::native_output::output::NativeDamageRect {
+                x: candidate.target.x(), y: candidate.target.y(),
+                width: candidate.target.width(), height: candidate.target.height(),
+            };
+            if old.bounds != Some(bounds) || new.bounds != Some(bounds)
+                || new.dmabuf_buffer_id != Some(candidate.buffer_identity.id().get())
+                || new.commit_sequence != candidate.commit_sequence.get()
+                || !server.surface_buffer_allocated_for_scanout(surface_id,candidate.buffer_identity.id().get())
+            { return None; }
+            let plane_id = self.direct.overlay_ownership.presented_plane_ids().find(|id|
+                self.direct.overlay_ownership.presented_lease(*id).is_some_and(|lease|
+                    lease.refresh_matches(primary_token,surface_id,geometry)
+                        && old.dmabuf_buffer_id == Some(lease.buffer_id())))?;
+            let scanout_fourcc = if candidate.opaque_alias {
+                oblivion_one::render_backend::buffer::DrmFormat::XRGB8888_FOURCC
+            } else { candidate.buffer.format().as_fourcc() };
+            let modifier = candidate.buffer.planes().first()?.descriptor().modifier.0;
+            if !atomic.discovery().pipeline.overlay_planes.iter().any(|plane|
+                plane.plane_id.get()==plane_id && plane.supports(scanout_fourcc,modifier))
+            { return None; }
+            let (fb,_) = self.direct.framebuffer_cache.get_or_import_as(&candidate.buffer_identity,
+                &candidate.buffer,candidate.opaque_alias.then_some(scanout_fourcc)).ok()?;
+            let framebuffer = FramebufferId::new(fb.framebuffer.get())?;
+            let lease = OverlayPlaneLease::new(plane_id,surface_id,geometry,candidate.buffer.clone(),fb,
+                std::sync::Arc::clone(&self.direct.live_lease_count),server.kms_buffer_owners())
+                .with_refresh_primary(primary_token);
+            attachments.push(KmsOverlayUpdate::Attach { framebuffer,geometry,lease });
+        }
+        KmsOverlayUpdate::try_batch(attachments).ok()
     }
 
     /// Optional A/B switch retirement may use a plane-only commit even

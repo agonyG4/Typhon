@@ -335,6 +335,26 @@ impl KmsOverlayUpdate {
 
     /// A new overlay attachment or combined overlay configuration must be
     /// qualified on the worker against the exact primary and cursor.
+    fn refresh_anchors_match(&self, primary_token: PageFlipToken) -> bool {
+        match self {
+            Self::Attach { lease, geometry, .. } =>
+                lease.refresh_matches(primary_token, lease.surface_id(), *geometry),
+            Self::Batch(updates) => !updates.is_empty() && updates.iter().all(|update|
+                update.refresh_anchors_match(primary_token)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn anchor_refresh_primary(&mut self, token: PageFlipToken, full_planes: &[u32]) {
+        match self {
+            Self::Attach { lease, .. } if full_planes.contains(&lease.plane_id()) => lease.set_refresh_primary(token),
+            Self::Batch(updates) => {
+                for update in updates { update.anchor_refresh_primary(token, full_planes); }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) const fn requires_combined_test(&self) -> bool {
         matches!(self, Self::Batch(_) | Self::Attach { .. })
     }
@@ -509,7 +529,7 @@ impl KmsCommitJob {
     pub(crate) fn primary_frame_id(&self) -> Option<u64> {
         match self.kind {
             AtomicCommitKind::CompositedPrimary { frame_id, .. } => Some(frame_id),
-            AtomicCommitKind::DirectPrimary { .. } | AtomicCommitKind::PlaneDelta { .. } | AtomicCommitKind::OverlayRetirement { .. } => None,
+            AtomicCommitKind::DirectPrimary { .. } | AtomicCommitKind::PlaneDelta { .. } | AtomicCommitKind::OverlayDelta { .. } => None,
         }
     }
 
@@ -556,7 +576,7 @@ impl KmsCommitJob {
         {
             return Err(KmsCommitPayloadError::MissingRequiredOverlayCoverage);
         }
-        if matches!(self.kind, AtomicCommitKind::OverlayRetirement { .. }) {
+        if matches!(self.kind, AtomicCommitKind::OverlayDelta { .. }) {
             self.validate_overlay_retirement()?;
         } else if !self.overlay.is_unchanged()
             && (matches!(self.primary, KmsPrimaryUpdate::Unchanged)
@@ -621,7 +641,7 @@ impl KmsCommitJob {
                 }
                 self.validate_reservation_owner(owner.reservation())?;
             }
-            let expected_legacy_owner = if matches!(self.kind, AtomicCommitKind::OverlayRetirement { .. }) {
+            let expected_legacy_owner = if matches!(self.kind, AtomicCommitKind::OverlayDelta { .. }) {
                 self.owners.overlay_transaction_id()
             } else if matches!(self.kind, AtomicCommitKind::PlaneDelta { .. }) {
                 self.owners.cursor_transaction_id()
@@ -640,7 +660,7 @@ impl KmsCommitJob {
         use crate::native_output::presentation::pipeline::PresentedPrimaryState;
         let invalid = KmsCommitPayloadError::OverlayResourceMismatch;
         let owner = self.owners.overlay().ok_or(invalid)?;
-        let OutputTransactionContent::OverlayRetirement { primary_token, plane_revision } = owner.content() else { return Err(invalid); };
+        let OutputTransactionContent::OverlayDelta { primary_token, plane_revision, refresh_frame_id } = owner.content() else { return Err(invalid); };
         let KmsValidationBase::Presented { snapshot, .. } = self.validation_base else { return Err(invalid); };
         if !matches!(snapshot.primary, Some(PresentedPrimaryState::Composed { token, .. }) if token == primary_token)
             || snapshot.revision != plane_revision
@@ -651,6 +671,7 @@ impl KmsCommitJob {
             || self.cursor_pin.is_some() || self.direct_primary_lease.is_some()
             || !matches!(self.primary_cursor_presentation, KmsPrimaryCursorPresentation::Preserve)
             || owner.obligations().presentation_feedback_batch_id().is_some()
+            || owner.obligations().frame_batch_id().is_some() != refresh_frame_id.is_some()
             || self.owners.primary().is_some() || self.owners.cursor().is_some()
             || self.presentation_mode() != OutputPresentationMode::Vsync
             || self.test_policy.effective() != KmsTestOnlyPolicy::Required
@@ -658,10 +679,20 @@ impl KmsCommitJob {
                 && self.fixed_submit_window().is_some_and(|window| window.target_presentation_ns() == target.presentation_time.get()))
         { return Err(invalid); }
         let updates = self.overlay.kms_updates().map_err(|_| invalid)?;
-        let detached = owner.planes().detached_overlays();
-        if updates.is_empty() || updates.len() != detached.len()
-            || updates.iter().any(|update| !matches!(update, AtomicOverlayUpdate::Detach { plane_id } if detached.contains(&plane_id.get())))
-        { return Err(invalid); }
+        if refresh_frame_id.is_some() {
+            let planned = owner.planes().overlays();
+            if !self.overlay.refresh_anchors_match(primary_token)
+                || updates.is_empty() || updates.len() != planned.len()
+                || updates.iter().any(|update| !matches!(update, AtomicOverlayUpdate::Attach { plane_id, framebuffer, geometry }
+                    if planned.iter().any(|plan| plan.plane_id == plane_id.get()
+                        && plan.framebuffer_id == framebuffer.get() && plan.geometry == *geometry)))
+            { return Err(invalid); }
+        } else {
+            let detached = owner.planes().detached_overlays();
+            if updates.is_empty() || updates.len() != detached.len()
+                || updates.iter().any(|update| !matches!(update, AtomicOverlayUpdate::Detach { plane_id } if detached.contains(&plane_id.get())))
+            { return Err(invalid); }
+        }
         Ok(())
     }
 
@@ -770,8 +801,8 @@ impl KmsCommitJob {
                 OutputTransactionContent::PlaneDelta { .. },
                 KmsPrimaryUpdate::Unchanged,
             ) => {}
-            (AtomicCommitKind::OverlayRetirement { .. },
-                OutputTransactionContent::OverlayRetirement { .. }, KmsPrimaryUpdate::Unchanged)
+            (AtomicCommitKind::OverlayDelta { .. },
+                OutputTransactionContent::OverlayDelta { .. }, KmsPrimaryUpdate::Unchanged)
                 if self.owners.overlay().is_some_and(|owner| owner.as_ref() == transaction) => {}
 
             (
@@ -916,7 +947,7 @@ fn kind_transaction_id(kind: AtomicCommitKind) -> OutputTransactionId {
         AtomicCommitKind::CompositedPrimary { transaction_id, .. }
         | AtomicCommitKind::DirectPrimary { transaction_id, .. }
         | AtomicCommitKind::PlaneDelta { transaction_id, .. }
-        | AtomicCommitKind::OverlayRetirement { transaction_id } => transaction_id,
+        | AtomicCommitKind::OverlayDelta { transaction_id } => transaction_id,
     }
 }
 

@@ -48,6 +48,7 @@ pub(crate) struct NativeSceneHistory {
     ready: Option<NativeFrameSceneSnapshot>,
     submitted: VecDeque<(u64, NativeFrameSceneSnapshot)>,
     latest_submitted_frame_id: Option<u64>,
+    pending_overlay_scene: Option<(u64, NativeFrameSceneSnapshot)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +88,7 @@ impl NativeSceneHistory {
             ready: None,
             submitted: VecDeque::new(),
             latest_submitted_frame_id: None,
+            pending_overlay_scene: None,
         }
     }
 
@@ -281,6 +283,74 @@ impl NativeSceneHistory {
         Ok(())
     }
 
+    /// Qualify content-only changes by comparing the entire frozen scene,
+    /// not just a generation or dirty rectangle. Every changed surface
+    /// must be wholly contained by one of the caller's opaque scanout planes.
+    pub(crate) fn overlay_refresh_changes(&self, next: &NativeFrameSceneSnapshot) -> Option<Vec<u32>> {
+        let previous = self.presented.as_ref()?;
+        if self.pending_overlay_scene.is_some() || self.ready.is_some() || !self.submitted.is_empty()
+            || previous.output_id != next.output_id || previous.frame_id != next.frame_id
+            || previous.render_generation.checked_add(1) != Some(next.render_generation)
+            || previous.presentation.transforms != next.presentation.transforms
+            || previous.presentation.opacities != next.presentation.opacities
+            || previous.presentation.clips != next.presentation.clips
+            || previous.presentation.presented_windows != next.presentation.presented_windows
+            || !previous.lifecycle.samples.is_empty() || !next.lifecycle.samples.is_empty() || !next.window_exit_evidence.is_empty()
+            || previous.cursor_damage != next.cursor_damage
+            || next.scene.natural_scale_presentation || !next.scene.presentation_effect_influences.is_empty()
+            || !next.scene.external_overlay_surface_ids.is_empty()
+            || previous.scene.surfaces.len() != next.scene.surfaces.len()
+        { return None; }
+        let mut normalized = next.scene.clone();
+        let mut changed = Vec::new();
+        for (old,new) in previous.scene.surfaces.iter().zip(normalized.surfaces.iter_mut()) {
+            if old.surface_id != new.surface_id { return None; }
+            if old.dmabuf_buffer_id != new.dmabuf_buffer_id
+                || old.content_generation != new.content_generation || old.commit_sequence != new.commit_sequence
+            {
+                if !old.opaque_geometry_valid || !new.opaque_geometry_valid
+                    || old.dmabuf_buffer_id.is_none() || new.dmabuf_buffer_id.is_none()
+                    || old.dmabuf_buffer_id == new.dmabuf_buffer_id
+                    || old.commit_sequence >= new.commit_sequence
+                { return None; }
+                changed.push(new.surface_id);
+                new.dmabuf_buffer_id = old.dmabuf_buffer_id;
+                new.content_generation = old.content_generation;
+                new.commit_sequence = old.commit_sequence;
+            }
+            // Damage metadata can expire after an earlier pageflip. It is
+            // not a change to the physical pixels or stacking.
+            new.damage = old.damage.clone();
+        }
+        if changed.is_empty() || normalized != previous.scene { return None; }
+        Some(changed)
+    }
+
+    pub(crate) fn queue_overlay_scene(&mut self, token: u64, next: NativeFrameSceneSnapshot) -> bool {
+        if token == 0 || self.overlay_refresh_changes(&next).is_none() { return false; }
+        self.pending_overlay_scene = Some((token,next));
+        true
+    }
+
+    pub(crate) fn promote_overlay_scene(&mut self, token: u64) -> bool {
+        if !self.pending_overlay_scene.as_ref().is_some_and(|(expected,_)| *expected == token) {
+            return false;
+        }
+        let (_,scene) = self.pending_overlay_scene.take().expect("exact pending overlay scene");
+        self.presented = Some(scene);
+        true
+    }
+
+    pub(crate) fn overlay_scene_pending(&self) -> bool {
+        self.pending_overlay_scene.is_some()
+    }
+
+    pub(crate) fn discard_overlay_scene(&mut self, token: u64) {
+        if self.pending_overlay_scene.as_ref().is_some_and(|(expected,_)| *expected == token) {
+            self.pending_overlay_scene = None;
+        }
+    }
+
     pub(crate) fn presented_snapshot(&self) -> Option<&NativeFrameSceneSnapshot> {
         self.presented.as_ref()
     }
@@ -327,6 +397,7 @@ impl NativeSceneHistory {
         self.ready = None;
         self.submitted.clear();
         self.latest_submitted_frame_id = None;
+        self.pending_overlay_scene = None;
     }
 
     pub(crate) fn replace_ready(&mut self, snapshot: NativeFrameSceneSnapshot) -> bool {
@@ -570,6 +641,7 @@ impl NativeSceneHistory {
     }
 
     pub(crate) fn discard_unpresented(&mut self) {
+        self.pending_overlay_scene = None;
         self.ready = None;
         self.submitted.clear();
     }
@@ -677,6 +749,56 @@ mod tests {
             canonical_scene_evidence: None,
             window_exit_evidence: Vec::new(),
         }
+    }
+
+    #[test]
+    fn overlay_refresh_requires_exact_scene_except_new_buffer_and_commit() {
+        use crate::native_output::output::{NativeSceneSurfaceSnapshot, NativeSurfaceDamageEvidence};
+        let surface = |id, x| NativeSceneSurfaceSnapshot {
+            surface_id:id, scene_node_id:SceneNodeId::from_raw(u64::from(id)).unwrap(),
+            visual_root_surface_id:id,presentation_owner_root_surface_id:id,
+            bounds:Some(NativeDamageRect{x,y:0,width:20,height:20}),
+            opaque_geometry_valid:true,dmabuf_buffer_id:Some(u64::from(id)),
+            damage:NativeSurfaceDamageEvidence::AuthoritativeEmpty,
+            content_generation:1,commit_sequence:1,
+        };
+        let mut base = snapshot(10);
+        base.scene.surfaces = vec![surface(1,0),surface(2,25)];
+        let mut next = base.clone();
+        next.render_generation += 1;
+        next.scene.surfaces[0].dmabuf_buffer_id = Some(70);
+        next.scene.surfaces[0].commit_sequence += 1;
+        next.scene.surfaces[0].content_generation += 1;
+        let mut history = NativeSceneHistory::new(base.clone());
+        assert_eq!(history.overlay_refresh_changes(&next),Some(vec![1]));
+        let mut moved = next.clone();
+        moved.scene.surfaces[0].bounds.as_mut().unwrap().x += 1;
+        assert!(history.overlay_refresh_changes(&moved).is_none());
+        let mut reordered = next.clone();
+        reordered.scene.surfaces.swap(0,1);
+        assert!(history.overlay_refresh_changes(&reordered).is_none());
+        let mut same_buffer = next.clone();
+        same_buffer.scene.surfaces[0].dmabuf_buffer_id = Some(1);
+        assert!(history.overlay_refresh_changes(&same_buffer).is_none());
+        let mut gap = next.clone();
+        gap.render_generation += 1;
+        assert!(history.overlay_refresh_changes(&gap).is_none());
+        assert!(history.queue_overlay_scene(42,next.clone()));
+        assert_eq!(history.presented_snapshot(),Some(&base));
+        assert!(!history.promote_overlay_scene(43));
+        assert_eq!(history.presented_snapshot(),Some(&base));
+        history.discard_overlay_scene(43);
+        assert!(history.promote_overlay_scene(42));
+        assert_eq!(history.presented_snapshot(),Some(&next));
+        assert!(!history.promote_overlay_scene(42));
+        let mut retry = next.clone();
+        retry.render_generation += 1;
+        retry.scene.surfaces[0].dmabuf_buffer_id = Some(71);
+        retry.scene.surfaces[0].commit_sequence += 1;
+        assert!(history.queue_overlay_scene(44,retry));
+        history.discard_overlay_scene(44);
+        assert!(!history.promote_overlay_scene(44));
+        assert_eq!(history.presented_snapshot(),Some(&next));
     }
 
     fn output_damage_covers(damage: &OutputDamage, expected: NativeDamageRect) -> bool {

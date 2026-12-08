@@ -111,9 +111,9 @@ impl KmsBundleOwners {
         cursor_revision: Option<CursorRevision>,
         capability_key: Option<CursorCapabilityKey>,
     ) -> Result<Self, KmsBundleOwnerError> {
-        if matches!(kind, AtomicCommitKind::OverlayRetirement { .. }) {
+        if matches!(kind, AtomicCommitKind::OverlayDelta { .. }) {
             if cursor_revision.is_some() || capability_key.is_some()
-                || !matches!(transaction.content(), crate::native_output::OutputTransactionContent::OverlayRetirement { .. })
+                || !matches!(transaction.content(), crate::native_output::OutputTransactionContent::OverlayDelta { .. })
                 || !matches!(transaction.planes().cursor(), CursorPlaneAssignment::Unchanged)
             {
                 return Err(KmsBundleOwnerError::CursorRevisionMismatch);

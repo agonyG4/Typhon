@@ -132,7 +132,7 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                     cursor_epoch,
                     ..
                 } => Some(cursor_epoch),
-                crate::native_output::runtime::AtomicCommitKind::OverlayRetirement { .. } => None,
+                crate::native_output::runtime::AtomicCommitKind::OverlayDelta { .. } => None,
                 crate::native_output::runtime::AtomicCommitKind::CompositedPrimary { .. }
                 | crate::native_output::runtime::AtomicCommitKind::DirectPrimary { .. } => job
                     .owners

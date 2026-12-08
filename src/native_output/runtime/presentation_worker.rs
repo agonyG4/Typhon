@@ -875,7 +875,7 @@ pub(super) fn promote_immediate_and_publish(
     true
 }
 
-fn publish_promoted_frame(scene_history: &NativeSceneHistory, server: &mut OwnCompositorServer) {
+pub(super) fn publish_promoted_frame(scene_history: &NativeSceneHistory, server: &mut OwnCompositorServer) {
     let Some(snapshot) = scene_history.presented_snapshot() else {
         return;
     };

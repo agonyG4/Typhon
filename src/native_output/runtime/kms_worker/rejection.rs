@@ -44,6 +44,7 @@ pub(in crate::native_output::runtime) fn drop_queued_worker_job_with_reason_part
     kms_commit_worker: Option<&crate::native_output::kms_worker::KmsCommitWorkerHandle>,
     emergency_worker_jobs: &mut Vec<KmsCommitJob>,
 ) -> NativeResult<DroppedQueuedWorkerJobTelemetry> {
+    scene_history.discard_overlay_scene(job.token.get());
     let sidecar_transaction_id = job
         .owners
         .cursor()
@@ -420,8 +421,8 @@ impl NativeRuntime {
         &mut self,
         mut job: KmsCommitJob,
     ) -> NativeResult<()> {
-        if matches!(job.kind, AtomicCommitKind::OverlayRetirement { .. }) {
-            return self.reject_overlay_retirement(job);
+        if matches!(job.kind, AtomicCommitKind::OverlayDelta { .. }) {
+            return self.reject_overlay_delta(job);
         }
         let sidecar_transaction_id = job
             .owners
@@ -730,13 +731,23 @@ impl NativeRuntime {
         Ok(())
     }
 
-    fn reject_overlay_retirement(&mut self, job: KmsCommitJob) -> NativeResult<()> {
+    fn reject_overlay_delta(&mut self, job: KmsCommitJob) -> NativeResult<()> {
         if self.head.atomic_commit_arbiter.reject_worker_queued(job.token).is_none() {
-            return Err(io::Error::other("overlay retirement lost its queued owner").into());
+            return Err(io::Error::other("overlay delta lost its queued owner").into());
+        }
+        self.head.scene_history.discard_overlay_scene(job.token.get());
+        if let Some(scene) = self.head.scene_history.presented_snapshot() {
+            self.head.last_rendered_scene_generation = scene.render_generation;
         }
         settle_failed_output_transaction(&mut self.head.output_transactions,
             job.transaction_id, OutputTransactionFailureStage::KmsSubmit,
-            MonotonicTimestampNs::new(monotonic_now_ns()?), |_| Ok(()))?;
+            MonotonicTimestampNs::new(monotonic_now_ns()?), |obligations| {
+                if let Some(batch) = obligations.frame_batch_id() {
+                    self.server.restore_frame_batch_after_render_failure(batch);
+                }
+                restore_presentation_feedback_obligation(&mut self.server,obligations);
+                Ok(())
+            })?;
         // Keep the currently presented overlay leases. A normal primary
         // composition can remove them; do not spin a maintenance retry.
         self.queued_redraw_requested = true;
@@ -749,8 +760,8 @@ impl NativeRuntime {
         error: AtomicKmsError,
         rejection_kind: WorkerRejectionKind,
     ) -> NativeResult<()> {
-        if matches!(job.kind, AtomicCommitKind::OverlayRetirement { .. }) {
-            return self.reject_overlay_retirement(job);
+        if matches!(job.kind, AtomicCommitKind::OverlayDelta { .. }) {
+            return self.reject_overlay_delta(job);
         }
         if !job.primary_coverage.is_complete() {
             // No real commit accepted: return the exact render fence and
@@ -797,7 +808,7 @@ impl NativeRuntime {
                 AtomicCommitKind::PlaneDelta { cursor_epoch, .. } => Some(cursor_epoch),
                 AtomicCommitKind::CompositedPrimary { .. }
                 | AtomicCommitKind::DirectPrimary { .. }
-                | AtomicCommitKind::OverlayRetirement { .. } => None,
+                | AtomicCommitKind::OverlayDelta { .. } => None,
             });
         let cursor_capability_key = job.owners.cursor().and_then(|owner| owner.capability_key);
         if let Some(cursor_epoch) = cursor_epoch {
@@ -1024,6 +1035,7 @@ impl NativeRuntime {
         drop_reason: OutputTransactionDropReason,
     ) -> NativeResult<()> {
         self.head.scene_history.discard_submission(job.token.get());
+        self.head.scene_history.discard_overlay_scene(job.token.get());
         let sidecar_transaction_id = job
             .owners
             .cursor()

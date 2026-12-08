@@ -745,6 +745,18 @@ pub(super) fn drain_worker_eventfd(
     Ok(worker.drain_notified_events()?)
 }
 
+pub(super) fn independent_plane_can_precede_ready(
+    earlier: PresentationTarget,
+    window: KmsSubmitWindow,
+    later: PresentationTarget,
+    now_ns: u64,
+) -> bool {
+    crate::native_output::kms_worker::fixed_refresh_precedes(earlier,later)
+        && window.target_presentation_ns() == earlier.presentation_time.get()
+        && window.commit_complete_deadline_ns() > now_ns
+        && now_ns <= window.worker_wake_at_ns()
+}
+
 impl NativeRuntime {
     pub(super) fn retain_uncertain_worker_job(
         &mut self,
@@ -1003,8 +1015,161 @@ impl NativeRuntime {
         Ok(())
     }
 
-    /// Low-priority, independent overlay retirement. It never competes with
-    /// a pending primary or cursor, and never claims new visible content.
+    /// A conservative content-only overlay fast path. The old primary stays
+    /// on screen; every changed surface must be covered by its full opaque
+    /// plane, and the whole frozen physical scene must otherwise be unchanged.
+    pub(super) fn service_overlay_refresh(&mut self) -> NativeResult<bool> {
+        use crate::native_output::presentation::{pipeline::PresentedPrimaryState,transaction::OverlayPlaneAssignment};
+        use crate::native_output::kms_worker::KmsServiceClass;
+        use oblivion_one::compositor::RenderGenerationCause;
+        use oblivion_one::native::kms::AtomicOverlayUpdate;
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var_os("TYPHON_KMS_OVERLAY_REFRESH").as_deref() == Some(std::ffi::OsStr::new("1")))
+            || !self.shutdown.is_running() || !self.session.permits_output()
+            || self.parked_head_count() != 0
+            || self.head.kms_commit_worker_transport != crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker
+            || self.head.confirmed_kms_presentation.mode != OutputPresentationMode::Vsync
+            || self.head.confirmed_kms_presentation.output_generation != self.head.output_epoch.get()
+            || self.head.pending_output_configuration.is_some()
+            || self.head.atomic_commit_arbiter.atomic_commit_pending()
+            || self.queued_redraw_requested || self.server.has_pending_frame_prepare_work()
+            || self.server.has_pending_screen_capture() || self.server.has_pending_gpu_screencopy()
+            || self.server.has_active_commit_timing_ownership()
+            || self.server.has_prepared_frame_batch() || self.server.has_submitted_frame_batch()
+            || self.head.wallpaper_next_tick_ns.is_some()
+            || self.head.cursor_output_arbitration.pending()
+            || self.head.scanout.render_worker_busy() || self.head.scanout.output_render_in_progress()
+            || self.head.scanout.ready_frame_queued() || self.head.frame_scheduler.visual_work_queued()
+            || self.head.frame_scheduler.protocol_work_queued() || self.head.frame_scheduler.worker_submission_queued()
+            || self.head.frame_pacing.active.is_some() || self.head.frame_pacing.worker_reservation_present()
+            || self.head.scheduled_presentation_target.is_some() || self.head.render_latch_target.is_some()
+            || !matches!(self.server.render_generation_cause(),RenderGenerationCause::SurfaceCommit | RenderGenerationCause::SurfaceDamage)
+        { return Ok(false); }
+        let Some(worker) = self.head.kms_commit_worker.as_ref() else { return Ok(false); };
+        let snapshot = self.head.presented_planes;
+        if snapshot.cursor.delivery == crate::native_output::presentation::plane::PresentedCursorDelivery::Software { return Ok(false); }
+        let Some(PresentedPrimaryState::Composed { token: primary_token,pageflip,.. }) = snapshot.primary else { return Ok(false); };
+        let generation = self.head.output_epoch.get();
+        let output_id = self.head.output_id;
+        let crtc_id = self.head.target.crtc_id;
+        if pageflip.output_id != output_id || pageflip.output_epoch != self.head.output_epoch || pageflip.crtc_id != crtc_id {
+            return Ok(false);
+        }
+        let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *self.head.scanout else { return Ok(false); };
+        if !explicit.has_refreshable_overlay(primary_token) || !worker.independent_admission_idle() { return Ok(false); }
+        let Some(previous) = self.head.scene_history.presented_snapshot() else { return Ok(false); };
+        if previous.render_generation != self.head.last_rendered_scene_generation
+            || previous.render_generation.checked_add(1) != Some(self.server.scene_render_generation())
+        { return Ok(false); }
+        let resolved = ResolvedNativeFrameScene::from_server(&self.server);
+        if !resolved.effects.is_empty() || !resolved.lifecycle.samples.is_empty()
+            || resolved.window_preview.is_some() || resolved.special_workspace_dim.is_active()
+            || resolved.wallpaper_echo.is_some() || resolved.workspace_presentation_sample.is_some()
+            || resolved.special_workspace_presentation.is_some()
+        { return Ok(false); }
+        let next = NativeFrameSceneSnapshot::from_resolved_frame_scene(output_id,previous.frame_id,&resolved,previous.cursor_damage);
+        let Some(changed) = self.head.scene_history.overlay_refresh_changes(&next) else { return Ok(false); };
+        let samples: Vec<_> = resolved.surfaces.iter().filter_map(|surface|
+            self.server.presentation_commit_key_for_renderable_surface(surface)).collect();
+        drop(resolved);
+        let Some(overlay) = explicit.prepare_overlay_refresh(&self.head.kms_backend,&self.server,primary_token,
+            &previous.scene,&next.scene,&changed) else { return Ok(false); };
+        let now = MonotonicTimestampNs::new(monotonic_now_ns()?);
+        let budget = worker.dispatch_budget_ns(KmsServiceClass::OverlayDelta,generation).max(1_000_000);
+        let mut planner = self.head.presentation_deadline;
+        let Some(target) = planner.plan_normal(now,Duration::from_nanos(budget.saturating_mul(2)
+            .saturating_add(self.head.presentation_timing.apply_guard_ns()))) else { return Ok(false); };
+        if target.estimated || !target.is_binding() { return Ok(false); }
+        let Ok(window) = self.head.presentation_timing.submit_window(target.presentation_time.get(),
+            target.submit_not_before().get().max(now.get()),budget) else { return Ok(false); };
+        if now.get() > window.worker_wake_at_ns() { return Ok(false); }
+        let Ok(permit) = worker.try_reserve_admission_slot() else { return Ok(false); };
+        // Do not leave a stale primary buffer-age history usable after
+        // accepting a content-changing overlay-only transaction.
+        explicit.queue_presented_damage_history_invalidation()?;
+        let transaction_id = self.head.output_transactions.allocate_id().map_err(io::Error::other)?;
+        let token = PageFlipToken::new(allocate_native_page_flip_token()).expect("nonzero overlay refresh token");
+        let kind = AtomicCommitKind::OverlayDelta { transaction_id };
+        let assignments = overlay.kms_updates().map_err(io::Error::other)?.into_iter().map(|update| match update {
+            AtomicOverlayUpdate::Attach { plane_id,framebuffer,geometry } => Ok(OverlayPlaneAssignment {
+                plane_id:plane_id.get(),framebuffer_id:framebuffer.get(),geometry,
+            }),
+            _ => Err(io::Error::other("overlay refresh cannot detach a plane")),
+        }).collect::<io::Result<Vec<_>>>()?;
+        let frame_id = next.frame_id;
+        let next_generation = next.render_generation;
+        let batch = self.server.take_frame_batch_for_render_with_presentation_samples(frame_id,samples);
+        if !self.server.commit_timing_submission_is_safe_for_batch(batch,target.presentation_time,target.clock_generation) {
+            self.server.restore_frame_batch_after_render_failure(batch);
+            return Ok(false);
+        }
+        let damage = self.server.capture_surface_damage_presentation_for_surface_ids(changed.iter().copied());
+        self.server.set_frame_batch_surface_damage(batch,damage);
+        let descriptor = match OutputTransaction::overlay_refresh(output_id,transaction_id,generation,now,target,
+            primary_token,snapshot.revision,frame_id,assignments,batch,self.head.confirmed_kms_presentation.content_type) {
+            Ok(descriptor) => descriptor,
+            Err(error) => {
+                self.server.restore_frame_batch_after_render_failure(batch);
+                return Err(io::Error::other(error).into());
+            }
+        };
+        let owners = match KmsBundleOwners::for_transaction(kind,Arc::new(descriptor.clone()),None,None) {
+            Ok(owners) => owners,
+            Err(error) => {
+                self.server.restore_frame_batch_after_render_failure(batch);
+                return Err(io::Error::other(format!("overlay refresh owner: {error:?}")).into());
+            }
+        };
+        let job = KmsCommitJob {
+            primary_coverage: Default::default(),
+            bundle_id: crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(token),
+            owners,output_id,transaction_id,token,output_epoch:self.head.output_epoch,crtc_id,kind,
+            reservation:FramePresentationReservation::Fixed(target),presentation_timing:KmsPresentationTiming::Fixed(window),
+            validation_base:KmsValidationBase::Presented { snapshot,output_id,output_generation:generation,crtc_id },
+            queued_at:now,primary:KmsPrimaryUpdate::Unchanged,cursor:KmsCursorUpdate::Unchanged,
+            cursor_delivery:snapshot.cursor.delivery,primary_cursor_presentation:KmsPrimaryCursorPresentation::Preserve,
+            cursor_pin:None,direct_primary_lease:None,overlay,test_only_duration_ns:None,pacing_ticket:None,
+            test_policy:KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Required),ready_submit:false,
+        };
+        if let Err(error) = job.validate_against(&descriptor) {
+            self.server.restore_frame_batch_after_render_failure(batch);
+            return Err(io::Error::other(format!("overlay refresh payload: {error:?}")).into());
+        }
+        if let Err(error) = self.head.output_transactions.insert(descriptor) {
+            self.server.restore_frame_batch_after_render_failure(batch);
+            return Err(io::Error::other(error).into());
+        }
+        let queued = self.head.scene_history.queue_overlay_scene(token.get(),next)
+            && self.head.output_transactions.mark_queued(transaction_id,generation,now).is_ok()
+            && self.head.atomic_commit_arbiter.reserve_worker_queued(token,generation,crtc_id,kind,now.get()).is_ok();
+        if !queued || permit.enqueue(job).is_err() {
+            self.head.atomic_commit_arbiter.reject_worker_queued(token);
+            self.head.scene_history.discard_overlay_scene(token.get());
+            settle_failed_output_transaction(&mut self.head.output_transactions,transaction_id,
+                OutputTransactionFailureStage::BackendOwnershipTransfer,now,|obligations| {
+                    if let Some(batch) = obligations.frame_batch_id() {
+                        self.server.restore_frame_batch_after_render_failure(batch);
+                    }
+                    Ok(())
+                })?;
+            self.queued_redraw_requested = true;
+            return Ok(false);
+        }
+        // Any next composed render must repair the stale primary content.
+        // Its renderer and physical-scene histories are deliberately distinct.
+        self.head.last_rendered_scene_generation = next_generation;
+        self.perf.log("native.kms_commit_worker",||vec![
+            NativePerfField::str("event","overlay_refresh_queued"),
+            NativePerfField::u64("token",token.get()),
+            NativePerfField::u64("scene_generation",next_generation),
+        ]);
+        Ok(true)
+    }
+
+    /// Low-priority, independent overlay retirement. A complete, unadmitted
+    /// READY primary can remain owned while an earlier physical opportunity
+    /// retires equivalent overlays. Neither the primary pixels nor its
+    /// client obligations are changed by this maintenance operation.
     pub(super) fn service_idle_overlay_retirement(&mut self) -> NativeResult<bool> {
         use crate::native_output::kms_worker::{KmsOverlayUpdate, KmsServiceClass};
         use crate::native_output::presentation::pipeline::PresentedPrimaryState;
@@ -1019,13 +1184,31 @@ impl NativeRuntime {
             || self.head.cursor_output_arbitration.pending()
             || self.head.scanout.render_worker_busy()
             || self.head.scanout.output_render_in_progress()
-            || self.head.scanout.ready_frame_queued()
             || self.head.frame_scheduler.visual_work_queued()
             || self.head.frame_scheduler.protocol_work_queued()
             || self.head.frame_scheduler.worker_submission_queued()
-            || self.head.scheduled_presentation_target.is_some()
             || self.head.render_latch_target.is_some()
         { return Ok(false); }
+        let ready_target = if self.head.scanout.ready_frame_queued() {
+            if !super::cycle::ready_primary_reordering_enabled()
+                || self.head.frame_pacing.ready_predictive_attempt_id().is_some()
+                || self.head.frame_pacing.ready_worker_submission_reserved()
+            { return Ok(false); }
+            let Some(swap) = self.head.scanout.explicit_output_swapchain() else { return Ok(false); };
+            let Some(ready) = swap.ready_identity() else { return Ok(false); };
+            let Some(target) = ready.reservation.fixed_target() else { return Ok(false); };
+            if !target.is_binding()
+                || !swap.ready_primary_coverage().is_some_and(|coverage| coverage.is_complete())
+                || !self.head.output_transactions.transaction(ready.transaction_id).is_some_and(|record|
+                    record.descriptor().presentation_state_key() == self.head.confirmed_kms_presentation.presentation_state_key())
+                || self.head.scheduled_presentation_target.is_some_and(|scheduled|
+                    scheduled.is_binding() && scheduled.physical_claim() != target.physical_claim())
+            { return Ok(false); }
+            Some(target)
+        } else {
+            if self.head.scheduled_presentation_target.is_some() { return Ok(false); }
+            None
+        };
         let Some(worker) = self.head.kms_commit_worker.as_ref() else { return Ok(false); };
         let snapshot = self.head.presented_planes;
         let Some(PresentedPrimaryState::Composed { token: primary_token, pageflip, .. }) = snapshot.primary else { return Ok(false); };
@@ -1039,7 +1222,7 @@ impl NativeRuntime {
         let Some(planes) = explicit.overlay_retirement_planes(primary_token) else { return Ok(false); };
         if !worker.independent_admission_idle() { return Ok(false); }
         let now = MonotonicTimestampNs::new(monotonic_now_ns()?);
-        let budget = worker.dispatch_budget_ns(KmsServiceClass::OverlayRetirement, generation).max(1_000_000);
+        let budget = worker.dispatch_budget_ns(KmsServiceClass::OverlayDelta, generation).max(1_000_000);
         let mut planner = self.head.presentation_deadline;
         let Some(target) = planner.plan_normal(now, Duration::from_nanos(budget.saturating_mul(2)
             .saturating_add(self.head.presentation_timing.apply_guard_ns()))) else { return Ok(false); };
@@ -1047,11 +1230,13 @@ impl NativeRuntime {
         let Ok(window) = self.head.presentation_timing.submit_window(
             target.presentation_time.get(), target.submit_not_before().get().max(now.get()), budget,
         ) else { return Ok(false); };
-        if now.get() > window.worker_wake_at_ns() { return Ok(false); }
+        if now.get() > window.worker_wake_at_ns()
+            || ready_target.is_some_and(|primary| !independent_plane_can_precede_ready(target,window,primary,now.get()))
+        { return Ok(false); }
         let Ok(permit) = worker.try_reserve_admission_slot() else { return Ok(false); };
         let transaction_id = self.head.output_transactions.allocate_id().map_err(io::Error::other)?;
         let token = PageFlipToken::new(allocate_native_page_flip_token()).expect("nonzero pageflip token");
-        let kind = AtomicCommitKind::OverlayRetirement { transaction_id };
+        let kind = AtomicCommitKind::OverlayDelta { transaction_id };
         let descriptor = OutputTransaction::overlay_retirement(output_id, transaction_id, generation,
             now, target, primary_token, snapshot.revision, planes.clone(),
             self.head.confirmed_kms_presentation.content_type).map_err(io::Error::other)?;
@@ -1501,7 +1686,7 @@ impl NativeRuntime {
                 } else {
                     match kind {
                         AtomicCommitKind::PlaneDelta { cursor_epoch, .. } => Some(cursor_epoch),
-                        AtomicCommitKind::OverlayRetirement { .. } => None,
+                        AtomicCommitKind::OverlayDelta { .. } => None,
                         AtomicCommitKind::CompositedPrimary { .. }
                         | AtomicCommitKind::DirectPrimary { .. } => {
                             match transaction.planes().cursor() {
