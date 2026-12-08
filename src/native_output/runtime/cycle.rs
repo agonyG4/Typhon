@@ -189,10 +189,7 @@ fn cursor_can_precede_ready_primary(
     now_ns: u64,
 ) -> bool {
     let cursor_claim = cursor.target.physical_claim();
-    let primary_claim = primary.physical_claim();
-    cursor_claim.clock_generation == primary_claim.clock_generation
-        && cursor_claim.sequence < primary_claim.sequence
-        && cursor_claim.presentation_time < primary_claim.presentation_time
+    crate::native_output::kms_worker::fixed_refresh_precedes(cursor.target, primary)
         && cursor.submit_window.target_presentation_ns() == cursor_claim.presentation_time.get()
         && cursor.submit_window.commit_complete_deadline_ns() > now_ns
         && now_ns <= cursor.submit_window.worker_wake_at_ns()
@@ -334,12 +331,7 @@ impl NativeRuntime {
             return Ok(false);
         };
 
-        if ready_primary.is_some()
-            && (worker.queue_depth() != 0
-                || worker.submission_active()
-                || worker.inflight()
-                || worker.pending_cursor_sidecar_id().is_some())
-        {
+        if ready_primary.is_some() && !worker.independent_admission_idle() {
             return Ok(false);
         }
         let now_ns = monotonic_now_ns()?;

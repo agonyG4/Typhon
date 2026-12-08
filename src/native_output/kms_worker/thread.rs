@@ -511,6 +511,7 @@ impl KmsCommitWorkerHandle {
 
     pub(crate) fn take_due_independent_cursor_sidecar(
         &self,
+        output_id: oblivion_one::core::OutputId,
         output_generation: u64,
         crtc_id: u32,
         target: oblivion_one::native::presentation_deadline::PresentationTarget,
@@ -521,24 +522,22 @@ impl KmsCommitWorkerHandle {
             // still incorporate it at freeze. Check and take under one lock;
             // never extend a cursor deadline to a later refresh.
             let matching_primary = state.cursor_sidecar.pending().and_then(|sidecar| {
-                (sidecar.deadline == target
+                (sidecar.deadline.clock_generation == target.clock_generation
+                    && sidecar.deadline.presentation_time <= target.presentation_time
+                    && sidecar.transaction.output_id() == output_id
                     && sidecar.transaction.output_generation() == output_generation
                     && sidecar.crtc_id == crtc_id
                     && sidecar.transaction.reservation()
-                        == FramePresentationReservation::Fixed(target))
-                .then(|| {
-                    WorkerShared::attachable_primary_locked(
-                        &state,
-                        output_generation,
-                        crtc_id,
-                        target,
-                    )
-                })
+                        == FramePresentationReservation::Fixed(sidecar.deadline))
+                .then(|| WorkerShared::attachable_primary_matching(
+                    &state,
+                    output_generation,
+                    crtc_id,
+                    sidecar.deadline,
+                    |primary| primary.bundle_identity.output_id == sidecar.transaction.output_id()
+                        && primary.validation_base == sidecar.validation_base,
+                ))
                 .flatten()
-                .filter(|primary| {
-                    primary.bundle_identity.output_id == sidecar.transaction.output_id()
-                        && primary.validation_base == sidecar.validation_base
-                })
                 .map(|primary| (primary, sidecar))
             });
             if let Some((primary, sidecar)) = matching_primary {
@@ -559,13 +558,27 @@ impl KmsCommitWorkerHandle {
             } else {
                 state
                     .cursor_sidecar
-                    .take_independent_due(output_generation, crtc_id, target)
+                    .take_independent_due(output_id, output_generation, crtc_id, target)
             }
         };
         if sidecar.is_some() {
             self.record_cursor_sidecar_promoted();
         }
         sidecar
+    }
+
+    /// One coherent snapshot, without four lock acquisitions or a
+    /// check-then-check window across independent worker states.
+    pub(crate) fn independent_admission_idle(&self) -> bool {
+        let state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        matches!(state.lifecycle, KmsWorkerLifecycle::Running)
+            && state.queued.is_empty()
+            && state.reserved == 0
+            && !state.executing
+            && state.inflight.is_none()
+            && state.cursor_sidecar.pending().is_none()
+            && !state.primary_geometry_probe_executing
+            && state.primary_geometry_probe.is_none()
     }
 
     pub(crate) fn metrics_snapshot(&self) -> WorkerMetricsSnapshot {
@@ -967,7 +980,7 @@ fn collect_cursor_sidecar_before_freeze(
             match (eligible_job, job.reservation) {
                 (true, FramePresentationReservation::Fixed(target)) => state
                     .cursor_sidecar
-                    .claim_for(job.output_epoch.get(), job.crtc_id, target, primary_id),
+                    .claim_for(job.output_id, job.output_epoch.get(), job.crtc_id, target, primary_id),
                 (
                     true,
                     FramePresentationReservation::Variable(_)
@@ -1227,7 +1240,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     {
                         let fused_identity = job.identity();
                         let sidecar = fallback.restore(&mut job);
-                        job.test_only_duration_ns = Some(duration_ns);
+                        job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(duration_ns));
                         {
                             let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
                             state.executing_bundle_identity = Some(job.identity());
@@ -1248,6 +1261,25 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     }
                     if failure.error.kind == AtomicKmsErrorKind::TestOnlyRejected
                         && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
+                        && job.fixed_target().is_some_and(|target| target.is_binding())
+                        && job.fixed_submit_window().is_some_and(|window| {
+                            let model = dispatch_models.model(service_class);
+                            model.has_warm_dispatch_history()
+                                && overlay_subset_retry_fits(
+                                    monotonic_now_ns(),
+                                    window.commit_complete_deadline_ns(),
+                                    duration_ns,
+                                    model.dispatch_budget_ns(),
+                                )
+                        })
+                        && job.overlay.retain_largest_batch_attachment()
+                    {
+                        overlay_batch_cooldown_until_ns = monotonic_now_ns().saturating_add(500_000_000);
+                        job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(duration_ns));
+                        continue;
+                    }
+                    if failure.error.kind == AtomicKmsErrorKind::TestOnlyRejected
+                        && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
                         && job.overlay.discard_batch_attachments()
                     {
                         overlay_batch_cooldown_until_ns = monotonic_now_ns().saturating_add(500_000_000);
@@ -1256,7 +1288,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         // leases alive until the successful real pageflip.
                         continue;
                     }
-                    job.test_only_duration_ns = Some(duration_ns);
+                    job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(duration_ns));
                     shared
                         .metrics
                         .jobs_rejected
@@ -1697,6 +1729,22 @@ pub(crate) fn held_commit_policy() -> HeldCommitPolicy {
 
 // A speculative job must return to validation as soon as its lease expires,
 // even if a normal EBUSY backoff would sleep longer.
+fn overlay_subset_retry_fits(now: u64, deadline: u64, test_ns: u64, dispatch_ns: u64) -> bool {
+    // Reserve two additional tests at twice the observed cost, and twice
+    // the learned dispatch tail. Saturation must never create fictitious slack.
+    now < deadline
+        && deadline - now >= test_ns.max(100_000).saturating_mul(4)
+            .saturating_add(dispatch_ns.saturating_mul(2))
+}
+
+#[test]
+fn overlay_subset_retry_respects_measured_cost_and_deadline() {
+    assert!(overlay_subset_retry_fits(1_000_000, 2_000_000, 100_000, 300_000));
+    assert!(!overlay_subset_retry_fits(1_000_001, 2_000_000, 100_000, 300_000));
+    assert!(!overlay_subset_retry_fits(1, 2, u64::MAX, u64::MAX));
+    assert!(!overlay_subset_retry_fits(2, 2, 0, 0));
+}
+
 fn retry_wake_at(now_ns: u64, delay_ns: u64, expiry_ns: Option<u64>) -> u64 {
     let normal = now_ns.saturating_add(delay_ns);
     expiry_ns.map_or(normal, |expiry| normal.min(expiry.saturating_add(1).max(now_ns)))

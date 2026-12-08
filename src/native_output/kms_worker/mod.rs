@@ -2,6 +2,7 @@
 
 mod bundle;
 mod cursor_sidecar;
+mod dependency;
 mod metrics;
 mod payload;
 mod policy;
@@ -64,5 +65,6 @@ pub(crate) use bundle::KmsCursorOwner;
 #[cfg(test)]
 pub(crate) use bundle::KmsPrimaryOwner;
 pub(crate) use bundle::{KmsBundleOwners, KmsCommitBundleIdentity};
+pub(crate) use dependency::fixed_refresh_precedes;
 pub(crate) use cursor_sidecar::CursorSidecarCoupling;
 pub(crate) use cursor_sidecar::{CursorSidecar, CursorSidecarMailbox, CursorSidecarReturnReason};

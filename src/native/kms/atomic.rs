@@ -958,6 +958,25 @@ impl AtomicRequest {
         Ok(request)
     }
 
+    /// Build a plane-only request without touching primary, CRTC or
+    /// connector state. The caller must prove that the currently displayed
+    /// primary remains visually valid and retain every overlay lease until
+    /// a matching pageflip. Request construction alone is not that proof.
+    pub fn overlay_only(
+        pipeline: &AtomicPipelineProperties,
+        updates: &[AtomicOverlayUpdate],
+    ) -> Result<Self, AtomicKmsError> {
+        if updates.is_empty() {
+            return Err(AtomicKmsError::new(
+                AtomicKmsErrorKind::InvalidGeometry,
+                "empty overlay-only request",
+            ));
+        }
+        let mut request = Self::new();
+        request.append_overlay_updates(pipeline, updates)?;
+        Ok(request)
+    }
+
     pub fn cursor_only(
         pipeline: &AtomicPipelineProperties,
         cursor: Option<&AtomicCursorVisualState>,

@@ -1767,11 +1767,9 @@ fn eventfd_failure_preserves_submitted_ownership_and_uncertain_state() {
 
     let job = test_job(20);
     reserve_for_test(&handle, job.kind).enqueue(job).unwrap();
-    for _ in 0..10_000 {
-        if handle.fatal_reason().is_some() {
-            break;
-        }
-        std::thread::yield_now();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while handle.fatal_reason().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(
         handle.fatal_reason(),

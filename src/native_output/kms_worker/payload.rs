@@ -220,6 +220,29 @@ impl KmsOverlayUpdate {
         })
     }
 
+    /// Fuse already-owned overlay writes without changing their logical
+    /// owner. Both inputs must belong to the same frame/reservation; that
+    /// proof is supplied by the frame planner. On conflict return both
+    /// original payloads, including every client-buffer lease.
+    pub(crate) fn try_fuse_disjoint(self, other: Self) -> Result<Self, (Self, Self)> {
+        let Ok(a) = self.kms_updates() else { return Err((self, other)); };
+        let Ok(b) = other.kms_updates() else { return Err((self, other)); };
+        if a.iter().any(|a| b.iter().any(|b| a.plane_id() == b.plane_id())) {
+            return Err((self, other));
+        }
+        if a.is_empty() { return Ok(other); }
+        if b.is_empty() { return Ok(self); }
+        let mut updates = match self {
+            Self::Batch(updates) => updates,
+            update => vec![update],
+        };
+        match other {
+            Self::Batch(other) => updates.extend(other),
+            update => updates.push(update),
+        }
+        Ok(Self::Batch(updates))
+    }
+
     /// Convert one leaf update. Batch validation happens before any ioctl.
     pub(crate) fn kms_update(&self) -> Option<oblivion_one::native::kms::AtomicOverlayUpdate> {
         use oblivion_one::native::kms::{AtomicOverlayUpdate, PlaneId};
@@ -274,6 +297,32 @@ impl KmsOverlayUpdate {
             if let Self::Attach { lease, .. } = update {
                 let plane_id = lease.plane_id();
                 *update = Self::Detach { plane_id };
+            }
+        }
+        true
+    }
+
+    /// Prefer the largest covered rectangle when full multi-plane
+    /// qualification failed. Do not remove detach writes: they may be
+    /// necessary to retire an already visible overlay.
+    pub(crate) fn retain_largest_batch_attachment(&mut self) -> bool {
+        let Self::Batch(updates) = self else { return false; };
+        let mut attached = 0;
+        let mut largest = None;
+        for (index, update) in updates.iter().enumerate() {
+            if let Self::Attach { geometry, lease, .. } = update {
+                attached += 1;
+                let rank = (geometry.crtc_w.saturating_mul(geometry.crtc_h), std::cmp::Reverse(lease.plane_id()));
+                if largest.is_none_or(|(_, best)| rank > best) {
+                    largest = Some((index, rank));
+                }
+            }
+        }
+        if attached < 2 { return false; }
+        let keep = largest.unwrap().0;
+        for (index, update) in updates.iter_mut().enumerate() {
+            if index != keep && let Self::Attach { lease, .. } = update {
+                *update = Self::Detach { plane_id: lease.plane_id() };
             }
         }
         true
@@ -377,6 +426,7 @@ pub(crate) enum KmsCommitPayloadError {
     PresentationTimingMismatch,
     ValidationBaseMismatch,
     PacingReadySubmitMismatch,
+    OverlayResourceMismatch,
 }
 
 impl KmsCommitJob {
@@ -485,6 +535,13 @@ impl KmsCommitJob {
 
     pub(crate) fn validate_executable_contract(&self) -> Result<(), KmsCommitPayloadError> {
         self.validate_pacing_ownership()?;
+        if !self.overlay.is_unchanged()
+            && (matches!(self.primary, KmsPrimaryUpdate::Unchanged)
+                || self.presentation_mode().is_async()
+                || self.overlay.kms_updates().is_err())
+        {
+            return Err(KmsCommitPayloadError::OverlayResourceMismatch);
+        }
         if kind_transaction_id(self.kind) != self.transaction_id {
             return Err(KmsCommitPayloadError::TransactionIdentityMismatch);
         }
@@ -875,6 +932,59 @@ mod overlay_update_tests {
             })
         );
         assert_eq!(KmsOverlayUpdate::Detach { plane_id: 0 }.kms_update(), None);
+    }
+
+    #[test]
+    fn disjoint_batch_fusion_returns_original_payloads_on_conflict() {
+        let first = KmsOverlayUpdate::Detach { plane_id: 8 };
+        let second = KmsOverlayUpdate::Detach { plane_id: 8 };
+        let (first, second) = first.try_fuse_disjoint(second).unwrap_err();
+        assert_eq!(first.kms_updates().unwrap(), second.kms_updates().unwrap());
+        let fused = first.try_fuse_disjoint(KmsOverlayUpdate::Detach { plane_id: 9 }).unwrap();
+        assert_eq!(fused.kms_updates().unwrap().len(), 2);
+        let (fused, rejected) = fused.try_fuse_disjoint(KmsOverlayUpdate::Detach { plane_id: 9 }).unwrap_err();
+        assert_eq!(fused.kms_updates().unwrap().len(), 2);
+        assert_eq!(rejected.kms_updates().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn overlay_subset_retains_largest_and_preserves_detaches() {
+        let live = Arc::new(AtomicU64::new(0));
+        let attach = |id, fb_id, width| {
+            let (framebuffer, buffer, cleanup) = test_direct_primary_framebuffer(fb_id);
+            let geometry = AtomicPlaneGeometry::fullscreen(width, 360).unwrap();
+            let update = KmsOverlayUpdate::Attach {
+                framebuffer: FramebufferId::new(fb_id).unwrap(),
+                geometry,
+                lease: OverlayPlaneLease::new(id, 1, geometry, buffer, framebuffer,
+                    Arc::clone(&live), &crate::native_output::scanout::KmsBufferOwners::default()),
+            };
+            (update, cleanup)
+        };
+        let (small, small_cleanup) = attach(8, 70, 320);
+        let (large, large_cleanup) = attach(9, 71, 640);
+        let mut batch = KmsOverlayUpdate::try_batch(vec![small, large, KmsOverlayUpdate::Detach { plane_id: 10 }]).unwrap();
+        assert!(batch.retain_largest_batch_attachment());
+        assert!(!batch.retain_largest_batch_attachment());
+        assert_eq!(small_cleanup.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(large_cleanup.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(live.load(std::sync::atomic::Ordering::Acquire), 1);
+        let writes = batch.kms_updates().unwrap();
+        assert!(matches!(writes[0], AtomicOverlayUpdate::Detach { .. }));
+        assert!(matches!(writes[1], AtomicOverlayUpdate::Attach { .. }));
+        assert!(matches!(writes[2], AtomicOverlayUpdate::Detach { .. }));
+        assert!(batch.discard_batch_attachments());
+        assert_eq!(large_cleanup.load(std::sync::atomic::Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn malformed_overlay_payload_rejected_before_admission() {
+        let mut job = crate::native_output::kms_worker::tests::test_job(1);
+        job.overlay = KmsOverlayUpdate::Detach { plane_id: 0 };
+        assert_eq!(job.validate_executable_contract(), Err(KmsCommitPayloadError::OverlayResourceMismatch));
+        job.overlay = KmsOverlayUpdate::Detach { plane_id: 8 };
+        job.primary = KmsPrimaryUpdate::Unchanged;
+        assert_eq!(job.validate_executable_contract(), Err(KmsCommitPayloadError::OverlayResourceMismatch));
     }
 
     #[test]

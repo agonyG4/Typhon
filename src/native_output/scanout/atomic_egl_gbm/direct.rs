@@ -378,10 +378,13 @@ impl AtomicEglGbmScanout {
         let old_planes = self.direct.overlay_planes_to_detach_except(&chosen);
         self.direct.overlay_attached_plane = if multi { None } else { chosen.first().copied() };
         self.direct.overlay_multi_planned = if multi { chosen } else { Default::default() };
-        let mut changes = Vec::with_capacity(old_planes.len() + attachments.len());
-        changes.extend(old_planes.into_iter().map(|plane_id| KmsOverlayUpdate::Detach { plane_id }));
-        changes.extend(attachments);
-        KmsOverlayUpdate::try_batch(changes).expect("planner selected disjoint valid overlay planes")
+        let detaches = KmsOverlayUpdate::try_batch(old_planes.into_iter()
+            .map(|plane_id| KmsOverlayUpdate::Detach { plane_id }).collect())
+            .expect("planner selected distinct detach planes");
+        let attachments = KmsOverlayUpdate::try_batch(attachments)
+            .expect("planner selected distinct attach planes");
+        detaches.try_fuse_disjoint(attachments)
+            .expect("same-frame attachment and detach sets are disjoint")
     }
 
     #[allow(clippy::too_many_arguments)]

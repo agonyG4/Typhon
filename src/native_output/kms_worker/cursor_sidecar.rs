@@ -73,6 +73,16 @@ impl CursorSidecar {
         {
             return false;
         }
+        let framebuffer = match &self.assignment {
+            CursorPlaneAssignment::Atomic { state: Some(state), .. } => state.framebuffer_id,
+            _ => None,
+        };
+        if matches!(job.cursor, super::KmsCursorUpdate::Unchanged)
+            && !super::dependency::CommitDependencies::from_job(job)
+                .is_some_and(|dependencies| dependencies.can_add_independent_cursor(framebuffer))
+        {
+            return false;
+        }
         job.owners.cursor().is_none_or(|owner| self.revision.strictly_newer_than(owner.revision))
     }
 
@@ -139,12 +149,14 @@ impl CursorSidecarMailbox {
 
     pub(crate) fn take_independent_due(
         &mut self,
+        output_id: oblivion_one::core::OutputId,
         output_generation: u64,
         crtc_id: u32,
         target: PresentationTarget,
     ) -> Option<CursorSidecar> {
         let promotable = self.pending.as_ref().is_some_and(|sidecar| {
-            sidecar.transaction.output_generation() == output_generation
+            sidecar.transaction.output_id() == output_id
+                && sidecar.transaction.output_generation() == output_generation
                 && sidecar.crtc_id == crtc_id
                 && sidecar.deadline.clock_generation == target.clock_generation
                 && sidecar.deadline.presentation_time.get() <= target.presentation_time.get()
@@ -155,13 +167,15 @@ impl CursorSidecarMailbox {
 
     pub(crate) fn claim_for(
         &mut self,
+        output_id: oblivion_one::core::OutputId,
         output_generation: u64,
         crtc_id: u32,
         target: PresentationTarget,
         primary_transaction_id: Option<OutputTransactionId>,
     ) -> Option<CursorSidecar> {
         let eligible = self.pending.as_ref().is_some_and(|sidecar| {
-            sidecar.transaction.output_generation() == output_generation
+            sidecar.transaction.output_id() == output_id
+                && sidecar.transaction.output_generation() == output_generation
                 && sidecar.crtc_id == crtc_id
                 && sidecar.deadline == target
                 && match sidecar.coupling {

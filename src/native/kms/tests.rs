@@ -2499,6 +2499,27 @@ fn overlay_update_attaches_or_detaches_the_named_overlay_plane() {
 }
 
 #[test]
+fn overlay_only_request_never_touches_primary_cursor_or_output_properties() {
+    let mut pipeline = pipeline_with_overlay(8);
+    pipeline.overlay_planes.push(overlay_properties(9));
+    let update = AtomicOverlayUpdate::Attach {
+        plane_id: PlaneId::new(8).unwrap(),
+        framebuffer: FramebufferId::new(77).unwrap(),
+        geometry: AtomicPlaneGeometry::fullscreen(640, 360).unwrap(),
+    };
+    let detach = AtomicOverlayUpdate::Detach { plane_id: PlaneId::new(9).unwrap() };
+    let request = AtomicRequest::overlay_only(&pipeline, &[update, detach]).unwrap();
+    assert_eq!(request.assignment_count(), 12);
+    assert!(request.touches_object_kind(DrmObjectKind::OverlayPlane));
+    assert!(!request.touches_object_kind(DrmObjectKind::PrimaryPlane));
+    assert!(!request.touches_object_kind(DrmObjectKind::CursorPlane));
+    assert!(!request.touches_object_kind(DrmObjectKind::Crtc));
+    assert!(!request.touches_object_kind(DrmObjectKind::Connector));
+    assert!(AtomicRequest::overlay_only(&pipeline, &[]).is_err());
+    assert!(AtomicRequest::overlay_only(&pipeline, &[update, update]).is_err());
+}
+
+#[test]
 fn overlay_batch_validates_disjoint_planes_before_appending() {
     let mut pipeline = pipeline_with_overlay(8);
     pipeline.overlay_planes.push(overlay_properties(9));

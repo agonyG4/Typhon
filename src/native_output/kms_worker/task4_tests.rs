@@ -1900,6 +1900,19 @@ fn motion_replacement_does_not_copy_existing_required_primary_coupling() {
 }
 
 #[test]
+fn cross_output_sidecar_is_neither_claimed_nor_promoted() {
+    let job = test_job(336);
+    let sidecar = test_sidecar(&job, 901, CursorSidecarCoupling::Independent);
+    let id = sidecar.id;
+    let other_output = oblivion_one::core::OutputId::from_raw(2).unwrap();
+    let mut mailbox = CursorSidecarMailbox::default();
+    mailbox.offer(sidecar);
+    assert!(mailbox.claim_for(other_output, job.output_epoch.get(), job.crtc_id, fixed_target(&job), None).is_none());
+    assert!(mailbox.take_independent_due(other_output, job.output_epoch.get(), job.crtc_id, fixed_target(&job)).is_none());
+    assert_eq!(mailbox.pending().map(|sidecar| sidecar.id), Some(id));
+}
+
+#[test]
 fn mismatched_generation_crtc_and_primary_do_not_consume_sidecar() {
     let job = test_job(336);
     let required = job.transaction_id;
@@ -1911,6 +1924,7 @@ fn mismatched_generation_crtc_and_primary_do_not_consume_sidecar() {
     assert!(
         mailbox
             .claim_for(
+                job.output_id,
                 job.output_epoch.get() + 1,
                 job.crtc_id,
                 fixed_target(&job),
@@ -1921,6 +1935,7 @@ fn mismatched_generation_crtc_and_primary_do_not_consume_sidecar() {
     assert!(
         mailbox
             .claim_for(
+                job.output_id,
                 job.output_epoch.get(),
                 job.crtc_id + 1,
                 fixed_target(&job),
@@ -1931,6 +1946,7 @@ fn mismatched_generation_crtc_and_primary_do_not_consume_sidecar() {
     assert!(
         mailbox
             .claim_for(
+                job.output_id,
                 job.output_epoch.get(),
                 job.crtc_id,
                 fixed_target(&job),
@@ -1944,6 +1960,7 @@ fn mismatched_generation_crtc_and_primary_do_not_consume_sidecar() {
     assert_eq!(
         mailbox
             .claim_for(
+                job.output_id,
                 job.output_epoch.get(),
                 job.crtc_id,
                 fixed_target(&job),
@@ -2007,7 +2024,7 @@ fn independent_sidecar_stays_available_for_matching_primary_before_freeze() {
     assert!(offer_sidecar(&handle, sidecar).is_none());
     assert!(
         handle
-            .take_due_independent_cursor_sidecar(generation, crtc, target)
+            .take_due_independent_cursor_sidecar(oblivion_one::core::OutputId::from_raw(1).unwrap(), generation, crtc, target)
             .is_none()
     );
     assert_eq!(handle.pending_cursor_sidecar_id(), Some(sidecar_id));
@@ -2073,7 +2090,7 @@ fn obsolete_sidecar_is_settled_by_freeze_without_counting_as_merge() {
     assert!(offer_sidecar(&handle, sidecar).is_none());
     assert!(
         handle
-            .take_due_independent_cursor_sidecar(generation, crtc, target)
+            .take_due_independent_cursor_sidecar(oblivion_one::core::OutputId::from_raw(1).unwrap(), generation, crtc, target)
             .is_none()
     );
     assert_eq!(handle.pending_cursor_sidecar_id(), Some(sidecar_id));
@@ -2131,7 +2148,7 @@ fn independent_sidecar_promotes_at_deadline_but_coupled_sidecar_never_does() {
     mailbox.offer(independent);
     assert_eq!(
         mailbox
-            .take_independent_due(job.output_epoch.get(), job.crtc_id, fixed_target(&job))
+            .take_independent_due(job.output_id, job.output_epoch.get(), job.crtc_id, fixed_target(&job))
             .map(|sidecar| sidecar.id),
         Some(independent_id)
     );
@@ -2145,7 +2162,7 @@ fn independent_sidecar_promotes_at_deadline_but_coupled_sidecar_never_does() {
     mailbox.offer(coupled);
     assert!(
         mailbox
-            .take_independent_due(job.output_epoch.get(), job.crtc_id, fixed_target(&job))
+            .take_independent_due(job.output_id, job.output_epoch.get(), job.crtc_id, fixed_target(&job))
             .is_none()
     );
     assert_eq!(

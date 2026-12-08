@@ -518,7 +518,7 @@ fn prepare_plane_delta_with_presentation(
         ));
     }
     if let Some(promoted) =
-        take_promotable_cursor_sidecar(worker, output_generation, crtc_id, target)
+        take_promotable_cursor_sidecar(worker, output_transactions.output_id(), output_generation, crtc_id, target)
     {
         let desired = match &promoted.assignment {
             CursorPlaneAssignment::Atomic { state, .. } => state.clone(),
@@ -808,11 +808,12 @@ pub(super) fn try_offer_cursor_sidecar(
 
 pub(super) fn take_promotable_cursor_sidecar(
     worker: &KmsCommitWorkerHandle,
+    output_id: oblivion_one::core::OutputId,
     output_generation: u64,
     crtc_id: u32,
     target: PresentationTarget,
 ) -> Option<CursorSidecar> {
-    worker.take_due_independent_cursor_sidecar(output_generation, crtc_id, target)
+    worker.take_due_independent_cursor_sidecar(output_id, output_generation, crtc_id, target)
 }
 
 pub(super) fn cursor_worker_opportunities(

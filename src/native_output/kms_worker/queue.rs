@@ -582,6 +582,16 @@ impl WorkerShared {
         crtc_id: u32,
         target: PresentationTarget,
     ) -> Option<AttachablePrimary> {
+        Self::attachable_primary_matching(state, output_generation, crtc_id, target, |_| true)
+    }
+
+    pub(crate) fn attachable_primary_matching(
+        state: &WorkerState,
+        output_generation: u64,
+        crtc_id: u32,
+        target: PresentationTarget,
+        matches_domain: impl Fn(&AttachablePrimary) -> bool,
+    ) -> Option<AttachablePrimary> {
         if !matches!(state.lifecycle, KmsWorkerLifecycle::Running) {
             return None;
         }
@@ -607,13 +617,14 @@ impl WorkerShared {
                 None
             }
         });
-        queued.or_else(|| {
-            state.executing_primary.filter(|primary| {
-                primary.output_generation == output_generation
-                    && primary.crtc_id == crtc_id
-                    && primary.target == target
-            })
-        })
+        // Filter both lanes independently; an unrelated queued candidate
+        // must not hide a matching carrier that has not frozen yet.
+        state.executing_primary.filter(|primary| {
+            primary.output_generation == output_generation
+                && primary.crtc_id == crtc_id
+                && primary.target == target
+                && matches_domain(primary)
+        }).or_else(|| queued.filter(matches_domain))
     }
 
     pub(crate) fn pending_bundle_snapshot(
