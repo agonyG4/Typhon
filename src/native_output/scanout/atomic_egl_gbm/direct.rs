@@ -588,7 +588,7 @@ impl AtomicEglGbmScanout {
         use crate::egl_renderer::primary_coverage::PrimaryCoverage;
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if self.direct.split_primary_inhibited
-            || !*ENABLED.get_or_init(|| std::env::var_os("TYPHON_KMS_SPLIT_PRIMARY").as_deref() == Some(std::ffi::OsStr::new("1")))
+            || !*ENABLED.get_or_init(|| super::super::atomic_direct::overlay_flag_enabled(std::env::var_os("TYPHON_KMS_SPLIT_PRIMARY").as_deref()))
         {
             return None;
         }
@@ -616,9 +616,13 @@ impl AtomicEglGbmScanout {
             && self.swapchain().is_ok_and(|swap| swap.split_ready_has_required_coverage(output_epoch))
     }
 
-    pub(crate) fn inhibit_split_primary(&mut self) {
+    pub(crate) fn inhibit_split_primary(&mut self) -> std::io::Result<()> {
         self.direct.split_primary_inhibited = true;
-        self.invalidate_presented_damage_history();
+        self.queue_presented_damage_history_invalidation()
+    }
+
+    pub(crate) fn inhibit_overlay_refresh(&mut self) {
+        self.direct.overlay_refresh_inhibited = true;
     }
 
     /// Consume only the exact rendered frame's frozen plan. Optional
@@ -836,9 +840,10 @@ impl AtomicEglGbmScanout {
     }
 
     pub(crate) fn has_refreshable_overlay(&self, primary_token: PageFlipToken) -> bool {
-        self.direct.overlay_ownership.presented_plane_ids().any(|id|
-            self.direct.overlay_ownership.presented_lease(id).is_some_and(|lease|
-                lease.refresh_matches(primary_token,lease.surface_id(),lease.geometry())))
+        !self.direct.overlay_refresh_inhibited && !self.direct.split_primary_inhibited
+            && self.direct.overlay_ownership.presented_plane_ids().any(|id|
+                self.direct.overlay_ownership.presented_lease(id).is_some_and(|lease|
+                    lease.refresh_matches(primary_token,lease.surface_id(),lease.geometry())))
     }
 
     /// Refresh exactly the same full opaque surface, on exactly its existing
@@ -853,7 +858,8 @@ impl AtomicEglGbmScanout {
         changed: &[u32],
     ) -> Option<crate::native_output::kms_worker::KmsOverlayUpdate> {
         use crate::native_output::kms_worker::KmsOverlayUpdate;
-        if self.direct.split_primary_inhibited || self.direct.overlay_promotion_switched_off()
+        if self.direct.overlay_refresh_inhibited || self.direct.split_primary_inhibited
+            || self.direct.overlay_promotion_switched_off()
             || changed.is_empty() || changed.len() > 8 || self.has_staged_gpu_screencopy()
         { return None; }
         let atomic = kms.atomic()?;
@@ -862,6 +868,10 @@ impl AtomicEglGbmScanout {
         for &surface_id in changed {
             let candidate = candidates.iter().find(|candidate| candidate.surface_id == surface_id)?;
             let geometry = full_surface_overlay_geometry(candidate)?;
+            if !overlay_region_in_bounds(geometry, candidate.buffer_size.width, candidate.buffer_size.height,
+                candidate.output_size.width, candidate.output_size.height) {
+                return None;
+            }
             let old = previous.surfaces.iter().find(|surface| surface.surface_id == surface_id)?;
             let new = next.surfaces.iter().find(|surface| surface.surface_id == surface_id)?;
             let bounds = crate::native_output::output::NativeDamageRect {
@@ -903,6 +913,14 @@ impl AtomicEglGbmScanout {
             || !self.direct.overlay_promotion_switched_off()
         { return None; }
         self.direct.overlay_ownership.equivalent_retirement_planes(primary_token)
+    }
+
+    /// A split or refreshed plane cannot be detached to an older primary.
+    /// The A/B switch must request a composed replacement instead.
+    pub(crate) fn overlay_switch_requires_recomposition(&mut self, primary_token: PageFlipToken) -> bool {
+        self.direct.overlay_ownership.presented_plane_ids().next().is_some()
+            && self.direct.overlay_promotion_switched_off()
+            && self.direct.overlay_ownership.equivalent_retirement_planes(primary_token).is_none()
     }
 
     pub(crate) fn forget_retired_overlay_plan(&mut self) {

@@ -1024,7 +1024,7 @@ impl NativeRuntime {
         use oblivion_one::compositor::RenderGenerationCause;
         use oblivion_one::native::kms::AtomicOverlayUpdate;
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var_os("TYPHON_KMS_OVERLAY_REFRESH").as_deref() == Some(std::ffi::OsStr::new("1")))
+        if !*ENABLED.get_or_init(|| crate::native_output::scanout::overlay_flag_enabled(std::env::var_os("TYPHON_KMS_OVERLAY_REFRESH").as_deref()))
             || !self.shutdown.is_running() || !self.session.permits_output()
             || self.parked_head_count() != 0
             || self.head.kms_commit_worker_transport != crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker
@@ -1219,7 +1219,13 @@ impl NativeRuntime {
             return Ok(false);
         }
         let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *self.head.scanout else { return Ok(false); };
-        let Some(planes) = explicit.overlay_retirement_planes(primary_token) else { return Ok(false); };
+        let Some(planes) = explicit.overlay_retirement_planes(primary_token) else {
+            if ready_target.is_none() && explicit.overlay_switch_requires_recomposition(primary_token) {
+                explicit.queue_presented_damage_history_invalidation()?;
+                self.queued_redraw_requested = true;
+            }
+            return Ok(false);
+        };
         if !worker.independent_admission_idle() { return Ok(false); }
         let now = MonotonicTimestampNs::new(monotonic_now_ns()?);
         let budget = worker.dispatch_budget_ns(KmsServiceClass::OverlayDelta, generation).max(1_000_000);

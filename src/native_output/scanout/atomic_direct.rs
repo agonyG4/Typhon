@@ -377,6 +377,8 @@ pub(crate) struct DirectScanoutControl {
     pub(crate) overlay_promotion_enabled: bool,
     /// A rejected split frame disarms exclusion until output recreation.
     pub(crate) split_primary_inhibited: bool,
+    /// A rejected content refresh disables independent replacement for this output.
+    pub(crate) overlay_refresh_inhibited: bool,
     /// The last window the scene offered for promotion. A window is promoted
     /// only once it has been offered twice in a row at the same place, so a
     /// window being dragged never is.
@@ -885,6 +887,7 @@ impl DirectScanoutControl {
             overlay_ownership: OverlayPlaneOwnership::default(),
             overlay_promotion_enabled: overlay_flag_enabled(std::env::var_os("TYPHON_OVERLAY_PROMOTION").as_deref()),
             split_primary_inhibited: false,
+            overlay_refresh_inhibited: false,
             overlay_promotion_last: None,
             overlay_attached_plane: None,
             overlay_multi_planned: Default::default(),

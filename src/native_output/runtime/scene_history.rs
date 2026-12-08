@@ -317,6 +317,12 @@ impl NativeSceneHistory {
                 new.dmabuf_buffer_id = old.dmabuf_buffer_id;
                 new.content_generation = old.content_generation;
                 new.commit_sequence = old.commit_sequence;
+            } else if new.damage != old.damage
+                && !matches!(new.damage, crate::native_output::output::NativeSurfaceDamageEvidence::AuthoritativeEmpty)
+            {
+                // A fresh dirty region on a non-refreshed surface is not
+                // proven to be contained by the replacement plane set.
+                return None;
             }
             // Damage metadata can expire after an earlier pageflip. It is
             // not a change to the physical pixels or stacking.
@@ -780,6 +786,13 @@ mod tests {
         let mut same_buffer = next.clone();
         same_buffer.scene.surfaces[0].dmabuf_buffer_id = Some(1);
         assert!(history.overlay_refresh_changes(&same_buffer).is_none());
+        let mut other_dirty = next.clone();
+        other_dirty.scene.surfaces[1].damage = NativeSurfaceDamageEvidence::Known(vec![
+            NativeDamageRect{x:25,y:0,width:5,height:5}
+        ]);
+        assert!(history.overlay_refresh_changes(&other_dirty).is_none());
+        other_dirty.scene.surfaces[1].damage = NativeSurfaceDamageEvidence::HistoryLost;
+        assert!(history.overlay_refresh_changes(&other_dirty).is_none());
         let mut gap = next.clone();
         gap.render_generation += 1;
         assert!(history.overlay_refresh_changes(&gap).is_none());

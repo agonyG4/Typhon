@@ -162,9 +162,7 @@ proof. This uses the existing default-enabled KMS property-delta policy.
 ### P4.8–P4.11: runtime integration of required split-primary coverage
 
 The fixed Vsync, non-speculative worker path can now import and pin every
-required overlay before drawing a split primary. Enable the experimental
-path with TYPHON_KMS_SPLIT_PRIMARY=1; the existing promotion and property
-delta defaults are unchanged. Effects, animation, software cursor,
+required overlay before drawing a split primary. The path is enabled by default; use TYPHON_KMS_SPLIT_PRIMARY=0 to disable it. Existing promotion and property delta defaults are unchanged. Effects, animation, software cursor,
 capture, direct equivalence and unbound/variable reservations are excluded.
 A renderer-side blocker produces a complete primary rather than holes.
 READY admission and worker transfer require the exact coverage and leases;
@@ -209,8 +207,7 @@ damage history is invalidated before admission, so any subsequent primary
 composition can rebuild the stale pixels. A replacement lease never
 inherits equivalence for visual-no-op retirement.
 
-Enable the experimental content refresh path with
-TYPHON_KMS_OVERLAY_REFRESH=1. Existing overlay promotion and
+Content refresh is enabled by default; use TYPHON_KMS_OVERLAY_REFRESH=0 to disable it. Existing overlay promotion and
 TYPHON_KMS_READY_REORDER defaults remain unchanged. Cursor and equivalent
 overlay retirement now share the strict earlier-refresh/dispatch-window
 predicate when preceding an unadmitted READY primary. Retirement additionally
@@ -219,3 +216,15 @@ physical queue remains bounded to a single successor: this is guarded
 pre-admission reordering, not arbitrary permutation of multiple already
 admitted transactions. Hardware qualification and comparative benchmarks
 are still required.
+
+### Default-enabled review
+
+Split primary and content-only overlay refresh now default to enabled, with
+explicit =0 escape hatches. A content-refresh rejection inhibits the fast
+path for the current output instance, while retaining normal composition.
+Split-primary repair propagates render-control invalidation failure rather
+than silently proceeding with stale damage history. The refresh proof
+rejects fresh damage on other surfaces and rechecks source/destination
+bounds. Switching promotion off requests a full recomposition if the
+displayed overlay no longer has equivalent pixels in the current primary.
+Hardware qualification remains outstanding.

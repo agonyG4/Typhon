@@ -735,6 +735,13 @@ impl NativeRuntime {
         if self.head.atomic_commit_arbiter.reject_worker_queued(job.token).is_none() {
             return Err(io::Error::other("overlay delta lost its queued owner").into());
         }
+        // Rejected content updates are not retried indefinitely against
+        // the same driver/output. The existing full-primary path remains.
+        if self.head.scene_history.overlay_scene_pending()
+            && let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *self.head.scanout
+        {
+            explicit.inhibit_overlay_refresh();
+        }
         self.head.scene_history.discard_overlay_scene(job.token.get());
         if let Some(scene) = self.head.scene_history.presented_snapshot() {
             self.head.last_rendered_scene_generation = scene.render_generation;

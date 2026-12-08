@@ -1678,7 +1678,7 @@ pub(crate) fn retire_split_primary_for_retry(
             Ok(())
         },
     )?;
-    explicit.inhibit_split_primary();
+    explicit.inhibit_split_primary()?;
     Ok(())
 }
 
