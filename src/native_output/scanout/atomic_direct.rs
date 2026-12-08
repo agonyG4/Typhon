@@ -391,7 +391,7 @@ pub(crate) struct DirectScanoutControl {
     /// The overlay plane an attach was queued for, until a detach is queued.
     pub(crate) overlay_attached_plane: Option<u32>,
     pub(crate) overlay_multi_planned: smallvec::SmallVec<[u32; 4]>,
-    pub(crate) overlay_multi_offers: std::collections::BTreeMap<u32, ((u32, u32, u32, u32, u32), u32)>,
+    pub(crate) overlay_multi_offers: OverlayOffers,
     pub(crate) live_lease_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(super) identity_viewport_metadata_logged: bool,
     pub(super) last_debug_candidate: Option<(u32, u64, u64, u64)>,
@@ -425,6 +425,16 @@ pub(crate) fn overlay_promotion_off_path() -> Option<std::path::PathBuf> {
 
 /// Consecutive identical offers before a window is promoted to an overlay.
 pub(crate) const OVERLAY_STABLE_OFFERS: u32 = 4;
+
+/// The scene planner examines at most eight candidates per frame.
+pub(crate) type OverlayOffer = ((u32, u32, u32, u32, u32), u32);
+pub(crate) type OverlayOffers = smallvec::SmallVec<[OverlayOffer; 8]>;
+
+pub(crate) fn next_overlay_offer_count(previous: &[OverlayOffer], offer: (u32,u32,u32,u32,u32)) -> u32 {
+    previous.iter().find(|(last, _)| *last == offer)
+        .map_or(1, |(_, count)| count.saturating_add(1))
+}
+
 
 /// Absent means enabled; explicit values other than 1 disable the feature.
 pub(crate) fn overlay_flag_enabled(value: Option<&std::ffi::OsStr>) -> bool {

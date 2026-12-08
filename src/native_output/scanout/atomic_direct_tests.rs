@@ -1417,3 +1417,21 @@ fn multi_overlay_detach_set_preserves_other_selected_planes() {
     assert!(control.overlay_multi_planned.is_empty());
     assert!(control.overlay_attached_plane.is_none());
 }
+
+#[test]
+fn overlay_offer_history_is_inline_and_requires_consecutive_exact_geometry() {
+    let a = (1, 0, 0, 100, 100);
+    let b = (2, 100, 0, 100, 100);
+    let moved = (1, 1, 0, 100, 100);
+    let mut offers = OverlayOffers::new();
+    assert_eq!(next_overlay_offer_count(&offers,a),1);
+    offers.push((a,3));
+    offers.push((b,u32::MAX));
+    assert_eq!(next_overlay_offer_count(&offers,a),4);
+    assert_eq!(next_overlay_offer_count(&offers,b),u32::MAX);
+    assert_eq!(next_overlay_offer_count(&offers,moved),1);
+    for id in 3..=8 { offers.push(((id,0,0,1,1),1)); }
+    assert!(!offers.spilled());
+    offers.clear();
+    assert_eq!(next_overlay_offer_count(&offers,a),1);
+}

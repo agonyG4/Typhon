@@ -7,6 +7,64 @@ use oblivion_one::window_lifecycle_animation::{
     LifecycleFrameSnapshot, lifecycle_visual_transition_bounds,
 };
 
+/// Compare scene evidence by reference, avoiding a deep copy-on-write clone.
+fn overlay_scene_metadata_matches(old: &NativeSceneSnapshot, new: &NativeSceneSnapshot) -> bool {
+    use crate::native_output::output::NativeSceneSnapshotData;
+    let NativeSceneSnapshotData {
+        surfaces: _,
+        background_occlusion,
+        surface_occlusion,
+        occluded_surface_ids,
+        decorations,
+        popup_surface_ids,
+        external_overlay_surface_ids,
+        effect_damage,
+        physical_effect_damage,
+        presentation_effect_influences,
+        effect_identity_signature,
+        visibility_signature,
+        surface_order_signature,
+        shadows,
+        natural_scale_presentation,
+    } = &**old;
+    background_occlusion == &new.background_occlusion
+        && surface_occlusion == &new.surface_occlusion
+        && occluded_surface_ids == &new.occluded_surface_ids
+        && decorations == &new.decorations
+        && popup_surface_ids == &new.popup_surface_ids
+        && external_overlay_surface_ids == &new.external_overlay_surface_ids
+        && effect_damage == &new.effect_damage
+        && physical_effect_damage == &new.physical_effect_damage
+        && presentation_effect_influences == &new.presentation_effect_influences
+        && effect_identity_signature == &new.effect_identity_signature
+        && visibility_signature == &new.visibility_signature
+        && surface_order_signature == &new.surface_order_signature
+        && shadows == &new.shadows
+        && natural_scale_presentation == &new.natural_scale_presentation
+}
+
+fn overlay_surface_geometry_matches(
+    old: &crate::native_output::output::NativeSceneSurfaceSnapshot,
+    new: &crate::native_output::output::NativeSceneSurfaceSnapshot,
+) -> bool {
+    use crate::native_output::output::NativeSceneSurfaceSnapshot;
+    let NativeSceneSurfaceSnapshot {
+        dmabuf_buffer_id: _, damage: _, content_generation: _, commit_sequence: _,
+        scene_node_id,
+        surface_id,
+        visual_root_surface_id,
+        presentation_owner_root_surface_id,
+        bounds,
+        opaque_geometry_valid,
+    } = old;
+    scene_node_id == &new.scene_node_id
+        && surface_id == &new.surface_id
+        && visual_root_surface_id == &new.visual_root_surface_id
+        && presentation_owner_root_surface_id == &new.presentation_owner_root_surface_id
+        && bounds == &new.bounds
+        && opaque_geometry_valid == &new.opaque_geometry_valid
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NativeFrameSceneSnapshot {
     pub(crate) output_id: OutputId,
@@ -300,11 +358,11 @@ impl NativeSceneHistory {
             || next.scene.natural_scale_presentation || !next.scene.presentation_effect_influences.is_empty()
             || !next.scene.external_overlay_surface_ids.is_empty()
             || previous.scene.surfaces.len() != next.scene.surfaces.len()
+            || !overlay_scene_metadata_matches(&previous.scene, &next.scene)
         { return None; }
-        let mut normalized = next.scene.clone();
         let mut changed = Vec::new();
-        for (old,new) in previous.scene.surfaces.iter().zip(normalized.surfaces.iter_mut()) {
-            if old.surface_id != new.surface_id { return None; }
+        for (old,new) in previous.scene.surfaces.iter().zip(next.scene.surfaces.iter()) {
+            if !overlay_surface_geometry_matches(old,new) { return None; }
             if old.dmabuf_buffer_id != new.dmabuf_buffer_id
                 || old.content_generation != new.content_generation || old.commit_sequence != new.commit_sequence
             {
@@ -314,9 +372,6 @@ impl NativeSceneHistory {
                     || old.commit_sequence >= new.commit_sequence
                 { return None; }
                 changed.push(new.surface_id);
-                new.dmabuf_buffer_id = old.dmabuf_buffer_id;
-                new.content_generation = old.content_generation;
-                new.commit_sequence = old.commit_sequence;
             } else if new.damage != old.damage
                 && !matches!(new.damage, crate::native_output::output::NativeSurfaceDamageEvidence::AuthoritativeEmpty)
             {
@@ -324,11 +379,9 @@ impl NativeSceneHistory {
                 // proven to be contained by the replacement plane set.
                 return None;
             }
-            // Damage metadata can expire after an earlier pageflip. It is
-            // not a change to the physical pixels or stacking.
-            new.damage = old.damage.clone();
+            // Expired damage metadata is not a physical scene change.
         }
-        if changed.is_empty() || normalized != previous.scene { return None; }
+        if changed.is_empty() { return None; }
         Some(changed)
     }
 
@@ -777,6 +830,12 @@ mod tests {
         next.scene.surfaces[0].content_generation += 1;
         let mut history = NativeSceneHistory::new(base.clone());
         assert_eq!(history.overlay_refresh_changes(&next),Some(vec![1]));
+        let mut metadata_changed = next.clone();
+        metadata_changed.scene.visibility_signature ^= 1;
+        assert!(history.overlay_refresh_changes(&metadata_changed).is_none());
+        let mut owner_changed = next.clone();
+        owner_changed.scene.surfaces[0].presentation_owner_root_surface_id = 2;
+        assert!(history.overlay_refresh_changes(&owner_changed).is_none());
         let mut moved = next.clone();
         moved.scene.surfaces[0].bounds.as_mut().unwrap().x += 1;
         assert!(history.overlay_refresh_changes(&moved).is_none());

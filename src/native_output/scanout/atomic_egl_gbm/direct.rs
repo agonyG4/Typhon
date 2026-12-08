@@ -521,6 +521,9 @@ impl AtomicEglGbmScanout {
             || presentation_mode.is_async()
             || cursor_delivery == crate::native_output::presentation::plane::PresentedCursorDelivery::Software
             || render_generation != server.render_generation()
+            || rendered_scene.natural_scale_presentation
+            || !rendered_scene.external_overlay_surface_ids.is_empty()
+            || !rendered_scene.presentation_effect_influences.is_empty()
         {
             self.direct.overlay_promotion_last = None;
             self.direct.overlay_multi_offers.clear();
@@ -711,18 +714,15 @@ impl AtomicEglGbmScanout {
         rendered_scene: &crate::native_output::output::NativeSceneSnapshot,
         candidate: oblivion_one::compositor::OverlayPromotionCandidate,
         multi: bool,
-        previous_offers: &std::collections::BTreeMap<u32, ((u32,u32,u32,u32,u32),u32)>,
+        previous_offers: &[super::super::atomic_direct::OverlayOffer],
     ) -> Option<FrozenOverlayCandidate> {
         // Every candidate must match a frozen, unmodified quad; do not
         // cover any shadow from another window or frozen external overlay.
         {
             let scene = rendered_scene;
             let target = candidate.promoted;
-            if scene.natural_scale_presentation || !scene.external_overlay_surface_ids.is_empty()
-                || !scene.presentation_effect_influences.is_empty()
-                || scene.shadows.iter().any(|shadow| shadow.root_surface_id != candidate.root_surface_id
+            if scene.shadows.iter().any(|shadow| shadow.root_surface_id != candidate.root_surface_id
                     && oblivion_one::compositor::SurfaceTargetRect::new(shadow.rect.x, shadow.rect.y, shadow.rect.width, shadow.rect.height).intersects(target))
-                || !scene.surfaces.iter().any(|surface| surface.surface_id == candidate.surface_id && surface.opaque_geometry_valid)
             {
                 return None;
             }
@@ -733,6 +733,7 @@ impl AtomicEglGbmScanout {
         // one pass, so it cannot drift).
         let drawn_at = rendered_scene.surfaces.iter().find(|surface| {
                     surface.surface_id == candidate.surface_id
+                        && surface.opaque_geometry_valid
                         && surface.dmabuf_buffer_id == Some(candidate.buffer_identity.id().get())
                         && surface.commit_sequence == candidate.commit_sequence.get()
                 })
@@ -789,10 +790,8 @@ impl AtomicEglGbmScanout {
         };
         let seen = (candidate.surface_id, x, y, width, height);
         let stable = if multi {
-            let count = previous_offers.get(&candidate.surface_id)
-                .filter(|(previous, _)| *previous == seen)
-                .map_or(1, |(_, count)| count.saturating_add(1));
-            self.direct.overlay_multi_offers.insert(candidate.surface_id, (seen, count));
+            let count = super::super::atomic_direct::next_overlay_offer_count(previous_offers, seen);
+            self.direct.overlay_multi_offers.push((seen, count));
             count >= super::super::atomic_direct::OVERLAY_STABLE_OFFERS
         } else {
             self.direct.overlay_offer_is_stable(seen)
