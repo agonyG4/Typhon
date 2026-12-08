@@ -974,10 +974,9 @@ impl DirectScanoutControl {
                 direct_scanout_debug(format_args!("overlay promotion: detach plane={plane_id} ({reason})"));
                 KmsOverlayUpdate::Detach { plane_id }
             }
-            _ => KmsOverlayUpdate::try_batch(planes.into_iter().map(|plane_id| {
+            _ => KmsOverlayUpdate::from_detach_planes(planes.into_iter().inspect(|plane_id| {
                 direct_scanout_debug(format_args!("overlay promotion: detach plane={plane_id} ({reason})"));
-                KmsOverlayUpdate::Detach { plane_id }
-            }).collect()).expect("unique nonzero overlay planes"),
+            })).expect("unique nonzero overlay planes"),
         }
     }
 

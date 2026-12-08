@@ -1248,8 +1248,7 @@ impl NativeRuntime {
             self.head.confirmed_kms_presentation.content_type).map_err(io::Error::other)?;
         let owners = KmsBundleOwners::for_transaction(kind, Arc::new(descriptor.clone()), None, None)
             .map_err(|error| io::Error::other(format!("overlay retirement owner: {error:?}")))?;
-        let overlay = KmsOverlayUpdate::try_batch(planes.into_iter().map(|plane_id|
-            KmsOverlayUpdate::Detach { plane_id }).collect())
+        let overlay = KmsOverlayUpdate::from_detach_planes(planes)
             .map_err(|_| io::Error::other("invalid overlay retirement plane set"))?;
         let job = KmsCommitJob {
             primary_coverage: Default::default(),

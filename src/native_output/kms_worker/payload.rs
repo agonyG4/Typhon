@@ -201,9 +201,70 @@ pub(crate) enum KmsOverlayUpdate {
     },
 }
 
+// The normal planner and pageflip consumer share the reactor thread.
+// Recycle only empty storage, never a lease or a pending DRM assignment.
+// A bounded thread-local pool avoids cross-thread locking and keeps the
+// recursive payload (and thus every KmsCommitJob) at its original size.
+const OVERLAY_BATCH_POOL_LIMIT: usize = 2;
+const OVERLAY_BATCH_MAX_CACHED_CAPACITY: usize = 16;
+thread_local! {
+    static OVERLAY_BATCH_POOL: std::cell::RefCell<smallvec::SmallVec<[Vec<KmsOverlayUpdate>; OVERLAY_BATCH_POOL_LIMIT]>> =
+        const { std::cell::RefCell::new(smallvec::SmallVec::new_const()) };
+}
+
+fn take_overlay_batch() -> Vec<KmsOverlayUpdate> {
+    OVERLAY_BATCH_POOL.try_with(|pool| pool.borrow_mut().pop()).ok().flatten()
+        .unwrap_or_else(|| Vec::with_capacity(4))
+}
+
+fn recycle_overlay_batch(batch: Vec<KmsOverlayUpdate>) {
+    debug_assert!(batch.is_empty());
+    if !batch.is_empty() || batch.capacity() > OVERLAY_BATCH_MAX_CACHED_CAPACITY { return; }
+    let _ = OVERLAY_BATCH_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < OVERLAY_BATCH_POOL_LIMIT { pool.push(batch); }
+    });
+}
+
 impl KmsOverlayUpdate {
+    /// Append one validated leaf, without allocating for the first plane.
+    /// On conflict return the original leaf, leaving the carrier untouched.
+    pub(crate) fn try_push_leaf(&mut self, leaf: Self) -> Result<(), Self> {
+        let Some(write) = leaf.kms_update() else { return Err(leaf); };
+        let id = write.plane_id();
+        let conflict = match &*self {
+            Self::Unchanged => false,
+            Self::Batch(batch) => batch.iter().any(|entry| entry.kms_update().is_none_or(|u| u.plane_id() == id)),
+            existing => existing.kms_update().is_none_or(|u| u.plane_id() == id),
+        };
+        if conflict { return Err(leaf); }
+        match self {
+            Self::Unchanged => *self = leaf,
+            Self::Batch(batch) => batch.push(leaf),
+            _ => {
+                let first = std::mem::take(self);
+                let mut batch = take_overlay_batch();
+                batch.push(first);
+                batch.push(leaf);
+                *self = Self::Batch(batch);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn from_detach_planes(planes: impl IntoIterator<Item = u32>) -> Result<Self, Self> {
+        let mut update = Self::Unchanged;
+        for plane_id in planes {
+            if let Err(leaf) = update.try_push_leaf(Self::Detach { plane_id }) {
+                return Err(leaf);
+            }
+        }
+        Ok(update)
+    }
+
     /// Construct a flat, conflict-free overlay batch. Errors return every
     /// lease to the caller; a rejected fusion never consumes ownership.
+    #[cfg(test)]
     pub(crate) fn try_batch(updates: Vec<Self>) -> Result<Self, Vec<Self>> {
         let mut seen = smallvec::SmallVec::<[u32; 4]>::new();
         for update in &updates {
@@ -233,15 +294,29 @@ impl KmsOverlayUpdate {
         }
         if a.is_empty() { return Ok(other); }
         if b.is_empty() { return Ok(self); }
-        let mut updates = match self {
-            Self::Batch(updates) => updates,
-            update => vec![update],
-        };
-        match other {
-            Self::Batch(other) => updates.extend(other),
-            update => updates.push(update),
-        }
-        Ok(Self::Batch(updates))
+        // Reuse whichever batch already owns storage. Preserve the
+        // original write order and recycle a drained second batch.
+        Ok(match (self, other) {
+            (Self::Batch(mut left), Self::Batch(mut right)) => {
+                left.append(&mut right);
+                recycle_overlay_batch(right);
+                Self::Batch(left)
+            }
+            (Self::Batch(mut left), right) => {
+                left.push(right);
+                Self::Batch(left)
+            }
+            (left, Self::Batch(mut right)) => {
+                right.insert(0, left);
+                Self::Batch(right)
+            }
+            (left, right) => {
+                let mut batch = take_overlay_batch();
+                batch.push(left);
+                batch.push(right);
+                Self::Batch(batch)
+            }
+        })
     }
 
     /// Convert one leaf update. Batch validation happens before any ioctl.
@@ -365,15 +440,23 @@ impl KmsOverlayUpdate {
 
     /// Retire all affected overlays at the same confirmed pageflip. Return
     /// the old leases only after every new plane owner has been installed.
-    pub(crate) fn complete(self, mut present: impl FnMut(Option<OverlayPlaneLease>, Option<u32>) -> Vec<OverlayPlaneLease>) -> Vec<OverlayPlaneLease> {
-        let mut retired = Vec::new();
-        fn apply(update: KmsOverlayUpdate, present: &mut impl FnMut(Option<OverlayPlaneLease>, Option<u32>) -> Vec<OverlayPlaneLease>, retired: &mut Vec<OverlayPlaneLease>) {
+    pub(crate) fn complete<I: IntoIterator<Item = OverlayPlaneLease>>(
+        self,
+        mut present: impl FnMut(Option<OverlayPlaneLease>, Option<u32>) -> I,
+    ) -> smallvec::SmallVec<[OverlayPlaneLease; 4]> {
+        let mut retired = smallvec::SmallVec::new();
+        fn apply<I: IntoIterator<Item = OverlayPlaneLease>>(
+            update: KmsOverlayUpdate,
+            present: &mut impl FnMut(Option<OverlayPlaneLease>, Option<u32>) -> I,
+            retired: &mut smallvec::SmallVec<[OverlayPlaneLease; 4]>,
+        ) {
             match update {
                 KmsOverlayUpdate::Unchanged => {}
                 KmsOverlayUpdate::Detach { plane_id } => retired.extend(present(None, Some(plane_id))),
                 KmsOverlayUpdate::Attach { lease, .. } => retired.extend(present(Some(lease), None)),
-                KmsOverlayUpdate::Batch(updates) => {
-                    for update in updates { apply(update, present, retired); }
+                KmsOverlayUpdate::Batch(mut updates) => {
+                    for update in updates.drain(..) { apply(update, present, retired); }
+                    recycle_overlay_batch(updates);
                 }
             }
         }
@@ -1023,6 +1106,46 @@ mod overlay_update_tests {
             })
         );
         assert_eq!(KmsOverlayUpdate::Detach { plane_id: 0 }.kms_update(), None);
+    }
+
+    #[test]
+    fn overlay_batch_storage_reused_after_completion_and_single_leaf_stays_inline() {
+        OVERLAY_BATCH_POOL.with(|pool| pool.borrow_mut().clear());
+        let mut update = KmsOverlayUpdate::Unchanged;
+        update.try_push_leaf(KmsOverlayUpdate::Detach { plane_id: 8 }).unwrap();
+        assert!(matches!(update,KmsOverlayUpdate::Detach { .. }));
+        OVERLAY_BATCH_POOL.with(|pool| assert!(pool.borrow().is_empty()));
+        update.try_push_leaf(KmsOverlayUpdate::Detach { plane_id: 9 }).unwrap();
+        let ptr = match &update { KmsOverlayUpdate::Batch(batch) => batch.as_ptr(), _ => panic!("expected batch") };
+        assert!(update.try_push_leaf(KmsOverlayUpdate::Detach { plane_id: 9 }).is_err());
+        let mut completed = Vec::new();
+        let retired = update.complete(|_,plane| {
+            completed.push(plane.unwrap());
+            std::iter::empty::<OverlayPlaneLease>()
+        });
+        assert_eq!(completed,vec![8,9]);
+        assert!(retired.is_empty());
+        let mut next = KmsOverlayUpdate::from_detach_planes([10,11]).unwrap();
+        let KmsOverlayUpdate::Batch(batch) = &mut next else { panic!("expected batch") };
+        assert_eq!(batch.as_ptr(),ptr);
+        assert_eq!(next.kms_updates().unwrap().len(),2);
+        let retired = next.complete(|_,_| std::iter::empty::<OverlayPlaneLease>());
+        assert!(retired.is_empty());
+        OVERLAY_BATCH_POOL.with(|pool| {
+            assert_eq!(pool.borrow().len(),1);
+            assert!(pool.borrow().iter().all(Vec::is_empty));
+        });
+    }
+
+    #[test]
+    fn overlay_fusion_reuses_right_batch_and_preserves_write_order() {
+        let right = KmsOverlayUpdate::from_detach_planes([9,10]).unwrap();
+        let ptr = match &right { KmsOverlayUpdate::Batch(batch) => batch.as_ptr(), _ => unreachable!() };
+        let fused = KmsOverlayUpdate::Detach { plane_id: 8 }.try_fuse_disjoint(right).unwrap();
+        let KmsOverlayUpdate::Batch(batch) = &fused else { unreachable!() };
+        assert_eq!(batch.as_ptr(),ptr);
+        assert_eq!(fused.kms_updates().unwrap().iter().map(|u|u.plane_id().get()).collect::<Vec<_>>(),vec![8,9,10]);
+        drop(fused.complete(|_,_| std::iter::empty::<OverlayPlaneLease>()));
     }
 
     #[test]

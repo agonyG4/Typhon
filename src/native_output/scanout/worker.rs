@@ -148,10 +148,10 @@ impl NativeScanoutBackend {
         &mut self,
         attached: Option<OverlayPlaneLease>,
         detached_plane: Option<u32>,
-    ) -> Vec<OverlayPlaneLease> {
+    ) -> smallvec::SmallVec<[OverlayPlaneLease; 2]> {
         match self {
             Self::AtomicEglGbm(scanout) => scanout.complete_overlay_flip(attached, detached_plane),
-            _ => Vec::new(),
+            _ => Default::default(),
         }
     }
 

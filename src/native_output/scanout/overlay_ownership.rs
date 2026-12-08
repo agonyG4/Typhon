@@ -249,8 +249,8 @@ impl OverlayPlaneOwnership {
         &mut self,
         attached: Option<OverlayPlaneLease>,
         detached_plane: Option<u32>,
-    ) -> Vec<OverlayPlaneLease> {
-        let mut retired = Vec::new();
+    ) -> smallvec::SmallVec<[OverlayPlaneLease; 2]> {
+        let mut retired = smallvec::SmallVec::new();
         if let Some(plane_id) = detached_plane {
             retired.extend(self.presented.remove(&plane_id));
         }

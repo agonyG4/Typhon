@@ -595,7 +595,7 @@ impl AtomicEglGbmScanout {
         {
             return None;
         }
-        let mut attachments = Vec::with_capacity(plan.candidates.len());
+        let mut attachments = KmsOverlayUpdate::Unchanged;
         for (frozen, plane_id) in &plan.candidates {
             let candidate = &frozen.candidate;
             let (framebuffer, _) = self.direct.framebuffer_cache.get_or_import_as(
@@ -606,9 +606,8 @@ impl AtomicEglGbmScanout {
             let lease = OverlayPlaneLease::new(*plane_id, candidate.surface_id, frozen.geometry,
                 candidate.buffer.clone(), framebuffer,
                 std::sync::Arc::clone(&self.direct.live_lease_count), server.kms_buffer_owners());
-            attachments.push(KmsOverlayUpdate::Attach { framebuffer: framebuffer_id, geometry: frozen.geometry, lease });
+            attachments.try_push_leaf(KmsOverlayUpdate::Attach { framebuffer: framebuffer_id, geometry: frozen.geometry, lease }).ok()?;
         }
-        let attachments = KmsOverlayUpdate::try_batch(attachments).ok()?;
         let coverage = PrimaryCoverage::split(self.width, self.height, &attachments.kms_updates().ok()?)?;
         plan.required = Some(attachments);
         Some(coverage)
@@ -651,8 +650,7 @@ impl AtomicEglGbmScanout {
                 required.anchor_refresh_primary(primary_token,&full_planes);
                 let chosen: smallvec::SmallVec<[u32; 4]> = required.kms_updates()
                     .expect("prevalidated required attachments").iter().map(|update| update.plane_id().get()).collect();
-                let detaches = KmsOverlayUpdate::try_batch(self.direct.overlay_planes_to_detach_except(&chosen)
-                    .into_iter().map(|plane_id| KmsOverlayUpdate::Detach { plane_id }).collect())
+                let detaches = KmsOverlayUpdate::from_detach_planes(self.direct.overlay_planes_to_detach_except(&chosen))
                     .expect("distinct detach planes");
                 self.direct.overlay_attached_plane = None;
                 self.direct.overlay_multi_planned = chosen;
@@ -671,7 +669,7 @@ impl AtomicEglGbmScanout {
             return self.overlay_detach_for_direct();
         }
         let mut chosen = smallvec::SmallVec::<[u32; 4]>::new();
-        let mut attachments = Vec::new();
+        let mut attachments = KmsOverlayUpdate::Unchanged;
         for (frozen, plane_id) in plan.candidates {
             let candidate = frozen.candidate;
             if !server.surface_buffer_allocated_for_scanout(candidate.surface_id, candidate.buffer_identity.id().get()) {
@@ -694,15 +692,13 @@ impl AtomicEglGbmScanout {
             } else { lease };
             let lease = if full_surface { lease.with_refresh_primary(primary_token) } else { lease };
             chosen.push(plane_id);
-            attachments.push(KmsOverlayUpdate::Attach { framebuffer: framebuffer_id, geometry: frozen.geometry, lease });
+            attachments.try_push_leaf(KmsOverlayUpdate::Attach { framebuffer: framebuffer_id, geometry: frozen.geometry, lease })
+                .expect("distinct attach planes");
         }
         let old_planes = self.direct.overlay_planes_to_detach_except(&chosen);
         self.direct.overlay_attached_plane = None;
         self.direct.overlay_multi_planned = chosen;
-        let detaches = KmsOverlayUpdate::try_batch(old_planes.into_iter()
-            .map(|plane_id| KmsOverlayUpdate::Detach { plane_id }).collect())
-            .expect("distinct detach planes");
-        let attachments = KmsOverlayUpdate::try_batch(attachments).expect("distinct attach planes");
+        let detaches = KmsOverlayUpdate::from_detach_planes(old_planes).expect("distinct detach planes");
         detaches.try_fuse_disjoint(attachments).expect("attach and detach sets are disjoint")
     }
 
@@ -863,7 +859,7 @@ impl AtomicEglGbmScanout {
         { return None; }
         let atomic = kms.atomic()?;
         let candidates = server.overlay_promotion_scene_candidates(8).ok()?;
-        let mut attachments = Vec::with_capacity(changed.len());
+        let mut attachments = KmsOverlayUpdate::Unchanged;
         for &surface_id in changed {
             let candidate = candidates.iter().find(|candidate| candidate.surface_id == surface_id)?;
             let geometry = full_surface_overlay_geometry(candidate)?;
@@ -899,9 +895,9 @@ impl AtomicEglGbmScanout {
             let lease = OverlayPlaneLease::new(plane_id,surface_id,geometry,candidate.buffer.clone(),fb,
                 std::sync::Arc::clone(&self.direct.live_lease_count),server.kms_buffer_owners())
                 .with_refresh_primary(primary_token);
-            attachments.push(KmsOverlayUpdate::Attach { framebuffer,geometry,lease });
+            attachments.try_push_leaf(KmsOverlayUpdate::Attach { framebuffer,geometry,lease }).ok()?;
         }
-        KmsOverlayUpdate::try_batch(attachments).ok()
+        Some(attachments)
     }
 
     /// Optional A/B switch retirement may use a plane-only commit even
@@ -945,7 +941,7 @@ impl AtomicEglGbmScanout {
         &mut self,
         attached: Option<OverlayPlaneLease>,
         detached_plane: Option<u32>,
-    ) -> Vec<OverlayPlaneLease> {
+    ) -> smallvec::SmallVec<[OverlayPlaneLease; 2]> {
         self.direct
             .overlay_ownership
             .present_completed(attached, detached_plane)

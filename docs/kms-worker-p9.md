@@ -283,3 +283,18 @@ promotion. Transport idle queries share a coherent snapshot. The
 submit gate, real admission, ownership transitions and notification
 protocol remain unchanged. Physical contention/jitter improvements
 require measurement.
+
+### P3: reuse overlay batch storage
+
+Zero and single-plane updates are built without a batch allocation.
+Multi-plane updates reuse an existing carrier when fusing disjoint
+writes, preserving order and returning both owners on conflicts.
+After confirmed completion, drained batch storage is returned to a
+reactor-local pool (at most two vectors, at most sixteen entries per
+cached vector). The pool never contains leases and adds no cross-thread
+mutex or size increase to KmsCommitJob. Rejected/abandoned payloads
+retain ordinary destruction semantics. Small inline retirement lists
+avoid per-plane heap allocations while holding all retired leases until
+the entire confirmed batch has been applied. Tests check actual storage
+reuse, order and conflict rejection. The cache reduces batch allocations,
+not necessarily all allocation activity in the overlay planner.
