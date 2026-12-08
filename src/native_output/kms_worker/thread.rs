@@ -1187,9 +1187,10 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         };
         scheduling_qos::prepare_kms_commit_rt(rt_worker);
         let service_class = KmsServiceClass::from_kind(job.kind);
-        dispatch_models.bind_service_domain(
+        dispatch_models.bind_presentation_domain(
             service_class, job.output_id, job.output_epoch.get(), job.crtc_id,
             job.fixed_submit_window().and_then(|window| window.mode_key()),
+            job.presentation_mode(),
         );
         if service_class == KmsServiceClass::CursorPlaneDelta {
             if let FramePresentationReservation::Fixed(target) = job.reservation {
@@ -1635,11 +1636,11 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         observation
                     });
                     let dispatch_budget_ns = dispatch_model.dispatch_budget_ns();
+                    let tail_guard_ns = dispatch_model.adaptive_tail_guard_ns();
+                    let (published_budget, published_tail) = dispatch_models.publish_active_budget(
+                        service_class, dispatch_budget_ns, tail_guard_ns);
                     shared.metrics.timing.record_service_class_dispatch(
-                        service_class,
-                        job.output_epoch.get(),
-                        dispatch_budget_ns,
-                        dispatch_model.adaptive_tail_guard_ns(),
+                        service_class, job.output_epoch.get(), published_budget, published_tail,
                     );
                     let fixed_submission_budget_ns =
                         matches!(job.presentation_timing, KmsPresentationTiming::Fixed(_))

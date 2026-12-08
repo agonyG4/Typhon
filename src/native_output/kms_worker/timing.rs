@@ -26,13 +26,13 @@ impl KmsServiceClass {
     }
 }
 
+// Each worker owns one live DRM submitter. Histories are therefore
+// device-local; never transfer measurements across GPU/driver lifetimes.
+// Separate VSync, VRR, async and VRR+async cost distributions even when
+// they share a CRTC. Allocate additional history only on first use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KmsDispatchModels {
-    primary: KmsWorkerDispatchModel,
-    cursor: KmsWorkerDispatchModel,
-    direct: KmsWorkerDispatchModel,
-    overlay: KmsWorkerDispatchModel,
-    service_domains: [Option<DispatchDomain>; 4],
+    classes: [ServiceHistory; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,72 +43,113 @@ struct DispatchDomain {
     mode: Option<KmsModeTimingKey>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServiceHistory {
+    cursor: bool,
+    active: usize,
+    domain: Option<DispatchDomain>,
+    models: [Option<KmsWorkerDispatchModel>; 4],
+    published: [(u64, u64); 4],
+}
+
+impl ServiceHistory {
+    fn new(cursor: bool) -> Self {
+        let mut history = Self {
+            cursor,
+            active: 0,
+            domain: None,
+            models: Default::default(),
+            published: [(0, 0); 4],
+        };
+        history.select(0);
+        history
+    }
+
+    fn select(&mut self, mode: usize) {
+        self.active = mode;
+        let cursor = self.cursor;
+        self.models[mode].get_or_insert_with(|| {
+            if cursor { KmsWorkerDispatchModel::cursor() } else { KmsWorkerDispatchModel::default() }
+        });
+    }
+
+    fn reset(&mut self) {
+        for model in self.models.iter_mut().flatten() {
+            if self.cursor { model.reset_cursor_state(); } else { model.reset_dispatch_state(); }
+        }
+        self.published.fill((0, 0));
+    }
+}
+
 impl Default for KmsDispatchModels {
     fn default() -> Self {
-        Self {
-            primary: KmsWorkerDispatchModel::default(),
-            cursor: KmsWorkerDispatchModel::cursor(),
-            direct: KmsWorkerDispatchModel::default(),
-            overlay: KmsWorkerDispatchModel::default(),
-            service_domains: [None; 4],
-        }
+        Self { classes: std::array::from_fn(|index| ServiceHistory::new(index == 1)) }
     }
 }
 
 impl KmsDispatchModels {
-    pub(crate) fn model_mut(&mut self, class: KmsServiceClass) -> &mut KmsWorkerDispatchModel {
+    fn index(class: KmsServiceClass) -> usize {
         match class {
-            KmsServiceClass::Primary => &mut self.primary,
-            KmsServiceClass::CursorPlaneDelta => &mut self.cursor,
-            KmsServiceClass::DirectScanout => &mut self.direct,
-            KmsServiceClass::OverlayDelta => &mut self.overlay,
+            KmsServiceClass::Primary => 0,
+            KmsServiceClass::CursorPlaneDelta => 1,
+            KmsServiceClass::DirectScanout => 2,
+            KmsServiceClass::OverlayDelta => 3,
         }
+    }
+
+    pub(crate) fn model_mut(&mut self, class: KmsServiceClass) -> &mut KmsWorkerDispatchModel {
+        let history = &mut self.classes[Self::index(class)];
+        history.models[history.active].as_mut().expect("selected dispatch history")
     }
 
     pub(crate) fn model(&self, class: KmsServiceClass) -> &KmsWorkerDispatchModel {
-        match class {
-            KmsServiceClass::Primary => &self.primary,
-            KmsServiceClass::CursorPlaneDelta => &self.cursor,
-            KmsServiceClass::DirectScanout => &self.direct,
-            KmsServiceClass::OverlayDelta => &self.overlay,
-        }
+        let history = &self.classes[Self::index(class)];
+        history.models[history.active].as_ref().expect("selected dispatch history")
     }
 
-    /// Scope measured costs to the exact output lifetime and known mode.
-    /// Variable jobs carry no mode key; retain a known key until a new one
-    /// is observed instead of discarding history on every VRR transition.
+    /// Fixed-mode compatibility for existing unit tests.
+    #[cfg(test)]
     pub(crate) fn bind_service_domain(
+        &mut self, class: KmsServiceClass, output: oblivion_one::core::OutputId,
+        generation: u64, crtc: u32, mode: Option<KmsModeTimingKey>,
+    ) {
+        self.bind_presentation_domain(class, output, generation, crtc, mode,
+            oblivion_one::compositor::OutputPresentationMode::Vsync);
+    }
+
+    pub(crate) fn bind_presentation_domain(
         &mut self,
         class: KmsServiceClass,
         output: oblivion_one::core::OutputId,
         generation: u64,
         crtc: u32,
         mode: Option<KmsModeTimingKey>,
+        presentation: oblivion_one::compositor::OutputPresentationMode,
     ) {
-        let index = match class {
-            KmsServiceClass::Primary => 0,
-            KmsServiceClass::CursorPlaneDelta => 1,
-            KmsServiceClass::DirectScanout => 2,
-            KmsServiceClass::OverlayDelta => 3,
-        };
-        let previous = self.service_domains[index];
+        use oblivion_one::compositor::OutputPresentationMode::*;
+        let history = &mut self.classes[Self::index(class)];
+        let previous = history.domain;
         let same_output = previous.is_some_and(|old| old.output == output
             && old.generation == generation && old.crtc == crtc);
         let mode = if same_output { mode.or(previous.and_then(|old| old.mode)) } else { mode };
         let next = DispatchDomain { output, generation, crtc, mode };
         if previous != Some(next) {
-            if previous.is_some() {
-                if class == KmsServiceClass::CursorPlaneDelta {
-                    self.cursor.reset_cursor_state();
-                } else {
-                    self.model_mut(class).reset_dispatch_state();
-                }
-            }
-            self.service_domains[index] = Some(next);
+            if previous.is_some() { history.reset(); }
+            history.domain = Some(next);
         }
+        history.select(match presentation {
+            Vsync => 0, AdaptiveSync => 1, Async => 2, AdaptiveAsync => 3,
+        });
     }
 
-
+    /// The existing reactor API requests a class-only budget. Publish the
+    /// conservative envelope of observed modes without recomputing their
+    /// percentiles. The worker itself still uses only its active history.
+    pub(crate) fn publish_active_budget(&mut self, class: KmsServiceClass, budget: u64, tail: u64) -> (u64, u64) {
+        let history = &mut self.classes[Self::index(class)];
+        history.published[history.active] = (budget, tail);
+        history.published.iter().copied().fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)))
+    }
 }
 
 #[cfg(test)]
@@ -163,6 +204,27 @@ mod tests {
         models.bind_service_domain(class, job.output_id, 1, 8, None);
         assert_eq!(models.model(class).dispatch_budget_ns(), DISPATCH_GUARD_NS);
         assert_eq!(models.model(KmsServiceClass::DirectScanout).dispatch_budget_ns(), DISPATCH_GUARD_NS + 1000);
+    }
+
+    #[test]
+    fn vrr_and_fixed_histories_survive_switches_without_cross_training() {
+        use oblivion_one::compositor::OutputPresentationMode::{Vsync, AdaptiveSync};
+        let mut models = KmsDispatchModels::default();
+        let class = KmsServiceClass::Primary;
+        let output = super::super::tests::test_job(1).output_id;
+        models.bind_presentation_domain(class, output, 1, 7, None, Vsync);
+        models.model_mut(class).record_worker_service(100, 200, 300);
+        assert_eq!(models.publish_active_budget(class, 50_300, 0), (50_300, 0));
+        models.bind_presentation_domain(class, output, 1, 7, None, AdaptiveSync);
+        assert_eq!(models.model(class).dispatch_budget_ns(), DISPATCH_GUARD_NS);
+        models.model_mut(class).record_worker_service(1000, 2000, 3000);
+        assert_eq!(models.publish_active_budget(class, 53_000, 0), (53_000, 0));
+        models.bind_presentation_domain(class, output, 1, 7, None, Vsync);
+        assert_eq!(models.model(class).dispatch_budget_ns(), DISPATCH_GUARD_NS + 300);
+        assert_eq!(models.publish_active_budget(class, 50_300, 0), (53_000, 0));
+        models.bind_presentation_domain(class, output, 2, 7, None, Vsync);
+        assert_eq!(models.model(class).dispatch_budget_ns(), DISPATCH_GUARD_NS);
+        assert_eq!(models.publish_active_budget(class, DISPATCH_GUARD_NS, 0), (DISPATCH_GUARD_NS, 0));
     }
 
     #[test]
