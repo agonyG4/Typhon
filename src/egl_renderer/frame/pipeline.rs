@@ -69,6 +69,7 @@ impl<'a> FramePipeline<'a> {
         buffer_age: super::super::damage::BufferAge,
         framebuffer_origin: super::super::OutputFramebufferOrigin,
         mut primary_coverage: super::super::primary_coverage::PrimaryCoverage,
+        previous_holes: super::super::OutputDamage,
     ) -> RendererResult<super::types::EglFrameOutcome> {
         #[cfg(feature = "vulkan-yuv")]
         self.resources
@@ -107,20 +108,25 @@ impl<'a> FramePipeline<'a> {
             self.scene.frame_stats.repaint_feedback_matched_samples = samples;
             self.scene.frame_stats.repaint_feedback_last_gpu_ns = last_ns;
         }
-        let mut planned = match self.plan_frame(&request, prepared_scene, buffer_age)? {
+        let mut planned = match self.plan_frame(&request, prepared_scene, buffer_age, !primary_coverage.is_complete())? {
             FramePlanOutcome::Skipped(outcome) => return Ok(outcome),
             FramePlanOutcome::Planned(planned) => planned,
         };
 
-        self.plan_effect_demand(&request, &mut planned);
         if !primary_coverage.is_complete() {
-            if !matches!(planned.execution_plan.as_ref(), oblivion_one::effects::FrameExecutionPlan::LegacyScene)
-                || self.lifecycle.has_active_samples()
-                || !primary_coverage.constrain_repaint(&mut planned.plan, self.scene.current_size)
+            let compatible = matches!(planned.execution_plan.as_ref(), oblivion_one::effects::FrameExecutionPlan::LegacyScene)
+                && !self.lifecycle.has_active_samples();
+            if !compatible || !primary_coverage.constrain_repaint(&mut planned.plan,
+                self.scene.current_size, previous_holes)
             {
+                // A late blocker must not expose old holes. Rebuild all
+                // pixels before deriving any effect consumer demand.
                 primary_coverage = Default::default();
+                planned.plan.mode = super::super::damage::RepaintMode::Full;
+                planned.plan.repair_damage = super::super::OutputDamage::Full;
             }
         }
+        self.plan_effect_demand(&request, &mut planned);
         let consumers = self.plan_consumers(&request, &mut planned);
         let realization = self.realize_consumers(egl, egl_display, &request, &planned, &consumers);
         if realization.is_err() {

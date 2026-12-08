@@ -2599,7 +2599,14 @@ impl PartialRepaintPlanner {
     }
 
     pub(crate) fn plan(&mut self, current_damage: OutputDamage, age: BufferAge) -> RepaintPlan {
-        self.plan_inner(current_damage, age, None)
+        self.plan_inner(current_damage, age, None, false)
+    }
+
+    /// A physical overlay commit can require a render even with empty
+    /// logical damage. In that case buffer age and prior damage still
+    /// determine whether the acquired target is safe to present.
+    pub(crate) fn plan_required_commit(&mut self, current_damage: OutputDamage, age: BufferAge) -> RepaintPlan {
+        self.plan_inner(current_damage, age, None, true)
     }
 
     /// Trace-only planner entry point that observes the repair candidate at
@@ -2618,7 +2625,7 @@ impl PartialRepaintPlanner {
                     DamageComplexityShadow::for_candidate(repair_damage, output_size, Some(reason));
             }
         };
-        let plan = self.plan_inner(current_damage, age, Some(&mut observe_candidate));
+        let plan = self.plan_inner(current_damage, age, Some(&mut observe_candidate), false);
         (plan, shadow)
     }
 
@@ -2627,8 +2634,9 @@ impl PartialRepaintPlanner {
         current_damage: OutputDamage,
         age: BufferAge,
         mut observe_complexity_fallback: Option<&mut dyn FnMut(&OutputDamage, FullRepaintReason)>,
+        require_physical_commit: bool,
     ) -> RepaintPlan {
-        if current_damage == OutputDamage::Empty {
+        if current_damage == OutputDamage::Empty && !require_physical_commit {
             if !self.history_valid {
                 return self.full_plan(
                     current_damage,

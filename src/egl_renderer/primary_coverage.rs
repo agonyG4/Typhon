@@ -1,7 +1,6 @@
 //! Physical primary completeness is distinct from logical scene damage.
-//! The split representation is intentionally not admitted to KMS yet:
-//! the renderer may produce it, but the runtime needs an inseparable
-//! required-overlay owner and a rejection/repair continuation first.
+//! Split coverage requires inseparable KMS overlay ownership.
+//! A per-target physical repair debt is independent of logical damage.
 
 use super::damage::{OutputDamage, OutputRect, RepaintMode, RepaintPlan};
 use oblivion_one::effects::{EffectRect, subtract_occlusion_rects};
@@ -19,6 +18,7 @@ pub(crate) struct SplitPrimaryCoverage {
     size: (u32, u32),
     required: smallvec::SmallVec<[AtomicOverlayUpdate; 4]>,
     remaining: Vec<OutputRect>,
+    excluded: smallvec::SmallVec<[EffectRect; 8]>,
 }
 
 impl PrimaryCoverage {
@@ -53,6 +53,7 @@ impl PrimaryCoverage {
             size: (width, height),
             required: updates.iter().copied().collect(),
             remaining: remaining.into_iter().map(|r| OutputRect::new(r.x, r.y, r.width, r.height)).collect(),
+            excluded: regions,
         })))
     }
 
@@ -70,16 +71,44 @@ impl PrimaryCoverage {
         }
     }
 
-    /// Retain logical damage, but constrain physical drawing to the exact
-    /// complement. Do not coalesce these rectangles: doing so could fill a hole.
-    pub(super) fn constrain_repaint(&self, plan: &mut RepaintPlan, size: (u32, u32)) -> bool {
+    pub(super) fn missing_pixels(&self) -> OutputDamage {
+        match self {
+            Self::Complete => OutputDamage::Empty,
+            Self::Split(split) => OutputDamage::Rects(split.excluded.iter()
+                .map(|r| OutputRect::new(r.x,r.y,r.width,r.height)).collect()),
+        }
+    }
+
+    /// Apply the age-journal repair plus physical holes left by the last
+    /// render of this exact target, then subtract the *new* overlay coverage.
+    /// A complexity fallback paints the full complement, never a bounding
+    /// rectangle that crosses a hole. Logical damage remains unchanged.
+    pub(super) fn constrain_repaint(&self, plan: &mut RepaintPlan, size: (u32, u32),
+        previous_holes: OutputDamage) -> bool {
         let Self::Split(split) = self else { return true; };
         if size != split.size { return false; }
-        plan.render_damage = OutputDamage::Full;
-        plan.repair_damage = OutputDamage::Rects(split.remaining.clone());
+        let repair = std::mem::replace(&mut plan.repair_damage, OutputDamage::Empty)
+            .union(previous_holes,size.0,size.1);
+        plan.repair_damage = match repair {
+            OutputDamage::Empty => OutputDamage::Empty,
+            OutputDamage::Full => OutputDamage::Rects(split.remaining.clone()),
+            OutputDamage::Rects(rects) => {
+                let regions = rects.into_iter().map(|r| EffectRect::new(r.x,r.y,r.width,r.height))
+                    .collect::<Option<Vec<_>>>();
+                match regions.and_then(|regions| subtract_occlusion_rects(regions,&split.excluded)) {
+                    Some(remaining) if remaining.is_empty() => OutputDamage::Empty,
+                    Some(remaining) => OutputDamage::Rects(remaining.into_iter()
+                        .map(|r| OutputRect::new(r.x,r.y,r.width,r.height)).collect()),
+                    None => OutputDamage::Rects(split.remaining.clone()),
+                }
+            }
+        };
+        // Empty physical damage still needs a rendered commit and fence
+        // for the logical frame and its required overlay leases.
         plan.mode = RepaintMode::Partial;
         true
     }
+
 }
 
 #[cfg(test)]
@@ -114,10 +143,49 @@ mod tests {
         assert!(!coverage.covers_with(&[a,attach(9,72,60,20,20,10)]));
         assert!(!coverage.covers_with(&[a,b,attach(10,73,80,80,5,5)]));
         let mut plan = RepaintPlan::default();
-        assert!(coverage.constrain_repaint(&mut plan, (100,100)));
+        plan.render_damage = OutputDamage::Full;
+        plan.repair_damage = OutputDamage::Full;
+        assert!(coverage.constrain_repaint(&mut plan, (100,100),OutputDamage::Empty));
         assert_eq!(plan.render_damage, OutputDamage::Full);
         assert_eq!(plan.repair_damage.pixels(100,100), Some(8600));
-        assert!(!coverage.constrain_repaint(&mut plan, (101,100)));
+        assert!(!coverage.constrain_repaint(&mut plan, (101,100),OutputDamage::Empty));
+    }
+
+    #[test]
+    fn incremental_split_repair_covers_exposed_holes_and_changed_pixels_only() {
+        let old = PrimaryCoverage::split(100,100,&[attach(8,70,10,10,30,40)]).unwrap();
+        let new = PrimaryCoverage::split(100,100,&[attach(8,71,20,10,30,40)]).unwrap();
+        let logical = OutputDamage::Rects(vec![OutputRect::new(0,0,5,5),OutputRect::new(25,20,5,5)]);
+        let mut plan = RepaintPlan::default();
+        plan.render_damage = logical.clone();
+        plan.repair_damage = logical.clone();
+        assert!(new.constrain_repaint(&mut plan,(100,100),old.missing_pixels()));
+        assert_eq!(plan.render_damage,logical);
+        assert_eq!(plan.repair_damage.pixels(100,100),Some(425));
+        for y in 0..100 { for x in 0..100 {
+            let expected = (x<5 && y<5) || ((10..20).contains(&x) && (10..50).contains(&y));
+            let count = plan.repair_damage.rects_slice().iter().filter(|r|
+                x>=r.x && x<r.x+r.width as i32 && y>=r.y && y<r.y+r.height as i32).count();
+            assert_eq!(count,usize::from(expected));
+        }}
+        plan.repair_damage = OutputDamage::Rects(vec![OutputRect::new(25,20,5,5)]);
+        assert!(new.constrain_repaint(&mut plan,(100,100),new.missing_pixels()));
+        assert_eq!(plan.repair_damage,OutputDamage::Empty);
+        assert_eq!(plan.mode,RepaintMode::Partial);
+    }
+
+    #[test]
+    fn required_commit_repairs_age_history_even_without_logical_damage() {
+        use super::super::damage::{BufferAge, PartialRepaintPlanner, EglPartialRepaintCapabilities};
+        let mut planner = PartialRepaintPlanner::new((100,100),EglPartialRepaintCapabilities {
+            buffer_age:true,partial_render_repair:true,swap_buffers_with_damage:true,
+        });
+        let damage = OutputDamage::Rects(vec![OutputRect::new(1,1,5,5)]);
+        planner.commit_presented_transition(damage.clone());
+        assert_eq!(planner.plan_required_commit(OutputDamage::Empty,BufferAge::Value(0)).repair_damage,OutputDamage::Full);
+        assert_eq!(planner.plan_required_commit(OutputDamage::Empty,BufferAge::Value(2)).repair_damage,damage);
+        assert_eq!(planner.plan_required_commit(OutputDamage::Empty,BufferAge::Value(1)).repair_damage,OutputDamage::Empty);
+        assert_eq!(planner.plan(OutputDamage::Empty,BufferAge::Value(0)).mode,RepaintMode::Skip);
     }
 
     #[test]

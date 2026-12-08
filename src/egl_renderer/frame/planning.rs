@@ -940,6 +940,7 @@ impl FramePipeline<'_> {
         request: &EglSceneDrawRequest<'_>,
         prepared: PreparedSceneFrame,
         buffer_age: BufferAge,
+        require_physical_commit: bool,
     ) -> RendererResult<FramePlanOutcome> {
         let width = self.scene.current_size.0;
         let height = self.scene.current_size.1;
@@ -1190,7 +1191,9 @@ impl FramePipeline<'_> {
         self.scene
             .repaint_planner
             .set_cost_command_bounds(&self.scene.commands);
-        let (plan, complexity_shadow_trace) = if self.effects.effect_trace.enabled() {
+        let (plan, complexity_shadow_trace) = if require_physical_commit {
+            (self.scene.repaint_planner.plan_required_commit(output_damage, buffer_age), None)
+        } else if self.effects.effect_trace.enabled() {
             let (plan, shadow) = self
                 .scene
                 .repaint_planner
@@ -1207,7 +1210,7 @@ impl FramePipeline<'_> {
             complexity_shadow: complexity_shadow_trace,
             ..prepared.trace
         };
-        if plan.mode == RepaintMode::Skip {
+        if plan.mode == RepaintMode::Skip && !require_physical_commit {
             self.scene.frame_stats.surface_resource_candidates = request.surfaces.len();
             self.scene.frame_stats.surface_resource_deferred = request.surfaces.len();
             telemetry::record_effect_resource_metrics(self.scene, self.effects);

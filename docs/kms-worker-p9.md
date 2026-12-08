@@ -248,3 +248,22 @@ worker_overlay_test_cache_hits in native performance telemetry (and
 overlay_test_cache_hits in the control snapshot). Dynamic overlay buffers
 do not share cache entries, and physical hit rate/latency gains require
 measurement.
+
+### Incremental split-primary repair (P1)
+
+The logical pageflip journal now retains the actual scene transition even
+for split frames. The renderer separately tracks per-framebuffer missing
+pixels (bounded to eight targets). A required physical frame consults
+buffer age and the journal even when logical damage is empty. The repair
+is the normal age-based repair union the previous target's omitted regions,
+minus the new opaque plane coverage. The exact complement is the fallback
+if rectangle complexity exceeds the region budget. Empty physical repairs
+still settle a rendered frame and its required plane owners. Failed draws
+mark the target unknown; unknown age, history invalidation, and overflow
+force conservative repair. A full-primary transition after holes or a late
+effect/cursor blocker conservatively reconstructs the complete output.
+The existing KMS required-overlay qualification is unchanged. Enabled
+with the existing default-enabled split-primary path. Pixel tests cover
+unchanged coverage, shifted coverage, invalid age, logical history and
+complete reconstruction; GPU timing and hardware qualification remain
+outstanding.

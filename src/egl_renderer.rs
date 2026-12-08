@@ -188,7 +188,7 @@ impl EffectExecutionTargets {
 }
 
 pub(crate) struct GlesSceneRenderer {
-    incomplete_primary_targets: smallvec::SmallVec<[glow::Framebuffer; 4]>,
+    incomplete_primary_targets: smallvec::SmallVec<[(glow::Framebuffer, OutputDamage); 4]>,
     incomplete_target_tracking_overflow: bool,
     cursor_image: std::sync::Arc<CompositorCursorImage>,
     gl: glow::Context,
@@ -1298,6 +1298,7 @@ impl GlesSceneRenderer {
             buffer_age,
             OutputFramebufferOrigin::BottomLeft,
             primary_coverage::PrimaryCoverage::Complete,
+            OutputDamage::Empty,
         )
     }
 
@@ -1336,22 +1337,32 @@ impl GlesSceneRenderer {
                 coverage = Default::default();
             }
         }
-        if !coverage.is_complete() {
-            // A split target is incomplete even if rendering subsequently
-            // fails. Bound the debt table; overflow forces full repair.
-            if !self.incomplete_primary_targets.contains(&target.framebuffer) {
-                if self.incomplete_primary_targets.len() < 8 {
-                    self.incomplete_primary_targets.push(target.framebuffer);
-                } else {
-                    self.incomplete_target_tracking_overflow = true;
-                }
-            }
-        }
-        if !coverage.is_complete() || self.incomplete_target_tracking_overflow
-            || self.incomplete_primary_targets.contains(&target.framebuffer)
+        // The slot's age is authoritative for the logical content lineage;
+        // this table tracks the physical regions not drawn by its last split.
+        // Unknown/failed content and complete-path recovery stay conservative.
+        let old_holes = self.incomplete_primary_targets.iter()
+            .find(|(fb,_)| *fb == target.framebuffer)
+            .map_or(OutputDamage::Empty, |(_,holes)| holes.clone());
+        if self.incomplete_target_tracking_overflow || old_holes == OutputDamage::Full
+            || (coverage.is_complete() && old_holes != OutputDamage::Empty)
         {
             request.current_damage = Some(OutputDamage::Full);
             target.buffer_age = damage::BufferAge::Value(0);
+        }
+        let track_split = !coverage.is_complete() || old_holes != OutputDamage::Empty;
+        if track_split {
+            // Until the actual draw succeeds, do not trust any pixels.
+            if let Some((_,holes)) = self.incomplete_primary_targets.iter_mut()
+                .find(|(fb,_)| *fb == target.framebuffer)
+            {
+                *holes = OutputDamage::Full;
+            } else if self.incomplete_primary_targets.len() < 8 {
+                self.incomplete_primary_targets.push((target.framebuffer,OutputDamage::Full));
+            } else {
+                self.incomplete_target_tracking_overflow = true;
+                request.current_damage = Some(OutputDamage::Full);
+                target.buffer_age = damage::BufferAge::Value(0);
+            }
         }
         request.width = target.width;
         request.height = target.height;
@@ -1372,9 +1383,16 @@ impl GlesSceneRenderer {
             target.buffer_age,
             target.framebuffer_origin,
             coverage,
+            old_holes,
         );
-        if matches!(&result, Ok(EglFrameOutcome::Rendered { commit, .. }) if commit.primary_is_complete()) {
-            self.incomplete_primary_targets.retain(|fb| *fb != target.framebuffer);
+        if let Ok(EglFrameOutcome::Rendered { commit, .. }) = &result {
+            if commit.primary_is_complete() {
+                self.incomplete_primary_targets.retain(|(fb,_)| *fb != target.framebuffer);
+            } else if let Some((_,holes)) = self.incomplete_primary_targets.iter_mut()
+                .find(|(fb,_)| *fb == target.framebuffer)
+            {
+                *holes = commit.primary_coverage().missing_pixels();
+            }
         }
         unsafe {
             self.gl
@@ -1393,6 +1411,7 @@ impl GlesSceneRenderer {
         buffer_age: BufferAge,
         framebuffer_origin: OutputFramebufferOrigin,
         primary_coverage: primary_coverage::PrimaryCoverage,
+        previous_holes: OutputDamage,
     ) -> RendererResult<EglFrameOutcome> {
         #[cfg(feature = "wallpaper-runtime")]
         let (mut request, mut wallpaper_revision, mut wallpaper_dirty) = {
@@ -1501,7 +1520,7 @@ impl GlesSceneRenderer {
             pipeline.set_wallpaper_dirty(wallpaper_dirty, wallpaper_full_damage);
             pipeline
         };
-        let outcome = pipeline.render(egl, egl_display, request, buffer_age, framebuffer_origin, primary_coverage);
+        let outcome = pipeline.render(egl, egl_display, request, buffer_age, framebuffer_origin, primary_coverage, previous_holes);
         #[cfg(feature = "wallpaper-runtime")]
         let outcome = outcome.map(|mut outcome| {
             if let EglFrameOutcome::Rendered { commit, .. } = &mut outcome {
@@ -1544,11 +1563,6 @@ impl GlesSceneRenderer {
             }
         } else {
             presented_transition_damage
-        };
-        let presented_transition_damage = if frame.primary_is_complete() {
-            presented_transition_damage
-        } else {
-            OutputDamage::Full
         };
         self.scene_state
             .repaint_planner
