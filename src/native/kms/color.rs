@@ -10,6 +10,14 @@ use super::BlobId;
 
 /// `u64::MAX` = unmanaged; otherwise the CTM blob ID to program (0 = none).
 static MANAGED_CRTC_CTM: AtomicU64 = AtomicU64::new(u64::MAX);
+// The native reactor is the sole color-state publisher. Odd revisions
+// indicate publication in progress; even revisions qualify cache evidence.
+static MANAGED_CRTC_CTM_REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub fn managed_crtc_ctm_revision() -> Option<u64> {
+    let revision = MANAGED_CRTC_CTM_REVISION.load(Ordering::Acquire);
+    (revision & 1 == 0).then_some(revision)
+}
 
 /// The CTM value presentation requests must carry, or `None` while the
 /// compositor has never managed the white point.
@@ -22,10 +30,12 @@ pub fn managed_crtc_ctm() -> Option<u64> {
 
 /// Publish the CTM blob for every following presentation (`None` = identity).
 pub fn set_managed_crtc_ctm(blob: Option<BlobId>) {
+    MANAGED_CRTC_CTM_REVISION.fetch_add(1, Ordering::AcqRel);
     MANAGED_CRTC_CTM.store(
         blob.map_or(0, |blob| u64::from(blob.get())),
         Ordering::Release,
     );
+    MANAGED_CRTC_CTM_REVISION.fetch_add(1, Ordering::Release);
 }
 
 /// CIE 1931 xy of D65, the white point an sRGB panel shows with no transform.

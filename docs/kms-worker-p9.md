@@ -315,3 +315,18 @@ inserting and then deleting the writes. CTM remains live and is not
 cached. Tests compare the new delta builder to the old build-and-remove
 reference and verify prepared writes against ownership, including
 rejection fallbacks. No physical latency measurement is claimed.
+
+### P0–P4 review
+
+The optional TEST_ONLY cache also binds its transition scope to the
+managed CTM publication revision. A color publication in progress is
+ineligible, a changed revision invalidates a cache hit at the final
+confirmation check, and a transition is not recorded if color changed
+during processing. The actual DRM commit remains authoritative; this
+does not serialize color publication with the kernel ioctl. A failed
+late TEST_ONLY (including a re-test after EBUSY) is now reported as
+TestRejected rather than SubmitRejected or real-submit BusyExhausted.
+Regression tests cover an actual cached transition, color invalidation,
+re-warming, and a busy real submit followed by a failed re-test without
+a second real ioctl. Required-test and property-delta-disabling tests
+remain in place.

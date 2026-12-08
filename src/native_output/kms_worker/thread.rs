@@ -56,6 +56,10 @@ pub(crate) trait KmsCommitExecutor: Send + Sync {
     fn property_deltas_enabled(&self) -> bool {
         false
     }
+    /// Independent mutable DRM state which must remain stable for cached
+    /// qualification. Simulated executors have no managed color state.
+    fn overlay_test_color_revision(&self) -> Option<u64> { Some(0) }
+
     fn test_only(&self, _job: &KmsCommitJob) -> Result<(), KmsWorkerSubmitFailure> {
         Ok(())
     }
@@ -1276,7 +1280,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         {
             let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
             prepared_overlays.as_ref().ok().and_then(|updates|
-                super::test_cache::OptionalOverlayTestKey::for_job(&job, &state, updates))
+                super::test_cache::OptionalOverlayTestKey::for_job(&job, &state, updates, executor.overlay_test_color_revision()))
         } else { None };
         let cached_overlay_test = if let Some(key) = &overlay_test_key {
             overlay_test_cache.lookup(key)
@@ -1431,6 +1435,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         let mut revalidate_cached_retry = false;
         loop {
             let mut speculative_rejection = None;
+            let mut revalidation_failed = false;
             let submission = {
                 let _submit_gate = shared
                     .submit_gate
@@ -1446,7 +1451,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     set_worker_phase_locked(&mut state, KmsWorkerPhase::SubmitIoctl);
                     let deltas_enabled = state.property_deltas_enabled;
                     let cached_confirmation_valid = cached_overlay_test
-                        && overlay_test_key.as_ref().is_some_and(|key| key.confirmation_still_matches(&state));
+                        && overlay_test_key.as_ref().is_some_and(|key| key.confirmation_still_matches(&state, executor.overlay_test_color_revision()));
                     let confirmed = if deltas_enabled {
                         state
                             .confirmed_presentation
@@ -1490,6 +1495,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                             job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(elapsed));
                             overlay_test_key = None;
                             overlay_test_cache.clear();
+                            revalidation_failed = test.is_err();
                             test?;
                         } else if cached_overlay_test {
                             shared.metrics.overlay_test_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1545,7 +1551,11 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
             match submission {
                 Ok(Ok(submission)) => {
                     if let Some(key) = overlay_test_key.take() {
-                        overlay_test_cache.record_submission(key, job.token);
+                        if key.context_matches(executor.overlay_test_color_revision()) {
+                            overlay_test_cache.record_submission(key, job.token);
+                        } else {
+                            overlay_test_cache.clear();
+                        }
                     }
                     if let KmsPrimaryUpdate::Framebuffer { in_fence, .. } = &mut job.primary {
                         // The ioctl has consumed the input-fence contract. The
@@ -1692,7 +1702,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     }
                     break;
                 }
-                Ok(Err(failure)) if failure.error.kind == AtomicKmsErrorKind::Busy => {
+                Ok(Err(failure)) if !revalidation_failed && failure.error.kind == AtomicKmsErrorKind::Busy => {
                     dispatch_models.model_mut(service_class).note_busy(monotonic_now_ns());
                     shared
                         .metrics
@@ -1796,13 +1806,12 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         job.identity(),
                         ValidationBaseInvalidationReason::PredecessorTerminal,
                     );
-                    if !publish_event(
-                        &shared,
-                        KmsWorkerEvent::SubmitRejected {
-                            job,
-                            error: failure.error,
-                        },
-                    ) {
+                    let event = if revalidation_failed {
+                        KmsWorkerEvent::TestRejected { job, error: failure.error }
+                    } else {
+                        KmsWorkerEvent::SubmitRejected { job, error: failure.error }
+                    };
+                    if !publish_event(&shared, event) {
                         return;
                     }
                     break;

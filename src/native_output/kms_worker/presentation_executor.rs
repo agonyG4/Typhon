@@ -13,6 +13,10 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
     fn property_deltas_enabled(&self) -> bool {
         self.property_deltas
     }
+
+    fn overlay_test_color_revision(&self) -> Option<u64> {
+        oblivion_one::native::kms::color::managed_crtc_ctm_revision()
+    }
     fn test_primary_geometry(
         &self,
         framebuffer: oblivion_one::native::kms::FramebufferId,

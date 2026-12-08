@@ -22,6 +22,7 @@ struct Scope {
     crtc: u32,
     pool: u64,
     clock: u64,
+    color_revision: u64,
     content: DrmContentType,
     cursor: PresentedCursorState,
     overlays: ConfirmedOverlayAssignments,
@@ -36,8 +37,12 @@ pub(super) struct OptionalOverlayTestKey {
 }
 
 impl OptionalOverlayTestKey {
-    pub(super) fn confirmation_still_matches(&self, state: &WorkerState) -> bool {
-        state.property_deltas_enabled
+    pub(super) fn context_matches(&self, revision: Option<u64>) -> bool {
+        revision == Some(self.scope.color_revision)
+    }
+
+    pub(super) fn confirmation_still_matches(&self, state: &WorkerState, revision: Option<u64>) -> bool {
+        self.context_matches(revision) && state.property_deltas_enabled
             && state.confirmed_presentation.is_some_and(|proof|
                 proof.bundle.token == self.base_token
                     && proof.bundle.output_id == self.scope.output
@@ -48,7 +53,7 @@ impl OptionalOverlayTestKey {
             && self.scope.overlays.iter().all(|update| state.confirmed_overlays.contains(update))
     }
 
-    pub(super) fn for_job(job: &KmsCommitJob, state: &WorkerState, overlays: &[AtomicOverlayUpdate]) -> Option<Self> {
+    pub(super) fn for_job(job: &KmsCommitJob, state: &WorkerState, overlays: &[AtomicOverlayUpdate], color_revision: Option<u64>) -> Option<Self> {
         if !state.property_deltas_enabled
             || !job.primary_coverage.is_complete()
             || !matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
@@ -75,7 +80,7 @@ impl OptionalOverlayTestKey {
         let mut overlays: ConfirmedOverlayAssignments = overlays.iter().copied().collect();
         overlays.sort_unstable_by_key(|u| u.plane_id().get());
         Some(Self { scope: Scope { output: job.output_id, generation: job.output_epoch.get(),
-            crtc: job.crtc_id, pool, clock: target.clock_generation, content: job.content_type(),
+            crtc: job.crtc_id, pool, clock: target.clock_generation, color_revision: color_revision?, content: job.content_type(),
             cursor: snapshot.cursor, overlays }, from, to: framebuffer.get(), base_token: token })
     }
 }
@@ -121,7 +126,7 @@ mod tests {
     fn token(id: u64) -> PageFlipToken { PageFlipToken::new(id).unwrap() }
     fn key(from: u32,to: u32,base: u64) -> OptionalOverlayTestKey {
         OptionalOverlayTestKey { scope: Scope { output: OutputId::from_raw(1).unwrap(),
-            generation: 1, crtc: 7, pool: 2, clock: 1, content: DrmContentType::Graphics,
+            generation: 1, crtc: 7, pool: 2, clock: 1, color_revision: 0, content: DrmContentType::Graphics,
             cursor: PresentedCursorState::hidden(), overlays: smallvec::smallvec![AtomicOverlayUpdate::Attach {
                 plane_id: PlaneId::new(8).unwrap(), framebuffer: FramebufferId::new(70).unwrap(),
                 geometry: AtomicPlaneGeometry::window_at(10,10,20,20).unwrap(),
@@ -159,6 +164,14 @@ mod tests {
         assert!(!cache.lookup(&key(1,2,13)));
         let mut changed = key(12,13,13);
         changed.scope.clock += 1;
+        assert!(!cache.lookup(&changed));
+        let k = key(12,13,13);
+        assert!(k.context_matches(Some(0)));
+        assert!(!k.context_matches(None));
+        assert!(!k.context_matches(Some(2)));
+        cache.record_submission(k,token(14));
+        let mut changed = key(12,13,14);
+        changed.scope.color_revision = 2;
         assert!(!cache.lookup(&changed));
     }
 }
