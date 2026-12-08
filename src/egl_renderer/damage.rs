@@ -340,15 +340,17 @@ pub(crate) fn effect_execution_demand_for_repaint_plan(
     plan: &RepaintPlan,
     output_width: u32,
     output_height: u32,
+    policy: oblivion_one::effects::EffectDemandPlannerPolicy,
 ) -> oblivion_one::effects::EffectExecutionDemand {
     let repair_region =
         super::effect_region_from_output_damage(&plan.repair_damage, output_width, output_height);
     let caller_conservative_full = false;
-    oblivion_one::effects::plan_effect_execution_demand_with_kawase_mode(
+    oblivion_one::effects::plan_effect_execution_demand_with_policy(
         graph,
         &repair_region,
         caller_conservative_full,
         effect_debug_config().kawase_mode() == EffectDebugKawaseMode::Full,
+        policy,
     )
 }
 
@@ -357,6 +359,7 @@ fn effect_execution_demand_for_repaint_plan_with_diagnostics(
     plan: &RepaintPlan,
     output_width: u32,
     output_height: u32,
+    policy: oblivion_one::effects::EffectDemandPlannerPolicy,
 ) -> (
     oblivion_one::effects::EffectExecutionDemand,
     oblivion_one::effects::EffectExecutionDemandDiagnostics,
@@ -364,11 +367,12 @@ fn effect_execution_demand_for_repaint_plan_with_diagnostics(
     let repair_region =
         super::effect_region_from_output_damage(&plan.repair_damage, output_width, output_height);
     let caller_conservative_full = false;
-    oblivion_one::effects::plan_effect_execution_demand_with_diagnostics(
+    oblivion_one::effects::plan_effect_execution_demand_with_policy_and_diagnostics(
         graph,
         &repair_region,
         caller_conservative_full,
         effect_debug_config().kawase_mode() == EffectDebugKawaseMode::Full,
+        policy,
     )
 }
 
@@ -387,6 +391,7 @@ pub(crate) fn resolve_effect_execution_for_repaint_plan(
         output_height,
         None,
         None,
+        oblivion_one::effects::configured_effect_demand_planner_policy(),
     )
 }
 
@@ -400,6 +405,18 @@ pub(crate) fn resolve_effect_execution_for_repaint_plan_with_diagnostics(
     oblivion_one::effects::EffectExecutionDemand,
     EffectExecutionResolutionSnapshot,
 ) {
+    resolve_effect_execution_with_diagnostics_policy(planner, graph, plan, output_width, output_height,
+        oblivion_one::effects::configured_effect_demand_planner_policy())
+}
+
+fn resolve_effect_execution_with_diagnostics_policy(
+    planner: &PartialRepaintPlanner,
+    graph: &oblivion_one::effects::CompiledFrameGraph,
+    plan: &mut RepaintPlan,
+    output_width: u32,
+    output_height: u32,
+    policy: oblivion_one::effects::EffectDemandPlannerPolicy,
+) -> (oblivion_one::effects::EffectExecutionDemand, EffectExecutionResolutionSnapshot) {
     let max_iterations = graph.instances.len().saturating_add(1).max(1);
     let mut snapshot = EffectExecutionResolutionSnapshot::for_plan(
         graph,
@@ -415,6 +432,7 @@ pub(crate) fn resolve_effect_execution_for_repaint_plan_with_diagnostics(
         output_height,
         Some(max_iterations),
         Some(&mut snapshot),
+        policy,
     );
     (demand, snapshot)
 }
@@ -445,6 +463,7 @@ fn resolve_effect_execution_for_repaint_plan_with_iteration_budget(
         output_height,
         Some(max_iterations),
         Some(&mut snapshot),
+        oblivion_one::effects::EffectDemandPlannerPolicy::Legacy,
     );
     (demand, snapshot)
 }
@@ -457,6 +476,7 @@ fn resolve_effect_execution_for_repaint_plan_inner(
     output_height: u32,
     iteration_budget: Option<usize>,
     mut diagnostics: Option<&mut EffectExecutionResolutionSnapshot>,
+    policy: oblivion_one::effects::EffectDemandPlannerPolicy,
 ) -> oblivion_one::effects::EffectExecutionDemand {
     let max_iterations =
         iteration_budget.unwrap_or_else(|| graph.instances.len().saturating_add(1).max(1));
@@ -468,6 +488,7 @@ fn resolve_effect_execution_for_repaint_plan_inner(
                     plan,
                     output_width,
                     output_height,
+                    policy,
                 );
             snapshot.demand_conservative_cause = demand_diagnostics.cause;
             snapshot.graph_metadata_issue = demand_diagnostics.metadata_issue;
@@ -475,7 +496,7 @@ fn resolve_effect_execution_for_repaint_plan_inner(
             snapshot.finish_with_plan(plan);
             demand
         } else {
-            effect_execution_demand_for_repaint_plan(graph, plan, output_width, output_height)
+            effect_execution_demand_for_repaint_plan(graph, plan, output_width, output_height, policy)
         };
         return demand;
     }
@@ -494,12 +515,13 @@ fn resolve_effect_execution_for_repaint_plan_inner(
                     plan,
                     output_width,
                     output_height,
+                    policy,
                 );
             snapshot.demand_conservative_cause = demand_diagnostics.cause;
             snapshot.graph_metadata_issue = demand_diagnostics.metadata_issue;
             demand
         } else {
-            effect_execution_demand_for_repaint_plan(graph, plan, output_width, output_height)
+            effect_execution_demand_for_repaint_plan(graph, plan, output_width, output_height, policy)
         };
         if let Some(snapshot) = diagnostics.as_deref_mut() {
             snapshot.last_execution_region = EffectExecutionRepairSnapshot::from_effect_region(
@@ -522,7 +544,7 @@ fn resolve_effect_execution_for_repaint_plan_inner(
                     snapshot.last_applied_repair != snapshot.last_input_repair;
             }
             let final_demand =
-                effect_execution_demand_for_repaint_plan(graph, plan, output_width, output_height);
+                effect_execution_demand_for_repaint_plan(graph, plan, output_width, output_height, policy);
             if let Some(snapshot) = diagnostics.as_deref_mut() {
                 snapshot.finish_with_plan(plan);
             }
@@ -597,7 +619,7 @@ fn resolve_effect_execution_for_repaint_plan_inner(
                 snapshot.outcome = EffectExecutionResolutionOutcome::RepaintPolicyFull;
             }
             let final_demand =
-                effect_execution_demand_for_repaint_plan(graph, plan, output_width, output_height);
+                effect_execution_demand_for_repaint_plan(graph, plan, output_width, output_height, policy);
             if let Some(snapshot) = diagnostics.as_deref_mut() {
                 snapshot.finish_with_plan(plan);
             }
@@ -620,7 +642,7 @@ fn resolve_effect_execution_for_repaint_plan_inner(
         snapshot.outcome = EffectExecutionResolutionOutcome::IterationExhausted;
     }
     let final_demand =
-        effect_execution_demand_for_repaint_plan(graph, plan, output_width, output_height);
+        effect_execution_demand_for_repaint_plan(graph, plan, output_width, output_height, policy);
     if let Some(snapshot) = diagnostics.as_deref_mut() {
         snapshot.finish_with_plan(plan);
     }

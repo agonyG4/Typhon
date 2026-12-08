@@ -269,14 +269,33 @@ fn direct_plane_validation_key_changes_for_modifier_and_generation() {
     };
     assert_ne!(first, generation_changed);
 }
+/// A private fixture independent of Cargo's target-directory configuration.
+struct SysfsFixture(std::path::PathBuf);
+
+impl SysfsFixture {
+    fn new() -> Self {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let template = std::env::temp_dir().join("typhon-sysfs-XXXXXX");
+        let mut path = template.as_os_str().as_bytes().to_vec();
+        path.push(0);
+        // SAFETY: mkdtemp receives a writable NUL-terminated template.
+        assert!(!unsafe { libc::mkdtemp(path.as_mut_ptr().cast()) }.is_null(),
+            "create sysfs fixture: {}", std::io::Error::last_os_error());
+        path.pop();
+        Self(std::ffi::OsString::from_vec(path).into())
+    }
+}
+
+impl Drop for SysfsFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn connected_connector_for_card_prefers_connected_matching_card_output() {
-    let root = std::env::var_os("CARGO_TARGET_DIR")
-        .map(std::path::PathBuf::from)
-        .expect("tests run with an external Cargo target directory")
-        .join("native-output-tests")
-        .join(std::process::id().to_string());
-    let _ = fs::remove_dir_all(&root);
+    let fixture = SysfsFixture::new();
+    let root = &fixture.0;
     fs::create_dir_all(root.join("card1-DP-1")).unwrap();
     fs::create_dir_all(root.join("card1-HDMI-A-1")).unwrap();
     fs::create_dir_all(root.join("card0-DP-1")).unwrap();
@@ -285,9 +304,8 @@ fn connected_connector_for_card_prefers_connected_matching_card_output() {
     fs::write(root.join("card1-HDMI-A-1/status"), "disconnected\n").unwrap();
     fs::write(root.join("card0-DP-1/status"), "connected\n").unwrap();
 
-    let connector = connected_connector_for_card(Some(Path::new("/dev/dri/card1")), &root)
+    let connector = connected_connector_for_card(Some(Path::new("/dev/dri/card1")), root)
         .expect("connected card1 output should be detected");
-    let _ = fs::remove_dir_all(&root);
 
     assert_eq!(connector.name, "DP-1");
     assert_eq!(connector.vrr_capable, Some(true));
@@ -295,12 +313,8 @@ fn connected_connector_for_card_prefers_connected_matching_card_output() {
 
 #[test]
 fn selected_sysfs_output_uses_connector_id_not_directory_sort_order() {
-    let root = std::env::var_os("CARGO_TARGET_DIR")
-        .map(std::path::PathBuf::from)
-        .expect("tests run with an external Cargo target directory")
-        .join("native-output-tests")
-        .join(format!("selected-connector-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let fixture = SysfsFixture::new();
+    let root = &fixture.0;
     let display_port = root.join("card0-DP-1");
     let hdmi = root.join("card0-HDMI-A-1");
     fs::create_dir_all(&display_port).unwrap();
@@ -314,9 +328,8 @@ fn selected_sysfs_output_uses_connector_id_not_directory_sort_order() {
     fs::write(hdmi.join("vrr_capable"), "0\n").unwrap();
 
     let connector =
-        selected_connector_for_kms_target(Some(Path::new("/dev/dri/card0")), &root, 27, "HDMI-A-1")
+        selected_connector_for_kms_target(Some(Path::new("/dev/dri/card0")), root, 27, "HDMI-A-1")
             .expect("the selected KMS connector must match its sysfs connector ID");
-    let _ = fs::remove_dir_all(&root);
 
     let mut capabilities = NativeOutputCapabilities {
         connector_name: String::from("Display"),
@@ -341,24 +354,16 @@ fn selected_sysfs_output_uses_connector_id_not_directory_sort_order() {
 
 #[test]
 fn selected_sysfs_output_uses_name_only_when_connector_id_metadata_is_absent() {
-    let root = std::env::var_os("CARGO_TARGET_DIR")
-        .map(std::path::PathBuf::from)
-        .expect("tests run with an external Cargo target directory")
-        .join("native-output-tests")
-        .join(format!(
-            "selected-connector-fallback-{}",
-            std::process::id()
-        ));
+    let fixture = SysfsFixture::new();
+    let root = &fixture.0;
     let connector_dir = root.join("card0-eDP-1");
-    let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&connector_dir).unwrap();
     fs::write(connector_dir.join("status"), "connected\n").unwrap();
     fs::write(connector_dir.join("vrr_capable"), "1\n").unwrap();
 
     let connector =
-        selected_connector_for_kms_target(Some(Path::new("/dev/dri/card0")), &root, 27, "eDP-1")
+        selected_connector_for_kms_target(Some(Path::new("/dev/dri/card0")), root, 27, "eDP-1")
             .expect("connector name is the deterministic fallback when connector_id is absent");
-    let _ = fs::remove_dir_all(&root);
 
     assert_eq!(connector.connector_id, None);
     assert_eq!(connector.name, "eDP-1");
@@ -717,22 +722,17 @@ fn control_snapshot_vrr_state_uses_atomic_capability_and_confirmed_pageflip_stat
 
 #[test]
 fn matching_render_node_for_card_uses_same_drm_device_directory() {
-    let root = std::env::var_os("CARGO_TARGET_DIR")
-        .map(std::path::PathBuf::from)
-        .expect("tests run with an external Cargo target directory")
-        .join("native-render-node-tests")
-        .join(std::process::id().to_string());
+    let fixture = SysfsFixture::new();
+    let root = &fixture.0;
     let sysfs = root.join("sys");
     let dri = root.join("dev").join("dri");
     let drm_dir = sysfs.join("card2").join("device").join("drm");
-    let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&drm_dir).unwrap();
     fs::create_dir_all(&dri).unwrap();
     fs::create_dir_all(drm_dir.join("renderD130")).unwrap();
     fs::create_dir_all(drm_dir.join("card2")).unwrap();
 
     let render = matching_render_node_for_card(Path::new("/dev/dri/card2"), &sysfs, &dri);
-    let _ = fs::remove_dir_all(&root);
 
     assert_eq!(render, Some(dri.join("renderD130")));
 }

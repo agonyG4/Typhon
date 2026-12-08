@@ -623,7 +623,7 @@ pub(in crate::egl_renderer::tests) fn native_dock_fixture() -> NativeStackedDiag
     NativeStackedDiagnosticFixture {
         output_size: (1920, 1080),
         output_bounds: EffectRect::new(0, 0, 1920, 1080).expect("native Dock output bounds"),
-        repair: OutputRect::new(1100, 1010, 8, 8),
+        repair: OutputRect::new(1000, 1010, 8, 8),
         effect_a: NativeStackedBackdropEffectSpec {
             id: 1,
             target_bounds: EffectRect::new(90, 144, 952, 889).expect("native Dock A bounds"),

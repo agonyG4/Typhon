@@ -776,7 +776,7 @@ fn bounded_direct_output_overflow_preserves_clip_as_presentation_expansion() {
     };
 
     let direct_demand =
-        effect_execution_demand_for_repaint_plan(&graph, &plan, output_size, output_size);
+        effect_execution_demand_for_repaint_plan(&graph, &plan, output_size, output_size, oblivion_one::effects::EffectDemandPlannerPolicy::Legacy);
     assert!(direct_demand.plan_stats().region_representation_overflows > 0);
     assert_eq!(direct_demand.instances.len(), 1);
     assert_eq!(
@@ -1079,8 +1079,9 @@ fn large_capture_work_does_not_promote_partial_presentation_to_full() {
         ..RepaintPlan::default()
     };
 
-    let (demand, snapshot) = resolve_effect_execution_for_repaint_plan_with_diagnostics(
+    let (demand, snapshot) = resolve_effect_execution_with_diagnostics_policy(
         &planner, &graph, &mut plan, 100, 80,
+        oblivion_one::effects::EffectDemandPlannerPolicy::Legacy,
     );
 
     assert_eq!(snapshot.outcome.as_str(), "converged");

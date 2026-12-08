@@ -594,13 +594,31 @@ fn test_surface(
     }
 }
 
+/// Synthetic opaque fullscreen DMA-BUF metadata. No import or DRM ioctl
+/// is performed by these scene-membership tests.
+fn test_opaque_fullscreen_owner(surface_id: u32) -> RenderableSurface {
+    use oblivion_one::render_backend::buffer::{DmabufBufferHandle, DmabufPlane, DmabufPlaneDescriptor, DrmFormat, DrmModifier};
+    let mut surface = test_surface(surface_id, 1280, 800, SurfacePlacement::absolute_root_at(0, 0));
+    let size = BufferSize::new(1280, 800).unwrap();
+    surface.buffer = CommittedSurfaceBuffer::dmabuf_handle(
+        BufferIdAllocator::default().allocate().unwrap(),
+        DmabufBufferHandle::new(size, DrmFormat::Xrgb8888, vec![DmabufPlane::new(
+            std::fs::File::open("/dev/null").unwrap().into(),
+            DmabufPlaneDescriptor { plane_index: 0, offset: 0, stride: 1280 * 4, modifier: DrmModifier::LINEAR },
+        )]).unwrap(),
+    );
+    surface.opaque_region = SurfaceOpaqueRegion::Full;
+    surface
+}
+
 #[test]
 fn resolved_native_frame_scene_excludes_culled_transition_owner() {
     let socket_name = format!("typhon-frame-membership-{}", process::id());
     let mut server = OwnCompositorServer::bind_cpu_composition(&socket_name)
         .expect("bind compositor for frame-membership regression");
+    server.set_output_size(1280, 800);
     let rear = test_surface(601, 320, 200, SurfacePlacement::root_at(100, 100));
-    let owner = test_surface(602, 1280, 800, SurfacePlacement::absolute_root_at(0, 0));
+    let owner = test_opaque_fullscreen_owner(602);
     let rear_rect =
         PresentationRect::new(100.0, 100.0, 320.0, 200.0).expect("rear presentation rect");
     let settled_rear_rect =
@@ -613,6 +631,7 @@ fn resolved_native_frame_scene_excludes_culled_transition_owner() {
         ],
         Some(602),
     );
+    server.publish_test_presentation_at(1, AnimationTime::from_nanos(0));
     server.start_test_presentation_transition(
         601,
         rear_rect,
@@ -623,7 +642,7 @@ fn resolved_native_frame_scene_excludes_culled_transition_owner() {
     let resolved =
         ResolvedNativeFrameScene::from_server_at(&server, AnimationTime::from_nanos(2_000_000));
 
-    assert_eq!(resolved.surface_ids().collect::<Vec<_>>(), [602]);
+    assert_eq!(resolved.surface_ids().collect::<Vec<_>>(), [602], "{}", server.fullscreen_plan_diagnostic());
     assert!(resolved.presentation.transform_for_root(601).is_none());
     assert_eq!(
         resolved
@@ -1070,6 +1089,7 @@ fn resolved_native_frame_scene_filters_culled_effects_and_restores_them() {
     let socket_name = format!("typhon-frame-effect-{}", process::id());
     let mut server = OwnCompositorServer::bind_cpu_composition(&socket_name)
         .expect("bind compositor for fullscreen effect regression");
+    server.set_output_size(1280, 800);
     let panel = test_surface(611, 320, 200, SurfacePlacement::root_at(80, 70));
     let owner = test_surface(612, 1280, 800, SurfacePlacement::absolute_root_at(0, 0));
     let windows = &[
@@ -1095,14 +1115,15 @@ fn resolved_native_frame_scene_filters_culled_effects_and_restores_them() {
     server.install_native_frame_test_scene(
         vec![
             test_surface(611, 320, 200, SurfacePlacement::root_at(80, 70)),
-            test_surface(612, 1280, 800, SurfacePlacement::absolute_root_at(0, 0)),
+            test_opaque_fullscreen_owner(612),
         ],
         windows,
         Some(612),
     );
+    server.publish_test_presentation_at(1, AnimationTime::from_nanos(0));
     let fullscreen =
         ResolvedNativeFrameScene::from_server_at(&server, AnimationTime::from_nanos(0));
-    assert_eq!(fullscreen.surface_ids().collect::<Vec<_>>(), [612]);
+    assert_eq!(fullscreen.surface_ids().collect::<Vec<_>>(), [612], "{}", server.fullscreen_plan_diagnostic());
     assert!(fullscreen.effects.instances.is_empty());
 
     server.install_native_frame_test_scene(

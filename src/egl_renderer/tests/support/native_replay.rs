@@ -270,6 +270,12 @@ pub(in crate::egl_renderer::tests) fn render_native_stacked_candidate_with_mode(
         false,
         config.kawase_mode() == effects::EffectDebugKawaseMode::Full,
     );
+    // Regional demand only needs the actual capture pass's sampled region;
+    // the full compiled envelope is a legacy upper bound.
+    let b_capture_demand = demand.pass_output_region(b_capture.id)
+        .expect("native B capture is demanded");
+    let dependency_required_region = b_capture_demand.intersect(&a_instance.output_influence_region);
+    assert!(!dependency_required_region.is_empty(), "fixture must exercise a causal checkpoint");
     let a_output_demand = demand
         .output_region(a_id)
         .expect("native A is demanded by B checkpoint")
