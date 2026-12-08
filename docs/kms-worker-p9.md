@@ -36,13 +36,16 @@ prefers an existing compatible plane, can select a different compatible
 plane, and migrates with an atomic attach/detach batch. Failed detaches
 remain retryable from confirmed presented ownership.
 
-The scene promotion planner still selects one window, so simultaneous
-promotion of several independent windows is not enabled. General
-multipane reordering and an overlay-only queue still require a shared
-admission/ownership and scene-proof redesign. READY cursor reordering and
-overlay promotion remain opt-in until real hardware qualification. The
-tests cover the decision boundary, fusion fallback and batch ownership,
-not physical latency or driver qualification.
+The scene planner can select several independent nonoverlapping windows,
+subject to frozen-frame evidence, per-window stability, compatible planes,
+and the combined atomic test. Promotion and multi-overlay planning default
+to enabled; set TYPHON_OVERLAY_PROMOTION=0 to disable all promotion, or
+TYPHON_MULTI_OVERLAY=0 to retain single-window promotion. No launch profile
+is required. Combined test rejection falls back to the composed primary
+and detaches optional overlays, with a 500 ms cooldown.
+General multipane reordering and an overlay-only queue still require a shared
+admission/ownership redesign. READY cursor reordering remains opt-in.
+Hardware qualification and physical latency measurements remain outstanding.
 
 ## Adaptive hold policy
 

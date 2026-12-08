@@ -420,7 +420,14 @@ pub(super) fn queue_explicit_composited_frame(
         primary_cursor_presentation,
         cursor_pin: frozen_cursor_owner.and_then(|owner| owner.pin),
         direct_primary_lease: None,
-        overlay: explicit.plan_overlay_update(kms_backend, server, framebuffer, rendered_scene),
+        overlay: if crate::native_output::scanout::multi_overlay_enabled()
+            && (ready_identity.render_generation != server.render_generation()
+                || cursor_delivery == crate::native_output::presentation::plane::PresentedCursorDelivery::Software)
+        {
+            explicit.overlay_detach_for_direct()
+        } else {
+            explicit.plan_overlay_update(kms_backend, server, framebuffer, rendered_scene)
+        },
         test_only_duration_ns: None,
         pacing_ticket,
         test_policy,

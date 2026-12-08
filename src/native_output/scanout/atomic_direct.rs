@@ -373,7 +373,7 @@ pub(crate) struct DirectScanoutControl {
     pub(crate) overlay_client_probe: OverlayClientProbe,
     /// Client buffers currently scanned out on overlay planes.
     pub(crate) overlay_ownership: OverlayPlaneOwnership,
-    /// Window promotion to the overlay plane is opt-in (`TYPHON_OVERLAY_PROMOTION=1`).
+    /// Window promotion is enabled by default; set TYPHON_OVERLAY_PROMOTION=0 to disable.
     pub(crate) overlay_promotion_enabled: bool,
     /// The last window the scene offered for promotion. A window is promoted
     /// only once it has been offered twice in a row at the same place, so a
@@ -386,6 +386,8 @@ pub(crate) struct DirectScanoutControl {
     pub(crate) overlay_switched_off: bool,
     /// The overlay plane an attach was queued for, until a detach is queued.
     pub(crate) overlay_attached_plane: Option<u32>,
+    pub(crate) overlay_multi_planned: smallvec::SmallVec<[u32; 4]>,
+    pub(crate) overlay_multi_offers: std::collections::BTreeMap<u32, ((u32, u32, u32, u32, u32), u32)>,
     pub(crate) live_lease_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(super) identity_viewport_metadata_logged: bool,
     pub(super) last_debug_candidate: Option<(u32, u64, u64, u64)>,
@@ -419,6 +421,17 @@ pub(crate) fn overlay_promotion_off_path() -> Option<std::path::PathBuf> {
 
 /// Consecutive identical offers before a window is promoted to an overlay.
 pub(crate) const OVERLAY_STABLE_OFFERS: u32 = 4;
+
+/// Absent means enabled; explicit values other than 1 disable the feature.
+pub(crate) fn overlay_flag_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|value| value == "1")
+}
+
+pub(crate) fn multi_overlay_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| overlay_flag_enabled(std::env::var_os("TYPHON_MULTI_OVERLAY").as_deref()))
+}
+
 
 pub(super) fn direct_scanout_debug(message: impl std::fmt::Display) {
     // Called on every direct-scanout evaluation; read the environment once.
@@ -868,10 +881,11 @@ impl DirectScanoutControl {
             validation_cache: DirectPlaneValidationCache::default(),
             overlay_client_probe: OverlayClientProbe::default(),
             overlay_ownership: OverlayPlaneOwnership::default(),
-            overlay_promotion_enabled: std::env::var("TYPHON_OVERLAY_PROMOTION")
-                .is_ok_and(|value| value == "1"),
+            overlay_promotion_enabled: overlay_flag_enabled(std::env::var_os("TYPHON_OVERLAY_PROMOTION").as_deref()),
             overlay_promotion_last: None,
             overlay_attached_plane: None,
+            overlay_multi_planned: Default::default(),
+            overlay_multi_offers: Default::default(),
             overlay_switch_checked_at: None,
             overlay_switched_off: false,
             live_lease_count: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -904,12 +918,16 @@ impl DirectScanoutControl {
     /// Collect the confirmed and potentially queued planes, excluding the
     /// next attachment. A migration detaches old planes in the same ioctl.
     pub(crate) fn overlay_planes_to_detach(&self, keep: Option<u32>) -> smallvec::SmallVec<[u32; 4]> {
+        self.overlay_planes_to_detach_except(keep.as_slice())
+    }
+
+    pub(crate) fn overlay_planes_to_detach_except(&self, keep: &[u32]) -> smallvec::SmallVec<[u32; 4]> {
         let mut planes = smallvec::SmallVec::new();
-        if let Some(id) = self.overlay_attached_plane.filter(|id| Some(*id) != keep) {
-            planes.push(id);
-        }
-        for id in self.overlay_ownership.presented_plane_ids() {
-            if Some(id) != keep && !planes.contains(&id) {
+        for id in self.overlay_attached_plane.into_iter()
+            .chain(self.overlay_multi_planned.iter().copied())
+            .chain(self.overlay_ownership.presented_plane_ids())
+        {
+            if !keep.contains(&id) && !planes.contains(&id) {
                 planes.push(id);
             }
         }
@@ -928,6 +946,7 @@ impl DirectScanoutControl {
         // still confirmed on screen so rejected detaches are retried.
         let planes = self.overlay_planes_to_detach(None);
         self.overlay_attached_plane = None;
+        self.overlay_multi_planned.clear();
         match planes.as_slice() {
             [] => KmsOverlayUpdate::Unchanged,
             &[plane_id] => {
@@ -1074,7 +1093,9 @@ impl DirectScanoutControl {
     pub(super) fn suspend(&mut self) -> io::Result<()> {
         self.overlay_ownership.suspend_for_restore();
         self.overlay_attached_plane = None;
+        self.overlay_multi_planned.clear();
         self.overlay_promotion_last = None;
+        self.overlay_multi_offers.clear();
         self.ownership.suspend_for_restore()?;
         self.inhibit_until_composited_present = true;
         Ok(())

@@ -262,6 +262,23 @@ impl KmsOverlayUpdate {
         Ok(result)
     }
 
+    /// For a primary that still composes every window, detach all planes
+    /// in the rejected optional batch. Attached leases have never been
+    /// submitted to the kernel and may be dropped.
+    pub(crate) fn discard_batch_attachments(&mut self) -> bool {
+        let Self::Batch(updates) = self else { return false; };
+        if !updates.iter().any(|update| matches!(update, Self::Attach { .. })) {
+            return false;
+        }
+        for update in updates.iter_mut() {
+            if let Self::Attach { lease, .. } = update {
+                let plane_id = lease.plane_id();
+                *update = Self::Detach { plane_id };
+            }
+        }
+        true
+    }
+
     /// A combined overlay configuration has no single-plane proof.
     pub(crate) const fn requires_combined_test(&self) -> bool {
         matches!(self, Self::Batch(_))

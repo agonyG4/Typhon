@@ -1776,6 +1776,45 @@ fn independent_fusion_test_rejection_revalidates_and_submits_original_primary() 
 }
 
 #[test]
+fn rejected_multi_overlay_configuration_falls_back_to_composited_primary() {
+    use crate::native_output::scanout::{OverlayPlaneLease, KmsBufferOwners, test_direct_primary_framebuffer};
+    use oblivion_one::native::kms::{AtomicKmsErrorKind, AtomicOverlayUpdate, AtomicPlaneGeometry, FramebufferId};
+    let executor = Arc::new(RecordingExecutor::accepting());
+    *executor.test_outcomes.lock().unwrap() = VecDeque::from([Err(AtomicKmsErrorKind::TestOnlyRejected), Ok(())]);
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let mut job = test_job(335);
+    job.kind = crate::native_output::runtime::AtomicCommitKind::CompositedPrimary {
+        transaction_id: job.transaction_id,
+        frame_id: 335,
+        framebuffer_id: 42,
+    };
+    let identity = job.identity();
+    let transaction = job.transaction_id;
+    let geometry = AtomicPlaneGeometry::fullscreen(640, 360).unwrap();
+    let live = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (fb, buffer, cleanup) = test_direct_primary_framebuffer(70);
+    let attachment = super::KmsOverlayUpdate::Attach {
+        framebuffer: FramebufferId::new(70).unwrap(),
+        geometry,
+        lease: OverlayPlaneLease::new(8, 1, geometry, buffer, fb, live.clone(), &KmsBufferOwners::default()),
+    };
+    job.overlay = super::KmsOverlayUpdate::try_batch(vec![attachment, super::KmsOverlayUpdate::Detach { plane_id: 9 }]).unwrap();
+    reserve_for_test(&handle, job.kind).enqueue(job).unwrap();
+    let events = wait_for_fence_event(&handle, 335, |event| matches!(event, KmsWorkerEvent::Submitted { .. }));
+    assert!(events.iter().any(|event| matches!(event, KmsWorkerEvent::Submitted { ownership }
+        if ownership.job.overlay.kms_updates().unwrap().iter().all(|update| matches!(update, AtomicOverlayUpdate::Detach { .. })))));
+    assert_eq!(cleanup.load(std::sync::atomic::Ordering::Acquire), 1);
+    assert_eq!(live.load(std::sync::atomic::Ordering::Acquire), 0);
+    let requests = executor.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].test_only && requests[1].test_only && !requests[2].test_only);
+    drop(requests);
+    handle.ack_pageflip_identity(identity, transaction).unwrap();
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
+#[test]
 fn combined_overlay_batch_requires_full_test_before_submission() {
     let executor = Arc::new(RecordingExecutor::accepting());
     let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();

@@ -1209,12 +1209,15 @@ fn direct_physical_ownership_rejects_second_submission() {
 }
 
 #[test]
-fn overlay_promotion_is_off_unless_requested_and_suspend_forgets_it() {
+fn overlay_promotion_defaults_on_and_suspend_forgets_it() {
     let mut control = direct_control_for_transition_test();
-    // Opt-in: the environment variable is not set in the test environment.
-    assert!(
-        !control.overlay_promotion_enabled || std::env::var("TYPHON_OVERLAY_PROMOTION").is_ok()
-    );
+    use std::ffi::OsStr;
+    assert!(overlay_flag_enabled(None));
+    assert!(overlay_flag_enabled(Some(OsStr::new("1"))));
+    assert!(!overlay_flag_enabled(Some(OsStr::new("0"))));
+    assert!(!overlay_flag_enabled(Some(OsStr::new("invalid"))));
+    assert_eq!(control.overlay_promotion_enabled,
+        overlay_flag_enabled(std::env::var_os("TYPHON_OVERLAY_PROMOTION").as_deref()));
 
     control.overlay_attached_plane = Some(8);
     control.overlay_promotion_last = Some(((1, 0, 0, 640, 480), 2));
@@ -1399,4 +1402,17 @@ fn unchanged_variable_direct_transaction_does_not_claim_a_physical_presentation(
             .reservation(),
         reservation
     );
+}
+
+
+#[test]
+fn multi_overlay_detach_set_preserves_other_selected_planes() {
+    let mut control = direct_control_for_transition_test();
+    control.overlay_multi_planned.extend([8, 9, 10]);
+    control.overlay_attached_plane = Some(9);
+    assert_eq!(control.overlay_planes_to_detach_except(&[8, 10]).as_slice(), &[9]);
+    let update = control.take_overlay_detach("multi");
+    assert_eq!(update.kms_updates().unwrap().len(), 3);
+    assert!(control.overlay_multi_planned.is_empty());
+    assert!(control.overlay_attached_plane.is_none());
 }

@@ -1077,6 +1077,7 @@ fn publish_terminal_sidecar_return(
 
 fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
     let mut dispatch_models = KmsDispatchModels::default();
+    let mut overlay_batch_cooldown_until_ns = 0;
     let rt_worker = scheduling_qos::current_kms_rt_worker();
     'jobs: loop {
         let Some(work) = take_next_work(&shared) else {
@@ -1173,6 +1174,13 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         }
 
         let mut retries = 0u8;
+        // A rejected combined configuration is not a permanent per-plane
+        // failure. Cool down optional promotion without stalling frames.
+        if matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
+            && monotonic_now_ns() < overlay_batch_cooldown_until_ns
+        {
+            job.overlay.discard_batch_attachments();
+        }
         // Per-plane probe success is not proof of a multi-plane configuration.
         // Qualify the full immutable batch with the actual primary and cursor.
         if job.overlay.requires_combined_test() {
@@ -1236,6 +1244,16 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                             fused_identity,
                             ValidationBaseInvalidationReason::BundleMismatch,
                         );
+                        continue;
+                    }
+                    if failure.error.kind == AtomicKmsErrorKind::TestOnlyRejected
+                        && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
+                        && job.overlay.discard_batch_attachments()
+                    {
+                        overlay_batch_cooldown_until_ns = monotonic_now_ns().saturating_add(500_000_000);
+                        job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(duration_ns));
+                        // Retest primary + detaches, keeping existing visible
+                        // leases alive until the successful real pageflip.
                         continue;
                     }
                     job.test_only_duration_ns = Some(duration_ns);
