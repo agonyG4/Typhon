@@ -329,10 +329,10 @@ impl AtomicEglGbmScanout {
         let Some(atomic) = kms.atomic() else {
             return KmsOverlayUpdate::Unchanged;
         };
-        let Some(overlay) = atomic.discovery().pipeline.overlay_planes.first() else {
+        let overlays = &atomic.discovery().pipeline.overlay_planes;
+        if overlays.is_empty() {
             return KmsOverlayUpdate::Unchanged;
-        };
-        let plane_id = overlay.plane_id.get();
+        }
         if self.direct.overlay_promotion_switched_off() {
             self.direct.overlay_promotion_last = None;
             return self.direct.take_overlay_detach("switched off");
@@ -457,43 +457,56 @@ impl AtomicEglGbmScanout {
             return detach(&mut self.direct);
         };
         let fourcc = scanout_fourcc;
-        let key = OverlayClientProbeKey {
-            overlay_plane_id: plane_id,
-            fourcc,
-            modifier,
-            source_width: width,
-            source_height: height,
-            output_width: width,
-            output_height: height,
-            offset_x: x,
-            offset_y: y,
-        };
-        let (verdict, first_observation) = self.direct.overlay_client_probe.observe(
-            key,
-            overlay.supports(fourcc, modifier),
-            || {
-                atomic
-                    .commit_submitter()
-                    .test_primary_with_overlay(primary_framebuffer, 0, framebuffer_id, geometry)
-                    .map_err(|error| error.to_string())
-            },
-        );
-        if first_observation {
-            println!(
-                "native overlay promotion: window surface={} {} modifier={:#x} {width}x{height}+{x}+{y}: {}",
-                candidate.surface_id,
-                String::from_utf8_lossy(&fourcc.to_le_bytes()),
+        let previous = self.direct.overlay_attached_plane;
+        // Prefer the existing plane to avoid a migration ioctl. Try each
+        // format-compatible plane in deterministic hardware order.
+        let candidates = overlays.iter().enumerate()
+            .filter(|(_, overlay)| Some(overlay.plane_id.get()) == previous)
+            .chain(overlays.iter().enumerate().filter(|(_, overlay)| Some(overlay.plane_id.get()) != previous));
+        let mut selected = None;
+        for (index, overlay) in candidates {
+            if !overlay.supports(fourcc, modifier) {
+                continue;
+            }
+            let plane_id = overlay.plane_id.get();
+            let key = OverlayClientProbeKey {
+                overlay_plane_id: plane_id,
+                fourcc,
                 modifier,
-                verdict.describe(),
+                source_width: width,
+                source_height: height,
+                output_width: width,
+                output_height: height,
+                offset_x: x,
+                offset_y: y,
+            };
+            let (verdict, first_observation) = self.direct.overlay_client_probe.observe(
+                key,
+                true,
+                || {
+                    atomic.commit_submitter()
+                        .test_primary_with_overlay(primary_framebuffer, index, framebuffer_id, geometry)
+                        .map_err(|error| error.to_string())
+                },
             );
+            if first_observation {
+                println!(
+                    "native overlay promotion: plane={plane_id} surface={} {} modifier={:#x} {width}x{height}+{x}+{y}: {}",
+                    candidate.surface_id,
+                    String::from_utf8_lossy(&fourcc.to_le_bytes()),
+                    modifier,
+                    verdict.describe(),
+                );
+            }
+            if matches!(verdict, OverlayClientProbeResult::Accepted) {
+                selected = Some(plane_id);
+                break;
+            }
         }
-        if !matches!(verdict, OverlayClientProbeResult::Accepted) {
-            direct_scanout_debug(format_args!(
-                "overlay promotion refused by TEST_ONLY: {}",
-                verdict.describe()
-            ));
+        let Some(plane_id) = selected else {
             return detach(&mut self.direct);
-        }
+        };
+        let old_planes = self.direct.overlay_planes_to_detach(Some(plane_id));
         if self.direct.overlay_attached_plane != Some(plane_id) {
             direct_scanout_debug(format_args!(
                 "overlay promotion: attach plane={plane_id} surface={} {width}x{height}+{x}+{y}",
@@ -501,7 +514,7 @@ impl AtomicEglGbmScanout {
             ));
         }
         self.direct.overlay_attached_plane = Some(plane_id);
-        KmsOverlayUpdate::Attach {
+        let attachment = KmsOverlayUpdate::Attach {
             framebuffer: framebuffer_id,
             geometry,
             lease: OverlayPlaneLease::new(
@@ -513,6 +526,14 @@ impl AtomicEglGbmScanout {
                 std::sync::Arc::clone(&self.direct.live_lease_count),
                 server.kms_buffer_owners(),
             ),
+        };
+        if old_planes.is_empty() {
+            attachment
+        } else {
+            let mut changes = Vec::with_capacity(old_planes.len() + 1);
+            changes.extend(old_planes.into_iter().map(|plane_id| KmsOverlayUpdate::Detach { plane_id }));
+            changes.push(attachment);
+            KmsOverlayUpdate::try_batch(changes).expect("migration has disjoint valid overlay planes")
         }
     }
 

@@ -1776,6 +1776,33 @@ fn independent_fusion_test_rejection_revalidates_and_submits_original_primary() 
 }
 
 #[test]
+fn combined_overlay_batch_requires_full_test_before_submission() {
+    let executor = Arc::new(RecordingExecutor::accepting());
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let mut job = test_job(335);
+    let identity = job.identity();
+    let transaction = job.transaction_id;
+    job.overlay = super::KmsOverlayUpdate::try_batch(vec![
+        super::KmsOverlayUpdate::Detach { plane_id: 8 },
+        super::KmsOverlayUpdate::Detach { plane_id: 9 },
+    ]).unwrap();
+    assert_eq!(job.test_policy.effective(), KmsTestOnlyPolicy::Skip);
+    reserve_for_test(&handle, job.kind).enqueue(job).unwrap();
+    let events = wait_for_fence_event(&handle, 335, |event| matches!(event, KmsWorkerEvent::Submitted { .. }));
+    assert!(events.iter().any(|event| matches!(event, KmsWorkerEvent::Submitted { ownership }
+        if ownership.job.overlay.kms_updates().unwrap().len() == 2
+        && ownership.job.test_only_duration_ns.is_some())));
+    let requests = executor.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].test_only);
+    assert!(!requests[1].test_only);
+    drop(requests);
+    handle.ack_pageflip_identity(identity, transaction).unwrap();
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
+#[test]
 fn plane_fusion_refuses_conflicting_crtc_properties() {
     let job = test_job(335);
     let mut sidecar = test_sidecar(&job, 902, CursorSidecarCoupling::Independent);

@@ -901,6 +901,21 @@ impl DirectScanoutControl {
         self.overlay_switched_off
     }
 
+    /// Collect the confirmed and potentially queued planes, excluding the
+    /// next attachment. A migration detaches old planes in the same ioctl.
+    pub(crate) fn overlay_planes_to_detach(&self, keep: Option<u32>) -> smallvec::SmallVec<[u32; 4]> {
+        let mut planes = smallvec::SmallVec::new();
+        if let Some(id) = self.overlay_attached_plane.filter(|id| Some(*id) != keep) {
+            planes.push(id);
+        }
+        for id in self.overlay_ownership.presented_plane_ids() {
+            if Some(id) != keep && !planes.contains(&id) {
+                planes.push(id);
+            }
+        }
+        planes
+    }
+
     /// The detach to carry with the next commit when an overlay may still be
     /// attached; `Unchanged` otherwise. Leaves the settling count alone, since
     /// a window that is still settling keeps counting.
@@ -909,14 +924,21 @@ impl DirectScanoutControl {
         reason: &str,
     ) -> crate::native_output::kms_worker::KmsOverlayUpdate {
         use crate::native_output::kms_worker::KmsOverlayUpdate;
-        self.overlay_attached_plane
-            .take()
-            .map_or(KmsOverlayUpdate::Unchanged, |plane_id| {
-                direct_scanout_debug(format_args!(
-                    "overlay promotion: detach plane={plane_id} ({reason})"
-                ));
+        // A queued detach is not physical evidence. Include every plane
+        // still confirmed on screen so rejected detaches are retried.
+        let planes = self.overlay_planes_to_detach(None);
+        self.overlay_attached_plane = None;
+        match planes.as_slice() {
+            [] => KmsOverlayUpdate::Unchanged,
+            &[plane_id] => {
+                direct_scanout_debug(format_args!("overlay promotion: detach plane={plane_id} ({reason})"));
                 KmsOverlayUpdate::Detach { plane_id }
-            })
+            }
+            _ => KmsOverlayUpdate::try_batch(planes.into_iter().map(|plane_id| {
+                direct_scanout_debug(format_args!("overlay promotion: detach plane={plane_id} ({reason})"));
+                KmsOverlayUpdate::Detach { plane_id }
+            }).collect()).expect("unique nonzero overlay planes"),
+        }
     }
 
     /// Record that the scene offered `offer` (surface and promoted rectangle)
@@ -974,6 +996,7 @@ impl DirectScanoutControl {
     pub(crate) fn disarm_drm_cleanup(&mut self) {
         self.framebuffer_cache.clear_disarmed();
         self.ownership.disarm_drm_cleanup();
+        self.overlay_ownership.disarm_drm_cleanup();
     }
 
     pub(crate) fn complete_composited_transition(

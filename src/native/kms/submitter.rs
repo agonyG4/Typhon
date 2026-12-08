@@ -75,7 +75,7 @@ impl AtomicCommitSubmitter {
             test_only,
             presentation_mode,
             content_type,
-            None,
+            &[],
             None,
         )
     }
@@ -107,7 +107,7 @@ impl AtomicCommitSubmitter {
             test_only,
             presentation_mode,
             content_type,
-            Some(overlay),
+            std::slice::from_ref(&overlay),
             None,
         )
     }
@@ -130,7 +130,7 @@ impl AtomicCommitSubmitter {
             test_only,
             OutputPresentationMode::Vsync,
             DrmContentType::Graphics,
-            None,
+            &[],
             None,
         )
     }
@@ -156,7 +156,7 @@ impl AtomicCommitSubmitter {
             test_only,
             presentation_mode,
             content_type,
-            None,
+            &[],
             None,
         )
     }
@@ -194,7 +194,7 @@ impl AtomicCommitSubmitter {
             true,
             presentation_mode,
             content_type,
-            None,
+            &[],
             None,
         )
         .map(|_| ())
@@ -215,7 +215,7 @@ impl AtomicCommitSubmitter {
             true,
             OutputPresentationMode::Vsync,
             DrmContentType::Graphics,
-            None,
+            &[],
             None,
         )
         .map(|_| ())
@@ -290,6 +290,22 @@ impl AtomicCommitSubmitter {
         )
     }
 
+    /// Test exactly the same combined overlay writes as the real commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn test_primary_with_overlay_updates(
+        &self,
+        framebuffer: FramebufferId,
+        token: PageFlipToken,
+        cursor: Option<&AtomicCursorVisualState>,
+        touch_cursor: bool,
+        presentation_mode: OutputPresentationMode,
+        content_type: DrmContentType,
+        overlays: &[super::AtomicOverlayUpdate],
+    ) -> Result<(), AtomicKmsError> {
+        self.submit_primary_inner(framebuffer, token, cursor, touch_cursor, None, false, true,
+            presentation_mode, content_type, overlays, None).map(|_| ())
+    }
+
     /// Worker-only real primary update; confirmed state must belong to the
     /// same output lifetime and follow a matching physical pageflip.
     #[doc(hidden)]
@@ -304,7 +320,7 @@ impl AtomicCommitSubmitter {
         request_out_fence: bool,
         presentation_mode: OutputPresentationMode,
         content_type: DrmContentType,
-        overlay: Option<super::AtomicOverlayUpdate>,
+        overlay: &[super::AtomicOverlayUpdate],
         confirmed: Option<(OutputPresentationMode, DrmContentType)>,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
         self.submit_primary_inner(
@@ -334,7 +350,7 @@ impl AtomicCommitSubmitter {
         test_only: bool,
         presentation_mode: OutputPresentationMode,
         content_type: DrmContentType,
-        overlay: Option<super::AtomicOverlayUpdate>,
+        overlay: &[super::AtomicOverlayUpdate],
         confirmed: Option<(OutputPresentationMode, DrmContentType)>,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
         // This pointer is request-local and remains valid until the ioctl
@@ -388,14 +404,14 @@ impl AtomicCommitSubmitter {
         } else if test_only && !presentation_mode.is_async() {
             request.set_test_input_fence_none(&self.pipeline)?;
         }
-        if let Some(update) = overlay {
+        if !overlay.is_empty() {
             if presentation_mode.is_async() {
                 return Err(AtomicKmsError::new(
                     AtomicKmsErrorKind::Unsupported,
                     "Async pageflip cannot mutate overlay-plane state",
                 ));
             }
-            request.append_overlay_update(&self.pipeline, update)?;
+            request.append_overlay_updates(&self.pipeline, overlay)?;
         }
         let omitted_properties = if !test_only && let Some(confirmed) = confirmed {
             request.omit_confirmed_presentation_properties(
@@ -525,7 +541,7 @@ impl AtomicCommitSubmitter {
             true,
             presentation_mode,
             content_type,
-            None,
+            &[],
             None,
         )
         .map(|_| ())

@@ -1270,6 +1270,28 @@ fn a_settling_window_keeps_counting_while_a_stale_overlay_is_detached() {
 }
 
 #[test]
+fn overlay_migration_and_rejected_detach_keep_confirmed_plane_authority() {
+    use crate::native_output::kms_worker::KmsOverlayUpdate;
+    use crate::native_output::scanout::{OverlayPlaneLease, KmsBufferOwners, test_direct_primary_framebuffer};
+    let mut control = direct_control_for_transition_test();
+    let (framebuffer, buffer, cleanup) = test_direct_primary_framebuffer(70);
+    let geometry = oblivion_one::native::kms::AtomicPlaneGeometry::fullscreen(640, 360).unwrap();
+    let lease = OverlayPlaneLease::new(8, 1, geometry, buffer, framebuffer,
+        std::sync::Arc::clone(&control.live_lease_count), &KmsBufferOwners::default());
+    control.overlay_ownership.present_completed(Some(lease), None);
+    control.overlay_attached_plane = Some(9);
+    assert_eq!(control.overlay_planes_to_detach(Some(9)).as_slice(), &[8]);
+    let detach = control.take_overlay_detach("test migration");
+    assert_eq!(detach.kms_updates().unwrap().len(), 2);
+    drop(detach); // No physical confirmation; the old overlay is still displayed.
+    assert_eq!(cleanup.load(Ordering::Acquire), 0);
+    assert!(matches!(control.take_overlay_detach("retry"), KmsOverlayUpdate::Detach { plane_id: 8 }));
+    drop(control.overlay_ownership.present_completed(None, Some(8)));
+    assert_eq!(cleanup.load(Ordering::Acquire), 1);
+    assert!(matches!(control.take_overlay_detach("done"), KmsOverlayUpdate::Unchanged));
+}
+
+#[test]
 fn the_ab_switch_file_turns_promotion_off_and_on_again() {
     let dir = std::env::temp_dir().join(format!("typhon-overlay-switch-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

@@ -2499,6 +2499,23 @@ fn overlay_update_attaches_or_detaches_the_named_overlay_plane() {
 }
 
 #[test]
+fn overlay_batch_validates_disjoint_planes_before_appending() {
+    let mut pipeline = pipeline_with_overlay(8);
+    pipeline.overlay_planes.push(overlay_properties(9));
+    let a = AtomicOverlayUpdate::Detach { plane_id: PlaneId::new(8).unwrap() };
+    let b = AtomicOverlayUpdate::Detach { plane_id: PlaneId::new(9).unwrap() };
+    let mut request = AtomicRequest::new();
+    request.append_overlay_updates(&pipeline, &[a, b]).unwrap();
+    assert_eq!(request.assignment_count(), 4);
+    let mut invalid = AtomicRequest::new();
+    assert_eq!(invalid.append_overlay_updates(&pipeline, &[a, a]).unwrap_err().kind, AtomicKmsErrorKind::DuplicateAssignment);
+    assert_eq!(invalid.assignment_count(), 0);
+    let unknown = AtomicOverlayUpdate::Detach { plane_id: PlaneId::new(99).unwrap() };
+    assert_eq!(invalid.append_overlay_updates(&pipeline, &[a, unknown]).unwrap_err().kind, AtomicKmsErrorKind::MissingObject);
+    assert_eq!(invalid.assignment_count(), 0);
+}
+
+#[test]
 fn overlay_update_for_an_unknown_plane_is_a_missing_object() {
     let pipeline = pipeline_with_overlay(8);
     let mut request = AtomicRequest::new();

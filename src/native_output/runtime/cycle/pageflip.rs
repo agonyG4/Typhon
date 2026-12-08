@@ -4788,16 +4788,8 @@ impl NativeRuntime {
                         .iter_mut()
                         .find(|ownership| ownership.job.token == pageflip_token)
                     {
-                        use crate::native_output::kms_worker::KmsOverlayUpdate;
-                        let retired = match std::mem::take(&mut ownership.job.overlay) {
-                            KmsOverlayUpdate::Unchanged => Vec::new(),
-                            KmsOverlayUpdate::Detach { plane_id } => {
-                                scanout.complete_overlay_flip(None, Some(plane_id))
-                            }
-                            KmsOverlayUpdate::Attach { lease, .. } => {
-                                scanout.complete_overlay_flip(Some(lease), None)
-                            }
-                        };
+                        let retired = std::mem::take(&mut ownership.job.overlay)
+                            .complete(|attached, detached| scanout.complete_overlay_flip(attached, detached));
                         drop(retired);
                     }
                     let sidecar_transaction_id = worker_promotion

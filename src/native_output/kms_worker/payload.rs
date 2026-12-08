@@ -189,6 +189,7 @@ pub(crate) enum KmsPrimaryUpdate {
 pub(crate) enum KmsOverlayUpdate {
     #[default]
     Unchanged,
+    Batch(Vec<KmsOverlayUpdate>),
     Detach {
         plane_id: u32,
     },
@@ -200,29 +201,92 @@ pub(crate) enum KmsOverlayUpdate {
 }
 
 impl KmsOverlayUpdate {
-    /// The KMS-level change, or `None` when the overlay plane is untouched or
-    /// names a plane ID that is zero.
+    /// Construct a flat, conflict-free overlay batch. Errors return every
+    /// lease to the caller; a rejected fusion never consumes ownership.
+    pub(crate) fn try_batch(updates: Vec<Self>) -> Result<Self, Vec<Self>> {
+        let mut seen = smallvec::SmallVec::<[u32; 4]>::new();
+        for update in &updates {
+            let Some(kms) = update.kms_update() else { return Err(updates); };
+            let id = kms.plane_id().get();
+            if seen.contains(&id) {
+                return Err(updates);
+            }
+            seen.push(id);
+        }
+        Ok(match updates.len() {
+            0 => Self::Unchanged,
+            1 => updates.into_iter().next().unwrap(),
+            _ => Self::Batch(updates),
+        })
+    }
+
+    /// Convert one leaf update. Batch validation happens before any ioctl.
     pub(crate) fn kms_update(&self) -> Option<oblivion_one::native::kms::AtomicOverlayUpdate> {
         use oblivion_one::native::kms::{AtomicOverlayUpdate, PlaneId};
         match self {
-            Self::Unchanged => None,
+            Self::Unchanged | Self::Batch(_) => None,
             Self::Detach { plane_id } => Some(AtomicOverlayUpdate::Detach {
                 plane_id: PlaneId::new(*plane_id)?,
             }),
-            Self::Attach {
-                framebuffer,
-                geometry,
-                lease,
-            } => Some(AtomicOverlayUpdate::Attach {
-                plane_id: PlaneId::new(lease.plane_id())?,
-                framebuffer: *framebuffer,
-                geometry: *geometry,
-            }),
+            Self::Attach { framebuffer, geometry, lease }
+                if framebuffer.get() == lease.framebuffer_id() && *geometry == lease.geometry() =>
+            {
+                Some(AtomicOverlayUpdate::Attach {
+                    plane_id: PlaneId::new(lease.plane_id())?,
+                    framebuffer: *framebuffer,
+                    geometry: *geometry,
+                })
+            }
+            Self::Attach { .. } => None,
         }
+    }
+
+    pub(crate) fn kms_updates(&self) -> Result<smallvec::SmallVec<[oblivion_one::native::kms::AtomicOverlayUpdate; 4]>, oblivion_one::native::kms::AtomicKmsError> {
+        use oblivion_one::native::kms::{AtomicKmsError, AtomicKmsErrorKind};
+        let leaves = match self {
+            Self::Unchanged => &[][..],
+            Self::Batch(updates) if updates.len() >= 2 => updates.as_slice(),
+            _ => std::slice::from_ref(self),
+        };
+        let mut result = smallvec::SmallVec::<[oblivion_one::native::kms::AtomicOverlayUpdate; 4]>::new();
+        for leaf in leaves {
+            let update = leaf.kms_update().ok_or_else(|| AtomicKmsError::new(
+                AtomicKmsErrorKind::InvalidGeometry,
+                "invalid overlay plane, nested batch or lease mismatch",
+            ))?;
+            if result.iter().any(|earlier| earlier.plane_id() == update.plane_id()) {
+                return Err(AtomicKmsError::new(AtomicKmsErrorKind::DuplicateAssignment, "duplicate overlay plane in commit"));
+            }
+            result.push(update);
+        }
+        Ok(result)
+    }
+
+    /// A combined overlay configuration has no single-plane proof.
+    pub(crate) const fn requires_combined_test(&self) -> bool {
+        matches!(self, Self::Batch(_))
     }
 
     pub(crate) const fn is_unchanged(&self) -> bool {
         matches!(self, Self::Unchanged)
+    }
+
+    /// Retire all affected overlays at the same confirmed pageflip. Return
+    /// the old leases only after every new plane owner has been installed.
+    pub(crate) fn complete(self, mut present: impl FnMut(Option<OverlayPlaneLease>, Option<u32>) -> Vec<OverlayPlaneLease>) -> Vec<OverlayPlaneLease> {
+        let mut retired = Vec::new();
+        fn apply(update: KmsOverlayUpdate, present: &mut impl FnMut(Option<OverlayPlaneLease>, Option<u32>) -> Vec<OverlayPlaneLease>, retired: &mut Vec<OverlayPlaneLease>) {
+            match update {
+                KmsOverlayUpdate::Unchanged => {}
+                KmsOverlayUpdate::Detach { plane_id } => retired.extend(present(None, Some(plane_id))),
+                KmsOverlayUpdate::Attach { lease, .. } => retired.extend(present(Some(lease), None)),
+                KmsOverlayUpdate::Batch(updates) => {
+                    for update in updates { apply(update, present, retired); }
+                }
+            }
+        }
+        apply(self, &mut present, &mut retired);
+        retired
     }
 }
 
@@ -794,6 +858,39 @@ mod overlay_update_tests {
             })
         );
         assert_eq!(KmsOverlayUpdate::Detach { plane_id: 0 }.kms_update(), None);
+    }
+
+    #[test]
+    fn overlay_batch_rejects_conflicts_and_preserves_leases() {
+        let (framebuffer, buffer, cleanup) = test_direct_primary_framebuffer(70);
+        let geometry = AtomicPlaneGeometry::fullscreen(640, 360).unwrap();
+        let live = Arc::new(AtomicU64::new(0));
+        let attach = KmsOverlayUpdate::Attach {
+            framebuffer: FramebufferId::new(70).unwrap(),
+            geometry,
+            lease: OverlayPlaneLease::new(8, 1, geometry, buffer, framebuffer, Arc::clone(&live),
+                &crate::native_output::scanout::KmsBufferOwners::default()),
+        };
+        let returned = KmsOverlayUpdate::try_batch(vec![attach, KmsOverlayUpdate::Detach { plane_id: 8 }]).unwrap_err();
+        assert_eq!(live.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(cleanup.load(std::sync::atomic::Ordering::Acquire), 0);
+        let mut returned = returned;
+        returned.pop();
+        returned.push(KmsOverlayUpdate::Detach { plane_id: 9 });
+        let batch = KmsOverlayUpdate::try_batch(returned).unwrap();
+        assert_eq!(batch.kms_updates().unwrap().len(), 2);
+        let mut seen = Vec::new();
+        let mut held = Vec::new();
+        let retired = batch.complete(|attached, detached| {
+            seen.push(attached.as_ref().map(|lease| lease.plane_id()).or(detached).unwrap());
+            held.extend(attached);
+            Vec::new()
+        });
+        assert_eq!(seen, vec![8, 9]);
+        assert!(retired.is_empty());
+        assert_eq!(live.load(std::sync::atomic::Ordering::Acquire), 1);
+        drop(held);
+        assert_eq!(live.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 
     #[test]

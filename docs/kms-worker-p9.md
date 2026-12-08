@@ -26,10 +26,23 @@ primary that preserves the cursor plane. Pull-in preserves input age and
 never postpones the original freshness deadline. The ordinary arbiter and
 one-successor capacity remain unchanged.
 
-General multipane reordering or an overlay-only queue is not enabled;
-those require a shared admission/ownership redesign. Reordering remains
-opt-in until real hardware qualification. The tests cover the decision
-boundary and fusion fallback, not physical latency or driver qualification.
+A primary bundle can now carry multiple disjoint overlay-plane writes.
+The worker validates the full set and lease identity, requires combined
+TEST_ONLY for a multi-overlay batch, and promotes or retires every affected
+lease on the same confirmed pageflip. The request builder rejects duplicate
+or unknown planes before appending any overlay writes. Common empty/single
+update conversion uses inline storage. The experimental promotion planner
+prefers an existing compatible plane, can select a different compatible
+plane, and migrates with an atomic attach/detach batch. Failed detaches
+remain retryable from confirmed presented ownership.
+
+The scene promotion planner still selects one window, so simultaneous
+promotion of several independent windows is not enabled. General
+multipane reordering and an overlay-only queue still require a shared
+admission/ownership and scene-proof redesign. READY cursor reordering and
+overlay promotion remain opt-in until real hardware qualification. The
+tests cover the decision boundary, fusion fallback and batch ownership,
+not physical latency or driver qualification.
 
 ## Adaptive hold policy
 

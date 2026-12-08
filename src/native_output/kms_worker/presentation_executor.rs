@@ -40,32 +40,21 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             KmsCursorUpdate::Set(state) => Some(state),
             KmsCursorUpdate::Disable | KmsCursorUpdate::Unchanged => None,
         };
-        let overlay = job.overlay.kms_update();
-        if !job.overlay.is_unchanged() && overlay.is_none() {
-            return Err(KmsWorkerSubmitFailure {
-                error: AtomicKmsError::new(
-                    AtomicKmsErrorKind::MissingObject,
-                    "overlay update names a zero plane ID",
-                ),
-            });
-        }
+        let overlay = job.overlay.kms_updates().map_err(|error| KmsWorkerSubmitFailure { error })?;
         let test = match &job.primary {
-            KmsPrimaryUpdate::Framebuffer { framebuffer, .. } if overlay.is_some() => self
+            KmsPrimaryUpdate::Framebuffer { framebuffer, .. } if !overlay.is_empty() => self
                 .submitter
-                .submit_primary_with_overlay_update(
+                .test_primary_with_overlay_updates(
                     *framebuffer,
                     job.token,
                     cursor,
                     touch_cursor,
-                    None,
-                    false,
-                    true,
                     presentation_mode,
                     content_type,
-                    overlay.expect("overlay presence was checked by the guard"),
+                    &overlay,
                 )
                 .map(|_| ()),
-            KmsPrimaryUpdate::Unchanged if overlay.is_some() => Err(AtomicKmsError::new(
+            KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => Err(AtomicKmsError::new(
                 AtomicKmsErrorKind::Unsupported,
                 "overlay-only commits are not supported yet",
             )),
@@ -176,15 +165,7 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             }
             _ => None,
         };
-        let overlay = job.overlay.kms_update();
-        if !job.overlay.is_unchanged() && overlay.is_none() {
-            return Err(KmsWorkerSubmitFailure {
-                error: AtomicKmsError::new(
-                    AtomicKmsErrorKind::MissingObject,
-                    "overlay update names a zero plane ID",
-                ),
-            });
-        }
+        let overlay = job.overlay.kms_updates().map_err(|error| KmsWorkerSubmitFailure { error })?;
         let submission = match &job.primary {
             KmsPrimaryUpdate::Framebuffer {
                 framebuffer,
@@ -199,10 +180,10 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                 *request_out_fence,
                 presentation_mode,
                 content_type,
-                overlay,
+                &overlay,
                 confirmed,
             ),
-            KmsPrimaryUpdate::Unchanged if overlay.is_some() => Err(AtomicKmsError::new(
+            KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => Err(AtomicKmsError::new(
                 AtomicKmsErrorKind::Unsupported,
                 "overlay-only commits are not supported yet",
             )),

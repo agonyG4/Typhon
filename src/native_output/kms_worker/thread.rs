@@ -918,7 +918,8 @@ impl IndependentFusionFallback {
             && job.owners.cursor().is_none()
             && matches!(job.primary_cursor_presentation, super::KmsPrimaryCursorPresentation::Preserve)
             && (job.test_policy.primary == KmsTestOnlyPolicy::Required
-                || sidecar.test_policy == KmsTestOnlyPolicy::Required))
+                || sidecar.test_policy == KmsTestOnlyPolicy::Required
+                || job.overlay.requires_combined_test()))
         .then(|| Self {
             sidecar: sidecar.clone(),
             original_owners: job.owners.clone(),
@@ -1172,6 +1173,11 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         }
 
         let mut retries = 0u8;
+        // Per-plane probe success is not proof of a multi-plane configuration.
+        // Qualify the full immutable batch with the actual primary and cursor.
+        if job.overlay.requires_combined_test() {
+            job.test_policy.primary = KmsTestOnlyPolicy::Required;
+        }
         while matches!(job.test_policy.effective(), KmsTestOnlyPolicy::Required) {
             set_worker_phase(&shared, KmsWorkerPhase::TestOnly);
             let test = {

@@ -716,6 +716,30 @@ impl AtomicRequest {
         Ok(())
     }
 
+    /// Validate the complete write set before appending any overlay writes.
+    pub fn append_overlay_updates(
+        &mut self,
+        pipeline: &AtomicPipelineProperties,
+        updates: &[AtomicOverlayUpdate],
+    ) -> Result<(), AtomicKmsError> {
+        for (index, update) in updates.iter().enumerate() {
+            let id = update.plane_id();
+            if id == pipeline.plane
+                || pipeline.cursor_plane.as_ref().is_some_and(|cursor| cursor.plane_id == id.get())
+                || !pipeline.overlay_planes.iter().any(|plane| plane.plane_id == id)
+            {
+                return Err(AtomicKmsError::new(AtomicKmsErrorKind::MissingObject, "invalid overlay plane in batch"));
+            }
+            if updates[..index].iter().any(|previous| previous.plane_id() == id) {
+                return Err(AtomicKmsError::new(AtomicKmsErrorKind::DuplicateAssignment, "duplicate overlay plane in batch"));
+            }
+        }
+        for &update in updates {
+            self.append_overlay_update(pipeline, update)?;
+        }
+        Ok(())
+    }
+
     /// Apply `update` to the matching overlay plane of `pipeline`. Fails with
     /// `MissingObject` when the pipeline does not expose that plane.
     pub fn append_overlay_update(

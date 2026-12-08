@@ -136,6 +136,10 @@ impl OverlayPlaneOwnership {
     ) -> Result<(), Box<SubmittedOverlayFlipError>> {
         let error = if self.submitted.is_some() {
             Some("overlay submitted ownership already exists")
+        } else if submitted.detached_planes.iter().enumerate().any(|(index, id)| {
+            *id == 0 || submitted.detached_planes[..index].contains(id)
+        }) || submitted.attached.iter().any(|lease| lease.plane_id == 0) {
+            Some("overlay flip contains zero or repeated plane ID")
         } else if submitted.attached.iter().enumerate().any(|(index, lease)| {
             submitted.attached[..index]
                 .iter()
@@ -443,6 +447,27 @@ mod tests {
                 .is_err()
         );
         assert!(!ownership.has_submitted());
+    }
+
+    #[test]
+    fn several_overlays_retire_together_and_repeated_detaches_are_rejected() {
+        let live = Arc::new(AtomicU64::new(0));
+        let mut ownership = OverlayPlaneOwnership::default();
+        let (first, first_cleanup) = lease(8, 70, &live);
+        let (second, second_cleanup) = lease(9, 71, &live);
+        ownership.accept_submitted(flip(1, 1, vec![first, second], vec![])).unwrap();
+        ownership.complete_pageflip(tx(1), token(1)).unwrap();
+        assert!(ownership.accept_submitted(flip(2, 2, vec![], vec![8, 8])).is_err());
+        ownership.accept_submitted(flip(3, 3, vec![], vec![8, 9])).unwrap();
+        assert_eq!(live.load(Ordering::Acquire), 2);
+        let retired = ownership.complete_pageflip(tx(3), token(3)).unwrap();
+        assert_eq!(retired.len(), 2);
+        assert_eq!(first_cleanup.load(Ordering::Acquire), 0);
+        assert_eq!(second_cleanup.load(Ordering::Acquire), 0);
+        drop(retired);
+        assert_eq!(first_cleanup.load(Ordering::Acquire), 1);
+        assert_eq!(second_cleanup.load(Ordering::Acquire), 1);
+        assert!(ownership.is_empty());
     }
 
     #[test]
