@@ -433,6 +433,7 @@ fn test_frame(
             .expect("test batch ID is nonzero"),
     );
     RenderedOutputFrame {
+        overlay_plan: None,
         output_id: swapchain.output_id,
         id: frame_id,
         transaction_id: OutputTransactionId::new(

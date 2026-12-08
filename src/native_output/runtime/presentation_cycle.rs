@@ -2786,6 +2786,8 @@ impl NativeRuntime {
                         });
                         #[rustfmt::skip] let render_result = explicit.render_frame(
                             server,
+                            kms_backend,
+                            worker_mode && kms_commit_worker.is_some(),
                             output_transactions,
                             input_state,
                             *cursor_render_mode,

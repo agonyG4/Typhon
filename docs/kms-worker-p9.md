@@ -104,3 +104,29 @@ comparable live measurements.
 
 No live session switch, install or hardware qualification was performed in
 this series. The installed KWin package was 6.8.4-1.1 at the time of review.
+
+### P4.7–P4.13 layer-composition follow-up
+
+Overlay intents are now selected and pinned before rendering, retained by
+the render settlement context and the exact READY frame, and consumed only
+after worker admission. The plan matches output, epoch, transaction, frame,
+framebuffer, pool, render generation and live scene generation. No
+per-plane DRM TEST_ONLY is issued by the reactor for promotion; the worker
+tests the complete submitted configuration, including single attachments.
+A bounded bipartite matching chooses a maximum number of compatible planes,
+prefers presented placements where possible, and does not rely on zpos for
+overlapping rectangles. Source and destination crop bounds, integer 1:1
+sampling, and aligned rectangle disjointness are checked before admission.
+Unselected and stale plans release speculative buffer pins automatically.
+Single or multiple rejected attachments fall back to a complete composed
+primary and explicit detaches; tearing is blocked while overlay retirement
+is required.
+
+This is a full-primary composition path: no promoted pixels are omitted
+from GLES yet. Screencopy continues to use the complete composed image,
+and independent retirement retains its exact equivalence requirement.
+Content-changing overlay-only commits and generalized cross-transaction
+reordering are still not enabled. A future split-primary path must carry
+separate physical-scene and primary-content histories, reconstruct capture
+from all visible layers, and rerender before any fallback that exposes a
+previously excluded region. Hardware qualification remains outstanding.

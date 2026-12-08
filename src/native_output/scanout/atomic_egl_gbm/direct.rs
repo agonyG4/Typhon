@@ -306,6 +306,147 @@ fn settle_no_visual_change_transaction(
     Ok(true)
 }
 
+impl FrozenOverlayPlan {
+    fn matches(&self, frame: OutputFrameIdentitySnapshot, epoch: OutputEpochId,
+        live_render_generation: u64, live_scene_generation: u64) -> bool {
+        self.output_id == frame.output_id && self.output_epoch == epoch
+            && self.frame_id == frame.frame_id && self.transaction_id == frame.transaction_id
+            && self.pool_generation == frame.pool_generation
+            && self.framebuffer_id == frame.framebuffer_id.get()
+            && self.render_generation == frame.render_generation
+            && self.render_generation == live_render_generation
+            && self.scene_generation == live_scene_generation
+    }
+}
+
+fn overlay_region_in_bounds(
+    geometry: oblivion_one::native::kms::AtomicPlaneGeometry,
+    buffer_width: u32, buffer_height: u32, output_width: u32, output_height: u32,
+) -> bool {
+    // Require exact 1:1 integer sampling, not a scaled or fractional plane.
+    let fixed = |extent: u32| u64::from(extent) << 16;
+    geometry.crtc_w != 0 && geometry.crtc_h != 0
+        && geometry.src_x & 0xffff == 0 && geometry.src_y & 0xffff == 0
+        && geometry.crtc_w.checked_mul(65536) == Some(geometry.src_w)
+        && geometry.crtc_h.checked_mul(65536) == Some(geometry.src_h)
+        && geometry.src_x.checked_add(geometry.src_w).is_some_and(|end| end <= fixed(buffer_width))
+        && geometry.src_y.checked_add(geometry.src_h).is_some_and(|end| end <= fixed(buffer_height))
+        && geometry.crtc_x.checked_add(geometry.crtc_w).is_some_and(|end| end <= u64::from(output_width))
+        && geometry.crtc_y.checked_add(geometry.crtc_h).is_some_and(|end| end <= u64::from(output_height))
+}
+
+#[test]
+fn overlay_region_rejects_fractional_scaling_out_of_bounds_and_overflow() {
+    use oblivion_one::native::kms::AtomicPlaneGeometry;
+    let good = AtomicPlaneGeometry::window_region(8, 8, 10, 10, 100, 100).unwrap();
+    assert!(overlay_region_in_bounds(good, 108, 108, 110, 110));
+    assert!(!overlay_region_in_bounds(good, 107, 108, 110, 110));
+    assert!(!overlay_region_in_bounds(good, 108, 108, 109, 110));
+    assert!(!overlay_region_in_bounds(AtomicPlaneGeometry { src_x: good.src_x + 1, ..good }, 109, 108, 110, 110));
+    assert!(!overlay_region_in_bounds(AtomicPlaneGeometry { crtc_w: 99, ..good }, 108, 108, 110, 110));
+    assert!(!overlay_region_in_bounds(AtomicPlaneGeometry { crtc_x: u64::MAX, ..good }, 108, 108, 110, 110));
+}
+
+/// Bounded augmenting-path matching. Unlike greedy first-fit, a flexible
+/// window can move to an alternative plane to make room for a constrained
+/// window. Existing-plane preference is expressed by ordered edges.
+fn assign_overlay_planes(eligible: &[&[u32]]) -> smallvec::SmallVec<[Option<u32>; 8]> {
+    fn augment(index: usize, eligible: &[&[u32]], assigned: &mut [Option<u32>],
+        visited: &mut smallvec::SmallVec<[u32; 8]>) -> bool {
+        // First take a free compatible plane, preserving existing placements
+        // wherever an augmentation is unnecessary.
+        for &plane in eligible[index] {
+            if !visited.contains(&plane) && !assigned.contains(&Some(plane)) {
+                assigned[index] = Some(plane);
+                return true;
+            }
+        }
+        for &plane in eligible[index] {
+            if visited.contains(&plane) { continue; }
+            visited.push(plane);
+            if let Some(owner) = assigned.iter().position(|assigned| *assigned == Some(plane))
+                && augment(owner, eligible, assigned, visited)
+            {
+                assigned[index] = Some(plane);
+                return true;
+            }
+        }
+        false
+    }
+    let mut assigned = smallvec::smallvec![None; eligible.len()];
+    for index in 0..eligible.len() {
+        augment(index, eligible, &mut assigned, &mut smallvec::SmallVec::new());
+    }
+    assigned
+}
+
+#[test]
+fn overlay_plane_matching_avoids_greedy_starvation() {
+    assert_eq!(assign_overlay_planes(&[&[8,9], &[8]]).as_slice(), &[Some(9), Some(8)]);
+    assert_eq!(assign_overlay_planes(&[&[8,9], &[9,8]]).as_slice(), &[Some(8), Some(9)]);
+    assert_eq!(assign_overlay_planes(&[&[8], &[8], &[9]]).as_slice(), &[Some(8), None, Some(9)]);
+}
+
+#[test]
+fn overlay_matching_is_maximal_for_every_three_by_three_graph() {
+    // Exhaustive small bipartite graphs; compare to an independent
+    // exhaustive assignment oracle, not to the greedy implementation.
+    fn optimum(edges: &[Vec<u32>], index: usize, used: &mut Vec<u32>) -> usize {
+        if index == edges.len() { return used.len(); }
+        let mut best = optimum(edges, index + 1, used);
+        for &plane in &edges[index] {
+            if !used.contains(&plane) {
+                used.push(plane);
+                best = best.max(optimum(edges, index + 1, used));
+                used.pop();
+            }
+        }
+        best
+    }
+    for mask in 0u32..512 {
+        let edges: Vec<Vec<u32>> = (0..3).map(|window|
+            (0..3).filter(|plane| mask & (1 << (window * 3 + plane)) != 0)
+                .map(|plane| plane + 8).collect()).collect();
+        let eligible: Vec<_> = edges.iter().map(Vec::as_slice).collect();
+        let assigned = assign_overlay_planes(&eligible);
+        let chosen: Vec<_> = assigned.iter().flatten().copied().collect();
+        assert_eq!(chosen.len(), optimum(&edges, 0, &mut Vec::new()), "mask={mask}");
+        for (index, plane) in assigned.iter().enumerate() {
+            if let Some(plane) = plane {
+                assert!(edges[index].contains(plane));
+                assert_eq!(chosen.iter().filter(|other| *other == plane).count(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn frozen_overlay_plan_matches_only_exact_ready_frame_and_live_generation() {
+    use std::num::NonZeroU64;
+    let output_id = oblivion_one::core::OutputId::from_raw(1).unwrap();
+    let output_epoch = OutputEpochId::initial();
+    let transaction_id = OutputTransactionId::new(NonZeroU64::new(7).unwrap());
+    let plan = FrozenOverlayPlan {
+        output_id, output_epoch, transaction_id, frame_id: 9, render_generation: 11,
+        scene_generation: 13, pool_generation: 15, framebuffer_id: 42, candidates: Vec::new(),
+    };
+    let frame = OutputFrameIdentitySnapshot {
+        output_id, transaction_id, frame_id: 9,
+        protocol_batch_id: CompositorFrameBatchId::new(NonZeroU64::new(1).unwrap()),
+        slot: OutputSlotId::new(0).unwrap(), framebuffer_id: FramebufferId::new(42).unwrap(),
+        render_generation: 11, pool_generation: 15,
+        reservation: crate::native_output::presentation::transaction::test_deferred_o1_reservation(),
+    };
+    assert!(plan.matches(frame, output_epoch, 11, 13));
+    assert!(!plan.matches(frame, output_epoch, 12, 13));
+    assert!(!plan.matches(frame, output_epoch, 11, 14));
+    assert!(!plan.matches(OutputFrameIdentitySnapshot { frame_id: 10, ..frame }, output_epoch, 11, 13));
+    assert!(!plan.matches(OutputFrameIdentitySnapshot { pool_generation: 16, ..frame }, output_epoch, 11, 13));
+    assert!(!plan.matches(OutputFrameIdentitySnapshot { framebuffer_id: FramebufferId::new(43).unwrap(), ..frame }, output_epoch, 11, 13));
+    assert!(!plan.matches(OutputFrameIdentitySnapshot { transaction_id: OutputTransactionId::new(NonZeroU64::new(8).unwrap()), ..frame }, output_epoch, 11, 13));
+    assert!(!plan.matches(OutputFrameIdentitySnapshot { output_id: oblivion_one::core::OutputId::from_raw(2).unwrap(), ..frame }, output_epoch, 11, 13));
+}
+
 impl AtomicEglGbmScanout {
     #[allow(clippy::too_many_arguments)]
     /// The overlay change to carry with the next primary commit: attach the
@@ -315,44 +456,42 @@ impl AtomicEglGbmScanout {
     /// Never fails. Anything doubtful returns a detach (when something may be
     /// attached) or `Unchanged`, so the primary composition, which still draws
     /// every window, stays the source of truth.
-    pub(crate) fn plan_overlay_update(
+    /// Select and pin overlay candidates against the same scene that will
+    /// be rendered. No DRM ioctl is issued in this planning phase.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn freeze_overlay_plan(
         &mut self,
         kms: &KmsBackendSelection,
         server: &mut OwnCompositorServer,
-        primary_framebuffer: FramebufferId,
-        primary_token: PageFlipToken,
-        rendered_scene: Option<&crate::native_output::output::NativeSceneSnapshot>,
-    ) -> crate::native_output::kms_worker::KmsOverlayUpdate {
-        use crate::native_output::kms_worker::KmsOverlayUpdate;
-        if !self.direct.overlay_promotion_enabled {
-            return KmsOverlayUpdate::Unchanged;
-        }
-        let Some(atomic) = kms.atomic() else {
-            return KmsOverlayUpdate::Unchanged;
-        };
+        frame_id: u64,
+        transaction_id: OutputTransactionId,
+        output_epoch: OutputEpochId,
+        render_generation: u64,
+        pool_generation: u64,
+        framebuffer_id: u32,
+        presentation_mode: OutputPresentationMode,
+        cursor_delivery: crate::native_output::presentation::plane::PresentedCursorDelivery,
+        rendered_scene: &crate::native_output::output::NativeSceneSnapshot,
+    ) -> Option<Box<FrozenOverlayPlan>> {
+        let atomic = kms.atomic()?;
         let overlays = &atomic.discovery().pipeline.overlay_planes;
-        if overlays.is_empty() {
-            return KmsOverlayUpdate::Unchanged;
-        }
-        if self.direct.overlay_promotion_switched_off() {
-            self.direct.overlay_promotion_last = None;
-            self.direct.overlay_multi_offers.clear();
-            return self.direct.take_overlay_detach("switched off");
-        }
-        // Not promotable at all: also forget any settling count.
-        let detach = |direct: &mut DirectScanoutControl| {
-            direct.overlay_promotion_last = None;
-            direct.overlay_multi_offers.clear();
-            direct.take_overlay_detach("not promotable")
-        };
-        // Display scaling (virtual resolution) scales the primary, so the
-        // overlay's 1:1 placement would no longer line up with it.
-        if std::env::var_os("TYPHON_VIRTUAL_RESOLUTION").is_some() {
-            return detach(&mut self.direct);
+        if !self.direct.overlay_promotion_enabled || overlays.is_empty() {
+            return None;
         }
         let multi = super::super::atomic_direct::multi_overlay_enabled();
+        if self.direct.overlay_promotion_switched_off()
+            || std::env::var_os("TYPHON_VIRTUAL_RESOLUTION").is_some()
+            || presentation_mode.is_async()
+            || cursor_delivery == crate::native_output::presentation::plane::PresentedCursorDelivery::Software
+            || render_generation != server.render_generation()
+        {
+            self.direct.overlay_promotion_last = None;
+            self.direct.overlay_multi_offers.clear();
+            return None;
+        }
+        let scene_generation = server.scene_render_generation();
         let candidates = if multi {
-            server.overlay_promotion_scene_candidates(overlays.len())
+            server.overlay_promotion_scene_candidates(8)
         } else {
             server.overlay_promotion_scene_decision().map(|candidate| vec![candidate])
         };
@@ -360,54 +499,114 @@ impl AtomicEglGbmScanout {
             Ok(candidates) => candidates,
             Err(rejection) => {
                 direct_scanout_debug(format_args!("overlay promotion rejected={}", rejection.as_str()));
-                return detach(&mut self.direct);
+                self.direct.overlay_promotion_last = None;
+                self.direct.overlay_multi_offers.clear();
+                return None;
             }
         };
         let previous_offers = std::mem::take(&mut self.direct.overlay_multi_offers);
-        let mut chosen = smallvec::SmallVec::<[u32; 4]>::new();
-        let mut attachments = Vec::new();
+        let mut planned = Vec::new();
         for candidate in candidates {
-            if chosen.len() >= overlays.len() { break; }
-            if let Some((plane_id, attachment)) = self.plan_overlay_candidate(
-                kms, server, primary_framebuffer, primary_token, rendered_scene, candidate,
-                multi, &previous_offers, &chosen,
+            if candidate.render_generation != scene_generation { continue; }
+            if let Some(candidate) = self.freeze_overlay_candidate(
+                overlays, server, rendered_scene, candidate, multi, &previous_offers,
             ) {
-                chosen.push(plane_id);
-                attachments.push(attachment);
+                planned.push(candidate);
             }
         }
+        // The scene planner checks visual stacking. Recheck the final
+        // aligned hardware rectangles before matching, independently of zpos.
+        let mut regions = smallvec::SmallVec::<[oblivion_one::native::kms::AtomicPlaneGeometry; 8]>::new();
+        planned.retain(|candidate| {
+            let geometry = candidate.geometry;
+            let overlaps = regions.iter().any(|other| geometry.crtc_x < other.crtc_x.saturating_add(other.crtc_w)
+                && other.crtc_x < geometry.crtc_x.saturating_add(geometry.crtc_w)
+                && geometry.crtc_y < other.crtc_y.saturating_add(other.crtc_h)
+                && other.crtc_y < geometry.crtc_y.saturating_add(geometry.crtc_h));
+            if !overlaps { regions.push(geometry); }
+            !overlaps
+        });
+        if planned.is_empty() { return None; }
+        // Complete assignment before GPU submission. Unselected pins are
+        // dropped now rather than occupying a READY frame unnecessarily.
+        let assignments = assign_overlay_planes(&planned.iter().map(|candidate|
+            candidate.eligible_planes.as_slice()).collect::<smallvec::SmallVec<[&[u32]; 8]>>());
+        let candidates: Vec<_> = planned.into_iter().zip(assignments)
+            .filter_map(|(candidate, plane)| plane.map(|plane| (candidate, plane))).collect();
+        if candidates.is_empty() { return None; }
+        Some(Box::new(FrozenOverlayPlan {
+            output_id: self.direct.output_id, output_epoch, frame_id, transaction_id,
+            render_generation, scene_generation, pool_generation, framebuffer_id, candidates,
+        }))
+    }
+
+    /// Consume only the exact rendered frame's frozen plan. The primary
+    /// remains a complete image, so a stale plan is safely discarded.
+    pub(crate) fn finalize_overlay_plan(
+        &mut self,
+        server: &OwnCompositorServer,
+        identity: OutputFrameIdentitySnapshot,
+        output_epoch: OutputEpochId,
+        primary_token: PageFlipToken,
+        plan: Option<Box<FrozenOverlayPlan>>,
+    ) -> crate::native_output::kms_worker::KmsOverlayUpdate {
+        use crate::native_output::kms_worker::KmsOverlayUpdate;
+        let Some(plan) = plan.filter(|plan| plan.matches(
+            identity, output_epoch, server.render_generation(), server.scene_render_generation(),
+        )) else {
+            return self.direct.take_overlay_detach("no exact frozen overlay plan");
+        };
+        if self.direct.overlay_promotion_switched_off() {
+            return self.overlay_detach_for_direct();
+        }
+        let mut chosen = smallvec::SmallVec::<[u32; 4]>::new();
+        let mut attachments = Vec::new();
+        for (frozen, plane_id) in plan.candidates {
+            let candidate = frozen.candidate;
+            if !server.surface_buffer_allocated_for_scanout(candidate.surface_id, candidate.buffer_identity.id().get()) {
+                continue;
+            }
+            let Ok((framebuffer, _)) = self.direct.framebuffer_cache.get_or_import_as(
+                &candidate.buffer_identity, &candidate.buffer,
+                candidate.opaque_alias.then_some(frozen.scanout_fourcc),
+            ) else { continue; };
+            let Some(framebuffer_id) = FramebufferId::new(framebuffer.framebuffer.get()) else { continue; };
+            let lease = OverlayPlaneLease::new(
+                plane_id, candidate.surface_id, frozen.geometry, candidate.buffer, framebuffer,
+                std::sync::Arc::clone(&self.direct.live_lease_count), server.kms_buffer_owners(),
+            );
+            // Only the stricter multi-window eligibility proof authorizes
+            // independent retirement. Full primary composition is unchanged.
+            let lease = if super::super::atomic_direct::multi_overlay_enabled() {
+                lease.with_equivalent_primary(primary_token)
+            } else { lease };
+            chosen.push(plane_id);
+            attachments.push(KmsOverlayUpdate::Attach { framebuffer: framebuffer_id, geometry: frozen.geometry, lease });
+        }
         let old_planes = self.direct.overlay_planes_to_detach_except(&chosen);
-        self.direct.overlay_attached_plane = if multi { None } else { chosen.first().copied() };
-        self.direct.overlay_multi_planned = if multi { chosen } else { Default::default() };
+        self.direct.overlay_attached_plane = None;
+        self.direct.overlay_multi_planned = chosen;
         let detaches = KmsOverlayUpdate::try_batch(old_planes.into_iter()
             .map(|plane_id| KmsOverlayUpdate::Detach { plane_id }).collect())
-            .expect("planner selected distinct detach planes");
-        let attachments = KmsOverlayUpdate::try_batch(attachments)
-            .expect("planner selected distinct attach planes");
-        detaches.try_fuse_disjoint(attachments)
-            .expect("same-frame attachment and detach sets are disjoint")
+            .expect("distinct detach planes");
+        let attachments = KmsOverlayUpdate::try_batch(attachments).expect("distinct attach planes");
+        detaches.try_fuse_disjoint(attachments).expect("attach and detach sets are disjoint")
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn plan_overlay_candidate(
+    fn freeze_overlay_candidate(
         &mut self,
-        kms: &KmsBackendSelection,
+        overlays: &[oblivion_one::native::kms::AtomicOverlayPlaneProperties],
         server: &mut OwnCompositorServer,
-        primary_framebuffer: FramebufferId,
-        primary_token: PageFlipToken,
-        rendered_scene: Option<&crate::native_output::output::NativeSceneSnapshot>,
+        rendered_scene: &crate::native_output::output::NativeSceneSnapshot,
         candidate: oblivion_one::compositor::OverlayPromotionCandidate,
         multi: bool,
         previous_offers: &std::collections::BTreeMap<u32, ((u32,u32,u32,u32,u32),u32)>,
-        chosen: &[u32],
-    ) -> Option<(u32, crate::native_output::kms_worker::KmsOverlayUpdate)> {
-        use crate::native_output::kms_worker::KmsOverlayUpdate;
-        let atomic = kms.atomic()?;
-        let overlays = &atomic.discovery().pipeline.overlay_planes;
+    ) -> Option<FrozenOverlayCandidate> {
         // Every candidate must match a frozen, unmodified quad; do not
         // cover any shadow from another window or frozen external overlay.
-        if multi {
-            let scene = rendered_scene?;
+        {
+            let scene = rendered_scene;
             let target = candidate.promoted;
             if scene.natural_scale_presentation || !scene.external_overlay_surface_ids.is_empty()
                 || !scene.presentation_effect_influences.is_empty()
@@ -422,14 +621,11 @@ impl AtomicEglGbmScanout {
         // overlay must sit exactly where that frame drew the window, or the
         // window shows twice (KWin decides layers and renders the primary in
         // one pass, so it cannot drift).
-        let drawn_at = rendered_scene
-            .and_then(|scene| {
-                scene.surfaces.iter().find(|surface| {
+        let drawn_at = rendered_scene.surfaces.iter().find(|surface| {
                     surface.surface_id == candidate.surface_id
                         && surface.dmabuf_buffer_id == Some(candidate.buffer_identity.id().get())
                         && surface.commit_sequence == candidate.commit_sequence.get()
                 })
-            })
             .and_then(|surface| surface.bounds);
         let target = candidate.target;
         if drawn_at
@@ -506,87 +702,31 @@ impl AtomicEglGbmScanout {
             direct_scanout_debug("overlay promotion: invalid window geometry");
             return None;
         };
+        if !overlay_region_in_bounds(geometry, candidate.buffer_size.width, candidate.buffer_size.height,
+            candidate.output_size.width, candidate.output_size.height) {
+            return None;
+        }
         // An ARGB buffer the client declared opaque is scanned out as XRGB.
         let scanout_fourcc = if candidate.opaque_alias {
             oblivion_one::render_backend::buffer::DrmFormat::XRGB8888_FOURCC
         } else {
             candidate.buffer.format().as_fourcc()
         };
-        let Ok((framebuffer, _)) = self.direct.framebuffer_cache.get_or_import_as(
-            &candidate.buffer_identity,
-            &candidate.buffer,
-            candidate.opaque_alias.then_some(scanout_fourcc),
-        ) else {
-            direct_scanout_debug("overlay promotion: framebuffer import failed");
-            return None;
-        };
-        let Some(framebuffer_id) = FramebufferId::new(framebuffer.framebuffer.get()) else {
-            return None;
-        };
-        let fourcc = scanout_fourcc;
-        let previous = if multi {
-            self.direct.overlay_ownership.presented_plane_ids().find(|id|
-                self.direct.overlay_ownership.presented_lease(*id).is_some_and(|lease| lease.surface_id() == candidate.surface_id))
-        } else { self.direct.overlay_attached_plane };
-        // Prefer the existing plane to avoid a migration ioctl. Try each
-        // format-compatible plane in deterministic hardware order.
-        let candidates = overlays.iter().enumerate()
-            .filter(|(_, overlay)| Some(overlay.plane_id.get()) == previous)
-            .chain(overlays.iter().enumerate().filter(|(_, overlay)| Some(overlay.plane_id.get()) != previous));
-        let mut selected = None;
-        for (index, overlay) in candidates {
-            if chosen.contains(&overlay.plane_id.get()) || !overlay.supports(fourcc, modifier) {
-                continue;
-            }
-            let plane_id = overlay.plane_id.get();
-            let key = OverlayClientProbeKey {
-                overlay_plane_id: plane_id,
-                fourcc,
-                modifier,
-                source_width: width,
-                source_height: height,
-                output_width: width,
-                output_height: height,
-                offset_x: x,
-                offset_y: y,
-            };
-            let (verdict, first_observation) = self.direct.overlay_client_probe.observe(
-                key,
-                true,
-                || {
-                    atomic.commit_submitter()
-                        .test_primary_with_overlay(primary_framebuffer, index, framebuffer_id, geometry)
-                        .map_err(|error| error.to_string())
-                },
-            );
-            if first_observation {
-                println!(
-                    "native overlay promotion: plane={plane_id} surface={} {} modifier={:#x} {width}x{height}+{x}+{y}: {}",
-                    candidate.surface_id,
-                    String::from_utf8_lossy(&fourcc.to_le_bytes()),
-                    modifier,
-                    verdict.describe(),
-                );
-            }
-            if matches!(verdict, OverlayClientProbeResult::Accepted) {
-                selected = Some(plane_id);
-                break;
+        let previous = self.direct.overlay_ownership.presented_plane_ids().find(|id|
+            self.direct.overlay_ownership.presented_lease(*id).is_some_and(|lease| lease.surface_id() == candidate.surface_id));
+        let mut eligible_planes = smallvec::SmallVec::<[u32; 4]>::new();
+        for overlay in overlays {
+            if overlay.supports(scanout_fourcc, modifier) {
+                if Some(overlay.plane_id.get()) == previous {
+                    eligible_planes.insert(0, overlay.plane_id.get());
+                } else {
+                    eligible_planes.push(overlay.plane_id.get());
+                }
             }
         }
-        let Some(plane_id) = selected else {
-            return None;
-        };
-        let lease = OverlayPlaneLease::new(
-            plane_id, candidate.surface_id, geometry, candidate.buffer.clone(), framebuffer,
-            std::sync::Arc::clone(&self.direct.live_lease_count), server.kms_buffer_owners(),
-        );
-        let lease = if multi { lease.with_equivalent_primary(primary_token) } else { lease };
-        let attachment = KmsOverlayUpdate::Attach {
-            framebuffer: framebuffer_id,
-            geometry,
-            lease,
-        };
-        Some((plane_id, attachment))
+        if eligible_planes.is_empty() { return None; }
+        let buffer_use = server.kms_buffer_owners().acquire(candidate.buffer_identity.id().get());
+        Some(FrozenOverlayCandidate { candidate, geometry, scanout_fourcc, eligible_planes, _buffer_use: buffer_use })
     }
 
     /// Optional A/B switch retirement may use a plane-only commit even
@@ -848,6 +988,7 @@ impl AtomicEglGbmScanout {
                 kms_lane_free: self.direct.ownership.submitted.is_none(),
                 async_test_only_accepted: kms.async_page_flip_capable(),
                 cursor_visible: cursor.is_some_and(|state| state.visible),
+                non_primary_plane_active: self.direct.overlay_planes_may_need_retirement(),
                 modeset_required: kms
                     .resolved_content_type(candidate.presentation.content_type.drm_value())
                     != confirmed_presentation_state.content_type,

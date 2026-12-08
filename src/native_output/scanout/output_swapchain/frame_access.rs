@@ -61,6 +61,10 @@ impl AtomicOutputSwapchain {
             .map(AsRawFd::as_raw_fd)
     }
 
+    pub(crate) fn take_ready_overlay_plan(&mut self) -> Option<Box<crate::native_output::scanout::FrozenOverlayPlan>> {
+        self.ready.as_mut()?.overlay_plan.take()
+    }
+
     pub(crate) fn ready_slot(&self) -> Option<OutputSlotId> {
         self.ready.as_ref().map(|ready| ready.slot)
     }

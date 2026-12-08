@@ -243,6 +243,7 @@ impl AtomicOutputSwapchain {
             .expect("test frame ownership server should bind");
         let protocol_batch_id = server.take_frame_batch_for_render(self.next_frame_id);
         self.finish_render_owned(RenderedOutputFrame {
+            overlay_plan: None,
             output_id: self.output_id,
             id: self.next_frame_id,
             transaction_id: OutputTransactionId::new(
@@ -390,6 +391,7 @@ impl AtomicOutputSwapchain {
         self.rendering = None;
         self.rendering_reservation = None;
         self.ready = Some(RenderedOutputFrame {
+            overlay_plan: None,
             output_id: self.output_id,
             id: frame_id,
             transaction_id: OutputTransactionId::new(

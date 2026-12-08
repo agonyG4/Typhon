@@ -242,7 +242,7 @@ pub(super) fn handle_fatal_worker_jobs(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn queue_explicit_composited_frame(
     worker: &KmsCommitWorkerHandle,
-    kms_backend: &KmsBackendSelection,
+    _kms_backend: &KmsBackendSelection,
     explicit: &mut AtomicEglGbmScanout,
     server: &mut OwnCompositorServer,
     output_transactions: &mut OutputTransactionLedger,
@@ -258,7 +258,7 @@ pub(super) fn queue_explicit_composited_frame(
     test_policy: KmsCommitTestPolicy,
     ready_submit: bool,
     validation_base: KmsValidationBase,
-    rendered_scene: Option<&NativeSceneSnapshot>,
+    _rendered_scene: Option<&NativeSceneSnapshot>,
 ) -> NativeResult<WorkerQueueOutcome> {
     let slot = explicit
         .swapchain()?
@@ -332,6 +332,7 @@ pub(super) fn queue_explicit_composited_frame(
         .swapchain()?
         .ready_cursor_plane_owner()
         .map(|owner| (owner.revision, owner.capability_key));
+    let overlay_plan = explicit.swapchain_mut()?.take_ready_overlay_plan();
     let in_fence_and_owner = explicit
         .swapchain_mut()?
         .take_ready_for_worker(token, MonotonicTimestampNs::new(queued_at_ns))?;
@@ -420,13 +421,12 @@ pub(super) fn queue_explicit_composited_frame(
         primary_cursor_presentation,
         cursor_pin: frozen_cursor_owner.and_then(|owner| owner.pin),
         direct_primary_lease: None,
-        overlay: if crate::native_output::scanout::multi_overlay_enabled()
-            && (ready_identity.render_generation != server.render_generation()
-                || cursor_delivery == crate::native_output::presentation::plane::PresentedCursorDelivery::Software)
-        {
+        overlay: if cursor_delivery == crate::native_output::presentation::plane::PresentedCursorDelivery::Software {
             explicit.overlay_detach_for_direct()
         } else {
-            explicit.plan_overlay_update(kms_backend, server, framebuffer, token, rendered_scene)
+            explicit.finalize_overlay_plan(server, ready_identity,
+                crate::native_output::OutputEpochId::new(output_generation).expect("nonzero output epoch"),
+                token, overlay_plan)
         },
         test_only_duration_ns: None,
         pacing_ticket,

@@ -900,6 +900,7 @@ mod tests {
         let frame_now = MonotonicTimestampNs::new(frame_id);
         swapchain
             .finish_render_owned(RenderedOutputFrame {
+                overlay_plan: None,
                 output_id: swapchain.output_id(),
                 id: frame_id,
                 transaction_id,

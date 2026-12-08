@@ -1013,11 +1013,36 @@ pub(crate) enum AtomicFrameRenderOutcome {
     },
 }
 
+/// Immutable render-side overlay intent. The client-use pins protect the
+/// exact buffers across asynchronous rendering, READY and submission.
+#[derive(Debug)]
+pub(crate) struct FrozenOverlayPlan {
+    output_id: oblivion_one::core::OutputId,
+    output_epoch: oblivion_one::native::OutputEpochId,
+    frame_id: u64,
+    transaction_id: OutputTransactionId,
+    render_generation: u64,
+    scene_generation: u64,
+    pool_generation: u64,
+    framebuffer_id: u32,
+    candidates: Vec<(FrozenOverlayCandidate, u32)>,
+}
+
+#[derive(Debug)]
+struct FrozenOverlayCandidate {
+    candidate: oblivion_one::compositor::OverlayPromotionCandidate,
+    geometry: oblivion_one::native::kms::AtomicPlaneGeometry,
+    scanout_fourcc: u32,
+    eligible_planes: smallvec::SmallVec<[u32; 4]>,
+    _buffer_use: oblivion_one::native::kms_buffer_ownership::KmsBufferUse,
+}
+
 /// Reactor-owned evidence needed after the renderer returns. This contains no
 /// references to live compositor, input, transaction-ledger, or swapchain
 /// state, so it can be parked across an asynchronous render command.
 #[allow(dead_code, reason = "Phase 2B.2 reactor continuation boundary")]
 pub(crate) struct AtomicRenderSettlementContext {
+    pub(crate) overlay_plan: Option<Box<FrozenOverlayPlan>>,
     pub(crate) slot: OutputSlotId,
     pub(crate) framebuffer_id: u32,
     pub(crate) frame_id: u64,

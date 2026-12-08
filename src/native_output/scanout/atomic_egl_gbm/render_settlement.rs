@@ -15,6 +15,7 @@ impl AtomicEglGbmScanout {
         let mut frozen_render_frame = frozen_render_frame;
         self.reclaim_screencopy_targets(&mut frozen_render_frame);
         let AtomicRenderSettlementContext {
+            overlay_plan,
             slot,
             framebuffer_id,
             frame_id,
@@ -261,6 +262,7 @@ impl AtomicEglGbmScanout {
             .identity_signature();
         let rendered_at = MonotonicTimestampNs::new(monotonic_now_ns()?);
         let frame = RenderedOutputFrame {
+            overlay_plan,
             output_id: self.direct.output_id,
             id: frame_id,
             transaction_id,

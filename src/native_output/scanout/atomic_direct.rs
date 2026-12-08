@@ -917,6 +917,11 @@ impl DirectScanoutControl {
 
     /// Collect the confirmed and potentially queued planes, excluding the
     /// next attachment. A migration detaches old planes in the same ioctl.
+    pub(crate) fn overlay_planes_may_need_retirement(&self) -> bool {
+        self.overlay_attached_plane.is_some() || !self.overlay_multi_planned.is_empty()
+            || self.overlay_ownership.presented_plane_ids().next().is_some()
+    }
+
     pub(crate) fn overlay_planes_to_detach(&self, keep: Option<u32>) -> smallvec::SmallVec<[u32; 4]> {
         self.overlay_planes_to_detach_except(keep.as_slice())
     }
@@ -964,11 +969,8 @@ impl DirectScanoutControl {
     /// for overlay promotion and report whether the window has now held still
     /// for `OVERLAY_STABLE_OFFERS` consecutive offers.
     ///
-    /// The overlay decision is taken when a frame is queued, after that frame
-    /// was rendered. A window that moved in between would show an overlay at a
-    /// place the primary plane of the same commit does not, so promotion waits
-    /// until the render of the frame being committed must have seen the window
-    /// where the overlay will put it.
+    /// The overlay intent is frozen before rendering. Consecutive offers
+    /// additionally avoid promoting actively moving windows.
     pub(crate) fn overlay_offer_is_stable(&mut self, offer: (u32, u32, u32, u32, u32)) -> bool {
         let seen = match self.overlay_promotion_last {
             Some((previous, count)) if previous == offer => count.saturating_add(1),

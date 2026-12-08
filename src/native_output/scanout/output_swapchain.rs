@@ -194,6 +194,7 @@ struct SuspendedOutputSlot {
 
 #[derive(Debug)]
 pub(crate) struct RenderedOutputFrame {
+    pub(crate) overlay_plan: Option<Box<super::FrozenOverlayPlan>>,
     pub(crate) output_id: OutputId,
     pub(crate) id: u64,
     pub(crate) transaction_id: OutputTransactionId,

@@ -5,6 +5,8 @@ impl AtomicEglGbmScanout {
     pub(crate) fn render_frame(
         &mut self,
         server: &mut OwnCompositorServer,
+        kms_backend: &KmsBackendSelection,
+        overlay_worker_active: bool,
         output_transactions: &mut OutputTransactionLedger,
         input_state: &NativeInputState,
         cursor_mode: NativeCursorRenderMode,
@@ -318,6 +320,14 @@ impl AtomicEglGbmScanout {
         let mut gpu_sampling_started = false;
         let resolved_snapshot = resolved_scene.snapshot_owned();
         let resolved_scene_signature = resolved_scene.scene_identity_signature();
+        // Only the worker transport consumes an overlay plan. Synchronous
+        // rendering must not pin speculative client buffers.
+        let overlay_plan = if overlay_worker_active {
+            self.freeze_overlay_plan(
+                kms_backend, server, frame_id, transaction_id, output_epoch, render_generation,
+                pool_generation, framebuffer_id, presentation_mode, frozen_cursor_plan.delivery, &resolved_snapshot,
+            )
+        } else { None };
         let sampled_hardware_cursor = (frozen_cursor_plan.delivery
             == crate::native_output::presentation::plane::PresentedCursorDelivery::Hardware)
             .then(|| {
@@ -394,6 +404,7 @@ impl AtomicEglGbmScanout {
             durations.render_snapshot_freeze_ns = elapsed_nanos(started);
         }
         let context = AtomicRenderSettlementContext {
+            overlay_plan,
             slot,
             framebuffer_id,
             frame_id,

@@ -76,6 +76,7 @@ impl AtomicEglGbmScanout {
                         .content_type,
                 cursor_visible,
                 cursor_transition_pending: async_policy_inputs.cursor_transition_pending,
+                non_primary_plane_active: self.direct.overlay_planes_may_need_retirement(),
                 ..AsyncEligibility::default()
             },
             VrrEligibility {

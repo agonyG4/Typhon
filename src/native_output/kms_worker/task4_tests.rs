@@ -1817,6 +1817,42 @@ fn rejected_multi_overlay_configuration_falls_back_to_composited_primary() {
 }
 
 #[test]
+fn single_overlay_rejection_retests_complete_primary_and_releases_optional_lease() {
+    use crate::native_output::scanout::{OverlayPlaneLease, KmsBufferOwners, test_direct_primary_framebuffer};
+    use oblivion_one::native::kms::{AtomicKmsErrorKind, AtomicOverlayUpdate, AtomicPlaneGeometry, FramebufferId};
+    let executor = Arc::new(RecordingExecutor::accepting());
+    *executor.test_outcomes.lock().unwrap() = VecDeque::from([Err(AtomicKmsErrorKind::TestOnlyRejected), Ok(())]);
+    let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+    let mut job = test_job(337);
+    job.kind = crate::native_output::runtime::AtomicCommitKind::CompositedPrimary {
+        transaction_id: job.transaction_id, frame_id: 337, framebuffer_id: 42,
+    };
+    let identity = job.identity();
+    let transaction = job.transaction_id;
+    let token = job.token;
+    let geometry = AtomicPlaneGeometry::fullscreen(640, 360).unwrap();
+    let live = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (fb, buffer, cleanup) = test_direct_primary_framebuffer(70);
+    job.overlay = super::KmsOverlayUpdate::Attach {
+        framebuffer: FramebufferId::new(70).unwrap(), geometry,
+        lease: OverlayPlaneLease::new(8, 1, geometry, buffer, fb, live.clone(), &KmsBufferOwners::default()),
+    };
+    reserve_for_test(&handle, job.kind).enqueue(job).unwrap();
+    let events = wait_for_fence_event(&handle, token.get(), |event| matches!(event, KmsWorkerEvent::Submitted { .. }));
+    assert!(events.iter().any(|event| matches!(event, KmsWorkerEvent::Submitted { ownership }
+        if matches!(ownership.job.overlay.kms_update(), Some(AtomicOverlayUpdate::Detach { .. })))));
+    assert_eq!(cleanup.load(std::sync::atomic::Ordering::Acquire), 1);
+    assert_eq!(live.load(std::sync::atomic::Ordering::Acquire), 0);
+    let requests = executor.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].test_only && requests[1].test_only && !requests[2].test_only);
+    drop(requests);
+    handle.ack_pageflip_identity(identity, transaction).unwrap();
+    handle.request_quiesce();
+    handle.join().unwrap();
+}
+
+#[test]
 fn combined_overlay_batch_requires_full_test_before_submission() {
     let executor = Arc::new(RecordingExecutor::accepting());
     let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
