@@ -260,8 +260,8 @@ controlled cursor+primary workloads. No cross-CRTC or primary-frame
 reordering is introduced yet.
 
 
-Stage 3: experimental primary property deltas, enabled only by
-TYPHON_KMS_PROPERTY_DELTAS=1 at KMS worker startup. Exact matching
+Stage 3: primary property deltas, now enabled by default at KMS worker
+startup (TYPHON_KMS_PROPERTY_DELTAS=0 disables them). Exact matching
 pageflip acknowledgement publishes the preceding mode/content proof.
 The proof is scoped to output identity, generation and CRTC; rebase to
 another lifetime or any failed real submit clears it. The full request

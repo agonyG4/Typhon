@@ -16,8 +16,8 @@ cursor-preserving primary and TEST_ONLY rejects the combined request, the
 worker returns that cursor, invalidates dependencies on the fused identity,
 restores the original primary and requires a fresh TEST_ONLY before submission.
 
-Experimental pre-admission cursor reordering is available with
-`TYPHON_KMS_READY_REORDER=1` in the compositor's launch environment. It can
+Guarded pre-admission cursor reordering is enabled by default.
+Set `TYPHON_KMS_READY_REORDER=0` in the launch environment to disable it. It can
 service position-only hardware cursor work ahead of a later READY primary
 that has not been admitted. It requires fixed-refresh ordering, the same
 clock generation, a remaining dispatch window, no pending KMS commit or
@@ -44,13 +44,14 @@ TYPHON_MULTI_OVERLAY=0 to retain single-window promotion. No launch profile
 is required. Combined test rejection falls back to the composed primary
 and detaches optional overlays, with a 500 ms cooldown.
 General multipane reordering and an overlay-only queue still require a shared
-admission/ownership redesign. READY cursor reordering remains opt-in.
+admission/ownership redesign. Confirmed primary property deltas also default
+to enabled; set TYPHON_KMS_PROPERTY_DELTAS=0 to retain full property writes.
 Hardware qualification and physical latency measurements remain outstanding.
 
 ## Adaptive hold policy
 
-The production default remains immediate. On a rebuilt running session,
-select the experimental mode with:
+The default is bounded adaptive holding. On a rebuilt running session,
+select or restore it with:
 
     astreactl presentation set held=adaptive
 

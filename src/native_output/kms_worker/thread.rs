@@ -267,7 +267,7 @@ impl KmsCommitWorkerHandle {
         Self::start(Arc::new(AtomicKmsWorkerExecutor {
             submitter,
             property_deltas: std::env::var_os("TYPHON_KMS_PROPERTY_DELTAS")
-                .is_some_and(|v| v == "1"),
+                .is_none_or(|v| v == "1"),
         }))
     }
 
@@ -1655,7 +1655,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
 }
 
 /// Whether held primary and direct commits wait for their submit window
-/// (late latch) or go out as soon as they are eligible (the default).
+/// (late latch), go out as soon as eligible, or use bounded adaptive holding
+/// (the default).
 /// Holding them let the freshest cursor sidecar ride along, but on NVIDIA
 /// held credit-2 commits missed their vblank ~1.3% of the time under light
 /// load, whatever their distance to it, while the same commits sent when
@@ -1680,7 +1681,7 @@ impl HeldCommitPolicy {
 }
 
 static HELD_COMMIT_POLICY: std::sync::atomic::AtomicU8 =
-    std::sync::atomic::AtomicU8::new(HeldCommitPolicy::Immediate as u8);
+    std::sync::atomic::AtomicU8::new(HeldCommitPolicy::Adaptive as u8);
 
 pub(crate) fn set_held_commit_policy(policy: HeldCommitPolicy) {
     HELD_COMMIT_POLICY.store(policy as u8, std::sync::atomic::Ordering::Relaxed);
@@ -1694,8 +1695,6 @@ pub(crate) fn held_commit_policy() -> HeldCommitPolicy {
     }
 }
 
-// Adaptive mode is deliberately opt-in. It only holds a qualified primary
-// for a bounded interval and reserves twice the learned dispatch budget.
 // A speculative job must return to validation as soon as its lease expires,
 // even if a normal EBUSY backoff would sleep longer.
 fn retry_wake_at(now_ns: u64, delay_ns: u64, expiry_ns: Option<u64>) -> u64 {
@@ -1703,6 +1702,8 @@ fn retry_wake_at(now_ns: u64, delay_ns: u64, expiry_ns: Option<u64>) -> u64 {
     expiry_ns.map_or(normal, |expiry| normal.min(expiry.saturating_add(1).max(now_ns)))
 }
 
+// Adaptive mode only holds a qualified primary for a bounded interval
+// and reserves twice the learned dispatch budget.
 fn adaptive_held_wake(
     timing: KmsPresentationTiming,
     service_class: KmsServiceClass,

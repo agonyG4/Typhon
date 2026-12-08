@@ -260,7 +260,7 @@ fn ready_primary_reordering_requires_strict_refresh_order_and_remaining_dispatch
 
 fn ready_primary_reordering_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_KMS_READY_REORDER").is_some_and(|value| value == "1"))
+    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_KMS_READY_REORDER").is_none_or(|value| value == "1"))
 }
 
 impl NativeRuntime {
