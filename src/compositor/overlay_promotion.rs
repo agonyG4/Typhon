@@ -234,17 +234,46 @@ pub(crate) fn select_overlay_promotion_surface(
             .get(*index)
             .is_some_and(|target| target.intersects(output_rect))
     };
-    let (group_index, group) = groups
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, group)| {
-            is_application_group(group.root_surface_id())
-                && !popup_surface_ids.contains(&group.root_surface_id())
-                && group.surface_indices().iter().any(visible)
-        })
-        .ok_or(OverlayPromotionRejection::NoApplicationWindow)?;
+    let (group_index, _) = groups.iter().enumerate().rev().find(|(_, group)| {
+        is_application_group(group.root_surface_id())
+            && !popup_surface_ids.contains(&group.root_surface_id())
+            && group.surface_indices().iter().any(visible)
+    }).ok_or(OverlayPromotionRejection::NoApplicationWindow)?;
+    check_overlay_group(surfaces, decorations, render_targets, output_rect, &groups, group_index)
+}
 
+/// Evaluate each visible application independently. Even an unpromotable
+/// higher group still occludes lower groups: no assumption about DRM zpos.
+pub(crate) fn select_overlay_promotion_surfaces(
+    surfaces: &[RenderableSurface],
+    decorations: &[DecorationRenderInstance],
+    render_targets: &[SurfaceTargetRect],
+    popup_surface_ids: &[u32],
+    output_size: BufferSize,
+    is_application_group: impl Fn(u32) -> bool,
+    limit: usize,
+) -> Vec<Result<OverlayPromotionSelection, OverlayPromotionRejection>> {
+    let output_rect = SurfaceTargetRect::new(0, 0, output_size.width, output_size.height);
+    let groups = WindowVisualGroup::stack_order_with_popups(surfaces, decorations, popup_surface_ids);
+    groups.iter().enumerate().rev().filter(|(_, group)| {
+        is_application_group(group.root_surface_id())
+            && !popup_surface_ids.contains(&group.root_surface_id())
+            && group.surface_indices().iter().any(|index| render_targets.get(*index).is_some_and(|target| target.intersects(output_rect)))
+    }).take(limit).map(|(index, _)| check_overlay_group(
+        surfaces, decorations, render_targets, output_rect, &groups, index,
+    )).collect()
+}
+
+fn check_overlay_group(
+    surfaces: &[RenderableSurface],
+    decorations: &[DecorationRenderInstance],
+    render_targets: &[SurfaceTargetRect],
+    output_rect: SurfaceTargetRect,
+    groups: &[WindowVisualGroup],
+    group_index: usize,
+) -> Result<OverlayPromotionSelection, OverlayPromotionRejection> {
+    let group = &groups[group_index];
+    let visible = |index: &usize| render_targets.get(*index).is_some_and(|target| target.intersects(output_rect));
     let mut visible_indices = group.surface_indices().iter().copied().filter(visible);
     let surface_index = visible_indices
         .next()
@@ -378,6 +407,23 @@ mod tests {
             BufferSize::new(1280, 800).expect("test output size"),
             |root| apps.contains(&root),
         )
+    }
+
+    #[test]
+    fn multiple_candidates_are_disjoint_and_occluded_groups_stay_composited() {
+        let surfaces = vec![
+            test_surface(10, 0, 0, 500, 400),
+            test_surface(20, 600, 0, 500, 400),
+            test_surface(30, 0, 0, 200, 200),
+        ];
+        let origins = render::surface_origins(&surfaces);
+        let targets = render::surface_render_space_targets(&surfaces, &origins, 1.0);
+        let selected = select_overlay_promotion_surfaces(&surfaces, &[], &targets, &[],
+            BufferSize::new(1280, 800).unwrap(), |_| true, 8);
+        assert_eq!(selected.len(), 3);
+        assert_eq!(selected[0].as_ref().unwrap().surface_id, 30);
+        assert_eq!(selected[1].as_ref().unwrap().surface_id, 20);
+        assert_eq!(selected[2], Err(OverlayPromotionRejection::ContentAbove));
     }
 
     #[test]

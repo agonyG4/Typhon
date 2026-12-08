@@ -2817,6 +2817,13 @@ impl OwnCompositorServer {
         self.state.overlay_promotion_scene_decision()
     }
 
+    pub fn overlay_promotion_scene_candidates(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::compositor::OverlayPromotionCandidate>, crate::compositor::OverlayPromotionRejection> {
+        self.state.overlay_promotion_scene_candidates(limit)
+    }
+
     pub fn direct_scanout_layer_shell_doctor_details(
         &self,
         visible_content: &[PresentationCoverageContent],

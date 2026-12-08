@@ -91,3 +91,25 @@ fn a_rounded_window_is_promoted_inside_its_corner_arcs() {
         SurfaceTargetRect::new(x + 14, y + 14, width - 28, height - 28)
     );
 }
+
+
+#[test]
+fn independent_windows_are_both_candidates_and_bad_topmost_does_not_block_disjoint_window() {
+    let mut state = square_state();
+    let install = |state: &mut CompositorState, id: u32, x: i32, format: DrmFormat| {
+        let generation = XwaylandGeneration::new(NonZeroU64::new(u64::from(id)).unwrap());
+        let surface = x11_scanout_surface(id, 400, 300,
+            SurfacePlacement::absolute_root_at(x, 100), format);
+        install_x11_scanout_surface(state, surface, x11_output_snapshot(generation, id, id));
+    };
+    install(&mut state, 410, 30, DrmFormat::Xrgb8888);
+    install(&mut state, 411, 600, DrmFormat::Xrgb8888);
+    let candidates = state.overlay_promotion_scene_candidates(2).unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(!candidates[0].target.intersects(candidates[1].target));
+    assert_eq!(state.overlay_promotion_scene_candidates(1).unwrap().len(), 1);
+    install(&mut state, 412, 600, DrmFormat::Argb8888);
+    let candidates = state.overlay_promotion_scene_candidates(2).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].surface_id, 410);
+}
