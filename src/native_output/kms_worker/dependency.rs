@@ -75,6 +75,13 @@ impl CommitDependencies {
         !self.writes.iter().any(|write| write.plane == Plane::Cursor
             || framebuffer.zip(write.framebuffer).is_some_and(|(a,b)| a == b))
     }
+
+    /// Replacing an existing cursor write may reuse its own framebuffer,
+    /// but never the primary or an overlay framebuffer.
+    pub(super) fn can_replace_cursor(&self, framebuffer: Option<u32>) -> bool {
+        !self.writes.iter().any(|write| write.plane != Plane::Cursor
+            && framebuffer.zip(write.framebuffer).is_some_and(|(a,b)| a == b))
+    }
 }
 
 /// A physical refresh claim cannot be overtaken by an equal or later claim.
@@ -83,7 +90,8 @@ impl CommitDependencies {
 pub(crate) fn fixed_refresh_precedes(earlier: PresentationTarget, later: PresentationTarget) -> bool {
     let a = earlier.physical_claim();
     let b = later.physical_claim();
-    !earlier.estimated && later.is_binding()
+    !earlier.estimated && !later.estimated && later.is_binding()
+        && earlier.refresh_interval == later.refresh_interval
         && a.clock_generation == b.clock_generation
         && a.sequence < b.sequence
         && a.presentation_time < b.presentation_time
@@ -100,6 +108,13 @@ mod tests {
         let base = CommitDependencies::from_job(&primary).unwrap();
         assert!(base.can_add_independent_cursor(Some(43)));
         assert!(!base.can_add_independent_cursor(Some(42)));
+        assert!(base.can_replace_cursor(Some(43)));
+        assert!(!base.can_replace_cursor(Some(42)));
+        primary.cursor = KmsCursorUpdate::Disable;
+        let replacement = CommitDependencies::from_job(&primary).unwrap();
+        assert!(!replacement.can_add_independent_cursor(Some(43)));
+        assert!(replacement.can_replace_cursor(Some(43)));
+        assert!(!replacement.can_replace_cursor(Some(42)));
         primary.overlay = KmsOverlayUpdate::Detach { plane_id: 8 };
         let a = CommitDependencies::from_job(&primary).unwrap();
         let mut overlay = test_job(2);
@@ -111,6 +126,29 @@ mod tests {
         assert!(!a.independent_of(&CommitDependencies::from_job(&overlay).unwrap()));
         overlay.overlay = KmsOverlayUpdate::Detach { plane_id: 0 };
         assert!(CommitDependencies::from_job(&overlay).is_none());
+    }
+
+    #[test]
+    fn refresh_order_rejects_estimated_and_mismatched_cadence() {
+        use oblivion_one::native::presentation_deadline::MonotonicTimestampNs;
+        use std::time::Duration;
+        let mut earlier = test_job(1).reservation.fixed_target().unwrap();
+        earlier.estimated = false;
+        earlier.presentation_time = MonotonicTimestampNs::new(16_000_000);
+        earlier.physical_claim.presentation_time = earlier.presentation_time;
+        let mut later = earlier;
+        later.sequence += 1;
+        later.physical_claim.sequence += 1;
+        later.presentation_time = MonotonicTimestampNs::new(32_000_000);
+        later.physical_claim.presentation_time = later.presentation_time;
+        later.reason = oblivion_one::native::presentation_deadline::PresentationTargetReason::Normal;
+        later.selection_evidence.binding = true;
+        assert!(fixed_refresh_precedes(earlier, later));
+        later.estimated = true;
+        assert!(!fixed_refresh_precedes(earlier, later));
+        later.estimated = false;
+        later.refresh_interval = Duration::from_millis(8);
+        assert!(!fixed_refresh_precedes(earlier, later));
     }
 
     #[test]

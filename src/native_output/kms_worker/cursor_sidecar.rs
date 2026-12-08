@@ -50,6 +50,15 @@ impl CursorSidecar {
     /// a disjoint cursor-plane write, never silently change those properties
     /// or draw a hardware cursor over pixels that already contain one.
     pub(crate) fn can_fuse_with(&self, job: &super::KmsCommitJob) -> bool {
+        let dependencies = super::dependency::CommitDependencies::from_job(job);
+        self.can_fuse_with_dependencies(job, dependencies.as_ref())
+    }
+
+    pub(super) fn can_fuse_with_dependencies(
+        &self,
+        job: &super::KmsCommitJob,
+        dependencies: Option<&super::dependency::CommitDependencies>,
+    ) -> bool {
         use crate::native_output::{OutputTransactionContent, PrimaryPlaneAssignment};
         if !job.primary_coverage.is_complete()
             || self.transaction.output_id() != job.output_id
@@ -78,10 +87,13 @@ impl CursorSidecar {
             CursorPlaneAssignment::Atomic { state: Some(state), .. } => state.framebuffer_id,
             _ => None,
         };
-        if matches!(job.cursor, super::KmsCursorUpdate::Unchanged)
-            && !super::dependency::CommitDependencies::from_job(job)
-                .is_some_and(|dependencies| dependencies.can_add_independent_cursor(framebuffer))
-        {
+        if !dependencies.is_some_and(|dependencies| {
+            if matches!(job.cursor, super::KmsCursorUpdate::Unchanged) {
+                dependencies.can_add_independent_cursor(framebuffer)
+            } else {
+                dependencies.can_replace_cursor(framebuffer)
+            }
+        }) {
             return false;
         }
         job.owners.cursor().is_none_or(|owner| self.revision.strictly_newer_than(owner.revision))

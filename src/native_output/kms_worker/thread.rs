@@ -1033,6 +1033,9 @@ fn collect_cursor_sidecar_before_freeze(
         pause.pause();
     }
 
+    // The immutable plane footprint need not be translated under the
+    // admission mutex. Only the mailbox claim and ownership change do.
+    let dependencies = super::dependency::CommitDependencies::from_job(job);
     let (running, returned_sidecar, fallback) = {
         let mut state = shared
             .state
@@ -1060,7 +1063,7 @@ fn collect_cursor_sidecar_before_freeze(
                 | (false, _) => None,
             };
         let (claimed, rejected) = match claimed {
-            Some(sidecar) if sidecar.can_fuse_with(job) => (Some(sidecar), None),
+            Some(sidecar) if sidecar.can_fuse_with_dependencies(job, dependencies.as_ref()) => (Some(sidecar), None),
             Some(sidecar) => (None, Some(sidecar)),
             None => (None, None),
         };
@@ -1184,6 +1187,10 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         };
         scheduling_qos::prepare_kms_commit_rt(rt_worker);
         let service_class = KmsServiceClass::from_kind(job.kind);
+        dispatch_models.bind_service_domain(
+            service_class, job.output_id, job.output_epoch.get(), job.crtc_id,
+            job.fixed_submit_window().and_then(|window| window.mode_key()),
+        );
         if service_class == KmsServiceClass::CursorPlaneDelta {
             let mode_key = job
                 .fixed_submit_window()
@@ -1920,7 +1927,7 @@ fn held_wake_at(
         HeldCommitPolicy::Immediate => held_wake_at_with(&job.presentation_timing, service_class, false),
         HeldCommitPolicy::LateLatch => held_wake_at_with(&job.presentation_timing, service_class, true),
         HeldCommitPolicy::Adaptive => {
-            let qualified = !job.presentation_mode().is_async()
+            let qualified = job.presentation_mode() == oblivion_one::compositor::OutputPresentationMode::Vsync
                 && job.reason() != Some(PresentationTargetReason::ReactiveDouble)
                 && job.test_policy.effective() != KmsTestOnlyPolicy::Required
                 && model.adaptive_tail_guard_ns() == 0

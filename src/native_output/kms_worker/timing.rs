@@ -34,6 +34,15 @@ pub(crate) struct KmsDispatchModels {
     overlay: KmsWorkerDispatchModel,
     cursor_generation: Option<u64>,
     cursor_mode_key: Option<KmsModeTimingKey>,
+    service_domains: [Option<DispatchDomain>; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DispatchDomain {
+    output: oblivion_one::core::OutputId,
+    generation: u64,
+    crtc: u32,
+    mode: Option<KmsModeTimingKey>,
 }
 
 impl Default for KmsDispatchModels {
@@ -45,6 +54,7 @@ impl Default for KmsDispatchModels {
             overlay: KmsWorkerDispatchModel::default(),
             cursor_generation: None,
             cursor_mode_key: None,
+            service_domains: [None; 4],
         }
     }
 }
@@ -65,6 +75,36 @@ impl KmsDispatchModels {
             KmsServiceClass::CursorPlaneDelta => &self.cursor,
             KmsServiceClass::DirectScanout => &self.direct,
             KmsServiceClass::OverlayDelta => &self.overlay,
+        }
+    }
+
+    /// Scope measured costs to the exact output lifetime and known mode.
+    /// Variable jobs carry no mode key; retain a known key until a new one
+    /// is observed instead of discarding history on every VRR transition.
+    pub(crate) fn bind_service_domain(
+        &mut self,
+        class: KmsServiceClass,
+        output: oblivion_one::core::OutputId,
+        generation: u64,
+        crtc: u32,
+        mode: Option<KmsModeTimingKey>,
+    ) {
+        let index = match class {
+            KmsServiceClass::Primary => 0,
+            KmsServiceClass::CursorPlaneDelta => 1,
+            KmsServiceClass::DirectScanout => 2,
+            KmsServiceClass::OverlayDelta => 3,
+        };
+        let previous = self.service_domains[index];
+        let same_output = previous.is_some_and(|old| old.output == output
+            && old.generation == generation && old.crtc == crtc);
+        let mode = if same_output { mode.or(previous.and_then(|old| old.mode)) } else { mode };
+        let next = DispatchDomain { output, generation, crtc, mode };
+        if previous != Some(next) {
+            if previous.is_some() {
+                self.model_mut(class).reset_dispatch_state();
+            }
+            self.service_domains[index] = Some(next);
         }
     }
 
@@ -122,6 +162,21 @@ mod tests {
                 .dispatch_budget_ns
                 > primary_budget
         );
+    }
+
+    #[test]
+    fn service_domain_change_resets_only_affected_history() {
+        let job = super::super::tests::test_job(1);
+        let mut models = KmsDispatchModels::default();
+        let class = KmsServiceClass::Primary;
+        models.bind_service_domain(class, job.output_id, 1, 7, None);
+        models.model_mut(class).record_worker_service(100, 200, 300);
+        models.model_mut(KmsServiceClass::DirectScanout).record_worker_service(500, 500, 1000);
+        models.bind_service_domain(class, job.output_id, 1, 7, None);
+        assert_eq!(models.model(class).dispatch_budget_ns(), DISPATCH_GUARD_NS + 300);
+        models.bind_service_domain(class, job.output_id, 1, 8, None);
+        assert_eq!(models.model(class).dispatch_budget_ns(), DISPATCH_GUARD_NS);
+        assert_eq!(models.model(KmsServiceClass::DirectScanout).dispatch_budget_ns(), DISPATCH_GUARD_NS + 1000);
     }
 
     #[test]

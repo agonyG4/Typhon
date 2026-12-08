@@ -95,6 +95,14 @@ impl KmsWorkerDispatchModel {
     }
 
     pub fn reset_cursor_state(&mut self) {
+        self.reset_dispatch_state();
+        self.clean_streak_limit = CURSOR_DISPATCH_TAIL_CLEAN_STREAK;
+        self.fast_clean_recovery = true;
+        self.age_window_ns = Some(CURSOR_DISPATCH_TAIL_AGE_MIN_NS);
+    }
+
+    /// Clear measurements without allocating new history buffers.
+    pub fn reset_dispatch_state(&mut self) {
         self.wake_lateness_ns.clear();
         self.pre_submit_ns.clear();
         self.ioctl_duration_ns.clear();
@@ -103,9 +111,6 @@ impl KmsWorkerDispatchModel {
         self.pending_wake_lateness_ns = None;
         self.adaptive_tail_guard_ns = 0;
         self.clean_completion_streak = 0;
-        self.clean_streak_limit = CURSOR_DISPATCH_TAIL_CLEAN_STREAK;
-        self.fast_clean_recovery = true;
-        self.age_window_ns = Some(CURSOR_DISPATCH_TAIL_AGE_MIN_NS);
         self.age_anchor_ns = 0;
         self.age_anchor_guard_ns = 0;
         self.congestion_until_ns = 0;
