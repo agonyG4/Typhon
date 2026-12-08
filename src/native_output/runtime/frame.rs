@@ -2184,6 +2184,16 @@ impl NativeCursorOutputArbitration {
         self.hardware_cursor_pending
     }
 
+    /// A maintenance commit may only precede a known future hardware
+    /// cursor opportunity. Unknown/retrying or software work blocks it.
+    pub(crate) fn independent_maintenance_protection(&self) -> Option<(CursorServiceOpportunity, u64)> {
+        if !self.pending() || !self.hardware_cursor_pending || self.software_overlay_pending
+            || self.planning_retry_ns.is_some() || self.retry_not_before_ns.is_some()
+            || self.vrr_piggyback_until_ns.is_some()
+        { return None; }
+        Some((self.service_opportunity?, self.deadline_ns?))
+    }
+
     pub(crate) fn due(&self, now_ns: u64) -> bool {
         if let Some(planning_retry_ns) = self.planning_retry_ns {
             return now_ns >= planning_retry_ns;

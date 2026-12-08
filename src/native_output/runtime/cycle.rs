@@ -305,7 +305,10 @@ impl NativeRuntime {
             {
                 return Ok(false);
             }
-            Some(target)
+            let Some(window) = swapchain.ready_submit_window() else { return Ok(false); };
+            let Some(claim) = crate::native_output::kms_worker::ProtectedFixedClaim::with_window(target, window, None)
+                else { return Ok(false); };
+            Some(claim)
         } else {
             None
         };
@@ -359,7 +362,7 @@ impl NativeRuntime {
                 .vrr_request_confirmed_for(self.head.output_epoch.get()),
         );
         if let Some(primary) = ready_primary
-            && !candidate.is_some_and(|candidate| cursor_can_precede_ready_primary(candidate, primary, now_ns))
+            && !candidate.is_some_and(|candidate| crate::native_output::kms_worker::fixed_offer_can_admit_before(candidate.target, candidate.submit_window, now_ns, [primary]))
         {
             return Ok(false);
         }
@@ -399,7 +402,7 @@ impl NativeRuntime {
             return Ok(false);
         };
         if let Some(primary) = ready_primary
-            && !cursor_can_precede_ready_primary(opportunity, primary, now_ns)
+            && !crate::native_output::kms_worker::fixed_offer_can_admit_before(opportunity.target, opportunity.submit_window, now_ns, [primary])
         {
             return Ok(false);
         }

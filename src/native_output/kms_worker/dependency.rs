@@ -97,6 +97,60 @@ pub(crate) fn fixed_refresh_precedes(earlier: PresentationTarget, later: Present
         && a.presentation_time < b.presentation_time
 }
 
+/// A logical claim is not a queued job: no token, buffer lease, or kernel
+/// ownership moves until the runtime admits it. The protected cutoff is
+/// the earliest of the owner's service deadline and its submit wake.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProtectedFixedClaim {
+    target: PresentationTarget,
+    latest_start_ns: Option<u64>,
+    mode: Option<crate::native_output::presentation::kms_timing::KmsModeTimingKey>,
+}
+
+impl ProtectedFixedClaim {
+    pub(crate) fn target_only(target: PresentationTarget) -> Self {
+        Self { target, latest_start_ns: None, mode: None }
+    }
+
+    pub(crate) fn with_window(
+        target: PresentationTarget,
+        window: crate::native_output::presentation::kms_timing::KmsSubmitWindow,
+        service_deadline_ns: Option<u64>,
+    ) -> Option<Self> {
+        (target.presentation_time.get() == window.target_presentation_ns()).then(|| Self {
+            target,
+            latest_start_ns: Some(service_deadline_ns.map_or(window.worker_wake_at_ns(),
+                |deadline| deadline.min(window.worker_wake_at_ns()))),
+            mode: window.mode_key(),
+        })
+    }
+}
+
+/// Pre-admission scheduling over all already-known logical claims. A
+/// candidate may consume a physical refresh only if every protected owner
+/// still has a later refresh and a usable dispatch/preparation window.
+/// Callers establish scene and plane independence before using this proof.
+pub(crate) fn fixed_offer_can_admit_before(
+    target: PresentationTarget,
+    window: crate::native_output::presentation::kms_timing::KmsSubmitWindow,
+    now_ns: u64,
+    protected: impl IntoIterator<Item = ProtectedFixedClaim>,
+) -> bool {
+    !target.estimated
+        && window.target_presentation_ns() == target.presentation_time.get()
+        && window.commit_complete_deadline_ns() > now_ns
+        && now_ns <= window.worker_wake_at_ns()
+        && protected.into_iter().all(|claim| {
+            fixed_refresh_precedes(target, claim.target)
+                && !window.mode_key().zip(claim.mode).is_some_and(|(a,b)| a != b)
+                && claim.latest_start_ns.is_none_or(|latest| {
+                    target.physical_claim().presentation_time.get()
+                        .checked_add(super::timing::DISPATCH_GUARD_NS)
+                        .is_some_and(|release| release < latest)
+                })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +203,33 @@ mod tests {
         later.estimated = false;
         later.refresh_interval = Duration::from_millis(8);
         assert!(!fixed_refresh_precedes(earlier, later));
+    }
+
+    #[test]
+    fn logical_offer_must_preserve_every_protected_service_window() {
+        use crate::native_output::presentation::kms_timing::KmsSubmitWindow;
+        use oblivion_one::native::presentation_deadline::{MonotonicTimestampNs, PresentationTargetReason};
+        let target = |sequence: u64| {
+            let mut t = test_job(sequence).reservation.fixed_target().unwrap();
+            t.estimated = false;
+            t.reason = PresentationTargetReason::Normal;
+            t.presentation_time = MonotonicTimestampNs::new(sequence * 16_000_000);
+            t.physical_claim.presentation_time = t.presentation_time;
+            t
+        };
+        let first = target(1);
+        let later = target(2);
+        let last = target(3);
+        let window = |t: PresentationTarget| KmsSubmitWindow::try_new(
+            t.presentation_time.get(), 0, 300_000, 200_000).unwrap();
+        let primary = ProtectedFixedClaim::with_window(last, window(last), None).unwrap();
+        let cursor = ProtectedFixedClaim::with_window(later, window(later), Some(20_000_000)).unwrap();
+        assert!(fixed_offer_can_admit_before(first, window(first), 1_000_000, [primary, cursor]));
+        let urgent = ProtectedFixedClaim::with_window(later, window(later), Some(16_040_000)).unwrap();
+        assert!(!fixed_offer_can_admit_before(first, window(first), 1_000_000, [primary, urgent]));
+        assert!(!fixed_offer_can_admit_before(later, window(later), 1_000_000, [primary, cursor]));
+        assert!(!fixed_offer_can_admit_before(first, window(first), 16_000_000, [primary]));
+        assert!(ProtectedFixedClaim::with_window(last, window(later), None).is_none());
     }
 
     #[test]

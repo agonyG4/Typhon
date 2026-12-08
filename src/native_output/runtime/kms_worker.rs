@@ -751,10 +751,8 @@ pub(super) fn independent_plane_can_precede_ready(
     later: PresentationTarget,
     now_ns: u64,
 ) -> bool {
-    crate::native_output::kms_worker::fixed_refresh_precedes(earlier,later)
-        && window.target_presentation_ns() == earlier.presentation_time.get()
-        && window.commit_complete_deadline_ns() > now_ns
-        && now_ns <= window.worker_wake_at_ns()
+    use crate::native_output::kms_worker::{ProtectedFixedClaim, fixed_offer_can_admit_before};
+    fixed_offer_can_admit_before(earlier, window, now_ns, [ProtectedFixedClaim::target_only(later)])
 }
 
 impl NativeRuntime {
@@ -1171,7 +1169,7 @@ impl NativeRuntime {
     /// retires equivalent overlays. Neither the primary pixels nor its
     /// client obligations are changed by this maintenance operation.
     pub(super) fn service_idle_overlay_retirement(&mut self) -> NativeResult<bool> {
-        use crate::native_output::kms_worker::{KmsOverlayUpdate, KmsServiceClass};
+        use crate::native_output::kms_worker::{KmsOverlayUpdate, KmsServiceClass, ProtectedFixedClaim, fixed_offer_can_admit_before};
         use crate::native_output::presentation::pipeline::PresentedPrimaryState;
         if !self.shutdown.is_running() || !self.session.permits_output()
             || self.head.kms_commit_worker_transport != crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker
@@ -1181,7 +1179,6 @@ impl NativeRuntime {
             || self.head.atomic_commit_arbiter.atomic_commit_pending()
             || self.queued_redraw_requested || self.server.has_unowned_frame_work()
             || self.server.has_pending_frame_prepare_work()
-            || self.head.cursor_output_arbitration.pending()
             || self.head.scanout.render_worker_busy()
             || self.head.scanout.output_render_in_progress()
             || self.head.frame_scheduler.visual_work_queued()
@@ -1189,6 +1186,23 @@ impl NativeRuntime {
             || self.head.frame_scheduler.worker_submission_queued()
             || self.head.render_latch_target.is_some()
         { return Ok(false); }
+        let protected_cursor = if self.head.cursor_output_arbitration.pending() {
+            // A pending image/visibility change, software cursor, retry or
+            // mature freshness debt remains strictly higher priority.
+            if !super::cycle::ready_primary_reordering_enabled()
+                || self.head.cursor_render_mode != NativeCursorRenderMode::Hardware
+                || !self.head.atomic_cursor.as_ref().is_some_and(|cursor|
+                    cursor.pending_token().is_none()
+                    && cursor.desired_epoch() == self.head.cursor_output_arbitration.desired_epoch()
+                    && super::presentation_cycle::cursor_position_only(cursor.current(), cursor.desired()))
+            { return Ok(false); }
+            let Some((opportunity, freshness)) = self.head.cursor_output_arbitration
+                .independent_maintenance_protection() else { return Ok(false); };
+            let Some(claim) = ProtectedFixedClaim::with_window(opportunity.target,
+                opportunity.submit_window, Some(freshness.min(opportunity.service_deadline_ns)))
+                else { return Ok(false); };
+            Some(claim)
+        } else { None };
         let ready_target = if self.head.scanout.ready_frame_queued() {
             if !super::cycle::ready_primary_reordering_enabled()
                 || self.head.frame_pacing.ready_predictive_attempt_id().is_some()
@@ -1204,7 +1218,9 @@ impl NativeRuntime {
                 || self.head.scheduled_presentation_target.is_some_and(|scheduled|
                     scheduled.is_binding() && scheduled.physical_claim() != target.physical_claim())
             { return Ok(false); }
-            Some(target)
+            let Some(window) = swap.ready_submit_window() else { return Ok(false); };
+            let Some(claim) = ProtectedFixedClaim::with_window(target, window, None) else { return Ok(false); };
+            Some(claim)
         } else {
             if self.head.scheduled_presentation_target.is_some() { return Ok(false); }
             None
@@ -1220,7 +1236,8 @@ impl NativeRuntime {
         }
         let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *self.head.scanout else { return Ok(false); };
         let Some(planes) = explicit.overlay_retirement_planes(primary_token) else {
-            if ready_target.is_none() && explicit.overlay_switch_requires_recomposition(primary_token) {
+            if ready_target.is_none() && protected_cursor.is_none()
+                && explicit.overlay_switch_requires_recomposition(primary_token) {
                 explicit.queue_presented_damage_history_invalidation()?;
                 self.queued_redraw_requested = true;
             }
@@ -1236,8 +1253,8 @@ impl NativeRuntime {
         let Ok(window) = self.head.presentation_timing.submit_window(
             target.presentation_time.get(), target.submit_not_before().get().max(now.get()), budget,
         ) else { return Ok(false); };
-        if now.get() > window.worker_wake_at_ns()
-            || ready_target.is_some_and(|primary| !independent_plane_can_precede_ready(target,window,primary,now.get()))
+        if !fixed_offer_can_admit_before(target, window, now.get(),
+            ready_target.into_iter().chain(protected_cursor))
         { return Ok(false); }
         let Ok(permit) = worker.try_reserve_admission_slot() else { return Ok(false); };
         let transaction_id = self.head.output_transactions.allocate_id().map_err(io::Error::other)?;
