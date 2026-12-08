@@ -298,3 +298,20 @@ avoid per-plane heap allocations while holding all retired leases until
 the entire confirmed batch has been applied. Tests check actual storage
 reuse, order and conflict rejection. The cache reduces batch allocations,
 not necessarily all allocation activity in the overlay planner.
+
+### P4: frozen DRM write translation
+
+The worker prepares the immutable overlay write list once after freeze
+and cooldown. TEST_ONLY, real submission, optional transition-cache
+qualification and inflight ownership publication share this list.
+Optional subset/detach fallbacks rebuild it before testing again.
+Malformed translations fail closed; the real ioctl still owns its
+request-local out-fence pointer and borrows the live input fence.
+Confirmed overlay filtering borrows the original list unless a write
+can actually be omitted. The DRM request builder resolves each batch
+plane once and retains prevalidation of the complete plane set.
+Confirmed content-type and VRR properties are validated without first
+inserting and then deleting the writes. CTM remains live and is not
+cached. Tests compare the new delta builder to the old build-and-remove
+reference and verify prepared writes against ownership, including
+rejection fallbacks. No physical latency measurement is claimed.

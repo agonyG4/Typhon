@@ -6,7 +6,7 @@ use crate::native_output::kms_worker::KmsCommitJob;
 use crate::native_output::presentation::cursor_trace::{
     CursorKmsAssignment, CursorKmsSubmitContext, trace_cursor_kms_submit,
 };
-use oblivion_one::native::kms::{AtomicKmsError, AtomicKmsErrorKind};
+use oblivion_one::native::kms::{AtomicKmsError, AtomicKmsErrorKind, AtomicOverlayUpdate};
 use std::os::fd::{AsRawFd, BorrowedFd};
 
 impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
@@ -25,6 +25,13 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
     }
 
     fn test_only(&self, job: &KmsCommitJob) -> Result<(), KmsWorkerSubmitFailure> {
+        let overlay = job.overlay.kms_updates().map_err(|error| KmsWorkerSubmitFailure { error })?;
+        self.test_with_prepared_overlays(job, &overlay)
+    }
+
+    fn test_with_prepared_overlays(
+        &self, job: &KmsCommitJob, overlay: &[AtomicOverlayUpdate],
+    ) -> Result<(), KmsWorkerSubmitFailure> {
         let presentation_mode = job.presentation_mode();
         let content_type = job.content_type();
         if presentation_mode.is_async() && matches!(&job.primary, KmsPrimaryUpdate::Unchanged) {
@@ -40,7 +47,6 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             KmsCursorUpdate::Set(state) => Some(state),
             KmsCursorUpdate::Disable | KmsCursorUpdate::Unchanged => None,
         };
-        let overlay = job.overlay.kms_updates().map_err(|error| KmsWorkerSubmitFailure { error })?;
         let test = match &job.primary {
             KmsPrimaryUpdate::Framebuffer { framebuffer, .. } if !overlay.is_empty() => self
                 .submitter
@@ -51,11 +57,11 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                     touch_cursor,
                     presentation_mode,
                     content_type,
-                    &overlay,
+                    overlay,
                 )
                 .map(|_| ()),
             KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => {
-                self.submitter.submit_overlay_only(&overlay, job.token, true).map(|_| ())
+                self.submitter.submit_overlay_only(overlay, job.token, true).map(|_| ())
             },
             KmsPrimaryUpdate::Framebuffer { framebuffer, .. } if touch_cursor => {
                 self.submitter.test_primary_with_presentation(
@@ -106,11 +112,18 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
         )>,
         confirmed_overlays: &[oblivion_one::native::kms::AtomicOverlayUpdate],
     ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
-        let confirmed = if self.property_deltas {
-            confirmed
-        } else {
-            None
-        };
+        let overlay = job.overlay.kms_updates().map_err(|error| KmsWorkerSubmitFailure { error })?;
+        self.submit_with_prepared_overlays(job, &overlay, self.property_deltas, confirmed, confirmed_overlays)
+    }
+
+    fn submit_with_prepared_overlays(
+        &self, job: &KmsCommitJob, overlays: &[AtomicOverlayUpdate],
+        deltas_enabled: bool,
+        confirmed: Option<(oblivion_one::compositor::OutputPresentationMode, oblivion_one::compositor::DrmContentType)>,
+        confirmed_overlays: &[AtomicOverlayUpdate],
+    ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+        let deltas_enabled = self.property_deltas && deltas_enabled;
+        let confirmed = if deltas_enabled { confirmed } else { None };
         let presentation_mode = job.presentation_mode();
         let content_type = job.content_type();
         if presentation_mode.is_async() && matches!(&job.primary, KmsPrimaryUpdate::Unchanged) {
@@ -177,14 +190,18 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             }
             _ => None,
         };
-        let mut overlay = job.overlay.kms_updates().map_err(|error| KmsWorkerSubmitFailure { error })?;
-        // Preserve the logical attachment/lease for completion, but omit
-        // the ioctl assignments when the exact plane is already scanning
-        // the same framebuffer at the same geometry. TEST_ONLY still sees
-        // the complete request. Detaches are never omitted.
-        if self.property_deltas && matches!(job.primary, KmsPrimaryUpdate::Framebuffer { .. }) {
-            omit_confirmed_overlay_writes(&mut overlay, confirmed_overlays);
-        }
+        // Borrow the immutable writes in the ordinary case. Only construct
+        // a filtered view if at least one exact confirmed attachment can be
+        // omitted. Logical ownership always retains the original list.
+        let filtered;
+        let overlay = if deltas_enabled && matches!(job.primary, KmsPrimaryUpdate::Framebuffer { .. })
+            && overlays.iter().any(|update| can_omit_overlay_write(update, confirmed_overlays))
+        {
+            filtered = overlays.iter().copied()
+                .filter(|update| !can_omit_overlay_write(update, confirmed_overlays))
+                .collect::<smallvec::SmallVec<[AtomicOverlayUpdate; 4]>>();
+            filtered.as_slice()
+        } else { overlays };
         let submission = match &job.primary {
             KmsPrimaryUpdate::Framebuffer {
                 framebuffer,
@@ -199,11 +216,11 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                 *request_out_fence,
                 presentation_mode,
                 content_type,
-                &overlay,
+                overlay,
                 confirmed,
             ),
             KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => {
-                self.submitter.submit_overlay_only(&overlay, job.token, false)
+                self.submitter.submit_overlay_only(overlay, job.token, false)
             },
             KmsPrimaryUpdate::Unchanged => self.submitter.submit_cursor(
                 cursor,
@@ -222,13 +239,8 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
     }
 }
 
-fn omit_confirmed_overlay_writes(
-    updates: &mut smallvec::SmallVec<[oblivion_one::native::kms::AtomicOverlayUpdate; 4]>,
-    confirmed: &[oblivion_one::native::kms::AtomicOverlayUpdate],
-) {
-    use oblivion_one::native::kms::AtomicOverlayUpdate;
-    updates.retain(|update| !matches!(update, AtomicOverlayUpdate::Attach { .. })
-        || !confirmed.contains(update));
+fn can_omit_overlay_write(update: &AtomicOverlayUpdate, confirmed: &[AtomicOverlayUpdate]) -> bool {
+    matches!(update, AtomicOverlayUpdate::Attach { .. }) && confirmed.contains(update)
 }
 
 #[cfg(test)]
@@ -249,8 +261,8 @@ mod tests {
             geometry: AtomicPlaneGeometry::fullscreen(320, 240).unwrap(),
         };
         let detach = AtomicOverlayUpdate::Detach { plane_id: PlaneId::new(10).unwrap() };
-        let mut updates = smallvec::smallvec![attach, different, detach];
-        omit_confirmed_overlay_writes(&mut updates, &[attach, detach]);
+        let mut updates: smallvec::SmallVec<[AtomicOverlayUpdate; 4]> = smallvec::smallvec![attach, different, detach];
+        updates.retain(|update| !can_omit_overlay_write(update, &[attach, detach]));
         assert_eq!(updates.as_slice(), &[different, detach]);
     }
 }

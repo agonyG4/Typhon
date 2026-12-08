@@ -2694,6 +2694,10 @@ fn confirmed_presentation_delta_preserves_changes_and_primary_assignment() {
             u8::from(!expect_vrr) + u8::from(!expect_content)
         );
         let delta = atomic_request_assignments(&request);
+        let mut direct = AtomicRequest::primary_flip(pipeline.plane, pipeline.plane_props.fb_id, framebuffer).unwrap();
+        assert_eq!(direct.set_presentation_state_delta(&pipeline, mode, ty, Some(old)).unwrap(),
+            u8::from(!expect_vrr) + u8::from(!expect_content));
+        assert_eq!(direct, request);
         assert_eq!(delta.contains_key(&vrr), expect_vrr);
         assert_eq!(delta.contains_key(&content), expect_content);
         assert_eq!(delta.get(&fb), full.get(&fb));

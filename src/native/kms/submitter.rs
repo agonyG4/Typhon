@@ -377,7 +377,10 @@ impl AtomicCommitSubmitter {
             }
             request
         };
-        request.set_presentation_state(&self.pipeline, presentation_mode, content_type)?;
+        let omitted_properties = request.set_presentation_state_delta(
+            &self.pipeline, presentation_mode, content_type,
+            if test_only { None } else { confirmed },
+        )?;
         if presentation_mode.is_async() && touch_cursor {
             return Err(AtomicKmsError::new(
                 AtomicKmsErrorKind::Unsupported,
@@ -413,16 +416,6 @@ impl AtomicCommitSubmitter {
             }
             request.append_overlay_updates(&self.pipeline, overlay)?;
         }
-        let omitted_properties = if !test_only && let Some(confirmed) = confirmed {
-            request.omit_confirmed_presentation_properties(
-                &self.pipeline,
-                presentation_mode,
-                content_type,
-                confirmed,
-            )
-        } else {
-            0
-        };
         let submission =
             AtomicSubmission::for_presentation(request, token, presentation_mode, test_only);
         let result = self.submit_request(

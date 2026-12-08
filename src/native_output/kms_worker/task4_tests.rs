@@ -2281,6 +2281,24 @@ impl RecordingExecutor {
 }
 
 impl KmsCommitExecutor for RecordingExecutor {
+    fn test_with_prepared_overlays(
+        &self, job: &KmsCommitJob, overlays: &[oblivion_one::native::kms::AtomicOverlayUpdate],
+    ) -> Result<(), KmsWorkerSubmitFailure> {
+        assert_eq!(overlays, job.overlay.kms_updates().unwrap().as_slice());
+        self.test_only(job)
+    }
+
+    fn submit_with_prepared_overlays(
+        &self, job: &KmsCommitJob,
+        overlays: &[oblivion_one::native::kms::AtomicOverlayUpdate],
+        _deltas_enabled: bool,
+        _confirmed: Option<(oblivion_one::compositor::OutputPresentationMode, oblivion_one::compositor::DrmContentType)>,
+        _confirmed_overlays: &[oblivion_one::native::kms::AtomicOverlayUpdate],
+    ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+        assert_eq!(overlays, job.overlay.kms_updates().unwrap().as_slice());
+        self.submit(job)
+    }
+
     fn test_only(&self, job: &KmsCommitJob) -> Result<(), KmsWorkerSubmitFailure> {
         self.record(job, true);
         Self::next_outcome(&self.test_outcomes)

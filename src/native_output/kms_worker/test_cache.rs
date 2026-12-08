@@ -48,7 +48,7 @@ impl OptionalOverlayTestKey {
             && self.scope.overlays.iter().all(|update| state.confirmed_overlays.contains(update))
     }
 
-    pub(super) fn for_job(job: &KmsCommitJob, state: &WorkerState) -> Option<Self> {
+    pub(super) fn for_job(job: &KmsCommitJob, state: &WorkerState, overlays: &[AtomicOverlayUpdate]) -> Option<Self> {
         if !state.property_deltas_enabled
             || !job.primary_coverage.is_complete()
             || !matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
@@ -68,11 +68,11 @@ impl OptionalOverlayTestKey {
         if pool != pool_generation || !confirmed.exact_overlay_domain(job)
             || confirmed.bundle.token != token || job.cursor_delivery != snapshot.cursor.delivery
         { return None; }
-        let mut overlays = job.overlay.kms_updates().ok()?;
         if overlays.is_empty() || overlays.len() != state.confirmed_overlays.len()
             || overlays.iter().any(|u| !matches!(u, AtomicOverlayUpdate::Attach { .. })
                 || !state.confirmed_overlays.contains(u))
         { return None; }
+        let mut overlays: ConfirmedOverlayAssignments = overlays.iter().copied().collect();
         overlays.sort_unstable_by_key(|u| u.plane_id().get());
         Some(Self { scope: Scope { output: job.output_id, generation: job.output_epoch.get(),
             crtc: job.crtc_id, pool, clock: target.clock_generation, content: job.content_type(),

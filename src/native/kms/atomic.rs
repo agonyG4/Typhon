@@ -433,9 +433,18 @@ impl AtomicRequest {
         pipeline: &AtomicPipelineProperties,
         content_type: &str,
     ) -> Result<bool, AtomicKmsError> {
-        let Some(property) = pipeline.connector_props.content_type else {
+        let Some((property, value)) = Self::resolve_connector_content_type(pipeline, content_type) else {
             return Ok(false);
         };
+        self.set_connector(pipeline.connector, property, value)?;
+        Ok(true)
+    }
+
+    fn resolve_connector_content_type(
+        pipeline: &AtomicPipelineProperties,
+        content_type: &str,
+    ) -> Option<(ConnectorPropertyId, u64)> {
+        let property = pipeline.connector_props.content_type?;
         let value = pipeline
             .connector_props
             .content_type_value(content_type)
@@ -449,11 +458,7 @@ impl AtomicRequest {
                 }
                 pipeline.connector_props.content_type_value("Graphics")
             });
-        let Some(value) = value else {
-            return Ok(false);
-        };
-        self.set_connector(pipeline.connector, property, value)?;
-        Ok(true)
+        value.map(|value| (property, value))
     }
 
     /// Add the requested CRTC VRR state to this presentation request.
@@ -476,6 +481,18 @@ impl AtomicRequest {
         presentation_mode: crate::compositor::OutputPresentationMode,
         content_type: crate::compositor::DrmContentType,
     ) -> Result<(), AtomicKmsError> {
+        self.set_presentation_state_delta(pipeline, presentation_mode, content_type, None).map(|_| ())
+    }
+
+    /// Validate the full presentation intent, but avoid inserting confirmed
+    /// persistent properties only to remove them before the real ioctl.
+    pub(super) fn set_presentation_state_delta(
+        &mut self,
+        pipeline: &AtomicPipelineProperties,
+        presentation_mode: crate::compositor::OutputPresentationMode,
+        content_type: crate::compositor::DrmContentType,
+        confirmed: Option<(crate::compositor::OutputPresentationMode, crate::compositor::DrmContentType)>,
+    ) -> Result<u8, AtomicKmsError> {
         use crate::native::refresh_control::{RefreshControlRequest, RefreshControlPlan, RefreshControlRejection};
         let request = if presentation_mode.uses_vrr() { RefreshControlRequest::Variable } else { RefreshControlRequest::Fixed };
         let plan = pipeline.refresh_control_capabilities().resolve(request).map_err(|reason| match reason {
@@ -492,16 +509,37 @@ impl AtomicRequest {
                 "Explicit refresh-rate control is unavailable",
             ),
         })?;
-        self.set_connector_content_type(pipeline, content_type.as_str())?;
-        self.set_crtc_vrr_enabled(pipeline, plan == RefreshControlPlan::PageflipDriven)?;
+        let confirmed = confirmed.filter(|(mode, _)| !mode.is_async() && !presentation_mode.is_async());
+        let mut omitted = 0;
+        if let Some((property, value)) = Self::resolve_connector_content_type(pipeline, content_type.as_str()) {
+            if confirmed.is_some_and(|(_, old)| old == content_type)
+                && self.assignment_index(AtomicObjectId::Connector(pipeline.connector), property.0.get()).is_err()
+            {
+                omitted += 1;
+            } else {
+                self.set_connector(pipeline.connector, property, value)?;
+            }
+        }
+        if let Some(property) = pipeline.crtc_props.vrr_enabled {
+            if confirmed.is_some_and(|(old, _)| old.uses_vrr() == presentation_mode.uses_vrr())
+                && self.assignment_index(AtomicObjectId::Crtc(pipeline.crtc), property.0.get()).is_err()
+            {
+                omitted += 1;
+            } else {
+                self.set_crtc(pipeline.crtc, property, u64::from(plan == RefreshControlPlan::PageflipDriven))?;
+            }
+        }
+        // Managed CTM is mutable independently of presentation properties;
+        // always sample and write it through its original live-state path.
         self.set_managed_crtc_ctm(pipeline)?;
-        Ok(())
+        Ok(omitted)
     }
 
     /// Remove only persistent presentation properties already established by
     /// a matching pageflip. The caller must own the same output epoch.
     /// Build and validate the complete request first, so this is not a
     /// shortcut around VRR capability or connector enum validation.
+    #[cfg(test)]
     pub(super) fn omit_confirmed_presentation_properties(
         &mut self,
         pipeline: &AtomicPipelineProperties,
@@ -722,20 +760,23 @@ impl AtomicRequest {
         pipeline: &AtomicPipelineProperties,
         updates: &[AtomicOverlayUpdate],
     ) -> Result<(), AtomicKmsError> {
+        let mut resolved = SmallVec::<[&AtomicOverlayPlaneProperties; 4]>::new();
         for (index, update) in updates.iter().enumerate() {
             let id = update.plane_id();
             if id == pipeline.plane
                 || pipeline.cursor_plane.as_ref().is_some_and(|cursor| cursor.plane_id == id.get())
-                || !pipeline.overlay_planes.iter().any(|plane| plane.plane_id == id)
             {
                 return Err(AtomicKmsError::new(AtomicKmsErrorKind::MissingObject, "invalid overlay plane in batch"));
             }
+            let overlay = pipeline.overlay_planes.iter().find(|plane| plane.plane_id == id)
+                .ok_or_else(|| AtomicKmsError::new(AtomicKmsErrorKind::MissingObject, "invalid overlay plane in batch"))?;
             if updates[..index].iter().any(|previous| previous.plane_id() == id) {
                 return Err(AtomicKmsError::new(AtomicKmsErrorKind::DuplicateAssignment, "duplicate overlay plane in batch"));
             }
+            resolved.push(overlay);
         }
-        for &update in updates {
-            self.append_overlay_update(pipeline, update)?;
+        for (&update, overlay) in updates.iter().zip(resolved) {
+            self.append_resolved_overlay_update(pipeline.crtc, overlay, update)?;
         }
         Ok(())
     }
@@ -757,12 +798,18 @@ impl AtomicRequest {
                     format!("pipeline has no overlay plane {}", update.plane_id().get()),
                 )
             })?;
+        self.append_resolved_overlay_update(pipeline.crtc, overlay, update)
+    }
+
+    fn append_resolved_overlay_update(
+        &mut self, crtc: CrtcId, overlay: &AtomicOverlayPlaneProperties, update: AtomicOverlayUpdate,
+    ) -> Result<(), AtomicKmsError> {
         match update {
             AtomicOverlayUpdate::Attach {
                 framebuffer,
                 geometry,
                 ..
-            } => self.append_overlay_plane(pipeline.crtc, overlay, framebuffer, geometry, None),
+            } => self.append_overlay_plane(crtc, overlay, framebuffer, geometry, None),
             AtomicOverlayUpdate::Detach { .. } => self.append_overlay_disable(overlay),
         }
     }

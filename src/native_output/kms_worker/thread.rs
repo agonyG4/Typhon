@@ -27,7 +27,7 @@ use crate::native_output::{
 };
 use oblivion_one::compositor::DrmContentType;
 use oblivion_one::native::kms::{
-    AtomicCommitSubmitter, AtomicKmsError, AtomicKmsErrorKind, AtomicPlaneGeometry, FramebufferId,
+    AtomicCommitSubmitter, AtomicKmsError, AtomicKmsErrorKind, AtomicOverlayUpdate, AtomicPlaneGeometry, FramebufferId,
     PageFlipToken,
 };
 use oblivion_one::native::presentation_deadline::{MonotonicTimestampNs, PresentationTargetReason};
@@ -58,6 +58,27 @@ pub(crate) trait KmsCommitExecutor: Send + Sync {
     }
     fn test_only(&self, _job: &KmsCommitJob) -> Result<(), KmsWorkerSubmitFailure> {
         Ok(())
+    }
+
+    // Default adapters preserve the behavior of simulated/test executors.
+    fn test_with_prepared_overlays(
+        &self, job: &KmsCommitJob, _overlays: &[AtomicOverlayUpdate],
+    ) -> Result<(), KmsWorkerSubmitFailure> {
+        self.test_only(job)
+    }
+
+    fn submit_with_prepared_overlays(
+        &self, job: &KmsCommitJob,
+        _overlays: &[AtomicOverlayUpdate],
+        deltas_enabled: bool,
+        confirmed: Option<(oblivion_one::compositor::OutputPresentationMode, DrmContentType)>,
+        confirmed_overlays: &[AtomicOverlayUpdate],
+    ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+        if deltas_enabled {
+            self.submit_with_confirmed_planes(job, confirmed, confirmed_overlays)
+        } else {
+            self.submit(job)
+        }
     }
 
     fn test_primary_geometry(
@@ -849,13 +870,12 @@ impl ExecutingDirectCandidateGuard {
         }
     }
 
-    fn transfer_to_inflight(&mut self, job: &KmsCommitJob, submit_returned_at_ns: u64) {
+    fn transfer_to_inflight(&mut self, job: &KmsCommitJob, updates: &[AtomicOverlayUpdate], submit_returned_at_ns: u64) {
         #[cfg(test)]
         if let Some(pause) = self.shared.take_post_submit_pause_for_test() {
             pause.pause();
         }
 
-        let updates = job.overlay.kms_updates();
         let bundle = job.identity();
         let presentation = (job.presentation_mode(), job.content_type());
         let mut state = self
@@ -869,10 +889,7 @@ impl ExecutingDirectCandidateGuard {
             } else {
                 Default::default()
             };
-            match updates {
-                Ok(updates) => super::queue::next_overlay_assignments(previous, &updates),
-                Err(_) => Default::default(),
-            }
+            super::queue::next_overlay_assignments(previous, updates)
         } else {
             Default::default()
         };
@@ -1248,13 +1265,18 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         {
             job.overlay.discard_batch_attachments();
         }
+        // Translate the exact frozen ownership once. A rejection fallback
+        // that changes the overlay payload must rebuild this list before
+        // re-testing. Invalid leaves still fail closed without an ioctl.
+        let mut prepared_overlays = job.overlay.kms_updates();
         // Only the extra test imposed by optional overlay promotion can
         // be reused. The original caller-required policy is never bypassed.
         let mut overlay_test_key = if overlay_test_cache_enabled && job.overlay.requires_combined_test()
             && job.test_policy.effective() == KmsTestOnlyPolicy::Skip
         {
             let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            super::test_cache::OptionalOverlayTestKey::for_job(&job, &state)
+            prepared_overlays.as_ref().ok().and_then(|updates|
+                super::test_cache::OptionalOverlayTestKey::for_job(&job, &state, updates))
         } else { None };
         let cached_overlay_test = if let Some(key) = &overlay_test_key {
             overlay_test_cache.lookup(key)
@@ -1285,7 +1307,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     drop(state);
                     let test_started_ns = monotonic_now_ns();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        executor.test_only(&job)
+                        let updates = prepared_overlays.as_ref().map_err(|error|
+                            KmsWorkerSubmitFailure { error: error.clone() })?;
+                        executor.test_with_prepared_overlays(&job, updates)
                     }));
                     let test_duration_ns = monotonic_now_ns().saturating_sub(test_started_ns);
                     Some((result, test_duration_ns))
@@ -1346,6 +1370,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         && job.overlay.retain_largest_batch_attachment()
                     {
                         overlay_batch_cooldown_until_ns = monotonic_now_ns().saturating_add(500_000_000);
+                        prepared_overlays = job.overlay.kms_updates();
                         job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(duration_ns));
                         continue;
                     }
@@ -1358,6 +1383,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(duration_ns));
                         // Retest primary + detaches, keeping existing visible
                         // leases alive until the successful real pageflip.
+                        prepared_overlays = job.overlay.kms_updates();
                         continue;
                     }
                     job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(duration_ns));
@@ -1453,10 +1479,12 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         None
                     } else {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let updates = prepared_overlays.as_ref().map_err(|error|
+                            KmsWorkerSubmitFailure { error: error.clone() })?;
                         if cached_overlay_test && (!cached_confirmation_valid || revalidate_cached_retry) {
                             let _fair = scheduling_qos::inhibit_kms_diagnostic_rt(rt_worker);
                             let started = monotonic_now_ns();
-                            let test = executor.test_only(&job);
+                            let test = executor.test_with_prepared_overlays(&job, updates);
                             let elapsed = monotonic_now_ns().saturating_sub(started);
                             shared.metrics.timing.record_test_only(elapsed);
                             job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(elapsed));
@@ -1466,11 +1494,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         } else if cached_overlay_test {
                             shared.metrics.overlay_test_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        if deltas_enabled {
-                            executor.submit_with_confirmed_planes(&job, confirmed, &confirmed_overlays)
-                        } else {
-                            executor.submit(&job)
-                        }
+                        executor.submit_with_prepared_overlays(&job, updates,
+                            deltas_enabled, confirmed, &confirmed_overlays)
                     }));
                     let submit_returned_at = monotonic_now_ns();
                     if deltas_enabled {
@@ -1495,7 +1520,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         overlay_test_cache.clear();
                     }
                     if matches!(&result, Ok(Ok(_))) {
-                        executing.transfer_to_inflight(&job, submit_returned_at);
+                        executing.transfer_to_inflight(&job,
+                            prepared_overlays.as_ref().expect("successful submit requires valid overlay writes"),
+                            submit_returned_at);
                     }
                     Some((submit_started_at, result, submit_returned_at))
                     }
