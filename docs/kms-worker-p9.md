@@ -267,3 +267,19 @@ with the existing default-enabled split-primary path. Pixel tests cover
 unchanged coverage, shifted coverage, invalid age, logical history and
 complete reconstruction; GPU timing and hardware qualification remain
 outstanding.
+
+### P2: worker mutex hot-path reduction
+
+Collection/freeze share a state acquisition; phase publication for
+TEST_ONLY and the real ioctl occurs within the existing submit-gate
+lifecycle check. This removes two separate state acquisitions per
+normal submission, plus one per actual TEST_ONLY attempt. Test pause
+hooks retain their observable pre-freeze boundary. Immutable overlay
+conversion and bundle identity derivation run outside the state mutex;
+ACK histogram/counter updates run after releasing the ownership lock.
+Cursor independent admission uses one coherent state observation rather
+than four sequential queries, preserving pending independent sidecar
+promotion. Transport idle queries share a coherent snapshot. The
+submit gate, real admission, ownership transitions and notification
+protocol remain unchanged. Physical contention/jitter improvements
+require measurement.

@@ -213,22 +213,7 @@ impl KmsCommitWorkerHandle {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Err(KmsWorkerAckError::CrtcMismatch);
         }
-        self.shared.metrics.timing.record_pageflip_ack_delay(
-            monotonic_now_ns().saturating_sub(inflight.submit_returned_at_ns),
-        );
-        if matches!(inflight.kind, AtomicCommitKind::PlaneDelta { .. }) {
-            self.shared
-                .metrics
-                .cursor_pageflip_acks
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        } else if inflight.kind.is_primary() {
-            self.shared
-                .metrics
-                .primary_pageflip_acks
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            self.shared.metrics.overlay_pageflip_acks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        let ack_delay_ns = monotonic_now_ns().saturating_sub(inflight.submit_returned_at_ns);
         let returned_sidecar = state
             .cursor_sidecar
             .take_must_bundle_with(inflight.transaction_id);
@@ -252,6 +237,22 @@ impl KmsCommitWorkerHandle {
         state.phase = KmsWorkerPhase::Idle;
         state.executing_primary = None;
         drop(state);
+        self.shared.metrics.timing.record_pageflip_ack_delay(
+            ack_delay_ns,
+        );
+        if matches!(inflight.kind, AtomicCommitKind::PlaneDelta { .. }) {
+            self.shared
+                .metrics
+                .cursor_pageflip_acks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if inflight.kind.is_primary() {
+            self.shared
+                .metrics
+                .primary_pageflip_acks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.shared.metrics.overlay_pageflip_acks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(sidecar) = returned_sidecar
             && !publish_event(
                 &self.shared,

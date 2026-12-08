@@ -756,6 +756,26 @@ impl KmsCommitWorkerHandle {
         self.shared.force_shutdown_abandon()
     }
 
+    /// A coherent transport observation. Not an admission permit.
+    pub(crate) fn activity_snapshot(&self) -> (usize, bool, bool) {
+        let state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        (state.queued.len(), state.executing || state.inflight.is_some(), state.inflight.is_some())
+    }
+
+    pub(crate) fn transport_idle(&self) -> bool {
+        let (queued, active, _) = self.activity_snapshot();
+        queued == 0 && !active
+    }
+
+    /// The cursor can promote an already pending independent sidecar, so
+    /// unlike independent_admission_idle this must not require it absent.
+    pub(crate) fn cursor_admission_idle(&self) -> bool {
+        let state = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        matches!(state.lifecycle, KmsWorkerLifecycle::Running)
+            && state.queued.is_empty() && state.reserved == 0
+            && !state.executing && state.inflight.is_none()
+    }
+
     pub(crate) fn queue_depth(&self) -> usize {
         let state = self
             .shared
@@ -835,6 +855,9 @@ impl ExecutingDirectCandidateGuard {
             pause.pause();
         }
 
+        let updates = job.overlay.kms_updates();
+        let bundle = job.identity();
+        let presentation = (job.presentation_mode(), job.content_type());
         let mut state = self
             .shared
             .state
@@ -846,7 +869,7 @@ impl ExecutingDirectCandidateGuard {
             } else {
                 Default::default()
             };
-            match job.overlay.kms_updates() {
+            match updates {
                 Ok(updates) => super::queue::next_overlay_assignments(previous, &updates),
                 Err(_) => Default::default(),
             }
@@ -854,10 +877,8 @@ impl ExecutingDirectCandidateGuard {
             Default::default()
         };
         state.inflight = Some(WorkerInFlight {
-            bundle: job.identity(),
-            presentation_properties: state
-                .property_deltas_enabled
-                .then(|| (job.presentation_mode(), job.content_type())),
+            bundle,
+            presentation_properties: state.property_deltas_enabled.then_some(presentation),
             token: job.token,
             transaction_id: job.transaction_id,
             output_generation: job.output_epoch.get(),
@@ -866,7 +887,7 @@ impl ExecutingDirectCandidateGuard {
             submit_returned_at_ns,
             pacing_ticket: job.pacing_ticket,
         });
-        state.established_base = Some(EstablishedKmsBase::Pending(job.identity()));
+        state.established_base = Some(EstablishedKmsBase::Pending(bundle));
         state.executing = false;
         state.executing_direct_content_key = None;
         state.executing_primary_transaction_id = None;
@@ -918,11 +939,7 @@ impl Drop for KmsCommitWorkerHandle {
     }
 }
 
-fn set_worker_phase(shared: &WorkerShared, phase: KmsWorkerPhase) {
-    let mut state = shared
-        .state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+fn set_worker_phase_locked(state: &mut super::queue::WorkerState, phase: KmsWorkerPhase) {
     state.phase = phase;
     if let Some(primary) = state.executing_primary.as_mut() {
         match phase {
@@ -986,9 +1003,12 @@ fn collect_cursor_sidecar_before_freeze(
     shared: &Arc<WorkerShared>,
     job: &mut KmsCommitJob,
 ) -> (bool, Option<CursorSidecar>, Option<IndependentFusionFallback>) {
-    set_worker_phase(shared, KmsWorkerPhase::CollectingSidecar);
     #[cfg(test)]
     if let Some(pause) = shared.take_collecting_pause_for_test() {
+        {
+            let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            set_worker_phase_locked(&mut state, KmsWorkerPhase::CollectingSidecar);
+        }
         pause.pause();
     }
 
@@ -1000,6 +1020,7 @@ fn collect_cursor_sidecar_before_freeze(
         if !matches!(state.lifecycle, KmsWorkerLifecycle::Running) {
             return (false, None, None);
         }
+        set_worker_phase_locked(&mut state, KmsWorkerPhase::CollectingSidecar);
         let primary_id = job.owners.primary_transaction_id();
         let eligible_job = matches!(job.primary, KmsPrimaryUpdate::Framebuffer { .. })
             && !job.presentation_mode().is_async()
@@ -1247,20 +1268,20 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
             job.test_policy.primary = KmsTestOnlyPolicy::Required;
         }
         while !cached_overlay_test && matches!(job.test_policy.effective(), KmsTestOnlyPolicy::Required) {
-            set_worker_phase(&shared, KmsWorkerPhase::TestOnly);
             let test = {
                 let _fair = scheduling_qos::inhibit_kms_diagnostic_rt(rt_worker);
                 let _submit_gate = shared
                     .submit_gate
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let state = shared
+                let mut state = shared
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if !matches!(state.lifecycle, KmsWorkerLifecycle::Running) {
                     None
                 } else {
+                    set_worker_phase_locked(&mut state, KmsWorkerPhase::TestOnly);
                     drop(state);
                     let test_started_ns = monotonic_now_ns();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1383,20 +1404,20 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         let pre_submit_completed_at = monotonic_now_ns();
         let mut revalidate_cached_retry = false;
         loop {
-            set_worker_phase(&shared, KmsWorkerPhase::SubmitIoctl);
             let mut speculative_rejection = None;
             let submission = {
                 let _submit_gate = shared
                     .submit_gate
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let state = shared
+                let mut state = shared
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if !matches!(state.lifecycle, KmsWorkerLifecycle::Running) {
                     None
                 } else {
+                    set_worker_phase_locked(&mut state, KmsWorkerPhase::SubmitIoctl);
                     let deltas_enabled = state.property_deltas_enabled;
                     let cached_confirmation_valid = cached_overlay_test
                         && overlay_test_key.as_ref().is_some_and(|key| key.confirmation_still_matches(&state));

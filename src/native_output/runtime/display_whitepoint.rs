@@ -294,7 +294,7 @@ impl NativeRuntime {
         // queued or in flight, commit it on its own; otherwise the pending
         // presentation (or the one after it) carries it.
         let worker_idle = self.head.kms_commit_worker.as_ref().is_none_or(|worker| {
-            worker.queue_depth() == 0 && !worker.submission_active() && !worker.inflight()
+            worker.transport_idle()
         });
         let kms_idle = worker_idle
             && self

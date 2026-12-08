@@ -408,10 +408,7 @@ impl NativeRuntime {
             self.head.target.crtc_id,
             opportunity.target,
         );
-        let independent_kms_admission = worker.admission_available()
-            && worker.queue_depth() == 0
-            && !worker.submission_active()
-            && !worker.inflight();
+        let independent_kms_admission = worker.cursor_admission_idle();
         if ready_primary.is_some() && !independent_kms_admission {
             return Ok(false);
         }
@@ -1590,7 +1587,10 @@ impl NativeRuntime {
             .head
             .kms_commit_worker
             .as_ref()
-            .map(|worker| (worker.queue_depth(), worker.submission_active()))
+            .map(|worker| {
+                let (depth, active, _) = worker.activity_snapshot();
+                (depth, active)
+            })
             .unwrap_or_default();
         let xwayland_totals = self.xwayland.slow_cycle_totals();
         self.slow_cycle_trace.note_xwayland_totals(

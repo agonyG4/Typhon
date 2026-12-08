@@ -2785,3 +2785,40 @@ fn optional_overlay_test_cache_reuses_only_confirmed_framebuffer_transitions() {
     handle.request_quiesce();
     handle.join().unwrap();
 }
+
+#[test]
+fn coherent_activity_snapshot_distinguishes_reserved_sidecar_executing_and_inflight() {
+    let handle = KmsCommitWorkerHandle::start(Arc::new(RecordingExecutor::accepting())).unwrap();
+    let job = test_job(8301);
+    assert_eq!(handle.activity_snapshot(), (0,false,false));
+    assert!(handle.transport_idle());
+    assert!(handle.cursor_admission_idle());
+    let permit = reserve_for_test(&handle,job.kind);
+    assert!(handle.transport_idle());
+    assert!(!handle.cursor_admission_idle());
+    drop(permit);
+    let sidecar = test_sidecar(&job,8302,CursorSidecarCoupling::Independent);
+    assert!(offer_sidecar(&handle,sidecar).is_none());
+    assert!(handle.cursor_admission_idle());
+    assert!(!handle.independent_admission_idle());
+    assert!(handle.take_pending_cursor_sidecar().is_some());
+    let pause = handle.pause_after_dequeue_for_test();
+    let identity=job.identity();
+    let tx=job.transaction_id;
+    reserve_for_test(&handle,job.kind).enqueue(job).unwrap();
+    pause.wait_until_selected();
+    let executing = handle.activity_snapshot();
+    let cursor_idle = handle.cursor_admission_idle();
+    pause.release();
+    assert_eq!(executing,(0,true,false));
+    assert!(!cursor_idle);
+    let events=wait_for_fence_event(&handle,8301,|event| matches!(event,KmsWorkerEvent::Submitted{..}));
+    assert_eq!(handle.activity_snapshot(),(0,true,true));
+    handle.ack_pageflip_identity(identity,tx).unwrap();
+    assert_eq!(handle.activity_snapshot(),(0,false,false));
+    assert!(handle.cursor_admission_idle());
+    drop(events);
+    handle.request_quiesce();
+    handle.join().unwrap();
+    assert!(!handle.cursor_admission_idle());
+}

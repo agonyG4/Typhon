@@ -196,7 +196,7 @@ impl NativeRuntime {
                 .head
                 .kms_commit_worker
                 .as_ref()
-                .is_none_or(|worker| !worker.submission_active() && worker.queue_depth() == 0)
+                .is_none_or(|worker| worker.transport_idle())
     }
 
     fn stop_kms_commit_worker(&mut self) -> Result<(), PresentationPolicyError> {
