@@ -1435,6 +1435,7 @@ pub(super) enum ExplicitReadySubmissionOutcome {
         owner: OutputFrameIdentitySnapshot,
         rejection: VariableRetryRejection,
     },
+    SplitRetryRequired,
 }
 
 pub(super) fn defer_explicit_worker_submission(
@@ -1469,6 +1470,18 @@ pub(super) fn submit_explicit_ready_for_presentation(
     cursor_reveal_trace: &mut Option<CursorRevealTraceLedger>,
     vrr_policy: VrrPolicy,
 ) -> NativeResult<ExplicitReadySubmissionOutcome> {
+    let epoch = OutputEpochId::new(output_generation).ok_or_else(|| io::Error::other("zero output epoch"))?;
+    if explicit.swapchain()?.ready_primary_coverage().is_some_and(|coverage| !coverage.is_complete())
+        && (!worker_mode || worker.is_none() || !explicit.split_ready_can_submit(epoch))
+    {
+        let owner = explicit.swapchain()?.ready_identity()
+            .ok_or_else(|| io::Error::other("split retry missing READY owner"))?;
+        super::cycle::retire_split_primary_for_retry(
+            explicit, owner, epoch, context.scene_history, context.frame_pacing,
+            context.frame_scheduler, server, output_transactions, MonotonicTimestampNs::new(monotonic_now_ns()?),
+        )?;
+        return Ok(ExplicitReadySubmissionOutcome::SplitRetryRequired);
+    }
     if worker_mode {
         let worker = worker.ok_or_else(|| io::Error::other("worker transport has no worker"))?;
         let frozen_cursor_plan = explicit

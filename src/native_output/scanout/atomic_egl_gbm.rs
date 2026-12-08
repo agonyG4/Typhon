@@ -1026,6 +1026,7 @@ pub(crate) struct FrozenOverlayPlan {
     pool_generation: u64,
     framebuffer_id: u32,
     candidates: Vec<(FrozenOverlayCandidate, u32)>,
+    required: Option<crate::native_output::kms_worker::KmsOverlayUpdate>,
 }
 
 #[derive(Debug)]

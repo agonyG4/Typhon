@@ -322,7 +322,7 @@ impl AtomicEglGbmScanout {
         let resolved_scene_signature = resolved_scene.scene_identity_signature();
         // Only the worker transport consumes an overlay plan. Synchronous
         // rendering must not pin speculative client buffers.
-        let overlay_plan = if overlay_worker_active {
+        let mut overlay_plan = if overlay_worker_active {
             self.freeze_overlay_plan(
                 kms_backend, server, frame_id, transaction_id, output_epoch, render_generation,
                 pool_generation, framebuffer_id, presentation_mode, frozen_cursor_plan.delivery, &resolved_snapshot,
@@ -397,6 +397,29 @@ impl AtomicEglGbmScanout {
         frozen_render_frame.screencopy_targets =
             std::mem::take(&mut self.staged_screencopy_targets);
         frozen_render_frame.freeze_capture_cursor_overlay(&*server, input_state, cursor_mode);
+        // Deliberately qualify only a fixed, non-speculative Vsync frame
+        // without software cursor, animation, effects, capture or direct
+        // equivalence. The full path stays available on any failed proof.
+        if prepare_intent.is_none() && equivalent_direct_key.is_none()
+            && presentation_mode == OutputPresentationMode::Vsync
+            && reservation.fixed_target().is_some_and(|target| target.is_binding() && !target.estimated)
+            && frozen_cursor_plan.delivery != crate::native_output::presentation::plane::PresentedCursorDelivery::Software
+            && frozen_cursor_plane_owner.is_none()
+            && frozen_render_frame.screencopy_targets.is_empty()
+            && frozen_render_frame.scene.effects.is_empty()
+            && frozen_render_frame.scene.lifecycle.samples.is_empty()
+            && frozen_render_frame.scene.window_preview.is_none()
+            && frozen_render_frame.scene.external_overlay_surface_ids.is_empty()
+            && !frozen_render_frame.scene.special_workspace_dim.is_active()
+            && frozen_render_frame.scene.presentation.opacities.is_empty()
+            && frozen_render_frame.scene.presentation.clips.is_empty()
+            && frozen_render_frame.scene.workspace_presentation_sample.is_none()
+            && frozen_render_frame.scene.special_workspace_presentation.is_none()
+            && let Some(plan) = overlay_plan.as_mut()
+            && let Some(coverage) = self.prepare_split_primary(server, plan)
+        {
+            frozen_render_frame.primary_coverage = coverage;
+        }
         if let (Some(durations), Some(started)) = (
             phase_durations.as_deref_mut(),
             render_snapshot_freeze_started,

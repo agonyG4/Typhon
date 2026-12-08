@@ -1652,6 +1652,36 @@ pub(crate) fn validate_reconfiguration_frame_ownership_for_swapchain_with_arbite
     Ok(())
 }
 
+/// A split primary cannot be reused after losing its required overlay
+/// contract. Preserve protocol obligations and suspend its physical slot
+/// until GPU completion, using the existing exact READY retirement path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn retire_split_primary_for_retry(
+    explicit: &mut AtomicEglGbmScanout,
+    owner: OutputFrameIdentitySnapshot,
+    output_epoch: OutputEpochId,
+    scene_history: &mut NativeSceneHistory,
+    frame_pacing: &mut NativeFramePacing,
+    frame_scheduler: &mut NativeFrameScheduler,
+    server: &mut OwnCompositorServer,
+    output_transactions: &mut OutputTransactionLedger,
+    now: MonotonicTimestampNs,
+) -> NativeResult<()> {
+    terminalize_unsubmitted_ready_frame(
+        explicit.swapchain_mut()?, owner, output_epoch, scene_history,
+        frame_pacing, frame_scheduler, output_transactions, now,
+        |obligations| {
+            restore_presentation_feedback_obligation(server, obligations);
+            if let Some(batch) = obligations.frame_batch_id() {
+                server.restore_frame_batch_after_render_failure(batch);
+            }
+            Ok(())
+        },
+    )?;
+    explicit.inhibit_split_primary();
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn abandon_overtaken_ready(
     explicit: &mut AtomicEglGbmScanout,

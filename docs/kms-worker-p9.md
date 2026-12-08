@@ -158,3 +158,32 @@ omitted from the real ioctl without removing the logical lease or changing
 the TEST_ONLY request. Detaches are never elided. Rediscovery, output
 lifetime or mode changes, and submission errors invalidate the applicable
 proof. This uses the existing default-enabled KMS property-delta policy.
+
+### P4.8–P4.11: runtime integration of required split-primary coverage
+
+The fixed Vsync, non-speculative worker path can now import and pin every
+required overlay before drawing a split primary. Enable the experimental
+path with TYPHON_KMS_SPLIT_PRIMARY=1; the existing promotion and property
+delta defaults are unchanged. Effects, animation, software cursor,
+capture, direct equivalence and unbound/variable reservations are excluded.
+A renderer-side blocker produces a complete primary rather than holes.
+READY admission and worker transfer require the exact coverage and leases;
+synchronous submission cannot consume a split primary. The reactor checks
+the output epoch and binding target again before reserving the worker.
+An incomplete worker-queued frame blocks speculative successor rendering
+until kernel acceptance, so failure can restore its exact READY ownership.
+
+TEST_ONLY rejection, real submission rejection, and validation-base
+invalidation restore the physical frame/fence and ledger ownership, then
+retire the incomplete READY frame and restore protocol obligations.
+The slot is not reusable until its render fence completes. Exclusion is
+inhibited for that output instance and the next render uses full composition.
+A required plane is never silently detached from an incomplete primary.
+Full-scene capture is rendered independently; staged GPU screencopy excludes
+split rendering and cannot blit an incomplete primary.
+
+The optimization is not hardware-qualified yet. Content-changing overlay-only
+updates and arbitrary cross-transaction reordering still require physical
+scene, feedback, and ownership proofs; equivalent-primary overlay retirement
+remains the supported independent overlay commit. No physical performance
+improvement is asserted by these software tests.

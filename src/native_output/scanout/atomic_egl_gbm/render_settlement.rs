@@ -15,7 +15,7 @@ impl AtomicEglGbmScanout {
         let mut frozen_render_frame = frozen_render_frame;
         self.reclaim_screencopy_targets(&mut frozen_render_frame);
         let AtomicRenderSettlementContext {
-            overlay_plan,
+            mut overlay_plan,
             slot,
             framebuffer_id,
             frame_id,
@@ -261,6 +261,9 @@ impl AtomicEglGbmScanout {
             .repair_damage
             .identity_signature();
         let rendered_at = MonotonicTimestampNs::new(monotonic_now_ns()?);
+        if parts.scene_commit.primary_is_complete() && let Some(plan) = overlay_plan.as_mut() {
+            plan.release_required_if_complete();
+        }
         let frame = RenderedOutputFrame {
             overlay_plan,
             output_id: self.direct.output_id,

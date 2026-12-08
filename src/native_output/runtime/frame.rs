@@ -3116,6 +3116,7 @@ impl OwnedClientCursorRenderState {
 /// compositor/input state at request construction time.
 #[derive(Debug)]
 pub(crate) struct FrozenNativeRenderFrame {
+    pub(crate) primary_coverage: crate::egl_renderer::primary_coverage::PrimaryCoverage,
     pub(crate) scene: ResolvedNativeFrameScene<'static>,
     width: u32,
     height: u32,
@@ -3229,6 +3230,7 @@ impl FrozenNativeRenderFrame {
         };
 
         Self {
+            primary_coverage: Default::default(),
             scene,
             width,
             height,

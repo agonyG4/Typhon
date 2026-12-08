@@ -1910,7 +1910,8 @@ impl NativeRuntime {
                     super::busy_loop::note_cycle_exit(line!());
                     return Ok(());
                 }
-                super::presentation_ready::ReadySubmissionResult::VariableRetryRequired => {
+                super::presentation_ready::ReadySubmissionResult::VariableRetryRequired
+                | super::presentation_ready::ReadySubmissionResult::SplitRetryRequired => {
                     presentation_deadline.clear_scheduled_target();
                     *scheduled_presentation_target = None;
                     *queued_redraw_requested = true;
@@ -3156,7 +3157,7 @@ impl NativeRuntime {
                                             super::presentation_worker::ExplicitReadySubmissionOutcome::VariableRetryRequired {
                                                 owner: _,
                                                 rejection: _,
-                                            } => {
+                                            } | super::presentation_worker::ExplicitReadySubmissionOutcome::SplitRetryRequired => {
                                                 super::cycle::recover_or_arm_suspended_output_ownership(
                                                     explicit,
                                                     event_loop,

@@ -68,7 +68,7 @@ impl<'a> FramePipeline<'a> {
         mut request: EglSceneDrawRequest<'_>,
         buffer_age: super::super::damage::BufferAge,
         framebuffer_origin: super::super::OutputFramebufferOrigin,
-        primary_coverage: super::super::primary_coverage::PrimaryCoverage,
+        mut primary_coverage: super::super::primary_coverage::PrimaryCoverage,
     ) -> RendererResult<super::types::EglFrameOutcome> {
         #[cfg(feature = "vulkan-yuv")]
         self.resources
@@ -118,7 +118,7 @@ impl<'a> FramePipeline<'a> {
                 || self.lifecycle.has_active_samples()
                 || !primary_coverage.constrain_repaint(&mut planned.plan, self.scene.current_size)
             {
-                return Err(std::io::Error::other("split primary lost render eligibility").into());
+                primary_coverage = Default::default();
             }
         }
         let consumers = self.plan_consumers(&request, &mut planned);

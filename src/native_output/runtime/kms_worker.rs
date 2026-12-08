@@ -334,11 +334,11 @@ pub(super) fn queue_explicit_composited_frame(
         .map(|owner| (owner.revision, owner.capability_key));
     let primary_coverage = explicit.swapchain()?.ready_primary_coverage()
         .ok_or_else(|| io::Error::other("READY frame has no primary coverage evidence"))?.clone();
-    let overlay_plan = explicit.swapchain_mut()?.take_ready_overlay_plan();
     let in_fence_and_owner = explicit
         .swapchain_mut()?
         .take_ready_for_worker(token, MonotonicTimestampNs::new(queued_at_ns))?;
     let (in_fence, frozen_cursor_owner) = in_fence_and_owner;
+    let overlay_plan = explicit.swapchain_mut()?.take_worker_queued_overlay_plan(token);
     let frozen_cursor_trace_reveal = explicit.swapchain()?.worker_queued_cursor_trace_reveal();
     if let Err(error) = output_transactions.mark_queued(
         transaction_id,
@@ -398,6 +398,9 @@ pub(super) fn queue_explicit_composited_frame(
     )
     .map_err(|error| io::Error::other(format!("invalid ready cursor owner: {error:?}")))?;
     owners.set_cursor_trace_reveal(frozen_cursor_trace_reveal);
+    let test_policy = if primary_coverage.is_complete() { test_policy } else {
+        KmsCommitTestPolicy { primary: KmsTestOnlyPolicy::Required, ..test_policy }
+    };
     let job = KmsCommitJob {
         primary_coverage,
         bundle_id:
@@ -1830,7 +1833,8 @@ impl NativeRuntime {
             }
             KmsWorkerEvent::TestRejected { job, error } => {
                 let speculative = job.reservation.overlap_context().map(|context|(context,job.output_id));
-                if matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
+                if job.primary_coverage.is_complete()
+                    && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
                     && let Some(key) = job
                         .owners
                         .primary()
@@ -1855,7 +1859,8 @@ impl NativeRuntime {
             }
             KmsWorkerEvent::SubmitRejected { job, error } => {
                 let speculative = job.reservation.overlap_context().map(|context|(context,job.output_id));
-                if matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
+                if job.primary_coverage.is_complete()
+                    && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
                     && let Some(key) = job
                         .owners
                         .primary()

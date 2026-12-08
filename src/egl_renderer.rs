@@ -1322,16 +1322,21 @@ impl GlesSceneRenderer {
         egl_display: egl::Display,
         mut target: EglOutputRenderTarget,
         mut request: EglSceneDrawRequest<'_>,
-        coverage: primary_coverage::PrimaryCoverage,
+        mut coverage: primary_coverage::PrimaryCoverage,
     ) -> RendererResult<EglFrameOutcome> {
         if !coverage.is_complete() {
             if !request.effects.is_empty() || !request.lifecycle.samples.is_empty()
                 || request.window_preview.is_some() || request.capture_cursor.is_some()
-                || request.client_cursor.is_some() || !request.external_overlay_surface_ids.is_empty()
+                || request.client_cursor.is_some() || request.visual_state.cursor.is_some()
+                || !request.external_overlay_surface_ids.is_empty()
+                || request.special_workspace_dim.is_active()
+                || !request.presentation_opacities.is_empty() || !request.presentation_clips.is_empty()
                 || request.output_scale != 1.0 || self.effect_runtime.capture_in_progress
             {
-                return Err(std::io::Error::other("split primary incompatible with capture/effects/cursor").into());
+                coverage = Default::default();
             }
+        }
+        if !coverage.is_complete() {
             // A split target is incomplete even if rendering subsequently
             // fails. Bound the debt table; overflow forces full repair.
             if !self.incomplete_primary_targets.contains(&target.framebuffer) {
@@ -1348,7 +1353,6 @@ impl GlesSceneRenderer {
             request.current_damage = Some(OutputDamage::Full);
             target.buffer_age = damage::BufferAge::Value(0);
         }
-        let complete = coverage.is_complete();
         request.width = target.width;
         request.height = target.height;
         let previous_output_framebuffer = self.scene_state.active_output_framebuffer;
@@ -1369,7 +1373,7 @@ impl GlesSceneRenderer {
             target.framebuffer_origin,
             coverage,
         );
-        if complete && matches!(&result, Ok(EglFrameOutcome::Rendered { commit, .. }) if commit.primary_is_complete()) {
+        if matches!(&result, Ok(EglFrameOutcome::Rendered { commit, .. }) if commit.primary_is_complete()) {
             self.incomplete_primary_targets.retain(|fb| *fb != target.framebuffer);
         }
         unsafe {

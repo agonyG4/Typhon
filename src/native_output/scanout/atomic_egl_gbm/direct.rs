@@ -307,6 +307,32 @@ fn settle_no_visual_change_transaction(
 }
 
 impl FrozenOverlayPlan {
+    #[cfg(test)]
+    pub(crate) fn required_for_test(frame: OutputFrameIdentitySnapshot, required: crate::native_output::kms_worker::KmsOverlayUpdate) -> Box<Self> {
+        Box::new(Self {
+            output_id: frame.output_id, output_epoch: OutputEpochId::initial(),
+            frame_id: frame.frame_id, transaction_id: frame.transaction_id,
+            render_generation: frame.render_generation, scene_generation: 1,
+            pool_generation: frame.pool_generation, framebuffer_id: frame.framebuffer_id.get(),
+            candidates: Vec::new(), required: Some(required),
+        })
+    }
+
+    pub(crate) fn release_required_if_complete(&mut self) {
+        self.required = None;
+    }
+
+    pub(crate) fn required_epoch_matches(&self, epoch: OutputEpochId) -> bool {
+        self.output_epoch == epoch
+    }
+
+    pub(crate) fn required_coverage_matches(&self, frame: OutputFrameIdentitySnapshot,
+        coverage: &crate::egl_renderer::primary_coverage::PrimaryCoverage) -> bool {
+        self.matches(frame, self.output_epoch, self.render_generation, self.scene_generation)
+            && self.required.as_ref().is_some_and(|update|
+                update.kms_updates().is_ok_and(|updates| coverage.covers_with(&updates)))
+    }
+
     fn matches(&self, frame: OutputFrameIdentitySnapshot, epoch: OutputEpochId,
         live_render_generation: u64, live_scene_generation: u64) -> bool {
         self.output_id == frame.output_id && self.output_epoch == epoch
@@ -428,7 +454,7 @@ fn frozen_overlay_plan_matches_only_exact_ready_frame_and_live_generation() {
     let transaction_id = OutputTransactionId::new(NonZeroU64::new(7).unwrap());
     let plan = FrozenOverlayPlan {
         output_id, output_epoch, transaction_id, frame_id: 9, render_generation: 11,
-        scene_generation: 13, pool_generation: 15, framebuffer_id: 42, candidates: Vec::new(),
+        scene_generation: 13, pool_generation: 15, framebuffer_id: 42, candidates: Vec::new(), required: None,
     };
     let frame = OutputFrameIdentitySnapshot {
         output_id, transaction_id, frame_id: 9,
@@ -536,12 +562,57 @@ impl AtomicEglGbmScanout {
         if candidates.is_empty() { return None; }
         Some(Box::new(FrozenOverlayPlan {
             output_id: self.direct.output_id, output_epoch, frame_id, transaction_id,
-            render_generation, scene_generation, pool_generation, framebuffer_id, candidates,
+            render_generation, scene_generation, pool_generation, framebuffer_id, candidates, required: None,
         }))
     }
 
-    /// Consume only the exact rendered frame's frozen plan. The primary
-    /// remains a complete image, so a stale plan is safely discarded.
+    /// Import every required attachment before rendering any incomplete
+    /// primary. The plan, rather than the live scene, owns all its buffers.
+    pub(crate) fn prepare_split_primary(
+        &mut self,
+        server: &OwnCompositorServer,
+        plan: &mut FrozenOverlayPlan,
+    ) -> Option<crate::egl_renderer::primary_coverage::PrimaryCoverage> {
+        use crate::native_output::kms_worker::KmsOverlayUpdate;
+        use crate::egl_renderer::primary_coverage::PrimaryCoverage;
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.direct.split_primary_inhibited
+            || !*ENABLED.get_or_init(|| std::env::var_os("TYPHON_KMS_SPLIT_PRIMARY").as_deref() == Some(std::ffi::OsStr::new("1")))
+        {
+            return None;
+        }
+        let mut attachments = Vec::with_capacity(plan.candidates.len());
+        for (frozen, plane_id) in &plan.candidates {
+            let candidate = &frozen.candidate;
+            let (framebuffer, _) = self.direct.framebuffer_cache.get_or_import_as(
+                &candidate.buffer_identity, &candidate.buffer,
+                candidate.opaque_alias.then_some(frozen.scanout_fourcc),
+            ).ok()?;
+            let framebuffer_id = FramebufferId::new(framebuffer.framebuffer.get())?;
+            let lease = OverlayPlaneLease::new(*plane_id, candidate.surface_id, frozen.geometry,
+                candidate.buffer.clone(), framebuffer,
+                std::sync::Arc::clone(&self.direct.live_lease_count), server.kms_buffer_owners());
+            attachments.push(KmsOverlayUpdate::Attach { framebuffer: framebuffer_id, geometry: frozen.geometry, lease });
+        }
+        let attachments = KmsOverlayUpdate::try_batch(attachments).ok()?;
+        let coverage = PrimaryCoverage::split(self.width, self.height, &attachments.kms_updates().ok()?)?;
+        plan.required = Some(attachments);
+        Some(coverage)
+    }
+
+    pub(crate) fn split_ready_can_submit(&mut self, output_epoch: OutputEpochId) -> bool {
+        !self.direct.split_primary_inhibited && !self.direct.overlay_promotion_switched_off()
+            && self.swapchain().is_ok_and(|swap| swap.split_ready_has_required_coverage(output_epoch))
+    }
+
+    pub(crate) fn inhibit_split_primary(&mut self) {
+        self.direct.split_primary_inhibited = true;
+        self.invalidate_presented_damage_history();
+    }
+
+    /// Consume only the exact rendered frame's frozen plan. Optional
+    /// attachments may be discarded; split attachments retain frozen
+    /// ownership even when a client publishes a later scene.
     pub(crate) fn finalize_overlay_plan(
         &mut self,
         server: &OwnCompositorServer,
@@ -551,6 +622,24 @@ impl AtomicEglGbmScanout {
         plan: Option<Box<FrozenOverlayPlan>>,
     ) -> crate::native_output::kms_worker::KmsOverlayUpdate {
         use crate::native_output::kms_worker::KmsOverlayUpdate;
+        let mut plan = plan;
+        if let Some(frozen) = plan.as_mut()
+            && let Some(required) = frozen.required.take()
+        {
+            if frozen.matches(identity, output_epoch, frozen.render_generation, frozen.scene_generation) {
+                let chosen: smallvec::SmallVec<[u32; 4]> = required.kms_updates()
+                    .expect("prevalidated required attachments").iter().map(|update| update.plane_id().get()).collect();
+                let detaches = KmsOverlayUpdate::try_batch(self.direct.overlay_planes_to_detach_except(&chosen)
+                    .into_iter().map(|plane_id| KmsOverlayUpdate::Detach { plane_id }).collect())
+                    .expect("distinct detach planes");
+                self.direct.overlay_attached_plane = None;
+                self.direct.overlay_multi_planned = chosen;
+                return detaches.try_fuse_disjoint(required).expect("required and retired planes are disjoint");
+            }
+            // The caller's required-coverage contract will reject this
+            // payload rather than expose the incomplete primary.
+            return self.direct.take_overlay_detach("required overlay identity mismatch");
+        }
         let Some(plan) = plan.filter(|plan| plan.matches(
             identity, output_epoch, server.render_generation(), server.scene_render_generation(),
         )) else {

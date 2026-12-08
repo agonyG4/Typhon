@@ -198,6 +198,9 @@ impl AtomicEglGbmScanout {
             .swapchain()?
             .ready_identity()
             .ok_or_else(|| io::Error::other("no rendered output frame is ready"))?;
+        if self.swapchain()?.ready_primary_coverage().is_some_and(|coverage| !coverage.is_complete()) {
+            return Err(io::Error::other("split primary requires worker transport"));
+        }
         let ready_transaction_id = ready_identity.transaction_id;
         let variable_reservation = matches!(
             ready_identity.reservation,

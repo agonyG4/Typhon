@@ -50,6 +50,12 @@ impl AtomicOutputSwapchain {
             .ready
             .as_ref()
             .ok_or_else(|| io::Error::other("no rendered output frame is ready"))?;
+        if !ready.scene_commit.primary_is_complete()
+            && !ready.overlay_plan.as_ref().is_some_and(|plan|
+                plan.required_coverage_matches(OutputFrameIdentitySnapshot::from(ready), ready.scene_commit.primary_coverage()))
+        {
+            return Err(io::Error::other("incomplete READY frame lost required overlay ownership"));
+        }
         self.validate_worker_queued_frame(ready)?;
         let mut frame = self
             .ready
@@ -261,6 +267,9 @@ impl AtomicOutputSwapchain {
             .ready
             .as_ref()
             .ok_or_else(|| io::Error::other("no rendered output frame is ready"))?;
+        if !ready.scene_commit.primary_is_complete() {
+            return Err(io::Error::other("incomplete primary cannot use synchronous submission"));
+        }
         self.validate_ready_frame_for_submission(ready)?;
         self.ready
             .take()

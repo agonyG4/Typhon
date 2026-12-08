@@ -232,6 +232,12 @@ impl EglSceneFrameCommit {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_primary_coverage_for_test(mut self, coverage: super::super::primary_coverage::PrimaryCoverage) -> Self {
+        self.primary_coverage = coverage;
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
         Self {
             primary_coverage: Default::default(),

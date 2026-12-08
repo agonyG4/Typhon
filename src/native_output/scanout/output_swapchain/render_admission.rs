@@ -73,7 +73,8 @@ impl AtomicOutputSwapchain {
         if self.ready.is_some() {
             return Err(io::Error::other("an output frame is already ready"));
         }
-        if future_primary_limit < 2 && (self.pending.is_some() || self.worker_queued.is_some()) {
+        if self.split_primary_waiting_for_acceptance()
+            || (future_primary_limit < 2 && (self.pending.is_some() || self.worker_queued.is_some())) {
             return Err(io::Error::other(
                 "future-primary limit cannot admit a new output slot while a primary commit is in flight",
             ));
@@ -127,8 +128,13 @@ impl AtomicOutputSwapchain {
         )
     }
 
+    fn split_primary_waiting_for_acceptance(&self) -> bool {
+        self.worker_queued.as_ref().is_some_and(|queued| !queued.frame.scene_commit.primary_is_complete())
+    }
+
     fn render_admission_open(&self, future_primary_limit: u8) -> bool {
-        self.quarantine.is_none()
+        !self.split_primary_waiting_for_acceptance()
+            && self.quarantine.is_none()
             && !self.has_suspended_ownership()
             && self.rendering.is_none()
             && self.ready.is_none()
@@ -291,7 +297,10 @@ impl AtomicOutputSwapchain {
 
     pub(crate) fn finish_render_owned(&mut self, frame: RenderedOutputFrame) -> io::Result<u64> {
         self.ensure_operational()?;
-        if !frame.scene_commit.primary_is_complete() {
+        if !frame.scene_commit.primary_is_complete()
+            && !frame.overlay_plan.as_ref().is_some_and(|plan|
+                plan.required_coverage_matches(OutputFrameIdentitySnapshot::from(&frame), frame.scene_commit.primary_coverage()))
+        {
             return Err(io::Error::other("split primary requires inseparable KMS overlay ownership"));
         }
         if self.rendering != Some(frame.slot) {

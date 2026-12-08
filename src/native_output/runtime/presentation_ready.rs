@@ -310,6 +310,7 @@ pub(super) enum ReadySubmissionResult {
     Unavailable,
     AdmissionDeferred,
     VariableRetryRequired,
+    SplitRetryRequired,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -482,6 +483,12 @@ pub(super) fn submit_ready_frame(
                         output_render_fence_token,
                     )?;
                     return Ok(ReadySubmissionResult::VariableRetryRequired);
+                }
+                super::presentation_worker::ExplicitReadySubmissionOutcome::SplitRetryRequired => {
+                    super::cycle::recover_or_arm_suspended_output_ownership(
+                        explicit, event_loop, output_render_fence_token,
+                    )?;
+                    return Ok(ReadySubmissionResult::SplitRetryRequired);
                 }
             };
             // The explicit Atomic path owns the KMS presentation token. Move

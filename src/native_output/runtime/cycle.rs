@@ -50,7 +50,7 @@ pub(crate) use pageflip::validate_reconfiguration_frame_ownership_with_arbiter;
 pub(crate) use pageflip::{
     ExplicitWorkerReplanRequest, preflight_explicit_worker_replan, restore_explicit_worker_replan,
 };
-pub(super) use pageflip::{abandon_overtaken_ready, observe_pending_render_fence};
+pub(super) use pageflip::{abandon_overtaken_ready, observe_pending_render_fence, retire_split_primary_for_retry};
 pub fn run(
     server: OwnCompositorServer,
     app: Vec<String>,

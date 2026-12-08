@@ -657,6 +657,7 @@ impl AtomicRenderDomain {
             .as_ref()
             .ok_or_else(|| io::Error::other("explicit render pool is unavailable"))?
             .render_slot_for_request(target)?;
+        let primary_coverage = std::mem::take(&mut frozen_frame.primary_coverage);
         let request = frozen_frame
             .draw_request(Some(frame_id))
             .ok_or_else(|| io::Error::other("frozen render frame request already consumed"))?;
@@ -676,7 +677,7 @@ impl AtomicRenderDomain {
             .scene
             .as_mut()
             .ok_or_else(|| io::Error::other("Atomic scene renderer is unavailable"))?
-            .draw_scene_to_target(
+            .draw_scene_to_target_with_coverage(
                 &native_display.egl,
                 native_display.display,
                 EglOutputRenderTarget {
@@ -688,6 +689,7 @@ impl AtomicRenderDomain {
                     framebuffer_origin: OutputFramebufferOrigin::TopLeftScanout,
                 },
                 request,
+                primary_coverage,
             );
         if let (Some(durations), Some(scene_started)) =
             (phase_durations.as_deref_mut(), scene_drawing_started)

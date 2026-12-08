@@ -706,6 +706,27 @@ impl NativeRuntime {
             }
             fields
         });
+        if !job.primary_coverage.is_complete() {
+            let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *self.head.scanout else {
+                return Err(io::Error::other("split primary retry has no explicit swapchain").into());
+            };
+            let owner = explicit.swapchain()?.ready_identity()
+                .filter(|owner| owner.transaction_id == job.transaction_id)
+                .ok_or_else(|| io::Error::other("split primary retry lost READY ownership"))?;
+            let now = MonotonicTimestampNs::new(monotonic_now_ns()?);
+            super::super::cycle::retire_split_primary_for_retry(
+                explicit, owner, self.head.output_epoch,
+                &mut self.head.scene_history, &mut self.head.frame_pacing,
+                &mut self.head.frame_scheduler, &mut self.server,
+                &mut self.head.output_transactions, now,
+            )?;
+            super::super::cycle::recover_or_arm_suspended_output_ownership(
+                explicit, &mut self.event_loop, &mut self.head.output_render_fence_token,
+            )?;
+            self.queued_redraw_requested = true;
+            queue_visual_work(&mut self.head.frame_pacing, &mut self.head.frame_scheduler,
+                now.get(), self.server.scene_render_generation(), NativeVisualWorkQueueReason::OwnershipRecovery)?;
+        }
         Ok(())
     }
 
@@ -730,6 +751,11 @@ impl NativeRuntime {
     ) -> NativeResult<()> {
         if matches!(job.kind, AtomicCommitKind::OverlayRetirement { .. }) {
             return self.reject_overlay_retirement(job);
+        }
+        if !job.primary_coverage.is_complete() {
+            // No real commit accepted: return the exact render fence and
+            // ledger owners, then retire the incomplete image and redraw.
+            return self.replan_invalidated_worker_job(job);
         }
         self.head.scene_history.discard_submission(job.token.get());
         if matches!(job.kind, AtomicCommitKind::DirectPrimary { .. }) {

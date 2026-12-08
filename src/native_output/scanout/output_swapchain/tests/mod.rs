@@ -565,3 +565,47 @@ mod ownership;
 mod physical_claims;
 mod recovery;
 mod variable_presentation;
+
+#[test]
+fn split_primary_admission_requires_lease_and_blocks_successor_until_worker_acceptance() {
+    use crate::egl_renderer::primary_coverage::PrimaryCoverage;
+    use crate::native_output::kms_worker::KmsOverlayUpdate;
+    use crate::native_output::scanout::{FrozenOverlayPlan, OverlayPlaneLease, KmsBufferOwners, test_direct_primary_framebuffer};
+    use oblivion_one::native::kms::AtomicPlaneGeometry;
+    let mut swap = AtomicOutputSwapchain::from_presented_slots(explicit_slot_set(),OutputSlotId::new(0).unwrap(),1).unwrap();
+    let target = test_target(1,100,PresentationTargetReason::Normal);
+    let slot = swap.acquire_render_slot_for_reservation(1,FramePresentationReservation::Fixed(target)).unwrap();
+    let geometry = AtomicPlaneGeometry::window_at(10,10,20,20).unwrap();
+    let (fb, buffer, cleanup) = test_direct_primary_framebuffer(70);
+    let live = std::sync::Arc::new(AtomicU64::new(0));
+    let overlay = KmsOverlayUpdate::Attach {
+        framebuffer: FramebufferId::new(70).unwrap(), geometry,
+        lease: OverlayPlaneLease::new(8,1,geometry,buffer,fb,live.clone(),&KmsBufferOwners::default()),
+    };
+    let coverage = PrimaryCoverage::split(100,100,&overlay.kms_updates().unwrap()).unwrap();
+    let mut frame = test_frame(&swap,slot,target);
+    frame.scene_commit = frame.scene_commit.with_primary_coverage_for_test(coverage.clone());
+    assert!(swap.finish_render_owned(frame).is_err());
+    let mut frame = test_frame(&swap,slot,target);
+    frame.scene_commit = frame.scene_commit.with_primary_coverage_for_test(coverage);
+    let identity = OutputFrameIdentitySnapshot::from(&frame);
+    frame.overlay_plan = Some(FrozenOverlayPlan::required_for_test(identity,overlay));
+    swap.finish_render_owned(frame).unwrap();
+    assert!(swap.take_ready_for_submission().is_err());
+    let token = PageFlipToken::new(31).unwrap();
+    let (fence,mut cursor) = swap.take_ready_for_worker(token,MonotonicTimestampNs::new(2)).unwrap();
+    assert!(!swap.render_target_available_for_limit(2));
+    assert!(swap.acquire_render_slot_for_limit(2).is_err());
+    assert!(swap.take_worker_queued_overlay_plan(PageFlipToken::new(32).unwrap()).is_none());
+    let required = swap.take_worker_queued_overlay_plan(token).unwrap();
+    let mut fence = Some(fence);
+    assert!(swap.return_worker_queued_for_replan(token,&mut fence,&mut cursor).unwrap());
+    assert!(swap.take_ready_for_worker(token,MonotonicTimestampNs::new(3)).is_err());
+    assert!(swap.suspend_abandon_ready().unwrap());
+    assert!(swap.recover_suspended_frames_if_signaled(drop).unwrap());
+    assert!(swap.render_target_available_for_limit(2));
+    assert_eq!(live.load(Ordering::Acquire),1);
+    drop(required);
+    assert_eq!(live.load(Ordering::Acquire),0);
+    assert_eq!(cleanup.load(Ordering::Acquire),1);
+}

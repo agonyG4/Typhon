@@ -65,8 +65,19 @@ impl AtomicOutputSwapchain {
         self.ready.as_ref().map(|frame| frame.scene_commit.primary_coverage())
     }
 
-    pub(crate) fn take_ready_overlay_plan(&mut self) -> Option<Box<crate::native_output::scanout::FrozenOverlayPlan>> {
-        self.ready.as_mut()?.overlay_plan.take()
+    pub(crate) fn split_ready_has_required_coverage(&self, epoch: crate::native_output::OutputEpochId) -> bool {
+        self.ready.as_ref().is_some_and(|frame| {
+            !frame.scene_commit.primary_is_complete()
+                && frame.reservation.fixed_target().is_some_and(|target| target.is_binding() && !target.estimated)
+                && frame.overlay_plan.as_ref().is_some_and(|plan|
+                    plan.required_epoch_matches(epoch) && plan.required_coverage_matches(
+                        OutputFrameIdentitySnapshot::from(frame), frame.scene_commit.primary_coverage()))
+        })
+    }
+
+    pub(crate) fn take_worker_queued_overlay_plan(&mut self, token: PageFlipToken) -> Option<Box<crate::native_output::scanout::FrozenOverlayPlan>> {
+        let queued = self.worker_queued.as_mut().filter(|queued| queued.token == token)?;
+        queued.frame.overlay_plan.take()
     }
 
     pub(crate) fn ready_slot(&self) -> Option<OutputSlotId> {
