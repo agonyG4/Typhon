@@ -180,3 +180,31 @@ benchmark was run. Early input-fence submission, worker-side primary
 qualification, and primary scaling/rotation/color offload remain separate
 engineering and qualification work. Existing local modifications were part
 of the tested worktree, not committed by this review.
+
+## Second-generation direct presentation: P13/P14 increments
+
+P14 replaces purely cardinality-based overlay allocation with a bounded exact
+subset solver. Its lexicographic objective is maximum compatible plane
+cardinality, visible destination pixel area, then retained physical
+assignments. It returns the existing assignment when all candidates are
+matched and all compatible preferences retained; otherwise it solves at most
+256 subset states with up to 16 distinct planes and eight candidates. Outside
+those limits the existing augmenting-path matching remains the fallback.
+It is still an overlay-only solver, not a joint primary/cursor/color solver.
+Pixel area is a proxy, not a measured bandwidth or GPU-power cost. A separate
+exhaustive oracle checked 512 three-by-three graphs with three weight vectors
+and three preference vectors (4,608 cases).
+
+P13 adds a four-entry, 80 ms bounded negative cooldown on real synchronous
+TEST_ONLY EINVAL. Raw kernel errno is preserved in AtomicKmsError. The
+cooldown matches the exact allocation and confirmed mode contract, never
+pins buffers, is not used with live overlay ownership, is not extended by
+lookup, and does not schedule extra timers. Positive success and output
+invalidation remove corresponding evidence. Doctor and performance traces
+report suppressed tests independently of real ioctl attempts. This is a
+short fallback heuristic, not a permanent unsupported-layout verdict.
+
+Validation: native direct 339 passed, four ignored; overlay 59 passed;
+KMS ioctl library 4 passed. Initial test used a library-private test
+constructor; corrected to use BufferIdAllocator. No physical measurement or
+deployment. P10/P11/P12/P15/P16/P17/P18 and joint allocation remain open.
