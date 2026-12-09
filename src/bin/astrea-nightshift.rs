@@ -5,7 +5,8 @@
 //! `${XDG_CONFIG_HOME:-$HOME/.config}/AstreaOS/typhon/night-shift.json` and is
 //! re-read on every tick, so edits apply without restarting the daemon.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -253,6 +254,13 @@ extern "C" fn request_stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
+#[derive(Debug)]
+struct FileEvent {
+    wd: i32,
+    mask: u32,
+    name: Vec<u8>,
+}
+
 /// Sleeps until a deadline or a file event; never wakes otherwise.
 struct Waiter {
     inotify: libc::c_int,
@@ -267,7 +275,17 @@ impl Waiter {
             let inotify = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
             let timer =
                 libc::timerfd_create(libc::CLOCK_REALTIME, libc::TFD_CLOEXEC | libc::TFD_NONBLOCK);
-            (inotify >= 0 && timer >= 0).then_some(Self { inotify, timer })
+            if inotify >= 0 && timer >= 0 {
+                Some(Self { inotify, timer })
+            } else {
+                if inotify >= 0 {
+                    libc::close(inotify);
+                }
+                if timer >= 0 {
+                    libc::close(timer);
+                }
+                None
+            }
         }
     }
 
@@ -280,6 +298,11 @@ impl Waiter {
         // SAFETY: `path` is a valid NUL-terminated string for the call.
         let wd = unsafe { libc::inotify_add_watch(self.inotify, path.as_ptr(), mask) };
         (wd >= 0).then_some(wd)
+    }
+
+    fn unwatch(&self, wd: i32) {
+        // SAFETY: the descriptor belongs to this waiter.
+        unsafe { libc::inotify_rm_watch(self.inotify, wd) };
     }
 
     fn arm(&self, after: Option<Duration>) {
@@ -307,8 +330,8 @@ impl Waiter {
     }
 
     /// Block until the timer fires or a watched directory changes. Returns the
-    /// watch descriptors that saw events.
-    fn wait(&self) -> Vec<i32> {
+    /// file events, including names so unrelated runtime files are ignored.
+    fn wait(&self) -> Vec<FileEvent> {
         let mut fds = [
             libc::pollfd {
                 fd: self.inotify,
@@ -337,11 +360,131 @@ impl Waiter {
             let (mut offset, read) = (0usize, read as usize);
             while offset + 16 <= read {
                 let wd = i32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap());
-                let len = u32::from_ne_bytes(buffer[offset + 12..offset + 16].try_into().unwrap());
-                seen.push(wd);
-                offset += 16 + len as usize;
+                let mask = u32::from_ne_bytes(buffer[offset + 4..offset + 8].try_into().unwrap());
+                let len = u32::from_ne_bytes(buffer[offset + 12..offset + 16].try_into().unwrap())
+                    as usize;
+                let end = offset + 16 + len;
+                if end > read {
+                    break;
+                }
+                let name = &buffer[offset + 16..end];
+                let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+                seen.push(FileEvent {
+                    wd,
+                    mask,
+                    name: name.to_vec(),
+                });
+                offset = end;
             }
         }
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        // SAFETY: both descriptors are uniquely owned by this waiter.
+        unsafe {
+            libc::close(self.inotify);
+            libc::close(self.timer);
+        }
+    }
+}
+
+const ENDPOINT_MASK: u32 = libc::IN_CREATE
+    | libc::IN_MOVED_TO
+    | libc::IN_DELETE
+    | libc::IN_MOVED_FROM
+    | libc::IN_DELETE_SELF
+    | libc::IN_MOVE_SELF
+    | libc::IN_ONLYDIR
+    | libc::IN_DONT_FOLLOW;
+
+#[derive(Debug, Clone, Copy)]
+enum EndpointFilter {
+    Child(&'static [u8]),
+    InstanceDirectories,
+}
+
+#[derive(Default)]
+struct EndpointWatches {
+    watches: HashMap<i32, EndpointFilter>,
+}
+
+impl EndpointWatches {
+    /// Watch ancestors before enumerating children or discovering the socket.
+    /// This closes the startup race even when astrea/typhon/INSTANCE is absent.
+    fn refresh(&mut self, waiter: &Waiter, runtime: &Path) -> bool {
+        let mut next = HashMap::new();
+        let mut complete = true;
+        let mut watch = |path: &Path, filter| {
+            if let Some(wd) = waiter.watch(path, ENDPOINT_MASK) {
+                next.insert(wd, filter);
+                true
+            } else {
+                false
+            }
+        };
+
+        if !watch(runtime, EndpointFilter::Child(b"astrea")) {
+            complete = false;
+        }
+        let astrea = runtime.join("astrea");
+        if watch(&astrea, EndpointFilter::Child(b"typhon")) {
+            let root = astrea.join("typhon");
+            if watch(&root, EndpointFilter::InstanceDirectories) {
+                match std::fs::read_dir(&root) {
+                    Ok(entries) => {
+                        // Match the discovery limit; the parent watch catches new instances.
+                        for entry in entries.take(257) {
+                            match entry {
+                                Ok(entry) => match entry.file_type() {
+                                    Ok(kind) if kind.is_dir() => {
+                                        if !watch(
+                                            &entry.path(),
+                                            EndpointFilter::Child(b"control.sock"),
+                                        ) {
+                                            complete = false;
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(_) => complete = false,
+                                },
+                                Err(_) => complete = false,
+                            }
+                        }
+                    }
+                    Err(_) => complete = false,
+                }
+            } else if root.exists() {
+                complete = false;
+            }
+        } else if astrea.exists() {
+            complete = false;
+        }
+
+        for wd in self.watches.keys().filter(|wd| !next.contains_key(wd)) {
+            waiter.unwatch(*wd);
+        }
+        self.watches = next;
+        complete
+    }
+
+    fn changed(&self, events: &[FileEvent]) -> bool {
+        events.iter().any(|event| {
+            if event.mask & libc::IN_Q_OVERFLOW != 0 {
+                return true;
+            }
+            let Some(filter) = self.watches.get(&event.wd) else {
+                return false;
+            };
+            if event.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED) != 0 {
+                return true;
+            }
+            match filter {
+                EndpointFilter::Child(name) => event.name.as_slice() == *name,
+                EndpointFilter::InstanceDirectories => event.mask & libc::IN_ISDIR != 0,
+            }
+        })
     }
 }
 
@@ -365,6 +508,11 @@ fn acquire_instance_lock() -> Option<std::fs::File> {
 
 /// Retry delay while the compositor or the config is unusable.
 const RETRY: Duration = Duration::from_secs(30);
+const FIRST_RETRY: Duration = Duration::from_millis(100);
+
+fn next_retry(previous: Duration) -> Duration {
+    previous.saturating_mul(2).min(RETRY)
+}
 
 fn main() {
     let Some(_instance_lock) = acquire_instance_lock() else {
@@ -393,9 +541,14 @@ fn main() {
     }
     // What the compositor was last told; `None` forces the next send.
     let mut sent: Option<Option<f64>> = None;
-    let mut socket_wd: Option<i32> = None;
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let mut endpoints = EndpointWatches::default();
     let mut last_error = String::new();
+    let mut retry = FIRST_RETRY;
     while !STOP.load(Ordering::Relaxed) {
+        let watched = runtime
+            .as_deref()
+            .is_some_and(|dir| endpoints.refresh(&waiter, dir));
         let config = load_config();
         let time = local_time();
         let mut wait = config
@@ -407,12 +560,6 @@ fn main() {
             .and_then(|wanted| {
                 let socket =
                     discovery::discover_socket(None, None).map_err(|error| error.to_string())?;
-                // A restarted compositor recreates its socket: watch for that.
-                if socket_wd.is_none() {
-                    socket_wd = socket
-                        .parent()
-                        .and_then(|dir| waiter.watch(dir, libc::IN_CREATE | libc::IN_MOVED_TO));
-                }
                 if sent != Some(wanted) {
                     send(&socket, wanted)?;
                     sent = Some(wanted);
@@ -420,17 +567,30 @@ fn main() {
                 Ok(())
             });
         match outcome {
-            Ok(()) => last_error.clear(),
+            Ok(()) => {
+                last_error.clear();
+                retry = FIRST_RETRY;
+            }
             Err(error) => {
-                wait = Some(RETRY);
+                // bind() can publish the socket just before listen(): recover
+                // quickly without polling continuously during a long outage.
+                wait = Some(retry);
+                retry = next_retry(retry);
                 if error != last_error {
                     eprintln!("astrea-nightshift: {error}");
                     last_error = error;
                 }
             }
         }
+        if !watched {
+            wait = Some(wait.map_or(RETRY, |duration| duration.min(RETRY)));
+        }
         waiter.arm(wait);
-        if waiter.wait().contains(&socket_wd.unwrap_or(-1)) {
+        let events = waiter.wait();
+        if endpoints.changed(&events) {
+            sent = None;
+            retry = FIRST_RETRY;
+        } else if !watched {
             sent = None;
         }
     }
@@ -442,6 +602,62 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_backs_off_to_the_idle_failure_limit() {
+        let mut delay = FIRST_RETRY;
+        assert_eq!(next_retry(delay), Duration::from_millis(200));
+        for _ in 0..16 {
+            delay = next_retry(delay);
+        }
+        assert_eq!(delay, RETRY);
+    }
+
+    #[test]
+    fn endpoint_watches_follow_late_creation_and_replacement() {
+        use std::os::unix::net::UnixListener;
+
+        let root =
+            std::env::temp_dir().join(format!("typhon-nightshift-watch-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let waiter = Waiter::new().unwrap();
+        let mut watches = EndpointWatches::default();
+        let wait_for_event = || {
+            waiter.arm(Some(Duration::from_secs(1)));
+            waiter.wait()
+        };
+
+        assert!(watches.refresh(&waiter, &root));
+        std::fs::write(root.join("unrelated"), b"x").unwrap();
+        assert!(!watches.changed(&wait_for_event()));
+
+        let instance = root.join("astrea/typhon/session");
+        std::fs::create_dir_all(&instance).unwrap();
+        assert!(watches.changed(&wait_for_event()));
+        assert!(watches.refresh(&waiter, &root));
+        let socket = instance.join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        assert!(watches.changed(&wait_for_event()));
+
+        drop(listener);
+        std::fs::remove_dir_all(&instance).unwrap();
+        assert!(watches.changed(&wait_for_event()));
+        assert!(watches.refresh(&waiter, &root));
+        std::fs::create_dir(&instance).unwrap();
+        let _listener = UnixListener::bind(&socket).unwrap();
+        assert!(watches.changed(&wait_for_event()));
+        assert!(watches.refresh(&waiter, &root));
+        std::fs::remove_file(&socket).unwrap();
+        let _replacement = UnixListener::bind(&socket).unwrap();
+        assert!(watches.changed(&wait_for_event()));
+    }
 
     #[test]
     fn fades_in_holds_and_fades_out_across_midnight() {
