@@ -99,3 +99,38 @@ and timing counters. Doctor distinguishes lookup attempts, cache hits,
 successful uncached imports and validation cache misses. Single-plane DMA-BUF
 image keys store the layout inline; multi-plane keys retain exact equality.
 Hardware hit rates and latency gains require a controlled A/B measurement.
+
+## P3–P8 implementation follow-up
+
+- P3: a synchronization contract requiring an input fence now fails closed
+  when no owned input FD is available, even if the plane has IN_FENCE_FD.
+  The production path still accepts only published, acquire-ready content.
+  Early submission of unpublished/unsignaled client content is not enabled.
+- P4: evaluate fullscreen policy from one metrics snapshot instead of up to
+  three. Client-overlay TEST_ONLY diagnostics no longer run in the default
+  direct primary admission path; opt in with TYPHON_DIRECT_OVERLAY_PROBE=1
+  when diagnosing hardware. Exact primary validation remains mandatory;
+  synchronous primary cache misses have not migrated to the worker.
+- P5: after a worker rejection, require a composed recovery presentation
+  before attempting another direct submission. The fallback tracker retains
+  ownership of recovery until the composed pageflip or explicit teardown.
+  Independent cursor service cannot mask the composition requirement.
+- P6: variable direct reservations require confirmed AdaptiveSync, reactive
+  double pacing and non-overlap ownership; otherwise use a valid fixed
+  reservation or decline admission. Client commit timing still prohibits
+  variable direct ownership.
+- P7: seed the matching with compatible physically presented overlay
+  assignments, then augment unmatched candidates. Maximum cardinality is
+  checked against an independent oracle across 512 graphs and 64 preference
+  combinations per graph (32,768 cases). Scaling/rotation/color offload for
+  the primary plane and a joint primary/overlay solver remain unqualified.
+- P8: transfer candidates from the inspection rather than cloning their
+  DMA-BUF handles. Supply presentation samples and sampled surface IDs as
+  iterators instead of constructing temporary Vecs. Distinguish the missing
+  input fence payload and reservation-unavailable blocker bits.
+
+Validation: native direct filter 335 passed, 4 ignored; overlay filter 57
+passed; VRR filter 95 passed; library direct scanout filter 67 passed. Filters
+overlap. No new physical GPU measurements, compositor restart or deployment
+were performed. The audit describes implemented increments, not proof of
+complete hardware feature parity or latency improvements.
