@@ -52,6 +52,7 @@ mod scene_state;
 pub(crate) mod screencopy_blit;
 mod vertex_stream;
 // Not admitted to client feedback until the raw plane importer is qualified.
+pub(crate) mod cursor_gpu;
 #[cfg(feature = "wallpaper-runtime")]
 pub(crate) mod wallpaper;
 #[cfg(feature = "wallpaper-runtime")]
