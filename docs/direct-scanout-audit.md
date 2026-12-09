@@ -134,3 +134,22 @@ passed; VRR filter 95 passed; library direct scanout filter 67 passed. Filters
 overlap. No new physical GPU measurements, compositor restart or deployment
 were performed. The audit describes implemented increments, not proof of
 complete hardware feature parity or latency improvements.
+
+### P8 follow-up: shared DMA-BUF plane storage
+
+DMA-BUF handles now share immutable plane metadata and FD ownership through
+an Arc slice. The constructor validates the supplied planes directly, rather
+than allocating a separate descriptor vector. Cloning a handle is constant
+work (one Arc reference increment, no plane allocation), including
+multi-plane buffers. The initial conversion from Vec to Arc storage still
+allocates and may move the planes; this is not a claim of allocation-free
+buffer registration. A separate DmabufPlane clone keeps its existing FD
+ownership semantics. A regression test checks shared storage and FD lifetime
+for one through four planes.
+
+Direct framebuffer import uses inline storage for the at-most-four plane
+descriptors and unique GEM handles. Existing validation, exact cache keys,
+lease ownership and ordered framebuffer/GEM cleanup are unchanged. This
+removes two heap allocations from successful imports, not the allocation of
+the framebuffer owner or kernel resources. Performance impact on the physical
+GPU is not measured by these structural changes.

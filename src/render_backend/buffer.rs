@@ -193,7 +193,9 @@ impl DmabufPlane {
 pub struct DmabufBufferHandle {
     size: BufferSize,
     format: DrmFormat,
-    planes: Vec<DmabufPlane>,
+    // Immutable shared storage: cloning a published handle neither allocates
+    // a plane vector nor increments a separate FD reference for each plane.
+    planes: Arc<[DmabufPlane]>,
 }
 
 impl DmabufBufferHandle {
@@ -202,15 +204,11 @@ impl DmabufBufferHandle {
         format: DrmFormat,
         planes: Vec<DmabufPlane>,
     ) -> Result<Self, BufferValidationError> {
-        let descriptors = planes
-            .iter()
-            .map(DmabufPlane::descriptor)
-            .collect::<Vec<_>>();
-        validate_dmabuf_planes(size, &descriptors)?;
+        validate_dmabuf_planes(&planes)?;
         Ok(Self {
             size,
             format,
-            planes,
+            planes: planes.into(),
         })
     }
 
@@ -302,11 +300,8 @@ struct DmabufPlaneLayout {
     modifier: u64,
 }
 
-fn validate_dmabuf_planes(
-    _size: BufferSize,
-    planes: &[DmabufPlaneDescriptor],
-) -> Result<(), BufferValidationError> {
-    let Some(first) = planes.first() else {
+fn validate_dmabuf_planes(planes: &[DmabufPlane]) -> Result<(), BufferValidationError> {
+    let Some(first) = planes.first().map(DmabufPlane::descriptor) else {
         return Err(BufferValidationError::MissingPlane);
     };
     if first.plane_index != 0 {
@@ -315,10 +310,9 @@ fn validate_dmabuf_planes(
     if first.stride == 0 || first.offset % 4 != 0 {
         return Err(BufferValidationError::PlaneTooSmall);
     }
-    if planes
-        .windows(2)
-        .any(|pair| pair[1].plane_index != pair[0].plane_index.saturating_add(1))
-    {
+    if planes.windows(2).any(|pair| {
+        pair[1].descriptor().plane_index != pair[0].descriptor().plane_index.saturating_add(1)
+    }) {
         return Err(BufferValidationError::NonContiguousPlaneIndex);
     }
     Ok(())
@@ -763,6 +757,43 @@ mod identity_tests {
         assert!(DrmFormat::Xbgr8888.is_opaque_rgb8888());
         assert!(!DrmFormat::Argb8888.is_opaque_rgb8888());
         assert!(!DrmFormat::Other(xbgr).is_opaque_rgb8888());
+    }
+
+    #[test]
+    fn cloned_dmabuf_handles_share_planes_and_preserve_fd_lifetime() {
+        use std::os::fd::AsRawFd;
+        for plane_count in 1..=4 {
+            let planes = (0..plane_count)
+                .map(|plane_index| {
+                    DmabufPlane::new(
+                        std::fs::File::open("/dev/null").unwrap().into(),
+                        DmabufPlaneDescriptor {
+                            plane_index,
+                            offset: 0,
+                            stride: 16,
+                            modifier: DrmModifier::LINEAR,
+                        },
+                    )
+                })
+                .collect();
+            let original = DmabufBufferHandle::new(
+                BufferSize::new(4, 4).unwrap(),
+                DrmFormat::Xrgb8888,
+                planes,
+            )
+            .unwrap();
+            let clone = original.clone();
+            assert!(Arc::ptr_eq(&original.planes, &clone.planes));
+            assert_eq!(Arc::strong_count(&original.planes), 2);
+            for plane in original.planes() {
+                assert_eq!(Arc::strong_count(&plane.fd), 1);
+            }
+            let raw = original.planes()[0].fd().as_raw_fd();
+            drop(original);
+            assert_eq!(clone.planes()[0].fd().as_raw_fd(), raw);
+            assert_eq!(Arc::strong_count(&clone.planes), 1);
+            assert_eq!(clone.planes().len(), plane_count as usize);
+        }
     }
 
     #[test]

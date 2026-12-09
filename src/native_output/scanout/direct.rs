@@ -68,7 +68,7 @@ pub(crate) struct ImportedDirectFramebuffer {
     pub(crate) format: u32,
     pub(crate) modifier: u64,
     logical_bytes: Option<u64>,
-    gem_handles: Vec<u32>,
+    gem_handles: smallvec::SmallVec<[u32; 4]>,
     drm_cleanup_armed: AtomicBool,
     io: Arc<dyn DirectFramebufferIo>,
     cleanup_failures: Arc<AtomicU64>,
@@ -110,9 +110,11 @@ impl ImportedDirectFramebuffer {
     ) -> io::Result<Self> {
         validate_direct_dma_buf(buffer)?;
         let framebuffer_fourcc = fourcc.unwrap_or_else(|| buffer.format().as_fourcc());
-        let key = DmabufImageKey::from_handle(identity.id(), buffer).with_format(framebuffer_fourcc);
-        let mut planes = Vec::with_capacity(buffer.planes().len());
-        let mut gem_handles = Vec::with_capacity(buffer.planes().len());
+        let key =
+            DmabufImageKey::from_handle(identity.id(), buffer).with_format(framebuffer_fourcc);
+        // Structural validation bounds both lists to the four DRM planes.
+        let mut planes = smallvec::SmallVec::<[ExplicitFramebufferPlane; 4]>::new();
+        let mut gem_handles = smallvec::SmallVec::<[u32; 4]>::new();
 
         for plane in buffer.planes() {
             let descriptor = plane.descriptor();
@@ -794,6 +796,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(imported.gem_handles(), &[1]);
+        assert!(!imported.gem_handles.spilled());
         drop(imported);
         let events = io.events.lock().unwrap().clone();
         assert_eq!(events, ["add_fb", "rm_fb", "gem_close"]);
