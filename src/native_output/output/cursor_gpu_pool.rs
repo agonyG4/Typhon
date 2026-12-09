@@ -245,6 +245,7 @@ impl CursorGpuReservation {
         gl: &glow::Context,
         image_target: crate::egl_renderer::GlEglImageTargetTexture2DOes,
         fences: crate::egl_renderer::native_fence::NativeFenceFunctions,
+        shader: &mut Option<crate::egl_renderer::cursor_gpu::CursorGpuShader>,
     ) -> io::Result<PendingCursorGpuImage> {
         self.render_with(source, |source, destination| {
             crate::egl_renderer::cursor_gpu::normalize_cursor_dmabuf(
@@ -253,6 +254,7 @@ impl CursorGpuReservation {
                 gl,
                 image_target,
                 fences,
+                shader,
                 source.plan,
                 &source.buffer,
                 destination,

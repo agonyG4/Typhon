@@ -314,6 +314,7 @@ impl AtomicRenderDomainBootstrap {
                         native_fence_functions,
                         image_target,
                         pool: None,
+                        cursor_gpu_shader: None,
                         screencopy_destinations: ScreencopyDestinationCache::default(),
                         width,
                         height,
@@ -352,6 +353,7 @@ pub(super) struct AtomicRenderDomain {
     native_fence_functions: NativeFenceFunctions,
     image_target: GlEglImageTargetTexture2DOes,
     pool: Option<AtomicRenderPool>,
+    cursor_gpu_shader: Option<crate::egl_renderer::cursor_gpu::CursorGpuShader>,
     screencopy_destinations: ScreencopyDestinationCache,
     width: u32,
     height: u32,
@@ -804,7 +806,7 @@ impl AtomicRenderDomain {
         self.activate_context()?;
         let display = self.native_display.as_ref().ok_or_else(|| io::Error::other("cursor GPU display unavailable"))?;
         let gl = self.gl.as_ref().ok_or_else(|| io::Error::other("cursor GPU context unavailable"))?;
-        reservation.render(source, &display.egl, display.display, gl, self.image_target, self.native_fence_functions)
+        reservation.render(source, &display.egl, display.display, gl, self.image_target, self.native_fence_functions, &mut self.cursor_gpu_shader)
     }
 
     pub(super) fn capture_scene(
@@ -888,6 +890,7 @@ impl AtomicRenderDomain {
                     .make_current(native_display.display, None, None, Some(context));
             self.finish_render_work();
             if let Some(gl) = self.gl.as_ref() {
+                if let Some(shader) = self.cursor_gpu_shader.take() { shader.destroy(gl); }
                 self.screencopy_destinations.teardown(
                     gl,
                     &native_display.egl,

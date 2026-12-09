@@ -137,6 +137,8 @@ impl DmabufRenderTarget {
         })
     }
 
+    pub(crate) const fn texture(&self) -> glow::Texture { self.texture }
+
     pub(crate) const fn framebuffer(&self) -> glow::Framebuffer {
         self.framebuffer
     }

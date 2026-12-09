@@ -10,9 +10,9 @@ use super::{
 use glow::HasContext;
 use khronos_egl as egl;
 use oblivion_one::{
-    compositor::RenderableSurface,
+    compositor::{RenderableSurface, SurfaceBufferMapping, SurfaceGeometryRect, SurfaceUvQuad},
     cursor_geometry::{CursorGeometry, CursorHotspot, CursorSize, geometry_for_surface},
-    render_backend::buffer::{DmabufBufferHandle, DrmFormat, DrmModifier},
+    render_backend::buffer::{BufferSize, DmabufBufferHandle, DrmFormat, DrmModifier},
 };
 use std::{
     io,
@@ -20,12 +20,13 @@ use std::{
 };
 use wayland_server::protocol::wl_output::Transform;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CursorGpuPlan {
     source: CursorSize,
     pub(crate) geometry: CursorGeometry,
-    flip_x: bool,
-    flip_y: bool,
+    blit_axes: Option<(bool, bool)>,
+    uv: SurfaceUvQuad,
+    alpha: u32,
 }
 
 impl CursorGpuPlan {
@@ -39,21 +40,22 @@ impl CursorGpuPlan {
         let buffer = surface
             .dmabuf_handle()
             .ok_or_else(|| io::Error::other("cursor has no DMA-BUF"))?;
-        if !surface.alpha_is_identity()
-            || surface.viewport_source.is_some()
-            || surface.viewport_destination.is_some()
-            || output_transform != 0
-        {
-            return Err(io::Error::other("cursor requires shader normalization"));
+        if output_transform != 0 {
+            return Err(io::Error::other("transformed output cursor not qualified"));
         }
         let size = buffer.size();
-        let plan = Self::new(
+        let plan = Self::with_viewport(
             CursorSize::new(size.width, size.height),
             surface.buffer_scale,
             surface.buffer_transform,
             CursorHotspot::new(hotspot.0, hotspot.1),
             output_scale,
             limit,
+            surface
+                .viewport_source
+                .map(|r| SurfaceGeometryRect::new(r.x, r.y, r.width, r.height)),
+            surface.viewport_destination,
+            surface.alpha_multiplier,
         )?;
         if plan.geometry.logical_size != CursorSize::new(surface.width, surface.height) {
             return Err(io::Error::other("cursor surface geometry changed"));
@@ -70,6 +72,31 @@ impl CursorGpuPlan {
         output_scale: f64,
         limit: (u32, u32),
     ) -> io::Result<Self> {
+        Self::with_viewport(
+            source,
+            scale,
+            transform,
+            hotspot,
+            output_scale,
+            limit,
+            None,
+            None,
+            u32::MAX,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_viewport(
+        source: CursorSize,
+        scale: u32,
+        transform: Transform,
+        hotspot: CursorHotspot,
+        output_scale: f64,
+        limit: (u32, u32),
+        crop: Option<SurfaceGeometryRect>,
+        destination: Option<BufferSize>,
+        alpha: u32,
+    ) -> io::Result<Self> {
         if !output_scale.is_finite()
             || output_scale <= 0.0
             || source.width > 4096
@@ -77,31 +104,53 @@ impl CursorGpuPlan {
         {
             return Err(io::Error::other("cursor source or scale out of range"));
         }
-        let (flip_x, flip_y) = match transform {
-            Transform::Normal => (false, false),
-            Transform::_180 => (true, true),
-            Transform::Flipped => (true, false),
-            Transform::Flipped180 => (false, true),
-            _ => {
-                return Err(io::Error::other(
-                    "quarter-turn requires shader normalization",
-                ));
-            }
-        };
-        let geometry = geometry_for_surface(source, scale, transform, None, hotspot, output_scale)
-            .map_err(io::Error::other)?;
+        let raw = BufferSize::new(source.width, source.height)
+            .ok_or_else(|| io::Error::other("empty cursor"))?;
+        let mapping = SurfaceBufferMapping::new(raw, scale, transform, crop, destination)
+            .map_err(|err| io::Error::other(format!("invalid cursor mapping: {err:?}")))?;
+        let extent = mapping.surface_extent();
+        let geometry = geometry_for_surface(
+            source,
+            scale,
+            transform,
+            Some(CursorSize::new(extent.width, extent.height)),
+            hotspot,
+            output_scale,
+        )
+        .map_err(io::Error::other)?;
         if geometry.physical_size.width > limit.0
             || geometry.physical_size.height > limit.1
             || geometry.physical_size.width > i32::MAX as u32
             || geometry.physical_size.height > i32::MAX as u32
+            || geometry.physical_hotspot.x < 0
+            || geometry.physical_hotspot.y < 0
+            || geometry.physical_hotspot.x as u32 >= geometry.physical_size.width
+            || geometry.physical_hotspot.y as u32 >= geometry.physical_size.height
         {
-            return Err(io::Error::other("cursor destination exceeds plane extent"));
+            return Err(io::Error::other(
+                "cursor destination or hotspot exceeds plane extent",
+            ));
         }
+        let uv = mapping
+            .source_uv_quad()
+            .ok_or_else(|| io::Error::other("invalid cursor UV mapping"))?;
+        let blit_axes = if crop.is_none() && destination.is_none() && alpha == u32::MAX {
+            match transform {
+                Transform::Normal => Some((false, false)),
+                Transform::_180 => Some((true, true)),
+                Transform::Flipped => Some((true, false)),
+                Transform::Flipped180 => Some((false, true)),
+                _ => None,
+            }
+        } else {
+            None
+        };
         Ok(Self {
             source,
             geometry,
-            flip_x,
-            flip_y,
+            blit_axes,
+            uv,
+            alpha,
         })
     }
 
@@ -145,11 +194,12 @@ impl CursorGpuPlan {
         Ok(())
     }
 
-    fn source_rect(self) -> [i32; 4] {
+    fn source_rect(self) -> Option<[i32; 4]> {
+        let (flip_x, flip_y) = self.blit_axes?;
         let (w, h) = (self.source.width as i32, self.source.height as i32);
-        let (x0, x1) = if self.flip_x { (w, 0) } else { (0, w) };
-        let (y0, y1) = if self.flip_y { (h, 0) } else { (0, h) };
-        [x0, y0, x1, y1]
+        let (x0, x1) = if flip_x { (w, 0) } else { (0, w) };
+        let (y0, y1) = if flip_y { (h, 0) } else { (0, h) };
+        Some([x0, y0, x1, y1])
     }
 
     /// Top-left scanout convention on both source and destination. Preserve
@@ -164,7 +214,9 @@ impl CursorGpuPlan {
         if source == destination {
             return Err(io::Error::other("cursor blit aliases its source"));
         }
-        let [x0, y0, x1, y1] = self.source_rect();
+        let [x0, y0, x1, y1] = self
+            .source_rect()
+            .ok_or_else(|| io::Error::other("cursor requires shader"))?;
         let size = self.geometry.physical_size;
         unsafe {
             for _ in 0..8 {
@@ -208,6 +260,212 @@ impl CursorGpuPlan {
     }
 }
 
+/// Lazily compiled once per owning EGL domain. The shader is only needed
+/// for transposed/cropped/alpha-modulated images; ordinary images keep blit.
+pub(crate) struct CursorGpuShader {
+    program: glow::Program,
+    vao: glow::VertexArray,
+    sampler: glow::Sampler,
+    uv_origin: glow::UniformLocation,
+    uv_dx: glow::UniformLocation,
+    uv_dy: glow::UniformLocation,
+    opacity: glow::UniformLocation,
+    image: glow::UniformLocation,
+}
+
+impl CursorGpuShader {
+    pub(crate) fn new(gl: &glow::Context) -> io::Result<Self> {
+        const VERT: &str = r#"#version 300 es
+precision highp float;
+out vec2 uv;
+void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    uv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}"#;
+        const FRAG: &str = r#"#version 300 es
+precision highp float;
+in vec2 uv;
+uniform highp sampler2D image;
+uniform vec2 uv_origin;
+uniform vec2 uv_dx;
+uniform vec2 uv_dy;
+uniform float opacity;
+out vec4 color;
+void main() {
+    vec2 raw = uv_origin + uv.x * uv_dx + uv.y * uv_dy;
+    color = texture(image, raw) * opacity;
+}"#;
+        let program = super::program::create_program_from_sources(gl, VERT, FRAG)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        unsafe {
+            let retire_program = || {
+                gl.delete_program(program);
+                crate::gpu_residency::record_gpu_resource_retirement(
+                    crate::gpu_residency::GpuResourceClass::ShaderProgram,
+                    None,
+                );
+            };
+            let vao = match gl.create_vertex_array() {
+                Ok(value) => value,
+                Err(err) => {
+                    retire_program();
+                    return Err(io::Error::other(err));
+                }
+            };
+            let sampler = match gl.create_sampler() {
+                Ok(value) => value,
+                Err(err) => {
+                    gl.delete_vertex_array(vao);
+                    retire_program();
+                    return Err(io::Error::other(err));
+                }
+            };
+            gl.sampler_parameter_i32(sampler, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+            gl.sampler_parameter_i32(sampler, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+            gl.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            gl.sampler_parameter_i32(sampler, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            let result = (|| {
+                let uniform = |name| {
+                    gl.get_uniform_location(program, name).ok_or_else(|| {
+                        io::Error::other(format!("missing cursor shader uniform {name}"))
+                    })
+                };
+                Ok(Self {
+                    program,
+                    vao,
+                    sampler,
+                    uv_origin: uniform("uv_origin")?,
+                    uv_dx: uniform("uv_dx")?,
+                    uv_dy: uniform("uv_dy")?,
+                    opacity: uniform("opacity")?,
+                    image: uniform("image")?,
+                })
+            })();
+            if result.is_err() {
+                gl.delete_sampler(sampler);
+                gl.delete_vertex_array(vao);
+                retire_program();
+            }
+            result
+        }
+    }
+
+    fn draw(
+        &self,
+        gl: &glow::Context,
+        plan: CursorGpuPlan,
+        source: glow::Texture,
+        destination: glow::Framebuffer,
+    ) -> io::Result<()> {
+        const DISABLED: [u32; 9] = [
+            glow::BLEND,
+            glow::DEPTH_TEST,
+            glow::STENCIL_TEST,
+            glow::CULL_FACE,
+            glow::SCISSOR_TEST,
+            glow::DITHER,
+            glow::RASTERIZER_DISCARD,
+            glow::SAMPLE_ALPHA_TO_COVERAGE,
+            glow::SAMPLE_COVERAGE,
+        ];
+        let size = plan.geometry.physical_size;
+        let uv = plan.uv;
+        unsafe {
+            for _ in 0..8 {
+                if gl.get_error() == glow::NO_ERROR {
+                    break;
+                }
+            }
+            let old_draw = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+            let old_program = gl.get_parameter_program(glow::CURRENT_PROGRAM);
+            let old_vao = gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING);
+            let old_active = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
+            let mut old_viewport = [0; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut old_viewport);
+            let old_mask = gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK);
+            let enabled = DISABLED.map(|cap| gl.is_enabled(cap));
+            gl.active_texture(glow::TEXTURE0);
+            let old_texture = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+            let old_sampler = gl.get_parameter_sampler(glow::SAMPLER_BINDING);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(destination));
+            let result = if gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER)
+                != glow::FRAMEBUFFER_COMPLETE
+            {
+                Err(io::Error::other("cursor shader framebuffer incomplete"))
+            } else {
+                for cap in DISABLED {
+                    gl.disable(cap);
+                }
+                gl.color_mask(true, true, true, true);
+                gl.viewport(0, 0, size.width as i32, size.height as i32);
+                gl.use_program(Some(self.program));
+                gl.bind_vertex_array(Some(self.vao));
+                gl.bind_texture(glow::TEXTURE_2D, Some(source));
+                gl.bind_sampler(0, Some(self.sampler));
+                gl.uniform_1_i32(Some(&self.image), 0);
+                gl.uniform_2_f32(Some(&self.uv_origin), uv.top_left[0], uv.top_left[1]);
+                gl.uniform_2_f32(
+                    Some(&self.uv_dx),
+                    uv.top_right[0] - uv.top_left[0],
+                    uv.top_right[1] - uv.top_left[1],
+                );
+                gl.uniform_2_f32(
+                    Some(&self.uv_dy),
+                    uv.bottom_left[0] - uv.top_left[0],
+                    uv.bottom_left[1] - uv.top_left[1],
+                );
+                gl.uniform_1_f32(
+                    Some(&self.opacity),
+                    (f64::from(plan.alpha) / f64::from(u32::MAX)) as f32,
+                );
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                let error = gl.get_error();
+                if error == glow::NO_ERROR {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(format!(
+                        "cursor shader failed: {error:#x}"
+                    )))
+                }
+            };
+            gl.bind_sampler(0, old_sampler);
+            gl.bind_texture(glow::TEXTURE_2D, old_texture);
+            gl.active_texture(old_active);
+            gl.bind_vertex_array(old_vao);
+            gl.use_program(old_program);
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, old_draw);
+            gl.viewport(
+                old_viewport[0],
+                old_viewport[1],
+                old_viewport[2],
+                old_viewport[3],
+            );
+            gl.color_mask(old_mask[0], old_mask[1], old_mask[2], old_mask[3]);
+            for (cap, was_enabled) in DISABLED.into_iter().zip(enabled) {
+                if was_enabled {
+                    gl.enable(cap);
+                } else {
+                    gl.disable(cap);
+                }
+            }
+            result
+        }
+    }
+
+    pub(crate) fn destroy(self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_sampler(self.sampler);
+            gl.delete_vertex_array(self.vao);
+            gl.delete_program(self.program);
+        }
+        crate::gpu_residency::record_gpu_resource_retirement(
+            crate::gpu_residency::GpuResourceClass::ShaderProgram,
+            None,
+        );
+    }
+}
+
 /// Nonblocking acquire qualification. Pending or failed fences fall back to
 /// normal composition; no wait on the renderer's critical path.
 fn acquire_ready(fd: BorrowedFd<'_>) -> io::Result<bool> {
@@ -238,6 +496,7 @@ pub(crate) fn normalize_cursor_dmabuf(
     gl: &glow::Context,
     image_target: GlEglImageTargetTexture2DOes,
     fences: NativeFenceFunctions,
+    shader: &mut Option<CursorGpuShader>,
     plan: CursorGpuPlan,
     source: &DmabufBufferHandle,
     destination: &DmabufBufferHandle,
@@ -267,12 +526,28 @@ pub(crate) fn normalize_cursor_dmabuf(
             return Err(error);
         }
     };
-    let result = plan
-        .blit(gl, source.framebuffer(), destination.framebuffer())
-        .and_then(|()| {
-            NativeRenderFence::export_submission_fd(egl, display, gl, fences)
-                .map_err(|error| io::Error::other(error.to_string()))
-        });
+    let result = if plan.blit_axes.is_some() {
+        plan.blit(gl, source.framebuffer(), destination.framebuffer())
+    } else {
+        if shader.is_none() {
+            match CursorGpuShader::new(gl) {
+                Ok(value) => *shader = Some(value),
+                Err(error) => {
+                    destination.destroy(gl, egl, display);
+                    source.destroy(gl, egl, display);
+                    return Err(error);
+                }
+            }
+        }
+        shader
+            .as_ref()
+            .unwrap()
+            .draw(gl, plan, source.texture(), destination.framebuffer())
+    }
+    .and_then(|()| {
+        NativeRenderFence::export_submission_fd(egl, display, gl, fences)
+            .map_err(|error| io::Error::other(error.to_string()))
+    });
     if result.is_err() {
         unsafe {
             gl.finish();
@@ -312,7 +587,7 @@ mod tests {
             let p = plan(transform);
             assert_eq!(p.geometry.physical_size, CursorSize::new(6, 3));
             assert_eq!(p.geometry.physical_hotspot, CursorHotspot::new(2, 2));
-            let [x0, y0, x1, y1] = p.source_rect();
+            let [x0, y0, x1, y1] = p.source_rect().unwrap();
             for y in 0..4 {
                 for x in 0..8 {
                     let mapped = (
@@ -330,24 +605,6 @@ mod tests {
 
     #[test]
     fn cursor_gpu_plan_rejects_unrepresentable_geometry() {
-        for transform in [
-            Transform::_90,
-            Transform::_270,
-            Transform::Flipped90,
-            Transform::Flipped270,
-        ] {
-            assert!(
-                CursorGpuPlan::new(
-                    CursorSize::new(8, 4),
-                    1,
-                    transform,
-                    CursorHotspot::new(0, 0),
-                    1.0,
-                    (64, 64)
-                )
-                .is_err()
-            );
-        }
         for scale in [0.0, f64::NAN, f64::INFINITY, 10.0] {
             assert!(
                 CursorGpuPlan::new(
@@ -450,6 +707,211 @@ mod tests {
             gl.delete_texture(src_tex);
             gl.delete_texture(dst_tex);
         }
+    }
+
+    #[test]
+    fn cursor_gpu_shader_all_orientations_crop_and_premultiplied_alpha() {
+        let harness = super::super::tests::GlesEffectTestHarness::new(8, 8);
+        let gl = &harness.gl;
+        let pixels: Vec<u8> = (0..8u8).flat_map(|n| [n * 12, n * 6, n * 2, 200]).collect();
+        let shader = CursorGpuShader::new(gl).unwrap();
+        unsafe {
+            let source = gl.create_texture().unwrap();
+            gl.bind_texture(glow::TEXTURE_2D, Some(source));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                4,
+                2,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&pixels)),
+            );
+            let target = gl.create_texture().unwrap();
+            // Instantiate the texture object before attaching its name.
+            gl.bind_texture(glow::TEXTURE_2D, Some(target));
+            let fb = gl.create_framebuffer().unwrap();
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(fb));
+            gl.framebuffer_texture_2d(
+                glow::DRAW_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(target),
+                0,
+            );
+            for transform in [
+                Transform::Normal,
+                Transform::_90,
+                Transform::_180,
+                Transform::_270,
+                Transform::Flipped,
+                Transform::Flipped90,
+                Transform::Flipped180,
+                Transform::Flipped270,
+            ] {
+                let plan = CursorGpuPlan::new(
+                    CursorSize::new(4, 2),
+                    1,
+                    transform,
+                    CursorHotspot::new(0, 0),
+                    1.0,
+                    (64, 64),
+                )
+                .unwrap();
+                let size = plan.geometry.physical_size;
+                gl.bind_texture(glow::TEXTURE_2D, Some(target));
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    size.width as i32,
+                    size.height as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                shader.draw(gl, plan, source, fb).unwrap();
+                let mut actual = [0u8; 32];
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fb));
+                gl.read_pixels(
+                    0,
+                    0,
+                    size.width as i32,
+                    size.height as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut actual)),
+                );
+                for y in 0..2 {
+                    for x in 0..4 {
+                        let (dx, dy) =
+                            transform_buffer_pixel(x, y, BufferSize::new(4, 2).unwrap(), transform)
+                                .unwrap();
+                        let src = ((y * 4 + x) * 4) as usize;
+                        let dst = ((dy * size.width + dx) * 4) as usize;
+                        assert_eq!(
+                            &actual[dst..dst + 4],
+                            &pixels[src..src + 4],
+                            "{transform:?}"
+                        );
+                    }
+                }
+            }
+            let plan = CursorGpuPlan::with_viewport(
+                CursorSize::new(4, 2),
+                1,
+                Transform::_90,
+                CursorHotspot::new(1, 1),
+                1.0,
+                (64, 64),
+                Some(SurfaceGeometryRect::new(0.0, 1.0, 2.0, 2.0)),
+                BufferSize::new(4, 4),
+                u32::MAX / 2 + 1,
+            )
+            .unwrap();
+            assert!(plan.blit_axes.is_none());
+            assert_eq!(plan.geometry.physical_size, CursorSize::new(4, 4));
+            gl.bind_texture(glow::TEXTURE_2D, Some(target));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                4,
+                4,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(0, 0, 1, 1);
+            gl.color_mask(false, true, false, true);
+            gl.viewport(2, 3, 5, 6);
+            gl.active_texture(glow::TEXTURE1);
+            shader.draw(gl, plan, source, fb).unwrap();
+            assert!(gl.is_enabled(glow::SCISSOR_TEST));
+            assert_eq!(
+                gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK),
+                [false, true, false, true]
+            );
+            assert_eq!(
+                gl.get_parameter_i32(glow::ACTIVE_TEXTURE),
+                glow::TEXTURE1 as i32
+            );
+            let mut viewport = [0; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+            assert_eq!(viewport, [2, 3, 5, 6]);
+            let mut actual = [0u8; 64];
+            gl.read_pixels(
+                0,
+                0,
+                4,
+                4,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut actual)),
+            );
+            for y in 0..4 {
+                for x in 0..4 {
+                    let raw_x = 1 + y / 2;
+                    let raw_y = 1 - x / 2;
+                    let src = (raw_y * 4 + raw_x) * 4;
+                    let dst = (y * 4 + x) * 4;
+                    for c in 0..4 {
+                        assert_eq!(actual[dst + c], pixels[src + c] / 2);
+                    }
+                }
+            }
+            gl.active_texture(glow::TEXTURE0);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.color_mask(true, true, true, true);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.delete_framebuffer(fb);
+            gl.delete_texture(source);
+            gl.delete_texture(target);
+        }
+        shader.destroy(gl);
+    }
+
+    #[test]
+    fn cursor_gpu_viewport_rejects_invalid_crop_and_hotspot() {
+        for crop in [
+            SurfaceGeometryRect::new(-1.0, 0.0, 2.0, 2.0),
+            SurfaceGeometryRect::new(0.0, 0.0, 9.0, 2.0),
+            SurfaceGeometryRect::new(0.0, 0.0, 1.5, 2.0),
+        ] {
+            assert!(
+                CursorGpuPlan::with_viewport(
+                    CursorSize::new(4, 4),
+                    1,
+                    Transform::Normal,
+                    CursorHotspot::new(0, 0),
+                    1.0,
+                    (64, 64),
+                    Some(crop),
+                    None,
+                    u32::MAX
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            CursorGpuPlan::with_viewport(
+                CursorSize::new(4, 4),
+                1,
+                Transform::Normal,
+                CursorHotspot::new(3, 3),
+                1.0,
+                (64, 64),
+                Some(SurfaceGeometryRect::new(0.0, 0.0, 2.0, 2.0)),
+                None,
+                u32::MAX
+            )
+            .is_err()
+        );
     }
 
     #[test]
