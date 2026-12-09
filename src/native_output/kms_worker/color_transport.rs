@@ -1,38 +1,32 @@
 //! Immutable color ownership and pageflip evidence for future modern jobs.
 //! A legacy executor must reject these jobs; no physical color activation.
 use super::KmsCommitBundleIdentity;
-use oblivion_one::native::kms::color_session::OwnedColorTransition;
-use oblivion_one::native::kms::color_transaction::{ColorProgramScope, ColorTransitionKind};
+use oblivion_one::native::kms::color_session::{OwnedColorBatch, OwnedPlaneColorChange};
 use std::sync::Arc;
 
+/// One allocation/Arc per prepared set, not per frame or per plane flip.
+/// The complete-primary contract replaces every previously active overlay.
 #[derive(Clone)]
-pub(crate) struct KmsColorProgram {
-    transition: Arc<OwnedColorTransition>,
-    kind: ColorTransitionKind,
-}
+pub(crate) struct KmsColorProgram(Arc<OwnedColorBatch>);
 impl std::fmt::Debug for KmsColorProgram {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KmsColorProgram")
-            .field("scope", &self.scope())
-            .field("kind", &self.kind)
-            .finish_non_exhaustive()
+        f.debug_list()
+            .entries(self.0.changes().iter().map(|c| (c.scope(), c.kind)))
+            .finish()
     }
 }
 impl KmsColorProgram {
-    pub(crate) fn new(transition: Arc<OwnedColorTransition>, kind: ColorTransitionKind) -> Self {
-        Self { transition, kind }
+    pub(crate) fn new(batch: OwnedColorBatch) -> Self {
+        Self(Arc::new(batch))
     }
-    pub(crate) fn scope(&self) -> ColorProgramScope {
-        self.transition.scope_for(self.kind)
+    pub(crate) fn batch(&self) -> &Arc<OwnedColorBatch> {
+        &self.0
     }
-    pub(crate) fn kind(&self) -> ColorTransitionKind {
-        self.kind
+    pub(crate) fn primary(&self) -> Option<&OwnedPlaneColorChange> {
+        self.0.primary()
     }
-    pub(crate) fn transition_pin(&self) -> &Arc<OwnedColorTransition> {
-        &self.transition
-    }
-    pub(crate) fn transition(&self) -> &OwnedColorTransition {
-        &self.transition
+    pub(crate) fn changes(&self) -> &[OwnedPlaneColorChange] {
+        self.0.changes()
     }
 }
 
@@ -103,10 +97,14 @@ impl<P> ColorFlipLedger<P> {
     }
     /// The worker has joined; move both possibly displayed programs out.
     /// No acknowledgement, ioctl or release authority is implied.
-    pub(crate) fn take_unproven(&mut self)->smallvec::SmallVec<[P;2]>{
-        let mut pins=smallvec::SmallVec::new();
-        if let Some((_,program))=self.current.take(){pins.push(program);}
-        if let Some((_,Some(program)))=self.pending.take(){pins.push(program);}
+    pub(crate) fn take_unproven(&mut self) -> smallvec::SmallVec<[P; 2]> {
+        let mut pins = smallvec::SmallVec::new();
+        if let Some((_, program)) = self.current.take() {
+            pins.push(program);
+        }
+        if let Some((_, Some(program))) = self.pending.take() {
+            pins.push(program);
+        }
         self.invalidate();
         pins
     }
@@ -134,23 +132,45 @@ mod tests {
         }
     }
     #[test]
-    fn color_transport_join_handoff_keeps_both_uncertain_pins(){
-        let a=Arc::new(1);
-        let b=Arc::new(2);
-        let mut ledger=ColorFlipLedger::default();
-        ledger.submit(bundle(1),a.clone());
+    fn color_transport_whole_set_survives_cursor_ack_and_retires_on_primary_replacement() {
+        let primary = Arc::new(1);
+        let overlay = Arc::new(2);
+        let replacement = Arc::new(3);
+        let mut ledger = ColorFlipLedger::default();
+        ledger.submit(bundle(1), vec![primary.clone(), overlay.clone()]);
         ledger.ack(bundle(1));
-        ledger.submit(bundle(2),b.clone());
-        let quarantine=ledger.take_unproven();
-        assert_eq!(quarantine.len(),2);
+        assert_eq!(ledger.confirmed().unwrap().len(), 2);
+        ledger.ack(bundle(2));
+        assert_eq!(Arc::strong_count(&overlay), 2);
+        ledger.submit(bundle(3), vec![replacement.clone()]);
+        ledger.ack(bundle(2));
+        assert_eq!(Arc::strong_count(&primary), 2);
+        assert_eq!(Arc::strong_count(&overlay), 2);
+        ledger.ack(bundle(3));
+        assert_eq!(Arc::strong_count(&primary), 1);
+        assert_eq!(Arc::strong_count(&overlay), 1);
+        assert_eq!(ledger.confirmed().unwrap().len(), 1);
+        assert_eq!(Arc::strong_count(&replacement), 2);
+    }
+
+    #[test]
+    fn color_transport_join_handoff_keeps_both_uncertain_pins() {
+        let a = Arc::new(1);
+        let b = Arc::new(2);
+        let mut ledger = ColorFlipLedger::default();
+        ledger.submit(bundle(1), a.clone());
+        ledger.ack(bundle(1));
+        ledger.submit(bundle(2), b.clone());
+        let quarantine = ledger.take_unproven();
+        assert_eq!(quarantine.len(), 2);
         assert!(!ledger.owns_color());
         assert!(ledger.confirmed().is_none());
         drop(ledger);
-        assert_eq!(Arc::strong_count(&a),2);
-        assert_eq!(Arc::strong_count(&b),2);
+        assert_eq!(Arc::strong_count(&a), 2);
+        assert_eq!(Arc::strong_count(&b), 2);
         drop(quarantine);
-        assert_eq!(Arc::strong_count(&a),1);
-        assert_eq!(Arc::strong_count(&b),1);
+        assert_eq!(Arc::strong_count(&a), 1);
+        assert_eq!(Arc::strong_count(&b), 1);
     }
 
     #[test]

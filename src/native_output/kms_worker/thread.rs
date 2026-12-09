@@ -1384,8 +1384,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         // Freeze the actual bundle once. Negative evidence only suppresses
         // the exact optional configuration; it never qualifies a replacement.
         let mut prepared_overlays = job.overlay.kms_updates();
-        let positive_test_candidate = overlay_test_cache_enabled && job.test_policy.effective() == KmsTestOnlyPolicy::Skip;
-        let negative_test_candidate = job.primary_coverage.is_complete()
+        let positive_test_candidate = !modern_color && overlay_test_cache_enabled && job.test_policy.effective() == KmsTestOnlyPolicy::Skip;
+        let negative_test_candidate = !modern_color && job.primary_coverage.is_complete()
             && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. });
         let (mut rejection_key, mut overlay_test_key) = if job.overlay.requires_combined_test()
             && (positive_test_candidate || negative_test_candidate) {
@@ -1515,6 +1515,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                                 )
                         })
                         && !subset_retry_used
+                        && job.owners.color().is_none()
                         && job.overlay.reduce_optional_batch()
                     {
                         subset_retry_used = true;
@@ -1526,6 +1527,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     if failure.error.kind == AtomicKmsErrorKind::TestOnlyRejected
                         && job.primary_coverage.is_complete()
                         && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
+                        && job.owners.color().is_none()
                         && job.overlay.discard_batch_attachments()
                     {
                         shared.metrics.overlay_full_fallbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1594,7 +1596,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     None
                 } else {
                     set_worker_phase_locked(&mut state, KmsWorkerPhase::SubmitIoctl);
-                    let deltas_enabled = state.property_deltas_enabled && !state.color.owns_color() && job.owners.color().is_none();
+                    let deltas_enabled = !modern_color && state.property_deltas_enabled && !state.color.owns_color() && job.owners.color().is_none();
                     let cached_confirmation_valid = cached_overlay_test
                         && overlay_test_key.as_ref().is_some_and(|key| key.confirmation_still_matches(&state, executor.overlay_test_color_revision()));
                     let confirmed = if deltas_enabled {

@@ -589,7 +589,7 @@ impl KmsWorkerQuarantine {
     #[allow(dead_code)]
     fn retire_color_after_identity(&mut self, boundary:&oblivion_one::native::kms::color_lifecycle::ModernColorBoundary)->usize{
         let before=self.color_pins.len();
-        self.color_pins.retain(|program|!boundary.retires(program.transition()));
+        self.color_pins.retain(|program|!program.changes().iter().all(|change|boundary.retires(&change.transition)));
         before-self.color_pins.len()
     }
 }

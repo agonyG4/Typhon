@@ -971,12 +971,24 @@ impl NativeRuntime {
         if self.head.kms_commit_worker_transport
             != crate::native_output::kms_worker::KmsCommitWorkerTransport::Worker
         {
+            if self.head.modern_color.is_some(){
+                return Err(io::Error::other("modern color recovery cannot use synchronous legacy transport").into());
+            }
             return Ok(());
         }
         if self.head.kms_commit_worker.is_some() {
             return Err(
                 io::Error::other("KMS commit worker still exists during recovery restart").into(),
             );
+        }
+        if let Some(lifecycle)=self.head.modern_color.as_mut(){
+            let executor=lifecycle.executor()?;
+            let worker=KmsCommitWorkerHandle::start_modern_color(executor)
+                .map_err(|e|io::Error::other(format!("modern worker recovery failed: {e:?}")))?;
+            let authority=worker.quiesce_authority();
+            self.head.kms_commit_worker=Some(worker);
+            if let Some(seat)=self.seat_session.as_ref(){seat.install_pre_disable_quiesce_authority(Some(authority));}
+            return Ok(());
         }
         let submitter = self
             .head

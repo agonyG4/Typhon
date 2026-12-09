@@ -747,27 +747,34 @@ impl KmsCommitJob {
 
     pub(crate) fn validate_executable_contract(&self) -> Result<(), KmsCommitPayloadError> {
         self.validate_pacing_ownership()?;
-        if let Some(program) = self.owners.color() {
-            use oblivion_one::native::kms::{AtomicPlaneRole, color_transaction::ColorTransitionKind};
-            let scope = program.scope();
-            if scope.output != self.output_id || scope.epoch != self.output_epoch.get()
-                || scope.crtc != self.crtc_id || scope.role != AtomicPlaneRole::Primary
-                || self.owners.primary().is_none()
-                || self.presentation_mode().is_async()
-                || self.test_policy.effective() != KmsTestOnlyPolicy::Required
-                || !matches!(self.primary, KmsPrimaryUpdate::Framebuffer { .. })
-                || !self.primary_coverage.is_complete() || !self.overlay.is_unchanged()
-                || match program.kind() {
-                    ColorTransitionKind::Apply => !matches!(self.kind, AtomicCommitKind::DirectPrimary { .. })
-                        || self.direct_primary_lease.as_ref().is_none_or(|lease| {
-                            let key = lease.validation_key();
-                            key.primary_plane_id != scope.plane.get() || key.format != scope.fourcc
-                                || key.modifier != scope.modifier || key.color_revision != scope.revision
-                        }),
-                    ColorTransitionKind::Restore => !matches!(self.kind, AtomicCommitKind::CompositedPrimary { .. }),
-                }
-            {
+        if let Some(batch)=self.owners.color(){
+            use oblivion_one::native::kms::{AtomicPlaneRole,AtomicOverlayUpdate,color_transaction::ColorTransitionKind};
+            if self.owners.primary().is_none() || self.presentation_mode().is_async()
+                || self.test_policy.effective()!=KmsTestOnlyPolicy::Required
+                || !matches!(self.primary,KmsPrimaryUpdate::Framebuffer{..})
+                || !self.primary_coverage.is_complete(){
                 return Err(KmsCommitPayloadError::ColorProgramMismatch);
+            }
+            let overlays=self.overlay.kms_updates().map_err(|_|KmsCommitPayloadError::ColorProgramMismatch)?;
+            for change in batch.changes(){
+                let scope=change.scope();
+                if scope.output!=self.output_id || scope.epoch!=self.output_epoch.get() || scope.crtc!=self.crtc_id
+                    || match scope.role {
+                        AtomicPlaneRole::Primary=>match change.kind{
+                            ColorTransitionKind::Apply=>!matches!(self.kind,AtomicCommitKind::DirectPrimary{..})
+                                || !self.overlay.is_unchanged()
+                                || self.direct_primary_lease.as_ref().is_none_or(|lease|{
+                                    let key=lease.validation_key();
+                                    key.primary_plane_id!=scope.plane.get() || key.format!=scope.fourcc
+                                        || key.modifier!=scope.modifier || key.color_revision!=scope.revision
+                                }),
+                            ColorTransitionKind::Restore=>!matches!(self.kind,AtomicCommitKind::CompositedPrimary{..}),
+                        },
+                        AtomicPlaneRole::Overlay=>!matches!(self.kind,AtomicCommitKind::CompositedPrimary{..})
+                            || !overlays.iter().any(|update|matches!(update,AtomicOverlayUpdate::Attach{..}) && update.plane_id()==scope.plane),
+                        AtomicPlaneRole::Cursor=>true,
+                    }
+                {return Err(KmsCommitPayloadError::ColorProgramMismatch);}
             }
         }
         if self.primary_geometry.is_some()

@@ -353,6 +353,7 @@ impl NativeSessionIo for NativeRuntime {
 
     fn join_kms_worker(&mut self) -> NativeResult<()> {
         let Some(worker) = self.head.kms_commit_worker.take() else {
+            if let Some(lifecycle)=self.head.modern_color.as_mut(){lifecycle.suspend_authority()?;}
             return Ok(());
         };
         if let Some(seat) = self.seat_session.as_ref() {
@@ -378,6 +379,7 @@ impl NativeSessionIo for NativeRuntime {
             .worker_quarantine
             .cursor_sidecars
             .extend(worker.take_pending_cursor_sidecar());
+        if let Some(lifecycle)=self.head.modern_color.as_mut(){lifecycle.suspend_authority()?;}
         if let Some(error) = event_error {
             return Err(io::Error::other(error).into());
         }
@@ -422,11 +424,11 @@ impl NativeSessionIo for NativeRuntime {
     fn recover_kms_pipeline(&mut self) -> NativeResult<()> {
         // The legacy recovery backend does not establish a color bypass
         // boundary on a modern FD. Retain pins and fail closed.
-        if !self.head.worker_quarantine.color_pins.is_empty(){
+        if self.head.modern_color.is_none() && !self.head.worker_quarantine.color_pins.is_empty(){
             return Err(io::Error::other("modern color recovery requires explicit identity modeset").into());
         }
         self.abandon_direct_fallback();
-        if self.head.kms_backend.effective_kind() == KmsBackendKind::Atomic {
+        if self.head.modern_color.is_none() && self.head.kms_backend.effective_kind() == KmsBackendKind::Atomic {
             self.head
                 .kms_backend
                 .rediscover_atomic_pipeline_for_recovery(self.kms.file().as_fd())?;
@@ -482,9 +484,19 @@ impl NativeSessionIo for NativeRuntime {
             .kms_state()
             .cloned()
         });
-        self.head
-            .kms_backend
-            .recover_with_cursor(framebuffer, cursor_kms_state.as_ref())?;
+        if let Some(lifecycle)=self.head.modern_color.as_mut(){
+            use oblivion_one::native::kms::color_lifecycle::ModernModesetFrame;
+            let scope=lifecycle.recovery_scope(framebuffer,output_generation)?;
+            let boundary=lifecycle.modeset_identity(ModernModesetFrame{
+                scope,mode:&self.head.target.mode,framebuffer,cursor:cursor_kms_state.as_ref(),input_fence:None,
+            })?;
+            self.head.worker_quarantine.retire_color_after_identity(&boundary);
+            if !self.head.worker_quarantine.color_pins.is_empty(){
+                return Err(io::Error::other("modern recovery left foreign or unproven color programs").into());
+            }
+        }else{
+            self.head.kms_backend.recover_with_cursor(framebuffer,cursor_kms_state.as_ref())?;
+        }
         if let Some(cursor) = self.head.atomic_cursor.as_mut() {
             cursor.mark_synchronous_modeset_submitted(cursor_kms_state.as_ref());
         }

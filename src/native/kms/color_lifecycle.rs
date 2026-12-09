@@ -147,7 +147,10 @@ pub(super) fn verify_topology(
             .iter()
             .any(|overlay| overlay.plane_id == plane.plane);
         let selected = selected || overlay;
-        if overlay && bound == crtc && value(&props, "COLOR_PIPELINE").is_some_and(|root| root != 0)
+        if selected
+            && (bound == crtc || bound == 0)
+            && value(&props, "COLOR_PIPELINE")
+                .is_some_and(|root| !session.accepts_root(plane.plane, root))
         {
             return Err(invalid("active overlay has an unowned color program"));
         }
@@ -191,14 +194,14 @@ pub(super) fn active_overlays(
             overlay.plane_id.get(),
             drm_sys::DRM_MODE_OBJECT_PLANE,
         )?;
+        let root = value(&props, "COLOR_PIPELINE").unwrap_or(0);
+        if !session.accepts_root(overlay.plane_id, root) {
+            return Err(invalid("unowned overlay color state"));
+        }
         match value(&props, "CRTC_ID") {
-            Some(0) => {}
-            Some(crtc) if crtc == u64::from(p.crtc.get()) => {
-                if value(&props, "COLOR_PIPELINE").is_some_and(|root| root != 0) {
-                    return Err(invalid("unowned overlay color state"));
-                }
-                active.push(overlay.plane_id);
-            }
+            Some(0) if root == 0 => {}
+            Some(0) => active.push(overlay.plane_id), // reset a retained selector too
+            Some(crtc) if crtc == u64::from(p.crtc.get()) => active.push(overlay.plane_id),
             _ => return Err(invalid("overlay ownership changed")),
         }
     }
@@ -519,6 +522,31 @@ impl ModernColorLifecycle {
         self.begin_boundary()
     }
 
+    /// Resolve the recovery framebuffer on the owned modern FD before
+    /// constructing its new-epoch identity request.
+    pub fn recovery_scope(
+        &self,
+        framebuffer: FramebufferId,
+        epoch: u64,
+    ) -> Result<ColorProgramScope, AtomicKmsError> {
+        if self.phase == ModernColorPhase::Finished || epoch <= self.last_epoch {
+            return Err(invalid("invalid modern recovery epoch"));
+        }
+        let info =
+            super::color_executor::read_framebuffer_metadata(self.session.fd(), framebuffer)?;
+        Ok(ColorProgramScope {
+            output: self.output,
+            epoch,
+            crtc: self.pipeline.crtc.get(),
+            plane: self.pipeline.plane,
+            role: AtomicPlaneRole::Primary,
+            fourcc: info.pixel_format,
+            modifier: info.modifier[0],
+            revision: super::color::managed_crtc_ctm_revision()
+                .ok_or_else(|| invalid("unstable color revision"))?,
+        })
+    }
+
     /// Initial modeset and recovery use the same identity bundle. Recovery
     /// requires a new output epoch, so earlier receipts cannot authorize it.
     pub fn modeset_identity(
@@ -565,6 +593,7 @@ impl ModernColorLifecycle {
             plane: self.pipeline.plane,
             color: self.color,
         });
+        self.session.reset_accepted_roots();
         self.last_epoch = scope.epoch;
         self.phase = ModernColorPhase::Active;
         let mut planes = smallvec::SmallVec::new();
@@ -626,6 +655,35 @@ impl ModernColorLifecycle {
         self.session.prepare_identity(&base)
     }
 
+    /// Validate teardown ownership before a blocking safe-disable. The
+    /// check alone never grants permission to drop anything.
+    pub fn owns_batch(&self, batch: &super::color_session::OwnedColorBatch) -> bool {
+        batch.changes().iter().all(|change| {
+            let transition = &change.transition;
+            transition.belongs_to(self.session.identity())
+                && [
+                    super::color_transaction::ColorTransitionKind::Apply,
+                    super::color_transaction::ColorTransitionKind::Restore,
+                ]
+                .into_iter()
+                .all(|kind| {
+                    let scope = transition.scope_for(kind);
+                    scope.output == self.output
+                        && scope.crtc == self.pipeline.crtc.get()
+                        && scope.epoch <= self.last_epoch
+                        && match scope.role {
+                            AtomicPlaneRole::Primary => scope.plane == self.pipeline.plane,
+                            AtomicPlaneRole::Overlay => self
+                                .pipeline
+                                .overlay_planes
+                                .iter()
+                                .any(|p| p.plane_id == scope.plane),
+                            AtomicPlaneRole::Cursor => false,
+                        }
+                })
+        })
+    }
+
     /// A successful return establishes a blocking display boundary. On
     /// failure keep session and buffer owners and retry explicitly.
     pub fn finish(
@@ -677,6 +735,7 @@ impl ModernColorLifecycle {
                 RestorationOutcome::SafeDisable
             }
         };
+        self.session.reset_accepted_roots();
         self.phase = ModernColorPhase::Finished;
         Ok(outcome)
     }

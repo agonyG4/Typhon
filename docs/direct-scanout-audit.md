@@ -1137,3 +1137,52 @@ display commit, installation or restart in this step.
 Validation: 5 color-session tests, 169 native DRM/KMS tests (including
 those 5), and cargo check for the executable and test targets passed.
 No physical test was attempted. Concurrent cursor changes preserved.
+
+### P15.5.10 — multi-plane transport and guarded seat recovery
+
+Replace the single-program worker owner with a shared, immutable
+bounded color batch. Validate unique planes, common session and output
+lifetime, exact primary and attached overlay scope, explicit format,
+modifier, geometry and required TEST_ONLY. Keep the batch pinned in
+the receipt and worker ledger. A complete primary replacement must
+update every active overlay; exact pageflip retires the previous set,
+while independent cursor ACKs do not retire it. Quarantine retains
+both uncertain sets after worker join. The request bound is eight;
+the existing per-cache four-entry and 16 MiB budget still applies.
+Do not reduce optional overlays carrying color programs on rejection
+without a separately proven composed equivalent. Disable legacy
+overlay cache and property-delta shortcuts in modern executor mode.
+
+Check advertised selector roots and retain bounded previous/current
+accepted root sets for the modern session. These are admission checks
+under exclusive session authority, not physical completion evidence.
+Permit owned non-bypass overlays, reject unknown roots, and explicitly
+reset selectors even on detached planes retaining a known root.
+Recovery resets this root history only after a successful identity
+modeset or terminal boundary.
+
+Add an optional modern lifecycle owner to the output head. When present,
+the libseat recovery path revokes authority after worker join, resolves
+the recovery framebuffer metadata on its owned FD, performs the scoped
+blocking identity modeset, retires only covered quarantine batches, and
+restarts the modern worker rather than degrading to legacy synchronous
+transport. Teardown requires matching batch ownership and a successful
+explicit safe-disable; otherwise retain unproven ownership. Both head
+constructors still initialize the optional owner to None. The route
+has compiled but has not been exercised with a live modern session.
+
+The production capability is deliberately not enabled: actual startup
+admission and planner-side color-equivalence proofs, output hotplug,
+mode changes, DPMS and dynamic CRTC color management still need a
+session-wide contract. Do not treat this as an activated renderer
+feature. The real NVIDIA card0 probe prepared primary 65 and overlay
+202 color programs with actual blobs, without submitting those programs.
+A separate inherited identity TEST_ONLY attempt returned EACCES (13)
+because the current compositor holds DRM master. No master acquisition,
+real display commit, installation or restart.
+
+Final validation: 41 color tests (including real inventory/blob probes),
+171 native DRM/KMS tests (includes the color filter), and 268 native
+worker tests passed. The first compilation encountered an unrelated
+cursor-preview export error during concurrent work; the concurrent
+cursor change resolved it and final executable test compilation passed.

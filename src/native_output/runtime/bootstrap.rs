@@ -711,6 +711,7 @@ impl NativeRuntime {
                 output_id,
                 target,
                 kms_backend,
+                modern_color: None,
                 output_capabilities,
                 output_mode_mutation_policy,
                 output_configuration_generation: OutputConfigurationGeneration::initial(),

@@ -9,6 +9,9 @@ pub(crate) struct OutputHead {
     pub(super) target: NativeAppliedOutputConfiguration,
     /// Atomic/legacy KMS pipeline bound to this head's connector and CRTC.
     pub(super) kms_backend: KmsBackendSelection,
+    // Exclusive lifecycle owner for the experimental modern executor.
+    // Startup remains legacy until modern session admission is qualified.
+    pub(super) modern_color: Option<oblivion_one::native::kms::color_lifecycle::ModernColorLifecycle>,
     pub(super) output_capabilities: NativeOutputCapabilities,
     pub(super) output_mode_mutation_policy: output_configuration::OutputModeMutationPolicy,
     pub(super) output_configuration_generation: OutputConfigurationGeneration,

@@ -245,6 +245,13 @@ impl ColorProgram {
         self.blobs.iter().map(Vec::len).sum()
     }
 
+    pub(super) fn root(&self) -> u64 {
+        match self.writes[0].value {
+            Value::Inline(root) => root,
+            Value::Blob(_) => unreachable!("selector is inline"),
+        }
+    }
+
     pub fn selector(&self) -> PropertyId {
         self.writes[0].property
     }

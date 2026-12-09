@@ -26,6 +26,7 @@ pub struct ColorPlaneBaseline {
     pub framebuffer: PropertyId,
     pub selector: Option<PropertyId>,
     pub initial_root: u64,
+    roots: Vec<u64>,
     legacy: [Option<PropertyId>; 2],
     exposed: Vec<PropertyId>,
 }
@@ -59,6 +60,7 @@ impl ColorPlaneBaseline {
                 .id(),
             selector: selector.map(DrmProperty::id),
             initial_root: selector.map_or(0, |p| p.value),
+            roots: selector.map_or_else(Vec::new, |p| p.enums.iter().map(|e| e.value).collect()),
             exposed: props.iter().map(DrmProperty::id).collect(),
             legacy: [
                 get("COLOR_ENCODING").map(DrmProperty::id),
@@ -170,6 +172,7 @@ impl ColorSessionInventory {
                 .ok_or_else(|| invalid("transition plane absent from session"))?;
             if !transition.belongs_to(session)
                 || plane.selector != Some(transition.selector())
+                || !plane.roots.contains(&transition.root_for(kind))
                 || !base.plane_writes().any(|(id, role, prop, value)| {
                     id == scope.plane
                         && role == scope.role
@@ -304,12 +307,88 @@ pub struct OwnedModernColorSession {
     fd: Arc<std::os::fd::OwnedFd>,
     identity: Arc<()>,
     inventory: ColorSessionInventory,
+    accepted_roots: std::sync::Mutex<AcceptedColorRoots>,
     // Mutated only under exclusive Arc ownership at a blocking lifecycle
     // boundary. An executor holding this session prevents reconfiguration.
     pub(super) active_output: Option<super::color_lifecycle::ActiveColorOutput>,
 }
 
 pub type OwnedColorTransition = ColorTransition<super::color_program::OwnedColorBlobIo>;
+
+/// A complete set of explicitly programmed planes for one primary flip.
+/// Empty sets use None at the caller; the legacy job remains one pointer.
+#[derive(Clone)]
+pub struct OwnedPlaneColorChange {
+    pub transition: Arc<OwnedColorTransition>,
+    pub kind: ColorTransitionKind,
+}
+impl OwnedPlaneColorChange {
+    pub fn scope(&self) -> ColorProgramScope {
+        self.transition.scope_for(self.kind)
+    }
+}
+pub struct OwnedColorBatch {
+    changes: Box<[OwnedPlaneColorChange]>,
+}
+impl OwnedColorBatch {
+    pub fn new(mut changes: Vec<OwnedPlaneColorChange>) -> Result<Self, AtomicKmsError> {
+        if changes.is_empty() || changes.len() > 8 {
+            return Err(invalid("invalid plane color batch size"));
+        }
+        changes.sort_unstable_by_key(|change| change.scope().plane.get());
+        let first = changes[0].scope();
+        for (i, change) in changes.iter().enumerate() {
+            let scope = change.scope();
+            if !changes[0].transition.same_session(&change.transition)
+                || scope.role == AtomicPlaneRole::Cursor
+                || (scope.output, scope.epoch, scope.crtc, scope.revision)
+                    != (first.output, first.epoch, first.crtc, first.revision)
+                || (i > 0 && changes[i - 1].scope().plane == scope.plane)
+                || (scope.role == AtomicPlaneRole::Primary
+                    && changes[..i]
+                        .iter()
+                        .any(|p| p.scope().role == AtomicPlaneRole::Primary))
+            {
+                return Err(invalid("invalid plane color batch scope"));
+            }
+        }
+        Ok(Self {
+            changes: changes.into_boxed_slice(),
+        })
+    }
+    pub fn changes(&self) -> &[OwnedPlaneColorChange] {
+        &self.changes
+    }
+    pub fn primary(&self) -> Option<&OwnedPlaneColorChange> {
+        self.changes
+            .iter()
+            .find(|change| change.scope().role == AtomicPlaneRole::Primary)
+    }
+}
+
+/// Retain two bounded sets of accepted selector roots. Before pageflip
+/// either set may still be visible. These are authority checks, not
+/// physical completion evidence and not blob ownership.
+#[derive(Default)]
+struct AcceptedColorRoots {
+    current: smallvec::SmallVec<[(PlaneId, u64); 8]>,
+    previous: smallvec::SmallVec<[(PlaneId, u64); 8]>,
+}
+impl AcceptedColorRoots {
+    fn accepts(&self, plane: PlaneId, root: u64) -> bool {
+        root == 0 || self.current.contains(&(plane, root)) || self.previous.contains(&(plane, root))
+    }
+    fn replace(&mut self, batch: Option<&OwnedColorBatch>) {
+        self.previous = std::mem::take(&mut self.current);
+        if let Some(batch) = batch {
+            self.current
+                .extend(batch.changes().iter().filter_map(|change| {
+                    let root = change.transition.root_for(change.kind);
+                    (root != 0).then_some((change.scope().plane, root))
+                }));
+        }
+    }
+}
 
 impl OwnedModernColorSession {
     pub(super) fn fd(&self) -> BorrowedFd<'_> {
@@ -327,6 +406,28 @@ impl OwnedModernColorSession {
     ) -> Result<AtomicRequest, AtomicKmsError> {
         self.inventory
             .append_bundle::<super::color_program::OwnedColorBlobIo>(&self.identity, base, None)
+    }
+
+    pub(super) fn accepts_root(&self, plane: PlaneId, root: u64) -> bool {
+        if root == 0 {
+            return true;
+        }
+        self.accepted_roots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .accepts(plane, root)
+    }
+    pub(super) fn record_accepted_batch(&self, batch: Option<&OwnedColorBatch>) {
+        self.accepted_roots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(batch);
+    }
+    pub(super) fn reset_accepted_roots(&self) {
+        *self
+            .accepted_roots
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Default::default();
     }
 
     pub(super) fn identity(&self) -> &Arc<()> {
@@ -349,6 +450,7 @@ impl OwnedModernColorSession {
             fd: Arc::new(fd),
             identity,
             inventory,
+            accepted_roots: Default::default(),
             active_output: None,
         })
     }
@@ -528,6 +630,122 @@ mod tests {
             .unwrap();
         (ColorTransition::new(target, restore).unwrap(), scope)
     }
+    #[test]
+    fn accepted_color_roots_are_bounded_and_plane_specific() {
+        let p = PlaneId::new(65).unwrap();
+        let o = PlaneId::new(66).unwrap();
+        let mut roots = AcceptedColorRoots::default();
+        assert!(roots.accepts(p, 0));
+        assert!(!roots.accepts(p, 70));
+        roots.current.push((p, 70));
+        roots.current.push((o, 71));
+        assert!(roots.accepts(o, 71));
+        assert!(!roots.accepts(p, 71));
+        roots.replace(None);
+        assert!(roots.accepts(p, 70)); // old state may still be displayed
+        roots.replace(None);
+        assert!(!roots.accepts(p, 70));
+        assert!(!roots.accepts(o, 71));
+    }
+
+    #[test]
+    fn color_session_owned_batch_real_overlay_and_primary_pins() {
+        let Some(path) = std::env::var_os("TYPHON_TEST_COLOR_DEVICE") else {
+            return;
+        };
+        let plane = PlaneId::new(
+            std::env::var("TYPHON_TEST_COLOR_PLANE")
+                .unwrap()
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        let file = PlaneColorPipelines::open_probe_file(std::path::Path::new(&path)).unwrap();
+        let session = OwnedModernColorSession::discover(file.into()).unwrap();
+        let overlay = session
+            .inventory()
+            .planes()
+            .iter()
+            .find(|p| p.role == AtomicPlaneRole::Overlay && p.selector.is_some())
+            .unwrap()
+            .plane;
+        let mut cache = session.cache();
+        let mut changes = Vec::new();
+        let mut base = AtomicRequest::new();
+        for (id, role) in [
+            (plane, AtomicPlaneRole::Primary),
+            (overlay, AtomicPlaneRole::Overlay),
+        ] {
+            let inventory = session.discover_pipeline(id).unwrap();
+            let scope = ColorProgramScope {
+                output: OutputId::from_raw(1).unwrap(),
+                epoch: 2,
+                crtc: 42,
+                plane: id,
+                role,
+                fourcc: u32::from_le_bytes(*b"XR24"),
+                modifier: 0,
+                revision: 2,
+            };
+            let a = cache
+                .get_or_prepare(
+                    scope,
+                    ColorProgram::compile(&inventory, &[ColorTransformOp::Matrix3x4([0.5; 12])])
+                        .unwrap(),
+                )
+                .unwrap();
+            let b = cache
+                .get_or_prepare(scope, ColorProgram::compile(&inventory, &[]).unwrap())
+                .unwrap();
+            changes.push(OwnedPlaneColorChange {
+                transition: Arc::new(OwnedColorTransition::new(a, b).unwrap()),
+                kind: ColorTransitionKind::Apply,
+            });
+            let prop = PlanePropertyId(
+                session
+                    .inventory()
+                    .planes()
+                    .iter()
+                    .find(|p| p.plane == id)
+                    .unwrap()
+                    .framebuffer,
+            );
+            match role {
+                AtomicPlaneRole::Primary => base.set_plane(id, prop, 1).unwrap(),
+                AtomicPlaneRole::Overlay => base.set_overlay_plane(id, prop, 2).unwrap(),
+                _ => unreachable!(),
+            }
+        }
+        assert!(OwnedColorBatch::new(vec![changes[0].clone(), changes[0].clone()]).is_err());
+        let batch = OwnedColorBatch::new(changes).unwrap();
+        assert_eq!(batch.changes().len(), 2);
+        assert_eq!(batch.primary().unwrap().scope().plane, plane);
+        let changes: smallvec::SmallVec<[_; 8]> = batch
+            .changes()
+            .iter()
+            .map(|c| (c.transition.as_ref(), c.kind, c.scope()))
+            .collect();
+        let request = session.prepare_many(&base, &changes).unwrap();
+        assert!(request.touches_object_kind(DrmObjectKind::ColorOp));
+        assert_eq!(
+            request.plane_writes().filter(|(_, _, _, v)| *v > 2).count(),
+            2
+        );
+        session.record_accepted_batch(Some(&batch));
+        for c in batch.changes() {
+            assert!(session.accepts_root(c.scope().plane, c.transition.root_for(c.kind)));
+        }
+        session.reset_accepted_roots();
+        for c in batch.changes() {
+            assert!(!session.accepts_root(c.scope().plane, c.transition.root_for(c.kind)));
+        }
+        eprintln!(
+            "real primary {} and overlay {} color programs prepared; no ioctl submission",
+            plane.get(),
+            overlay.get()
+        );
+    }
+
     #[test]
     fn color_session_multiple_planes_are_scoped_and_atomic() {
         let inv = inventory();

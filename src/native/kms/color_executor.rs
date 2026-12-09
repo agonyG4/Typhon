@@ -2,7 +2,7 @@
 //! No session capability activation, modeset or implicit color recovery.
 //! Callers must own the active DRM session, framebuffer/fence leases and
 //! output color contract through the matching physical pageflip.
-use super::color_session::{OwnedColorTransition, OwnedModernColorSession};
+use super::color_session::{OwnedColorBatch, OwnedModernColorSession};
 use super::color_transaction::{ColorProgramScope, ColorTransitionKind};
 use super::{
     AtomicCursorVisualState, AtomicDiscovery, AtomicFlipSubmission, AtomicKmsError,
@@ -64,7 +64,7 @@ impl QualificationUse {
 
 pub struct ModernPrimaryQualification {
     session: Arc<()>,
-    transition: Option<Arc<OwnedColorTransition>>,
+    transition: Option<Arc<OwnedColorBatch>>,
     request: AtomicRequest,
     token: PageFlipToken,
     scope: ColorProgramScope,
@@ -134,7 +134,7 @@ fn unique_handles(handles: [u32; 4]) -> impl Iterator<Item = u32> {
         })
 }
 
-fn read_framebuffer_metadata(
+pub(super) fn read_framebuffer_metadata(
     fd: BorrowedFd<'_>,
     framebuffer: FramebufferId,
 ) -> Result<drm_sys::drm_mode_fb_cmd2, AtomicKmsError> {
@@ -178,10 +178,7 @@ pub(super) fn verify_framebuffer_metadata(
     Ok(())
 }
 
-fn same_transition_pin(
-    a: Option<&Arc<OwnedColorTransition>>,
-    b: Option<&Arc<OwnedColorTransition>>,
-) -> bool {
+fn same_transition_pin(a: Option<&Arc<OwnedColorBatch>>, b: Option<&Arc<OwnedColorBatch>>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -421,9 +418,10 @@ impl ModernPrimaryExecutor {
         Ok(())
     }
 
-    fn append_identity_overlays(
+    fn append_overlays(
         &self,
         args: ModernPrimaryRequest<'_>,
+        batch: Option<&OwnedColorBatch>,
         base: &mut AtomicRequest,
     ) -> Result<(), AtomicKmsError> {
         if args.kind == ColorTransitionKind::Apply && !args.overlays.is_empty() {
@@ -457,6 +455,18 @@ impl ModernPrimaryExecutor {
                     modifier: info.modifier[0],
                     ..args.scope
                 };
+                if batch
+                    .and_then(|b| {
+                        b.changes()
+                            .iter()
+                            .find(|c| c.scope().plane == plane.plane_id)
+                    })
+                    .is_some_and(|c| c.scope() != scope)
+                {
+                    return Err(invalid(
+                        "modern overlay program scope differs from actual framebuffer",
+                    ));
+                }
                 if !metadata_matches(&info, scope, geometry)
                     || !plane.supports_geometry(scope.fourcc, scope.modifier, geometry)
                     || geometry
@@ -478,7 +488,7 @@ impl ModernPrimaryExecutor {
     fn build(
         &self,
         args: ModernPrimaryRequest<'_>,
-        transition: Option<&OwnedColorTransition>,
+        transition: Option<&OwnedColorBatch>,
     ) -> Result<AtomicRequest, AtomicKmsError> {
         self.verify_live(args)?;
         let p = &self.pipeline;
@@ -491,7 +501,7 @@ impl ModernPrimaryExecutor {
             AtomicRequest::primary_flip(p.plane, p.plane_props.fb_id, args.framebuffer)?
         };
         base.set_primary_geometry(p, args.geometry)?;
-        self.append_identity_overlays(args, &mut base)?;
+        self.append_overlays(args, transition, &mut base)?;
         base.set_presentation_state_preserving_ctm(
             p,
             OutputPresentationMode::Vsync,
@@ -516,9 +526,38 @@ impl ModernPrimaryExecutor {
             return Err(invalid("modern out fence property missing"));
         }
         let request = match transition {
-            Some(transition) => self
-                .session
-                .prepare(&base, transition, args.kind, args.scope)?,
+            Some(batch) => {
+                let primary = batch.primary();
+                if primary
+                    .is_some_and(|change| change.scope() != args.scope || change.kind != args.kind)
+                    || (args.kind == ColorTransitionKind::Apply && primary.is_none())
+                    || batch.changes().iter().any(|change| {
+                        let scope = change.scope();
+                        (scope.output, scope.epoch, scope.crtc, scope.revision)
+                            != (
+                                args.scope.output,
+                                args.scope.epoch,
+                                args.scope.crtc,
+                                args.scope.revision,
+                            )
+                            || (scope.role == AtomicPlaneRole::Overlay
+                                && !args.overlays.iter().any(|update| {
+                                    matches!(update, super::AtomicOverlayUpdate::Attach { .. })
+                                        && update.plane_id() == scope.plane
+                                }))
+                    })
+                {
+                    return Err(invalid(
+                        "modern color batch does not match primary or attached overlays",
+                    ));
+                }
+                let changes: smallvec::SmallVec<[_; 8]> = batch
+                    .changes()
+                    .iter()
+                    .map(|c| (c.transition.as_ref(), c.kind, c.scope()))
+                    .collect();
+                self.session.prepare_many(&base, &changes)?
+            }
             None if args.kind == ColorTransitionKind::Restore => {
                 self.session.prepare_identity(&base)?
             }
@@ -552,7 +591,7 @@ impl ModernPrimaryExecutor {
     pub fn test_primary(
         &self,
         args: ModernPrimaryRequest<'_>,
-        transition: Option<Arc<OwnedColorTransition>>,
+        transition: Option<Arc<OwnedColorBatch>>,
     ) -> Result<ModernPrimaryQualification, AtomicKmsError> {
         let request = self.build(args, transition.as_deref())?;
         self.test_request(&request, args.scope)?;
@@ -574,7 +613,7 @@ impl ModernPrimaryExecutor {
     pub fn submit_primary(
         &self,
         args: ModernPrimaryRequest<'_>,
-        transition: Option<&Arc<OwnedColorTransition>>,
+        transition: Option<&Arc<OwnedColorBatch>>,
         proof: &mut ModernPrimaryQualification,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
         let retry = proof.usage.begin()?;
@@ -612,10 +651,14 @@ impl ModernPrimaryExecutor {
         proof.usage.complete(&result);
         let out_fence = super::submission::adopt_out_fence(out);
         match result {
-            Ok(()) => Ok(AtomicFlipSubmission {
-                out_fence,
-                omitted_properties: 0,
-            }),
+            Ok(()) => {
+                self.session
+                    .record_accepted_batch(transition.map(Arc::as_ref));
+                Ok(AtomicFlipSubmission {
+                    out_fence,
+                    omitted_properties: 0,
+                })
+            }
             Err(error) => Err(error),
         }
     }

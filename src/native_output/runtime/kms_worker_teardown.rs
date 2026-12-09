@@ -405,7 +405,23 @@ impl NativeRuntime {
             return self.head.kms_teardown_safety;
         }
         self.head.kms_teardown_safety_established = true;
-        let proof = if !self.head.worker_quarantine.color_pins.is_empty() {
+        let proof = if let Some(lifecycle)=self.head.modern_color.as_mut(){
+            if self.session.permits_output()
+                && self.head.worker_quarantine.color_pins.iter().all(|program|lifecycle.owns_batch(program.batch())){
+                use oblivion_one::native::kms::color_lifecycle::ModernRestorePolicy;
+                match lifecycle.finish(ModernRestorePolicy::SafeDisable){
+                    Ok(outcome @ RestorationOutcome::SafeDisable)=>{
+                        self.head.worker_quarantine.color_pins.clear();
+                        self.head.kms_backend.disarm_drm_io();
+                        // The explicit blocking modern boundary has detached
+                        // the selected primary and admitted overlays.
+                        proof_from_restoration(outcome)
+                    }
+                    Ok(_)=>None,
+                    Err(error)=>{self.termination.record_cleanup_error(&error);None}
+                }
+            }else{None}
+        } else if !self.head.worker_quarantine.color_pins.is_empty() {
             // Legacy restore/destroy is not a proven modern-color boundary.
             None
         } else if self.session.permits_output() {
@@ -471,6 +487,7 @@ impl NativeRuntime {
         std::mem::forget(std::mem::take(&mut self.head.submitted_worker_ownership));
         std::mem::forget(std::mem::take(&mut self.head.worker_quarantine.jobs));
         std::mem::forget(std::mem::take(&mut self.head.worker_quarantine.color_pins));
+        std::mem::forget(self.head.modern_color.take());
         std::mem::forget(std::mem::take(
             &mut self.head.worker_quarantine.cursor_sidecars,
         ));

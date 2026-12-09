@@ -113,13 +113,13 @@ fn args<'a>(
             "modern color executor requires a primary framebuffer",
         ));
     };
-    let (scope, geometry, kind) = match job.owners.color() {
+    let (scope, geometry, kind) = match job.owners.color().and_then(|batch| batch.primary()) {
         Some(program) => (
             program.scope(),
             job.primary_geometry.ok_or_else(|| {
                 unsupported("modern color executor requires explicit primary geometry")
             })?,
-            program.kind(),
+            program.kind,
         ),
         None => {
             let (scope, geometry) = executor
@@ -221,10 +221,7 @@ impl KmsCommitExecutor for ModernColorWorkerExecutor {
                 .kms_updates()
                 .map_err(|error| KmsWorkerSubmitFailure { error })?;
             let args = args(&self.executor, job, &overlays)?;
-            let transition = job
-                .owners
-                .color()
-                .map(|program| program.transition_pin().clone());
+            let transition = job.owners.color().map(|program| program.batch().clone());
             ModernQualification::Primary(
                 self.executor
                     .test_primary(args, transition)
@@ -259,7 +256,7 @@ impl KmsCommitExecutor for ModernColorWorkerExecutor {
                     .map_err(|error| KmsWorkerSubmitFailure { error })?;
                 self.executor.submit_primary(
                     args,
-                    job.owners.color().map(|program| program.transition_pin()),
+                    job.owners.color().map(|program| program.batch()),
                     proof,
                 )
             }
