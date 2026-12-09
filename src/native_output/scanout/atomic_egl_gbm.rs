@@ -1035,6 +1035,7 @@ struct FrozenOverlayCandidate {
     geometry: oblivion_one::native::kms::AtomicPlaneGeometry,
     scanout_fourcc: u32,
     eligible_planes: smallvec::SmallVec<[u32; 4]>,
+    preferred_plane: Option<u32>,
     _buffer_use: oblivion_one::native::kms_buffer_ownership::KmsBufferUse,
 }
 

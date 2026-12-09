@@ -395,7 +395,10 @@ fn overlay_region_rejects_fractional_scaling_out_of_bounds_and_overflow() {
 /// Bounded augmenting-path matching. Unlike greedy first-fit, a flexible
 /// window can move to an alternative plane to make room for a constrained
 /// window. Existing-plane preference is expressed by ordered edges.
-fn assign_overlay_planes(eligible: &[&[u32]]) -> smallvec::SmallVec<[Option<u32>; 8]> {
+fn assign_overlay_planes(
+    eligible: &[&[u32]],
+    preferred: &[Option<u32>],
+) -> smallvec::SmallVec<[Option<u32>; 8]> {
     fn augment(index: usize, eligible: &[&[u32]], assigned: &mut [Option<u32>],
         visited: &mut smallvec::SmallVec<[u32; 8]>) -> bool {
         // First take a free compatible plane, preserving existing placements
@@ -419,17 +422,42 @@ fn assign_overlay_planes(eligible: &[&[u32]]) -> smallvec::SmallVec<[Option<u32>
         false
     }
     let mut assigned = smallvec::smallvec![None; eligible.len()];
+    // Seed compatible physically presented assignments before matching new
+    // windows. Augmentation can still move them when necessary for maximum
+    // cardinality; a new window cannot steal an otherwise stable free slot.
+    for (index, plane) in preferred.iter().take(eligible.len()).enumerate() {
+        if let Some(plane) = *plane
+            && eligible[index].contains(&plane)
+            && !assigned.contains(&Some(plane))
+        {
+            assigned[index] = Some(plane);
+        }
+    }
     for index in 0..eligible.len() {
-        augment(index, eligible, &mut assigned, &mut smallvec::SmallVec::new());
+        if assigned[index].is_none() {
+            augment(index, eligible, &mut assigned, &mut smallvec::SmallVec::new());
+        }
     }
     assigned
 }
 
 #[test]
 fn overlay_plane_matching_avoids_greedy_starvation() {
-    assert_eq!(assign_overlay_planes(&[&[8,9], &[8]]).as_slice(), &[Some(9), Some(8)]);
-    assert_eq!(assign_overlay_planes(&[&[8,9], &[9,8]]).as_slice(), &[Some(8), Some(9)]);
-    assert_eq!(assign_overlay_planes(&[&[8], &[8], &[9]]).as_slice(), &[Some(8), None, Some(9)]);
+    assert_eq!(assign_overlay_planes(&[&[8,9], &[8]], &[]).as_slice(), &[Some(9), Some(8)]);
+    assert_eq!(assign_overlay_planes(&[&[8,9], &[9,8]], &[]).as_slice(), &[Some(8), Some(9)]);
+    assert_eq!(assign_overlay_planes(&[&[8], &[8], &[9]], &[]).as_slice(), &[Some(8), None, Some(9)]);
+}
+
+#[test]
+fn overlay_matching_preserves_live_assignments_when_possible() {
+    assert_eq!(
+        assign_overlay_planes(&[&[8, 9], &[8, 9]], &[None, Some(8)]).as_slice(),
+        &[Some(9), Some(8)]
+    );
+    assert_eq!(
+        assign_overlay_planes(&[&[8], &[8, 9]], &[None, Some(8)]).as_slice(),
+        &[Some(8), Some(9)]
+    );
 }
 
 #[test]
@@ -453,13 +481,20 @@ fn overlay_matching_is_maximal_for_every_three_by_three_graph() {
             (0..3).filter(|plane| mask & (1 << (window * 3 + plane)) != 0)
                 .map(|plane| plane + 8).collect()).collect();
         let eligible: Vec<_> = edges.iter().map(Vec::as_slice).collect();
-        let assigned = assign_overlay_planes(&eligible);
-        let chosen: Vec<_> = assigned.iter().flatten().copied().collect();
-        assert_eq!(chosen.len(), optimum(&edges, 0, &mut Vec::new()), "mask={mask}");
-        for (index, plane) in assigned.iter().enumerate() {
-            if let Some(plane) = plane {
-                assert!(edges[index].contains(plane));
-                assert_eq!(chosen.iter().filter(|other| *other == plane).count(), 1);
+        let expected = optimum(&edges, 0, &mut Vec::new());
+        for p0 in [None, Some(8), Some(9), Some(10)] {
+            for p1 in [None, Some(8), Some(9), Some(10)] {
+                for p2 in [None, Some(8), Some(9), Some(10)] {
+                    let assigned = assign_overlay_planes(&eligible, &[p0, p1, p2]);
+                    let chosen: Vec<_> = assigned.iter().flatten().copied().collect();
+                    assert_eq!(chosen.len(), expected, "mask={mask}");
+                    for (index, plane) in assigned.iter().enumerate() {
+                        if let Some(plane) = plane {
+                            assert!(edges[index].contains(plane));
+                            assert_eq!(chosen.iter().filter(|other| *other == plane).count(), 1);
+                        }
+                    }
+                }
             }
         }
     }
@@ -577,8 +612,11 @@ impl AtomicEglGbmScanout {
         if planned.is_empty() { return None; }
         // Complete assignment before GPU submission. Unselected pins are
         // dropped now rather than occupying a READY frame unnecessarily.
-        let assignments = assign_overlay_planes(&planned.iter().map(|candidate|
-            candidate.eligible_planes.as_slice()).collect::<smallvec::SmallVec<[&[u32]; 8]>>());
+        let eligible = planned.iter().map(|candidate|
+            candidate.eligible_planes.as_slice()).collect::<smallvec::SmallVec<[&[u32]; 8]>>();
+        let preferred = planned.iter().map(|candidate|
+            candidate.preferred_plane).collect::<smallvec::SmallVec<[Option<u32>; 8]>>();
+        let assignments = assign_overlay_planes(&eligible, &preferred);
         let candidates: Vec<_> = planned.into_iter().zip(assignments)
             .filter_map(|(candidate, plane)| plane.map(|plane| (candidate, plane))).collect();
         if candidates.is_empty() { return None; }
@@ -839,7 +877,7 @@ impl AtomicEglGbmScanout {
         }
         if eligible_planes.is_empty() { return None; }
         let buffer_use = server.kms_buffer_owners().acquire(candidate.buffer_identity.id().get());
-        Some(FrozenOverlayCandidate { candidate, geometry, scanout_fourcc, eligible_planes, _buffer_use: buffer_use })
+        Some(FrozenOverlayCandidate { candidate, geometry, scanout_fourcc, eligible_planes, preferred_plane: previous, _buffer_use: buffer_use })
     }
 
     pub(crate) fn has_refreshable_overlay(&self, primary_token: PageFlipToken) -> bool {
