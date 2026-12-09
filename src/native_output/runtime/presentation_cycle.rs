@@ -678,9 +678,10 @@ impl NativeRuntime {
             cursor_output_work_changed,
             client_cursor_software_work,
         );
+        let direct_recovery_pending = direct_fallback_tracker.is_some();
         let primary_redraw_requested = primary_redraw_requested(
             redraw_requested,
-            *queued_redraw_requested,
+            *queued_redraw_requested || direct_recovery_pending,
             cursor_deadline_due,
             client_cursor_software_work,
         );
@@ -715,6 +716,7 @@ impl NativeRuntime {
         // queued by a render that received demand while in flight is held
         // like any other: live, that demand was the overlay's next frame.
         let secondary_hold_eligible = super::secondary_hold::secondary_hold_enabled()
+            && !direct_recovery_pending
             && adaptive_sync_candidate
             && !floor_transition_unstable
             && !fullscreen_metrics.solitary_tree_active
@@ -1387,7 +1389,6 @@ impl NativeRuntime {
         let direct_candidate_eligible = direct_inspection.direct_candidate_eligible;
         // A rejected direct transaction must recover through a physically
         // presented composed primary, not immediately retry the same KMS lane.
-        let direct_recovery_pending = direct_fallback_tracker.is_some();
         let primary_visual_work_pending = direct_inspection.primary_visual_work_pending
             || pending_interactive_visual_work
             || direct_recovery_pending;
@@ -2396,7 +2397,11 @@ impl NativeRuntime {
                 *queued_redraw_requested = false;
             } else {
                 frame_pacing.note_render_decision(pacing_mode, fixed_render_ahead);
-                let effective_redraw_requested = redraw_requested || *queued_redraw_requested;
+                // Admission may have failed in this cycle, after the scheduler
+                // snapshot. Read the live tracker before choosing recovery.
+                let direct_recovery_pending = direct_fallback_tracker.is_some();
+                let effective_redraw_requested =
+                    redraw_requested || *queued_redraw_requested || direct_recovery_pending;
                 let render_cause = native_repaint_cause_label(
                     server.render_generation_cause(),
                     scene_changed,
@@ -2430,11 +2435,13 @@ impl NativeRuntime {
                         resolved_scene.effect_scene_visible_instances,
                     );
                 }
-                let output_damage = output_damage.union_effect_region(
-                    &resolved_scene
-                        .snapshot_ref()
-                        .physical_effect_damage
-                        .frame_local_dirty,
+                let output_damage = super::presentation_direct::direct_recovery_damage(
+                    direct_recovery_pending,
+                    output_damage.union_effect_region(
+                        &resolved_scene.snapshot_ref().physical_effect_damage.frame_local_dirty,
+                        target.width,
+                        target.height,
+                    ),
                     target.width,
                     target.height,
                 );
@@ -2798,7 +2805,7 @@ impl NativeRuntime {
                         #[rustfmt::skip] let render_result = explicit.render_frame(
                             server,
                             kms_backend,
-                            worker_mode && kms_commit_worker.is_some(),
+                            worker_mode && kms_commit_worker.is_some() && !direct_recovery_pending,
                             output_transactions,
                             input_state,
                             *cursor_render_mode,
@@ -2815,7 +2822,7 @@ impl NativeRuntime {
                             cursor_assignment,
                             direct_inspection
                                 .candidate_key
-                                .filter(|_| !composition_required),
+                                .filter(|_| !composition_required && !direct_recovery_pending),
                             frozen_cursor_plan_for_render(
                                 planned_cursor_delivery,
                                 primary_cursor,

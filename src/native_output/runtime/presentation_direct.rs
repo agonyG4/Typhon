@@ -144,6 +144,22 @@ pub(super) const fn composited_primary_admission(
     }
 }
 
+/// A recovery commit must reach the display even when the logical scene is
+/// unchanged. Repaint the complete primary; do not rely on retained damage
+/// from the rejected assignment.
+pub(super) fn direct_recovery_damage(
+    recovery_pending: bool,
+    damage: crate::native_output::NativeOutputDamage,
+    width: u32,
+    height: u32,
+) -> crate::native_output::NativeOutputDamage {
+    if recovery_pending {
+        crate::native_output::NativeOutputDamage::full_output(width, height)
+    } else {
+        damage
+    }
+}
+
 fn direct_candidate_changed(
     direct_candidate_key: Option<DirectScanoutCandidateKey>,
     last_direct_candidate_key: Option<DirectScanoutCandidateKey>,
@@ -496,6 +512,28 @@ mod tests {
             },
         );
         assert_eq!(path, NativePresentationPath::DirectPrimary);
+    }
+
+    #[test]
+    fn direct_recovery_requires_physical_primary_even_for_unchanged_scene() {
+        let normal = direct_recovery_damage(
+            false,
+            crate::native_output::NativeOutputDamage::empty(),
+            1920,
+            1080,
+        );
+        assert!(normal.is_empty());
+        let recovery = direct_recovery_damage(
+            true,
+            crate::native_output::NativeOutputDamage::empty(),
+            1920,
+            1080,
+        );
+        assert_eq!(recovery.pixels, 1920 * 1080);
+        assert_eq!(
+            composited_primary_admission(recovery.is_empty(), false, false, false, false),
+            CompositedPrimaryAdmission::Render
+        );
     }
 
     #[test]
