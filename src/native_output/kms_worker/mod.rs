@@ -4,6 +4,7 @@ mod bundle;
 mod color_transport;
 pub(crate) use color_transport::KmsColorProgram;
 mod cursor_sidecar;
+mod deferred_cursor;
 mod cursor_motion;
 pub(crate) use cursor_motion::{CursorPreviewPublisher, CursorPreviewWindow};
 mod motion_authority;

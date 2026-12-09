@@ -1067,6 +1067,40 @@ impl WorkerShared {
         (queued, executing, inflight)
     }
 
+    /// Reserve an otherwise idle physical lane for a prospective cursor
+    /// transaction. Unlike an idle observation followed by try_reserve,
+    /// admission and the exclusivity check share the same state lock.
+    pub(super) fn try_reserve_idle_cursor(
+        self: &Arc<Self>,
+    ) -> Result<KmsCommitAdmissionPermit, KmsWorkerAdmissionError> {
+        let mut state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err(KmsWorkerAdmissionError::AdmissionContention),
+        };
+        match state.lifecycle {
+            KmsWorkerLifecycle::Running => {}
+            KmsWorkerLifecycle::Quiescing => return Err(KmsWorkerAdmissionError::Quiescing),
+            KmsWorkerLifecycle::ShutdownQuiescing | KmsWorkerLifecycle::ShutdownAbandoning =>
+                return Err(KmsWorkerAdmissionError::ShutdownQuiescing),
+            KmsWorkerLifecycle::Stopped => return Err(KmsWorkerAdmissionError::Stopped),
+            KmsWorkerLifecycle::Fatal => return Err(KmsWorkerAdmissionError::Fatal),
+        }
+        if !state.queued.is_empty() || state.reserved != 0 || state.executing
+            || state.inflight.is_some() || state.phase != KmsWorkerPhase::Idle
+            || state.cursor_sidecar.pending().is_some()
+            || state.primary_geometry_probe.is_some() || state.primary_geometry_probe_executing
+        {
+            return Err(KmsWorkerAdmissionError::QueueFull);
+        }
+        state.reserved += 1;
+        Ok(KmsCommitAdmissionPermit {
+            shared: Arc::clone(self),
+            active: true,
+            direct_content_key: None,
+        })
+    }
+
     pub(crate) fn try_reserve(
         self: &Arc<Self>,
     ) -> Result<KmsCommitAdmissionPermit, KmsWorkerAdmissionError> {

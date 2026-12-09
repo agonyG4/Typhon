@@ -488,7 +488,7 @@ pub(super) fn reconcile_preview(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn sample(x: i32, rev: CursorRevision) -> CursorMotionPublication {
@@ -509,7 +509,7 @@ mod tests {
         }
     }
 
-    fn qualified_job() -> (super::super::KmsCommitJob, CursorMotionPublication) {
+    pub(in crate::native_output::kms_worker) fn qualified_job() -> (super::super::KmsCommitJob, CursorMotionPublication) {
         use super::super::{
             KmsBundleOwners, KmsCommitTestPolicy, KmsCursorUpdate, KmsPrimaryUpdate,
             KmsTestOnlyPolicy,
