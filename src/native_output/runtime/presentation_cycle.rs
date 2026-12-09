@@ -1385,10 +1385,15 @@ impl NativeRuntime {
         let atomic_primary_commit_pending = direct_inspection.atomic_primary_commit_pending;
         let direct_candidate_changed = direct_inspection.direct_candidate_changed;
         let direct_candidate_eligible = direct_inspection.direct_candidate_eligible;
-        let primary_visual_work_pending =
-            direct_inspection.primary_visual_work_pending || pending_interactive_visual_work;
-        let composition_required =
-            direct_inspection.composition_required || pending_interactive_visual_work;
+        // A rejected direct transaction must recover through a physically
+        // presented composed primary, not immediately retry the same KMS lane.
+        let direct_recovery_pending = direct_fallback_tracker.is_some();
+        let primary_visual_work_pending = direct_inspection.primary_visual_work_pending
+            || pending_interactive_visual_work
+            || direct_recovery_pending;
+        let composition_required = direct_inspection.composition_required
+            || pending_interactive_visual_work
+            || direct_recovery_pending;
         if scanout.ready_frame_queued()
             && direct_scanout_preference.enabled()
             && cursor_direct_compatible
@@ -1486,13 +1491,15 @@ impl NativeRuntime {
                 && !pending_interactive_visual_work,
             direct_candidate_changed,
             direct_candidate_eligible,
-            primary_visual_work_pending: primary_visual_work_pending
-                && !sidecar_opportunity
-                && !auto_independent_service_due,
+            primary_visual_work_pending: direct_recovery_pending
+                || (primary_visual_work_pending
+                    && !sidecar_opportunity
+                    && !auto_independent_service_due),
             cursor_changed: cursor_state_changed,
             cursor_hardware_usable,
             cursor_visible,
-            composition_required: composition_required && !auto_independent_service_due,
+            composition_required: direct_recovery_pending
+                || (composition_required && !auto_independent_service_due),
             atomic_commit_pending: atomic_commit_blocks_cursor,
             plane_delta_allowed,
             render_ahead_requested: scheduler_decision == SchedulerDecision::RenderAhead,
@@ -2041,6 +2048,7 @@ impl NativeRuntime {
             };
             #[rustfmt::skip] let (render_generation, scene_generation, scene_changed, pending_frame_work) = refreshed_published_state(server, *last_rendered_scene_generation);
             let direct_gate = !render_ahead
+                && !direct_recovery_pending
                 && direct_scanout_preference.enabled()
                 && (!cursor_visible || *cursor_render_mode == NativeCursorRenderMode::Hardware)
                 && cursor_direct_compatible
@@ -2060,6 +2068,8 @@ impl NativeRuntime {
                     "eligible"
                 } else if render_ahead {
                     "render_ahead"
+                } else if direct_recovery_pending {
+                    "awaiting_composited_recovery"
                 } else if !direct_scanout_preference.enabled() {
                     "policy_disabled"
                 } else if cursor_visible && *cursor_render_mode != NativeCursorRenderMode::Hardware
