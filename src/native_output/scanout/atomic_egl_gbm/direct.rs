@@ -446,7 +446,7 @@ fn assign_overlay_planes(
     preferred: &[Option<u32>],
 ) -> smallvec::SmallVec<[Option<u32>; 8]> {
     fn augment(index: usize, eligible: &[&[u32]], assigned: &mut [Option<u32>],
-        visited: &mut smallvec::SmallVec<[u32; 8]>) -> bool {
+        visited: &mut smallvec::SmallVec<[u32; 16]>) -> bool {
         // First take a free compatible plane, preserving existing placements
         // wherever an augmentation is unnecessary.
         for &plane in eligible[index] {
@@ -488,57 +488,130 @@ fn assign_overlay_planes(
     assigned
 }
 
-/// Optimize the *whole* feasible overlay assignment, not each plane in
-/// isolation. Cardinality is the first objective, visible area the second
-/// (a proxy for composition work), and retained physical assignments the
-/// third. No bandwidth or GPU-time estimate is implied by pixel area.
-///
-/// With at most eight windows and sixteen distinct planes the exact solver
-/// uses 256 subset states, no heap allocation, and bounded work. The ordinary
-/// all-assigned/all-preferences-retained case returns the existing matching.
-fn assign_overlay_planes_weighted(
+/// Cost proxies, not measured hardware resource consumption. Source pixels
+/// estimate sampling work; axis-swapping rotations are not automatically
+/// counted as scaling. Exact live evidence is a preference, not a test bypass.
+#[derive(Debug, Clone, Copy, Default)]
+struct OverlayCandidateCost {
+    destination_pixels: u64,
+    source_pixels: u64,
+    scaling: bool,
+    transformed: bool,
+    confirmed_plane: Option<u32>,
+}
+
+impl OverlayCandidateCost {
+    fn from_geometry(geometry: AtomicPlaneGeometry, confirmed_plane: Option<u32>) -> Self {
+        let (width, height) = (geometry.src_w >> 16, geometry.src_h >> 16);
+        // DRM rotate-90/270 swap the destination axes (bit positions 1/3).
+        let (mapped_width, mapped_height) = if geometry.rotation & (2 | 8) != 0 {
+            (height, width)
+        } else { (width, height) };
+        Self {
+            destination_pixels: geometry.crtc_w.saturating_mul(geometry.crtc_h),
+            source_pixels: width.saturating_mul(height),
+            scaling: mapped_width != geometry.crtc_w || mapped_height != geometry.crtc_h,
+            transformed: geometry.rotation != 1,
+            confirmed_plane,
+        }
+    }
+}
+
+type OverlayAssignmentScore = (usize, u128, std::cmp::Reverse<u8>,
+    std::cmp::Reverse<u8>, std::cmp::Reverse<u128>, u8, u8);
+
+/// Exact lexicographic optimization over the bounded compatibility graph.
+/// Preserve maximum cardinality and covered destination area. Then minimize
+/// scaler users, transformed planes and sampled source area, maximize exact
+/// live assignment evidence, and finally retain existing surface assignments.
+/// For a fixed subset only the last two dimensions depend on plane identity.
+fn assign_overlay_planes_costed(
     eligible: &[&[u32]],
     preferred: &[Option<u32>],
-    pixel_weights: &[u64],
+    costs: &[OverlayCandidateCost],
 ) -> smallvec::SmallVec<[Option<u32>; 8]> {
-    let baseline = assign_overlay_planes(eligible, preferred);
+    use std::cmp::Reverse;
     let count = eligible.len();
-    if count == 0 || count > 8 || pixel_weights.len() != count {
-        return baseline;
+    if count == 0 || count > 8 || costs.len() != count {
+        return assign_overlay_planes(eligible, preferred);
     }
-    let retained = |index: usize, plane: u32| {
-        preferred.get(index).copied().flatten() == Some(plane)
-    };
-    let score = |assignment: &[Option<u32>]| {
-        assignment.iter().enumerate().fold((0usize, 0u128, 0u8), |mut score, (index, plane)| {
-            if let Some(plane) = *plane {
-                score.0 += 1;
-                score.1 += u128::from(pixel_weights[index]);
-                score.2 += u8::from(retained(index, plane));
-            }
-            score
-        })
-    };
-    let baseline_score = score(&baseline);
-    let retention_bound = eligible.iter().enumerate().filter(|(index, planes)| {
-        preferred.get(*index).copied().flatten().is_some_and(|p| planes.contains(&p))
-    }).count();
-    if baseline_score.0 == count && usize::from(baseline_score.2) == retention_bound {
-        return baseline;
+    // A single candidate has no subset tradeoff. For an entirely retained
+    // assignment, all subset costs and both edge objectives are already
+    // optimal. Do not build an augmenting graph or score the baseline.
+    if count == 1 {
+        let edges = eligible[0];
+        let plane = costs[0].confirmed_plane.filter(|p| edges.contains(p))
+            .or_else(|| preferred.first().copied().flatten().filter(|p| edges.contains(p)))
+            .or_else(|| edges.first().copied());
+        return smallvec::smallvec![plane];
+    }
+    if preferred.len() >= count {
+        let mut retained = smallvec::SmallVec::<[Option<u32>; 8]>::new();
+        for index in 0..count {
+            let Some(plane) = preferred[index] else { break; };
+            let edges = eligible[index];
+            if !edges.contains(&plane) || retained.contains(&Some(plane))
+                || costs[index].confirmed_plane.is_some_and(|p| p != plane && edges.contains(&p))
+            { break; }
+            retained.push(Some(plane));
+        }
+        if retained.len() == count { return retained; }
+    }
+    let baseline = assign_overlay_planes(eligible, preferred);
+    let edge_score = |index: usize, plane: u32| (
+        u8::from(costs[index].confirmed_plane == Some(plane)),
+        u8::from(preferred.get(index).copied().flatten() == Some(plane)),
+    );
+    let mut base_mask = 0usize;
+    let mut base_edges = (0u8, 0u8);
+    for (index, plane) in baseline.iter().enumerate() {
+        if let Some(plane) = *plane {
+            base_mask |= 1 << index;
+            let edge = edge_score(index, plane);
+            base_edges.0 += edge.0;
+            base_edges.1 += edge.1;
+        }
+    }
+    // If all candidates are assigned, their subset costs are fixed. Prove
+    // optimality against independent upper bounds before allocating DP state.
+    if base_mask.count_ones() as usize == count {
+        let mut upper = (0u8, 0u8);
+        for (index, edges) in eligible.iter().enumerate() {
+            upper.0 += u8::from(costs[index].confirmed_plane.is_some_and(|p| edges.contains(&p)));
+            upper.1 += u8::from(preferred.get(index).copied().flatten().is_some_and(|p| edges.contains(&p)));
+        }
+        if base_edges == upper { return baseline; }
     }
     let mut planes = smallvec::SmallVec::<[u32; 16]>::new();
     for &plane in eligible.iter().flat_map(|edges| edges.iter()) {
         if !planes.contains(&plane) {
-            if planes.len() == 16 {
-                return baseline;
-            }
+            if planes.len() == 16 { return baseline; }
             planes.push(plane);
         }
     }
-    // Each subset stores its best retention count and packed plane indices.
-    // Five bits per candidate hold 0 (unassigned) or 1..=16.
-    // Iterate masks downward: a state created by this plane cannot be
-    // consumed again by the same plane.
+    let score = |mask: usize, evidence: u8, retained: u8| -> OverlayAssignmentScore {
+        let mut area = 0u128;
+        let mut scaling = 0u8;
+        let mut transformed = 0u8;
+        let mut source = 0u128;
+        let mut bits = mask;
+        while bits != 0 {
+            let index = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let cost = costs[index];
+            area += u128::from(cost.destination_pixels);
+            scaling += u8::from(cost.scaling);
+            transformed += u8::from(cost.transformed);
+            source += u128::from(cost.source_pixels);
+        }
+        (mask.count_ones() as usize, area, Reverse(scaling), Reverse(transformed),
+            Reverse(source), evidence, retained)
+    };
+    let mut best_score = score(base_mask, base_edges.0, base_edges.1);
+    // Each subset stores lexicographically best (confirmed, retained) and
+    // packed plane indices. 9*confirmed + retained preserves ordering because
+    // there can be at most eight retained assignments. Descending masks
+    // prevent a plane from being assigned twice in the same iteration.
     const UNREACHABLE: u8 = u8::MAX;
     let mut states = [(UNREACHABLE, 0u64); 256];
     states[0] = (0, 0);
@@ -547,37 +620,31 @@ fn assign_overlay_planes_weighted(
         let edges = eligible.iter().enumerate().fold(0usize, |mask, (index, edges)| {
             mask | (usize::from(edges.contains(&plane)) << index)
         });
+        let mut edge_ranks = [0u8; 8];
+        for (index, rank) in edge_ranks[..count].iter_mut().enumerate() {
+            let (confirmed, retained) = edge_score(index, plane);
+            *rank = confirmed * 9 + retained;
+        }
         for mask in (0..limit).rev() {
-            let (retention, packed) = states[mask];
-            if retention == UNREACHABLE {
-                continue;
-            }
+            let (rank, packed) = states[mask];
+            if rank == UNREACHABLE { continue; }
             let mut available = edges & !mask;
             while available != 0 {
                 let index = available.trailing_zeros() as usize;
                 let bit = 1usize << index;
-                available &= !bit;
+                available &= available - 1;
                 let next = mask | bit;
-                let next_retention = retention + u8::from(retained(index, plane));
-                if states[next].0 == UNREACHABLE || next_retention > states[next].0 {
-                    states[next] = (
-                        next_retention,
-                        packed | (((plane_index + 1) as u64) << (index * 5)),
-                    );
+                let next_rank = rank + edge_ranks[index];
+                if states[next].0 == UNREACHABLE || next_rank > states[next].0 {
+                    states[next] = (next_rank, packed | (((plane_index + 1) as u64) << (index * 5)));
                 }
             }
         }
     }
-    let mut best_score = baseline_score;
     let mut best_packed = None;
-    for (mask, &(retention, packed)) in states[..limit].iter().enumerate() {
-        if retention == UNREACHABLE {
-            continue;
-        }
-        let pixels = pixel_weights.iter().enumerate()
-            .filter(|(index, _)| mask & (1usize << index) != 0)
-            .map(|(_, &pixels)| u128::from(pixels)).sum::<u128>();
-        let candidate_score = (mask.count_ones() as usize, pixels, retention);
+    for (mask, &(rank, packed)) in states[..limit].iter().enumerate() {
+        if rank == UNREACHABLE || (mask.count_ones() as usize) < best_score.0 { continue; }
+        let candidate_score = score(mask, rank / 9, rank % 9);
         if candidate_score > best_score {
             best_score = candidate_score;
             best_packed = Some(packed);
@@ -588,6 +655,16 @@ fn assign_overlay_planes_weighted(
         let code = ((packed >> (index * 5)) & 31) as usize;
         code.checked_sub(1).map(|plane_index| planes[plane_index])
     }).collect()
+}
+
+#[cfg(test)]
+fn assign_overlay_planes_weighted(
+    eligible: &[&[u32]], preferred: &[Option<u32>], pixel_weights: &[u64],
+) -> smallvec::SmallVec<[Option<u32>; 8]> {
+    let costs = pixel_weights.iter().map(|&destination_pixels| OverlayCandidateCost {
+        destination_pixels, ..Default::default()
+    }).collect::<smallvec::SmallVec<[OverlayCandidateCost; 8]>>();
+    assign_overlay_planes_costed(eligible, preferred, &costs)
 }
 
 #[test]
@@ -645,6 +722,85 @@ fn weighted_overlay_matching_matches_exhaustive_cost_oracle() {
                 }
                 assert_eq!(actual, optimum(&eligible, &weights, &preferences, 0, &mut Vec::new()),
                     "mask={mask}, weights={weights:?}, preferences={preferences:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn costed_overlay_matching_prefers_lower_resource_pressure_and_exact_live_evidence() {
+    let costs = [
+        OverlayCandidateCost::from_geometry(AtomicPlaneGeometry::full_source_to_output(640,480,320,240).unwrap(), Some(8)),
+        OverlayCandidateCost::from_geometry(AtomicPlaneGeometry::fullscreen(320,240).unwrap(), None),
+    ];
+    assert_eq!(assign_overlay_planes_costed(&[&[8],&[8]], &[Some(8),None], &costs).as_slice(), &[None,Some(8)]);
+    let rotated = OverlayCandidateCost::from_geometry(
+        AtomicPlaneGeometry::full_source_to_output(240,320,320,240).unwrap().with_rotation(2).unwrap(),None);
+    assert!(!rotated.scaling);
+    assert!(rotated.transformed);
+    let costs = [
+        OverlayCandidateCost { confirmed_plane: Some(9), ..costs[1] },
+        OverlayCandidateCost { confirmed_plane: Some(8), ..costs[1] },
+    ];
+    assert_eq!(assign_overlay_planes_costed(&[&[8,9],&[8,9]], &[Some(8),Some(9)], &costs).as_slice(), &[Some(9),Some(8)]);
+}
+
+#[test]
+fn costed_overlay_matching_matches_multidimensional_oracle() {
+    use std::cmp::Reverse;
+    fn score(assignment: &[Option<u32>], costs: &[OverlayCandidateCost], preferred: &[Option<u32>]) -> OverlayAssignmentScore {
+        let mut score = (0,0,Reverse(0),Reverse(0),Reverse(0),0,0);
+        for (i,&plane) in assignment.iter().enumerate() {
+            if let Some(plane) = plane {
+                score.0 += 1;
+                score.1 += u128::from(costs[i].destination_pixels);
+                score.2.0 += u8::from(costs[i].scaling);
+                score.3.0 += u8::from(costs[i].transformed);
+                score.4.0 += u128::from(costs[i].source_pixels);
+                score.5 += u8::from(costs[i].confirmed_plane == Some(plane));
+                score.6 += u8::from(preferred[i] == Some(plane));
+            }
+        }
+        score
+    }
+    fn optimum(edges: &[&[u32]], costs: &[OverlayCandidateCost], preferred: &[Option<u32>],
+        assignment: &mut Vec<Option<u32>>) -> OverlayAssignmentScore {
+        if assignment.len() == edges.len() { return score(assignment,costs,preferred); }
+        let i = assignment.len();
+        assignment.push(None);
+        let mut best = optimum(edges,costs,preferred,assignment);
+        assignment.pop();
+        for &plane in edges[i] {
+            if assignment.contains(&Some(plane)) { continue; }
+            assignment.push(Some(plane));
+            best = best.max(optimum(edges,costs,preferred,assignment));
+            assignment.pop();
+        }
+        best
+    }
+    for mask in 0u32..512 {
+        let edges: Vec<Vec<u32>> = (0..3).map(|i| (0..3)
+            .filter(|j| mask & (1 << (i*3+j)) != 0).map(|j| j+8).collect()).collect();
+        let eligible: Vec<_> = edges.iter().map(Vec::as_slice).collect();
+        for variant in 0..8 {
+            let costs = std::array::from_fn::<_,3,_>(|i| OverlayCandidateCost {
+                destination_pixels: if variant & 1 == 0 { 100 } else { (i+1) as u64*100 },
+                source_pixels: (3-i) as u64*100,
+                scaling: variant & 2 != 0 && i == 0,
+                transformed: variant & 4 != 0 && i == 1,
+                confirmed_plane: Some(10-i as u32),
+            });
+            for preferred in [[None;3],[Some(8),Some(9),Some(10)],[Some(9),Some(9),Some(8)]] {
+                let assigned = assign_overlay_planes_costed(&eligible,&preferred,&costs);
+                let mut used = Vec::new();
+                for (i,plane) in assigned.iter().enumerate() {
+                    if let Some(plane) = plane {
+                        assert!(eligible[i].contains(plane) && !used.contains(plane));
+                        used.push(*plane);
+                    }
+                }
+                assert_eq!(score(&assigned,&costs,&preferred),optimum(&eligible,&costs,&preferred,&mut Vec::new()),
+                    "graph={mask}, variant={variant}, preferred={preferred:?}");
             }
         }
     }
@@ -826,10 +982,14 @@ impl AtomicEglGbmScanout {
                 candidate.eligible_planes.as_slice()).collect::<smallvec::SmallVec<[&[u32]; 8]>>();
             let preferred = planned.iter().map(|candidate|
                 candidate.preferred_plane).collect::<smallvec::SmallVec<[Option<u32>; 8]>>();
-            let weights = planned.iter().map(|candidate|
-                candidate.geometry.crtc_w.saturating_mul(candidate.geometry.crtc_h))
-                .collect::<smallvec::SmallVec<[u64; 8]>>();
-            assign_overlay_planes_weighted(&eligible, &preferred, &weights)
+            let costs = planned.iter().map(|candidate| {
+                let confirmed_plane = candidate.preferred_plane.filter(|&plane|
+                    self.direct.overlay_ownership.presented_lease(plane).is_some_and(|lease|
+                        lease.buffer_id() == candidate.candidate.buffer_identity.id().get()
+                            && lease.geometry() == candidate.geometry));
+                OverlayCandidateCost::from_geometry(candidate.geometry, confirmed_plane)
+            }).collect::<smallvec::SmallVec<[OverlayCandidateCost; 8]>>();
+            assign_overlay_planes_costed(&eligible, &preferred, &costs)
         };
         let candidates: Vec<_> = planned.into_iter().zip(assignments)
             .filter_map(|(candidate, plane)| plane.map(|plane| (candidate, plane))).collect();

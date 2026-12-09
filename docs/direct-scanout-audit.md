@@ -507,3 +507,50 @@ Validation: KMS worker 248 passed, overlay 62 passed, direct 351 passed
 (4 ignored). New unit tests verify cache scoping, bounded expiry, buffer
 identity and subset lease ownership. Initial ambiguous SmallVec type was
 corrected. Tests use the existing dirty working tree.
+
+### P14.3 — multidimensional bounded assignment
+
+The overlay graph solver now optimizes lexicographically: maximum
+cardinality, maximum covered destination area, minimum number of scaler
+users, minimum transformed attachments, minimum summed source area,
+maximum exact pageflip-confirmed allocation/geometry matches, then
+maximum retained surface assignments. Axis-swapping rotations correctly
+swap the raw dimensions when identifying scaler use. Live assignment
+evidence is a ranking preference, never proof of a newly combined atomic
+bundle. These area/transform proxies are not calibrated bandwidth,
+scaler topology, power or GPU-time models; cardinality and coverage
+still take precedence over the resource proxies. The P14.2 worker
+rejection cache stays separate and authoritative TEST_ONLY is unchanged.
+
+One-candidate and fully retained assignments have direct optimal fast
+paths. For other cases the initial maximum-cardinality matching remains
+the fallback outside eight candidates / sixteen planes. Within those
+limits the subset DP has at most 256 states, with a packed edge rank
+and packed assignment. Precompute edge ranks per plane and skip subsets
+below the best known cardinality. The augmenting-path scratch space
+also holds sixteen visited planes inline; no heap allocation in this
+bounded solver. This is still an overlay assignment solver, not dynamic
+migration of DRM primary/cursor roles.
+
+Validation: independent exhaustive enumeration across 512 three-by-three
+graphs, eight cost variants and three preference vectors (12,288 cases)
+matches the new lexicographic optimum. Legacy cardinality/retention and
+weighted coverage oracles remain. Tests use the existing dirty tree.
+
+Isolated optimized microbenchmark on Kaiser: extracted the before/after
+solver functions with the same SmallVec dependency, black-boxed inputs
+and outputs, equivalent assignment results for each workload, warmup
+and median of five alternating rounds. Stable cases use all planes
+retained; contended cases use eight candidates with all four or seven
+planes compatible. Weights increase by 1000 per candidate; equal source
+and destination area, no transforms, live evidence equals preference.
+The final reviewed code (including larger inline visited set) measured:
+one candidate 19.2 -> 8.4 ns; three stable 36.4 -> 24.9 ns;
+eight/four 4243.0 -> 3568.4 ns; eight/seven 11926.1 -> 7307.9 ns.
+An earlier run showed larger gains (25.5 -> 8.4 ns; 42.6 -> 22.7 ns;
+4309.6 -> 3523.3 ns; 12429.1 -> 7409.5 ns); variation is expected for
+short isolated timing. No end-to-end performance or hardware improvement
+is established by this microbenchmark. No installation or restart.
+
+Validation suites: overlay 64 passed; direct 353 passed (4 ignored);
+KMS worker 248 passed. No failures.
