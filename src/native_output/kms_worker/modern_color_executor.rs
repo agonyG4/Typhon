@@ -1,4 +1,4 @@
-//! Explicit opt-in executor for color-program primary transitions.
+//! Explicit opt-in executor for full composed primary and color transitions.
 //! No production startup path yet: mode restoration and all ordinary
 //! modern-session presentation paths must be integrated first.
 use super::super::payload::{KmsCursorUpdate, KmsPrimaryUpdate, KmsTestOnlyPolicy};
@@ -6,7 +6,9 @@ use super::{
     KmsCommitExecutor, KmsCommitJob, KmsCommitWorkerHandle, KmsCommitWorkerStartError,
     KmsWorkerSubmission, KmsWorkerSubmitFailure,
 };
+use crate::native_output::runtime::AtomicCommitKind;
 use oblivion_one::compositor::OutputPresentationMode;
+use oblivion_one::native::kms::color_transaction::ColorTransitionKind;
 use oblivion_one::native::kms::{
     AtomicKmsErrorKind,
     color_executor::{ModernPrimaryExecutor, ModernPrimaryQualification, ModernPrimaryRequest},
@@ -25,7 +27,7 @@ fn unsupported(detail: &'static str) -> KmsWorkerSubmitFailure {
     KmsWorkerSubmitFailure::new(AtomicKmsErrorKind::Unsupported, detail)
 }
 
-fn args(job: &KmsCommitJob) -> Result<ModernPrimaryRequest<'_>, KmsWorkerSubmitFailure> {
+fn validate_job(job: &KmsCommitJob) -> Result<(), KmsWorkerSubmitFailure> {
     if job.presentation_mode() != OutputPresentationMode::Vsync
         || !job.overlay.is_unchanged()
         || job.test_policy.effective() != KmsTestOnlyPolicy::Required
@@ -36,10 +38,22 @@ fn args(job: &KmsCommitJob) -> Result<ModernPrimaryRequest<'_>, KmsWorkerSubmitF
             "modern color executor requires an exact fixed primary bundle",
         ));
     }
-    let program = job
-        .owners
-        .color()
-        .ok_or_else(|| unsupported("modern color executor requires explicit apply or restore"))?;
+    if job.owners.color().is_none()
+        && (!matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
+            || job.owners.primary().is_none())
+    {
+        return Err(unsupported(
+            "modern executor requires explicit color or complete composed primary",
+        ));
+    }
+    Ok(())
+}
+
+fn args<'a>(
+    executor: &ModernPrimaryExecutor,
+    job: &'a KmsCommitJob,
+) -> Result<ModernPrimaryRequest<'a>, KmsWorkerSubmitFailure> {
+    validate_job(job)?;
     let KmsPrimaryUpdate::Framebuffer {
         framebuffer,
         in_fence,
@@ -50,9 +64,27 @@ fn args(job: &KmsCommitJob) -> Result<ModernPrimaryRequest<'_>, KmsWorkerSubmitF
             "modern color executor requires a primary framebuffer",
         ));
     };
-    let geometry = job
-        .primary_geometry
-        .ok_or_else(|| unsupported("modern color executor requires explicit primary geometry"))?;
+    let (scope, geometry, kind) = match job.owners.color() {
+        Some(program) => (
+            program.scope(),
+            job.primary_geometry.ok_or_else(|| {
+                unsupported("modern color executor requires explicit primary geometry")
+            })?,
+            program.kind(),
+        ),
+        None => {
+            let (scope, geometry) = executor
+                .identity_scope_geometry(*framebuffer, job.primary_geometry)
+                .map_err(|error| KmsWorkerSubmitFailure { error })?;
+            if scope.output != job.output_id
+                || scope.epoch != job.output_epoch.get()
+                || scope.crtc != job.crtc_id
+            {
+                return Err(unsupported("modern composed frame scope mismatch"));
+            }
+            (scope, geometry, ColorTransitionKind::Restore)
+        }
+    };
     let cursor = match &job.cursor {
         KmsCursorUpdate::Set(state) => Some(state),
         _ => None,
@@ -66,12 +98,16 @@ fn args(job: &KmsCommitJob) -> Result<ModernPrimaryRequest<'_>, KmsWorkerSubmitF
         input_fence: in_fence.as_ref().map(AsFd::as_fd),
         request_out_fence: *request_out_fence,
         content_type: job.content_type(),
-        scope: program.scope(),
-        kind: program.kind(),
+        scope,
+        kind,
     })
 }
 
 impl KmsCommitExecutor for ModernColorWorkerExecutor {
+    fn modern_color_contract(&self) -> bool {
+        true
+    }
+
     fn overlay_test_color_revision(&self) -> Option<u64> {
         None
     }
@@ -81,8 +117,11 @@ impl KmsCommitExecutor for ModernColorWorkerExecutor {
         // Never retain successful evidence from a different job when the
         // next candidate fails its local contract or atomic qualification.
         *slot = None;
-        let args = args(job)?;
-        let transition = job.owners.color().unwrap().transition_pin().clone();
+        let args = args(&self.executor, job)?;
+        let transition = job
+            .owners
+            .color()
+            .map(|program| program.transition_pin().clone());
         let proof = self
             .executor
             .test_primary(args, transition)
@@ -101,12 +140,12 @@ impl KmsCommitExecutor for ModernColorWorkerExecutor {
                 "modern color qualification belongs to a different bundle",
             ));
         }
-        let args = args(job)?;
+        let args = args(&self.executor, job)?;
         job.validate_direct_fence_before_submit()
             .map_err(|error| KmsWorkerSubmitFailure { error })?;
         let result = self.executor.submit_primary(
             args,
-            job.owners.color().unwrap().transition_pin(),
+            job.owners.color().map(|program| program.transition_pin()),
             &mut proof,
         );
         match result {
@@ -143,8 +182,53 @@ impl KmsCommitWorkerHandle {
 mod tests {
     use super::*;
     #[test]
+    fn modern_color_worker_accepts_owned_full_composed_primary_without_color_pin() {
+        use crate::native_output::kms_worker::KmsBundleOwners;
+        use crate::native_output::{OutputSlotId, OutputTransaction};
+        use oblivion_one::{
+            compositor::CompositorFrameBatchId, native::scheduler::NativeOutputPacingMode,
+        };
+        use std::num::NonZeroU64;
+        let mut job = crate::native_output::kms_worker::tests::test_job(100);
+        let target = job.fixed_target().unwrap();
+        job.kind = AtomicCommitKind::CompositedPrimary {
+            transaction_id: job.transaction_id,
+            frame_id: 100,
+            framebuffer_id: 42,
+        };
+        let transaction = OutputTransaction::composited(
+            job.output_id,
+            job.transaction_id,
+            job.output_epoch.get(),
+            job.queued_at,
+            target,
+            NativeOutputPacingMode::ReactiveDouble,
+            100,
+            1,
+            1,
+            OutputSlotId::new(0).unwrap(),
+            42,
+            None,
+            CompositorFrameBatchId::new(NonZeroU64::new(100).unwrap()),
+        )
+        .unwrap();
+        job.owners =
+            KmsBundleOwners::for_transaction(job.kind, Arc::new(transaction), None, None).unwrap();
+        assert!(validate_job(&job).is_err());
+        job.test_policy.primary = KmsTestOnlyPolicy::Required;
+        assert!(validate_job(&job).is_ok());
+        assert!(job.owners.color().is_none());
+        job.kind = AtomicCommitKind::DirectPrimary {
+            transaction_id: job.transaction_id,
+            direct_token: job.token,
+            framebuffer_id: 42,
+        };
+        assert!(validate_job(&job).is_err());
+    }
+
+    #[test]
     fn modern_color_worker_rejects_legacy_payload_without_qualification() {
         let job = crate::native_output::kms_worker::tests::test_job(99);
-        assert!(args(&job).is_err());
+        assert!(validate_job(&job).is_err());
     }
 }

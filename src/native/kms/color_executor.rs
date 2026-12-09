@@ -63,7 +63,7 @@ impl QualificationUse {
 
 pub struct ModernPrimaryQualification {
     session: Arc<()>,
-    transition: Arc<OwnedColorTransition>,
+    transition: Option<Arc<OwnedColorTransition>>,
     request: AtomicRequest,
     token: PageFlipToken,
     scope: ColorProgramScope,
@@ -115,12 +115,10 @@ fn unique_handles(handles: [u32; 4]) -> impl Iterator<Item = u32> {
         })
 }
 
-pub(super) fn verify_framebuffer_metadata(
+fn read_framebuffer_metadata(
     fd: BorrowedFd<'_>,
     framebuffer: FramebufferId,
-    scope: ColorProgramScope,
-    geometry: AtomicPlaneGeometry,
-) -> Result<(), AtomicKmsError> {
+) -> Result<drm_sys::drm_mode_fb_cmd2, AtomicKmsError> {
     let info = drm_ffi::mode::get_framebuffer2(fd, framebuffer.get()).map_err(|e| {
         AtomicKmsError::new(
             AtomicKmsErrorKind::Io,
@@ -143,12 +141,33 @@ pub(super) fn verify_framebuffer_metadata(
         )
         .with_errno(e.raw_os_error()));
     }
+    Ok(info)
+}
+
+pub(super) fn verify_framebuffer_metadata(
+    fd: BorrowedFd<'_>,
+    framebuffer: FramebufferId,
+    scope: ColorProgramScope,
+    geometry: AtomicPlaneGeometry,
+) -> Result<(), AtomicKmsError> {
+    let info = read_framebuffer_metadata(fd, framebuffer)?;
     if !metadata_matches(&info, scope, geometry) {
         return Err(invalid(
             "modern framebuffer format, modifier or source bounds mismatch",
         ));
     }
     Ok(())
+}
+
+fn same_transition_pin(
+    a: Option<&Arc<OwnedColorTransition>>,
+    b: Option<&Arc<OwnedColorTransition>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
 }
 
 impl ModernPrimaryExecutor {
@@ -202,6 +221,40 @@ impl ModernPrimaryExecutor {
         })
     }
 
+    /// Ordinary full composed frames explicitly reset plane color, without
+    /// manufacturing a transform pin or depending on a prior direct job.
+    /// Resolve the actual FB metadata; never infer an implicit modifier.
+    pub fn identity_scope_geometry(
+        &self,
+        framebuffer: FramebufferId,
+        geometry: Option<AtomicPlaneGeometry>,
+    ) -> Result<(ColorProgramScope, AtomicPlaneGeometry), AtomicKmsError> {
+        let active = self
+            .session
+            .active_output
+            .ok_or_else(|| invalid("modern session has no active lifecycle"))?;
+        let info = read_framebuffer_metadata(self.session.fd(), framebuffer)?;
+        let scope = ColorProgramScope {
+            output: active.output,
+            epoch: active.epoch,
+            crtc: active.crtc.get(),
+            plane: active.plane,
+            role: AtomicPlaneRole::Primary,
+            fourcc: info.pixel_format,
+            modifier: info.modifier[0],
+            revision: super::color::managed_crtc_ctm_revision()
+                .ok_or_else(|| invalid("unstable color revision"))?,
+        };
+        let geometry = match geometry {
+            Some(geometry) => geometry,
+            None => AtomicPlaneGeometry::fullscreen(info.width, info.height)?,
+        };
+        if !metadata_matches(&info, scope, geometry) {
+            return Err(invalid("ordinary modern framebuffer metadata mismatch"));
+        }
+        Ok((scope, geometry))
+    }
+
     fn verify_live(&self, args: ModernPrimaryRequest<'_>) -> Result<(), AtomicKmsError> {
         let fd = self.session.fd();
         let active = self
@@ -243,7 +296,7 @@ impl ModernPrimaryExecutor {
     fn build(
         &self,
         args: ModernPrimaryRequest<'_>,
-        transition: &OwnedColorTransition,
+        transition: Option<&OwnedColorTransition>,
     ) -> Result<AtomicRequest, AtomicKmsError> {
         self.verify_live(args)?;
         let p = &self.pipeline;
@@ -279,9 +332,15 @@ impl ModernPrimaryExecutor {
         if args.request_out_fence && p.crtc_props.out_fence_ptr.is_none() {
             return Err(invalid("modern out fence property missing"));
         }
-        let request = self
-            .session
-            .prepare(&base, transition, args.kind, args.scope)?;
+        let request = match transition {
+            Some(transition) => self
+                .session
+                .prepare(&base, transition, args.kind, args.scope)?,
+            None if args.kind == ColorTransitionKind::Restore => {
+                self.session.prepare_identity(&base)?
+            }
+            None => return Err(invalid("color apply requires a program pin")),
+        };
         self.verify_revision(args.scope)?;
         Ok(request)
     }
@@ -310,9 +369,9 @@ impl ModernPrimaryExecutor {
     pub fn test_primary(
         &self,
         args: ModernPrimaryRequest<'_>,
-        transition: Arc<OwnedColorTransition>,
+        transition: Option<Arc<OwnedColorTransition>>,
     ) -> Result<ModernPrimaryQualification, AtomicKmsError> {
-        let request = self.build(args, &transition)?;
+        let request = self.build(args, transition.as_deref())?;
         self.test_request(&request, args.scope)?;
         Ok(ModernPrimaryQualification {
             session: Arc::clone(self.session.identity()),
@@ -332,12 +391,12 @@ impl ModernPrimaryExecutor {
     pub fn submit_primary(
         &self,
         args: ModernPrimaryRequest<'_>,
-        transition: &Arc<OwnedColorTransition>,
+        transition: Option<&Arc<OwnedColorTransition>>,
         proof: &mut ModernPrimaryQualification,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
         let retry = proof.usage.begin()?;
         if !Arc::ptr_eq(&proof.session, self.session.identity())
-            || !Arc::ptr_eq(&proof.transition, transition)
+            || !same_transition_pin(proof.transition.as_ref(), transition)
             || proof.token != args.token
             || proof.scope != args.scope
             || proof.kind != args.kind
@@ -345,7 +404,7 @@ impl ModernPrimaryExecutor {
         {
             return Err(invalid("modern color qualification identity mismatch"));
         }
-        let mut request = self.build(args, transition)?;
+        let mut request = self.build(args, transition.map(Arc::as_ref))?;
         if request != proof.request {
             return Err(invalid("modern color request changed after TEST_ONLY"));
         }

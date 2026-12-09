@@ -1214,6 +1214,16 @@ impl NativeRuntime {
             };
             match discovery_result {
                 Ok(discovery) => {
+                    // Explicit diagnostics only. Never enable the modern
+                    // capability on the seat-managed production FD.
+                    if std::env::var_os("TYPHON_KMS_COLOR_PIPELINE").as_deref()==Some(std::ffi::OsStr::new("probe")) {
+                        use oblivion_one::native::kms::color_pipeline::PlaneColorPipelines;
+                        match PlaneColorPipelines::probe_for_live_device(kms.file(),kms_device,discovery.pipeline.plane) {
+                            Ok(inventory)=>eprintln!("native color pipeline probe: plane={} chains={} rejected={} active=legacy",
+                                inventory.plane.get(),inventory.pipelines.len(),inventory.rejected_roots.len()),
+                            Err(error)=>eprintln!("native color pipeline probe unavailable: {error}; active=legacy"),
+                        }
+                    }
                     if !discovery.optional.in_fence_fd {
                         return Err(io::Error::other(
                             "explicit Atomic EGL/GBM requires primary-plane IN_FENCE_FD",

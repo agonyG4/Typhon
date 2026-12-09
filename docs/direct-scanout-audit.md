@@ -999,3 +999,43 @@ and restore requests. No physical TEST_ONLY or real commit. Native
 DRM/KMS filter passed 166 tests serially. The preceding P15.5.4 worker
 regression suite completed with 253 passed. Concurrent cursor work was
 preserved.
+
+### P15.5.6 — conventional modern primary and isolated startup probe
+
+The experimental modern executor accepts an owned full composed Vsync
+primary without a color-program pin. Resolve its actual framebuffer
+FourCC/modifier and geometry, verify the active output scope, and
+construct an explicit identity/bypass bundle. An absent pin may not
+authorize an Apply transition. Exact TEST_ONLY receipt equality covers
+the optional pin, request, scope, token and fence intent. The worker
+forces primary qualification before cursor collection for this executor,
+and disables late cursor motion under its exact-request contract.
+The existing acknowledgement ledger represents an identity submission
+without a pin; it retains the previously displayed program until the
+matching pageflip. Invalidation alone does not retire that pin.
+
+Add an opt-in bootstrap diagnostic TYPHON_KMS_COLOR_PIPELINE=probe.
+Open a separate file description for the selected DRM character device,
+verify its device identity against the live FD, enable the modern client
+capability on the probe only, discover the selected primary's chains,
+and check that the original FD's legacy color-property visibility
+remained unchanged. No implicit master acquisition request, display
+commit, capability change to the live FD, or production mode selection.
+The probe logs results/failure and leaves the legacy runtime active.
+
+The actual device path changed from card1 to card0 after reboot; initial
+hardware tests failed to open the obsolete path, then all four color
+pipeline tests passed with the current device and plane 65. Four NVIDIA
+chains discovered, zero rejected. Native DRM/KMS filter: 167 passed.
+No physical color ioctl submission, actual compositor startup with the
+new flag, installation or session restart.
+
+Production activation remains gated: cursor-only and ordinary overlay
+commits, libseat suspend/resume, DPMS/hotplug and teardown ownership
+must all obey the modern contract before the live descriptor is opted
+in. The experimental worker accepts only full fixed-mode primary jobs
+with no active overlays. Its additional metadata/topology queries and
+mandatory TEST_ONLY have not been optimized or benchmarked.
+
+Final native KMS worker suite: 257 passed, including the ordinary
+composed primary admission and identity pageflip retirement tests.

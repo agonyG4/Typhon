@@ -41,7 +41,7 @@ impl KmsColorProgram {
 /// pageflip (including explicit restore) retires the previously confirmed pin.
 #[derive(Debug)]
 pub(crate) struct ColorFlipLedger<P = KmsColorProgram> {
-    pending: Option<(KmsCommitBundleIdentity, P)>,
+    pending: Option<(KmsCommitBundleIdentity, Option<P>)>,
     current: Option<(KmsCommitBundleIdentity, P)>,
     evidence_valid: bool,
     pending_valid: bool,
@@ -63,17 +63,30 @@ impl<P> ColorFlipLedger<P> {
             self.pending.is_none(),
             "color submission overlaps kernel ownership"
         );
-        self.pending = Some((bundle, program));
+        self.pending = Some((bundle, Some(program)));
         self.pending_valid = true;
         self.evidence_valid = false;
     }
+    pub(crate) fn submit_identity(&mut self, bundle: KmsCommitBundleIdentity) {
+        assert!(
+            self.pending.is_none(),
+            "identity submission overlaps kernel ownership"
+        );
+        self.pending = Some((bundle, None));
+        self.pending_valid = true;
+        self.evidence_valid = false;
+    }
+
     pub(crate) fn ack(&mut self, bundle: KmsCommitBundleIdentity) {
         if self
             .pending
             .as_ref()
             .is_some_and(|(expected, _)| *expected == bundle)
         {
-            self.current = self.pending.take();
+            self.current = self
+                .pending
+                .take()
+                .and_then(|(bundle, program)| program.map(|p| (bundle, p)));
             self.evidence_valid = self.pending_valid;
             self.pending_valid = false;
         }
@@ -110,6 +123,23 @@ mod tests {
             overlay_transaction_id: None,
         }
     }
+    #[test]
+    fn color_transport_identity_retires_program_only_after_exact_ack() {
+        let a = Arc::new(1);
+        let mut ledger = ColorFlipLedger::default();
+        ledger.submit(bundle(1), a.clone());
+        ledger.ack(bundle(1));
+        ledger.submit_identity(bundle(2));
+        assert_eq!(Arc::strong_count(&a), 2);
+        ledger.ack(bundle(3));
+        assert!(ledger.owns_color());
+        ledger.invalidate();
+        ledger.ack(bundle(2));
+        assert_eq!(Arc::strong_count(&a), 1);
+        assert!(!ledger.owns_color());
+        assert!(ledger.confirmed().is_none());
+    }
+
     #[test]
     fn color_transport_only_exact_pageflip_confirms_and_retires_pins() {
         let a = Arc::new(1);

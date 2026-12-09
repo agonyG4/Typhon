@@ -216,6 +216,68 @@ impl PlaneColorPipelines {
         Ok(result)
     }
 
+    /// Probe exactly the selected primary on a fresh file description.
+    /// Compare the actual open character-device identity before changing
+    /// its client capabilities. Never dup or mutate the production FD.
+    /// No master acquisition request, blob creation or display commit.
+    pub fn probe_for_live_device(
+        live: &std::fs::File,
+        device: &std::path::Path,
+        plane: PlaneId,
+    ) -> Result<Self, AtomicKmsError> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let metadata = |file: &std::fs::File| {
+            file.metadata().map_err(|e| {
+                AtomicKmsError::new(
+                    AtomicKmsErrorKind::Io,
+                    format!("color probe device metadata: {e}"),
+                )
+            })
+        };
+        let active = metadata(live)?;
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(device)
+            .map_err(|e| {
+                AtomicKmsError::new(
+                    AtomicKmsErrorKind::Io,
+                    format!("open isolated color probe: {e}"),
+                )
+            })?;
+        let candidate = metadata(&probe)?;
+        if !active.file_type().is_char_device()
+            || !candidate.file_type().is_char_device()
+            || active.rdev() != candidate.rdev()
+        {
+            return Err(malformed("color probe does not match live DRM device"));
+        }
+        let live_before =
+            super::object_properties(live.as_fd(), plane.get(), drm_sys::DRM_MODE_OBJECT_PLANE)?;
+        if property(&live_before, "COLOR_PIPELINE").is_some() {
+            return Err(malformed(
+                "live DRM session already uses modern plane color",
+            ));
+        }
+        Self::enable_probe_caps(probe.as_fd())?;
+        let result = Self::discover_on_enabled_fd(probe.as_fd(), plane);
+        // Check visibility, not mutable property values: another authorized
+        // presentation may legitimately change FB_ID during a probe.
+        let live_after =
+            super::object_properties(live.as_fd(), plane.get(), drm_sys::DRM_MODE_OBJECT_PLANE)?;
+        if property(&live_after, "COLOR_PIPELINE").is_some()
+            || ["COLOR_ENCODING", "COLOR_RANGE"].iter().any(|name| {
+                property(&live_before, name).map(DrmProperty::id)
+                    != property(&live_after, name).map(DrmProperty::id)
+            })
+        {
+            return Err(malformed(
+                "live plane color API changed during isolated probe",
+            ));
+        }
+        result
+    }
+
     /// A fresh file description is required: dup() would share the live
     /// client's capabilities. The FD is opened here and never exported.
     /// Only capability/property ioctls; no master, modeset or atomic commit.
@@ -234,7 +296,11 @@ impl PlaneColorPipelines {
             .map_err(|e| {
                 AtomicKmsError::new(AtomicKmsErrorKind::Io, format!("open color probe: {e}"))
             })?;
-        let fd = file.as_fd();
+        Self::enable_probe_caps(file.as_fd())?;
+        Ok(file)
+    }
+
+    fn enable_probe_caps(fd: std::os::fd::BorrowedFd<'_>) -> Result<(), AtomicKmsError> {
         super::enable_atomic_client_capability(fd)?;
         drm_ffi::set_capability(
             fd,
@@ -247,7 +313,7 @@ impl PlaneColorPipelines {
                 format!("enable color probe capability: {e}"),
             )
         })?;
-        Ok(file)
+        Ok(())
     }
 
     /// Read only; capabilities must already be configured on this FD.
@@ -570,6 +636,54 @@ mod tests {
         assert_eq!(shorter.root, 20);
         assert!(inventory.select(&[ColorRequirement::Multiplier]).is_none());
     }
+    #[test]
+    fn color_pipeline_startup_probe_preserves_live_legacy_capabilities() {
+        let Some(path) = std::env::var_os("TYPHON_TEST_COLOR_DEVICE") else {
+            return;
+        };
+        let plane = PlaneId::new(
+            std::env::var("TYPHON_TEST_COLOR_PLANE")
+                .unwrap()
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        super::super::enable_atomic_client_capability(file.as_fd()).unwrap();
+        let result =
+            PlaneColorPipelines::probe_for_live_device(&file, std::path::Path::new(&path), plane)
+                .unwrap();
+        assert!(!result.pipelines.is_empty());
+        assert!(
+            property(
+                &super::super::object_properties(
+                    file.as_fd(),
+                    plane.get(),
+                    drm_sys::DRM_MODE_OBJECT_PLANE
+                )
+                .unwrap(),
+                "COLOR_PIPELINE"
+            )
+            .is_none()
+        );
+        assert!(
+            PlaneColorPipelines::probe_for_live_device(
+                &file,
+                std::path::Path::new("/dev/null"),
+                plane
+            )
+            .is_err()
+        );
+        eprintln!(
+            "isolated startup color probe: {} chains, unchanged legacy client visibility",
+            result.pipelines.len()
+        );
+    }
+
     #[test]
     fn color_pipeline_hardware_probe_on_separate_fd() {
         let Some(path) = std::env::var_os("TYPHON_TEST_COLOR_DEVICE") else {

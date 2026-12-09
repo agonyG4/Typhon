@@ -53,6 +53,8 @@ pub(crate) struct KmsWorkerSubmission {
 }
 
 pub(crate) trait KmsCommitExecutor: Send + Sync {
+    fn modern_color_contract(&self)->bool{false}
+
     fn property_deltas_enabled(&self) -> bool {
         false
     }
@@ -900,7 +902,7 @@ impl ExecutingDirectCandidateGuard {
         }
     }
 
-    fn transfer_to_inflight(&mut self, job: &KmsCommitJob, updates: &[AtomicOverlayUpdate], submit_returned_at_ns: u64) {
+    fn transfer_to_inflight(&mut self, job: &KmsCommitJob, updates: &[AtomicOverlayUpdate], submit_returned_at_ns: u64, modern_color:bool) {
         #[cfg(test)]
         if let Some(pause) = self.shared.take_post_submit_pause_for_test() {
             pause.pause();
@@ -936,6 +938,8 @@ impl ExecutingDirectCandidateGuard {
         } else { None };
         if let Some(program) = job.owners.color() {
             state.color.submit(bundle, program.clone());
+        } else if modern_color {
+            state.color.submit_identity(bundle);
         } else if state.color.owns_color() {
             state.color.invalidate();
         }
@@ -1225,13 +1229,14 @@ fn record_cursor_motion_freshness(shared: &WorkerShared, job: &KmsCommitJob) {
 }
 
 fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
+    let modern_color=executor.modern_color_contract();
     let mut dispatch_models = KmsDispatchModels::default();
     let mut overlay_rejections = super::test_cache::OverlayRejectionCache::default();
     let mut overlay_test_cache = super::test_cache::OptionalOverlayTestCache::default();
     let overlay_test_cache_enabled = std::env::var_os("TYPHON_KMS_OVERLAY_TEST_CACHE")
         .is_none_or(|value| value == "1");
     // Keep opt-in until actual session and cursor presentation qualification.
-    let late_motion_enabled = std::env::var_os("TYPHON_KMS_CURSOR_LATE_MOTION").is_some_and(|v| v == "1");
+    let late_motion_enabled = !modern_color && std::env::var_os("TYPHON_KMS_CURSOR_LATE_MOTION").is_some_and(|v| v == "1");
     let mut late_motion_driver_rejected = false;
     let rt_worker = scheduling_qos::current_kms_rt_worker();
     'jobs: loop {
@@ -1310,6 +1315,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let pre_submit_started_at = actual_worker_wait_returned_at;
+        if modern_color { job.test_policy.primary=KmsTestOnlyPolicy::Required; }
         let (running, returned_sidecar, mut fusion_fallback) =
             collect_cursor_sidecar_before_freeze(&shared, &mut job);
         if let Some(sidecar) = returned_sidecar
@@ -1656,7 +1662,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         }
                         executing.transfer_to_inflight(&job,
                             prepared_overlays.as_ref().expect("successful submit requires valid overlay writes"),
-                            submit_returned_at);
+                            submit_returned_at, modern_color);
                     }
                     Some((submit_started_at, result, submit_returned_at))
                     }
