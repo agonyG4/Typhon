@@ -24,6 +24,7 @@ use std::{
 
 fn test_direct_key(content_epoch: u64) -> DirectScanoutCandidateKey {
     DirectScanoutCandidateKey {
+        primary_geometry: None,
         output_id: oblivion_one::core::OutputId::from_raw(1).expect("nonzero output id"),
         content: OutputContentKey::new(
             7,
@@ -455,6 +456,19 @@ fn direct_job_rejects_lease_with_wrong_framebuffer() {
         job.validate_against(&transaction),
         Err(KmsCommitPayloadError::DirectPrimaryResourceMismatch)
     );
+}
+
+#[test]
+fn direct_job_rejects_geometry_not_owned_by_lease() {
+    let key = test_direct_key(3);
+    let transaction = test_direct_transaction(62, key, 42);
+    let lease = DirectPrimaryLease::test_fixture(key, 42);
+    let mut job = test_direct_job(62, key, 42, Some(lease));
+    job.primary_geometry = Some(oblivion_one::native::kms::AtomicPlaneGeometry::fullscreen(1920, 1080).unwrap());
+    assert_eq!(job.validate_against(&transaction), Err(KmsCommitPayloadError::PrimaryGeometryMismatch));
+    job.test_policy = KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Required);
+    job.test_only_duration_ns = Some(1);
+    assert_eq!(job.tested_direct_validation_key(), None);
 }
 
 #[test]

@@ -171,6 +171,7 @@ pub(crate) struct DirectPlaneValidationKey {
     pub(crate) buffer_height: u32,
     /// Stable plane offsets, strides, count, and modifiers used by AddFB2.
     pub(crate) plane_layout_hash: u64,
+    pub(crate) primary_geometry: Option<oblivion_one::native::kms::AtomicPlaneGeometry>,
     /// The complete cursor assignment used by atomic TEST_ONLY, if present.
     pub(crate) cursor_atomic_key: Option<CursorAtomicValidationKey>,
     /// Stable input-fence, explicit-sync, and release-fence contract bits.
@@ -241,6 +242,7 @@ pub(crate) fn test_validation_key(seed: u64) -> DirectPlaneValidationKey {
         buffer_width: 1920,
         buffer_height: 1080,
         plane_layout_hash: 0x1000,
+        primary_geometry: None,
         cursor_atomic_key: None,
         synchronization_key: 0x2000,
         presentation_mode: OutputPresentationMode::Vsync,
@@ -375,6 +377,7 @@ mod tests {
             buffer_width: 1920,
             buffer_height: 1080,
             plane_layout_hash: 0x1000,
+            primary_geometry: None,
             cursor_atomic_key: None,
             synchronization_key: 0x2000,
             presentation_mode: OutputPresentationMode::Vsync,
@@ -442,6 +445,26 @@ mod tests {
         let mut layout_changed = key(1);
         layout_changed.plane_layout_hash = 8;
         assert_ne!(key(1), layout_changed);
+    }
+
+    #[test]
+    fn validation_cache_never_reuses_a_different_primary_crop() {
+        use oblivion_one::native::kms::AtomicPlaneGeometry;
+        let base = key(1);
+        let cropped = DirectPlaneValidationKey {
+            primary_geometry: Some(AtomicPlaneGeometry::cropped_source_to_output(
+                1920,1080,160,90,1600,900,1920,1080).unwrap()),
+            ..base
+        };
+        let shifted = DirectPlaneValidationKey {
+            primary_geometry: Some(AtomicPlaneGeometry { src_x: 161 << 16, ..cropped.primary_geometry.unwrap() }),
+            ..cropped
+        };
+        let mut cache = DirectPlaneValidationCache::default();
+        cache.record_success(cropped);
+        assert!(cache.lookup(cropped));
+        assert!(!cache.lookup(base));
+        assert!(!cache.lookup(shifted));
     }
 
     #[test]

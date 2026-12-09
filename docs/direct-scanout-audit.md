@@ -355,3 +355,30 @@ deduplication, spare-slot protection, cold eviction and exact reuse.
 Initial binary test compilation used a library test-only constructor;
 corrected to open render nodes through the public DRM-device constructor.
 No unsignaled hardware pageflip, install or session restart.
+
+## P12.1 — exact primary geometry offload (experimental)
+
+TYPHON_DIRECT_GEOMETRY=1 enables full-output primary-plane scaling and
+integer-pixel cropping for independently eligible opaque DMA-BUF scenes
+with identity buffer transform and scale. The effective viewport must
+map exactly to the output. Invalid bounds, fractional crops, transformed
+buffers and incompatible viewport destinations fall back to composition.
+The existing allocation-feedback and scene-coverage gates remain intact.
+Virtual resolution disables this experiment; default remains off.
+
+The candidate key, validation key, direct lease and KMS job carry exact
+source/destination geometry. A crop change is new visual content even
+with an unchanged allocation/content epoch. Required TEST_ONLY and real
+submission share the same combined primary/cursor/overlay request
+construction. The job rejects inconsistent geometry or geometry on a
+plane-only/async commit. Each composited primary freezes the current
+identity geometry rather than reusing a worker-startup mode snapshot;
+this restores source offsets, size and destination after leaving an
+offloaded assignment, including across runtime modesets.
+
+In the opt-in mode async direct flips are disabled and full geometry
+properties are written on synchronous primary updates. This is a
+conservative initial contract, not a measured hot-path optimization.
+Confirmed geometry delta elision, rotation/reflection, fractional
+sampling and buffer-scale support are subsequent work. No real
+hardware scanout qualification or deployment was performed.

@@ -379,6 +379,27 @@ impl AtomicCommitSubmitter {
         overlay: &[super::AtomicOverlayUpdate],
         confirmed: Option<(OutputPresentationMode, DrmContentType)>,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
+        self.submit_primary_geometry_bundle(framebuffer, token, cursor, touch_cursor,
+            in_fence, request_out_fence, test_only, presentation_mode, content_type,
+            overlay, confirmed, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_primary_geometry_bundle(
+        &self,
+        framebuffer: FramebufferId,
+        token: PageFlipToken,
+        cursor: Option<&AtomicCursorVisualState>,
+        touch_cursor: bool,
+        in_fence: Option<BorrowedFd<'_>>,
+        request_out_fence: bool,
+        test_only: bool,
+        presentation_mode: OutputPresentationMode,
+        content_type: DrmContentType,
+        overlay: &[super::AtomicOverlayUpdate],
+        confirmed: Option<(OutputPresentationMode, DrmContentType)>,
+        geometry: Option<super::AtomicPlaneGeometry>,
+    ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
         // This pointer is request-local and remains valid until the ioctl
         // returns. It never crosses the worker boundary in a payload.
         let mut out_fence_storage = -1i32;
@@ -403,6 +424,13 @@ impl AtomicCommitSubmitter {
             }
             request
         };
+        if let Some(geometry) = geometry {
+            if presentation_mode.is_async() {
+                return Err(AtomicKmsError::new(AtomicKmsErrorKind::Unsupported,
+                    "async primary update cannot change geometry"));
+            }
+            request.set_primary_geometry(&self.pipeline, geometry)?;
+        }
         let omitted_properties = request.set_presentation_state_delta(
             &self.pipeline, presentation_mode, content_type,
             if test_only { None } else { confirmed },

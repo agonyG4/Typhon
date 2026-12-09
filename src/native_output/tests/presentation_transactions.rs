@@ -136,6 +136,7 @@ fn candidate_key_ignores_protocol_only_work_but_tracks_visual_epochs() {
         0,
     );
     let base = DirectScanoutCandidateKey {
+        primary_geometry: None,
         output_id: oblivion_one::core::OutputId::from_raw(1).expect("nonzero output id"),
         content,
         output_generation: 1,
@@ -2220,6 +2221,7 @@ fn test_direct_key() -> DirectScanoutCandidateKey {
         0,
     );
     DirectScanoutCandidateKey {
+        primary_geometry: None,
         output_id: oblivion_one::core::OutputId::from_raw(1).expect("nonzero output id"),
         content,
         output_generation: 1,

@@ -306,6 +306,7 @@ pub(super) fn queue_plane_delta(
     };
     let job = KmsCommitJob {
         primary_coverage: Default::default(),
+        primary_geometry: None,
         bundle_id:
             crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(token),
         owners,

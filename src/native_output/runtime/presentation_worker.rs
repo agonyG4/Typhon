@@ -1827,6 +1827,7 @@ pub(super) fn finish_direct_worker_queued(
     owners.set_cursor_trace_reveal(trace_snapshot);
     let mut job = KmsCommitJob {
         primary_coverage: Default::default(),
+        primary_geometry: direct_lease.validation_key().primary_geometry,
         bundle_id:
             crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(
                 commit_token,

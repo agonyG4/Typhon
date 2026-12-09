@@ -42,6 +42,8 @@ pub(crate) struct KmsCommitJob {
     pub(crate) validation_base: KmsValidationBase,
     pub(crate) queued_at: MonotonicTimestampNs,
     pub(crate) primary: KmsPrimaryUpdate,
+    /// Explicit source/destination assignment, frozen for this output epoch.
+    pub(crate) primary_geometry: Option<oblivion_one::native::kms::AtomicPlaneGeometry>,
     pub(crate) cursor: KmsCursorUpdate,
     pub(crate) cursor_delivery: PresentedCursorDelivery,
     pub(crate) primary_cursor_presentation: KmsPrimaryCursorPresentation,
@@ -83,6 +85,7 @@ impl KmsCommitJob {
         let lease = self.direct_primary_lease.as_ref()?;
         let key = lease.validation_key();
         if key.synchronization_key & 1 != 0
+            || key.primary_geometry != self.primary_geometry
             || key.output_id != self.output_id
             || key.output_generation != self.output_epoch.get()
             || key.crtc_id != self.crtc_id
@@ -554,6 +557,7 @@ pub(crate) enum KmsCommitPayloadError {
     CursorAssignmentMismatch,
     MissingExplicitInputFence,
     DirectAcquireFenceMismatch,
+    PrimaryGeometryMismatch,
     PlaneDeltaChangesPrimary,
     PlaneDeltaMissingCursorUpdate,
     UnexpectedCompatibilityImmediate,
@@ -729,6 +733,14 @@ impl KmsCommitJob {
 
     pub(crate) fn validate_executable_contract(&self) -> Result<(), KmsCommitPayloadError> {
         self.validate_pacing_ownership()?;
+        if self.primary_geometry.is_some()
+            && (matches!(self.primary, KmsPrimaryUpdate::Unchanged) || self.presentation_mode().is_async())
+            || self.direct_primary_lease.as_ref().is_some_and(|lease|
+                lease.validation_key().primary_geometry != self.primary_geometry
+                    || lease.key().primary_geometry != self.primary_geometry)
+        {
+            return Err(KmsCommitPayloadError::PrimaryGeometryMismatch);
+        }
         if !self.primary_coverage.is_complete()
             && (!matches!(self.kind, AtomicCommitKind::CompositedPrimary { .. })
                 || !matches!(self.primary, KmsPrimaryUpdate::Framebuffer { .. })

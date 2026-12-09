@@ -631,6 +631,7 @@ pub(in crate::compositor::tests) struct DirectScanoutCandidateSnapshot {
     pub(in crate::compositor::tests) output_size: BufferSize,
     pub(in crate::compositor::tests) format: DrmFormat,
     pub(in crate::compositor::tests) viewport_identity_metadata_present: bool,
+    pub(in crate::compositor::tests) primary_geometry: Option<crate::native::kms::AtomicPlaneGeometry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1844,6 +1845,7 @@ pub(in crate::compositor::tests) fn spawn_controllable_test_server(
                                 buffer_size: candidate.buffer_size,
                                 output_size: candidate.output_size,
                                 format: candidate.buffer.format(),
+                                primary_geometry: candidate.primary_geometry,
                                 viewport_identity_metadata_present: candidate
                                     .viewport_identity_metadata_present,
                             }

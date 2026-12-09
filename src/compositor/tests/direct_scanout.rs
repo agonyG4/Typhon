@@ -566,6 +566,31 @@ fn fullscreen_cropped_viewport_is_rejected_before_direct_scanout_import() {
 }
 
 #[test]
+fn fullscreen_integer_crop_uses_exact_geometry_when_offload_enabled() {
+    let socket_name = unique_socket_name();
+    let server = OwnCompositorServer::bind(&socket_name).unwrap();
+    let socket_path = runtime_socket_path(&socket_name);
+    let (commands, server_thread) = spawn_controllable_test_server(server);
+    let _state = create_fullscreen_viewport_xrgb_dmabuf(
+        &socket_path, &commands, Some((40.0, 25.0, 1200.0, 750.0)), Some((1280, 800)),
+    ).unwrap();
+    settle_fullscreen_presentation(&commands);
+    let decision = capture_direct_scanout_candidate(&commands);
+    let _server = stop_controllable_test_server(commands, server_thread);
+    if crate::compositor::direct_geometry_enabled() {
+        let geometry = decision.unwrap().primary_geometry.unwrap();
+        assert_eq!(geometry.src_x, 40 << 16);
+        assert_eq!(geometry.src_y, 25 << 16);
+        assert_eq!(geometry.src_w, 1200 << 16);
+        assert_eq!(geometry.src_h, 750 << 16);
+        assert_eq!(geometry.crtc_w, 1280);
+        assert_eq!(geometry.crtc_h, 800);
+    } else {
+        assert_eq!(decision.unwrap_err(), DirectScanoutSceneRejection::ViewportSourceNonIdentity);
+    }
+}
+
+#[test]
 fn fullscreen_scaled_viewport_is_rejected_before_direct_scanout_import() {
     let socket_name = unique_socket_name();
     let server = OwnCompositorServer::bind(&socket_name).unwrap();

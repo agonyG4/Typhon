@@ -1334,6 +1334,7 @@ mod ownership_tests {
         };
         KmsCommitJob {
             primary_coverage: Default::default(),
+            primary_geometry: None,
             bundle_id: crate::native_output::presentation::plane::KmsCommitBundleId::new(
                 NonZeroU64::new(token).unwrap(),
             ),

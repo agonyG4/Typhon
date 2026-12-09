@@ -192,6 +192,7 @@ pub(super) fn test_job(token: u64) -> KmsCommitJob {
     );
     KmsCommitJob {
         primary_coverage: Default::default(),
+        primary_geometry: None,
         bundle_id:
             crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(
                 oblivion_one::native::kms::PageFlipToken::new(token).unwrap(),

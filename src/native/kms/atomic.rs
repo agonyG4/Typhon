@@ -203,7 +203,7 @@ pub fn select_overlay_planes(
     overlays
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AtomicPlaneGeometry {
     pub src_x: u64,
     pub src_y: u64,
@@ -338,6 +338,25 @@ impl AtomicPlaneGeometry {
         let mut geometry = Self::window_at(x, y, width, height)?;
         geometry.src_x = source_extent_16_16(src_x, "x")?;
         geometry.src_y = source_extent_16_16(src_y, "y")?;
+        Ok(geometry)
+    }
+
+    /// Integer pixel crop mapped onto the complete output. Validate source
+    /// bounds before encoding the DRM unsigned 16.16 coordinates.
+    pub fn cropped_source_to_output(
+        buffer_width: u32, buffer_height: u32,
+        x: u32, y: u32, width: u32, height: u32,
+        output_width: u32, output_height: u32,
+    ) -> Result<Self, AtomicKmsError> {
+        if x.checked_add(width).is_none_or(|end| end > buffer_width)
+            || y.checked_add(height).is_none_or(|end| end > buffer_height)
+        {
+            return Err(AtomicKmsError::new(AtomicKmsErrorKind::InvalidGeometry,
+                "atomic crop exceeds buffer bounds"));
+        }
+        let mut geometry = Self::full_source_to_output(width, height, output_width, output_height)?;
+        geometry.src_x = source_extent_16_16(x, "x")?;
+        geometry.src_y = source_extent_16_16(y, "y")?;
         Ok(geometry)
     }
 
@@ -956,28 +975,38 @@ impl AtomicRequest {
     ) -> Result<Self, AtomicKmsError> {
         let mut request =
             Self::primary_flip(pipeline.plane, pipeline.plane_props.fb_id, framebuffer)?;
-        request.set_plane(
+        request.set_primary_geometry(pipeline, geometry)?;
+        Ok(request)
+    }
+
+    pub(super) fn set_primary_geometry(
+        &mut self,
+        pipeline: &AtomicPipelineProperties,
+        geometry: AtomicPlaneGeometry,
+    ) -> Result<(), AtomicKmsError> {
+        self.set_plane(
             pipeline.plane,
             pipeline.plane_props.crtc_id,
             u64::from(pipeline.crtc.get()),
         )?;
-        request.set_plane(pipeline.plane, pipeline.plane_props.src_x, geometry.src_x)?;
-        request.set_plane(pipeline.plane, pipeline.plane_props.src_y, geometry.src_y)?;
-        request.set_plane(pipeline.plane, pipeline.plane_props.src_w, geometry.src_w)?;
-        request.set_plane(pipeline.plane, pipeline.plane_props.src_h, geometry.src_h)?;
-        request.set_plane(pipeline.plane, pipeline.plane_props.crtc_x, geometry.crtc_x)?;
-        request.set_plane(pipeline.plane, pipeline.plane_props.crtc_y, geometry.crtc_y)?;
-        request.set_plane(pipeline.plane, pipeline.plane_props.crtc_w, geometry.crtc_w)?;
-        request.set_plane(pipeline.plane, pipeline.plane_props.crtc_h, geometry.crtc_h)?;
-        request.clear_plane_damage_clips(pipeline.plane, &pipeline.plane_props)?;
+        self.set_plane(pipeline.plane, pipeline.plane_props.src_x, geometry.src_x)?;
+        self.set_plane(pipeline.plane, pipeline.plane_props.src_y, geometry.src_y)?;
+        self.set_plane(pipeline.plane, pipeline.plane_props.src_w, geometry.src_w)?;
+        self.set_plane(pipeline.plane, pipeline.plane_props.src_h, geometry.src_h)?;
+        self.set_plane(pipeline.plane, pipeline.plane_props.crtc_x, geometry.crtc_x)?;
+        self.set_plane(pipeline.plane, pipeline.plane_props.crtc_y, geometry.crtc_y)?;
+        self.set_plane(pipeline.plane, pipeline.plane_props.crtc_w, geometry.crtc_w)?;
+        self.set_plane(pipeline.plane, pipeline.plane_props.crtc_h, geometry.crtc_h)?;
+        self.clear_plane_damage_clips(pipeline.plane, &pipeline.plane_props)?;
         if let Some(rotation) = pipeline.plane_props.rotation {
-            request.set_plane(
+            self.set_plane(
                 pipeline.plane,
                 rotation,
                 u64::from(drm_sys::DRM_MODE_ROTATE_0),
             )?;
         }
-        Ok(request)
+        Ok(())
+
     }
 
     pub fn primary_flip_with_cursor(

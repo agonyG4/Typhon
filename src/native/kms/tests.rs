@@ -451,6 +451,32 @@ fn full_source_to_output_geometry_scales_full_buffer_to_full_output() {
 }
 
 #[test]
+fn cropped_primary_geometry_encodes_bounds_and_restores_identity() {
+    let pipeline = explicit_fence_pipeline();
+    let framebuffer = FramebufferId::new(81).unwrap();
+    let cropped = AtomicPlaneGeometry::cropped_source_to_output(
+        1920, 1080, 160, 90, 1600, 900, 1920, 1080,
+    ).unwrap();
+    assert_eq!(cropped.src_x, 160 << 16);
+    assert_eq!(cropped.src_y, 90 << 16);
+    assert_eq!(cropped.src_w, 1600 << 16);
+    assert_eq!(cropped.crtc_w, 1920);
+    for geometry in [cropped, AtomicPlaneGeometry::fullscreen(1920, 1080).unwrap()] {
+        let request = AtomicRequest::primary_flip_with_geometry(&pipeline, framebuffer, geometry).unwrap();
+        let serialized = request.serialize();
+        let assignments: std::collections::HashMap<_, _> =
+            serialized.properties.into_iter().zip(serialized.values).collect();
+        assert_eq!(assignments[&pipeline.plane_props.src_x.0.get()], geometry.src_x);
+        assert_eq!(assignments[&pipeline.plane_props.src_y.0.get()], geometry.src_y);
+        assert_eq!(assignments[&pipeline.plane_props.src_w.0.get()], geometry.src_w);
+        assert_eq!(assignments[&pipeline.plane_props.src_h.0.get()], geometry.src_h);
+    }
+    assert!(AtomicPlaneGeometry::cropped_source_to_output(1920,1080,321,0,1600,900,1920,1080).is_err());
+    assert!(AtomicPlaneGeometry::cropped_source_to_output(u32::MAX,1080,u32::MAX,0,1,1,1920,1080).is_err());
+    assert!(AtomicPlaneGeometry::cropped_source_to_output(1920,1080,0,0,0,900,1920,1080).is_err());
+}
+
+#[test]
 fn full_source_to_output_geometry_rejects_zero_dimensions_and_source_overflow() {
     for dimensions in [
         (0, 900, 1920, 1080),

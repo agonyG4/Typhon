@@ -92,6 +92,7 @@ pub struct DirectScanoutSceneCandidate {
     pub buffer_size: BufferSize,
     pub output_size: BufferSize,
     pub viewport_identity_metadata_present: bool,
+    pub primary_geometry: Option<crate::native::kms::AtomicPlaneGeometry>,
     pub presentation: crate::compositor::SurfacePresentationMetadata,
 }
 
@@ -334,6 +335,43 @@ pub(crate) fn classify_direct_scanout_effect_with_scene_orders(
     }
 }
 
+/// Opt-in until physical qualification covers scale/crop transitions.
+pub fn direct_geometry_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_DIRECT_GEOMETRY").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+        && std::env::var_os("TYPHON_VIRTUAL_RESOLUTION").is_none())
+}
+
+pub(crate) fn direct_offload_geometry(
+    buffer: BufferSize, output: BufferSize, scale: u32,
+    transform: wl_output::Transform,
+    source: Option<ViewportSourceRect>, destination: Option<BufferSize>,
+) -> Result<crate::native::kms::AtomicPlaneGeometry, DirectScanoutSceneRejection> {
+    use crate::native::kms::AtomicPlaneGeometry;
+    if scale != 1 { return Err(DirectScanoutSceneRejection::BufferScaleUnsupported); }
+    if transform != wl_output::Transform::Normal {
+        return Err(DirectScanoutSceneRejection::BufferTransformUnsupported);
+    }
+    let source = source.unwrap_or(ViewportSourceRect {
+        x: 0.0, y: 0.0, width: f64::from(buffer.width), height: f64::from(buffer.height),
+    });
+    // Avoid rounding or changing the renderer's sampling contract.
+    let integer = |value: f64| {
+        (value.is_finite() && value >= 0.0 && value <= f64::from(u32::MAX)
+            && value.fract() == 0.0).then_some(value as u32)
+    };
+    let (Some(x), Some(y), Some(w), Some(h)) =
+        (integer(source.x), integer(source.y), integer(source.width), integer(source.height))
+    else { return Err(DirectScanoutSceneRejection::ViewportSourceNonIdentity); };
+    if destination.unwrap_or(BufferSize { width: w, height: h }) != output {
+        return Err(DirectScanoutSceneRejection::ViewportDestinationNonIdentity);
+    }
+    AtomicPlaneGeometry::cropped_source_to_output(buffer.width, buffer.height,
+        x, y, w, h, output.width, output.height)
+        .map_err(|_| DirectScanoutSceneRejection::ViewportSourceNonIdentity)
+}
+
 pub(crate) fn direct_scanout_viewport_compatibility(
     buffer_size: BufferSize,
     output_size: BufferSize,
@@ -429,6 +467,23 @@ pub(crate) const fn direct_scanout_scene_rejection_for_effects(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_offload_geometry_accepts_exact_fullscreen_scaling_and_integer_crop() {
+        let buffer = BufferSize::new(1920, 1080).unwrap();
+        let output = BufferSize::new(1280, 720).unwrap();
+        let normal = wl_output::Transform::Normal;
+        let geometry = direct_offload_geometry(buffer, output, 1, normal, None, Some(output)).unwrap();
+        assert_eq!(geometry.src_w, 1920 << 16);
+        assert_eq!(geometry.crtc_w, 1280);
+        let crop = ViewportSourceRect { x: 320.0, y: 180.0, width: 1280.0, height: 720.0 };
+        assert_eq!(direct_offload_geometry(buffer, output, 1, normal, Some(crop), None).unwrap().src_x, 320 << 16);
+        assert!(direct_offload_geometry(buffer, output, 1, normal, None, None).is_err());
+        assert!(direct_offload_geometry(buffer, output, 1, normal, Some(ViewportSourceRect { x: 320.5, ..crop }), Some(output)).is_err());
+        assert!(direct_offload_geometry(buffer, output, 1, normal, Some(ViewportSourceRect { x: 700.0, ..crop }), Some(output)).is_err());
+        assert!(direct_offload_geometry(buffer, output, 2, normal, None, Some(output)).is_err());
+        assert!(direct_offload_geometry(buffer, output, 1, wl_output::Transform::_90, None, Some(output)).is_err());
+    }
     use crate::compositor::{EffectAnchorScope, EffectSceneOrder, VisualGroupId};
     use crate::effects::{
         EffectFrameDemand, EffectInstanceId, EffectParameterBlock, EffectProgramId, EffectRect,

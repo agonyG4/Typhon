@@ -273,6 +273,7 @@ impl FatalWorkerJobHandler for RecordingFatalJobHandler {
 
 fn test_direct_key() -> DirectScanoutCandidateKey {
     DirectScanoutCandidateKey {
+        primary_geometry: None,
         output_id: oblivion_one::core::OutputId::from_raw(1).expect("nonzero output id"),
         content: OutputContentKey::new(
             7,
@@ -317,6 +318,7 @@ fn test_uncertain_direct_job(lease: DirectPrimaryLease) -> KmsCommitJob {
         OutputTransactionId::new(std::num::NonZeroU64::new(70).expect("test transaction ID"));
     KmsCommitJob {
         primary_coverage: Default::default(),
+        primary_geometry: None,
         bundle_id:
             crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(token),
         owners: KmsBundleOwners::legacy_unchecked(),

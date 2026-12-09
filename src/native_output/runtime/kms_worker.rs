@@ -260,6 +260,11 @@ pub(super) fn queue_explicit_composited_frame(
     validation_base: KmsValidationBase,
     _rendered_scene: Option<&NativeSceneSnapshot>,
 ) -> NativeResult<WorkerQueueOutcome> {
+    let primary_geometry = if oblivion_one::compositor::direct_geometry_enabled() {
+        let (width, height) = explicit.dimensions();
+        Some(oblivion_one::native::kms::AtomicPlaneGeometry::fullscreen(width, height)
+            .map_err(io::Error::other)?)
+    } else { None };
     let slot = explicit
         .swapchain()?
         .ready_slot()
@@ -403,6 +408,7 @@ pub(super) fn queue_explicit_composited_frame(
     };
     let job = KmsCommitJob {
         primary_coverage,
+        primary_geometry,
         bundle_id:
             crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(token),
         owners,
@@ -536,6 +542,11 @@ pub(super) fn queue_atomic_compatibility_frame(
     >,
     vrr_policy: VrrPolicy,
 ) -> NativeResult<WorkerQueueOutcome> {
+    let primary_geometry = if oblivion_one::compositor::direct_geometry_enabled() {
+        let (width, height) = scanout.dimensions();
+        Some(oblivion_one::native::kms::AtomicPlaneGeometry::fullscreen(width, height)
+            .map_err(io::Error::other)?)
+    } else { None };
     if scanout.compatibility_framebuffer_id().is_none() {
         return Ok(WorkerQueueOutcome::Unavailable(
             KmsWorkerAdmissionError::QueueFull,
@@ -653,6 +664,7 @@ pub(super) fn queue_atomic_compatibility_frame(
     owners.set_cursor_trace_reveal(cursor_reveal_trace);
     let job = KmsCommitJob {
         primary_coverage: Default::default(),
+        primary_geometry,
         bundle_id:
             crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(token),
         owners,
@@ -1120,6 +1132,7 @@ impl NativeRuntime {
         };
         let job = KmsCommitJob {
             primary_coverage: Default::default(),
+            primary_geometry: None,
             bundle_id: crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(token),
             owners,output_id,transaction_id,token,output_epoch:self.head.output_epoch,crtc_id,kind,
             reservation:FramePresentationReservation::Fixed(target),presentation_timing:KmsPresentationTiming::Fixed(window),
@@ -1269,6 +1282,7 @@ impl NativeRuntime {
             .map_err(|_| io::Error::other("invalid overlay retirement plane set"))?;
         let job = KmsCommitJob {
             primary_coverage: Default::default(),
+            primary_geometry: None,
             bundle_id: crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(token),
             owners, output_id, transaction_id, token, output_epoch: self.head.output_epoch, crtc_id, kind,
             reservation: FramePresentationReservation::Fixed(target),

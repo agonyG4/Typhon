@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering;
 
 fn test_key() -> DirectScanoutCandidateKey {
     DirectScanoutCandidateKey {
+        primary_geometry: None,
         output_id: oblivion_one::core::OutputId::from_raw(1).expect("nonzero output id"),
         content: OutputContentKey::new(
             7,
@@ -39,6 +40,17 @@ fn direct_content_classifier_prefers_confirmed_presented_content() {
         classify_direct_content(candidate, Some(candidate), Some(candidate)),
         DirectContentDisposition::MatchesPresented
     );
+}
+
+#[test]
+fn direct_content_classifier_treats_same_buffer_different_crop_as_new_content() {
+    let presented = test_key();
+    let candidate = DirectScanoutCandidateKey {
+        primary_geometry: Some(oblivion_one::native::kms::AtomicPlaneGeometry::cropped_source_to_output(
+            1920,1080,160,90,1600,900,1920,1080).unwrap()),
+        ..presented
+    };
+    assert_eq!(classify_direct_content(candidate, Some(presented), None), DirectContentDisposition::NewContent);
 }
 
 #[test]
@@ -817,6 +829,7 @@ fn worker_queue_owns_direct_resource_before_submit() {
     let (lease, cleanup_count) = DirectPrimaryLease::test_fixture_with_probe(key, 42);
     let job = KmsCommitJob {
         primary_coverage: Default::default(),
+        primary_geometry: None,
         bundle_id:
             crate::native_output::presentation::plane::KmsCommitBundleId::from_pageflip_token(
                 PageFlipToken::new(80).unwrap(),

@@ -573,35 +573,46 @@ impl CompositorState {
         if buffer.is_none() {
             blockers.push(DirectScanoutSceneRejection::OwnerRootBufferMissing);
         }
+        let mut primary_geometry = None;
         if let Some(buffer) = buffer {
             if !source.alpha_is_identity() || !buffer.format().is_opaque_rgb8888() {
                 blockers.push(DirectScanoutSceneRejection::FormatNotProvenOpaque);
             }
-            if buffer.size() != output_size {
-                blockers.push(DirectScanoutSceneRejection::BufferSizeMismatch);
-            }
-            let viewport_compatibility =
-                if buffer.size() == output_size || !include_scaled_probe_candidate {
-                    direct_scanout_viewport_compatibility(
-                        buffer.size(),
-                        output_size,
-                        source.buffer_scale,
-                        source.buffer_transform,
-                        source.viewport_source,
-                        source.viewport_destination,
-                    )
-                } else {
-                    direct_scanout_probe_viewport_compatibility(
-                        buffer.size(),
-                        output_size,
-                        source.buffer_scale,
-                        source.buffer_transform,
-                        source.viewport_source,
-                        source.viewport_destination,
-                    )
-                };
-            if let Err(rejection) = viewport_compatibility {
-                blockers.push(rejection);
+            if crate::compositor::direct_geometry_enabled() {
+                match crate::compositor::direct_scanout::direct_offload_geometry(
+                    buffer.size(), output_size, source.buffer_scale,
+                    source.buffer_transform, source.viewport_source, source.viewport_destination,
+                ) {
+                    Ok(geometry) => primary_geometry = Some(geometry),
+                    Err(rejection) => blockers.push(rejection),
+                }
+            } else {
+                if buffer.size() != output_size {
+                    blockers.push(DirectScanoutSceneRejection::BufferSizeMismatch);
+                }
+                let viewport_compatibility =
+                    if buffer.size() == output_size || !include_scaled_probe_candidate {
+                        direct_scanout_viewport_compatibility(
+                            buffer.size(),
+                            output_size,
+                            source.buffer_scale,
+                            source.buffer_transform,
+                            source.viewport_source,
+                            source.viewport_destination,
+                        )
+                    } else {
+                        direct_scanout_probe_viewport_compatibility(
+                            buffer.size(),
+                            output_size,
+                            source.buffer_scale,
+                            source.buffer_transform,
+                            source.viewport_source,
+                            source.viewport_destination,
+                        )
+                    };
+                if let Err(rejection) = viewport_compatibility {
+                    blockers.push(rejection);
+                }
             }
         }
         let visual_group_orders = (self.effect_scene_summary().visible_instance_count != 0
@@ -719,6 +730,7 @@ impl CompositorState {
                     buffer: buffer.clone(),
                     buffer_size: buffer.size(),
                     output_size,
+                    primary_geometry,
                     viewport_identity_metadata_present: source.viewport_source.is_some()
                         || source.viewport_destination.is_some(),
                     presentation: self

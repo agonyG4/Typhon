@@ -1427,7 +1427,7 @@ impl AtomicEglGbmScanout {
             candidate.presentation,
             AsyncEligibility {
                 solitary_fullscreen,
-                async_hint: candidate.presentation.hint.is_async(),
+                async_hint: candidate.presentation.hint.is_async() && !oblivion_one::compositor::direct_geometry_enabled(),
                 backend_capable: kms
                     .atomic()
                     .is_some_and(|atomic| atomic.discovery().optional.async_page_flip),
@@ -1473,6 +1473,9 @@ impl AtomicEglGbmScanout {
             },
         );
         let mut presentation_mode = effective_presentation.mode;
+        if oblivion_one::compositor::direct_geometry_enabled() && presentation_mode.is_async() {
+            presentation_mode = OutputPresentationMode::Vsync;
+        }
         let content_type =
             kms.resolved_content_type(effective_presentation.content_type.drm_value());
         self.direct.counters.candidates_accepted += 1;
@@ -1592,6 +1595,7 @@ impl AtomicEglGbmScanout {
             buffer_width: candidate.buffer.size().width,
             buffer_height: candidate.buffer.size().height,
             plane_layout_hash: plane_layout_hash(&candidate.buffer),
+            primary_geometry: candidate.primary_geometry,
             cursor_atomic_key: direct_cursor_atomic_validation_key(
                 cursor,
                 true,
@@ -1619,6 +1623,7 @@ impl AtomicEglGbmScanout {
             content_type,
         };
         if candidate.viewport_identity_metadata_present
+            && candidate.primary_geometry.is_none()
             && !self.direct.identity_viewport_metadata_logged
         {
             direct_scanout_debug(format_args!(
@@ -2437,6 +2442,7 @@ mod tests {
 
     fn candidate_key() -> DirectScanoutCandidateKey {
         DirectScanoutCandidateKey {
+            primary_geometry: None,
             output_id: OutputId::from_raw(1).expect("nonzero output id"),
             content: OutputContentKey::new(
                 7,

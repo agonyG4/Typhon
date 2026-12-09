@@ -51,6 +51,15 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             KmsCursorUpdate::Set(state) => Some(state),
             KmsCursorUpdate::Disable | KmsCursorUpdate::Unchanged => None,
         };
+        if let Some(geometry) = job.primary_geometry
+            && let KmsPrimaryUpdate::Framebuffer { framebuffer, in_fence, .. } = &job.primary
+        {
+            return self.submitter.submit_primary_geometry_bundle(
+                *framebuffer, job.token, cursor, touch_cursor,
+                in_fence.as_ref().map(|fence| fence.as_fd()), false, true,
+                presentation_mode, content_type, overlay, None, Some(geometry),
+            ).map(|_| ()).map_err(|error| KmsWorkerSubmitFailure { error });
+        }
         let test = match &job.primary {
             KmsPrimaryUpdate::Framebuffer { framebuffer, in_fence: Some(fence), .. }
                 if matches!(job.kind, crate::native_output::runtime::AtomicCommitKind::DirectPrimary { .. }) =>
@@ -230,18 +239,21 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                 framebuffer,
                 request_out_fence,
                 ..
-            } => self.submitter.submit_primary_with_confirmed_presentation(
+            } => {
+                self.submitter.submit_primary_geometry_bundle(
                 *framebuffer,
                 job.token,
                 cursor,
                 touch_cursor,
                 input_fence,
                 *request_out_fence,
+                false,
                 presentation_mode,
                 content_type,
                 overlay,
                 confirmed,
-            ),
+                job.primary_geometry,
+            ) },
             KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => {
                 self.submitter.submit_overlay_only(overlay, job.token, false)
             },

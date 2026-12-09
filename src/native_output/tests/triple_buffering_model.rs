@@ -479,6 +479,7 @@ fn pipeline_owner_cardinality_rejects_duplicate_positions() {
 
 fn test_direct_key() -> DirectScanoutCandidateKey {
     DirectScanoutCandidateKey {
+        primary_geometry: None,
         output_id: oblivion_one::core::OutputId::from_raw(1).expect("nonzero output id"),
         content: OutputContentKey::new(
             7,

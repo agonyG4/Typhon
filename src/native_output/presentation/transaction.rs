@@ -1589,6 +1589,7 @@ impl OutputContentKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DirectScanoutCandidateKey {
+    pub(crate) primary_geometry: Option<AtomicPlaneGeometry>,
     pub(crate) output_id: OutputId,
     pub(crate) content: OutputContentKey,
     pub(crate) output_generation: u64,
@@ -1607,6 +1608,7 @@ impl DirectScanoutCandidateKey {
         let buffer_id = NonZeroU64::new(candidate.buffer_identity.id().get())?;
         let modifier = candidate.buffer.planes().first()?.descriptor().modifier.0;
         Some(Self {
+            primary_geometry: candidate.primary_geometry,
             output_id,
             content: OutputContentKey::new(
                 candidate.surface_id,
@@ -2092,6 +2094,7 @@ mod tests {
     fn direct_scanout_transaction_keeps_its_fixed_phase_one_reservation() {
         let output_id = OutputId::from_raw(1).expect("test output ID");
         let key = DirectScanoutCandidateKey {
+            primary_geometry: None,
             output_id,
             content: OutputContentKey::new(
                 7,

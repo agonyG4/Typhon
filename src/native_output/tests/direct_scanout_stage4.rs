@@ -53,6 +53,7 @@ fn test_direct_key(content_epoch: u64) -> DirectScanoutCandidateKey {
         0,
     );
     DirectScanoutCandidateKey {
+        primary_geometry: None,
         output_id: oblivion_one::core::OutputId::from_raw(1).expect("nonzero output id"),
         content,
         output_generation: 1,
@@ -470,6 +471,7 @@ fn new_content_epoch_can_reuse_validation_key_but_still_submits() {
         buffer_width: 1920,
         buffer_height: 1080,
         plane_layout_hash: 9,
+        primary_geometry: None,
         cursor_atomic_key: None,
         synchronization_key: 10,
         presentation_mode: OutputPresentationMode::Vsync,
