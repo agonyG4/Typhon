@@ -61,6 +61,7 @@ pub enum DrmObjectKind {
     PrimaryPlane,
     CursorPlane,
     OverlayPlane,
+    ColorOp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

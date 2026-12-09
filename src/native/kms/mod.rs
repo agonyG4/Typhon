@@ -2,6 +2,7 @@ mod atomic;
 mod backend;
 pub mod color;
 pub mod color_pipeline;
+pub mod color_program;
 mod ioctl;
 mod legacy;
 mod properties;

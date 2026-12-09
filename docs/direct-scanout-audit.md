@@ -675,3 +675,40 @@ serial rerun passed. No installation or session restart.
 
 References: https://docs.kernel.org/gpu/rfc/color_pipeline.html
 https://docs.kernel.org/gpu/drm-uapi.html
+
+### P15.3 — typed color program compilation and blob ownership
+
+Compile explicitly ordered curve, matrix, multiplier, 1D and 3D LUT
+requirements through the P15.2 planner. Emit the selector and all active
+and bypass writes, rejecting unmatchable chains. Matrices and multiplier
+use checked sign-magnitude S31.32 conversion, with nearest quantization,
+canonical zero, and rejection of nonfinite/out-of-range coefficients.
+LUT entries are already sampled by the caller: native-endian 32-bit RGB
+plus a zero reserved word; 3D dimensions must match size cubed and the
+advertised interpolation. No implicit color transfer or gamut decisions,
+no resampling. Total payload size is bounded to 16 MiB per program.
+
+Materialization creates kernel property blobs with a borrowed DRM FD,
+owns each created blob through the bound program and releases it on
+drop, including partial creation failures. AtomicRequest recognizes
+COLOROP objects, and stages all color assignments together to reject
+duplicate properties and object-role conflicts without partial mutation.
+The caller must keep the bound program alive through the relevant
+TEST_ONLY and real ioctl and ensure discovery/materialization/submit
+belong to the same device lifetime. No production submission path uses
+the program yet; no capability enablement on the session FD, no
+HDR activation or change to legacy CTM. The caller still needs format
+compatibility, exact color transform/domain equivalence, atomic
+qualification and revision/ownership integration. The shortest chain
+is a capability match only, not proof that an FP chain accepts an
+integer framebuffer.
+
+Validation: four color-program tests passed, including explicit NVIDIA
+primary-plane discovery and real 96-byte CTM blob create/read/destroy on
+a separately opened DRM FD. No property assignment was submitted.
+Native::kms library filter: 145 passed serially, zero failures.
+Initial parallel P15.2 suite had a pre-existing raw-FD reuse-sensitive
+assertion failure, not reproduced serially. No physical scanout or
+color measurement, installation, or session restart.
+
+Native executable cargo check passed (four existing dead-code warnings).

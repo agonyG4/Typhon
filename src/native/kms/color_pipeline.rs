@@ -5,7 +5,7 @@ use super::{AtomicKmsError, AtomicKmsErrorKind, DrmProperty, PlaneId, PropertyId
 use std::os::fd::AsFd;
 
 const MAX_PIPELINES: usize = 16;
-const MAX_OPS: usize = 32;
+pub(super) const MAX_OPS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColorOpKind {

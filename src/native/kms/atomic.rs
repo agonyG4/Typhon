@@ -435,6 +435,7 @@ enum AtomicObjectId {
     Connector(ConnectorId),
     Crtc(CrtcId),
     Plane(PlaneId, AtomicPlaneRole),
+    ColorOp(u32),
 }
 
 impl AtomicObjectId {
@@ -443,6 +444,7 @@ impl AtomicObjectId {
             Self::Connector(id) => id.get(),
             Self::Crtc(id) => id.get(),
             Self::Plane(id, _) => id.get(),
+            Self::ColorOp(id) => id,
         }
     }
 
@@ -453,6 +455,7 @@ impl AtomicObjectId {
             Self::Plane(_, AtomicPlaneRole::Primary) => DrmObjectKind::PrimaryPlane,
             Self::Plane(_, AtomicPlaneRole::Cursor) => DrmObjectKind::CursorPlane,
             Self::Plane(_, AtomicPlaneRole::Overlay) => DrmObjectKind::OverlayPlane,
+            Self::ColorOp(_) => DrmObjectKind::ColorOp,
         }
     }
 }
@@ -1185,6 +1188,35 @@ impl AtomicRequest {
             request.append_overlay_disable(overlay)?;
         }
         Ok(request)
+    }
+
+    /// Low-frequency color-state construction. Preflight in a staged
+    /// request so collisions never leave a partially appended transform.
+    pub(super) fn append_color_program(
+        &mut self,
+        plane: PlaneId,
+        role: AtomicPlaneRole,
+        writes: &[super::color_program::BoundWrite],
+    ) -> Result<(), AtomicKmsError> {
+        use super::color_program::ColorObject;
+        let mut staged = self.clone();
+        for write in writes {
+            let object = match write.object {
+                ColorObject::Plane(id) if id == plane => AtomicObjectId::Plane(id, role),
+                ColorObject::Op(id) if id != 0 => AtomicObjectId::ColorOp(id),
+                _ => return Err(AtomicKmsError::new(AtomicKmsErrorKind::InvalidPolicy,
+                    "invalid color program object")),
+            };
+            if staged.assignments.iter().any(|((existing, _), _)|
+                existing.raw() == object.raw() && *existing != object)
+            {
+                return Err(AtomicKmsError::new(AtomicKmsErrorKind::DuplicateAssignment,
+                    "color program conflicts with another object role"));
+            }
+            staged.set(object, write.property.get(), write.value)?;
+        }
+        *self = staged;
+        Ok(())
     }
 
     pub fn assignment_count(&self) -> usize {
