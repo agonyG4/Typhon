@@ -37,8 +37,16 @@ fn permanent_allocation_rejection(error: &io::Error) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorGpuBackingKind {
+    Gles,
+    #[cfg(feature = "vulkan-cursor")]
+    Vulkan,
+}
+
 #[derive(Debug)]
 pub(crate) struct CursorGpuBacking {
+    kind: CursorGpuBackingKind,
     pub(super) framebuffer: Arc<ImportedDirectFramebuffer>,
     pub(super) buffer: DmabufBufferHandle,
     // A globally allocated identity prevents collisions in the shared FB cache.
@@ -82,18 +90,62 @@ impl CursorGpuPool {
         if generation != self.generation {
             return Err(io::Error::other("stale cursor pool generation"));
         }
-        if self.rejected_extents.contains(&size) {
+        let direct = self.reserve_gbm_kind(
+            generation,
+            size,
+            device,
+            server,
+            cache,
+            CursorGpuBackingKind::Gles,
+        );
+        #[cfg(feature = "vulkan-cursor")]
+        if std::env::var_os("TYPHON_CURSOR_VULKAN_TRANSFER").is_some_and(|v| v == "1")
+            && self.rejected_extents.contains(&size)
+            && direct
+                .as_ref()
+                .err()
+                .is_some_and(permanent_allocation_rejection)
+        {
+            return self.reserve_gbm_kind(
+                generation,
+                size,
+                device,
+                server,
+                cache,
+                CursorGpuBackingKind::Vulkan,
+            );
+        }
+        direct
+    }
+
+    fn reserve_gbm_kind(
+        &mut self,
+        generation: DrmSessionGeneration,
+        size: BufferSize,
+        device: &gbm::Device<OwnedFd>,
+        server: &mut OwnCompositorServer,
+        cache: &mut DirectFramebufferCache,
+        kind: CursorGpuBackingKind,
+    ) -> io::Result<CursorGpuReservation> {
+        if kind == CursorGpuBackingKind::Gles && self.rejected_extents.contains(&size) {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
         let mut rejected = false;
-        let result = self.reserve_with(generation, size, || {
+        let result = self.reserve_with_kind(generation, size, kind, || {
+            let flags = match kind {
+                CursorGpuBackingKind::Gles => {
+                    gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::RENDERING
+                }
+                #[cfg(feature = "vulkan-cursor")]
+                CursorGpuBackingKind::Vulkan => gbm::BufferObjectFlags::SCANOUT,
+            };
             let bo = device
                 .create_buffer_object_with_modifiers2::<()>(
                     size.width,
                     size.height,
                     gbm::Format::Argb8888,
                     std::iter::once(gbm::Modifier::from(DrmModifier::LINEAR.0)),
-                    gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::RENDERING,
+                    flags,
                 )
                 .inspect_err(|error| rejected = permanent_allocation_rejection(error))?;
             let identity = server
@@ -130,12 +182,13 @@ impl CursorGpuPool {
             // The exported DMA-BUF and GEM import retain the kernel storage;
             // GBM's local handle need not cross the render-thread boundary.
             Ok(CursorGpuBacking {
+                kind,
                 framebuffer,
                 buffer,
                 _identity: identity,
             })
         });
-        if rejected {
+        if rejected && kind == CursorGpuBackingKind::Gles {
             self.remember_rejected_extent(size);
         }
         result
@@ -151,10 +204,21 @@ impl CursorGpuPool {
         self.rejected_extents.push(size);
     }
 
+    #[cfg(test)]
     fn reserve_with(
         &mut self,
         generation: DrmSessionGeneration,
         size: BufferSize,
+        allocate: impl FnOnce() -> io::Result<CursorGpuBacking>,
+    ) -> io::Result<CursorGpuReservation> {
+        self.reserve_with_kind(generation, size, CursorGpuBackingKind::Gles, allocate)
+    }
+
+    fn reserve_with_kind(
+        &mut self,
+        generation: DrmSessionGeneration,
+        size: BufferSize,
+        kind: CursorGpuBackingKind,
         allocate: impl FnOnce() -> io::Result<CursorGpuBacking>,
     ) -> io::Result<CursorGpuReservation> {
         if generation != self.generation
@@ -165,11 +229,9 @@ impl CursorGpuPool {
         {
             return Err(io::Error::other("invalid cursor pool generation or extent"));
         }
-        if let Some(slot) = self
-            .slots
-            .iter()
-            .find(|slot| Arc::strong_count(slot) == 1 && slot.buffer.size() == size)
-        {
+        if let Some(slot) = self.slots.iter().find(|slot| {
+            Arc::strong_count(slot) == 1 && slot.buffer.size() == size && slot.kind == kind
+        }) {
             return Ok(CursorGpuReservation {
                 backing: slot.clone(),
             });
@@ -184,7 +246,7 @@ impl CursorGpuPool {
         // Allocate before replacing idle storage. Allocation failure leaves
         // the existing pool intact and cannot evict a pinned image.
         let backing = Arc::new(allocate()?);
-        if backing.buffer.size() != size {
+        if backing.buffer.size() != size || backing.kind != kind {
             return Err(io::Error::other("cursor allocation size mismatch"));
         }
         if let Some(index) = replacement {
@@ -264,6 +326,54 @@ impl CursorGpuSource {
 }
 
 impl CursorGpuReservation {
+    #[cfg(feature = "vulkan-cursor")]
+    pub(crate) fn kind(&self) -> CursorGpuBackingKind {
+        self.backing.kind
+    }
+
+    /// A Vulkan submission owns the GLES intermediate too. An uncertain
+    /// submission is never reported as an ordinary safely reusable failure.
+    #[cfg(feature = "vulkan-cursor")]
+    pub(crate) fn render_vulkan_with(
+        self,
+        source: CursorGpuSource,
+        intermediate: DmabufBufferHandle,
+        normalize: impl FnOnce(
+            &CursorGpuSource,
+            &DmabufBufferHandle,
+            &DmabufBufferHandle,
+        ) -> Result<
+            OwnedFd,
+            oblivion_one::render_backend::vulkan_yuv::cursor_transfer::CursorTransferError,
+        >,
+    ) -> io::Result<PendingCursorGpuImage> {
+        use oblivion_one::render_backend::vulkan_yuv::cursor_transfer::CursorTransferError;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            normalize(&source, &intermediate, self.destination())
+        }));
+        let fence = match result {
+            Ok(Ok(fence)) => fence,
+            Ok(Err(CursorTransferError::Rejected(message))) => {
+                return Err(io::Error::other(message));
+            }
+            Ok(Err(CursorTransferError::CompletionUncertain(message))) => {
+                std::mem::forget((self, source, intermediate));
+                return Err(io::Error::other(message));
+            }
+            Err(panic) => {
+                std::mem::forget((self, source, intermediate));
+                std::panic::resume_unwind(panic)
+            }
+        };
+        Ok(PendingCursorGpuImage {
+            resources: Some(PendingResources {
+                source,
+                backing: self.backing,
+                fence: Arc::new(fence),
+                _intermediate: Some(intermediate),
+            }),
+        })
+    }
     pub(crate) fn destination(&self) -> &DmabufBufferHandle {
         &self.backing.buffer
     }
@@ -319,6 +429,8 @@ impl CursorGpuReservation {
                 source,
                 backing: self.backing,
                 fence: Arc::new(fence),
+                #[cfg(feature = "vulkan-cursor")]
+                _intermediate: None,
             }),
         })
     }
@@ -329,6 +441,8 @@ struct PendingResources {
     source: CursorGpuSource,
     backing: Arc<CursorGpuBacking>,
     fence: Arc<OwnedFd>,
+    #[cfg(feature = "vulkan-cursor")]
+    _intermediate: Option<DmabufBufferHandle>,
 }
 
 /// A cancelled image still owns both buffers until its GPU completion.
@@ -339,6 +453,12 @@ pub(crate) struct PendingCursorGpuImage {
 }
 
 impl PendingCursorGpuImage {
+    #[cfg(feature = "vulkan-cursor")]
+    pub(crate) fn uses_vulkan(&self) -> bool {
+        self.resources
+            .as_ref()
+            .is_some_and(|r| r._intermediate.is_some())
+    }
     pub(crate) fn completion_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.resources
             .as_ref()
@@ -367,6 +487,7 @@ impl PendingCursorGpuImage {
             source,
             backing,
             fence,
+            ..
         } = self.resources.take().unwrap();
         let candidate = CursorDmabufCandidate {
             geometry: source.plan.geometry,
@@ -402,6 +523,9 @@ impl Drop for PendingCursorGpuImage {
         }
     }
 }
+
+#[cfg(all(test, feature = "vulkan-cursor-qualification"))]
+pub(crate) use tests::qualification_cursor_transfer_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -458,10 +582,104 @@ mod tests {
         .unwrap();
         let (framebuffer, _) = cache.get_or_import_cursor(&identity, &buffer)?;
         Ok(CursorGpuBacking {
+            kind: CursorGpuBackingKind::Gles,
             framebuffer,
             buffer,
             _identity: identity,
         })
+    }
+
+    #[cfg(feature = "vulkan-cursor-qualification")]
+    pub(crate) fn qualification_cursor_transfer_fixture(
+        source: DmabufBufferHandle,
+        destination: DmabufBufferHandle,
+        acquire: OwnedFd,
+        plan: CursorGpuPlan,
+    ) -> (
+        CursorGpuReservation,
+        CursorGpuSource,
+        KmsBufferOwners,
+        CursorGpuPool,
+    ) {
+        let generation = DrmSessionGeneration::new(1).unwrap();
+        let mut pool = CursorGpuPool::new(generation);
+        let mut cache = DirectFramebufferCache::with_io(Arc::new(FakeIo::default()), generation);
+        let mut ids = BufferIdAllocator::default();
+        let buffer_id = ids.allocate().unwrap().id().get();
+        let owners = KmsBufferOwners::default();
+        let size = source.size();
+        let key = NativeCursorImageKey {
+            output_id: crate::native_output::OutputId::from_raw(1).unwrap(),
+            surface_id: 1,
+            buffer_id,
+            commit_sequence: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            width: size.width,
+            height: size.height,
+            buffer_scale: 1,
+            buffer_transform: 0,
+            output_scale_milli: 1000,
+        };
+        let input = CursorGpuSource {
+            key,
+            plan,
+            buffer: source,
+            acquire,
+            _use_guard: owners.acquire(buffer_id),
+        };
+        let reservation = pool
+            .reserve_with_kind(
+                generation,
+                destination.size(),
+                CursorGpuBackingKind::Vulkan,
+                || {
+                    let identity = ids.allocate().unwrap();
+                    let (framebuffer, _) = cache.get_or_import_cursor(&identity, &destination)?;
+                    Ok(CursorGpuBacking {
+                        kind: CursorGpuBackingKind::Vulkan,
+                        framebuffer,
+                        buffer: destination,
+                        _identity: identity,
+                    })
+                },
+            )
+            .unwrap();
+        (reservation, input, owners, pool)
+    }
+
+    #[cfg(feature = "vulkan-cursor")]
+    #[test]
+    fn cursor_gpu_pool_never_reuses_gles_slot_as_vulkan_backing() {
+        let generation = DrmSessionGeneration::new(1).unwrap();
+        let mut pool = CursorGpuPool::new(generation);
+        let mut cache = DirectFramebufferCache::with_io(Arc::new(FakeIo::default()), generation);
+        let mut ids = BufferIdAllocator::default();
+        let size = BufferSize::new(32, 32).unwrap();
+        let first = pool
+            .reserve_with(generation, size, || {
+                fake_backing(&mut ids, &mut cache, size)
+            })
+            .unwrap();
+        let first_fb = first.backing.framebuffer.framebuffer;
+        drop(first);
+        let fallback = pool
+            .reserve_with_kind(generation, size, CursorGpuBackingKind::Vulkan, || {
+                let mut backing = fake_backing(&mut ids, &mut cache, size)?;
+                backing.kind = CursorGpuBackingKind::Vulkan;
+                Ok(backing)
+            })
+            .unwrap();
+        assert_ne!(fallback.backing.framebuffer.framebuffer, first_fb);
+        assert_eq!(fallback.kind(), CursorGpuBackingKind::Vulkan);
+        let fb = fallback.backing.framebuffer.framebuffer;
+        drop(fallback);
+        let reused = pool
+            .reserve_with_kind(generation, size, CursorGpuBackingKind::Vulkan, || {
+                panic!("unexpected allocation")
+            })
+            .unwrap();
+        assert_eq!(reused.backing.framebuffer.framebuffer, fb);
     }
 
     #[test]

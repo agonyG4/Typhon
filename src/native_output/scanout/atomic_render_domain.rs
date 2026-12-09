@@ -319,6 +319,8 @@ impl AtomicRenderDomainBootstrap {
                         cursor_gpu_shader: None,
                         #[cfg(feature = "vulkan-cursor")]
                         cursor_vulkan_transfer: None,
+                        #[cfg(feature = "vulkan-cursor")]
+                        cursor_vulkan_intermediate: None,
                         pending_cursor_gpu: None,
                         screencopy_destinations: ScreencopyDestinationCache::default(),
                         width,
@@ -361,6 +363,8 @@ pub(super) struct AtomicRenderDomain {
     cursor_gpu_shader: Option<crate::egl_renderer::cursor_gpu::CursorGpuShader>,
     #[cfg(feature = "vulkan-cursor")]
     cursor_vulkan_transfer: Option<oblivion_one::render_backend::vulkan_yuv::cursor_transfer::VulkanCursorTransfer>,
+    #[cfg(feature = "vulkan-cursor")]
+    cursor_vulkan_intermediate: Option<oblivion_one::render_backend::buffer::DmabufBufferHandle>,
     pending_cursor_gpu: Option<PendingDomainCursorGpu>,
     screencopy_destinations: ScreencopyDestinationCache,
     width: u32,
@@ -829,9 +833,7 @@ impl AtomicRenderDomain {
                 let pending = self.pending_cursor_gpu.take().unwrap();
                 // On context activation failure Drop quarantines unproven
                 // storage. No stale pending identity survives a terminal ACK.
-                self.activate_context()?;
-                self.finish_render_work();
-                pending.ticket.discard_after_renderer_quiescence();
+                self.drain_cursor_ticket(pending.ticket)?;
                 return Ok(Outcome::Cancelled);
             }
             Command::Poll {identity,cancel}=>{
@@ -848,9 +850,7 @@ impl AtomicRenderDomain {
                 Ok(fence)=>Ok(Outcome::Pending {fence}),
                 Err(error)=>{
                     let pending = self.pending_cursor_gpu.take().unwrap();
-                    self.activate_context()?;
-                    self.finish_render_work();
-                    pending.ticket.discard_after_renderer_quiescence();
+                    self.drain_cursor_ticket(pending.ticket)?;
                     Err(error)
                 }
             },
@@ -862,9 +862,7 @@ impl AtomicRenderDomain {
                 let pending = self.pending_cursor_gpu.take().unwrap();
                 // On context activation failure Drop quarantines unproven
                 // storage. No stale pending identity survives a terminal ACK.
-                self.activate_context()?;
-                self.finish_render_work();
-                pending.ticket.discard_after_renderer_quiescence();
+                self.drain_cursor_ticket(pending.ticket)?;
                 Err(error)
             }
         }
@@ -888,12 +886,109 @@ impl AtomicRenderDomain {
         Ok(())
     }
 
+    fn drain_cursor_ticket(&mut self, ticket: crate::native_output::output::cursor_gpu_pool::PendingCursorGpuImage) -> io::Result<()> {
+        self.activate_context()?;
+        self.finish_render_work();
+        #[cfg(feature = "vulkan-cursor")]
+        if ticket.uses_vulkan() {
+            self.cursor_vulkan_transfer.as_mut()
+                .ok_or_else(|| io::Error::other("cursor Vulkan backend disappeared"))?
+                .drain(5_000_000_000).map_err(native_egl_io_error)?;
+        }
+        // Only the appropriate GPU execution domain can prove retirement.
+        // On any error the ticket's Drop quarantines unproven resources.
+        ticket.discard_after_renderer_quiescence();
+        Ok(())
+    }
+
+    #[cfg(feature = "vulkan-cursor")]
+    fn reserve_cursor_vulkan_intermediate(
+        &mut self, size: oblivion_one::render_backend::buffer::BufferSize,
+    ) -> io::Result<oblivion_one::render_backend::buffer::DmabufBufferHandle> {
+        use oblivion_one::render_backend::buffer::{DmabufBufferHandle,DmabufPlane,DmabufPlaneDescriptor,DrmFormat,DrmModifier};
+        self.ensure_cursor_vulkan_transfer()?;
+        let backend=self.cursor_vulkan_transfer.as_mut().unwrap();
+        if !backend.reap().map_err(native_egl_io_error)? {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        if let Some(buffer)=self.cursor_vulkan_intermediate.as_ref().filter(|b|b.size()==size) {
+            return Ok(buffer.clone());
+        }
+        let display=self.native_display.as_ref().ok_or_else(||io::Error::other("missing EGL display"))?;
+        let device=display.render_device.as_ref().ok_or_else(||io::Error::other("missing cursor render device"))?;
+        let candidates=crate::egl_renderer::dmabuf::query_egl_renderable_dmabuf_formats(&display.egl,display.display);
+        for format in candidates {
+            if format.format!=DrmFormat::Argb8888 || !backend.source_modifier_supported(format.modifier) {continue;}
+            let Ok(bo)=device.create_buffer_object_with_modifiers2::<()>(
+                size.width,size.height,gbm::Format::Argb8888,std::iter::once(gbm::Modifier::from(format.modifier.0)),
+                gbm::BufferObjectFlags::RENDERING) else {continue;};
+            if bo.plane_count()!=1 || bo.width()!=size.width || bo.height()!=size.height
+                || bo.format()!=gbm::Format::Argb8888 || u64::from(bo.modifier())!=format.modifier.0 {continue;}
+            let Ok(fd)=bo.fd_for_plane(0) else {continue;};
+            let buffer=DmabufBufferHandle::new(size,DrmFormat::Argb8888,vec![DmabufPlane::new(fd,DmabufPlaneDescriptor{
+                plane_index:0,offset:bo.offset(0),stride:bo.stride_for_plane(0),modifier:DrmModifier(u64::from(bo.modifier()))
+            })]).map_err(|error|io::Error::other(format!("invalid cursor intermediate: {error:?}")))?;
+            self.cursor_vulkan_intermediate=Some(buffer.clone());
+            return Ok(buffer);
+        }
+        Err(io::Error::other("no common renderable EGL/Vulkan ARGB cursor modifier"))
+    }
+
+    #[cfg(feature = "vulkan-cursor")]
+    fn render_cursor_vulkan(
+        &mut self,
+        reservation: crate::native_output::output::cursor_gpu_pool::CursorGpuReservation,
+        source: crate::native_output::output::cursor_gpu_pool::CursorGpuSource,
+    ) -> io::Result<crate::native_output::output::cursor_gpu_pool::PendingCursorGpuImage> {
+        use std::os::fd::AsFd;
+        use oblivion_one::render_backend::vulkan_yuv::cursor_transfer::{CursorTransferCompletion,CursorTransferError};
+        let intermediate=self.reserve_cursor_vulkan_intermediate(reservation.destination().size())?;
+        let display=self.native_display.as_ref().ok_or_else(||io::Error::other("missing EGL display"))?;
+        let gl=self.gl.as_ref().ok_or_else(||io::Error::other("missing GLES context"))?;
+        let backend=self.cursor_vulkan_transfer.as_mut().unwrap();
+        let shader=&mut self.cursor_gpu_shader;
+        reservation.render_vulkan_with(source,intermediate,|source,intermediate,destination|{
+            let acquire=crate::egl_renderer::cursor_gpu::normalize_cursor_intermediate(
+                &display.egl,display.display,gl,self.image_target,self.native_fence_functions,shader,
+                source.plan,&source.buffer,intermediate,source.acquire.as_fd()
+            ).map_err(|error|CursorTransferError::Rejected(error.to_string()))?;
+            let dependency=match acquire.try_clone(){
+                Ok(fd)=>fd,
+                Err(error)=>{
+                    unsafe{gl.finish();}
+                    return Err(CursorTransferError::Rejected(error.to_string()));
+                }
+            };
+            match backend.submit(intermediate,destination,Some(dependency),None){
+                Ok(CursorTransferCompletion::SyncFile(fence))=>Ok(fence),
+                // Vulkan explicitly returned an already-signaled payload;
+                // its prerequisite EGL fence is now also a valid real FD.
+                Ok(CursorTransferCompletion::AlreadySignaled)=>Ok(acquire),
+                Ok(CursorTransferCompletion::PollRequired)=>{
+                    backend.drain(5_000_000_000)?;
+                    Ok(acquire)
+                },
+                Err(CursorTransferError::Rejected(message))=>{
+                    // Vulkan did not submit. Still retire the GLES read/write
+                    // before returning the client lease and reusable backing.
+                    unsafe{gl.finish();}
+                    Err(CursorTransferError::Rejected(message))
+                },
+                Err(error)=>Err(error),
+            }
+        })
+    }
+
     pub(super) fn render_cursor_gpu(
         &mut self,
         reservation: crate::native_output::output::cursor_gpu_pool::CursorGpuReservation,
         source: crate::native_output::output::cursor_gpu_pool::CursorGpuSource,
     ) -> io::Result<crate::native_output::output::cursor_gpu_pool::PendingCursorGpuImage> {
         self.activate_context()?;
+        #[cfg(feature = "vulkan-cursor")]
+        if reservation.kind()==crate::native_output::output::cursor_gpu_pool::CursorGpuBackingKind::Vulkan {
+            return self.render_cursor_vulkan(reservation,source);
+        }
         let display = self.native_display.as_ref().ok_or_else(|| io::Error::other("cursor GPU display unavailable"))?;
         let gl = self.gl.as_ref().ok_or_else(|| io::Error::other("cursor GPU context unavailable"))?;
         reservation.render(source, &display.egl, display.display, gl, self.image_target, self.native_fence_functions, &mut self.cursor_gpu_shader)
@@ -978,7 +1073,13 @@ impl AtomicRenderDomain {
             if context_bound {
                 self.finish_render_work();
                 if let Some(pending)=self.pending_cursor_gpu.take(){
-                    pending.ticket.discard_after_renderer_quiescence();
+                    #[cfg(feature = "vulkan-cursor")]
+                    let completed = !pending.ticket.uses_vulkan() ||
+                        self.cursor_vulkan_transfer.as_mut().is_some_and(|backend|backend.drain(5_000_000_000).is_ok());
+                    #[cfg(not(feature = "vulkan-cursor"))]
+                    let completed = true;
+                    if completed {pending.ticket.discard_after_renderer_quiescence();}
+                    // Otherwise Drop retains unproven resources.
                 }
             }
             // On failed binding, the pending ticket retains unproven ownership.
@@ -1006,6 +1107,8 @@ impl AtomicRenderDomain {
         }
         #[cfg(feature = "vulkan-cursor")]
         drop(self.cursor_vulkan_transfer.take());
+        #[cfg(feature = "vulkan-cursor")]
+        drop(self.cursor_vulkan_intermediate.take());
         drop(self.gl.take());
         if let Some(mut native_display) = self.native_display.take() {
             native_display.terminate_and_drop_device();

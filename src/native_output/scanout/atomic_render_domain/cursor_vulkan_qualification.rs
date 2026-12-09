@@ -196,6 +196,49 @@ fn cursor_vulkan_transfer_real_gles_roundtrip_and_reuse() {
         "4096 pixels matched {expected:?}; stats {:?}",
         backend.stats()
     );
+    // Now exercise the production two-stage normalization routine itself,
+    // with real DMA-BUFs and fences, but a mock framebuffer ID (no DRM master).
     target.destroy(gl, &display.egl, display.display);
+    let plan = crate::egl_renderer::cursor_gpu::CursorGpuPlan::new(
+        oblivion_one::cursor_geometry::CursorSize::new(64, 64),
+        1,
+        wayland_server::protocol::wl_output::Transform::_90,
+        oblivion_one::cursor_geometry::CursorHotspot::new(0, 0),
+        1.0,
+        (64, 64),
+    )
+    .unwrap();
+    let acquire =
+        oblivion_one::render_backend::vulkan_yuv::export_dmabuf_read_acquire(&src).unwrap();
+    let (reservation, source, owners, _pool) =
+        crate::native_output::output::cursor_gpu_pool::qualification_cursor_transfer_fixture(
+            src.clone(),
+            dst.clone(),
+            acquire,
+            plan,
+        );
+    let id = source.key.buffer_id;
+    let mut ticket = domain.render_cursor_gpu(reservation, source).unwrap();
+    assert!(ticket.uses_vulkan());
+    assert!(owners.holds(id));
+    let mut p = libc::pollfd {
+        fd: ticket.completion_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut p, 1, 5000) }, 1);
+    let prepared = ticket
+        .try_finish()
+        .unwrap()
+        .expect("completed two-stage normalization");
+    assert!(!owners.holds(id));
+    drop(prepared);
+    domain
+        .cursor_vulkan_transfer
+        .as_mut()
+        .unwrap()
+        .drain(5_000_000_000)
+        .unwrap();
+    eprintln!("production normalization ticket completed, client lease released");
     drop(domain);
 }

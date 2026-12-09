@@ -170,14 +170,15 @@ impl CursorGpuPlan {
         Ok(())
     }
 
-    fn validate_destination(self, buffer: &DmabufBufferHandle) -> io::Result<()> {
+    fn validate_destination(self, buffer: &DmabufBufferHandle, linear: bool) -> io::Result<()> {
         let size = buffer.size();
         let [plane] = buffer.planes() else {
             return Err(io::Error::other("cursor destination must have one plane"));
         };
         let descriptor = plane.descriptor();
         if buffer.format() != DrmFormat::Argb8888
-            || descriptor.modifier != DrmModifier::LINEAR
+            || descriptor.modifier == DrmModifier::INVALID
+            || (linear && descriptor.modifier != DrmModifier::LINEAR)
             || descriptor.plane_index != 0
             || descriptor.offset % 4 != 0
             || descriptor.stride % 4 != 0
@@ -502,8 +503,68 @@ pub(crate) fn normalize_cursor_dmabuf(
     destination: &DmabufBufferHandle,
     acquire: BorrowedFd<'_>,
 ) -> io::Result<OwnedFd> {
+    normalize_cursor_dmabuf_impl(
+        egl,
+        display,
+        gl,
+        image_target,
+        fences,
+        shader,
+        plan,
+        source,
+        destination,
+        acquire,
+        true,
+    )
+}
+
+/// A separately qualified, compositor-owned tiled intermediate, never a
+/// KMS destination. The caller supplies its exact EGL/Vulkan modifier.
+#[cfg(feature = "vulkan-cursor")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn normalize_cursor_intermediate(
+    egl: &EglInstance,
+    display: egl::Display,
+    gl: &glow::Context,
+    image_target: GlEglImageTargetTexture2DOes,
+    fences: NativeFenceFunctions,
+    shader: &mut Option<CursorGpuShader>,
+    plan: CursorGpuPlan,
+    source: &DmabufBufferHandle,
+    destination: &DmabufBufferHandle,
+    acquire: BorrowedFd<'_>,
+) -> io::Result<OwnedFd> {
+    normalize_cursor_dmabuf_impl(
+        egl,
+        display,
+        gl,
+        image_target,
+        fences,
+        shader,
+        plan,
+        source,
+        destination,
+        acquire,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_cursor_dmabuf_impl(
+    egl: &EglInstance,
+    display: egl::Display,
+    gl: &glow::Context,
+    image_target: GlEglImageTargetTexture2DOes,
+    fences: NativeFenceFunctions,
+    shader: &mut Option<CursorGpuShader>,
+    plan: CursorGpuPlan,
+    source: &DmabufBufferHandle,
+    destination: &DmabufBufferHandle,
+    acquire: BorrowedFd<'_>,
+    linear: bool,
+) -> io::Result<OwnedFd> {
     plan.validate_source(source)?;
-    plan.validate_destination(destination)?;
+    plan.validate_destination(destination, linear)?;
     if !acquire_ready(acquire)? {
         return Err(io::Error::from(io::ErrorKind::WouldBlock));
     }
