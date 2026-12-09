@@ -362,5 +362,6 @@ impl NativeInputBackendPlan {
 pub(crate) enum NativeInputBackend {
     LibseatLibinput(LibinputInputBackend),
     DirectLibinput(LibinputInputBackend),
+    ThreadedDirect(ThreadedDirectInput),
     RawEvdev(NativeInputDevices),
 }

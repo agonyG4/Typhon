@@ -2,12 +2,22 @@ use super::*;
 
 pub(crate) const NATIVE_INPUT_DRAIN_BUDGET: usize = 256;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct NativeInputBatch {
     pub(crate) raw: Vec<NativeHardwareInputEvent>,
     pub(crate) coalesced: Vec<NativeHardwareInputEvent>,
     /// The bounded drain stopped before the backend reported exhaustion.
     pub(crate) budget_exhausted: bool,
+}
+
+impl Default for NativeInputBatch {
+    fn default() -> Self {
+        Self {
+            raw: Vec::with_capacity(NATIVE_INPUT_DRAIN_BUDGET),
+            coalesced: Vec::with_capacity(NATIVE_INPUT_DRAIN_BUDGET),
+            budget_exhausted: false,
+        }
+    }
 }
 
 impl NativeInputBatch {

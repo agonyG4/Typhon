@@ -13,6 +13,8 @@ mod routing;
 mod state;
 mod symbolic;
 mod trace;
+mod threaded;
+pub(crate) use threaded::ThreadedDirectInput;
 
 pub(crate) use backend::*;
 pub(crate) use batch::*;

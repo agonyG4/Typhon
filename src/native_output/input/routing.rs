@@ -158,6 +158,12 @@ impl NativeInputBackend {
                 Ok(Self::LibseatLibinput(backend))
             }
             NativeInputBackendKind::DirectLibinputUdev => {
+                if std::env::var_os("TYPHON_THREADED_INPUT").is_some_and(|v| v == "1") {
+                    match ThreadedDirectInput::open(output_width, output_height) {
+                        Ok(worker) => return Ok(Self::ThreadedDirect(worker)),
+                        Err(error) => eprintln!("native input: threaded direct fallback: {error}"),
+                    }
+                }
                 let backend =
                     LibinputInputBackend::open_direct("seat0", output_width, output_height)?;
                 backend.ensure_initial_devices()?;
@@ -175,7 +181,7 @@ impl NativeInputBackend {
     pub(crate) const fn kind(&self) -> NativeInputBackendKind {
         match self {
             Self::LibseatLibinput(_) => NativeInputBackendKind::LibseatLibinputUdev,
-            Self::DirectLibinput(_) => NativeInputBackendKind::DirectLibinputUdev,
+            Self::DirectLibinput(_) | Self::ThreadedDirect(_) => NativeInputBackendKind::DirectLibinputUdev,
             Self::RawEvdev(_) => NativeInputBackendKind::RawEvdev,
         }
     }
@@ -186,6 +192,7 @@ impl NativeInputBackend {
                 backend.output_width = width.max(1);
                 backend.output_height = height.max(1);
             }
+            Self::ThreadedDirect(backend) => backend.reconfigure(width, height),
             Self::RawEvdev(_) => {}
         }
     }
@@ -195,6 +202,7 @@ impl NativeInputBackend {
             Self::LibseatLibinput(backend) | Self::DirectLibinput(backend) => {
                 NativeInputEventFds::Libinput(Some(backend.input.as_fd().as_raw_fd()))
             }
+            Self::ThreadedDirect(backend) => NativeInputEventFds::Libinput(Some(backend.event_fd())),
             Self::RawEvdev(backend) => NativeInputEventFds::Raw(backend.devices.iter()),
         }
     }
@@ -207,6 +215,7 @@ impl NativeInputBackend {
             Self::LibseatLibinput(backend) | Self::DirectLibinput(backend) => {
                 backend.ready_nonblocking()
             }
+            Self::ThreadedDirect(backend) => backend.ready_nonblocking(),
             Self::RawEvdev(backend) => backend.ready_nonblocking(),
         }
     }
@@ -216,6 +225,7 @@ impl NativeInputBackend {
             Self::LibseatLibinput(backend) | Self::DirectLibinput(backend) => {
                 backend.suspend_for_session();
             }
+            Self::ThreadedDirect(backend) => backend.suspend(),
             Self::RawEvdev(backend) => backend.suspend_for_session(),
         }
     }
@@ -225,6 +235,7 @@ impl NativeInputBackend {
             Self::LibseatLibinput(backend) | Self::DirectLibinput(backend) => {
                 backend.resume_after_session()?;
             }
+            Self::ThreadedDirect(backend) => backend.resume()?,
             Self::RawEvdev(backend) => backend.resume_after_session(),
         }
         Ok(())
@@ -235,6 +246,7 @@ impl NativeInputBackend {
             Self::LibseatLibinput(backend) | Self::DirectLibinput(backend) => {
                 backend.discard_events_unconditionally();
             }
+            Self::ThreadedDirect(backend) => backend.discard(),
             Self::RawEvdev(backend) => backend.discard_events_unconditionally(),
         }
     }
@@ -244,17 +256,24 @@ impl NativeInputBackend {
             Self::LibseatLibinput(backend) | Self::DirectLibinput(backend) => {
                 backend.begin_semantic_epoch()
             }
+            Self::ThreadedDirect(backend) => backend.begin_epoch(),
             Self::RawEvdev(backend) => backend.begin_semantic_epoch(),
         }
     }
 
     pub(crate) fn drain_epoch_chunk_into(&mut self, batch: &mut NativeInputBatch) {
         batch.raw.clear();
+        batch.budget_exhausted = false;
+        if let Self::ThreadedDirect(backend) = self {
+            backend.drain_chunk(batch);
+            return;
+        }
         batch.budget_exhausted = match self {
             Self::LibseatLibinput(backend) | Self::DirectLibinput(backend) => {
                 backend.drain_epoch_chunk_into(&mut batch.raw)
             }
             Self::RawEvdev(backend) => backend.drain_epoch_chunk_into(&mut batch.raw),
+            Self::ThreadedDirect(_) => unreachable!("threaded input drained above"),
         };
     }
 
@@ -387,7 +406,7 @@ impl LibinputInputBackend {
         })
     }
 
-    fn begin_semantic_epoch(&mut self) -> bool {
+    pub(super) fn begin_semantic_epoch(&mut self) -> bool {
         if self.suspended {
             return false;
         }
@@ -398,14 +417,14 @@ impl LibinputInputBackend {
         true
     }
 
-    fn ready_nonblocking(&mut self) -> io::Result<bool> {
+    pub(super) fn ready_nonblocking(&mut self) -> io::Result<bool> {
         if self.suspended {
             return Ok(false);
         }
         poll_native_input_fds(std::slice::from_mut(&mut self.input_poll_fd))
     }
 
-    fn drain_epoch_chunk_into(&mut self, events: &mut Vec<NativeHardwareInputEvent>) -> bool {
+    pub(super) fn drain_epoch_chunk_into(&mut self, events: &mut Vec<NativeHardwareInputEvent>) -> bool {
         events.clear();
         if self.suspended {
             return false;
@@ -440,7 +459,7 @@ impl LibinputInputBackend {
         self.drain_queue_unconditionally(events)
     }
 
-    fn discard_events_unconditionally(&mut self) {
+    pub(super) fn discard_events_unconditionally(&mut self) {
         let mut events = Vec::with_capacity(NATIVE_INPUT_DRAIN_BUDGET);
         loop {
             if !self.drain_events_unconditionally(&mut events) {
@@ -449,7 +468,7 @@ impl LibinputInputBackend {
         }
     }
 
-    fn suspend_for_session(&mut self) {
+    pub(super) fn suspend_for_session(&mut self) {
         self.suspended = true;
         self.keyboard_devices.clear();
         self.input.suspend();
@@ -457,7 +476,7 @@ impl LibinputInputBackend {
         self.keyboard_devices.clear();
     }
 
-    fn resume_after_session(&mut self) -> io::Result<()> {
+    pub(super) fn resume_after_session(&mut self) -> io::Result<()> {
         self.input
             .resume()
             .map_err(|()| io::Error::other("failed to resume libinput"))?;
