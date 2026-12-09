@@ -12,6 +12,14 @@ use crate::native_output::runtime::{
 };
 use crate::native_output::scanout::direct_validation::first_qualified_direct_presentation_state;
 
+fn overlay_client_probe_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TYPHON_DIRECT_OVERLAY_PROBE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
 // The scene's content generation advances on buffer/mapping commits. It
 // cannot qualify the lifetime of the physical DRM output or its capabilities.
 fn direct_output_generation_qualified(
@@ -1133,14 +1141,17 @@ impl AtomicEglGbmScanout {
             self.async_output_generation,
             confirmed_presentation_state,
         );
-        let (vrr_policy, vrr_owner) = server.vrr_scene_policy(vrr_policy, server.fullscreen_render_plan_metrics());
+        let fullscreen_metrics = server.fullscreen_render_plan_metrics();
+        let solitary_fullscreen = fullscreen_metrics.fullscreen_composition_active
+            && fullscreen_metrics.owner_root_surface_id == Some(candidate.root_surface_id)
+            && fullscreen_metrics.solitary_tree_active;
+        let (vrr_policy, vrr_owner) = server.vrr_scene_policy(vrr_policy, fullscreen_metrics);
         let effective_presentation = EffectivePresentation::decide(
             TearingPolicy::configured(),
             vrr_policy,
             candidate.presentation,
             AsyncEligibility {
-                solitary_fullscreen: server
-                    .direct_scanout_solitary_fullscreen(candidate.root_surface_id),
+                solitary_fullscreen,
                 async_hint: candidate.presentation.hint.is_async(),
                 backend_capable: kms
                     .atomic()
@@ -1175,7 +1186,7 @@ impl AtomicEglGbmScanout {
             },
             VrrEligibility {
                 auto_candidate: vrr_owner == Some(candidate.root_surface_id)
-                    && server.direct_scanout_solitary_fullscreen(candidate.root_surface_id),
+                    && solitary_fullscreen,
                 backend_capable: kms.effective_kind()
                     == oblivion_one::native::kms::KmsBackendKind::Atomic,
                 connector_capable: kms.atomic_connector_vrr_capable(),
@@ -1502,7 +1513,9 @@ impl AtomicEglGbmScanout {
                 "direct_qualified_reservation_unavailable",
             ));
         };
-        self.probe_overlay_for_client_buffer(kms, &candidate, framebuffer.framebuffer);
+        if overlay_client_probe_enabled() {
+            self.probe_overlay_for_client_buffer(kms, &candidate, framebuffer.framebuffer);
+        }
         let validation_key = qualified_validation_key
             .expect("qualified direct presentation mode retains its exact validation key");
         if presentation_mode != requested_presentation_mode {

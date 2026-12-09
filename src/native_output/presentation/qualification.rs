@@ -20,9 +20,8 @@ impl DirectSyncReadiness {
     ///
     /// Published compositor content has already passed acquire readiness, so
     /// the current direct path does not need to manufacture an input fence.
-    /// The helper still models the stricter explicit-fence mode so that a
-    /// future commit worker cannot accidentally submit without the required
-    /// plane property.
+    /// A caller requiring an input fence cannot be qualified by this helper:
+    /// support for the property alone does not establish fence ownership.
     pub(crate) fn from_capabilities(
         acquire_ready: bool,
         buffer_device_compatible: bool,
@@ -40,8 +39,13 @@ impl DirectSyncReadiness {
         if !atomic_backend {
             return Self::Unsupported("atomic_backend_unavailable");
         }
-        if require_input_fence && !in_fence_property {
-            return Self::Unsupported("primary_in_fence_property_missing");
+        if require_input_fence {
+            if !in_fence_property {
+                return Self::Unsupported("primary_in_fence_property_missing");
+            }
+            // A property is not a fence. This published-content path has no
+            // owned input FD to transfer to the worker; fail closed.
+            return Self::Unsupported("primary_in_fence_payload_missing");
         }
 
         Self::Qualified {

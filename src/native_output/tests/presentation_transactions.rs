@@ -243,7 +243,7 @@ fn worker_queued_trace_has_a_bounded_event_name() {
 #[test]
 fn direct_sync_rejects_unresolved_acquire_and_unproven_buffer() {
     assert!(matches!(
-        DirectSyncReadiness::from_capabilities(true, true, true, true, false, true),
+        DirectSyncReadiness::from_capabilities(true, true, true, true, false, false),
         DirectSyncReadiness::Qualified {
             in_fence: None,
             release_mode: DirectReleaseMode::Pageflip,
@@ -260,6 +260,17 @@ fn direct_sync_rejects_unresolved_acquire_and_unproven_buffer() {
     assert!(matches!(
         DirectSyncReadiness::from_capabilities(true, true, true, false, true, true),
         DirectSyncReadiness::Unsupported("primary_in_fence_property_missing")
+    ));
+    assert!(matches!(
+        DirectSyncReadiness::from_capabilities(true, true, true, true, true, true),
+        DirectSyncReadiness::Unsupported("primary_in_fence_payload_missing")
+    ));
+    assert!(matches!(
+        DirectSyncReadiness::from_capabilities(true, true, true, false, true, false),
+        DirectSyncReadiness::Qualified {
+            in_fence: None,
+            release_mode: DirectReleaseMode::OutFence,
+        }
     ));
 }
 
