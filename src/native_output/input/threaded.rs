@@ -21,6 +21,7 @@ struct InputChunk {
     coalesced: Vec<NativeHardwareInputEvent>,
     has_absolute: bool,
     more: bool,
+    preview: Option<MotionPreview>,
 }
 
 impl InputChunk {
@@ -39,6 +40,7 @@ impl InputChunk {
             coalesced,
             has_absolute,
             more,
+            preview: None,
         }
     }
 }
@@ -48,6 +50,7 @@ struct Queue {
     chunks: VecDeque<InputChunk>,
     spare: Vec<InputBuffers>,
     stopped: bool,
+    preview_grant: Option<MotionPreviewGrant>,
 }
 
 struct Shared {
@@ -55,6 +58,7 @@ struct Shared {
     available: Condvar,
     data_fd: OwnedFd,
     control_fd: OwnedFd,
+    preview_enabled: bool,
 }
 
 enum Command {
@@ -81,15 +85,19 @@ impl Shared {
                 chunks: VecDeque::with_capacity(CHUNK_CAPACITY),
                 spare: (0..CHUNK_CAPACITY).map(|_| input_buffers()).collect(),
                 stopped: false,
+                preview_grant: None,
             }),
             available: Condvar::new(),
             data_fd: eventfd()?,
             control_fd: eventfd()?,
+            preview_enabled: std::env::var_os("TYPHON_SEMANTIC_MOTION_PREVIEW")
+                .is_some_and(|value| value == "1"),
         })
     }
 
     fn clear(&self) {
         let mut queue = self.queue.lock().unwrap();
+        queue.preview_grant = None;
         while let Some(mut chunk) = queue.chunks.pop_front() {
             chunk.events.clear();
             chunk.coalesced.clear();
@@ -101,14 +109,22 @@ impl Shared {
     fn stop(&self) {
         let mut queue = self.queue.lock().unwrap();
         queue.stopped = true;
+        queue.preview_grant = None;
         let _ = signal(&self.data_fd);
         self.available.notify_all();
     }
 
-    fn push(&self, chunk: InputChunk) -> io::Result<()> {
+    fn push(&self, mut chunk: InputChunk) -> io::Result<()> {
         let mut queue = self.queue.lock().unwrap();
         debug_assert!(queue.chunks.len() < CHUNK_CAPACITY);
         let was_empty = queue.chunks.is_empty();
+        // One grant covers exactly one queue admission. A non-motion batch
+        // or continuation consumes it too, preventing reordering.
+        if let Some(grant) = queue.preview_grant.take() {
+            if was_empty {
+                chunk.preview = grant.preview(&chunk.events, &chunk.coalesced, chunk.more);
+            }
+        }
         queue.chunks.push_back(chunk);
         if was_empty {
             signal(&self.data_fd)?;
@@ -229,7 +245,21 @@ impl ThreadedDirectInput {
         }
         Ok(!self.suspended && !queue.chunks.is_empty())
     }
+    pub(crate) fn motion_preview_enabled(&self) -> bool {
+        self.shared.preview_enabled
+    }
+
+    pub(crate) fn set_motion_preview_grant(&self, grant: Option<MotionPreviewGrant>) {
+        if !self.shared.preview_enabled {
+            return;
+        }
+        let mut queue = self.shared.queue.lock().unwrap();
+        queue.preview_grant =
+            grant.filter(|_| !self.suspended && !queue.stopped && queue.chunks.is_empty());
+    }
+
     pub(crate) fn reconfigure(&mut self, width: u32, height: u32) {
+        self.set_motion_preview_grant(None);
         self.width = width.max(1);
         self.height = height.max(1);
     }
@@ -247,6 +277,7 @@ impl ThreadedDirectInput {
     }
     pub(crate) fn drain_chunk(&self, batch: &mut NativeInputBatch) {
         batch.coalesced_prepared = false;
+        batch.motion_preview = None;
         batch.coalesced.clear();
         let mut queue = self.shared.queue.lock().unwrap();
         // A continuation belongs to the same libinput dispatch. Do not let
@@ -281,6 +312,7 @@ impl ThreadedDirectInput {
             std::mem::swap(&mut batch.coalesced, &mut chunk.coalesced);
             batch.coalesced_prepared = true;
             batch.budget_exhausted = chunk.more;
+            batch.motion_preview = chunk.preview;
             queue.spare.push((chunk.events, chunk.coalesced));
             if queue.chunks.is_empty() {
                 let _ = drain(&self.shared.data_fd);
@@ -319,6 +351,7 @@ impl ThreadedDirectInput {
     }
     pub(crate) fn suspend(&mut self) {
         self.suspended = true;
+        self.set_motion_preview_grant(None);
         if let Err(error) = self.request(Command::Suspend) {
             eprintln!("native input worker suspend: {error}");
         }

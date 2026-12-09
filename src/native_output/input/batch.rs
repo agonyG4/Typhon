@@ -11,6 +11,7 @@ pub(crate) struct NativeInputBatch {
     // A threaded backend may prepare exactly the same semantic chunk before
     // handing it to the reactor. Raw events remain available for telemetry.
     pub(super) coalesced_prepared: bool,
+    pub(crate) motion_preview: Option<MotionPreview>,
 }
 
 impl Default for NativeInputBatch {
@@ -20,6 +21,7 @@ impl Default for NativeInputBatch {
             coalesced: Vec::with_capacity(NATIVE_INPUT_DRAIN_BUDGET),
             budget_exhausted: false,
             coalesced_prepared: false,
+            motion_preview: None,
         }
     }
 }

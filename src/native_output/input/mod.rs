@@ -15,6 +15,8 @@ mod symbolic;
 mod trace;
 mod threaded;
 mod seat_broker;
+mod semantic_preview;
+pub(crate) use semantic_preview::{MotionPreview, MotionPreviewGrant};
 pub(crate) use threaded::ThreadedDirectInput;
 
 pub(crate) use backend::*;

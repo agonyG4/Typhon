@@ -100,6 +100,9 @@ impl NativeRuntime {
         if let Some(worker) = kms_commit_worker.as_ref() {
             worker.revoke_cursor_motion();
         }
+        if let NativeInputBackend::ThreadedDirect(backend) = input_devices {
+            backend.set_motion_preview_grant(None);
+        }
         let pending_constraint_requests_before_settlement =
             server.pointer_constraint_backend_request_count();
         native_pointer_debug_log_lazy(|| {
@@ -276,6 +279,7 @@ impl NativeRuntime {
                 }
                 let queue_drain_start_at_ns = timing_enabled.then(monotonic_now_ns).transpose()?;
                 let queue_drain_start = Instant::now();
+                input_batch.motion_preview = None;
                 if dispatch_succeeded {
                     input_devices.drain_epoch_chunk_into(input_batch);
                 } else {
@@ -339,6 +343,15 @@ impl NativeRuntime {
                 } else {
                     Default::default()
                 };
+                let motion_preview = input_batch.motion_preview.take().map(|preview| {
+                    let origin = input_state.cursor_position_f64();
+                    let domain_matches = server.semantic_motion_region() == Some(preview.grant.region)
+                        && (origin.x, origin.y) == preview.grant.origin
+                        && (input_state.output_width, input_state.output_height) == preview.grant.output_extent
+                        && input_state.pointer_constraint == NativePointerConstraintState::None
+                        && !input_state.pointer_buttons_held();
+                    (preview, domain_matches)
+                });
                 input_batch.coalesce_pointer_motion_events();
                 coalesced_input_events = input_batch.coalesced.len();
                 let coalesced_pointer_motion_events = if cursor_trace_enabled {
@@ -537,6 +550,17 @@ impl NativeRuntime {
                 let interaction_reconciled =
                     reconcile_trigger_liveness(server, input_state, TriggerLivenessPoint::BatchEnd);
                 redraw_requested |= interaction_reconciled;
+                if let Some((preview, domain_matches)) = motion_preview {
+                    let actual = input_state.cursor_position_f64();
+                    let matches_position = (actual.x, actual.y) == preview.position;
+                    let matches_domain_after = server.semantic_motion_region() == Some(preview.grant.region);
+                    perf.log("native.input_semantic_preview", || vec![
+                        NativePerfField::u64("timestamp_us", preview.timestamp_usec),
+                        NativePerfField::u64("domain_before", u64::from(domain_matches)),
+                        NativePerfField::u64("domain_after", u64::from(matches_domain_after)),
+                        NativePerfField::u64("position_matches", u64::from(matches_position)),
+                    ]);
+                }
                 completed_input_epoch = Some(input_epoch_id);
                 input_epoch.finish(input_batch.budget_exhausted);
                 native_pointer_debug_log_lazy(|| {
@@ -892,6 +916,25 @@ impl NativeRuntime {
         }
         if let Some(start_ns) = cursor_sync_start_at_ns {
             pointer_timing.record_cursor_sync(start_ns, monotonic_now_ns()?);
+        }
+        if let NativeInputBackend::ThreadedDirect(backend) = input_devices
+            && backend.motion_preview_enabled()
+        {
+            let grant = if !input_epoch.backlog_pending()
+                && *cursor_render_mode == NativeCursorRenderMode::Hardware
+                && server.pointer_constraint_backend_request_count() == 0
+                && input_state.pointer_constraint == NativePointerConstraintState::None
+                && !input_state.pointer_buttons_held()
+                && !input_state.hot_corners.enabled()
+            {
+                let position = input_state.cursor_position_f64();
+                server.semantic_motion_region().filter(|region| region.contains((position.x, position.y)))
+                    .map(|region| MotionPreviewGrant {
+                        region, origin: (position.x, position.y),
+                        output_extent: (input_state.output_width, input_state.output_height),
+                    })
+            } else { None };
+            backend.set_motion_preview_grant(grant);
         }
         if timing_enabled {
             pointer_timing.record_dispatch_return(monotonic_now_ns()?);
