@@ -401,6 +401,7 @@ pub(crate) struct WorkerShared {
     pub(crate) submit_gate: Mutex<()>,
     pub(crate) vrr_owner_epoch: std::sync::OnceLock<Arc<AtomicU64>>,
     pub(super) cursor_motion: super::cursor_motion::CursorMotionMailbox,
+    pub(super) cursor_preview: Arc<super::cursor_motion::CursorMotionMailbox>,
     pub(crate) work_wakeup: Condvar,
     // Used only by the worker's planned-submit deadline sleep. Cursor offers,
     // queue traffic and pageflip acks never wake it; only lifecycle exits do.
@@ -797,6 +798,7 @@ impl WorkerShared {
             submit_gate: Mutex::new(()),
             vrr_owner_epoch: std::sync::OnceLock::new(),
             cursor_motion: Default::default(),
+            cursor_preview: Default::default(),
             work_wakeup: Condvar::new(),
             deadline_wakeup: Condvar::new(),
             deadline_cancel_fd: create_eventfd().ok(),
@@ -1165,6 +1167,7 @@ impl WorkerShared {
 
     pub(crate) fn request_quiesce(&self) {
         self.cursor_motion.revoke();
+        self.cursor_preview.revoke();
         let started = Instant::now();
         let _submit_gate = self
             .submit_gate
@@ -1193,6 +1196,7 @@ impl WorkerShared {
         &self,
     ) -> Result<KmsWorkerShutdownSnapshot, KmsWorkerAdmissionError> {
         self.cursor_motion.revoke();
+        self.cursor_preview.revoke();
         let started = Instant::now();
         // Serializing admission-stop with the submit boundary means that once
         // this method acquires the gate, every successful ioctl that returned

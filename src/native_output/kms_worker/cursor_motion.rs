@@ -3,6 +3,7 @@
 use super::motion_authority::{MotionAuthority, MotionPermit};
 use crate::native_output::presentation::plane::CursorRevision;
 use oblivion_one::native::kms::AtomicCursorVisualState;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,11 +280,15 @@ impl CursorMotionMailbox {
         // Revoke before touching the payload. A later independent revocation
         // prevents this writer from rearming its now-obsolete publication.
         let reservation = self.authority.revoke();
-        // Single reactor writer in production; reject concurrent writers rather
-        // than spinning or publishing a torn sample if that invariant is broken.
+        self.publish_reserved(words, reservation);
+    }
+
+    fn publish_reserved(&self, words: [u64; WORDS], reservation: u64) -> bool {
+        // Reject concurrent writers rather than spinning or publishing a torn
+        // sample. The reservation cannot be rearmed after revocation.
         let sequence = self.sequence.load(Ordering::Acquire);
         if sequence & 1 != 0 {
-            return;
+            return false;
         }
         if self
             .sequence
@@ -295,7 +300,14 @@ impl CursorMotionMailbox {
             )
             .is_err()
         {
-            return;
+            return false;
+        }
+        // A stale producer must not overwrite the words of a newer permit.
+        // Check under the writer sequence and grant before releasing it.
+        if !self.authority.is_reserved(reservation) {
+            self.sequence
+                .store(sequence.wrapping_add(2), Ordering::Release);
+            return false;
         }
         // Pair with the reader's acquire fence: if any relaxed payload
         // load sees a new word, the odd sequence write happens-before
@@ -304,9 +316,10 @@ impl CursorMotionMailbox {
         for (slot, value) in self.words.iter().zip(words) {
             slot.store(value, Ordering::Relaxed);
         }
+        let granted = self.authority.grant(reservation).is_some();
         self.sequence
             .store(sequence.wrapping_add(2), Ordering::Release);
-        let _ = self.authority.grant(reservation);
+        granted
     }
 
     pub(super) fn revoke(&self) {
@@ -342,6 +355,80 @@ impl CursorMotionMailbox {
     pub(super) fn sample(&self) -> Option<CursorMotionPublication> {
         self.authorized_sample().map(|(sample, _)| sample)
     }
+}
+
+/// Input-thread producer for a single provisional publication. It cannot
+/// access or arm the authoritative DRM mailbox.
+#[derive(Debug)]
+pub(crate) struct CursorPreviewPublisher {
+    mailbox: Arc<CursorMotionMailbox>,
+    reservation: u64,
+    base: CursorMotionPublication,
+}
+
+impl CursorPreviewPublisher {
+    pub(super) fn reserve(
+        mailbox: &Arc<CursorMotionMailbox>,
+        base: CursorMotionPublication,
+    ) -> Self {
+        let reservation = mailbox.authority.revoke();
+        Self {
+            mailbox: mailbox.clone(),
+            reservation,
+            base,
+        }
+    }
+
+    pub(crate) fn publish(self, position: (f64, f64)) -> bool {
+        if !position.0.is_finite()
+            || !position.1.is_finite()
+            || position.0.round() < f64::from(i32::MIN)
+            || position.0.round() > f64::from(i32::MAX)
+            || position.1.round() < f64::from(i32::MIN)
+            || position.1.round() > f64::from(i32::MAX)
+        {
+            return false;
+        }
+        let mut next = self.base;
+        let (x, y) = (position.0.round() as i32, position.1.round() as i32);
+        if !next.state.visible
+            || next.state.framebuffer_id.is_none()
+            || (x, y) == (next.state.x, next.state.y)
+        {
+            return false;
+        }
+        let Some(epoch) = next.desired_epoch.checked_add(1) else {
+            return false;
+        };
+        let revision = next.revision.advance_motion();
+        if revision.motion <= next.revision.motion {
+            return false;
+        }
+        next.state.x = x;
+        next.state.y = y;
+        next.desired_epoch = epoch;
+        next.revision = revision;
+        self.mailbox
+            .publish_reserved(next.encode(), self.reservation)
+    }
+}
+
+pub(super) fn reconcile_preview(
+    provisional: &CursorMotionMailbox,
+    authoritative: &CursorMotionMailbox,
+    actual: CursorMotionPublication,
+) -> bool {
+    let Some((candidate, permit)) = provisional.authorized_sample() else {
+        return false;
+    };
+    if !provisional.claim(permit) {
+        return false;
+    }
+    if candidate != actual {
+        return false;
+    }
+    authoritative.publish(Some(candidate));
+    true
 }
 
 #[cfg(test)]
@@ -565,6 +652,47 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn preview_publication_requires_exact_authoritative_reconciliation() {
+        let provisional = Arc::new(CursorMotionMailbox::default());
+        let authoritative = CursorMotionMailbox::default();
+        let base = sample(20, CursorRevision::initial());
+        let mut expected = base;
+        expected.state.x = 31;
+        expected.state.y = -25;
+        expected.revision = base.revision.advance_motion();
+        expected.desired_epoch += 1;
+        let publisher = CursorPreviewPublisher::reserve(&provisional, base);
+        assert!(publisher.publish((30.6, -24.6)));
+        assert_eq!(provisional.sample(), Some(expected));
+        assert!(authoritative.sample().is_none());
+        let mut mismatch = expected;
+        mismatch.state.framebuffer_id = Some(99);
+        assert!(!reconcile_preview(&provisional, &authoritative, mismatch));
+        assert!(authoritative.sample().is_none());
+        assert!(!reconcile_preview(&provisional, &authoritative, expected));
+        assert!(CursorPreviewPublisher::reserve(&provisional, base).publish((30.6, -24.6)));
+        assert!(reconcile_preview(&provisional, &authoritative, expected));
+        assert_eq!(authoritative.sample(), Some(expected));
+        assert!(!reconcile_preview(&provisional, &authoritative, expected));
+    }
+
+    #[test]
+    fn preview_stale_publisher_cannot_overwrite_newer_snapshot() {
+        let provisional = Arc::new(CursorMotionMailbox::default());
+        let base = sample(20, CursorRevision::initial());
+        let stale = CursorPreviewPublisher::reserve(&provisional, base);
+        let fresh = CursorPreviewPublisher::reserve(&provisional, base);
+        assert!(fresh.publish((40.0, -40.0)));
+        let expected = provisional.sample().unwrap();
+        assert!(!stale.publish((30.0, -30.0)));
+        assert_eq!(provisional.sample(), Some(expected));
+        let revoked = CursorPreviewPublisher::reserve(&provisional, base);
+        provisional.revoke();
+        assert!(!revoked.publish((50.0, -50.0)));
+        assert!(provisional.sample().is_none());
     }
 
     #[test]

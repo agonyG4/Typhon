@@ -51,6 +51,7 @@ struct Queue {
     spare: Vec<InputBuffers>,
     stopped: bool,
     preview_grant: Option<MotionPreviewGrant>,
+    preview_publisher: Option<crate::native_output::kms_worker::CursorPreviewPublisher>,
 }
 
 struct Shared {
@@ -86,6 +87,7 @@ impl Shared {
                 spare: (0..CHUNK_CAPACITY).map(|_| input_buffers()).collect(),
                 stopped: false,
                 preview_grant: None,
+                preview_publisher: None,
             }),
             available: Condvar::new(),
             data_fd: eventfd()?,
@@ -98,6 +100,7 @@ impl Shared {
     fn clear(&self) {
         let mut queue = self.queue.lock().unwrap();
         queue.preview_grant = None;
+        queue.preview_publisher = None;
         while let Some(mut chunk) = queue.chunks.pop_front() {
             chunk.events.clear();
             chunk.coalesced.clear();
@@ -110,6 +113,7 @@ impl Shared {
         let mut queue = self.queue.lock().unwrap();
         queue.stopped = true;
         queue.preview_grant = None;
+        queue.preview_publisher = None;
         let _ = signal(&self.data_fd);
         self.available.notify_all();
     }
@@ -120,9 +124,13 @@ impl Shared {
         let was_empty = queue.chunks.is_empty();
         // One grant covers exactly one queue admission. A non-motion batch
         // or continuation consumes it too, preventing reordering.
+        let publisher = queue.preview_publisher.take();
         if let Some(grant) = queue.preview_grant.take() {
             if was_empty {
                 chunk.preview = grant.preview(&chunk.events, &chunk.coalesced, chunk.more);
+                if let (Some(preview), Some(publisher)) = (&mut chunk.preview, publisher) {
+                    preview.published_to_kms = publisher.publish(preview.position);
+                }
             }
         }
         queue.chunks.push_back(chunk);
@@ -249,17 +257,22 @@ impl ThreadedDirectInput {
         self.shared.preview_enabled
     }
 
-    pub(crate) fn set_motion_preview_grant(&self, grant: Option<MotionPreviewGrant>) {
+    pub(crate) fn set_motion_preview_grant(
+        &self,
+        grant: Option<MotionPreviewGrant>,
+        publisher: Option<crate::native_output::kms_worker::CursorPreviewPublisher>,
+    ) {
         if !self.shared.preview_enabled {
             return;
         }
         let mut queue = self.shared.queue.lock().unwrap();
         queue.preview_grant =
             grant.filter(|_| !self.suspended && !queue.stopped && queue.chunks.is_empty());
+        queue.preview_publisher = publisher.filter(|_| queue.preview_grant.is_some());
     }
 
     pub(crate) fn reconfigure(&mut self, width: u32, height: u32) {
-        self.set_motion_preview_grant(None);
+        self.set_motion_preview_grant(None, None);
         self.width = width.max(1);
         self.height = height.max(1);
     }
@@ -351,7 +364,7 @@ impl ThreadedDirectInput {
     }
     pub(crate) fn suspend(&mut self) {
         self.suspended = true;
-        self.set_motion_preview_grant(None);
+        self.set_motion_preview_grant(None, None);
         if let Err(error) = self.request(Command::Suspend) {
             eprintln!("native input worker suspend: {error}");
         }

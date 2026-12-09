@@ -101,7 +101,7 @@ impl NativeRuntime {
             worker.revoke_cursor_motion();
         }
         if let NativeInputBackend::ThreadedDirect(backend) = input_devices {
-            backend.set_motion_preview_grant(None);
+            backend.set_motion_preview_grant(None, None);
         }
         let pending_constraint_requests_before_settlement =
             server.pointer_constraint_backend_request_count();
@@ -242,6 +242,7 @@ impl NativeRuntime {
                 pointer_timing.record_input_service_start(monotonic_now_ns()?);
             }
             let client_flush = server.with_native_input_batch(|server| -> NativeResult<()> {
+            let mut preview_for_reconciliation = None;
             if service_hardware_input {
                 let continuation = input_epoch.backlog_pending();
                 let input_epoch_id = input_epoch.begin(continuation);
@@ -554,11 +555,17 @@ impl NativeRuntime {
                     let actual = input_state.cursor_position_f64();
                     let matches_position = (actual.x, actual.y) == preview.position;
                     let matches_domain_after = server.semantic_motion_region() == Some(preview.grant.region);
+                    // The candidate is never admitted before ordinary semantic
+                    // processing; a mismatch consumes/discards it without changing KMS.
+                    if preview.published_to_kms && domain_matches && matches_position && matches_domain_after {
+                        preview_for_reconciliation = Some(preview);
+                    }
                     perf.log("native.input_semantic_preview", || vec![
                         NativePerfField::u64("timestamp_us", preview.timestamp_usec),
                         NativePerfField::u64("domain_before", u64::from(domain_matches)),
                         NativePerfField::u64("domain_after", u64::from(matches_domain_after)),
                         NativePerfField::u64("position_matches", u64::from(matches_position)),
+                        NativePerfField::u64("published_to_kms", u64::from(preview.published_to_kms)),
                     ]);
                 }
                 completed_input_epoch = Some(input_epoch_id);
@@ -703,10 +710,24 @@ impl NativeRuntime {
                 return Err(error.into());
             }
             if let Some(worker) = kms_commit_worker.as_ref() {
-                worker.publish_cursor_motion(atomic_cursor.as_ref().filter(|_|
+                let actual = atomic_cursor.as_ref().filter(|_|
                     *cursor_render_mode == NativeCursorRenderMode::Hardware
                     && !input_epoch.backlog_pending()
-                    && server.pointer_constraint_backend_request_count() == 0));
+                    && server.pointer_constraint_backend_request_count() == 0);
+                let qualified = preview_for_reconciliation.is_some_and(|preview| {
+                    let position = input_state.cursor_position_f64();
+                    server.semantic_motion_region() == Some(preview.grant.region)
+                        && (position.x, position.y) == preview.position
+                        && input_state.pointer_constraint == NativePointerConstraintState::None
+                        && !input_state.pointer_buttons_held()
+                });
+                let reconciled = worker.reconcile_cursor_preview(actual.filter(|_| qualified));
+                if !reconciled { worker.publish_cursor_motion(actual); }
+                if preview_for_reconciliation.is_some() {
+                    perf.log("native.input_semantic_reconciliation", || vec![
+                        NativePerfField::u64("reconciled", u64::from(reconciled)),
+                    ]);
+                }
             }
             if let Some(start_ns) = cursor_sync_start_at_ns {
                 pointer_timing.record_cursor_sync(start_ns, monotonic_now_ns()?);
@@ -934,7 +955,18 @@ impl NativeRuntime {
                         output_extent: (input_state.output_width, input_state.output_height),
                     })
             } else { None };
-            backend.set_motion_preview_grant(grant);
+            let publisher = grant.as_ref().and_then(|grant| {
+                let worker = kms_commit_worker.as_ref()?;
+                let cursor = atomic_cursor.as_ref()?;
+                // Only the primary logical coordinate system with a matching
+                // rounded anchor is eligible for this first implementation.
+                (cursor.desired().visible
+                    && cursor.client_source_key().is_none()
+                    && (cursor.desired().x, cursor.desired().y)
+                        == (grant.origin.0.round() as i32, grant.origin.1.round() as i32))
+                    .then(|| worker.reserve_cursor_preview(cursor))
+            });
+            backend.set_motion_preview_grant(grant, publisher);
         }
         if timing_enabled {
             pointer_timing.record_dispatch_return(monotonic_now_ns()?);

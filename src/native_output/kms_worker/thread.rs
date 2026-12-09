@@ -492,6 +492,24 @@ impl KmsCommitWorkerHandle {
         self.shared.cursor_motion.revoke();
     }
 
+    pub(crate) fn reserve_cursor_preview(&self, cursor: &crate::native_output::NativeAtomicCursor) -> super::CursorPreviewPublisher {
+        use super::cursor_motion::{CursorMotionPublication, CursorPreviewPublisher};
+        CursorPreviewPublisher::reserve(&self.shared.cursor_preview, CursorMotionPublication {
+            output_id: cursor.output_id.get(), output_generation: cursor.generation,
+            desired_epoch: cursor.desired_epoch(), revision: cursor.desired_revision(), state: *cursor.desired(),
+        })
+    }
+
+    pub(crate) fn reconcile_cursor_preview(&self, cursor: Option<&crate::native_output::NativeAtomicCursor>) -> bool {
+        use super::cursor_motion::{CursorMotionPublication, reconcile_preview};
+        let Some(cursor) = cursor else { self.shared.cursor_preview.revoke(); return false; };
+        let actual = CursorMotionPublication {
+            output_id: cursor.output_id.get(), output_generation: cursor.generation,
+            desired_epoch: cursor.desired_epoch(), revision: cursor.desired_revision(), state: *cursor.desired(),
+        };
+        reconcile_preview(&self.shared.cursor_preview, &self.shared.cursor_motion, actual)
+    }
+
     /// Publish resolved motion only after the reactor applies pointer policy.
     pub(crate) fn publish_cursor_motion(&self, cursor: Option<&crate::native_output::NativeAtomicCursor>) {
         use super::cursor_motion::CursorMotionPublication;

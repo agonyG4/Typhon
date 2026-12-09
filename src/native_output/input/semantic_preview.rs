@@ -14,6 +14,7 @@ pub(crate) struct MotionPreview {
     pub(crate) grant: MotionPreviewGrant,
     pub(crate) position: (f64, f64),
     pub(crate) timestamp_usec: u64,
+    pub(crate) published_to_kms: bool,
 }
 
 impl MotionPreviewGrant {
@@ -38,6 +39,7 @@ impl MotionPreviewGrant {
             grant: self,
             position,
             timestamp_usec,
+            published_to_kms: false,
         })
     }
 }

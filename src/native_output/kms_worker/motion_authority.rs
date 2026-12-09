@@ -41,6 +41,10 @@ impl MotionAuthority {
             .map(|_| MotionPermit(active))
     }
 
+    pub(super) fn is_reserved(&self, generation: u64) -> bool {
+        generation & 1 == 0 && self.generation.load(Ordering::Acquire) == generation
+    }
+
     pub(super) fn available(&self) -> Option<MotionPermit> {
         let generation = self.generation.load(Ordering::Acquire);
         (generation & 1 != 0).then_some(MotionPermit(generation))
