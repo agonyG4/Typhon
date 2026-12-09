@@ -554,3 +554,47 @@ is established by this microbenchmark. No installation or restart.
 
 Validation suites: overlay 64 passed; direct 353 passed (4 ignored);
 KMS worker 248 passed. No failures.
+
+### P14.4 — reversible contextual assignment learning
+
+Add a reactor-owned, sixteen-entry inline ranking history. Evidence is
+scoped to output, output epoch, managed color revision, physical plane,
+exact allocation identity and source/destination geometry. Successful
+physical pageflips add two points; qualifying negative observations remove
+two points; scores saturate at +/-4 and expire two seconds after the last
+observation. Expiry is checked on lookup, not by periodic timer. Late
+observations cannot override a newer sample for the same retained key.
+Output invalidation and DRM teardown clear the history.
+
+Only actual kernel TEST_ONLY EINVAL recorded by the P14.2 exact optional
+bundle rejection path can supply negative evidence. Restrict that feedback
+to one attachment with no confirmed overlays, avoiding individual blame
+for combined shared-resource failures. Even isolated failures remain
+contextual hints, not proof of unsupported hardware. The worker sends up
+to eight inline observations along existing result delivery; an empty
+mailbox avoids acquiring a mutex. No extra eventfd notification or timer.
+The pageflip path supplies positive observations. Positive color revision
+is observed at completion, not captured at the original ioctl; it is not
+validation evidence.
+
+The bounded assignment solver has an eighth lexicographic objective:
+learned preference after exact live proof and before ordinary surface
+retention. A nonuniform history selects one favored compatible edge.
+Equal evidence leaves the previous ranking policy unchanged. No edge is
+removed or admitted by history, and all existing exact atomic checks,
+coverage, lifetime and recovery rules remain authoritative. No
+generalization across allocation IDs, no device-wide capability blacklist,
+no learned scaler/bandwidth model, no redistribution of primary/cursor
+roles. P14.2 exact combined negative cache remains independent.
+
+Validation: overlay 66 passed, direct 354 passed (4 ignored), KMS worker
+248 passed, including the 12,288-case multidimensional assignment oracle
+with learned preferences. Tests exercise isolated vs shared failure,
+score reversal, scope/expiry/capacity and physical-proof precedence.
+The optimized isolated solver microbenchmark, no learned preferences and
+equivalent assignments, compared against P14.3 with five alternating
+rounds: one stable 8.3 -> 8.9 ns, three stable 23.3 -> 23.3 ns, eight
+candidates/four planes 3570.8 -> 3642.9 ns, eight/seven 7426.7 -> 7799.8 ns.
+These results quantify solver overhead only, not the full history
+lookup or any reduction in KMS failures. No physical qualification,
+installation or session restart.

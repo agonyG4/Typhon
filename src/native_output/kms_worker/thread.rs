@@ -622,6 +622,15 @@ impl KmsCommitWorkerHandle {
             && state.primary_geometry_probe.is_none()
     }
 
+    /// Opportunistic feedback carried by existing worker result delivery.
+    /// The common empty case takes no lock; no new eventfd wake is emitted.
+    pub(crate) fn take_overlay_rejection_hints(&self) -> smallvec::SmallVec<[crate::native_output::scanout::OverlayRejectionHint; 8]> {
+        if !self.shared.overlay_hint_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Default::default();
+        }
+        std::mem::take(&mut *self.shared.overlay_hints.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
     pub(crate) fn metrics_snapshot(&self) -> WorkerMetricsSnapshot {
         self.shared.metrics.snapshot()
     }
@@ -1354,6 +1363,12 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         && failure.error.raw_os_error() == Some(libc::EINVAL)
                         && key.context_matches(executor.overlay_test_color_revision())
                     {
+                        if let Some(hint) = key.isolated_rejection_hint() {
+                            let mut hints = shared.overlay_hints.lock().unwrap_or_else(|p| p.into_inner());
+                            if hints.len() == 8 { hints.remove(0); }
+                            hints.push(hint);
+                            shared.overlay_hint_pending.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         overlay_rejections.record(key, monotonic_now_ns());
                         shared.metrics.overlay_rejection_cache_records.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }

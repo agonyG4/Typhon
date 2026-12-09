@@ -82,6 +82,25 @@ impl OverlayRejectionKey {
         })
     }
 
+    /// Do not blame individual planes for failures of a shared-resource
+    /// batch. Even an isolated attachment is only a contextual ranking hint.
+    pub(super) fn isolated_rejection_hint(&self) -> Option<crate::native_output::scanout::OverlayRejectionHint> {
+        use crate::native_output::scanout::{OverlayLearningKey, OverlayRejectionHint};
+        if !self.scope.overlays.is_empty() { return None; }
+        let mut attachments = self.writes.iter().filter_map(|(update, identity)| match update {
+            AtomicOverlayUpdate::Attach { plane_id, geometry, .. } =>
+                Some((plane_id.get(), *geometry, (*identity)?)),
+            _ => None,
+        });
+        let (plane, geometry, buffer) = attachments.next()?;
+        if attachments.next().is_some() { return None; }
+        Some(OverlayRejectionHint {
+            key: OverlayLearningKey { output: self.scope.output, epoch: self.scope.generation,
+                color_revision: self.scope.color_revision, plane, buffer, geometry },
+            observed_at: std::time::Instant::now(),
+        })
+    }
+
     pub(super) fn context_matches(&self, color_revision: Option<u64>) -> bool {
         color_revision == Some(self.scope.color_revision)
     }
@@ -240,6 +259,17 @@ mod tests {
                 geometry: AtomicPlaneGeometry::window_at(10,10,20,20).unwrap(),
             }, Some(19))],
         };
+        assert!(original.isolated_rejection_hint().is_none());
+        let mut isolated = original.clone();
+        isolated.scope.overlays.clear();
+        let hint = isolated.isolated_rejection_hint().unwrap();
+        assert_eq!(hint.key.plane,8);
+        assert_eq!(hint.key.buffer,19);
+        isolated.writes.push((AtomicOverlayUpdate::Attach {
+            plane_id: PlaneId::new(9).unwrap(), framebuffer: FramebufferId::new(71).unwrap(),
+            geometry: AtomicPlaneGeometry::window_at(40,10,20,20).unwrap(),
+        },Some(20)));
+        assert!(isolated.isolated_rejection_hint().is_none());
         let mut cache = OverlayRejectionCache::default();
         cache.record(original.clone(), 100);
         for changed in [

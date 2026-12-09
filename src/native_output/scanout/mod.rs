@@ -11,6 +11,8 @@ mod direct;
 mod direct_lease;
 pub(crate) use oblivion_one::native::kms_buffer_ownership::{KmsBufferOwners, KmsBufferUse};
 mod overlay_client_probe;
+mod overlay_learning;
+pub(crate) use overlay_learning::{OverlayLearning, OverlayLearningKey, OverlayRejectionHint};
 // Consumed by the overlay presentation path (multiplane phase 2b).
 mod direct_policy;
 mod direct_transition;

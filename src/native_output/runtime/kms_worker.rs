@@ -1019,6 +1019,12 @@ impl NativeRuntime {
             return Ok(());
         };
         let events = drain_worker_eventfd(worker)?;
+        let hints = worker.take_overlay_rejection_hints();
+        if !hints.is_empty()
+            && let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *self.head.scanout
+        {
+            for hint in hints { explicit.note_overlay_rejection_hint(hint); }
+        }
         for event in events {
             self.process_kms_worker_event(event)?;
         }

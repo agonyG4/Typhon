@@ -403,6 +403,7 @@ pub(crate) struct DirectScanoutControl {
     pub(crate) overlay_client_probe: OverlayClientProbe,
     /// Client buffers currently scanned out on overlay planes.
     pub(crate) overlay_ownership: OverlayPlaneOwnership,
+    pub(crate) overlay_learning: super::OverlayLearning,
     /// Window promotion is enabled by default; set TYPHON_OVERLAY_PROMOTION=0 to disable.
     pub(crate) overlay_promotion_enabled: bool,
     /// A rejected split frame disarms exclusion until output recreation.
@@ -926,6 +927,7 @@ impl DirectScanoutControl {
             validation_cache: DirectPlaneValidationCache::default(),
             overlay_client_probe: OverlayClientProbe::default(),
             overlay_ownership: OverlayPlaneOwnership::default(),
+            overlay_learning: Default::default(),
             overlay_promotion_enabled: overlay_flag_enabled(std::env::var_os("TYPHON_OVERLAY_PROMOTION").as_deref()),
             split_primary_inhibited: false,
             overlay_refresh_inhibited: false,
@@ -1046,6 +1048,7 @@ impl DirectScanoutControl {
         self.validation_cache.invalidate_all();
         self.pending_preparation = None;
         self.overlay_client_probe.invalidate();
+        self.overlay_learning.clear();
     }
 
     pub(crate) fn active_surface(&self) -> Option<u32> {
@@ -1064,6 +1067,7 @@ impl DirectScanoutControl {
     pub(crate) fn disarm_drm_cleanup(&mut self) {
         self.pending_preparation = None;
         self.framebuffer_cache.clear_disarmed();
+        self.overlay_learning.clear();
         self.ownership.disarm_drm_cleanup();
         self.overlay_ownership.disarm_drm_cleanup();
     }

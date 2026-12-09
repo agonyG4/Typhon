@@ -394,6 +394,8 @@ pub(crate) struct WorkerShared {
     pub(crate) result_fd: OwnedFd,
     pub(crate) metrics: WorkerMetrics,
     pub(crate) fatal_reason_code: AtomicU64,
+    pub(crate) overlay_hint_pending: std::sync::atomic::AtomicBool,
+    pub(crate) overlay_hints: Mutex<smallvec::SmallVec<[crate::native_output::scanout::OverlayRejectionHint; 8]>>,
     #[cfg(test)]
     pub(crate) dequeue_pause: Mutex<Option<Arc<DequeuePause>>>,
     #[cfg(test)]
@@ -774,6 +776,8 @@ impl WorkerShared {
             result_fd,
             metrics: WorkerMetrics::default(),
             fatal_reason_code: AtomicU64::new(0),
+            overlay_hint_pending: std::sync::atomic::AtomicBool::new(false),
+            overlay_hints: Mutex::new(Default::default()),
             #[cfg(test)]
             dequeue_pause: Mutex::new(None),
             #[cfg(test)]
