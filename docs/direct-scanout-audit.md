@@ -1,0 +1,88 @@
+# Direct Scanout — P0 architecture audit
+
+Audit date: 2026-12-08. Typhon HEAD: ebde068c, with existing uncommitted
+changes preserved. Reference checkouts in Bench/Material:
+KWin a950b9b717 (2026-11-05), Mutter 432c167 (2026-10-28),
+Gamescope 5660396 (2026-11-13). This is a source audit, not a performance
+ranking or a new hardware qualification.
+
+## Baseline
+
+The running atomic backend reports direct policy auto, healthy KMS worker,
+VRR auto, and 7,033 direct presentations, 7,042 accepted candidates out of
+7,056 checks, no import failures or real submission rejections, and 11
+entries/exits. The current desktop scene is not eligible. These are cumulative
+runtime counters, not a controlled workload or a scanout coverage percentage.
+
+## Comparative findings
+
+- Typhon: scene coverage, effect and physical presentation identity proofs
+  (compositor/state/direct_scanout.rs); reuse of positive decisions only inside
+  the same cycle; explicit output transaction/lease ownership, fixed and
+  variable reservations, fallback after real rejection; bounded positive
+  validation cache and framebuffer import cache; allocation feedback lifetime
+  and mixed-pool recovery. Multi-overlay matching and split primary support
+  exist, but the primary direct path is not a general plane optimizer.
+- KWin: compositor.cpp prepareDirectScanout and drm_egl_layer.cpp
+  earlyScanoutChecks support compatible-device checks, source/target rectangles,
+  plane rotation and color-pipeline offload when hardware permits; combined
+  layer preparation followed by output testPresentation. Typhon currently
+  requires equal buffer/output sizes and opaque RGB8888 in its production
+  scene gate. Scaled probing is not production support.
+- Mutter: meta-compositor-view-native.c checks overlapping software cursor,
+  KMS CRTC, shadow framebuffer and color state; meta-onscreen-native.c
+  direct_scanout assigns a native frame and posts through the ordinary native
+  frame queue. Compare unified queue failure recovery, not old synchronous
+  implementations.
+- Gamescope: DRMBackend.cpp drm_prepare_liftoff uses libliftoff for joint
+  plane allocation, sets geometry, alpha, blending and color properties and
+  caches layout EINVAL failures outside modesets. The inspected implementation
+  rejects layouts needing partial composition. Typhon has a different split
+  composition path and conservative positive validation; neither proves a
+  performance advantage without equivalent tests.
+
+## Prioritized work
+
+1. P1: measure scene decision/coverage costs; examine indexed source lookup
+   instead of a linear surface search, repeated window resolution, and
+   generation-keyed structural proof reuse. Keep exact per-publication,
+   pending-work, lock, effect and physically presented state validation.
+2. P2: instrument synchronous exact-presentation TEST_ONLY calls in
+   scanout/atomic_egl_gbm/direct.rs. The cache-miss closure calls KMS directly
+   without updating direct test counters; the worker counters do not cover
+   that call site. Separate import lookups/hits from actual imports. The
+   eight-entry positive cache updates recency on record_success, not contains;
+   measure cursor-key churn and cache pressure before changing policy.
+   Consider bounded negative caching only for deterministic, exact-state
+   failures with appropriate epoch invalidation, never transient busy/errors.
+3. P3: current DirectSyncReadiness expects already-published acquire-ready
+   content, passes no input fence and selects out-fence/pageflip release
+   semantics. Audit release lifetime and actual device compatibility (currently
+   passed as true at the direct call site), before considering early admission
+   with an unsignaled fence. Preserve NVIDIA scanout allocation safeguards.
+4. P4: measure publication-to-admission, validation, worker enqueue, ioctl and
+   pageflip latency separately; evaluate moving cache-miss KMS qualification
+   off the presentation thread without introducing concurrent KMS ownership.
+5. P5: verify fallback damage invalidation and transition liveness; exercise
+   fullscreen video, popup/notification, software cursor, capture, lock and
+   mixed-pool recovery. Four distinct qualified publications are currently
+   required after an unqualified buffer; do not weaken without hardware proof.
+6. P6: validate variable and fixed reservation ownership with VRR,
+   tearing modes, adaptive hold and triple buffering; do not count direct
+   frames as renderer work.
+7. P7: qualify source/target geometry, formats, transforms and color pipeline
+   support independently; extend exact validation keys with every added
+   property. Evaluate unified primary/overlay/cursor assignment and partial
+   composition against bandwidth/z-order/color constraints.
+8. P8: optimize measured hot-path costs; avoid unnecessary allocation, polling
+   and redundant commits, including debug message construction if present in
+   profiles. Verify disabled path overhead.
+9. P9: run targeted tests and hardware A/B matrix on the same driver, output
+   mode, client, workload and refresh rate. Report scanout coverage,
+   presentation latency p50/p95/p99, misses, CPU/GPU cost, validation/import
+   hit ratios and transition failures. Use bin/qualify-presentation and
+   direct_admission tracing; add scaled, mixed pool, capture and multi-output
+   cases. No claims of overall superiority without controlled evidence.
+
+P0 changes documentation only. Existing dirty source files were not modified;
+no new runtime test, rebuild or benchmark was performed.
