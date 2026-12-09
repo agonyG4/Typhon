@@ -330,15 +330,29 @@ pub(crate) struct CursorFramebufferPin {
 enum CursorFramebufferPinOwner {
     Pool(Arc<()>),
     // Retain protocol and GEM ownership together. No extra allocation per pin.
-    Dmabuf(Arc<super::cursor_dmabuf_lease::CursorDmabufLease>),
+    Dmabuf(u64, Arc<super::cursor_dmabuf_lease::CursorDmabufLease>),
 }
 
 impl CursorFramebufferPin {
-    pub(crate) fn for_dmabuf(lease: Arc<super::cursor_dmabuf_lease::CursorDmabufLease>) -> Self {
-        Self { framebuffer: lease.framebuffer_id(), owner: CursorFramebufferPinOwner::Dmabuf(lease) }
+    pub(crate) fn for_dmabuf(generation: u64, lease: Arc<super::cursor_dmabuf_lease::CursorDmabufLease>) -> Self {
+        Self { framebuffer: lease.framebuffer_id(), owner: CursorFramebufferPinOwner::Dmabuf(generation, lease) }
+    }
+
+    pub(crate) fn matches_image_generation(&self, generation: u64) -> bool {
+        match &self.owner {
+            CursorFramebufferPinOwner::Pool(_) => true,
+            CursorFramebufferPinOwner::Dmabuf(expected, _) => *expected == generation,
+        }
     }
     pub(crate) fn framebuffer_id(&self) -> FramebufferId {
         self.framebuffer
+    }
+
+    pub(crate) fn acquire_fence(&self) -> Option<BorrowedFd<'_>> {
+        match &self.owner {
+            CursorFramebufferPinOwner::Pool(_) => None,
+            CursorFramebufferPinOwner::Dmabuf(_, lease) => Some(lease.acquire_fence()),
+        }
     }
 
     #[cfg(test)]
@@ -353,7 +367,7 @@ impl CursorFramebufferPin {
     pub(crate) fn is_job_owned(&self) -> bool {
         match &self.owner {
             CursorFramebufferPinOwner::Pool(lease) => Arc::strong_count(lease) > 1,
-            CursorFramebufferPinOwner::Dmabuf(lease) => Arc::strong_count(lease) > 1,
+            CursorFramebufferPinOwner::Dmabuf(_, lease) => Arc::strong_count(lease) > 1,
         }
     }
 }
@@ -407,6 +421,7 @@ const CURSOR_POOL_PREWARM_COUNT: usize = 2;
 
 #[derive(Debug, Default)]
 pub(super) struct AtomicCursorResources {
+    pub(super) imported: super::cursor_dmabuf_lease::CursorDmabufRegistry,
     pub(super) current: Option<AtomicCursorBuffer>,
     pub(super) retired: Vec<AtomicCursorBuffer>,
     pub(super) theme_cache: Option<AtomicCursorBuffer>,
@@ -549,6 +564,7 @@ impl AtomicCursorResources {
     }
 
     pub(super) fn disarm_drm_cleanup(&mut self) {
+        self.imported.disarm_drm_cleanup();
         if let Some(current) = self.current.as_mut() {
             current.disarm_drm_cleanup();
         }

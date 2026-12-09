@@ -55,6 +55,23 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             KmsCursorUpdate::Set(state) => Some(state),
             KmsCursorUpdate::Disable | KmsCursorUpdate::Unchanged => None,
         };
+        let cursor_fence = job.cursor_pin.as_ref().and_then(|pin| pin.acquire_fence());
+        if cursor_fence.is_some() {
+            if presentation_mode.is_async() || !touch_cursor {
+                return Err(KmsWorkerSubmitFailure::new(AtomicKmsErrorKind::Unsupported, "invalid cursor acquire assignment"));
+            }
+            let result = match &job.primary {
+                KmsPrimaryUpdate::Framebuffer { framebuffer, in_fence, .. } =>
+                    self.submitter.submit_primary_geometry_bundle_with_cursor_fence(
+                        *framebuffer, job.token, cursor, touch_cursor, in_fence.as_ref().map(|fence| fence.as_fd()),
+                        false, true, presentation_mode, content_type, overlay, None, job.primary_geometry,
+                        job.direct_primary_lease.as_ref().map(|lease| lease.validation_key().color_revision), cursor_fence),
+                KmsPrimaryUpdate::Unchanged if overlay.is_empty() =>
+                    self.submitter.submit_cursor_delta_with_fence(cursor, job.token, true, presentation_mode, content_type, None, None, cursor_fence),
+                _ => return Err(KmsWorkerSubmitFailure::new(AtomicKmsErrorKind::Unsupported, "cursor acquire with independent overlays unsupported")),
+            };
+            return result.map(|_| ()).map_err(|error| KmsWorkerSubmitFailure { error });
+        }
         let color_revision = job.direct_primary_lease.as_ref().map(|lease| lease.validation_key().color_revision);
         if color_revision.is_some() && presentation_mode.is_async()
             && matches!(&job.primary, KmsPrimaryUpdate::Framebuffer { in_fence: Some(_), .. })
@@ -259,13 +276,18 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             let props = &self.submitter.pipeline().plane_props;
             9 + u8::from(props.rotation.is_some()) + u8::from(props.damage_clips.is_some())
         } else { 0 };
+        let cursor_fence = job.cursor_pin.as_ref().and_then(|pin| pin.acquire_fence());
+        if cursor_fence.is_some() && (presentation_mode.is_async() || !touch_cursor
+            || (matches!(job.primary, KmsPrimaryUpdate::Unchanged) && !overlay.is_empty())) {
+            return Err(KmsWorkerSubmitFailure::new(AtomicKmsErrorKind::Unsupported, "unsupported cursor acquire submission"));
+        }
         let submission = match &job.primary {
             KmsPrimaryUpdate::Framebuffer {
                 framebuffer,
                 request_out_fence,
                 ..
             } => {
-                self.submitter.submit_primary_geometry_bundle(
+                self.submitter.submit_primary_geometry_bundle_with_cursor_fence(
                 *framebuffer,
                 job.token,
                 cursor,
@@ -279,6 +301,7 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                 confirmed,
                 geometry,
                 job.direct_primary_lease.as_ref().map(|lease| lease.validation_key().color_revision),
+                cursor_fence,
             ) },
             KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => {
                 self.submitter.submit_overlay_only(overlay, job.token, false)
@@ -286,14 +309,14 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             KmsPrimaryUpdate::Unchanged => {
                 use std::sync::atomic::Ordering;
                 let proof = confirmed_cursor.as_ref().filter(|_| {
-                    deltas_enabled && confirmed.is_some()
+                    deltas_enabled && confirmed.is_some() && cursor_fence.is_none()
                         && !self.cursor_deltas_rejected.load(Ordering::Relaxed)
                 });
                 // Only an actual confirmed cursor commit proves that the
                 // persistent presentation properties were written as well.
-                let result = self.submitter.submit_cursor_delta(
+                let result = self.submitter.submit_cursor_delta_with_fence(
                     cursor, job.token, false, presentation_mode, content_type,
-                    proof, confirmed.filter(|_| proof.is_some()),
+                    proof, confirmed.filter(|_| proof.is_some()), cursor_fence,
                 );
                 // A rejected atomic ioctl has not changed hardware state.
                 // Retry the full request once on capability errors only;

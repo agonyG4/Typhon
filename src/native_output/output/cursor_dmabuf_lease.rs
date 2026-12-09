@@ -22,9 +22,14 @@ pub(crate) struct CursorDmabufLease {
     framebuffer: Arc<ImportedDirectFramebuffer>,
     _buffer: DmabufBufferHandle,
     _buffer_use: KmsBufferUse,
+    acquire: Arc<OwnedFd>,
 }
 
 impl CursorDmabufLease {
+    pub(crate) fn acquire_fence(&self) -> BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(self.acquire.as_ref())
+    }
+
     pub(crate) fn framebuffer_id(&self) -> FramebufferId {
         self.framebuffer.framebuffer
     }
@@ -38,7 +43,7 @@ impl CursorDmabufLease {
 pub(crate) struct PreparedCursorDmabuf {
     pub(crate) lease: Arc<CursorDmabufLease>,
     // A fresh read dependency per commit, even on a framebuffer cache hit.
-    pub(crate) acquire: OwnedFd,
+    pub(crate) acquire: Arc<OwnedFd>,
 }
 
 impl PreparedCursorDmabuf {
@@ -107,7 +112,7 @@ impl PreparedCursorDmabuf {
         }
         // Capture the producer fence before registering the framebuffer. A
         // failed export leaves the cache untouched and drops the use guard.
-        let acquire = export(plane.fd())?;
+        let acquire = Arc::new(export(plane.fd())?);
         let (framebuffer, _) = cache.get_or_import_cursor(identity, buffer)?;
         if framebuffer.key != DmabufImageKey::from_handle(identity.id(), buffer) {
             return Err(io::Error::other(
@@ -121,9 +126,70 @@ impl PreparedCursorDmabuf {
                 framebuffer,
                 _buffer: buffer.clone(),
                 _buffer_use: buffer_use,
+                acquire: acquire.clone(),
             }),
             acquire,
         })
+    }
+}
+
+/// Per-output registry of imported uses. A framebuffer cache hit does not
+/// identify a surface commit: retain the exact image generation and fence.
+#[derive(Debug, Default)]
+pub(super) struct CursorDmabufRegistry {
+    entries: Vec<(u64, Arc<CursorDmabufLease>)>,
+}
+
+impl CursorDmabufRegistry {
+    pub(super) fn register(
+        &mut self,
+        image_generation: u64,
+        lease: Arc<CursorDmabufLease>,
+    ) -> io::Result<()> {
+        if self
+            .entries
+            .iter()
+            .any(|(generation, _)| *generation == image_generation)
+        {
+            return Err(io::Error::other(
+                "duplicate imported cursor image generation",
+            ));
+        }
+        self.entries.push((image_generation, lease));
+        Ok(())
+    }
+
+    pub(super) fn pin(
+        &self,
+        state: &oblivion_one::native::kms::AtomicCursorVisualState,
+    ) -> Option<super::CursorFramebufferPin> {
+        self.entries
+            .iter()
+            .find(|(generation, lease)| {
+                *generation == state.image_generation
+                    && Some(lease.framebuffer_id().get()) == state.framebuffer_id
+            })
+            .map(|(generation, lease)| super::CursorFramebufferPin::for_dmabuf(*generation, lease.clone()))
+    }
+
+    /// Only call after an exact physical retirement proof (pageflip or
+    /// synchronous modeset). Outstanding worker pins retain their own guard.
+    pub(super) fn retire_confirmed(
+        &mut self,
+        states: [&oblivion_one::native::kms::AtomicCursorVisualState; 3],
+    ) {
+        self.entries.retain(|(generation, lease)| {
+            states.iter().any(|state| {
+                state.image_generation == *generation
+                    && state.framebuffer_id == Some(lease.framebuffer_id().get())
+            })
+        });
+    }
+
+    pub(super) fn disarm_drm_cleanup(&self) {
+        for (_, lease) in &self.entries {
+            lease.disarm_drm_cleanup();
+        }
     }
 }
 
@@ -285,7 +351,7 @@ mod tests {
         assert!(cache.get_or_import(&identity, &buffer).is_err());
         assert_eq!(a.lease.framebuffer_id(), b.lease.framebuffer_id());
         assert_ne!(a.acquire.as_raw_fd(), b.acquire.as_raw_fd());
-        let queued = super::super::CursorFramebufferPin::for_dmabuf(a.lease.clone());
+        let queued = super::super::CursorFramebufferPin::for_dmabuf(1, a.lease.clone());
         let worker_pin = queued.clone();
         drop(queued);
         drop(a);
@@ -296,6 +362,75 @@ mod tests {
         drop(worker_pin);
         assert!(!owners.holds(key.buffer_id));
         assert_eq!(io.removes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cursor_dmabuf_registry_retires_exact_commit_after_pageflip() {
+        use oblivion_one::native::kms::AtomicCursorVisualState;
+        let owners = KmsBufferOwners::default();
+        let io = Arc::new(FakeIo::default());
+        let mut cache = DirectFramebufferCache::with_io(io, DrmSessionGeneration::new(1).unwrap());
+        let (identity, buffer, key, candidate) = fixture();
+        let a = PreparedCursorDmabuf::prepare_owned(
+            &mut cache,
+            &identity,
+            &buffer,
+            key,
+            candidate,
+            owners.acquire(key.buffer_id),
+            fake_export,
+        )
+        .unwrap();
+        let b = PreparedCursorDmabuf::prepare_owned(
+            &mut cache,
+            &identity,
+            &buffer,
+            NativeCursorImageKey {
+                commit_sequence: 2,
+                ..key
+            },
+            candidate,
+            owners.acquire(key.buffer_id),
+            fake_export,
+        )
+        .unwrap();
+        let old = AtomicCursorVisualState {
+            visible: true,
+            framebuffer_id: Some(a.lease.framebuffer_id().get()),
+            image_generation: 1,
+            ..AtomicCursorVisualState::hidden(32, 32)
+        };
+        let next = AtomicCursorVisualState {
+            image_generation: 2,
+            ..old
+        };
+        let mut registry = CursorDmabufRegistry::default();
+        registry.register(1, a.lease.clone()).unwrap();
+        registry.register(2, b.lease.clone()).unwrap();
+        assert!(registry.register(2, b.lease.clone()).is_err());
+        let old_pin = registry.pin(&old).unwrap();
+        let new_pin = registry.pin(&next).unwrap();
+        assert_ne!(
+            old_pin.acquire_fence().unwrap().as_raw_fd(),
+            new_pin.acquire_fence().unwrap().as_raw_fd()
+        );
+        drop(a);
+        drop(b);
+        registry.retire_confirmed([&next, &next, &old]);
+        assert!(registry.pin(&old).is_some());
+        registry.retire_confirmed([&next, &next, &next]);
+        assert!(registry.pin(&old).is_none());
+        let hidden = AtomicCursorVisualState::hidden(32, 32);
+        registry.retire_confirmed([&hidden, &hidden, &hidden]);
+        assert!(registry.pin(&next).is_none());
+        drop(new_pin);
+        assert!(owners.holds(key.buffer_id));
+        assert!(
+            unsafe { libc::fcntl(old_pin.acquire_fence().unwrap().as_raw_fd(), libc::F_GETFD) }
+                >= 0
+        );
+        drop(old_pin);
+        assert!(!owners.holds(key.buffer_id));
     }
 
     #[test]

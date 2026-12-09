@@ -410,6 +410,24 @@ impl AtomicCommitSubmitter {
         geometry: Option<super::AtomicPlaneGeometry>,
         expected_color_revision: Option<u64>,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
+        self.submit_primary_geometry_bundle_with_cursor_fence(framebuffer, token, cursor, touch_cursor,
+            in_fence, request_out_fence, test_only, presentation_mode, content_type, overlay,
+            confirmed, geometry, expected_color_revision, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_primary_geometry_bundle_with_cursor_fence(
+        &self, framebuffer: FramebufferId, token: PageFlipToken,
+        cursor: Option<&AtomicCursorVisualState>, touch_cursor: bool,
+        in_fence: Option<BorrowedFd<'_>>, request_out_fence: bool, test_only: bool,
+        presentation_mode: OutputPresentationMode, content_type: DrmContentType,
+        overlay: &[super::AtomicOverlayUpdate], confirmed: Option<(OutputPresentationMode, DrmContentType)>,
+        geometry: Option<super::AtomicPlaneGeometry>, expected_color_revision: Option<u64>,
+        cursor_fence: Option<BorrowedFd<'_>>,
+    ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
+        if cursor_fence.is_some() && (!touch_cursor || presentation_mode.is_async()) {
+            return Err(AtomicKmsError::new(AtomicKmsErrorKind::Unsupported, "cursor acquire requires synchronous cursor assignment"));
+        }
         // This pointer is request-local and remains valid until the ioctl
         // returns. It never crosses the worker boundary in a payload.
         let mut out_fence_storage = -1i32;
@@ -440,6 +458,9 @@ impl AtomicCommitSubmitter {
                     "async primary update cannot change geometry"));
             }
             request.set_primary_geometry(&self.pipeline, geometry)?;
+        }
+        if let Some(fence) = cursor_fence {
+            request.set_cursor_input_fence(&self.pipeline, cursor, fence.as_raw_fd())?;
         }
         let omitted_properties = request.set_presentation_state_delta(
             &self.pipeline, presentation_mode, content_type,
@@ -562,15 +583,28 @@ impl AtomicCommitSubmitter {
         confirmed_cursor: Option<&AtomicCursorVisualState>,
         confirmed_presentation: Option<(OutputPresentationMode, DrmContentType)>,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
+        self.submit_cursor_delta_with_fence(cursor, token, test_only, presentation_mode, content_type,
+            confirmed_cursor, confirmed_presentation, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_cursor_delta_with_fence(
+        &self, cursor: Option<&AtomicCursorVisualState>, token: PageFlipToken, test_only: bool,
+        presentation_mode: OutputPresentationMode, content_type: DrmContentType,
+        confirmed_cursor: Option<&AtomicCursorVisualState>,
+        confirmed_presentation: Option<(OutputPresentationMode, DrmContentType)>,
+        cursor_fence: Option<BorrowedFd<'_>>,
+    ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
         if presentation_mode.is_async() {
-            return Err(AtomicKmsError::new(
-                AtomicKmsErrorKind::Unsupported,
-                "Async pageflip cannot mutate cursor-plane state",
-            ));
+            return Err(AtomicKmsError::new(AtomicKmsErrorKind::Unsupported,
+                "Async pageflip cannot mutate cursor-plane state"));
         }
         let (mut request, cursor_omissions) = AtomicRequest::cursor_motion_delta(
-            &self.pipeline, cursor, if test_only { None } else { confirmed_cursor },
+            &self.pipeline, cursor, if test_only || cursor_fence.is_some() { None } else { confirmed_cursor },
         )?;
+        if let Some(fence) = cursor_fence {
+            request.set_cursor_input_fence(&self.pipeline, cursor, fence.as_raw_fd())?;
+        }
         let omitted_properties = cursor_omissions + request.set_presentation_state_delta(
             &self.pipeline, presentation_mode, content_type,
             if test_only { None } else { confirmed_presentation },

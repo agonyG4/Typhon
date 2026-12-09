@@ -223,7 +223,7 @@ impl NativeAtomicCursor {
             .framebuffer_id
             .and_then(FramebufferId::new)
             .ok_or_else(|| io::Error::other("cursor assignment has no framebuffer"))?;
-        self.resources.pin_framebuffer(framebuffer).ok_or_else(|| {
+        self.resources.imported.pin(state).or_else(|| self.resources.pin_framebuffer(framebuffer)).ok_or_else(|| {
             io::Error::other(format!(
                 "cursor framebuffer {} is not owned by this output",
                 framebuffer.get()
@@ -513,6 +513,7 @@ impl NativeAtomicCursor {
         self.revisions.mark_initial_presented();
         self.dirty = AtomicCursorDirty::default();
         self.plane_lifecycle.confirm_initial_clear(self.generation);
+        self.resources.imported.retire_confirmed([&self.desired, &self.submitted, &self.current]);
     }
 
     /// The initial modeset has already made `state` the kernel-owned state.
@@ -661,6 +662,7 @@ impl NativeAtomicCursor {
             self.current.framebuffer_id,
         ];
         self.resources.retire_safe(&keep);
+        self.resources.imported.retire_confirmed([&self.desired, &self.submitted, &self.current]);
     }
 
     pub(crate) fn pending_token(&self) -> Option<PageFlipToken> {

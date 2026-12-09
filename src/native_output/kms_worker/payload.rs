@@ -1140,7 +1140,10 @@ impl KmsCommitJob {
                 let Some(pin) = self.cursor_pin.as_ref() else {
                     return Err(KmsCommitPayloadError::CursorResourceMismatch);
                 };
-                if Some(pin.framebuffer_id().get()) != state.framebuffer_id {
+                if Some(pin.framebuffer_id().get()) != state.framebuffer_id
+                    || !pin.matches_image_generation(state.image_generation)
+                    || (pin.acquire_fence().is_some() && (!state.visible || self.presentation_mode().is_async()))
+                {
                     return Err(KmsCommitPayloadError::CursorResourceMismatch);
                 }
             }

@@ -2195,6 +2195,24 @@ fn visible_cursor_geometry_preserves_negative_partially_offscreen_coordinates() 
 }
 
 #[test]
+fn cursor_acquire_fence_is_written_only_to_cursor_plane() {
+    let mut pipeline = pipeline_with_cursor();
+    let property = PlanePropertyId(PropertyId::new(199).unwrap());
+    pipeline.cursor_plane.as_mut().unwrap().property_ids.in_fence_fd = Some(property);
+    let cursor = visible_cursor();
+    let mut request = AtomicRequest::cursor_only(&pipeline, Some(&cursor)).unwrap();
+    request.set_cursor_input_fence(&pipeline, Some(&cursor), 42).unwrap();
+    let serialized = request.serialize();
+    let index = serialized.properties.iter().position(|id| *id == 199).unwrap();
+    assert_eq!(serialized.values[index], 42);
+    assert_eq!(serialized.objects, vec![4]);
+    assert!(request.set_cursor_input_fence(&pipeline, None, 42).is_err());
+    assert!(request.set_cursor_input_fence(&pipeline, Some(&cursor), -1).is_err());
+    pipeline.cursor_plane.as_mut().unwrap().property_ids.in_fence_fd = None;
+    assert!(request.set_cursor_input_fence(&pipeline, Some(&cursor), 42).is_err());
+}
+
+#[test]
 fn primary_flip_with_cursor_includes_both_planes() {
     let pipeline = pipeline_with_cursor();
     let request = AtomicRequest::primary_flip_with_cursor(

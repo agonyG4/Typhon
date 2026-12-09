@@ -209,6 +209,9 @@ impl KmsCommitExecutor for ModernColorWorkerExecutor {
         // Never retain successful evidence from a different job when the
         // next candidate fails its local contract or atomic qualification.
         *slot = None;
+        if job.cursor_pin.as_ref().is_some_and(|pin| pin.acquire_fence().is_some()) {
+            return Err(unsupported("modern color cursor acquire transport not integrated"));
+        }
         let proof = if matches!(job.kind, AtomicCommitKind::PlaneDelta { .. }) {
             ModernQualification::Cursor(
                 self.executor
@@ -237,6 +240,9 @@ impl KmsCommitExecutor for ModernColorWorkerExecutor {
         let (identity, mut proof) = slot
             .take()
             .ok_or_else(|| unsupported("modern color submission lacks TEST_ONLY qualification"))?;
+        if job.cursor_pin.as_ref().is_some_and(|pin| pin.acquire_fence().is_some()) {
+            return Err(unsupported("modern color cursor acquire transport not integrated"));
+        }
         if identity != job.identity() {
             return Err(unsupported(
                 "modern color qualification belongs to a different bundle",

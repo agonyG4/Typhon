@@ -71,6 +71,7 @@ fn test_cursor() -> NativeAtomicCursor {
         submitted: state.clone(),
         current: state,
         resources: AtomicCursorResources {
+            imported: Default::default(),
             current: Some(AtomicCursorBuffer {
                 fd: -1,
                 handle: 1,

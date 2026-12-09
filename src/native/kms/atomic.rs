@@ -1185,6 +1185,20 @@ impl AtomicRequest {
         Ok(request)
     }
 
+    /// A cursor acquire is distinct from the primary plane's input fence.
+    /// Never attach it to a disabled or absent cursor assignment.
+    pub fn set_cursor_input_fence(
+        &mut self, pipeline: &AtomicPipelineProperties,
+        cursor: Option<&AtomicCursorVisualState>, fd: i32,
+    ) -> Result<(), AtomicKmsError> {
+        if fd < 0 || !matches!(cursor_plane_assignment(pipeline, cursor)?, AtomicCursorPlaneAssignment::Enabled { .. }) {
+            return Err(AtomicKmsError::new(AtomicKmsErrorKind::Unsupported, "cursor fence requires an enabled plane and valid fd"));
+        }
+        let plane = pipeline.cursor_plane.as_ref().ok_or_else(|| AtomicKmsError::new(AtomicKmsErrorKind::MissingProperty, "missing cursor plane"))?;
+        let property = plane.property_ids.in_fence_fd.ok_or_else(|| AtomicKmsError::new(AtomicKmsErrorKind::MissingProperty, "cursor plane is missing IN_FENCE_FD"))?;
+        self.set_cursor_plane(plane.plane_id(), property, fd as u64)
+    }
+
     pub fn set_initial_input_fence(
         &mut self,
         pipeline: &AtomicPipelineProperties,

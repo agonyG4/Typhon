@@ -48,6 +48,7 @@ impl LateCursorMotion {
             return false;
         };
         if owner.sidecar_id.is_some()
+            || job.cursor_pin.as_ref().is_some_and(|pin| pin.acquire_fence().is_some())
             || owner.trace_reveal.is_some()
             || owner.transaction.id() != job.transaction_id
             || owner.transaction.client_cursor_presentation_key().is_some()
