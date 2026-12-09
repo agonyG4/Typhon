@@ -108,7 +108,7 @@ fn value(props: &[DrmProperty], name: &str) -> Option<u64> {
     props.iter().find(|p| p.name() == name).map(|p| p.value)
 }
 
-/// Only this output's selected primary and cursor may be attached.
+/// Only this output's selected primary, cursor and admitted overlays may be attached.
 /// Do not detach a plane or clone connector owned by another output.
 pub(super) fn verify_topology(
     session: &OwnedModernColorSession,
@@ -142,6 +142,15 @@ pub(super) fn verify_topology(
             || p.cursor_plane
                 .as_ref()
                 .is_some_and(|cursor| cursor.plane_id == plane.plane.get());
+        let overlay = p
+            .overlay_planes
+            .iter()
+            .any(|overlay| overlay.plane_id == plane.plane);
+        let selected = selected || overlay;
+        if overlay && bound == crtc && value(&props, "COLOR_PIPELINE").is_some_and(|root| root != 0)
+        {
+            return Err(invalid("active overlay has an unowned color program"));
+        }
         if (selected && bound != 0 && bound != crtc) || (!selected && bound == crtc) {
             return Err(invalid("modern output has foreign plane ownership"));
         }
@@ -166,6 +175,43 @@ pub(super) fn verify_topology(
                 "modern output cannot own cloned or foreign connector",
             ));
         }
+    }
+    Ok(())
+}
+
+/// Inspect only admitted overlays. Never detach an overlay on another CRTC.
+pub(super) fn active_overlays(
+    session: &OwnedModernColorSession,
+    p: &AtomicPipelineProperties,
+) -> Result<smallvec::SmallVec<[super::PlaneId; 4]>, AtomicKmsError> {
+    let mut active = smallvec::SmallVec::new();
+    for overlay in &p.overlay_planes {
+        let props = super::object_properties(
+            session.fd(),
+            overlay.plane_id.get(),
+            drm_sys::DRM_MODE_OBJECT_PLANE,
+        )?;
+        match value(&props, "CRTC_ID") {
+            Some(0) => {}
+            Some(crtc) if crtc == u64::from(p.crtc.get()) => {
+                if value(&props, "COLOR_PIPELINE").is_some_and(|root| root != 0) {
+                    return Err(invalid("unowned overlay color state"));
+                }
+                active.push(overlay.plane_id);
+            }
+            _ => return Err(invalid("overlay ownership changed")),
+        }
+    }
+    Ok(active)
+}
+
+fn detach_active_overlays(
+    session: &OwnedModernColorSession,
+    p: &AtomicPipelineProperties,
+    request: &mut AtomicRequest,
+) -> Result<(), AtomicKmsError> {
+    for id in active_overlays(session, p)? {
+        request.append_overlay_update(p, super::AtomicOverlayUpdate::Detach { plane_id: id })?;
     }
     Ok(())
 }
@@ -301,11 +347,21 @@ impl ModernColorLifecycle {
         if pipeline.plane_props.color_pipeline.is_none() || pipeline.primary_scaling.is_some() {
             return Err(invalid("modern lifecycle primary unavailable"));
         }
+        // Inherited overlays are not captured: reject any active on this
+        // CRTC. Admit only initially unbound compatible overlay planes.
+        let candidates = std::mem::take(&mut pipeline.overlay_planes);
         verify_topology(&session, &pipeline)?;
+        for overlay in candidates {
+            let props = super::object_properties(
+                session.fd(),
+                overlay.plane_id.get(),
+                drm_sys::DRM_MODE_OBJECT_PLANE,
+            )?;
+            if value(&props, "CRTC_ID") == Some(0) {
+                pipeline.overlay_planes.push(overlay);
+            }
+        }
         let color = DisplayColorBaseline::capture(&session, &pipeline)?;
-        // No active overlays are admitted; never write to unbound/shared
-        // overlay planes merely because they are compatible with this CRTC.
-        pipeline.overlay_planes.clear();
         let mut snapshot = discovery.snapshot;
         if pipeline.cursor_plane.is_some() && snapshot.cursor.is_none() {
             return Err(invalid("missing inherited cursor snapshot"));
@@ -397,6 +453,36 @@ impl ModernColorLifecycle {
         Ok(())
     }
 
+    /// Diagnostic qualification only. Test the inherited identity snapshot
+    /// without committing or requesting DRM master. Success does not
+    /// authorize a later submission or establish a recovery boundary.
+    pub fn qualify_inherited_identity(&self) -> Result<(), AtomicKmsError> {
+        if self.phase != ModernColorPhase::Prepared {
+            return Err(invalid("inherited qualification requires prepared session"));
+        }
+        verify_topology(&self.session, &self.pipeline)?;
+        self.color.verify(&self.session, &self.pipeline)?;
+        let submission = AtomicSubmission {
+            request: self.restore_base()?,
+            flags: AtomicCommitFlags::initial_test(),
+            user_data: 0,
+        };
+        super::submit_atomic(
+            self.session.fd(),
+            &submission,
+            AtomicKmsErrorKind::TestOnlyRejected,
+            "isolated modern identity qualification",
+        )
+    }
+
+    /// Call only after admission stopped and the worker joined. This
+    /// is a software revocation, NOT a display boundary or release proof.
+    /// The caller retains all submitted/presented resources until a
+    /// successful recovery modeset or finish. No ioctl on a revoked FD.
+    pub fn suspend_authority(&mut self) -> Result<(), AtomicKmsError> {
+        self.begin_boundary()
+    }
+
     /// Initial modeset and recovery use the same identity bundle. Recovery
     /// requires a new output epoch, so earlier receipts cannot authorize it.
     pub fn modeset_identity(
@@ -470,6 +556,7 @@ impl ModernColorLifecycle {
         } else {
             base.set_test_input_fence_none(p)?;
         }
+        detach_active_overlays(&self.session, p, &mut base)?;
         self.session.prepare_identity(&base)
     }
 
@@ -490,6 +577,7 @@ impl ModernColorLifecycle {
             )?;
         }
         base.set_test_input_fence_none(p)?;
+        detach_active_overlays(&self.session, p, &mut base)?;
         self.session.prepare_identity(&base)
     }
 
@@ -527,8 +615,13 @@ impl ModernColorLifecycle {
             })
         };
         let disable = || {
+            let mut pipeline = self.pipeline.clone();
+            let active = active_overlays(&self.session, &pipeline)?;
+            pipeline
+                .overlay_planes
+                .retain(|p| active.contains(&p.plane_id));
             self.session
-                .prepare_identity(&AtomicRequest::safe_disable(&self.pipeline)?)
+                .prepare_identity(&AtomicRequest::safe_disable(&pipeline)?)
         };
         let outcome = match policy {
             ModernRestorePolicy::RestoreRetainedInherited => {
@@ -663,6 +756,22 @@ mod tests {
         .unwrap();
         assert_eq!(lifecycle.phase(), ModernColorPhase::Prepared);
         assert!(lifecycle.executor().is_err());
+        if std::env::var_os("TYPHON_TEST_COLOR_QUALIFY").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            match lifecycle.qualify_inherited_identity() {
+                Ok(()) => {
+                    eprintln!("physical inherited identity TEST_ONLY accepted; no real commit")
+                }
+                Err(error) if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+                    eprintln!(
+                        "physical inherited identity TEST_ONLY blocked by DRM master: {error}"
+                    )
+                }
+                Err(error) => panic!("unexpected physical qualification error: {error}"),
+            }
+            assert_eq!(lifecycle.phase(), ModernColorPhase::Prepared);
+        }
         let pin = Arc::clone(&lifecycle.session);
         assert!(lifecycle.begin_boundary().is_err());
         assert_eq!(lifecycle.phase(), ModernColorPhase::Prepared);
@@ -678,6 +787,29 @@ mod tests {
                     && value == 0)
         );
         assert!(!restore.touches_object_kind(super::super::DrmObjectKind::ColorOp));
+        for overlay in &pipeline.overlay_planes {
+            let mut base = AtomicRequest::new();
+            base.append_overlay_disable(overlay).unwrap();
+            let bundle = lifecycle.session.prepare_identity(&base).unwrap();
+            assert!(
+                bundle
+                    .plane_writes()
+                    .all(|(id, role, _, _)| id == overlay.plane_id
+                        && role == AtomicPlaneRole::Overlay)
+            );
+            if let Some(selector) = overlay.property_ids.color_pipeline {
+                assert!(
+                    bundle
+                        .plane_writes()
+                        .any(|(_, _, prop, value)| prop == selector.0.get() && value == 0)
+                );
+            }
+        }
+        eprintln!(
+            "{} initially unbound overlay planes admitted",
+            pipeline.overlay_planes.len()
+        );
+
         let mode = drm_ffi::mode::get_crtc(lifecycle.session.fd(), crtc.get())
             .unwrap()
             .mode;
@@ -736,5 +868,6 @@ mod tests {
         );
         assert_eq!(lifecycle.phase(), ModernColorPhase::Finished);
         assert!(lifecycle.executor().is_err());
+        assert!(lifecycle.suspend_authority().is_err());
     }
 }

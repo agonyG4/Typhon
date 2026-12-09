@@ -405,7 +405,10 @@ impl NativeRuntime {
             return self.head.kms_teardown_safety;
         }
         self.head.kms_teardown_safety_established = true;
-        let proof = if self.session.permits_output() {
+        let proof = if !self.head.worker_quarantine.color_pins.is_empty() {
+            // Legacy restore/destroy is not a proven modern-color boundary.
+            None
+        } else if self.session.permits_output() {
             match self.head.kms_backend.restore() {
                 Ok(outcome) => {
                     eprintln!("native KMS teardown reached a safe boundary: {outcome:?}");
@@ -467,6 +470,7 @@ impl NativeRuntime {
         }
         std::mem::forget(std::mem::take(&mut self.head.submitted_worker_ownership));
         std::mem::forget(std::mem::take(&mut self.head.worker_quarantine.jobs));
+        std::mem::forget(std::mem::take(&mut self.head.worker_quarantine.color_pins));
         std::mem::forget(std::mem::take(
             &mut self.head.worker_quarantine.cursor_sidecars,
         ));

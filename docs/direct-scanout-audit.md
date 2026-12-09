@@ -1069,3 +1069,37 @@ TEST_ONLY, pageflip, installation or session restart in this substep.
 Validation: executable/test targets cargo check passed; 3 executor
 tests passed (real NVIDIA cursor plane 195 request construction),
 167 native DRM/KMS tests and 263 worker tests passed serially.
+
+### P15.5.7b/c and P15.5.8 qualification attempt
+
+Admit initially unbound compatible overlays to the experimental modern
+session. Reject inherited active overlays at discovery, changes to foreign
+CRTC ownership, and non-bypass active overlay state. Combined complete
+composed primary + RGB overlay requests check actual framebuffer metadata,
+modifier, source and destination bounds and advertised plane compatibility.
+Each active overlay must be explicitly updated; the worker's prepared
+update slice must match the owned payload at test and submit. Explicit
+bypass is programmed for touched overlays. Direct color apply with
+overlays, independent overlay delta, split coverage and per-overlay
+nonidentity transforms remain unsupported. Recovery and restore detach
+only active admitted overlays, not all compatible planes.
+
+Move pending and confirmed color pins into the runtime recovery
+quarantine after joining the worker. Revoke lifecycle authority explicitly
+without implying a physical boundary. Legacy recovery, reconfiguration
+and teardown must not release these pins as if a modern identity modeset
+had succeeded. Unproven terminal ownership remains retained. The local
+uncommitted greeter handoff path also checks the quarantine; that unrelated
+greeter implementation is not included in this commit. Full modern
+libseat resume routing and activation remain pending.
+
+Optional hardware qualification test TYPHON_TEST_COLOR_QUALIFY=1 attempts
+only TEST_ONLY of the inherited identity bundle using a separate modern
+DRM FD. On NVIDIA card0, connector 779, CRTC 201, primary 65 and cursor
+195, the kernel returned EACCES (13), as the running compositor owns
+DRM master. One initially unbound overlay was admitted and its bypass
+request constructed. No master acquisition, actual modeset, color
+submission, installation or restart. No physical qualification claimed.
+Final tests: 167 native DRM/KMS, 264 KMS worker, 31 session tests passed
+serially. The opt-in test accepts the permission-denied diagnostic as
+an expected blocker, not successful hardware qualification.

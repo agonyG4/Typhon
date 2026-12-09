@@ -358,12 +358,14 @@ impl NativeSessionIo for NativeRuntime {
         if let Some(seat) = self.seat_session.as_ref() {
             seat.install_pre_disable_quiesce_authority(None);
         }
-        if let Some(token) = self.head.kms_commit_worker_reactor_token.take() {
-            self.event_loop.unregister(token)?;
-        }
-        worker.join().map_err(|error| {
+        let unregister_result=self.head.kms_commit_worker_reactor_token.take()
+            .map(|token| self.event_loop.unregister(token)).transpose();
+        let joined=worker.join();
+        self.head.worker_quarantine.color_pins.extend(worker.take_joined_color_pins());
+        joined.map_err(|error| {
             io::Error::other(format!("KMS commit worker join failed: {error:?}"))
         })?;
+        unregister_result?;
         worker.drain_eventfd()?;
         let mut event_error = None;
         for event in worker.drain_events() {
@@ -418,6 +420,11 @@ impl NativeSessionIo for NativeRuntime {
     }
 
     fn recover_kms_pipeline(&mut self) -> NativeResult<()> {
+        // The legacy recovery backend does not establish a color bypass
+        // boundary on a modern FD. Retain pins and fail closed.
+        if !self.head.worker_quarantine.color_pins.is_empty(){
+            return Err(io::Error::other("modern color recovery requires explicit identity modeset").into());
+        }
         self.abandon_direct_fallback();
         if self.head.kms_backend.effective_kind() == KmsBackendKind::Atomic {
             self.head

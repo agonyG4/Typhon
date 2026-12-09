@@ -2455,6 +2455,7 @@ impl NativeRuntime {
             .is_some_and(|worker| worker.queue_depth() > 0)
             || !self.head.worker_quarantine.jobs.is_empty()
             || !self.head.worker_quarantine.cursor_sidecars.is_empty()
+            || !self.head.worker_quarantine.color_pins.is_empty()
             || !self.head.submitted_worker_ownership.is_empty()
             || !self.head.emergency_quarantined_worker_jobs.is_empty()
             || !self

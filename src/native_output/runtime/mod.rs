@@ -580,6 +580,7 @@ mod microturn_tests {
 struct KmsWorkerQuarantine {
     jobs: Vec<super::kms_worker::KmsCommitJob>,
     cursor_sidecars: Vec<super::kms_worker::CursorSidecar>,
+    color_pins: Vec<super::kms_worker::KmsColorProgram>,
 }
 
 struct PendingCursorJob {
@@ -1207,6 +1208,7 @@ impl Drop for NativeRuntime {
                         "KMS worker join failed: {error:?}"
                     )));
             }
+            self.head.worker_quarantine.color_pins.extend(worker.take_joined_color_pins());
             if let Err(error) = self.drain_kms_worker_events_for_teardown(&worker) {
                 self.termination.record_cleanup_error(error.as_ref());
             }

@@ -554,6 +554,12 @@ impl KmsCommitWorkerHandle {
         results.drain(..).collect()
     }
 
+    /// Only called after joining a quiesced worker. Retains uncertain
+    /// primary color ownership in the runtime's recovery quarantine.
+    pub(crate) fn take_joined_color_pins(&self)->smallvec::SmallVec<[super::KmsColorProgram;2]>{
+        self.shared.state.lock().unwrap_or_else(|p|p.into_inner()).color.take_unproven()
+    }
+
     pub(crate) fn take_fatal_jobs(&self) -> Vec<KmsWorkerFatalJob> {
         std::mem::take(
             &mut *self

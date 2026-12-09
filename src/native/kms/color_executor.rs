@@ -26,6 +26,7 @@ pub struct ModernPrimaryRequest<'a> {
     pub geometry: AtomicPlaneGeometry,
     pub cursor: Option<&'a AtomicCursorVisualState>,
     pub touch_cursor: bool,
+    pub overlays: &'a [super::AtomicOverlayUpdate],
     pub input_fence: Option<BorrowedFd<'a>>,
     pub request_out_fence: bool,
     pub content_type: DrmContentType,
@@ -420,6 +421,60 @@ impl ModernPrimaryExecutor {
         Ok(())
     }
 
+    fn append_identity_overlays(
+        &self,
+        args: ModernPrimaryRequest<'_>,
+        base: &mut AtomicRequest,
+    ) -> Result<(), AtomicKmsError> {
+        if args.kind == ColorTransitionKind::Apply && !args.overlays.is_empty() {
+            return Err(invalid("direct color primary cannot carry overlays"));
+        }
+        let active = super::color_lifecycle::active_overlays(&self.session, &self.pipeline)?;
+        if active
+            .iter()
+            .any(|id| !args.overlays.iter().any(|update| update.plane_id() == *id))
+        {
+            return Err(invalid("primary update omits an active overlay"));
+        }
+        for update in args.overlays {
+            let plane = self
+                .pipeline
+                .overlay_planes
+                .iter()
+                .find(|p| p.plane_id == update.plane_id())
+                .ok_or_else(|| invalid("overlay not admitted to modern session"))?;
+            if let super::AtomicOverlayUpdate::Attach {
+                framebuffer,
+                geometry,
+                ..
+            } = *update
+            {
+                let info = read_framebuffer_metadata(self.session.fd(), framebuffer)?;
+                let scope = ColorProgramScope {
+                    plane: plane.plane_id,
+                    role: AtomicPlaneRole::Overlay,
+                    fourcc: info.pixel_format,
+                    modifier: info.modifier[0],
+                    ..args.scope
+                };
+                if !metadata_matches(&info, scope, geometry)
+                    || !plane.supports_geometry(scope.fourcc, scope.modifier, geometry)
+                    || geometry
+                        .crtc_x
+                        .checked_add(geometry.crtc_w)
+                        .is_none_or(|x| x > args.geometry.crtc_w)
+                    || geometry
+                        .crtc_y
+                        .checked_add(geometry.crtc_h)
+                        .is_none_or(|y| y > args.geometry.crtc_h)
+                {
+                    return Err(invalid("modern overlay RGB metadata or geometry mismatch"));
+                }
+            }
+        }
+        base.append_overlay_updates(&self.pipeline, args.overlays)
+    }
+
     fn build(
         &self,
         args: ModernPrimaryRequest<'_>,
@@ -436,6 +491,7 @@ impl ModernPrimaryExecutor {
             AtomicRequest::primary_flip(p.plane, p.plane_props.fb_id, args.framebuffer)?
         };
         base.set_primary_geometry(p, args.geometry)?;
+        self.append_identity_overlays(args, &mut base)?;
         base.set_presentation_state_preserving_ctm(
             p,
             OutputPresentationMode::Vsync,

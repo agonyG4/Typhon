@@ -68,7 +68,6 @@ fn unsupported(detail: &'static str) -> KmsWorkerSubmitFailure {
 
 fn validate_job(job: &KmsCommitJob) -> Result<(), KmsWorkerSubmitFailure> {
     if job.presentation_mode() != OutputPresentationMode::Vsync
-        || !job.overlay.is_unchanged()
         || job.test_policy.effective() != KmsTestOnlyPolicy::Required
         || !job.primary_coverage.is_complete()
         || job.validate_executable_contract().is_err()
@@ -91,8 +90,19 @@ fn validate_job(job: &KmsCommitJob) -> Result<(), KmsWorkerSubmitFailure> {
 fn args<'a>(
     executor: &ModernPrimaryExecutor,
     job: &'a KmsCommitJob,
+    overlays: &'a [oblivion_one::native::kms::AtomicOverlayUpdate],
 ) -> Result<ModernPrimaryRequest<'a>, KmsWorkerSubmitFailure> {
     validate_job(job)?;
+    if !job
+        .overlay
+        .kms_updates()
+        .is_ok_and(|updates| updates.as_slice() == overlays)
+    {
+        return Err(unsupported(
+            "modern prepared overlays differ from owned job",
+        ));
+    }
+
     let KmsPrimaryUpdate::Framebuffer {
         framebuffer,
         in_fence,
@@ -134,6 +144,7 @@ fn args<'a>(
         geometry,
         cursor,
         touch_cursor: !matches!(job.cursor, KmsCursorUpdate::Unchanged),
+        overlays,
         input_fence: in_fence.as_ref().map(AsFd::as_fd),
         request_out_fence: *request_out_fence,
         content_type: job.content_type(),
@@ -151,6 +162,48 @@ impl KmsCommitExecutor for ModernColorWorkerExecutor {
         None
     }
 
+    fn test_with_prepared_overlays(
+        &self,
+        job: &KmsCommitJob,
+        overlays: &[oblivion_one::native::kms::AtomicOverlayUpdate],
+    ) -> Result<(), KmsWorkerSubmitFailure> {
+        if !job
+            .overlay
+            .kms_updates()
+            .is_ok_and(|updates| updates.as_slice() == overlays)
+        {
+            return Err(unsupported(
+                "modern prepared overlay test differs from owned job",
+            ));
+        }
+        self.test_only(job)
+    }
+
+    fn submit_with_prepared_overlays(
+        &self,
+        job: &KmsCommitJob,
+        overlays: &[oblivion_one::native::kms::AtomicOverlayUpdate],
+        _deltas: bool,
+        _confirmed: Option<(
+            OutputPresentationMode,
+            oblivion_one::compositor::DrmContentType,
+        )>,
+        _confirmed_overlays: &[oblivion_one::native::kms::AtomicOverlayUpdate],
+        _geometry: Option<oblivion_one::native::kms::AtomicPlaneGeometry>,
+        _cursor: Option<oblivion_one::native::kms::AtomicCursorVisualState>,
+    ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
+        if !job
+            .overlay
+            .kms_updates()
+            .is_ok_and(|updates| updates.as_slice() == overlays)
+        {
+            return Err(unsupported(
+                "modern prepared overlay submit differs from owned job",
+            ));
+        }
+        self.submit(job)
+    }
+
     fn test_only(&self, job: &KmsCommitJob) -> Result<(), KmsWorkerSubmitFailure> {
         let mut slot = self.qualified.lock().unwrap_or_else(|p| p.into_inner());
         // Never retain successful evidence from a different job when the
@@ -163,7 +216,11 @@ impl KmsCommitExecutor for ModernColorWorkerExecutor {
                     .map_err(|error| KmsWorkerSubmitFailure { error })?,
             )
         } else {
-            let args = args(&self.executor, job)?;
+            let overlays = job
+                .overlay
+                .kms_updates()
+                .map_err(|error| KmsWorkerSubmitFailure { error })?;
+            let args = args(&self.executor, job, &overlays)?;
             let transition = job
                 .owners
                 .color()
@@ -193,7 +250,11 @@ impl KmsCommitExecutor for ModernColorWorkerExecutor {
                 self.executor.submit_cursor(cursor_args(job)?, proof)
             }
             ModernQualification::Primary(proof) => {
-                let args = args(&self.executor, job)?;
+                let overlays = job
+                    .overlay
+                    .kms_updates()
+                    .map_err(|error| KmsWorkerSubmitFailure { error })?;
+                let args = args(&self.executor, job, &overlays)?;
                 job.validate_direct_fence_before_submit()
                     .map_err(|error| KmsWorkerSubmitFailure { error })?;
                 self.executor.submit_primary(

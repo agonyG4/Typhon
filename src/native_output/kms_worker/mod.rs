@@ -2,6 +2,7 @@
 
 mod bundle;
 mod color_transport;
+pub(crate) use color_transport::KmsColorProgram;
 mod cursor_sidecar;
 mod cursor_motion;
 mod motion_authority;
