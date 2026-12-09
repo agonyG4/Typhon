@@ -2111,6 +2111,37 @@ fn hidden_cursor_state_disables_both_cursor_plane_ids() {
 }
 
 #[test]
+fn confirmed_cursor_motion_writes_only_position() {
+    let pipeline = pipeline_with_cursor();
+    let old = visible_cursor();
+    let mut next = old;
+    next.x += 3;
+    next.y -= 5;
+    let (request, omitted) = AtomicRequest::cursor_motion_delta(&pipeline, Some(&next), Some(&old)).unwrap();
+    let props = &pipeline.cursor_plane.as_ref().unwrap().property_ids;
+    let serialized = request.serialize();
+    assert_eq!(serialized.properties, vec![props.crtc_x.0.get(), props.crtc_y.0.get()]);
+    assert!(omitted >= 8);
+    assert!(!request.touches_object_kind(DrmObjectKind::PrimaryPlane));
+    for changed in [
+        AtomicCursorVisualState { image_generation: next.image_generation + 1, ..next },
+        AtomicCursorVisualState { framebuffer_id: Some(100), ..next },
+        AtomicCursorVisualState { hotspot_x: next.hotspot_x + 1, ..next },
+        AtomicCursorVisualState { width: next.width + 1, ..next },
+    ] {
+        let (request, omitted) = AtomicRequest::cursor_motion_delta(&pipeline, Some(&changed), Some(&old)).unwrap();
+        assert_eq!(omitted, 0);
+        assert!(request.serialize().properties.len() >= 10);
+    }
+    let (_, omitted) = AtomicRequest::cursor_motion_delta(&pipeline, Some(&old), Some(&old)).unwrap();
+    assert_eq!(omitted, 0);
+    let (_, omitted) = AtomicRequest::cursor_motion_delta(&pipeline, Some(&old), None).unwrap();
+    assert_eq!(omitted, 0);
+    let (_, omitted) = AtomicRequest::cursor_motion_delta(&pipeline, None, Some(&old)).unwrap();
+    assert_eq!(omitted, 0);
+}
+
+#[test]
 fn cursor_only_request_does_not_touch_primary_plane() {
     let pipeline = pipeline_with_cursor();
     let request = AtomicRequest::cursor_only(&pipeline, Some(&visible_cursor())).unwrap();

@@ -78,6 +78,7 @@ pub(crate) trait KmsCommitExecutor: Send + Sync {
         confirmed: Option<(oblivion_one::compositor::OutputPresentationMode, DrmContentType)>,
         confirmed_overlays: &[AtomicOverlayUpdate],
         _confirmed_geometry: Option<AtomicPlaneGeometry>,
+        _confirmed_cursor: Option<oblivion_one::native::kms::AtomicCursorVisualState>,
     ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
         if deltas_enabled {
             self.submit_with_confirmed_planes(job, confirmed, confirmed_overlays)
@@ -301,6 +302,7 @@ impl KmsCommitWorkerHandle {
     ) -> Result<Self, KmsCommitWorkerStartError> {
         Self::start(Arc::new(AtomicKmsWorkerExecutor {
             submitter,
+            cursor_deltas_rejected: std::sync::atomic::AtomicBool::new(false),
             property_deltas: std::env::var_os("TYPHON_KMS_PROPERTY_DELTAS")
                 .is_none_or(|v| v == "1"),
         }))
@@ -907,6 +909,17 @@ impl ExecutingDirectCandidateGuard {
         } else {
             Default::default()
         };
+        // Only a cursor-only submission establishes this proof.
+        // Primary/overlay commits conservatively break the chain.
+        state.pending_cursor = if state.property_deltas_enabled
+            && matches!(job.primary, KmsPrimaryUpdate::Unchanged)
+            && updates.is_empty() && !job.presentation_mode().is_async()
+        {
+            match job.cursor {
+                KmsCursorUpdate::Set(cursor) if cursor.visible => Some(cursor),
+                _ => None,
+            }
+        } else { None };
         state.inflight = Some(WorkerInFlight {
             primary_geometry: job.primary_geometry,
             bundle,
@@ -958,6 +971,7 @@ impl Drop for ExecutingDirectCandidateGuard {
 #[derive(Debug)]
 pub(crate) struct AtomicKmsWorkerExecutor {
     pub(super) submitter: AtomicCommitSubmitter,
+    pub(super) cursor_deltas_rejected: std::sync::atomic::AtomicBool,
     pub(super) property_deltas: bool,
 }
 
@@ -1500,6 +1514,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     } else {
                         None
                     };
+                    let confirmed_cursor = if confirmed == Some((job.presentation_mode(), job.content_type())) {
+                        state.confirmed_cursor
+                    } else { None };
                     let confirmed_geometry = if deltas_enabled {
                         state.confirmed_presentation.and_then(|proof| proof.geometry_for_job(&job))
                     } else { None };
@@ -1545,7 +1562,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                             shared.metrics.overlay_test_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         executor.submit_with_prepared_overlays(&job, updates,
-                            deltas_enabled, confirmed, &confirmed_overlays, confirmed_geometry)
+                            deltas_enabled, confirmed, &confirmed_overlays, confirmed_geometry, confirmed_cursor)
                     }));
                     let submit_returned_at = monotonic_now_ns();
                     if deltas_enabled {
@@ -2688,6 +2705,13 @@ mod scaled_primary_probe_tests {
                 });
                 state.phase = KmsWorkerPhase::KernelInFlight;
                 if enabled {
+                    let cursor = oblivion_one::native::kms::AtomicCursorVisualState {
+                        visible: true,
+                        framebuffer_id: Some(99),
+                        ..oblivion_one::native::kms::AtomicCursorVisualState::hidden(64, 64)
+                    };
+                    state.confirmed_cursor = Some(cursor);
+                    state.pending_cursor = Some(cursor);
                     state.confirmed_presentation =
                         Some(super::super::queue::ConfirmedPresentationProperties {
                             primary_geometry: job.primary_geometry,
@@ -2704,6 +2728,8 @@ mod scaled_primary_probe_tests {
             let state = shared.state.lock().unwrap();
             assert!(!state.property_deltas_enabled);
             assert!(state.confirmed_presentation.is_none());
+            assert!(state.confirmed_cursor.is_none());
+            assert!(state.pending_cursor.is_none());
             assert_eq!(
                 shared.metrics.snapshot().property_delta_invalidations,
                 u64::from(enabled)

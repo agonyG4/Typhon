@@ -1112,6 +1112,36 @@ impl AtomicRequest {
         Ok(request)
     }
 
+    /// Only a confirmed identical visible image can use the position fast path.
+    pub(super) fn cursor_motion_delta(
+        pipeline: &AtomicPipelineProperties,
+        cursor: Option<&AtomicCursorVisualState>,
+        confirmed: Option<&AtomicCursorVisualState>,
+    ) -> Result<(Self, u8), AtomicKmsError> {
+        if let (Some(next), Some(old), Some(plane)) = (cursor, confirmed, pipeline.cursor_plane.as_ref()) {
+            let mut previous = *old;
+            previous.x = next.x;
+            previous.y = next.y;
+            if next.visible && old.visible && previous == *next
+                && let AtomicCursorPlaneAssignment::Enabled { crtc_x, crtc_y, .. } =
+                    cursor_plane_assignment(pipeline, Some(next))?
+                && let AtomicCursorPlaneAssignment::Enabled { crtc_x: old_x, crtc_y: old_y, .. } =
+                    cursor_plane_assignment(pipeline, Some(old))?
+                && (crtc_x != old_x || crtc_y != old_y)
+            {
+                let mut request = Self::new();
+                let props = &plane.property_ids;
+                request.set_cursor_plane(plane.plane_id(), props.crtc_x, crtc_x)?;
+                request.set_cursor_plane(plane.plane_id(), props.crtc_y, crtc_y)?;
+                let omitted = 8 + u8::from(props.rotation.is_some())
+                    + u8::from(plane.alpha_maximum.is_some() && props.alpha.is_some())
+                    + u8::from(plane.pixel_blend_mode_premultiplied.is_some() && props.pixel_blend_mode.is_some());
+                return Ok((request, omitted));
+            }
+        }
+        Self::cursor_only(pipeline, cursor).map(|request| (request, 0))
+    }
+
     pub fn primary_flip_with_fences(
         pipeline: &AtomicPipelineProperties,
         framebuffer: FramebufferId,

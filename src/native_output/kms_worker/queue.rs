@@ -480,6 +480,8 @@ pub(crate) struct WorkerState {
     pub(crate) confirmed_presentation: Option<ConfirmedPresentationProperties>,
     // Only acknowledged hardware state may suppress an overlay property
     // write. Pending assignments remain private until the exact flip ACK.
+    pub(crate) confirmed_cursor: Option<oblivion_one::native::kms::AtomicCursorVisualState>,
+    pub(crate) pending_cursor: Option<oblivion_one::native::kms::AtomicCursorVisualState>,
     pub(crate) confirmed_overlays: ConfirmedOverlayAssignments,
     pub(crate) pending_overlays: ConfirmedOverlayAssignments,
     pub(crate) property_deltas_enabled: bool,
@@ -560,6 +562,8 @@ impl ConfirmedPresentationProperties {
 }
 impl WorkerShared {
     pub(crate) fn invalidate_presentation_properties_locked(&self, state: &mut WorkerState) {
+        state.confirmed_cursor = None;
+        state.pending_cursor = None;
         state.confirmed_overlays.clear();
         state.pending_overlays.clear();
         if state.confirmed_presentation.take().is_some() {
@@ -760,6 +764,8 @@ impl WorkerShared {
                 cursor_sidecar: CursorSidecarMailbox::default(),
                 established_base: None,
                 confirmed_presentation: None,
+                confirmed_cursor: None,
+                pending_cursor: None,
                 confirmed_overlays: Default::default(),
                 pending_overlays: Default::default(),
                 property_deltas_enabled: enabled,

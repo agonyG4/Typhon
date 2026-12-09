@@ -218,6 +218,7 @@ impl KmsCommitWorkerHandle {
             .cursor_sidecar
             .take_must_bundle_with(inflight.transaction_id);
         if state.property_deltas_enabled {
+            state.confirmed_cursor = state.pending_cursor.take();
             state.confirmed_overlays = std::mem::take(&mut state.pending_overlays);
             state.confirmed_presentation = inflight.presentation_properties.map(|values| {
                 super::super::queue::ConfirmedPresentationProperties {

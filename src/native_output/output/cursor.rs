@@ -1110,29 +1110,42 @@ pub(crate) fn client_cursor_image(
         output_scale,
     )
     .ok()?;
-    let (pixels, (source_width, source_height)) = transform_cursor_pixels(
-        pixels,
-        source_size.width,
-        source_size.height,
-        surface.buffer_transform,
-    )?;
+    // Avoid a temporary pixel allocation for the usual untransformed cursor.
+    let (pixels, (source_width, source_height)) =
+        if surface.buffer_transform == wayland_server::protocol::wl_output::Transform::Normal {
+            let width = usize::try_from(source_size.width).ok()?;
+            let height = usize::try_from(source_size.height).ok()?;
+            (std::borrow::Cow::Borrowed(pixels.get(..width.checked_mul(height)?)?), (width, height))
+        } else {
+            let (transformed, extent) = transform_cursor_pixels(
+                pixels, source_size.width, source_size.height, surface.buffer_transform,
+            )?;
+            (std::borrow::Cow::Owned(transformed), extent)
+        };
     let target_width = usize::try_from(geometry.physical_size.width).ok()?;
     let target_height = usize::try_from(geometry.physical_size.height).ok()?;
-    let mut normalized = vec![0; target_width.checked_mul(target_height)?];
-    for y in 0..target_height {
-        let source_y = y.saturating_mul(source_height) / target_height;
-        for x in 0..target_width {
-            let source_x = x.saturating_mul(source_width) / target_width;
-            let pixel = pixels[source_y * source_width + source_x];
-            normalized[y * target_width + x] = if surface.alpha_is_identity() { pixel } else {
-                let factor = u64::from(surface.alpha_multiplier);
-                [0, 8, 16, 24].into_iter().fold(0u32, |out, shift| {
-                    let component = u64::from((pixel >> shift) & 255);
-                    out | ((((component * factor + u64::from(u32::MAX) / 2) / u64::from(u32::MAX)) as u32) << shift)
-                })
-            };
+    let alpha_identity = surface.alpha_is_identity();
+    let normalized = if alpha_identity && target_width == source_width && target_height == source_height {
+        // Borrowed pixels require one owned copy; transformed pixels move without copying.
+        pixels.into_owned()
+    } else {
+        let mut normalized = vec![0; target_width.checked_mul(target_height)?];
+        for y in 0..target_height {
+            let source_y = y.saturating_mul(source_height) / target_height;
+            for x in 0..target_width {
+                let source_x = x.saturating_mul(source_width) / target_width;
+                let pixel = pixels[source_y * source_width + source_x];
+                normalized[y * target_width + x] = if alpha_identity { pixel } else {
+                    let factor = u64::from(surface.alpha_multiplier);
+                    [0, 8, 16, 24].into_iter().fold(0u32, |out, shift| {
+                        let component = u64::from((pixel >> shift) & 255);
+                        out | ((((component * factor + u64::from(u32::MAX) / 2) / u64::from(u32::MAX)) as u32) << shift)
+                    })
+                };
+            }
         }
-    }
+        normalized
+    };
     CompositorCursorImage::from_argb8888(
         normalized,
         geometry.physical_size.width,

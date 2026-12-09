@@ -538,14 +538,34 @@ impl AtomicCommitSubmitter {
         presentation_mode: OutputPresentationMode,
         content_type: DrmContentType,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
+        self.submit_cursor_delta(cursor, token, test_only, presentation_mode, content_type, None, None)
+    }
+
+    /// The worker provides confirmed values only after an exact flip ACK.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_cursor_delta(
+        &self,
+        cursor: Option<&AtomicCursorVisualState>,
+        token: PageFlipToken,
+        test_only: bool,
+        presentation_mode: OutputPresentationMode,
+        content_type: DrmContentType,
+        confirmed_cursor: Option<&AtomicCursorVisualState>,
+        confirmed_presentation: Option<(OutputPresentationMode, DrmContentType)>,
+    ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
         if presentation_mode.is_async() {
             return Err(AtomicKmsError::new(
                 AtomicKmsErrorKind::Unsupported,
                 "Async pageflip cannot mutate cursor-plane state",
             ));
         }
-        let mut request = AtomicRequest::cursor_only(&self.pipeline, cursor)?;
-        request.set_presentation_state(&self.pipeline, presentation_mode, content_type)?;
+        let (mut request, cursor_omissions) = AtomicRequest::cursor_motion_delta(
+            &self.pipeline, cursor, if test_only { None } else { confirmed_cursor },
+        )?;
+        let omitted_properties = cursor_omissions + request.set_presentation_state_delta(
+            &self.pipeline, presentation_mode, content_type,
+            if test_only { None } else { confirmed_presentation },
+        )?;
         let submission = if test_only {
             AtomicSubmission::test_only(request)
         } else {
@@ -570,7 +590,7 @@ impl AtomicCommitSubmitter {
         )?;
         Ok(AtomicFlipSubmission {
             out_fence: None,
-            omitted_properties: 0,
+            omitted_properties,
         })
     }
 

@@ -141,7 +141,7 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
         confirmed_overlays: &[oblivion_one::native::kms::AtomicOverlayUpdate],
     ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
         let overlay = job.overlay.kms_updates().map_err(|error| KmsWorkerSubmitFailure { error })?;
-        self.submit_with_prepared_overlays(job, &overlay, self.property_deltas, confirmed, confirmed_overlays, None)
+        self.submit_with_prepared_overlays(job, &overlay, self.property_deltas, confirmed, confirmed_overlays, None, None)
     }
 
     fn submit_with_prepared_overlays(
@@ -150,6 +150,7 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
         confirmed: Option<(oblivion_one::compositor::OutputPresentationMode, oblivion_one::compositor::DrmContentType)>,
         confirmed_overlays: &[AtomicOverlayUpdate],
         confirmed_geometry: Option<oblivion_one::native::kms::AtomicPlaneGeometry>,
+        confirmed_cursor: Option<oblivion_one::native::kms::AtomicCursorVisualState>,
     ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
         let deltas_enabled = self.property_deltas && deltas_enabled;
         let confirmed = if deltas_enabled { confirmed } else { None };
@@ -274,13 +275,30 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => {
                 self.submitter.submit_overlay_only(overlay, job.token, false)
             },
-            KmsPrimaryUpdate::Unchanged => self.submitter.submit_cursor(
-                cursor,
-                job.token,
-                false,
-                presentation_mode,
-                content_type,
-            ),
+            KmsPrimaryUpdate::Unchanged => {
+                use std::sync::atomic::Ordering;
+                let proof = confirmed_cursor.as_ref().filter(|_| {
+                    deltas_enabled && confirmed.is_some()
+                        && !self.cursor_deltas_rejected.load(Ordering::Relaxed)
+                });
+                // Only an actual confirmed cursor commit proves that the
+                // persistent presentation properties were written as well.
+                let result = self.submitter.submit_cursor_delta(
+                    cursor, job.token, false, presentation_mode, content_type,
+                    proof, confirmed.filter(|_| proof.is_some()),
+                );
+                // A rejected atomic ioctl has not changed hardware state.
+                // Retry the full request once on capability errors only;
+                // EBUSY and other transient failures retain existing recovery.
+                if proof.is_some() && result.as_ref().err().is_some_and(|error| {
+                    matches!(error.raw_os_error(), Some(libc::EINVAL) | Some(libc::EOPNOTSUPP))
+                }) {
+                    self.cursor_deltas_rejected.store(true, Ordering::Relaxed);
+                    self.submitter.submit_cursor(cursor, job.token, false, presentation_mode, content_type)
+                } else {
+                    result
+                }
+            },
         };
         submission
             .map(|submission| KmsWorkerSubmission {
