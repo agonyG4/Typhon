@@ -852,3 +852,48 @@ inventory and allocated blobs were used to construct apply/restore
 requests with a synthetic framebuffer ID for inspection only. No
 TEST_ONLY or real atomic ioctl was performed by the probe. The
 compiled native::kms library filter passed 159 tests serially.
+
+### P15.5.3 — worker color transport and physical acknowledgement ledger
+
+Introduce an owned DRM file-description token for immutable color programs
+that must cross threads. The cache and pins share an owned FD (no borrowed
+raw descriptor or new per-frame dup); the FD and blob IDs survive transfer
+and cache drop. The modern session must be quiesced and every pin released
+before DRM master/session teardown. The borrowed inspection API remains.
+Owned preparation constructs assignments from the final base request;
+the caller must retain its transition pins for any later ioctl.
+
+An optional color program rides the existing bundle owners and thus the
+queued job, submitted ownership and failure path. Require a complete
+synchronous primary, required TEST_ONLY, correct output/epoch/CRTC/role,
+and no overlay changes for this initial contract. Apply is direct-only
+and must match the lease's primary plane, FourCC, modifier and revision.
+Restore is composed-only; composed buffer format and actual framebuffer
+metadata must still be resolved by a modern executor. Do not learn
+legacy primary validation from a color job or use the legacy combined
+overlay caches or property-delta proofs while a modern program is owned.
+
+A separate bounded ledger in the existing WorkerState retains pending and
+current program pins. A successful submission associates pending ownership
+with the exact existing bundle identity; only the matching pageflip ACK
+promotes it. Rejection/invalidation removes evidence, not the live pin.
+The previously confirmed transition is retired after acknowledged
+replacement, including explicit bypass. The pending/current transitions
+retain both apply and restore pins until retirement; no separate worker,
+timer, eventfd or unbounded history. Scope changes conservatively invalidate
+evidence. No proof is reused to skip a modern TEST_ONLY.
+
+The legacy atomic executor explicitly refuses color payloads before
+TEST_ONLY or real submission. Modern executor creation, final bundle
+construction, full restore and teardown ownership, and actual
+TEST_ONLY/pageflip qualification are still pending. No caller enqueues
+modern jobs in production. This is transport/acknowledgement scaffolding,
+not enabled physical color offload. Do not enable the modern client
+capability on the current production session. No installation or restart.
+
+Validation: color-session 4 passed, including real NVIDIA blobs moved
+across threads after cache drop; native DRM/KMS 160 passed; native KMS
+worker 249 passed serially, including the exact-ACK ledger test.
+Initial test compilation used an incorrect bundle-ID constructor;
+corrected before the final suites. No physical color TEST_ONLY or
+atomic commit. Concurrent input changes were left untouched.

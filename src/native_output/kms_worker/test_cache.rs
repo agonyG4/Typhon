@@ -38,7 +38,7 @@ impl OverlayRejectionKey {
     pub(super) fn for_job(job: &KmsCommitJob, state: &WorkerState,
         updates: &[AtomicOverlayUpdate], color_revision: Option<u64>) -> Option<Self>
     {
-        if !state.property_deltas_enabled
+        if job.owners.color().is_some() || state.color.owns_color() || !state.property_deltas_enabled
             || !job.primary_coverage.is_complete()
             || !matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
             || job.presentation_mode().is_async()
@@ -166,7 +166,7 @@ impl OptionalOverlayTestKey {
     }
 
     pub(super) fn for_job(job: &KmsCommitJob, state: &WorkerState, overlays: &[AtomicOverlayUpdate], color_revision: Option<u64>) -> Option<Self> {
-        if !state.property_deltas_enabled
+        if job.owners.color().is_some() || state.color.owns_color() || !state.property_deltas_enabled
             || !job.primary_coverage.is_complete()
             || !matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
             || job.presentation_mode() != OutputPresentationMode::Vsync

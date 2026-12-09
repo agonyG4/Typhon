@@ -31,6 +31,7 @@ pub(crate) struct KmsBundleOwners {
     primary: Option<KmsPrimaryOwner>,
     cursor: Option<KmsCursorOwner>,
     overlay: Option<Arc<OutputTransaction>>,
+    color: Option<super::color_transport::KmsColorProgram>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +60,7 @@ impl KmsBundleOwners {
         primary: Option<KmsPrimaryOwner>,
         cursor: Option<KmsCursorOwner>,
     ) -> Result<Self, KmsBundleOwnerError> {
-        let owners = Self { primary, cursor, overlay: None };
+        let owners = Self { primary, cursor, overlay: None, color: None };
         let Some(first) = owners
             .primary
             .as_ref()
@@ -102,6 +103,7 @@ impl KmsBundleOwners {
             primary: None,
             cursor: None,
             overlay: None,
+            color: None,
         }
     }
 
@@ -118,7 +120,7 @@ impl KmsBundleOwners {
             {
                 return Err(KmsBundleOwnerError::CursorRevisionMismatch);
             }
-            return Ok(Self { primary: None, cursor: None, overlay: Some(transaction) });
+            return Ok(Self { primary: None, cursor: None, overlay: Some(transaction), color: None });
         }
         let primary =
             kind.is_primary().then(|| KmsPrimaryOwner {
@@ -143,6 +145,14 @@ impl KmsBundleOwners {
             }
         };
         Self::new(primary, cursor)
+    }
+
+    pub(crate) fn color(&self) -> Option<&super::color_transport::KmsColorProgram> {
+        self.color.as_ref()
+    }
+
+    pub(crate) fn set_color(&mut self, program: super::color_transport::KmsColorProgram) {
+        self.color = Some(program);
     }
 
     pub(crate) fn primary(&self) -> Option<&KmsPrimaryOwner> {

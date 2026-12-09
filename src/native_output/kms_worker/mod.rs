@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 mod bundle;
+mod color_transport;
 mod cursor_sidecar;
 mod dependency;
 mod metrics;

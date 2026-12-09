@@ -36,6 +36,10 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
     fn test_with_prepared_overlays(
         &self, job: &KmsCommitJob, overlay: &[AtomicOverlayUpdate],
     ) -> Result<(), KmsWorkerSubmitFailure> {
+        if job.owners.color().is_some() {
+            return Err(KmsWorkerSubmitFailure::new(AtomicKmsErrorKind::Unsupported,
+                "modern color job requires a modern executor"));
+        }
         let presentation_mode = job.presentation_mode();
         let content_type = job.content_type();
         if presentation_mode.is_async() && matches!(&job.primary, KmsPrimaryUpdate::Unchanged) {
@@ -154,6 +158,10 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
     ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
         let deltas_enabled = self.property_deltas && deltas_enabled;
         let confirmed = if deltas_enabled { confirmed } else { None };
+        if job.owners.color().is_some() {
+            return Err(KmsWorkerSubmitFailure::new(AtomicKmsErrorKind::Unsupported,
+                "modern color job requires a modern executor"));
+        }
         let presentation_mode = job.presentation_mode();
         let content_type = job.content_type();
         if presentation_mode.is_async() && matches!(&job.primary, KmsPrimaryUpdate::Unchanged) {

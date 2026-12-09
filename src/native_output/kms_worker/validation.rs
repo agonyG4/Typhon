@@ -11,6 +11,7 @@ pub(super) fn invalidate_queued_dependents(
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.color.owns_color() { state.color.invalidate(); }
         let established = state.established_base;
         // The queue is bounded to one successor. Remove in place instead of
         // rebuilding and reallocating the entire queue on invalidation.
@@ -228,6 +229,7 @@ impl KmsCommitWorkerHandle {
                 }
             });
         }
+        state.color.ack(inflight.bundle);
         state.established_base = Some(EstablishedKmsBase::Bundle(inflight.bundle));
         let suppress_next_submit = matches!(
             state.lifecycle,

@@ -217,6 +217,17 @@ impl<I: ColorBlobIo> ColorTransition<I> {
         Arc::ptr_eq(&self.target.0.session, session)
     }
 
+    pub fn scope_for(&self, kind: ColorTransitionKind) -> ColorProgramScope {
+        match kind {
+            ColorTransitionKind::Apply => self.target.scope(),
+            ColorTransitionKind::Restore => self.restore.scope(),
+        }
+    }
+
+    pub fn same_transition(&self, other: &Self) -> bool {
+        self.target.same_program(&other.target) && self.restore.same_program(&other.restore)
+    }
+
     pub(super) fn selector(&self) -> super::PropertyId {
         self.target.0.program.selector()
     }

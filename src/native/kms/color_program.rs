@@ -322,6 +322,22 @@ impl ColorBlobIo for DrmColorBlobIo<'_> {
     }
 }
 
+/// A DRM file description kept alive by every queued/confirmed program.
+/// Construct from an owned session FD, not a borrowed raw integer.
+#[derive(Debug, Clone)]
+pub struct OwnedColorBlobIo(pub(super) std::sync::Arc<std::os::fd::OwnedFd>);
+
+impl ColorBlobIo for OwnedColorBlobIo {
+    fn create(&self, bytes: &mut [u8]) -> Result<BlobId, AtomicKmsError> {
+        use std::os::fd::AsFd;
+        DrmColorBlobIo(self.0.as_fd()).create(bytes)
+    }
+    fn destroy(&self, id: BlobId) {
+        use std::os::fd::AsFd;
+        DrmColorBlobIo(self.0.as_fd()).destroy(id)
+    }
+}
+
 pub type MaterializedColorProgram<'fd> = BoundProgram<DrmColorBlobIo<'fd>>;
 
 /// Owns the property blobs. Drop releases every successfully created blob,

@@ -478,6 +478,7 @@ pub(crate) struct WorkerState {
     pub(crate) cursor_sidecar: CursorSidecarMailbox,
     pub(crate) established_base: Option<EstablishedKmsBase>,
     pub(crate) confirmed_presentation: Option<ConfirmedPresentationProperties>,
+    pub(crate) color: super::color_transport::ColorFlipLedger,
     // Only acknowledged hardware state may suppress an overlay property
     // write. Pending assignments remain private until the exact flip ACK.
     pub(crate) confirmed_cursor: Option<oblivion_one::native::kms::AtomicCursorVisualState>,
@@ -562,6 +563,7 @@ impl ConfirmedPresentationProperties {
 }
 impl WorkerShared {
     pub(crate) fn invalidate_presentation_properties_locked(&self, state: &mut WorkerState) {
+        state.color.invalidate();
         state.confirmed_cursor = None;
         state.pending_cursor = None;
         state.confirmed_overlays.clear();
@@ -764,6 +766,7 @@ impl WorkerShared {
                 cursor_sidecar: CursorSidecarMailbox::default(),
                 established_base: None,
                 confirmed_presentation: None,
+                color: Default::default(),
                 confirmed_cursor: None,
                 pending_cursor: None,
                 confirmed_overlays: Default::default(),
@@ -823,6 +826,7 @@ impl WorkerShared {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         debug_assert!(state.inflight.is_none());
+        if state.color.owns_color() { state.color.invalidate(); }
         if state.confirmed_presentation.is_some_and(|confirmed| {
             confirmed.bundle.output_id != output_id
                 || confirmed.bundle.output_generation != output_generation

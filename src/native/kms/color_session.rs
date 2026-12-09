@@ -271,6 +271,68 @@ impl PreparedColorBundle<'_, '_> {
     }
 }
 
+/// Owned equivalent of the borrowed discovery token. Designed for transfer
+/// to a future modern executor; the owned FD stays alive as long as any
+/// color blob pin exists. The caller must quiesce and release all pins before
+/// relinquishing the DRM master/session. This does not enable client caps.
+pub struct OwnedModernColorSession {
+    fd: Arc<std::os::fd::OwnedFd>,
+    identity: Arc<()>,
+    inventory: ColorSessionInventory,
+}
+
+pub type OwnedColorTransition = ColorTransition<super::color_program::OwnedColorBlobIo>;
+
+impl OwnedModernColorSession {
+    pub fn discover(fd: std::os::fd::OwnedFd) -> Result<Self, AtomicKmsError> {
+        use std::os::fd::AsFd;
+        let session = ModernColorSession::discover(fd.as_fd())?;
+        let ModernColorSession {
+            inventory,
+            identity,
+            ..
+        } = session;
+        Ok(Self {
+            fd: Arc::new(fd),
+            identity,
+            inventory,
+        })
+    }
+
+    pub fn discover_pipeline(&self, plane: PlaneId) -> Result<PlaneColorPipelines, AtomicKmsError> {
+        use std::os::fd::AsFd;
+        if !self
+            .inventory
+            .planes
+            .iter()
+            .any(|p| p.plane == plane && p.selector.is_some())
+        {
+            return Err(invalid("plane lacks session color pipeline"));
+        }
+        PlaneColorPipelines::discover_on_enabled_fd(self.fd.as_fd(), plane)
+    }
+
+    pub fn cache(&self) -> ColorProgramCache<super::color_program::OwnedColorBlobIo> {
+        ColorProgramCache::with_session(
+            super::color_program::OwnedColorBlobIo(Arc::clone(&self.fd)),
+            Arc::clone(&self.identity),
+        )
+    }
+
+    /// Build from the *final* base request (after cursor/overlay decisions).
+    /// No real-submit API until the complete modern executor is wired.
+    pub fn prepare(
+        &self,
+        base: &AtomicRequest,
+        transition: &OwnedColorTransition,
+        kind: ColorTransitionKind,
+        scope: ColorProgramScope,
+    ) -> Result<AtomicRequest, AtomicKmsError> {
+        self.inventory
+            .append_bundle(&self.identity, base, Some((transition, kind, scope)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,6 +544,75 @@ mod tests {
             .unwrap();
         assert!(inv.append_bundle::<FakeIo>(&session, &bad, None).is_err());
     }
+    #[test]
+    fn color_session_owned_transport_keeps_real_blobs_alive_across_threads() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<OwnedColorTransition>();
+        send_sync::<OwnedModernColorSession>();
+        let Some(path) = std::env::var_os("TYPHON_TEST_COLOR_DEVICE") else {
+            return;
+        };
+        let plane = PlaneId::new(
+            std::env::var("TYPHON_TEST_COLOR_PLANE")
+                .unwrap()
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        let file = PlaneColorPipelines::open_probe_file(std::path::Path::new(&path)).unwrap();
+        let session = OwnedModernColorSession::discover(file.into()).unwrap();
+        let inv = session.discover_pipeline(plane).unwrap();
+        let entry = session
+            .inventory
+            .planes()
+            .iter()
+            .find(|p| p.plane == plane)
+            .unwrap();
+        let scope = ColorProgramScope {
+            output: OutputId::from_raw(1).unwrap(),
+            epoch: 1,
+            crtc: 42,
+            plane,
+            role: entry.role,
+            fourcc: u32::from_le_bytes(*b"XR24"),
+            modifier: 0,
+            revision: 0,
+        };
+        let mut cache = session.cache();
+        let a = cache
+            .get_or_prepare(
+                scope,
+                ColorProgram::compile(&inv, &[ColorTransformOp::Matrix3x4([0.5; 12])]).unwrap(),
+            )
+            .unwrap();
+        let b = cache
+            .get_or_prepare(scope, ColorProgram::compile(&inv, &[]).unwrap())
+            .unwrap();
+        let transition = OwnedColorTransition::new(a, b).unwrap();
+        let base = AtomicRequest::primary_flip(
+            plane,
+            PlanePropertyId(entry.framebuffer),
+            FramebufferId::new(1).unwrap(),
+        )
+        .unwrap();
+        drop(cache);
+        std::thread::spawn(move || {
+            let a = session
+                .prepare(&base, &transition, ColorTransitionKind::Apply, scope)
+                .unwrap();
+            let b = session
+                .prepare(&base, &transition, ColorTransitionKind::Apply, scope)
+                .unwrap();
+            assert_eq!(a, b);
+            let restore = session
+                .prepare(&base, &transition, ColorTransitionKind::Restore, scope)
+                .unwrap();
+            assert_eq!(restore.assignment_count(), 2);
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn color_session_real_inventory_and_bundle_preparation() {
         use std::os::fd::AsFd;

@@ -924,10 +924,15 @@ impl ExecutingDirectCandidateGuard {
                 _ => None,
             }
         } else { None };
+        if let Some(program) = job.owners.color() {
+            state.color.submit(bundle, program.clone());
+        } else if state.color.owns_color() {
+            state.color.invalidate();
+        }
         state.inflight = Some(WorkerInFlight {
             primary_geometry: job.primary_geometry,
             bundle,
-            presentation_properties: state.property_deltas_enabled.then_some(presentation),
+            presentation_properties: (state.property_deltas_enabled && !state.color.owns_color()).then_some(presentation),
             token: job.token,
             transaction_id: job.transaction_id,
             output_generation: job.output_epoch.get(),
@@ -1508,7 +1513,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     None
                 } else {
                     set_worker_phase_locked(&mut state, KmsWorkerPhase::SubmitIoctl);
-                    let deltas_enabled = state.property_deltas_enabled;
+                    let deltas_enabled = state.property_deltas_enabled && !state.color.owns_color() && job.owners.color().is_none();
                     let cached_confirmation_valid = cached_overlay_test
                         && overlay_test_key.as_ref().is_some_and(|key| key.confirmation_still_matches(&state, executor.overlay_test_color_revision()));
                     let confirmed = if deltas_enabled {
