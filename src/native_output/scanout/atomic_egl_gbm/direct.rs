@@ -442,6 +442,168 @@ fn assign_overlay_planes(
     assigned
 }
 
+/// Optimize the *whole* feasible overlay assignment, not each plane in
+/// isolation. Cardinality is the first objective, visible area the second
+/// (a proxy for composition work), and retained physical assignments the
+/// third. No bandwidth or GPU-time estimate is implied by pixel area.
+///
+/// With at most eight windows and sixteen distinct planes the exact solver
+/// uses 256 subset states, no heap allocation, and bounded work. The ordinary
+/// all-assigned/all-preferences-retained case returns the existing matching.
+fn assign_overlay_planes_weighted(
+    eligible: &[&[u32]],
+    preferred: &[Option<u32>],
+    pixel_weights: &[u64],
+) -> smallvec::SmallVec<[Option<u32>; 8]> {
+    let baseline = assign_overlay_planes(eligible, preferred);
+    let count = eligible.len();
+    if count == 0 || count > 8 || pixel_weights.len() != count {
+        return baseline;
+    }
+    let retained = |index: usize, plane: u32| {
+        preferred.get(index).copied().flatten() == Some(plane)
+    };
+    let score = |assignment: &[Option<u32>]| {
+        assignment.iter().enumerate().fold((0usize, 0u128, 0u8), |mut score, (index, plane)| {
+            if let Some(plane) = *plane {
+                score.0 += 1;
+                score.1 += u128::from(pixel_weights[index]);
+                score.2 += u8::from(retained(index, plane));
+            }
+            score
+        })
+    };
+    let baseline_score = score(&baseline);
+    let retention_bound = eligible.iter().enumerate().filter(|(index, planes)| {
+        preferred.get(*index).copied().flatten().is_some_and(|p| planes.contains(&p))
+    }).count();
+    if baseline_score.0 == count && usize::from(baseline_score.2) == retention_bound {
+        return baseline;
+    }
+    let mut planes = smallvec::SmallVec::<[u32; 16]>::new();
+    for &plane in eligible.iter().flat_map(|edges| edges.iter()) {
+        if !planes.contains(&plane) {
+            if planes.len() == 16 {
+                return baseline;
+            }
+            planes.push(plane);
+        }
+    }
+    // Each subset stores its best retention count and packed plane indices.
+    // Five bits per candidate hold 0 (unassigned) or 1..=16.
+    // Iterate masks downward: a state created by this plane cannot be
+    // consumed again by the same plane.
+    const UNREACHABLE: u8 = u8::MAX;
+    let mut states = [(UNREACHABLE, 0u64); 256];
+    states[0] = (0, 0);
+    let limit = 1usize << count;
+    for (plane_index, &plane) in planes.iter().enumerate() {
+        let edges = eligible.iter().enumerate().fold(0usize, |mask, (index, edges)| {
+            mask | (usize::from(edges.contains(&plane)) << index)
+        });
+        for mask in (0..limit).rev() {
+            let (retention, packed) = states[mask];
+            if retention == UNREACHABLE {
+                continue;
+            }
+            let mut available = edges & !mask;
+            while available != 0 {
+                let index = available.trailing_zeros() as usize;
+                let bit = 1usize << index;
+                available &= !bit;
+                let next = mask | bit;
+                let next_retention = retention + u8::from(retained(index, plane));
+                if states[next].0 == UNREACHABLE || next_retention > states[next].0 {
+                    states[next] = (
+                        next_retention,
+                        packed | (((plane_index + 1) as u64) << (index * 5)),
+                    );
+                }
+            }
+        }
+    }
+    let mut best_score = baseline_score;
+    let mut best_packed = None;
+    for (mask, &(retention, packed)) in states[..limit].iter().enumerate() {
+        if retention == UNREACHABLE {
+            continue;
+        }
+        let pixels = pixel_weights.iter().enumerate()
+            .filter(|(index, _)| mask & (1usize << index) != 0)
+            .map(|(_, &pixels)| u128::from(pixels)).sum::<u128>();
+        let candidate_score = (mask.count_ones() as usize, pixels, retention);
+        if candidate_score > best_score {
+            best_score = candidate_score;
+            best_packed = Some(packed);
+        }
+    }
+    let Some(packed) = best_packed else { return baseline; };
+    (0..count).map(|index| {
+        let code = ((packed >> (index * 5)) & 31) as usize;
+        code.checked_sub(1).map(|plane_index| planes[plane_index])
+    }).collect()
+}
+
+#[test]
+fn weighted_overlay_matching_prefers_larger_coverage_then_stability() {
+    assert_eq!(
+        assign_overlay_planes_weighted(&[&[8], &[8]], &[Some(8), None], &[10, 100]).as_slice(),
+        &[None, Some(8)]
+    );
+    assert_eq!(
+        assign_overlay_planes_weighted(&[&[8], &[8]], &[None, Some(8)], &[100, 100]).as_slice(),
+        &[None, Some(8)]
+    );
+    // A larger flexible window must not displace a smaller constrained one
+    // when a second compatible plane can be used.
+    assert_eq!(
+        assign_overlay_planes_weighted(&[&[8,9], &[8]], &[Some(8), None], &[100, 1]).as_slice(),
+        &[Some(9), Some(8)]
+    );
+}
+
+#[test]
+fn weighted_overlay_matching_matches_exhaustive_cost_oracle() {
+    fn optimum(edges: &[&[u32]], weights: &[u64], preferences: &[Option<u32>],
+        index: usize, used: &mut Vec<u32>) -> (usize, u128, u8) {
+        if index == edges.len() { return (0, 0, 0); }
+        let mut best = optimum(edges, weights, preferences, index + 1, used);
+        for &plane in edges[index] {
+            if used.contains(&plane) { continue; }
+            used.push(plane);
+            let suffix = optimum(edges, weights, preferences, index + 1, used);
+            used.pop();
+            best = best.max((suffix.0 + 1, suffix.1 + u128::from(weights[index]),
+                suffix.2 + u8::from(preferences[index] == Some(plane))));
+        }
+        best
+    }
+    for mask in 0u32..512 {
+        let edges: Vec<Vec<u32>> = (0..3).map(|window|
+            (0..3).filter(|plane| mask & (1 << (window * 3 + plane)) != 0)
+                .map(|plane| plane + 8).collect()).collect();
+        let eligible: Vec<_> = edges.iter().map(Vec::as_slice).collect();
+        for weights in [[1,2,4], [4,2,1], [1,1,1]] {
+            for preferences in [[None,None,None], [Some(8),Some(9),Some(10)], [Some(8),Some(8),Some(9)]] {
+                let assigned = assign_overlay_planes_weighted(&eligible, &preferences, &weights);
+                let mut used = Vec::new();
+                let mut actual = (0,0u128,0);
+                for (index, plane) in assigned.iter().enumerate() {
+                    if let Some(plane) = *plane {
+                        assert!(eligible[index].contains(&plane) && !used.contains(&plane));
+                        used.push(plane);
+                        actual.0 += 1;
+                        actual.1 += u128::from(weights[index]);
+                        actual.2 += u8::from(preferences[index] == Some(plane));
+                    }
+                }
+                assert_eq!(actual, optimum(&eligible, &weights, &preferences, 0, &mut Vec::new()),
+                    "mask={mask}, weights={weights:?}, preferences={preferences:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn overlay_plane_matching_avoids_greedy_starvation() {
     assert_eq!(assign_overlay_planes(&[&[8,9], &[8]], &[]).as_slice(), &[Some(9), Some(8)]);
@@ -618,7 +780,10 @@ impl AtomicEglGbmScanout {
                 candidate.eligible_planes.as_slice()).collect::<smallvec::SmallVec<[&[u32]; 8]>>();
             let preferred = planned.iter().map(|candidate|
                 candidate.preferred_plane).collect::<smallvec::SmallVec<[Option<u32>; 8]>>();
-            assign_overlay_planes(&eligible, &preferred)
+            let weights = planned.iter().map(|candidate|
+                candidate.geometry.crtc_w.saturating_mul(candidate.geometry.crtc_h))
+                .collect::<smallvec::SmallVec<[u64; 8]>>();
+            assign_overlay_planes_weighted(&eligible, &preferred, &weights)
         };
         let candidates: Vec<_> = planned.into_iter().zip(assignments)
             .filter_map(|(candidate, plane)| plane.map(|plane| (candidate, plane))).collect();
