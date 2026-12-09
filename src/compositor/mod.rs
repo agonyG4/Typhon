@@ -139,6 +139,8 @@ mod server_xwayland_events;
 mod session_lock;
 mod shm;
 mod single_pixel_buffer;
+mod semantic_motion;
+pub use semantic_motion::{SemanticMotionDomain, SemanticMotionRegion};
 mod state_data;
 mod state_data_presentation;
 mod subsurface;

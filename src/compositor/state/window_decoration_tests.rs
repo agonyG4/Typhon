@@ -3423,6 +3423,32 @@ fn pointer_motion_rechecks_desktop_focus_after_keyboard_focus_moves_elsewhere() 
 }
 
 #[test]
+fn semantic_motion_region_requires_current_certificate_and_both_focus_domains() {
+    let mut state = CompositorState::new(None);
+    let client = pointer_test_wayland_client();
+    let (surface_id, _) = append_pointer_test_toplevel(
+        &mut state, &client, SurfacePlacement::absolute_root_at(100, 100), None,
+    );
+    let point = prime_pointer_test_certificate(&mut state, surface_id);
+    assert!(state.semantic_motion_region().is_none());
+    let surface = state.surface_resource_by_id(surface_id).unwrap();
+    state.set_desktop_focus(surface.clone(), "test_semantic_motion");
+    state.ensure_pointer_focus(&surface);
+    state.send_pointer_motion(point.0, point.1);
+    let region = state.semantic_motion_region().expect("focused ordinary client has a region");
+    assert!(region.contains(point));
+    assert_eq!(region.domain().surface_id, surface_id);
+    let [left, _, _, _] = region.bounds();
+    assert!(!region.contains((left, point.1)));
+    state.advance_pointer_hit_generation();
+    assert!(state.semantic_motion_region().is_none());
+    state.send_pointer_motion(point.0, point.1);
+    assert!(state.semantic_motion_region().is_some());
+    state.cursor_magnifier_active = true;
+    assert!(state.semantic_motion_region().is_none());
+}
+
+#[test]
 fn pointer_hit_certificate_is_not_reused_after_interaction_generation_changes() {
     let mut state = CompositorState::new(None);
     let client = pointer_test_wayland_client();

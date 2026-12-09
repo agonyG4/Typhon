@@ -106,6 +106,16 @@ impl PointerConstraint {
 }
 
 impl PointerConstraintRuntimeState {
+    pub(in crate::compositor) fn blocks_independent_motion(&self) -> bool {
+        !self.constraints.is_empty()
+            || !self.pending_pointer_constraint_surface_states.is_empty()
+            || self.active_backend_constraint.is_some()
+            || self.pending_backend_constraint.is_some()
+            || self.active_locked_pointer_routing.is_some()
+            || self.active_confined_pointer_routing.is_some()
+            || self.pending_locked_pointer_reveal.is_some()
+    }
+
     pub(super) fn allocate_internal_constraint_id(&mut self) -> u64 {
         self.next_internal_pointer_constraint_id = self
             .next_internal_pointer_constraint_id

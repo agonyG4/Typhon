@@ -508,6 +508,47 @@ impl CompositorState {
         }
     }
 
+    /// Export only an existing, current certificate; do not perform an
+    /// extra hit scan or hand protocol resources to the input thread.
+    pub(in crate::compositor) fn semantic_motion_region(&self) -> Option<crate::compositor::SemanticMotionRegion> {
+        use crate::compositor::{SemanticMotionDomain, SemanticMotionRegion};
+        if self.session_lock.hides_content() || self.workspace_overview_owns_input()
+            || self.window_interaction.is_some() || self.pending_titlebar_move.is_some()
+            || self.implicit_pointer_grab.is_some() || !self.held_pointer_buttons.is_empty()
+            || self.active_drag.is_some() || self.popup_grab.is_some()
+            || self.pointer_constraint_runtime.blocks_independent_motion()
+            || self.has_pending_locked_pointer_reveal()
+            || self.cursor_magnifier_active || !self.cursor_visibility.visible
+            || self.focused_client_cursor.is_some() || self.interaction_cursor_override_active()
+            || self.surface_tree_generation.is_some()
+        { return None; }
+        let cache = self.pointer_scene_hit_cache.as_ref()?;
+        let certificate = cache.pointer_hit_certificate?;
+        if cache.pointer_hit_generation != self.pointer_hit_generation
+            || certificate.pointer_hit_generation != self.pointer_hit_generation
+            || !certificate.safe_rect.strictly_contains(self.last_pointer_x, self.last_pointer_y)
+            || !matches!(&cache.hit, PointerSceneHit::Client { target } if compositor_surface_id(&target.surface) == certificate.surface_id)
+            || self.pointer_surface.as_ref().is_none_or(|surface| compositor_surface_id(surface) != certificate.surface_id)
+            || !matches!(self.surface_role(certificate.surface_id), SurfaceRole::XdgToplevel)
+            || !self.fullscreen_plan_allows_interaction_root(&self.fullscreen_composition_plan(), certificate.presentation_owner_root_id)
+        { return None; }
+        // Motion inside a pointer-focused window can still change desktop
+        // keyboard focus. Require both focus domains to already agree.
+        let window = self.window_id_for_surface(self.root_surface_id_for_surface(certificate.surface_id))?;
+        if self.focused_window_id != Some(window)
+            || self.focused_surface.as_ref().is_none_or(|surface| {
+                self.window_id_for_surface(self.root_surface_id_for_surface(compositor_surface_id(surface))) != Some(window)
+            })
+        { return None; }
+        let rect = certificate.safe_rect;
+        SemanticMotionRegion::new(SemanticMotionDomain {
+            hit_generation: self.pointer_hit_generation,
+            cursor_generation: self.cursor_generation,
+            lock_generation: self.session_lock.generation(),
+            surface_id: certificate.surface_id,
+        }, [rect.left, rect.top, rect.right, rect.bottom])
+    }
+
     pub(in crate::compositor) fn pointer_scene_hit_at(
         &mut self,
         x: f64,

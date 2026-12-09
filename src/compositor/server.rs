@@ -2500,6 +2500,12 @@ impl OwnCompositorServer {
             .complete_pointer_constraint_reveal_trace_if(completed);
     }
 
+    /// Geometry proof only: callers must separately authorize motion and
+    /// invalidate that authorization before any semantic state mutation.
+    pub fn semantic_motion_region(&self) -> Option<super::SemanticMotionRegion> {
+        self.state.semantic_motion_region()
+    }
+
     pub fn last_pointer_position(&self) -> (f64, f64) {
         (self.state.last_pointer_x, self.state.last_pointer_y)
     }
