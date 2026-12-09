@@ -1629,7 +1629,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     let submit_started_at = monotonic_now_ns();
                     let overlap = job.reservation.overlap_context();
                     speculative_rejection = if job.owners.deferred_cursor()
-                        && job.presentation_timing.fixed_commit_complete_deadline_ns().is_none_or(|end| submit_started_at > end)
+                        && (!super::deferred_cursor_has_headroom(job.presentation_timing, submit_started_at)
+                            || submit_started_at < job.presentation_timing.earliest_submit_ns())
                     { Some(ValidationBaseInvalidationReason::DeferredCursorExpired) } else { overlap.and_then(|context| {
                         if submit_started_at > context.expires_at.get() {
                             Some(ValidationBaseInvalidationReason::SpeculativeExpired)

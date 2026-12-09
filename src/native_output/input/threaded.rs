@@ -7,6 +7,13 @@ use std::thread::{self, JoinHandle};
 
 const CHUNK_CAPACITY: usize = 4;
 
+fn motion_burst_recent(last_ns: Option<u64>, now_ns: u64, refresh_ns: u64) -> bool {
+    let horizon = refresh_ns.saturating_mul(3).clamp(8_000_000, 50_000_000);
+    last_ns
+        .and_then(|last| now_ns.checked_sub(last))
+        .is_some_and(|age| age <= horizon)
+}
+
 type InputBuffers = (Vec<NativeHardwareInputEvent>, Vec<NativeHardwareInputEvent>);
 
 fn input_buffers() -> InputBuffers {
@@ -53,6 +60,7 @@ struct Queue {
     preview_grant: Option<MotionPreviewGrant>,
     preview_publisher: Option<crate::native_output::kms_worker::CursorPreviewPublisher>,
     deferred_cursor: Option<Arc<crate::native_output::kms_worker::DeferredCursorAdmission>>,
+    last_relative_motion_ns: Option<u64>,
 }
 
 struct Shared {
@@ -90,6 +98,7 @@ impl Shared {
                 preview_grant: None,
                 preview_publisher: None,
                 deferred_cursor: None,
+                last_relative_motion_ns: None,
             }),
             available: Condvar::new(),
             data_fd: eventfd()?,
@@ -104,6 +113,7 @@ impl Shared {
         queue.preview_grant = None;
         queue.preview_publisher = None;
         queue.deferred_cursor = None;
+        queue.last_relative_motion_ns = None;
         while let Some(mut chunk) = queue.chunks.pop_front() {
             chunk.events.clear();
             chunk.coalesced.clear();
@@ -118,6 +128,7 @@ impl Shared {
         queue.preview_grant = None;
         queue.preview_publisher = None;
         queue.deferred_cursor = None;
+        queue.last_relative_motion_ns = None;
         let _ = signal(&self.data_fd);
         self.available.notify_all();
     }
@@ -126,6 +137,22 @@ impl Shared {
         let mut queue = self.queue.lock().unwrap();
         debug_assert!(queue.chunks.len() < CHUNK_CAPACITY);
         let was_empty = queue.chunks.is_empty();
+        // Track active motion bursts only when the experimental path is enabled.
+        // A non-motion barrier or continuation invalidates the burst history.
+        let now = self
+            .preview_enabled
+            .then(crate::native_output::monotonic_now_ns)
+            .and_then(Result::ok);
+        if self.preview_enabled && !chunk.events.is_empty() {
+            queue.last_relative_motion_ns = if !chunk.more
+                && matches!(chunk.coalesced.as_slice(),
+                [NativeHardwareInputEvent::PointerMotion(sample)] if sample.absolute.is_none() && sample.relative.is_some())
+            {
+                now
+            } else {
+                None
+            };
+        }
         // One grant covers exactly one queue admission. A non-motion batch
         // or continuation consumes it too, preventing reordering.
         let publisher = queue.preview_publisher.take();
@@ -138,7 +165,7 @@ impl Shared {
                     if preview.published_to_kms
                         && let Some(ticket) = deferred
                     {
-                        if let Ok(now) = crate::native_output::monotonic_now_ns() {
+                        if let Some(now) = now {
                             ticket.enqueue_if_preview(now);
                         }
                     }
@@ -265,6 +292,19 @@ impl ThreadedDirectInput {
         }
         Ok(!self.suspended && !queue.chunks.is_empty())
     }
+    /// Renew opportunistically during a motion burst. No periodic idle wake.
+    pub(crate) fn can_renew_deferred_cursor(&self, now_ns: u64, refresh_ns: u64) -> bool {
+        if self.suspended || !self.shared.preview_enabled {
+            return false;
+        }
+        let Ok(queue) = self.shared.queue.try_lock() else {
+            return false;
+        };
+        !queue.stopped
+            && queue.chunks.is_empty()
+            && motion_burst_recent(queue.last_relative_motion_ns, now_ns, refresh_ns)
+    }
+
     pub(crate) fn motion_preview_enabled(&self) -> bool {
         self.shared.preview_enabled
     }
@@ -295,6 +335,7 @@ impl ThreadedDirectInput {
 
     pub(crate) fn reconfigure(&mut self, width: u32, height: u32) {
         self.set_motion_preview_grant(None, None);
+        self.shared.queue.lock().unwrap().last_relative_motion_ns = None;
         self.width = width.max(1);
         self.height = height.max(1);
     }
@@ -647,6 +688,24 @@ mod tests {
         assert!(!batch.budget_exhausted);
         assert!(!input.ready_nonblocking().unwrap());
         assert_eq!(shared.queue.lock().unwrap().spare.len(), CHUNK_CAPACITY);
+    }
+
+    #[test]
+    fn deferred_motion_burst_renewal_is_bounded_and_never_uses_future_samples() {
+        assert!(!motion_burst_recent(None, 100_000_000, 6_000_000));
+        assert!(motion_burst_recent(
+            Some(100_000_000),
+            118_000_000,
+            6_000_000
+        ));
+        assert!(!motion_burst_recent(
+            Some(100_000_000),
+            118_000_001,
+            6_000_000
+        ));
+        assert!(!motion_burst_recent(Some(101), 100, 6_000_000));
+        assert!(motion_burst_recent(Some(0), 8_000_000, 1));
+        assert!(!motion_burst_recent(Some(0), 50_000_001, u64::MAX));
     }
 
     #[test]

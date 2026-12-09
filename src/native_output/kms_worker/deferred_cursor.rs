@@ -36,6 +36,20 @@ pub(super) struct ActivatedCursorAdmission {
     pub(super) proof: LateCursorMotion,
 }
 
+/// A speculative job needs enough time for a complete ioctl, not merely
+/// a timestamp preceding its deadline. Honor the physical not-before bound.
+pub(crate) fn deferred_cursor_has_headroom(
+    timing: crate::native_output::presentation::kms_timing::KmsPresentationTiming,
+    now_ns: u64,
+) -> bool {
+    timing.fixed_submit_window().is_some_and(|window| {
+        now_ns
+            .max(window.earliest_submit_ns())
+            .checked_add(window.dispatch_budget_ns())
+            .is_some_and(|completion| completion <= window.commit_complete_deadline_ns())
+    })
+}
+
 impl DeferredCursorAdmission {
     pub(super) fn reserve(
         shared: &Arc<WorkerShared>,
@@ -89,11 +103,7 @@ impl DeferredCursorAdmission {
             return false;
         };
         if reservation.permit.is_none()
-            || reservation
-                .job
-                .presentation_timing
-                .fixed_commit_complete_deadline_ns()
-                .is_none_or(|end| now_ns > end)
+            || !deferred_cursor_has_headroom(reservation.job.presentation_timing, now_ns)
             || self.shared.cursor_preview_window.available().is_none()
             || self
                 .shared
@@ -254,6 +264,28 @@ mod tests {
         assert!(queued.owners.late_motion().is_none());
         drop(state);
         drop(window);
+    }
+
+    #[test]
+    fn deferred_cursor_headroom_accounts_for_dispatch_and_not_before() {
+        use crate::native_output::presentation::kms_timing::{
+            KmsPresentationTiming, KmsSubmitWindow,
+        };
+        let timing =
+            KmsPresentationTiming::Fixed(KmsSubmitWindow::late_latch(10_000, 6_000, 1_000, 500));
+        assert!(deferred_cursor_has_headroom(timing, 1_000));
+        assert!(deferred_cursor_has_headroom(timing, 8_500));
+        assert!(!deferred_cursor_has_headroom(timing, 8_501));
+        assert!(!deferred_cursor_has_headroom(timing, u64::MAX));
+        let impossible =
+            KmsPresentationTiming::Fixed(KmsSubmitWindow::late_latch(10_000, 9_000, 1_000, 500));
+        assert!(!deferred_cursor_has_headroom(impossible, 0));
+        assert!(!deferred_cursor_has_headroom(
+            KmsPresentationTiming::Variable {
+                earliest_submit_ns: 0
+            },
+            0
+        ));
     }
 
     #[test]

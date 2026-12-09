@@ -2395,13 +2395,25 @@ impl NativeRuntime {
         { return Ok(None); }
         let generation = self.head.output_epoch.get();
         let (mode, content_type) = super::super::presentation_transactions::plane_delta_presentation(self.head.confirmed_kms_presentation, generation);
-        if mode != oblivion_one::compositor::OutputPresentationMode::Vsync { return Ok(None); }
+        // Only the exact confirmed non-async mode is admissible. In
+        // particular never silently turn AdaptiveAsync into AdaptiveSync.
+        let confirmed = self.head.confirmed_kms_presentation;
+        if confirmed.output_generation != generation || confirmed.mode != mode || mode.is_async() {
+            return Ok(None);
+        }
+        let vrr_confirmed = confirmed.vrr_request_confirmed_for(generation);
         let now = MonotonicTimestampNs::new(monotonic_now_ns()?);
+        if !backend.can_renew_deferred_cursor(now.get(), self.head.presentation_timing.mode().refresh_interval_ns()) {
+            return Ok(None);
+        }
         let Some(opportunity) = super::super::planner::plan_runtime_cursor_service_opportunity(
             &self.head.presentation_deadline, &self.head.cursor_timing, now, None,
             worker.dispatch_budget_ns(crate::native_output::kms_worker::KmsServiceClass::CursorPlaneDelta, generation),
-            None, self.head.kms_commit_worker_transport, false,
+            None, self.head.kms_commit_worker_transport, vrr_confirmed,
         ) else { return Ok(None); };
+        if !crate::native_output::kms_worker::deferred_cursor_has_headroom(
+            crate::native_output::presentation::kms_timing::KmsPresentationTiming::Fixed(opportunity.submit_window), now.get(),
+        ) { return Ok(None); }
         let base = crate::native_output::kms_worker::KmsValidationBase::Presented {
             snapshot: self.head.presented_planes, output_id: self.head.output_id,
             output_generation: generation, crtc_id: self.head.target.crtc_id,
