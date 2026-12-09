@@ -209,11 +209,16 @@ impl DirectReservationOptions {
         qualified: crate::native_output::presentation::transaction::OutputPresentationStateKey,
         confirmed: crate::native_output::presentation::transaction::OutputPresentationStateKey,
         commit_timing_owned: bool,
+        pacing_mode: NativeOutputPacingMode,
     ) -> Option<FramePresentationReservation> {
         if qualified == confirmed
             && qualified.mode == oblivion_one::compositor::OutputPresentationMode::AdaptiveSync
             && !commit_timing_owned
+            && pacing_mode == NativeOutputPacingMode::ReactiveDouble
             && let Some(variable) = self.variable
+            && variable.reason() == PresentationTargetReason::ReactiveDouble
+            && !variable.prepared_with_overlap()
+            && variable.overlap_context().is_none()
         {
             return Some(FramePresentationReservation::Variable(variable));
         }

@@ -1468,6 +1468,7 @@ impl AtomicEglGbmScanout {
                     state,
                     confirmed_presentation_state,
                     server.has_active_commit_timing_ownership(),
+                    pacing_mode,
                 ) else {
                     return Ok(DirectScanoutAttempt::Fallback(
                         "direct_no_change_reservation_unavailable",
@@ -1508,6 +1509,7 @@ impl AtomicEglGbmScanout {
             qualified_state,
             confirmed_presentation_state,
             server.has_active_commit_timing_ownership(),
+            pacing_mode,
         ) else {
             return Ok(DirectScanoutAttempt::Fallback(
                 "direct_qualified_reservation_unavailable",

@@ -164,9 +164,9 @@ fn direct_reservation_selection_preserves_confirmed_mode_and_commit_timing() {
         content_type: DrmContentType::Graphics,
         output_generation: 1,
     };
-    assert_eq!(options.select(confirmed, confirmed, false), Some(variable));
+    assert_eq!(options.select(confirmed, confirmed, false, NativeOutputPacingMode::ReactiveDouble), Some(variable));
     assert_eq!(
-        options.select(confirmed, confirmed, true),
+        options.select(confirmed, confirmed, true, NativeOutputPacingMode::ReactiveDouble),
         Some(FramePresentationReservation::Fixed(target))
     );
     for qualified in [
@@ -184,7 +184,7 @@ fn direct_reservation_selection_preserves_confirmed_mode_and_commit_timing() {
         },
     ] {
         assert_eq!(
-            options.select(qualified, confirmed, false),
+            options.select(qualified, confirmed, false, NativeOutputPacingMode::ReactiveDouble),
             Some(FramePresentationReservation::Fixed(target))
         );
     }
@@ -193,15 +193,31 @@ fn direct_reservation_selection_preserves_confirmed_mode_and_commit_timing() {
         ..options
     };
     assert_eq!(
-        variable_only.select(confirmed, confirmed, false),
+        variable_only.select(confirmed, confirmed, false, NativeOutputPacingMode::ReactiveDouble),
         Some(variable)
     );
-    assert_eq!(variable_only.select(confirmed, confirmed, true), None);
+    assert_eq!(variable_only.select(confirmed, confirmed, true, NativeOutputPacingMode::ReactiveDouble), None);
+    assert_eq!(
+        options.select(confirmed, confirmed, false, NativeOutputPacingMode::PredictiveTriple),
+        Some(FramePresentationReservation::Fixed(target))
+    );
+    assert_eq!(
+        variable_only.select(confirmed, confirmed, false, NativeOutputPacingMode::PredictiveTriple),
+        None
+    );
+    let overlapping = DirectReservationOptions {
+        variable: variable.variable().map(|v| v.with_overlap_origin()),
+        ..options
+    };
+    assert_eq!(
+        overlapping.select(confirmed, confirmed, false, NativeOutputPacingMode::ReactiveDouble),
+        Some(FramePresentationReservation::Fixed(target))
+    );
     let fixed = OutputPresentationStateKey {
         mode: OutputPresentationMode::Vsync,
         ..confirmed
     };
-    assert_eq!(variable_only.select(fixed, confirmed, false), None);
+    assert_eq!(variable_only.select(fixed, confirmed, false, NativeOutputPacingMode::ReactiveDouble), None);
 }
 
 #[test]
