@@ -208,37 +208,64 @@ fn cursor_vulkan_transfer_real_gles_roundtrip_and_reuse() {
         (64, 64),
     )
     .unwrap();
-    let acquire =
-        oblivion_one::render_backend::vulkan_yuv::export_dmabuf_read_acquire(&src).unwrap();
-    let (reservation, source, owners, _pool) =
-        crate::native_output::output::cursor_gpu_pool::qualification_cursor_transfer_fixture(
-            src.clone(),
-            dst.clone(),
-            acquire,
-            plan,
+    // Measure isolated warm image conversion, not pointer motion latency.
+    // The first run warms the shader, Vulkan imports and intermediate.
+    let mut submission_us = Vec::new();
+    let mut completion_us = Vec::new();
+    for iteration in 0..=32 {
+        let acquire =
+            oblivion_one::render_backend::vulkan_yuv::export_dmabuf_read_acquire(&src).unwrap();
+        let (reservation, source, owners, _pool) =
+            crate::native_output::output::cursor_gpu_pool::qualification_cursor_transfer_fixture(
+                src.clone(),
+                dst.clone(),
+                acquire,
+                plan,
+            );
+        let id = source.key.buffer_id;
+        let start = std::time::Instant::now();
+        let mut ticket = domain.render_cursor_gpu(reservation, source).unwrap();
+        let submitted = start.elapsed().as_micros();
+        assert!(ticket.uses_vulkan());
+        assert!(owners.holds(id));
+        let mut p = libc::pollfd {
+            fd: ticket.completion_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut p, 1, 5000) }, 1);
+        let prepared = ticket
+            .try_finish()
+            .unwrap()
+            .expect("completed two-stage normalization");
+        let completed = start.elapsed().as_micros();
+        assert!(!owners.holds(id));
+        drop(prepared);
+        domain
+            .cursor_vulkan_transfer
+            .as_mut()
+            .unwrap()
+            .drain(5_000_000_000)
+            .unwrap();
+        if iteration > 0 {
+            submission_us.push(submitted);
+            completion_us.push(completed);
+        }
+    }
+    submission_us.sort_unstable();
+    completion_us.sort_unstable();
+    let report = |name: &str, values: &[u128]| {
+        let percentile = |p: usize| values[(values.len() * p).div_ceil(100).saturating_sub(1)];
+        eprintln!(
+            "cursor Vulkan warm {name}: n={} p50={}us p95={}us p99={}us",
+            values.len(),
+            percentile(50),
+            percentile(95),
+            percentile(99)
         );
-    let id = source.key.buffer_id;
-    let mut ticket = domain.render_cursor_gpu(reservation, source).unwrap();
-    assert!(ticket.uses_vulkan());
-    assert!(owners.holds(id));
-    let mut p = libc::pollfd {
-        fd: ticket.completion_fd().as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
     };
-    assert_eq!(unsafe { libc::poll(&mut p, 1, 5000) }, 1);
-    let prepared = ticket
-        .try_finish()
-        .unwrap()
-        .expect("completed two-stage normalization");
-    assert!(!owners.holds(id));
-    drop(prepared);
-    domain
-        .cursor_vulkan_transfer
-        .as_mut()
-        .unwrap()
-        .drain(5_000_000_000)
-        .unwrap();
-    eprintln!("production normalization ticket completed, client lease released");
+    report("submission", &submission_us);
+    report("completion", &completion_us);
+    eprintln!("production normalization tickets completed, client leases released");
     drop(domain);
 }

@@ -2213,6 +2213,42 @@ fn cursor_acquire_fence_is_written_only_to_cursor_plane() {
 }
 
 #[test]
+fn modern_cursor_acquire_is_exact_and_independent_of_primary_fence() {
+    use std::os::fd::{AsFd, AsRawFd};
+    use super::color_executor::append_cursor_acquire;
+    let mut pipeline = pipeline_with_cursor();
+    let property = PlanePropertyId(PropertyId::new(199).unwrap());
+    pipeline.cursor_plane.as_mut().unwrap().property_ids.in_fence_fd = Some(property);
+    let cursor = visible_cursor();
+    // Real, distinct descriptors for serialization only, not actual KMS ioctls.
+    let acquire = std::fs::File::open("/dev/null").unwrap();
+    let other = std::fs::File::open("/dev/null").unwrap();
+    let mut cursor_only = AtomicRequest::cursor_only(&pipeline, Some(&cursor)).unwrap();
+    let mut changed = cursor_only.clone();
+    append_cursor_acquire(&mut cursor_only, &pipeline, true, Some(&cursor), Some(acquire.as_fd())).unwrap();
+    append_cursor_acquire(&mut changed, &pipeline, true, Some(&cursor), Some(other.as_fd())).unwrap();
+    assert_ne!(cursor_only, changed);
+    assert_eq!(cursor_only.serialize().objects, vec![4]);
+    assert!(cursor_only.plane_writes().all(|(_, role, _, _)| role == AtomicPlaneRole::Cursor));
+    assert!(!cursor_only.touches_object_kind(DrmObjectKind::ColorOp));
+    let mut primary = AtomicRequest::primary_flip_with_cursor(&pipeline, FramebufferId::new(81).unwrap(), Some(&cursor)).unwrap();
+    let baseline = primary.clone();
+    append_cursor_acquire(&mut primary, &pipeline, true, Some(&cursor), Some(acquire.as_fd())).unwrap();
+    let serialized = primary.serialize();
+    let index = serialized.properties.iter().position(|id| *id == 199).unwrap();
+    assert_eq!(serialized.values[index], acquire.as_raw_fd() as u64);
+    assert!(primary.touches_object_kind(DrmObjectKind::PrimaryPlane));
+    assert_eq!(primary.assignment_count(), baseline.assignment_count() + 1);
+    let mut invalid = baseline.clone();
+    assert!(append_cursor_acquire(&mut invalid, &pipeline, false, Some(&cursor), Some(acquire.as_fd())).is_err());
+    assert!(append_cursor_acquire(&mut invalid, &pipeline, true, None, Some(acquire.as_fd())).is_err());
+    assert_eq!(invalid, baseline);
+    pipeline.cursor_plane.as_mut().unwrap().property_ids.in_fence_fd = None;
+    assert!(append_cursor_acquire(&mut invalid, &pipeline, true, Some(&cursor), Some(acquire.as_fd())).is_err());
+    assert_eq!(invalid, baseline);
+}
+
+#[test]
 fn primary_flip_with_cursor_includes_both_planes() {
     let pipeline = pipeline_with_cursor();
     let request = AtomicRequest::primary_flip_with_cursor(

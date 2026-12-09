@@ -28,6 +28,7 @@ pub struct ModernPrimaryRequest<'a> {
     pub touch_cursor: bool,
     pub overlays: &'a [super::AtomicOverlayUpdate],
     pub input_fence: Option<BorrowedFd<'a>>,
+    pub cursor_input_fence: Option<BorrowedFd<'a>>,
     pub request_out_fence: bool,
     pub content_type: DrmContentType,
     pub scope: ColorProgramScope,
@@ -82,6 +83,7 @@ pub struct ModernCursorRequest<'a> {
     pub crtc: u32,
     pub token: PageFlipToken,
     pub cursor: Option<&'a AtomicCursorVisualState>,
+    pub cursor_input_fence: Option<BorrowedFd<'a>>,
 }
 
 pub struct ModernCursorQualification {
@@ -179,6 +181,26 @@ pub(super) fn verify_framebuffer_metadata(
         return Err(invalid(
             "modern framebuffer format, modifier or source bounds mismatch",
         ));
+    }
+    Ok(())
+}
+
+/// Keep the cursor acquire in the serialized qualification, independently
+/// of the primary fence. A disabled or untouched cursor cannot carry it.
+pub(super) fn append_cursor_acquire(
+    request: &mut AtomicRequest,
+    pipeline: &AtomicPipelineProperties,
+    touch_cursor: bool,
+    cursor: Option<&AtomicCursorVisualState>,
+    fence: Option<BorrowedFd<'_>>,
+) -> Result<(), AtomicKmsError> {
+    if let Some(fence) = fence {
+        if !touch_cursor {
+            return Err(invalid(
+                "untouched modern cursor cannot carry an acquire fence",
+            ));
+        }
+        request.set_cursor_input_fence(pipeline, cursor, fence.as_raw_fd())?;
     }
     Ok(())
 }
@@ -310,14 +332,16 @@ impl ModernPrimaryExecutor {
         if crtc.mode_valid == 0 {
             return Err(invalid("modern cursor requires active CRTC"));
         }
-        self.cursor_request(args.cursor)
+        self.cursor_request(args.cursor, args.cursor_input_fence)
     }
 
     fn cursor_request(
         &self,
         cursor: Option<&AtomicCursorVisualState>,
+        fence: Option<BorrowedFd<'_>>,
     ) -> Result<AtomicRequest, AtomicKmsError> {
-        let base = AtomicRequest::cursor_only(&self.pipeline, cursor)?;
+        let mut base = AtomicRequest::cursor_only(&self.pipeline, cursor)?;
+        append_cursor_acquire(&mut base, &self.pipeline, true, cursor, fence)?;
         // Cursor-only never writes CRTC presentation properties, primary
         // geometry, selector or colorops. Preserve the displayed transform.
         self.session.prepare_identity(&base)
@@ -531,6 +555,13 @@ impl ModernPrimaryExecutor {
             }
             AtomicRequest::primary_flip(p.plane, p.plane_props.fb_id, args.framebuffer)?
         };
+        append_cursor_acquire(
+            &mut base,
+            p,
+            args.touch_cursor,
+            args.cursor,
+            args.cursor_input_fence,
+        )?;
         base.set_primary_geometry(p, args.geometry)?;
         self.append_overlays(args, transition, &mut base)?;
         base.set_presentation_state_preserving_ctm(
@@ -772,7 +803,7 @@ mod tests {
         );
         assert!(executor.pipeline.plane_props.color_pipeline.is_some());
         if let Some(cursor) = executor.pipeline.cursor_plane.as_ref() {
-            let request = executor.cursor_request(None).unwrap();
+            let request = executor.cursor_request(None, None).unwrap();
             assert!(request.assignment_count() >= 2);
             assert!(
                 request
