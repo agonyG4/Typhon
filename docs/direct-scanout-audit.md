@@ -944,3 +944,58 @@ and handle-deduplication logic, and receipt consumption/Busy retry.
 The compiled library passed 163 native::kms tests serially. The binary
 and test targets passed cargo check before the final library-only
 scope/receipt refinements. No physical TEST_ONLY or real commit.
+
+### P15.5.5 — explicit modern color lifecycle
+
+Add a lifecycle bound to a caller-owned, already-modern DRM file
+description and a single output. Admission requires an inherited
+whole-plane bypass baseline, no active foreign plane on the selected
+CRTC, no selected plane owned by another CRTC, and no cloned/foreign
+connector. Reject topology changes rather than touching shared planes.
+Capture the original supported primary/cursor/connector/CRTC state,
+including plane rotations, and copy the inherited mode blob into an
+owned allocation so mode replacement cannot invalidate its restore ID.
+Do not treat the existing CRTC color pipeline as identity: preserve
+CTM, gamma/degamma LUTs, connector colorspace, HDR metadata and max bpc.
+Require default SDR connector and unchanged common color state; do not
+rewrite inherited CRTC color properties. The modern executor builds
+presentation state without implicitly sampling/writing the managed CTM;
+the legacy path keeps its original behavior. Caller must establish
+plane-transform equivalence upstream of the common CRTC transform.
+
+Initial/recovery modeset uses an explicit identity plane bundle, exact
+framebuffer metadata, full geometry and the same input fence in both
+TEST_ONLY and blocking ALLOW_MODESET commit. Require a strictly newer
+output epoch for recovery. Exclusive Arc ownership is required for
+the boundary; an outstanding modern executor prevents it. Active
+output authority is published only after successful commit. Failed
+boundaries revoke authority and leave RecoveryRequired, never a
+successful release indication. A new executor can be constructed only
+for the exact active lifecycle; prior discovery alone grants no authority.
+Worker quiescence and retention of framebuffer/program owners until
+the blocking boundary remain caller obligations.
+
+Finish supports exact restoration only when the caller retains the
+inherited primary/cursor framebuffer owners; otherwise explicitly
+safe-disable the selected output. Both paths program bypass on the
+modified planes. The exact supported-state restore may fall back to
+safe-disable for a qualified invalid/missing-resource/ENOSPC rejection,
+but not Busy, permission failure, device loss or stale policy. Do not
+touch unrelated overlay planes. No implicit display commit in Drop.
+The preserved mode blob owns its DRM file description through cleanup.
+
+This is an explicit experimental lifecycle, not production startup
+integration. No client capability is enabled on the running session.
+The current modern worker still requires explicit full-primary color
+jobs; ordinary presentation, VT/hotplug integration, lease teardown
+wiring and actual physical qualification remain outstanding. Additional
+topology/color queries are intentionally outside the production hot
+path. No real atomic commit or modeset was performed for this change.
+
+Validation: three lifecycle tests passed on the final revision, including
+the actual NVIDIA primary plane 65 / CRTC 201 with inherited nonzero
+CTM (816) and gamma (796), copied mode blob, and constructed identity
+and restore requests. No physical TEST_ONLY or real commit. Native
+DRM/KMS filter passed 166 tests serially. The preceding P15.5.4 worker
+regression suite completed with 253 passed. Concurrent cursor work was
+preserved.

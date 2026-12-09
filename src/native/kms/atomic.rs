@@ -546,6 +546,21 @@ impl AtomicRequest {
         content_type: crate::compositor::DrmContentType,
         confirmed: Option<(crate::compositor::OutputPresentationMode, crate::compositor::DrmContentType)>,
     ) -> Result<u8, AtomicKmsError> {
+        let omitted = self.set_presentation_state_preserving_ctm(pipeline, presentation_mode, content_type, confirmed)?;
+        // Legacy behavior remains unchanged.
+        self.set_managed_crtc_ctm(pipeline)?;
+        Ok(omitted)
+    }
+
+    /// Modern color sessions own a frozen CRTC color baseline. Do not
+    /// implicitly sample or change that independently managed transform.
+    pub(super) fn set_presentation_state_preserving_ctm(
+        &mut self,
+        pipeline: &AtomicPipelineProperties,
+        presentation_mode: crate::compositor::OutputPresentationMode,
+        content_type: crate::compositor::DrmContentType,
+        confirmed: Option<(crate::compositor::OutputPresentationMode, crate::compositor::DrmContentType)>,
+    ) -> Result<u8, AtomicKmsError> {
         use crate::native::refresh_control::{RefreshControlRequest, RefreshControlPlan, RefreshControlRejection};
         let request = if presentation_mode.uses_vrr() { RefreshControlRequest::Variable } else { RefreshControlRequest::Fixed };
         let plan = pipeline.refresh_control_capabilities().resolve(request).map_err(|reason| match reason {
@@ -582,9 +597,6 @@ impl AtomicRequest {
                 self.set_crtc(pipeline.crtc, property, u64::from(plan == RefreshControlPlan::PageflipDriven))?;
             }
         }
-        // Managed CTM is mutable independently of presentation properties;
-        // always sample and write it through its original live-state path.
-        self.set_managed_crtc_ctm(pipeline)?;
         Ok(omitted)
     }
 

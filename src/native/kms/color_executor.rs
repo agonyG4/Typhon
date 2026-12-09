@@ -115,6 +115,42 @@ fn unique_handles(handles: [u32; 4]) -> impl Iterator<Item = u32> {
         })
 }
 
+pub(super) fn verify_framebuffer_metadata(
+    fd: BorrowedFd<'_>,
+    framebuffer: FramebufferId,
+    scope: ColorProgramScope,
+    geometry: AtomicPlaneGeometry,
+) -> Result<(), AtomicKmsError> {
+    let info = drm_ffi::mode::get_framebuffer2(fd, framebuffer.get()).map_err(|e| {
+        AtomicKmsError::new(
+            AtomicKmsErrorKind::Io,
+            format!("modern framebuffer metadata: {e}"),
+        )
+        .with_errno(e.raw_os_error())
+    })?;
+    // GETFB2 returns fresh handles, possibly repeated for multiple
+    // planes sharing storage. Close each unique handle even on mismatch.
+    let mut close_error = None;
+    for handle in unique_handles(info.handles) {
+        if let Err(e) = drm_ffi::gem::close(fd, handle) {
+            close_error.get_or_insert(e);
+        }
+    }
+    if let Some(e) = close_error {
+        return Err(AtomicKmsError::new(
+            AtomicKmsErrorKind::Io,
+            format!("close GETFB2 handle: {e}"),
+        )
+        .with_errno(e.raw_os_error()));
+    }
+    if !metadata_matches(&info, scope, geometry) {
+        return Err(invalid(
+            "modern framebuffer format, modifier or source bounds mismatch",
+        ));
+    }
+    Ok(())
+}
+
 impl ModernPrimaryExecutor {
     /// Discover pipeline on the same owned, already configured file.
     /// No caller-provided foreign pipeline metadata or borrowed raw FD.
@@ -143,9 +179,41 @@ impl ModernPrimaryExecutor {
         })
     }
 
+    pub(super) fn from_lifecycle(
+        session: Arc<OwnedModernColorSession>,
+        pipeline: AtomicPipelineProperties,
+        output: crate::core::OutputId,
+        epoch: u64,
+    ) -> Result<Self, AtomicKmsError> {
+        if !session.active_output.is_some_and(|active| {
+            active.output == output
+                && active.epoch == epoch
+                && active.connector == pipeline.connector
+                && active.crtc == pipeline.crtc
+                && active.plane == pipeline.plane
+        }) {
+            return Err(invalid("modern executor lacks active lifecycle"));
+        }
+        Ok(Self {
+            session,
+            pipeline,
+            output,
+            epoch,
+        })
+    }
+
     fn verify_live(&self, args: ModernPrimaryRequest<'_>) -> Result<(), AtomicKmsError> {
         let fd = self.session.fd();
-        if args.scope.output != self.output
+        let active = self
+            .session
+            .active_output
+            .ok_or_else(|| invalid("modern session has no active lifecycle"))?;
+        if active.output != self.output
+            || active.epoch != self.epoch
+            || active.connector != self.pipeline.connector
+            || active.crtc != self.pipeline.crtc
+            || active.plane != self.pipeline.plane
+            || args.scope.output != self.output
             || args.scope.epoch != self.epoch
             || args.scope.plane != self.pipeline.plane
             || args.scope.crtc != self.pipeline.crtc.get()
@@ -154,26 +222,8 @@ impl ModernPrimaryExecutor {
         {
             return Err(invalid("modern primary scope or color revision mismatch"));
         }
-        // The initial executor supports a full primary, no active overlays.
-        // Read actual state rather than assuming that unchanged means absent.
-        for plane in self
-            .session
-            .inventory()
-            .planes()
-            .iter()
-            .filter(|p| p.role == AtomicPlaneRole::Overlay)
-        {
-            let props =
-                super::object_properties(fd, plane.plane.get(), drm_sys::DRM_MODE_OBJECT_PLANE)?;
-            let crtc = props
-                .iter()
-                .find(|p| p.name() == "CRTC_ID")
-                .ok_or_else(|| invalid("overlay CRTC state unavailable"))?
-                .value;
-            if crtc == u64::from(args.scope.crtc) {
-                return Err(invalid("modern primary requires no active overlays"));
-            }
-        }
+        super::color_lifecycle::verify_topology(&self.session, &self.pipeline)?;
+        active.color.verify(&self.session, &self.pipeline)?;
         let crtc = drm_ffi::mode::get_crtc(fd, args.scope.crtc).map_err(|e| {
             AtomicKmsError::new(AtomicKmsErrorKind::Io, format!("modern CRTC query: {e}"))
                 .with_errno(e.raw_os_error())
@@ -186,33 +236,7 @@ impl ModernPrimaryExecutor {
         {
             return Err(invalid("modern primary must cover the active CRTC"));
         }
-        let info = drm_ffi::mode::get_framebuffer2(fd, args.framebuffer.get()).map_err(|e| {
-            AtomicKmsError::new(
-                AtomicKmsErrorKind::Io,
-                format!("modern framebuffer metadata: {e}"),
-            )
-            .with_errno(e.raw_os_error())
-        })?;
-        // GETFB2 returns fresh handles, possibly repeated for multiple
-        // planes sharing storage. Close each unique handle even on mismatch.
-        let mut close_error = None;
-        for handle in unique_handles(info.handles) {
-            if let Err(e) = drm_ffi::gem::close(fd, handle) {
-                close_error.get_or_insert(e);
-            }
-        }
-        if let Some(e) = close_error {
-            return Err(AtomicKmsError::new(
-                AtomicKmsErrorKind::Io,
-                format!("close GETFB2 handle: {e}"),
-            )
-            .with_errno(e.raw_os_error()));
-        }
-        if !metadata_matches(&info, args.scope, args.geometry) {
-            return Err(invalid(
-                "modern framebuffer format, modifier or source bounds mismatch",
-            ));
-        }
+        verify_framebuffer_metadata(fd, args.framebuffer, args.scope, args.geometry)?;
         Ok(())
     }
 
@@ -232,7 +256,12 @@ impl ModernPrimaryExecutor {
             AtomicRequest::primary_flip(p.plane, p.plane_props.fb_id, args.framebuffer)?
         };
         base.set_primary_geometry(p, args.geometry)?;
-        base.set_presentation_state(p, OutputPresentationMode::Vsync, args.content_type)?;
+        base.set_presentation_state_preserving_ctm(
+            p,
+            OutputPresentationMode::Vsync,
+            args.content_type,
+            None,
+        )?;
         if let Some(fence) = args.input_fence {
             let property = p
                 .plane_props

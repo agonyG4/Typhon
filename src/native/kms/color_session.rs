@@ -279,6 +279,9 @@ pub struct OwnedModernColorSession {
     fd: Arc<std::os::fd::OwnedFd>,
     identity: Arc<()>,
     inventory: ColorSessionInventory,
+    // Mutated only under exclusive Arc ownership at a blocking lifecycle
+    // boundary. An executor holding this session prevents reconfiguration.
+    pub(super) active_output: Option<super::color_lifecycle::ActiveColorOutput>,
 }
 
 pub type OwnedColorTransition = ColorTransition<super::color_program::OwnedColorBlobIo>;
@@ -287,6 +290,18 @@ impl OwnedModernColorSession {
     pub(super) fn fd(&self) -> BorrowedFd<'_> {
         use std::os::fd::AsFd;
         self.fd.as_fd()
+    }
+
+    pub(super) fn blob_io(&self) -> super::color_program::OwnedColorBlobIo {
+        super::color_program::OwnedColorBlobIo(Arc::clone(&self.fd))
+    }
+
+    pub(super) fn prepare_identity(
+        &self,
+        base: &AtomicRequest,
+    ) -> Result<AtomicRequest, AtomicKmsError> {
+        self.inventory
+            .append_bundle::<super::color_program::OwnedColorBlobIo>(&self.identity, base, None)
     }
 
     pub(super) fn identity(&self) -> &Arc<()> {
@@ -309,6 +324,7 @@ impl OwnedModernColorSession {
             fd: Arc::new(fd),
             identity,
             inventory,
+            active_output: None,
         })
     }
 

@@ -1,0 +1,740 @@
+//! Explicit modern-color lifecycle for a restricted SDR, single-output
+//! session. No automatic client-cap activation, no legacy fallback on a
+//! modified file description, and no implicit display-state commit in lifecycle Drop.
+use super::color_executor::{ModernPrimaryExecutor, verify_framebuffer_metadata};
+use super::color_program::{ColorBlobIo, OwnedColorBlobIo};
+use super::color_session::OwnedModernColorSession;
+use super::color_transaction::{ColorProgramCache, ColorProgramScope};
+use super::{
+    AtomicCommitFlags, AtomicCursorVisualState, AtomicDiscovery, AtomicKmsError,
+    AtomicKmsErrorKind, AtomicPipelineProperties, AtomicPipelineSnapshot, AtomicPlaneGeometry,
+    AtomicPlaneRole, AtomicRequest, AtomicSubmission, BlobId, ConnectorId, CrtcId, DrmProperty,
+    FramebufferId, PlaneId, RestorationOutcome,
+};
+use crate::core::OutputId;
+use std::{
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    sync::Arc,
+};
+
+fn invalid(detail: &'static str) -> AtomicKmsError {
+    AtomicKmsError::new(AtomicKmsErrorKind::InvalidPolicy, detail)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ActiveColorOutput {
+    pub output: OutputId,
+    pub epoch: u64,
+    pub connector: ConnectorId,
+    pub crtc: CrtcId,
+    pub plane: PlaneId,
+    pub color: DisplayColorBaseline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModernColorPhase {
+    Prepared,
+    Active,
+    RecoveryRequired,
+    Finished,
+}
+
+/// An exact inherited restore is only allowed when the caller retains
+/// the original primary/cursor framebuffer owners. Otherwise disable
+/// the selected output instead of trusting a potentially recycled FB ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModernRestorePolicy {
+    RestoreRetainedInherited,
+    SafeDisable,
+}
+
+/// Mode blobs are owned on the same file description, including a copy
+/// of the inherited mode. The original kernel blob ID may disappear after
+/// replacement. No raw-FD cleanup after a descriptor closes.
+struct OwnedModeBlob {
+    io: OwnedColorBlobIo,
+    id: BlobId,
+}
+impl OwnedModeBlob {
+    fn from_bytes(
+        session: &OwnedModernColorSession,
+        bytes: &mut [u8],
+    ) -> Result<Self, AtomicKmsError> {
+        if bytes.len() != std::mem::size_of::<drm_sys::drm_mode_modeinfo>() {
+            return Err(invalid("invalid inherited mode blob length"));
+        }
+        let io = session.blob_io();
+        let id = io.create(bytes)?;
+        Ok(Self { io, id })
+    }
+    fn from_mode(
+        session: &OwnedModernColorSession,
+        mode: &drm_sys::drm_mode_modeinfo,
+    ) -> Result<Self, AtomicKmsError> {
+        let mut mode = *mode;
+        // Same repr(C) integer-only UAPI serialization as DrmModeBlobIo.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                (&mut mode as *mut drm_sys::drm_mode_modeinfo).cast::<u8>(),
+                std::mem::size_of::<drm_sys::drm_mode_modeinfo>(),
+            )
+        };
+        Self::from_bytes(session, bytes)
+    }
+}
+impl Drop for OwnedModeBlob {
+    fn drop(&mut self) {
+        self.io.destroy(self.id);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ModernModesetFrame<'a> {
+    pub scope: ColorProgramScope,
+    pub mode: &'a drm_sys::drm_mode_modeinfo,
+    pub framebuffer: FramebufferId,
+    pub cursor: Option<&'a AtomicCursorVisualState>,
+    pub input_fence: Option<BorrowedFd<'a>>,
+}
+
+struct Baseline {
+    snapshot: AtomicPipelineSnapshot,
+    _mode: Option<OwnedModeBlob>,
+    rotation: Option<u64>,
+    cursor_rotation: Option<u64>,
+}
+
+fn value(props: &[DrmProperty], name: &str) -> Option<u64> {
+    props.iter().find(|p| p.name() == name).map(|p| p.value)
+}
+
+/// Only this output's selected primary and cursor may be attached.
+/// Do not detach a plane or clone connector owned by another output.
+pub(super) fn verify_topology(
+    session: &OwnedModernColorSession,
+    p: &AtomicPipelineProperties,
+) -> Result<(), AtomicKmsError> {
+    let fd = session.fd();
+    let crtc = u64::from(p.crtc.get());
+    let mut ids = Vec::new();
+    drm_ffi::mode::get_plane_resources(fd, Some(&mut ids)).map_err(|e| {
+        AtomicKmsError::new(
+            AtomicKmsErrorKind::DeviceLost,
+            format!("modern plane resources: {e}"),
+        )
+    })?;
+    if ids.len() != session.inventory().planes().len()
+        || ids.iter().any(|id| {
+            !session
+                .inventory()
+                .planes()
+                .iter()
+                .any(|plane| plane.plane.get() == *id)
+        })
+    {
+        return Err(invalid("modern plane inventory changed"));
+    }
+    for plane in session.inventory().planes() {
+        let props =
+            super::object_properties(fd, plane.plane.get(), drm_sys::DRM_MODE_OBJECT_PLANE)?;
+        let bound = value(&props, "CRTC_ID").ok_or_else(|| invalid("missing plane CRTC_ID"))?;
+        let selected = plane.plane == p.plane
+            || p.cursor_plane
+                .as_ref()
+                .is_some_and(|cursor| cursor.plane_id == plane.plane.get());
+        if (selected && bound != 0 && bound != crtc) || (!selected && bound == crtc) {
+            return Err(invalid("modern output has foreign plane ownership"));
+        }
+    }
+    let mut connectors = Vec::new();
+    drm_ffi::mode::get_resources(fd, None, None, Some(&mut connectors), None).map_err(|e| {
+        AtomicKmsError::new(
+            AtomicKmsErrorKind::DeviceLost,
+            format!("modern connector resources: {e}"),
+        )
+    })?;
+    if !connectors.contains(&p.connector.get()) {
+        return Err(invalid("modern connector disappeared"));
+    }
+    for connector in connectors {
+        let props = super::object_properties(fd, connector, drm_sys::DRM_MODE_OBJECT_CONNECTOR)?;
+        let bound = value(&props, "CRTC_ID").ok_or_else(|| invalid("missing connector CRTC_ID"))?;
+        if (connector == p.connector.get() && bound != 0 && bound != crtc)
+            || (connector != p.connector.get() && bound == crtc)
+        {
+            return Err(invalid(
+                "modern output cannot own cloned or foreign connector",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The pre-existing common CRTC transform is preserved, not replaced or
+/// interpreted as identity. Plane programs must be equivalent upstream
+/// of this common transform. Blob IDs remain referenced by the live CRTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DisplayColorBaseline {
+    ctm: Option<u64>,
+    gamma: Option<u64>,
+    degamma: Option<u64>,
+    hdr: Option<u64>,
+    colorspace: Option<u64>,
+    max_bpc: Option<u64>,
+}
+impl DisplayColorBaseline {
+    pub(super) fn capture(
+        session: &OwnedModernColorSession,
+        p: &AtomicPipelineProperties,
+    ) -> Result<Self, AtomicKmsError> {
+        let crtc =
+            super::object_properties(session.fd(), p.crtc.get(), drm_sys::DRM_MODE_OBJECT_CRTC)?;
+        let connector = super::object_properties(
+            session.fd(),
+            p.connector.get(),
+            drm_sys::DRM_MODE_OBJECT_CONNECTOR,
+        )?;
+        if value(&connector, "HDR_OUTPUT_METADATA").is_some_and(|v| v != 0)
+            || connector
+                .iter()
+                .find(|prop| prop.name() == "Colorspace")
+                .is_some_and(|prop| {
+                    !prop
+                        .enums
+                        .iter()
+                        .any(|e| e.name == "Default" && e.value == prop.value)
+                })
+        {
+            return Err(invalid("modern lifecycle requires default SDR connector"));
+        }
+        Ok(Self {
+            ctm: value(&crtc, "CTM"),
+            gamma: value(&crtc, "GAMMA_LUT"),
+            degamma: value(&crtc, "DEGAMMA_LUT"),
+            hdr: value(&connector, "HDR_OUTPUT_METADATA"),
+            colorspace: value(&connector, "Colorspace"),
+            max_bpc: value(&connector, "max bpc"),
+        })
+    }
+    pub(super) fn verify(
+        self,
+        session: &OwnedModernColorSession,
+        p: &AtomicPipelineProperties,
+    ) -> Result<(), AtomicKmsError> {
+        if self != Self::capture(session, p)? {
+            return Err(invalid("common display color state changed"));
+        }
+        Ok(())
+    }
+}
+
+fn paired_submit(
+    request: AtomicRequest,
+    mut submit: impl FnMut(&AtomicSubmission, AtomicKmsErrorKind) -> Result<(), AtomicKmsError>,
+) -> Result<(), AtomicKmsError> {
+    let test = AtomicSubmission {
+        request: request.clone(),
+        flags: AtomicCommitFlags::initial_test(),
+        user_data: 0,
+    };
+    submit(&test, AtomicKmsErrorKind::TestOnlyRejected)?;
+    let real = AtomicSubmission {
+        request,
+        flags: AtomicCommitFlags::initial_real(),
+        user_data: 0,
+    };
+    submit(&real, AtomicKmsErrorKind::InitialCommitRejected)
+}
+
+fn can_safe_disable(error: &AtomicKmsError) -> bool {
+    matches!(
+        error.kind,
+        AtomicKmsErrorKind::TestOnlyRejected | AtomicKmsErrorKind::InitialCommitRejected
+    ) && matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOENT | libc::ENOSPC)
+    )
+}
+
+fn restore_or_disable(
+    restore: AtomicRequest,
+    disable: impl FnOnce() -> Result<AtomicRequest, AtomicKmsError>,
+    mut submit: impl FnMut(AtomicRequest) -> Result<(), AtomicKmsError>,
+) -> Result<RestorationOutcome, AtomicKmsError> {
+    match submit(restore) {
+        Ok(()) => Ok(RestorationOutcome::Exact),
+        Err(error) if can_safe_disable(&error) => {
+            submit(disable()?)?;
+            Ok(RestorationOutcome::SafeDisable)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Caller must stop/join the worker and retain scanout owners through the
+/// successful blocking boundary. Exclusive session Arc ownership prevents
+/// a live modern executor from racing a lifecycle commit. A failed boundary
+/// is NOT permission to release framebuffers or hand the device back.
+pub struct ModernColorLifecycle {
+    session: Arc<OwnedModernColorSession>,
+    pipeline: AtomicPipelineProperties,
+    baseline: Baseline,
+    color: DisplayColorBaseline,
+    output: OutputId,
+    phase: ModernColorPhase,
+    last_epoch: u64,
+}
+
+impl ModernColorLifecycle {
+    /// Takes an already-modern, caller-owned DRM file description. No
+    /// capability enablement or ioctl modifying display state here.
+    pub fn discover(
+        fd: OwnedFd,
+        connector: ConnectorId,
+        crtc: CrtcId,
+        format: u32,
+        output: OutputId,
+    ) -> Result<Self, AtomicKmsError> {
+        let session = Arc::new(OwnedModernColorSession::discover(fd)?);
+        let discovery = AtomicDiscovery::discover(session.fd(), connector, crtc, format)?;
+        let mut pipeline = discovery.pipeline;
+        if pipeline.plane_props.color_pipeline.is_none() || pipeline.primary_scaling.is_some() {
+            return Err(invalid("modern lifecycle primary unavailable"));
+        }
+        verify_topology(&session, &pipeline)?;
+        let color = DisplayColorBaseline::capture(&session, &pipeline)?;
+        // No active overlays are admitted; never write to unbound/shared
+        // overlay planes merely because they are compatible with this CRTC.
+        pipeline.overlay_planes.clear();
+        let mut snapshot = discovery.snapshot;
+        if pipeline.cursor_plane.is_some() && snapshot.cursor.is_none() {
+            return Err(invalid("missing inherited cursor snapshot"));
+        }
+        let props = super::object_properties(
+            session.fd(),
+            pipeline.plane.get(),
+            drm_sys::DRM_MODE_OBJECT_PLANE,
+        )?;
+        let rotation = value(&props, "rotation");
+        let cursor_rotation = if let Some(cursor) = &pipeline.cursor_plane {
+            value(
+                &super::object_properties(
+                    session.fd(),
+                    cursor.plane_id,
+                    drm_sys::DRM_MODE_OBJECT_PLANE,
+                )?,
+                "rotation",
+            )
+        } else {
+            None
+        };
+        if pipeline.plane_props.rotation.is_some() != rotation.is_some()
+            || pipeline.cursor_plane.as_ref().is_some_and(|cursor| {
+                cursor.property_ids.rotation.is_some() != cursor_rotation.is_some()
+            })
+        {
+            return Err(invalid("missing inherited rotation snapshot"));
+        }
+        let mode = if snapshot.crtc_mode_id != 0 {
+            let id = u32::try_from(snapshot.crtc_mode_id)
+                .map_err(|_| invalid("invalid mode blob ID"))?;
+            let mut bytes = super::property_blob(session.fd(), id)?;
+            let blob = OwnedModeBlob::from_bytes(&session, &mut bytes)?;
+            snapshot.crtc_mode_id = u64::from(blob.id.get());
+            Some(blob)
+        } else {
+            None
+        };
+        Ok(Self {
+            session,
+            pipeline,
+            baseline: Baseline {
+                snapshot,
+                _mode: mode,
+                rotation,
+                cursor_rotation,
+            },
+            color,
+            output,
+            phase: ModernColorPhase::Prepared,
+            last_epoch: 0,
+        })
+    }
+
+    pub fn phase(&self) -> ModernColorPhase {
+        self.phase
+    }
+    pub fn cache(&self) -> ColorProgramCache<OwnedColorBlobIo> {
+        self.session.cache()
+    }
+    pub fn discover_pipeline(
+        &self,
+    ) -> Result<super::color_pipeline::PlaneColorPipelines, AtomicKmsError> {
+        self.session.discover_pipeline(self.pipeline.plane)
+    }
+    pub fn executor(&mut self) -> Result<ModernPrimaryExecutor, AtomicKmsError> {
+        if self.phase != ModernColorPhase::Active {
+            return Err(invalid("modern lifecycle is not active"));
+        }
+        if Arc::get_mut(&mut self.session).is_none() {
+            return Err(invalid("modern session already has an executor"));
+        }
+        ModernPrimaryExecutor::from_lifecycle(
+            Arc::clone(&self.session),
+            self.pipeline.clone(),
+            self.output,
+            self.last_epoch,
+        )
+    }
+    fn begin_boundary(&mut self) -> Result<(), AtomicKmsError> {
+        if self.phase == ModernColorPhase::Finished {
+            return Err(invalid("modern session already finished"));
+        }
+        let session = Arc::get_mut(&mut self.session)
+            .ok_or_else(|| invalid("modern executor must be quiesced and released"))?;
+        session.active_output = None;
+        self.phase = ModernColorPhase::RecoveryRequired;
+        Ok(())
+    }
+
+    /// Initial modeset and recovery use the same identity bundle. Recovery
+    /// requires a new output epoch, so earlier receipts cannot authorize it.
+    pub fn modeset_identity(
+        &mut self,
+        frame: ModernModesetFrame<'_>,
+    ) -> Result<(), AtomicKmsError> {
+        let scope = frame.scope;
+        let p = &self.pipeline;
+        if scope.output != self.output
+            || scope.epoch <= self.last_epoch
+            || scope.crtc != p.crtc.get()
+            || scope.plane != p.plane
+            || scope.role != AtomicPlaneRole::Primary
+            || super::color::managed_crtc_ctm_revision() != Some(scope.revision)
+        {
+            return Err(invalid("modern modeset scope mismatch"));
+        }
+        self.begin_boundary()?;
+        let p = &self.pipeline;
+        verify_topology(&self.session, p)?;
+        self.color.verify(&self.session, p)?;
+        let geometry = AtomicPlaneGeometry::fullscreen(
+            u32::from(frame.mode.hdisplay),
+            u32::from(frame.mode.vdisplay),
+        )?;
+        verify_framebuffer_metadata(self.session.fd(), frame.framebuffer, scope, geometry)?;
+        let mode = OwnedModeBlob::from_mode(&self.session, frame.mode)?;
+        let request = self.build_identity_modeset(frame, mode.id, geometry)?;
+        let fd = self.session.fd();
+        paired_submit(request, |submission, kind| {
+            if super::color::managed_crtc_ctm_revision() != Some(scope.revision) {
+                return Err(invalid("modern modeset color revision changed"));
+            }
+            self.color.verify(&self.session, p)?;
+            super::submit_atomic(fd, submission, kind, "modern identity modeset")
+        })?;
+        Arc::get_mut(&mut self.session)
+            .expect("exclusive lifecycle session")
+            .active_output = Some(ActiveColorOutput {
+            output: self.output,
+            epoch: scope.epoch,
+            connector: self.pipeline.connector,
+            crtc: self.pipeline.crtc,
+            plane: self.pipeline.plane,
+            color: self.color,
+        });
+        self.last_epoch = scope.epoch;
+        self.phase = ModernColorPhase::Active;
+        Ok(())
+    }
+
+    fn build_identity_modeset(
+        &self,
+        frame: ModernModesetFrame<'_>,
+        mode_id: BlobId,
+        geometry: AtomicPlaneGeometry,
+    ) -> Result<AtomicRequest, AtomicKmsError> {
+        let p = &self.pipeline;
+        let mut base = AtomicRequest::initial_modeset_for_pipeline(
+            p,
+            mode_id,
+            frame.framebuffer,
+            geometry,
+            frame.cursor,
+        )?;
+        if let Some(rotation) = p.plane_props.rotation {
+            base.set_plane(p.plane, rotation, u64::from(drm_sys::DRM_MODE_ROTATE_0))?;
+        }
+        if let Some(fence) = frame.input_fence {
+            base.set_initial_input_fence(p, fence.as_raw_fd())?;
+        } else {
+            base.set_test_input_fence_none(p)?;
+        }
+        self.session.prepare_identity(&base)
+    }
+
+    fn restore_base(&self) -> Result<AtomicRequest, AtomicKmsError> {
+        let p = &self.pipeline;
+        let mut base = self.baseline.snapshot.restore_request(p)?;
+        if let (Some(property), Some(value)) = (p.plane_props.rotation, self.baseline.rotation) {
+            base.set_plane(p.plane, property, value)?;
+        }
+        if let Some(cursor) = &p.cursor_plane
+            && let (Some(property), Some(value)) =
+                (cursor.property_ids.rotation, self.baseline.cursor_rotation)
+        {
+            base.set_cursor_plane(
+                PlaneId::new(cursor.plane_id).ok_or_else(|| invalid("invalid cursor plane"))?,
+                property,
+                value,
+            )?;
+        }
+        base.set_test_input_fence_none(p)?;
+        self.session.prepare_identity(&base)
+    }
+
+    /// A successful return establishes a blocking display boundary. On
+    /// failure keep session and buffer owners and retry explicitly.
+    pub fn finish(
+        &mut self,
+        policy: ModernRestorePolicy,
+    ) -> Result<RestorationOutcome, AtomicKmsError> {
+        if self.phase == ModernColorPhase::Finished {
+            return Ok(RestorationOutcome::AlreadyRestored);
+        }
+        if self.phase == ModernColorPhase::Prepared {
+            self.begin_boundary()?;
+            self.phase = ModernColorPhase::Finished;
+            return Ok(RestorationOutcome::AlreadyRestored);
+        }
+        self.begin_boundary()?;
+        verify_topology(&self.session, &self.pipeline)?;
+        self.color.verify(&self.session, &self.pipeline)?;
+        let revision = super::color::managed_crtc_ctm_revision()
+            .ok_or_else(|| invalid("unstable color revision"))?;
+        let submit = |request| {
+            paired_submit(request, |submission, kind| {
+                if super::color::managed_crtc_ctm_revision() != Some(revision) {
+                    return Err(invalid("modern restore color revision changed"));
+                }
+                self.color.verify(&self.session, &self.pipeline)?;
+                super::submit_atomic(
+                    self.session.fd(),
+                    submission,
+                    kind,
+                    "modern color restore boundary",
+                )
+            })
+        };
+        let disable = || {
+            self.session
+                .prepare_identity(&AtomicRequest::safe_disable(&self.pipeline)?)
+        };
+        let outcome = match policy {
+            ModernRestorePolicy::RestoreRetainedInherited => {
+                restore_or_disable(self.restore_base()?, disable, submit)?
+            }
+            ModernRestorePolicy::SafeDisable => {
+                submit(disable()?)?;
+                RestorationOutcome::SafeDisable
+            }
+        };
+        self.phase = ModernColorPhase::Finished;
+        Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{PlanePropertyId, PropertyId};
+    use super::*;
+    fn request(value: u64) -> AtomicRequest {
+        let mut request = AtomicRequest::new();
+        request
+            .set_plane(
+                PlaneId::new(65).unwrap(),
+                PlanePropertyId(PropertyId::new(90).unwrap()),
+                value,
+            )
+            .unwrap();
+        request
+    }
+
+    #[test]
+    fn color_lifecycle_paired_boundary_uses_identical_assignments_and_no_pageflip_event() {
+        let mut seen = Vec::new();
+        paired_submit(request(7), |s, k| {
+            seen.push((s.clone(), k));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0.request, seen[1].0.request);
+        assert!(seen[0].0.flags.contains_test_only());
+        assert!(!seen[1].0.flags.contains_test_only());
+        for (s, _) in &seen {
+            assert!(s.flags.contains_allow_modeset());
+            assert!(!s.flags.contains_nonblock() && !s.flags.contains_pageflip_event());
+            assert_eq!(s.user_data, 0);
+        }
+        let mut calls = 0;
+        let error = paired_submit(request(0), |_, _| {
+            calls += 1;
+            Err(AtomicKmsError::new(
+                AtomicKmsErrorKind::TestOnlyRejected,
+                "rejected",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(error.kind, AtomicKmsErrorKind::TestOnlyRejected);
+    }
+
+    #[test]
+    fn color_lifecycle_restore_fallback_is_explicit_and_preserves_busy_or_device_loss() {
+        let mut seen = Vec::new();
+        let result = restore_or_disable(
+            request(7),
+            || Ok(request(0)),
+            |r| {
+                seen.push(r.serialize().values[0]);
+                if seen.len() == 1 {
+                    Err(
+                        AtomicKmsError::new(AtomicKmsErrorKind::TestOnlyRejected, "old FB absent")
+                            .with_errno(Some(libc::ENOENT)),
+                    )
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(result, RestorationOutcome::SafeDisable);
+        assert_eq!(seen, vec![7, 0]);
+        for kind in [
+            AtomicKmsErrorKind::Busy,
+            AtomicKmsErrorKind::PermissionOrSession,
+            AtomicKmsErrorKind::DeviceLost,
+            AtomicKmsErrorKind::InvalidPolicy,
+        ] {
+            let error = restore_or_disable(
+                request(7),
+                || panic!("unsafe fallback"),
+                |_| Err(AtomicKmsError::new(kind, "cannot restore").with_errno(Some(libc::EINVAL))),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind, kind);
+        }
+        assert_eq!(
+            restore_or_disable(request(7), || panic!("unnecessary fallback"), |_| Ok(())).unwrap(),
+            RestorationOutcome::Exact
+        );
+    }
+
+    #[test]
+    fn color_lifecycle_real_inventory_and_restore_build_without_commit() {
+        use super::super::color_pipeline::PlaneColorPipelines;
+        let Some(path) = std::env::var_os("TYPHON_TEST_COLOR_DEVICE") else {
+            return;
+        };
+        let connector = ConnectorId::new(
+            std::env::var("TYPHON_TEST_COLOR_CONNECTOR")
+                .unwrap()
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        let crtc = CrtcId::new(
+            std::env::var("TYPHON_TEST_COLOR_CRTC")
+                .unwrap()
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        let file = PlaneColorPipelines::open_probe_file(std::path::Path::new(&path)).unwrap();
+        let output = OutputId::from_raw(1).unwrap();
+        let mut lifecycle = ModernColorLifecycle::discover(
+            file.into(),
+            connector,
+            crtc,
+            u32::from_le_bytes(*b"XR24"),
+            output,
+        )
+        .unwrap();
+        assert_eq!(lifecycle.phase(), ModernColorPhase::Prepared);
+        assert!(lifecycle.executor().is_err());
+        let pin = Arc::clone(&lifecycle.session);
+        assert!(lifecycle.begin_boundary().is_err());
+        assert_eq!(lifecycle.phase(), ModernColorPhase::Prepared);
+        drop(pin);
+        let pipeline = &lifecycle.pipeline;
+        let selector = pipeline.plane_props.color_pipeline.unwrap().0.get();
+        let restore = lifecycle.restore_base().unwrap();
+        assert!(
+            restore
+                .plane_writes()
+                .any(|(plane, _, prop, value)| plane == pipeline.plane
+                    && prop == selector
+                    && value == 0)
+        );
+        assert!(!restore.touches_object_kind(super::super::DrmObjectKind::ColorOp));
+        let mode = drm_ffi::mode::get_crtc(lifecycle.session.fd(), crtc.get())
+            .unwrap()
+            .mode;
+        let scope = ColorProgramScope {
+            output,
+            epoch: 1,
+            crtc: crtc.get(),
+            plane: pipeline.plane,
+            role: AtomicPlaneRole::Primary,
+            fourcc: u32::from_le_bytes(*b"XR24"),
+            modifier: 0,
+            revision: super::super::color::managed_crtc_ctm_revision().unwrap(),
+        };
+        let mode_blob = OwnedModeBlob::from_mode(&lifecycle.session, &mode).unwrap();
+        let frame = ModernModesetFrame {
+            scope,
+            mode: &mode,
+            framebuffer: FramebufferId::new(1).unwrap(),
+            cursor: None,
+            input_fence: None,
+        };
+        let request = lifecycle
+            .build_identity_modeset(
+                frame,
+                mode_blob.id,
+                AtomicPlaneGeometry::fullscreen(u32::from(mode.hdisplay), u32::from(mode.vdisplay))
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            request
+                .plane_writes()
+                .any(|(plane, _, prop, value)| plane == pipeline.plane
+                    && prop == selector
+                    && value == 0)
+        );
+        let serialized = request.serialize();
+        for property in [
+            pipeline.crtc_props.ctm,
+            pipeline.crtc_props.gamma_lut,
+            pipeline.crtc_props.degamma_lut,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(!serialized.properties.contains(&property.0.get()));
+        }
+        eprintln!(
+            "plane {}: inherited color baseline {:?}; mode blob copied; initial/restore prepared; no atomic ioctl",
+            pipeline.plane.get(),
+            lifecycle.color
+        );
+        assert_eq!(
+            lifecycle.finish(ModernRestorePolicy::SafeDisable).unwrap(),
+            RestorationOutcome::AlreadyRestored
+        );
+        assert_eq!(lifecycle.phase(), ModernColorPhase::Finished);
+        assert!(lifecycle.executor().is_err());
+    }
+}

@@ -7,6 +7,7 @@ pub mod color_transform;
 pub mod color_transaction;
 pub mod color_session;
 pub mod color_executor;
+pub mod color_lifecycle;
 mod ioctl;
 mod legacy;
 mod properties;
