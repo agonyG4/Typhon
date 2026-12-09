@@ -485,6 +485,15 @@ impl KmsCommitWorkerHandle {
         self.shared.pause_frozen_for_test()
     }
 
+    /// Publish resolved motion only after the reactor applies pointer policy.
+    pub(crate) fn publish_cursor_motion(&self, cursor: Option<&crate::native_output::NativeAtomicCursor>) {
+        use super::cursor_motion::CursorMotionPublication;
+        self.shared.cursor_motion.publish(cursor.map(|cursor| CursorMotionPublication {
+            output_id: cursor.output_id.get(), output_generation: cursor.generation,
+            revision: cursor.desired_revision(), state: *cursor.desired(),
+        }));
+    }
+
     pub(crate) fn offer_cursor_sidecar(
         &self,
         sidecar: CursorSidecar,
@@ -1195,6 +1204,23 @@ fn publish_terminal_sidecar_return(
     })
 }
 
+fn record_cursor_motion_freshness(shared: &WorkerShared, job: &KmsCommitJob) {
+    use super::cursor_motion::MotionFreshness;
+    use std::sync::atomic::Ordering;
+    let (Some(owner), KmsCursorUpdate::Set(state)) = (job.owners.cursor(), &job.cursor) else { return; };
+    if !state.visible { return; }
+    let freshness = shared.cursor_motion.sample().map_or(MotionFreshness::Unknown, |sample| {
+        sample.classify(job.output_id.get(), job.output_epoch.get(), owner.revision, state)
+    });
+    let counter = match freshness {
+        MotionFreshness::Exact => &shared.metrics.cursor_motion_samples_exact,
+        MotionFreshness::NewerPosition => &shared.metrics.cursor_motion_samples_newer,
+        MotionFreshness::Incompatible => &shared.metrics.cursor_motion_samples_incompatible,
+        MotionFreshness::Unknown => &shared.metrics.cursor_motion_samples_unknown,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
 fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
     let mut dispatch_models = KmsDispatchModels::default();
     let mut overlay_rejections = super::test_cache::OverlayRejectionCache::default();
@@ -1570,6 +1596,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         } else if cached_overlay_test {
                             shared.metrics.overlay_test_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
+                        // Observe at the last safe boundary. The immutable
+                        // transaction, lease, validation and ACK remain authoritative.
+                        record_cursor_motion_freshness(&shared, &job);
                         executor.submit_with_prepared_overlays(&job, updates,
                             deltas_enabled, confirmed, &confirmed_overlays, confirmed_geometry, confirmed_cursor)
                     }));

@@ -149,6 +149,9 @@ impl NativeRuntime {
         }
         let cursor_sync_start_at_ns = timing_enabled.then(monotonic_now_ns).transpose()?;
         synchronize_cursor_state_for_server(server, atomic_cursor, legacy_cursor, input_state)?;
+        if let Some(worker) = kms_commit_worker.as_ref() {
+            worker.publish_cursor_motion(atomic_cursor.as_ref().filter(|_| *cursor_render_mode == NativeCursorRenderMode::Hardware));
+        }
         if let Some(start_ns) = cursor_sync_start_at_ns {
             pointer_timing.record_cursor_sync(start_ns, monotonic_now_ns()?);
         }
@@ -673,6 +676,9 @@ impl NativeRuntime {
             ) {
                 return Err(error.into());
             }
+            if let Some(worker) = kms_commit_worker.as_ref() {
+                worker.publish_cursor_motion(atomic_cursor.as_ref().filter(|_| *cursor_render_mode == NativeCursorRenderMode::Hardware));
+            }
             if let Some(start_ns) = cursor_sync_start_at_ns {
                 pointer_timing.record_cursor_sync(start_ns, monotonic_now_ns()?);
             }
@@ -864,6 +870,9 @@ impl NativeRuntime {
             synchronize_cursor_state_for_server(server, atomic_cursor, legacy_cursor, input_state)
         {
             return Err(error.into());
+        }
+        if let Some(worker) = kms_commit_worker.as_ref() {
+            worker.publish_cursor_motion(atomic_cursor.as_ref().filter(|_| *cursor_render_mode == NativeCursorRenderMode::Hardware));
         }
         if let Some(start_ns) = cursor_sync_start_at_ns {
             pointer_timing.record_cursor_sync(start_ns, monotonic_now_ns()?);

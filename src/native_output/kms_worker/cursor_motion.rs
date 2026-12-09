@@ -1,0 +1,267 @@
+//! Latest reactor-authorized cursor state, independent of the commit queue.
+//! This is evidence, not ownership: a snapshot cannot mutate a frozen job.
+use crate::native_output::presentation::plane::CursorRevision;
+use oblivion_one::native::kms::AtomicCursorVisualState;
+use std::sync::atomic::{AtomicU64, Ordering, fence};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CursorMotionPublication {
+    pub(crate) output_id: u64,
+    pub(crate) output_generation: u64,
+    pub(crate) revision: CursorRevision,
+    pub(crate) state: AtomicCursorVisualState,
+}
+
+const WORDS: usize = 10;
+
+#[derive(Debug, Default)]
+pub(super) struct CursorMotionMailbox {
+    sequence: AtomicU64,
+    // All fields are atomic: readers never access a concurrently mutated
+    // non-atomic Rust object. No allocation, refcount or queue mutex.
+    words: [AtomicU64; WORDS],
+}
+
+fn pack(x: u32, y: u32) -> u64 {
+    u64::from(x) | (u64::from(y) << 32)
+}
+
+fn unpack(word: u64) -> (u32, u32) {
+    (word as u32, (word >> 32) as u32)
+}
+
+impl CursorMotionPublication {
+    fn encode(self) -> [u64; WORDS] {
+        let s = self.state;
+        [
+            self.output_id,
+            self.output_generation,
+            self.revision.image.get(),
+            self.revision.motion.get(),
+            self.revision.visibility.get(),
+            pack(s.x as u32, s.y as u32),
+            pack(s.hotspot_x as u32, s.hotspot_y as u32),
+            pack(s.width, s.height),
+            pack(s.framebuffer_id.unwrap_or(0), u32::from(s.visible)),
+            s.image_generation,
+        ]
+    }
+
+    fn decode(w: [u64; WORDS]) -> Option<Self> {
+        use crate::native_output::presentation::plane::{
+            CursorImageEpoch, CursorMotionEpoch, CursorVisibilityEpoch,
+        };
+        use std::num::NonZeroU64;
+        if w[0] == 0 {
+            return None;
+        }
+        let (x, y) = unpack(w[5]);
+        let (hx, hy) = unpack(w[6]);
+        let (width, height) = unpack(w[7]);
+        let (fb, visible) = unpack(w[8]);
+        Some(Self {
+            output_id: w[0],
+            output_generation: w[1],
+            revision: CursorRevision {
+                image: CursorImageEpoch::new(NonZeroU64::new(w[2])?),
+                motion: CursorMotionEpoch::new(NonZeroU64::new(w[3])?),
+                visibility: CursorVisibilityEpoch::new(NonZeroU64::new(w[4])?),
+            },
+            state: AtomicCursorVisualState {
+                x: x as i32,
+                y: y as i32,
+                hotspot_x: hx as i32,
+                hotspot_y: hy as i32,
+                width,
+                height,
+                visible: visible != 0,
+                framebuffer_id: (fb != 0).then_some(fb),
+                image_generation: w[9],
+            },
+        })
+    }
+
+    pub(super) fn classify(
+        self,
+        output_id: u64,
+        generation: u64,
+        revision: CursorRevision,
+        state: &AtomicCursorVisualState,
+    ) -> MotionFreshness {
+        if self.output_id != output_id || self.output_generation != generation {
+            return MotionFreshness::Unknown;
+        }
+        let mut previous = *state;
+        previous.x = self.state.x;
+        previous.y = self.state.y;
+        if !state.visible
+            || !self.state.visible
+            || previous != self.state
+            || self.revision.image != revision.image
+            || self.revision.visibility != revision.visibility
+        {
+            return MotionFreshness::Incompatible;
+        }
+        if self.revision.motion > revision.motion
+            && (state.x, state.y) != (self.state.x, self.state.y)
+        {
+            MotionFreshness::NewerPosition
+        } else if self.revision.motion == revision.motion && *state == self.state {
+            MotionFreshness::Exact
+        } else {
+            MotionFreshness::Unknown
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MotionFreshness {
+    Unknown,
+    Exact,
+    NewerPosition,
+    Incompatible,
+}
+
+impl CursorMotionMailbox {
+    pub(super) fn publish(&self, value: Option<CursorMotionPublication>) {
+        let words = value.map_or([0; WORDS], CursorMotionPublication::encode);
+        // Single reactor writer in production; reject concurrent writers rather
+        // than spinning or publishing a torn sample if that invariant is broken.
+        let sequence = self.sequence.load(Ordering::Acquire);
+        if sequence & 1 != 0 {
+            return;
+        }
+        if self.read_words() == Some(words) {
+            return;
+        }
+        if self
+            .sequence
+            .compare_exchange(
+                sequence,
+                sequence.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        // Pair with the reader's acquire fence: if any relaxed payload
+        // load sees a new word, the odd sequence write happens-before
+        // its final sequence check, even on weakly ordered CPUs.
+        fence(Ordering::Release);
+        for (slot, value) in self.words.iter().zip(words) {
+            slot.store(value, Ordering::Relaxed);
+        }
+        self.sequence
+            .store(sequence.wrapping_add(2), Ordering::Release);
+    }
+
+    fn read_words(&self) -> Option<[u64; WORDS]> {
+        // Bounded optimistic reader: never wait on a preempted producer.
+        for _ in 0..2 {
+            let before = self.sequence.load(Ordering::Acquire);
+            if before & 1 != 0 {
+                return None;
+            }
+            let words = std::array::from_fn(|i| self.words[i].load(Ordering::Relaxed));
+            fence(Ordering::Acquire);
+            if self.sequence.load(Ordering::Relaxed) == before {
+                return Some(words);
+            }
+        }
+        None
+    }
+
+    pub(super) fn sample(&self) -> Option<CursorMotionPublication> {
+        CursorMotionPublication::decode(self.read_words()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(x: i32, rev: CursorRevision) -> CursorMotionPublication {
+        CursorMotionPublication {
+            output_id: 1,
+            output_generation: 7,
+            revision: rev,
+            state: AtomicCursorVisualState {
+                visible: true,
+                x,
+                y: -x,
+                hotspot_x: -2,
+                framebuffer_id: Some(42),
+                image_generation: 9,
+                ..AtomicCursorVisualState::hidden(64, 64)
+            },
+        }
+    }
+
+    #[test]
+    fn cursor_motion_mailbox_checks_domain_and_only_motion() {
+        let mailbox = CursorMotionMailbox::default();
+        assert!(mailbox.sample().is_none());
+        let old = sample(-10, CursorRevision::initial());
+        let new = sample(-20, old.revision.advance_motion());
+        mailbox.publish(Some(old));
+        assert_eq!(mailbox.sample(), Some(old));
+        assert_eq!(
+            old.classify(1, 7, old.revision, &old.state),
+            MotionFreshness::Exact
+        );
+        mailbox.publish(Some(new));
+        assert_eq!(mailbox.sample(), Some(new));
+        assert_eq!(
+            new.classify(1, 7, old.revision, &old.state),
+            MotionFreshness::NewerPosition
+        );
+        assert_eq!(
+            new.classify(1, 8, old.revision, &old.state),
+            MotionFreshness::Unknown
+        );
+        let mut changed = new;
+        changed.state.framebuffer_id = Some(43);
+        assert_eq!(
+            changed.classify(1, 7, old.revision, &old.state),
+            MotionFreshness::Incompatible
+        );
+        changed = new;
+        changed.state.visible = false;
+        assert_eq!(
+            changed.classify(1, 7, old.revision, &old.state),
+            MotionFreshness::Incompatible
+        );
+        mailbox.publish(None);
+        assert!(mailbox.sample().is_none());
+    }
+
+    #[test]
+    fn cursor_motion_mailbox_never_returns_torn_coordinates() {
+        let mailbox = CursorMotionMailbox::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut rev = CursorRevision::initial();
+                for i in 1..50_000 {
+                    rev = rev.advance_motion();
+                    mailbox.publish(Some(sample(i, rev)));
+                }
+            });
+            for _ in 0..50_000 {
+                if let Some(value) = mailbox.sample() {
+                    assert_eq!(value.state.x, -value.state.y);
+                    assert_eq!(value.revision.motion.get(), value.state.x as u64 + 1);
+                    assert_eq!(value.state.framebuffer_id, Some(42));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn cursor_motion_mailbox_does_not_wait_on_writer() {
+        let mailbox = CursorMotionMailbox::default();
+        mailbox.sequence.store(1, Ordering::Relaxed);
+        assert!(mailbox.sample().is_none());
+    }
+}

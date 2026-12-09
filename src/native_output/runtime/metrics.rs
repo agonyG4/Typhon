@@ -1412,6 +1412,10 @@ impl NativeRuntime {
                         "cursor_sidecars_missed_freeze",
                         metrics.cursor_sidecars_missed_freeze,
                     ),
+                    NativePerfField::u64("cursor_motion_samples_exact", metrics.cursor_motion_samples_exact),
+                    NativePerfField::u64("cursor_motion_samples_newer", metrics.cursor_motion_samples_newer),
+                    NativePerfField::u64("cursor_motion_samples_incompatible", metrics.cursor_motion_samples_incompatible),
+                    NativePerfField::u64("cursor_motion_samples_unknown", metrics.cursor_motion_samples_unknown),
                     NativePerfField::u64(
                         "worker_pacing_submits_confirmed",
                         metrics.worker_pacing_submits_confirmed,

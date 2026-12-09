@@ -3,6 +3,7 @@
 mod bundle;
 mod color_transport;
 mod cursor_sidecar;
+mod cursor_motion;
 mod dependency;
 mod metrics;
 mod payload;
