@@ -45,7 +45,7 @@ struct Write {
     value: Value,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColorProgram {
     plane: PlaneId,
     writes: Vec<Write>,
@@ -241,6 +241,18 @@ impl ColorProgram {
     pub fn plane(&self) -> PlaneId {
         self.plane
     }
+    pub fn payload_bytes(&self) -> usize {
+        self.blobs.iter().map(Vec::len).sum()
+    }
+
+    pub fn selector(&self) -> PropertyId {
+        self.writes[0].property
+    }
+
+    pub fn is_bypass(&self) -> bool {
+        self.writes.len() == 1 && self.writes[0].value == Value::Inline(0) && self.blobs.is_empty()
+    }
+
     pub fn blob_count(&self) -> usize {
         self.blobs.len()
     }
@@ -258,7 +270,10 @@ impl ColorProgram {
         self.bind(DrmColorBlobIo(fd))
     }
 
-    fn bind<I: ColorBlobIo>(&mut self, io: I) -> Result<BoundProgram<I>, AtomicKmsError> {
+    pub(super) fn bind<I: ColorBlobIo>(
+        &mut self,
+        io: I,
+    ) -> Result<BoundProgram<I>, AtomicKmsError> {
         let mut bound = BoundProgram {
             plane: self.plane,
             writes: Vec::with_capacity(self.writes.len()),
@@ -289,7 +304,8 @@ pub trait ColorBlobIo {
     fn destroy(&self, id: BlobId);
 }
 
-pub struct DrmColorBlobIo<'fd>(BorrowedFd<'fd>);
+#[derive(Debug, Clone, Copy)]
+pub struct DrmColorBlobIo<'fd>(pub(super) BorrowedFd<'fd>);
 impl ColorBlobIo for DrmColorBlobIo<'_> {
     fn create(&self, bytes: &mut [u8]) -> Result<BlobId, AtomicKmsError> {
         let blob = drm_ffi::mode::create_property_blob(self.0, bytes).map_err(|error| {

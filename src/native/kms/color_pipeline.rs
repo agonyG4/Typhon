@@ -220,6 +220,13 @@ impl PlaneColorPipelines {
     /// client's capabilities. The FD is opened here and never exported.
     /// Only capability/property ioctls; no master, modeset or atomic commit.
     pub fn probe(device: &std::path::Path, plane: PlaneId) -> Result<Self, AtomicKmsError> {
+        let file = Self::open_probe_file(device)?;
+        Self::discover_on_enabled_fd(file.as_fd(), plane)
+    }
+
+    pub(super) fn open_probe_file(
+        device: &std::path::Path,
+    ) -> Result<std::fs::File, AtomicKmsError> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -240,6 +247,14 @@ impl PlaneColorPipelines {
                 format!("enable color probe capability: {e}"),
             )
         })?;
+        Ok(file)
+    }
+
+    /// Read only; capabilities must already be configured on this FD.
+    pub fn discover_on_enabled_fd(
+        fd: std::os::fd::BorrowedFd<'_>,
+        plane: PlaneId,
+    ) -> Result<Self, AtomicKmsError> {
         let properties = super::object_properties(fd, plane.get(), drm_sys::DRM_MODE_OBJECT_PLANE)?;
         Self::discover_with(plane, &properties, |id| {
             super::object_properties(fd, id, drm_sys::DRM_MODE_OBJECT_COLOROP)

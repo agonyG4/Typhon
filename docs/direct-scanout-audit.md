@@ -759,3 +759,53 @@ https://www.w3.org/TR/css-color-4/
 Final validation: five optimizer tests passed (including real inventory),
 150 native::kms library tests passed serially; executable cargo check
 passed with four existing dead-code warnings.
+
+### P15.5.1 — session-local program cache and explicit restore contract
+
+ColorProgram now supports exact structural equality of selector/colorop
+writes and encoded blob payloads. A preparation cache bound to a
+borrowed DRM file description retains at most four immutable programs,
+with a 16 MiB aggregate encoded CPU payload budget (not a measurement
+of kernel blob memory or total allocator usage). Cache hits reuse the
+existing bound blob owner; scope includes output, output epoch, CRTC,
+plane, role, framebuffer FourCC/modifier and color revision. Equality
+is checked on the preparation path, not per frame.
+
+A pin is a shared reference to the immutable program and bound blobs.
+Pinned entries cannot be evicted to make room for another program.
+Capacity preflight rejects a miss without uploading when all possible
+evictions would still leave insufficient capacity. Evict unpinned LRU
+entries before materialization; an upload failure can lose those cold
+entries, but never an in-use program. Pruning stale scope retains live
+pins. The cache budget applies to a single cache instance. Borrowed
+FD lifetime and shared ownership keep blobs alive across cache drop
+until pins are released; no raw-FD cleanup after descriptor close.
+
+ColorTransition requires apply and explicit whole-pipeline-bypass
+restore pins from the same cache session, matching output lifetime,
+plane role, selector and color revision. The restore scope may use a
+different framebuffer format/modifier. Both request construction stages
+reuse identical immutable assignments for the selected transition.
+Wrong scope/role, cross-cache restoration or cursor color programs are
+rejected. This proves construction/ownership only: not renderer
+equivalence, actual TEST_ONLY acceptance, or the live base state.
+The caller must validate current scope and active hardware state.
+Discovery and materialization can use the same separately opened,
+capability-configured probe FD; discovery does not itself alter caps.
+
+Production activation is intentionally pending. The modern color
+client capability changes the legacy color API contract for the entire
+DRM file description. It cannot be enabled opportunistically for one
+direct candidate while cursor, overlays, initial modeset, composited
+recovery and teardown use legacy state. The existing worker has not
+been wired to this cache; integration needs an explicit session-wide
+modern color contract and exact validation key/restore transport.
+No new hot-path work or actual atomic commit in this phase.
+Concurrent cursor work was left intact.
+
+Validation: five color transaction tests passed, including actual blob
+reuse and construction of apply/restore assignments on a separate DRM
+FD, pinned capacity and byte-budget rejection, same-session ownership,
+pruning, and injected upload failure. The compiled native::kms library
+test binary passed 156 tests serially (including concurrent cursor
+changes). No real atomic submission or physical color qualification.
