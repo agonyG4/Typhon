@@ -809,3 +809,46 @@ FD, pinned capacity and byte-budget rejection, same-session ownership,
 pruning, and injected upload failure. The compiled native::kms library
 test binary passed 156 tests serially (including concurrent cursor
 changes). No real atomic submission or physical color qualification.
+
+### P15.5.2 — modern session preflight and combined color request
+
+Add a read-only inventory on an already capability-configured, borrowed
+DRM FD. Enumerate at most 64 planes, including primary, cursor and
+overlay, not just the selected output's primary. Validate unique plane
+and property identities, role, framebuffer property, selector and
+bypass availability. Inherited non-bypass state is rejected: capturing
+only a selector would not restore its colorops or blob contents. No
+production client capability is enabled by discovery.
+
+Create the color program cache with a session identity tied to the
+same borrowed FD. Prepare an immutable atomic bundle from the caller's
+frozen base request, validating each plane write against the inventory
+and rejecting legacy range/encoding, unexposed properties, foreign
+roles, prewritten selectors and colorops. The selected color transition
+requires the same session identity, role, selector and a nonzero
+framebuffer assignment. Explicit bypass is appended on the other
+modified planes that expose the selector; untouched planes are not
+changed. The initial identity baseline and caller's color equivalence,
+current scope and framebuffer metadata remain prerequisites. The
+prepared bundle borrows the transition, preserving its blob pins.
+It exposes a synchronous TEST_ONLY submission on the same FD, but
+no real submit method or positive validation-cache proof.
+
+At worker startup, detect modern properties on selected primary,
+cursor or overlay planes and refuse to instantiate the legacy executor.
+This is a guard, not modern worker scheduling: no production job yet
+carries the modern program and no pageflip/restore ownership is wired.
+The production FD remains legacy, so no additional per-frame work.
+Full inherited-state capture, CRTC/output color equivalence, explicit
+modern modesets and recovery, and worker-owned color transport remain
+required before enabling the client capability in production.
+
+Reference: https://docs.kernel.org/gpu/drm-kms.html
+https://docs.kernel.org/gpu/rfc/color_pipeline.html
+
+Validation: three session tests passed; the real probe enumerated 12
+planes (8 with modern selectors), all in bypass. The actual DRM
+inventory and allocated blobs were used to construct apply/restore
+requests with a synthetic framebuffer ID for inspection only. No
+TEST_ONLY or real atomic ioctl was performed by the probe. The
+compiled native::kms library filter passed 159 tests serially.

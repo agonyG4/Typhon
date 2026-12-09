@@ -1,0 +1,570 @@
+//! Read-only inventory and guarded modern-color bundle construction.
+//! The production session must not opt into the modern API until every
+//! modeset, cursor, overlay and restore path implements its contract.
+use super::color_pipeline::PlaneColorPipelines;
+use super::color_program::{ColorBlobIo, DrmColorBlobIo};
+use super::color_transaction::{
+    ColorProgramCache, ColorProgramScope, ColorTransition, ColorTransitionKind,
+    DrmColorProgramCache,
+};
+use super::{
+    AtomicKmsError, AtomicKmsErrorKind, AtomicPlaneRole, AtomicRequest, AtomicSubmission,
+    DrmObjectKind, DrmProperty, PlaneId, PlanePropertyId, PropertyId,
+};
+use std::{os::fd::BorrowedFd, sync::Arc};
+
+const MAX_PLANES: usize = 64;
+
+fn invalid(detail: &'static str) -> AtomicKmsError {
+    AtomicKmsError::new(AtomicKmsErrorKind::InvalidPolicy, detail)
+}
+
+#[derive(Debug, Clone)]
+pub struct ColorPlaneBaseline {
+    pub plane: PlaneId,
+    pub role: AtomicPlaneRole,
+    pub framebuffer: PropertyId,
+    pub selector: Option<PropertyId>,
+    pub initial_root: u64,
+    legacy: [Option<PropertyId>; 2],
+    exposed: Vec<PropertyId>,
+}
+
+impl ColorPlaneBaseline {
+    fn parse(plane: PlaneId, props: &[DrmProperty]) -> Result<Self, AtomicKmsError> {
+        for (index, prop) in props.iter().enumerate() {
+            if props[..index]
+                .iter()
+                .any(|other| other.id() == prop.id() || other.name() == prop.name())
+            {
+                return Err(invalid("ambiguous plane property inventory"));
+            }
+        }
+        let get = |name: &str| props.iter().find(|p| p.name() == name);
+        let role = match get("type").map(|p| p.value) {
+            Some(0) => AtomicPlaneRole::Overlay,
+            Some(1) => AtomicPlaneRole::Primary,
+            Some(2) => AtomicPlaneRole::Cursor,
+            _ => return Err(invalid("unknown plane role in color inventory")),
+        };
+        let selector = get("COLOR_PIPELINE");
+        if selector.is_some_and(|p| !p.enums.iter().any(|e| e.value == 0)) {
+            return Err(invalid("color selector lacks bypass"));
+        }
+        Ok(Self {
+            plane,
+            role,
+            framebuffer: get("FB_ID")
+                .ok_or_else(|| invalid("plane lacks framebuffer property"))?
+                .id(),
+            selector: selector.map(DrmProperty::id),
+            initial_root: selector.map_or(0, |p| p.value),
+            exposed: props.iter().map(DrmProperty::id).collect(),
+            legacy: [
+                get("COLOR_ENCODING").map(DrmProperty::id),
+                get("COLOR_RANGE").map(DrmProperty::id),
+            ],
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct ColorSessionInventory {
+    planes: Vec<ColorPlaneBaseline>,
+}
+
+impl ColorSessionInventory {
+    fn discover_with(
+        ids: &[u32],
+        mut query: impl FnMut(u32) -> Result<Vec<DrmProperty>, AtomicKmsError>,
+    ) -> Result<Self, AtomicKmsError> {
+        if ids.is_empty() || ids.len() > MAX_PLANES {
+            return Err(invalid("invalid color plane inventory size"));
+        }
+        let mut planes = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let plane = PlaneId::new(id).ok_or_else(|| invalid("invalid color plane ID"))?;
+            if planes.iter().any(|p: &ColorPlaneBaseline| p.plane == plane) {
+                return Err(invalid("duplicate color plane ID"));
+            }
+            planes.push(ColorPlaneBaseline::parse(plane, &query(id)?)?);
+        }
+        if !planes.iter().any(|p| p.selector.is_some()) {
+            return Err(invalid("modern color API unavailable on this FD"));
+        }
+        Ok(Self { planes })
+    }
+
+    pub fn planes(&self) -> &[ColorPlaneBaseline] {
+        &self.planes
+    }
+
+    /// Non-bypass inherited state needs a complete colorop snapshot and
+    /// blob ownership; a selector-only snapshot cannot restore it.
+    pub fn identity_baseline(&self) -> bool {
+        self.planes.iter().all(|p| p.initial_root == 0)
+    }
+
+    fn append_bundle<I: ColorBlobIo>(
+        &self,
+        session: &Arc<()>,
+        base: &AtomicRequest,
+        change: Option<(&ColorTransition<I>, ColorTransitionKind, ColorProgramScope)>,
+    ) -> Result<AtomicRequest, AtomicKmsError> {
+        if !self.identity_baseline() || base.touches_object_kind(DrmObjectKind::ColorOp) {
+            return Err(invalid("unqualified inherited or prewritten color state"));
+        }
+        let mut touched = smallvec::SmallVec::<[PlaneId; 8]>::new();
+        for (id, role, property, _) in base.plane_writes() {
+            let p = self
+                .planes
+                .iter()
+                .find(|p| p.plane == id)
+                .ok_or_else(|| invalid("plane absent from color inventory"))?;
+            if !p.exposed.iter().any(|id| id.get() == property)
+                || role != p.role
+                || p.legacy
+                    .iter()
+                    .flatten()
+                    .any(|legacy| legacy.get() == property)
+                || p.selector
+                    .is_some_and(|selector| selector.get() == property)
+            {
+                return Err(invalid("legacy, duplicate or mismatched color assignment"));
+            }
+            if !touched.contains(&id) {
+                touched.push(id);
+            }
+        }
+        let mut request = base.clone();
+        if let Some((transition, kind, scope)) = change {
+            let plane = self
+                .planes
+                .iter()
+                .find(|p| p.plane == scope.plane && p.role == scope.role)
+                .ok_or_else(|| invalid("transition plane absent from session"))?;
+            if !transition.belongs_to(session)
+                || plane.selector != Some(transition.selector())
+                || !base.plane_writes().any(|(id, role, prop, value)| {
+                    id == scope.plane
+                        && role == scope.role
+                        && prop == plane.framebuffer.get()
+                        && value != 0
+                })
+            {
+                return Err(invalid(
+                    "color transition requires matching session and primary framebuffer write",
+                ));
+            }
+            transition.append(kind, scope, scope.role, &mut request)?;
+        }
+        // Explicit identity on every other plane modified by this bundle.
+        // Untouched planes are NOT modified. This path is synchronous only.
+        for id in touched {
+            if change.is_some_and(|(_, _, scope)| scope.plane == id) {
+                continue;
+            }
+            let p = self.planes.iter().find(|p| p.plane == id).unwrap();
+            if let Some(selector) = p.selector {
+                let property = PlanePropertyId(selector);
+                match p.role {
+                    AtomicPlaneRole::Primary => request.set_plane(id, property, 0)?,
+                    AtomicPlaneRole::Overlay => request.set_overlay_plane(id, property, 0)?,
+                    AtomicPlaneRole::Cursor => request.set_cursor_plane(id, property, 0)?,
+                }
+            }
+        }
+        Ok(request)
+    }
+}
+
+/// Borrowed session token. Discover only after caps were configured on this
+/// exact file description. No mutation of client caps in this constructor.
+pub struct ModernColorSession<'fd> {
+    fd: BorrowedFd<'fd>,
+    identity: Arc<()>,
+    inventory: ColorSessionInventory,
+}
+
+impl<'fd> ModernColorSession<'fd> {
+    pub fn discover(fd: BorrowedFd<'fd>) -> Result<Self, AtomicKmsError> {
+        let mut ids = Vec::new();
+        drm_ffi::mode::get_plane_resources(fd, Some(&mut ids)).map_err(|e| {
+            AtomicKmsError::new(
+                AtomicKmsErrorKind::MissingObject,
+                format!("color plane inventory: {e}"),
+            )
+        })?;
+        let inventory = ColorSessionInventory::discover_with(&ids, |id| {
+            super::object_properties(fd, id, drm_sys::DRM_MODE_OBJECT_PLANE)
+        })?;
+        if !inventory.identity_baseline() {
+            return Err(invalid(
+                "inherited non-bypass color state cannot yet be restored",
+            ));
+        }
+        Ok(Self {
+            fd,
+            identity: Arc::new(()),
+            inventory,
+        })
+    }
+    pub fn inventory(&self) -> &ColorSessionInventory {
+        &self.inventory
+    }
+    pub fn discover_pipeline(&self, plane: PlaneId) -> Result<PlaneColorPipelines, AtomicKmsError> {
+        if !self
+            .inventory
+            .planes
+            .iter()
+            .any(|p| p.plane == plane && p.selector.is_some())
+        {
+            return Err(invalid("plane lacks session color pipeline"));
+        }
+        PlaneColorPipelines::discover_on_enabled_fd(self.fd, plane)
+    }
+    pub fn cache(&self) -> DrmColorProgramCache<'fd> {
+        ColorProgramCache::with_session(DrmColorBlobIo(self.fd), Arc::clone(&self.identity))
+    }
+    pub fn prepare<'a>(
+        &'a self,
+        base: &AtomicRequest,
+        transition: Option<(
+            &'a ColorTransition<DrmColorBlobIo<'fd>>,
+            ColorTransitionKind,
+            ColorProgramScope,
+        )>,
+    ) -> Result<PreparedColorBundle<'a, 'fd>, AtomicKmsError> {
+        let request = self
+            .inventory
+            .append_bundle(&self.identity, base, transition)?;
+        Ok(PreparedColorBundle {
+            session: self,
+            request,
+            _transition: transition.map(|(t, _, _)| t),
+        })
+    }
+}
+
+/// Carries the borrow of the actual blob pins until TEST_ONLY completes.
+/// No real-submit API until physical color, state restoration and worker
+/// acknowledgement are integrated. Never reuse the result as cache evidence.
+pub struct PreparedColorBundle<'a, 'fd> {
+    session: &'a ModernColorSession<'fd>,
+    request: AtomicRequest,
+    _transition: Option<&'a ColorTransition<DrmColorBlobIo<'fd>>>,
+}
+
+impl PreparedColorBundle<'_, '_> {
+    pub fn inspect(&self) -> &AtomicRequest {
+        &self.request
+    }
+
+    pub fn test_only(&self) -> Result<(), AtomicKmsError> {
+        let submission = AtomicSubmission::test_only(self.request.clone());
+        super::submit_atomic(
+            self.session.fd,
+            &submission,
+            AtomicKmsErrorKind::TestOnlyRejected,
+            "modern color combined TEST_ONLY",
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::OutputId;
+    use crate::native::kms::color_pipeline::{ColorOp, ColorOpKind, ColorPipeline};
+    use crate::native::kms::color_program::{ColorProgram, ColorTransformOp};
+    use crate::native::kms::{BlobId, DrmPropertyEnum, FramebufferId};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    fn id(n: u32) -> PropertyId {
+        PropertyId::new(n).unwrap()
+    }
+    fn props(role: u64, root: Option<u64>) -> Vec<DrmProperty> {
+        let mut p = vec![
+            DrmProperty::new(id(1), "type", role),
+            DrmProperty::new(id(2), "FB_ID", 0),
+            DrmProperty::new(id(3), "CRTC_ID", 0),
+            DrmProperty::new(id(5), "COLOR_RANGE", 0),
+        ];
+        if let Some(root) = root {
+            p.push(DrmProperty::with_metadata(
+                id(4),
+                "COLOR_PIPELINE",
+                root,
+                vec![],
+                vec![
+                    DrmPropertyEnum {
+                        value: 0,
+                        name: "Bypass".into(),
+                    },
+                    DrmPropertyEnum {
+                        value: 70,
+                        name: "Matrix".into(),
+                    },
+                ],
+            ));
+        }
+        p
+    }
+    fn inventory() -> ColorSessionInventory {
+        ColorSessionInventory::discover_with(&[65, 66, 67], |id| {
+            Ok(match id {
+                65 => props(1, Some(0)),
+                66 => props(0, Some(0)),
+                67 => props(2, None),
+                _ => unreachable!(),
+            })
+        })
+        .unwrap()
+    }
+    #[derive(Clone, Default)]
+    struct FakeIo(Rc<Cell<u32>>);
+    impl ColorBlobIo for FakeIo {
+        fn create(&self, _: &mut [u8]) -> Result<BlobId, AtomicKmsError> {
+            self.0.set(self.0.get() + 1);
+            Ok(BlobId::new(100 + self.0.get()).unwrap())
+        }
+        fn destroy(&self, _: BlobId) {}
+    }
+    fn bundle() -> AtomicRequest {
+        let mut request = AtomicRequest::primary_flip(
+            PlaneId::new(65).unwrap(),
+            PlanePropertyId(id(2)),
+            FramebufferId::new(80).unwrap(),
+        )
+        .unwrap();
+        request
+            .set_overlay_plane(PlaneId::new(66).unwrap(), PlanePropertyId(id(2)), 81)
+            .unwrap();
+        request
+            .set_cursor_plane(PlaneId::new(67).unwrap(), PlanePropertyId(id(2)), 82)
+            .unwrap();
+        request
+    }
+    fn transition(session: Arc<()>) -> (ColorTransition<FakeIo>, ColorProgramScope) {
+        let inventory = PlaneColorPipelines {
+            plane: PlaneId::new(65).unwrap(),
+            selector: id(4),
+            rejected_roots: vec![],
+            pipelines: vec![ColorPipeline {
+                root: 70,
+                name: "matrix".into(),
+                ops: vec![ColorOp {
+                    id: 70,
+                    bypass: Some(id(20)),
+                    kind: ColorOpKind::Matrix3x4 { data: id(21) },
+                }],
+            }],
+        };
+        let scope = ColorProgramScope {
+            output: OutputId::from_raw(1).unwrap(),
+            epoch: 2,
+            crtc: 42,
+            plane: inventory.plane,
+            role: AtomicPlaneRole::Primary,
+            fourcc: u32::from_le_bytes(*b"XR24"),
+            modifier: 0,
+            revision: 2,
+        };
+        let mut cache = ColorProgramCache::with_session(FakeIo::default(), session);
+        let target = cache
+            .get_or_prepare(
+                scope,
+                ColorProgram::compile(&inventory, &[ColorTransformOp::Matrix3x4([0.5; 12])])
+                    .unwrap(),
+            )
+            .unwrap();
+        let restore = cache
+            .get_or_prepare(scope, ColorProgram::compile(&inventory, &[]).unwrap())
+            .unwrap();
+        (ColorTransition::new(target, restore).unwrap(), scope)
+    }
+    #[test]
+    fn color_session_full_bundle_is_explicit_and_immutable() {
+        let inventory = inventory();
+        let session = Arc::new(());
+        let (transition, scope) = transition(session.clone());
+        let base = bundle();
+        let request = inventory
+            .append_bundle(
+                &session,
+                &base,
+                Some((&transition, ColorTransitionKind::Apply, scope)),
+            )
+            .unwrap();
+        let again = inventory
+            .append_bundle(
+                &session,
+                &base,
+                Some((&transition, ColorTransitionKind::Apply, scope)),
+            )
+            .unwrap();
+        assert_eq!(request, again);
+        assert_eq!(base.assignment_count(), 3);
+        assert!(request.touches_object_kind(DrmObjectKind::ColorOp));
+        assert_eq!(request.assignment_count(), 7);
+        assert!(
+            request
+                .plane_writes()
+                .any(|(plane, _, prop, value)| plane.get() == 65 && prop == 4 && value == 70)
+        );
+        assert!(
+            request
+                .plane_writes()
+                .any(|(plane, _, prop, value)| plane.get() == 66 && prop == 4 && value == 0)
+        );
+        assert_eq!(
+            request
+                .plane_writes()
+                .filter(|(plane, _, _, _)| plane.get() == 67)
+                .count(),
+            1
+        );
+        let restored = inventory
+            .append_bundle(
+                &session,
+                &base,
+                Some((&transition, ColorTransitionKind::Restore, scope)),
+            )
+            .unwrap();
+        let identity = inventory
+            .append_bundle::<FakeIo>(&session, &base, None)
+            .unwrap();
+        assert_eq!(restored, identity);
+        assert_eq!(identity.assignment_count(), 5);
+        assert!(!identity.touches_object_kind(DrmObjectKind::ColorOp));
+        assert!(
+            inventory
+                .append_bundle(
+                    &Arc::new(()),
+                    &base,
+                    Some((&transition, ColorTransitionKind::Apply, scope))
+                )
+                .is_err()
+        );
+        assert!(
+            inventory
+                .append_bundle(
+                    &session,
+                    &AtomicRequest::new(),
+                    Some((&transition, ColorTransitionKind::Apply, scope))
+                )
+                .is_err()
+        );
+        let submission = AtomicSubmission::test_only(request);
+        assert!(submission.flags.contains_test_only());
+        assert_eq!(submission.user_data, 0);
+    }
+    #[test]
+    fn color_session_rejects_unrestorable_or_incompatible_state() {
+        let session = Arc::new(());
+        let base = bundle();
+        let inv = ColorSessionInventory::discover_with(&[65], |_| Ok(props(1, Some(70)))).unwrap();
+        assert!(!inv.identity_baseline());
+        assert!(inv.append_bundle::<FakeIo>(&session, &base, None).is_err());
+        assert!(
+            ColorSessionInventory::discover_with(&[65, 65], |_| Ok(props(1, Some(0)))).is_err()
+        );
+        assert!(ColorSessionInventory::discover_with(&[65], |_| Ok(props(1, None))).is_err());
+        let inv = inventory();
+        for prop in [4, 5, 999] {
+            let mut bad = base.clone();
+            bad.set_plane(PlaneId::new(65).unwrap(), PlanePropertyId(id(prop)), 0)
+                .unwrap();
+            assert!(inv.append_bundle::<FakeIo>(&session, &bad, None).is_err());
+        }
+        let mut bad = base.clone();
+        bad.set_overlay_plane(PlaneId::new(65).unwrap(), PlanePropertyId(id(3)), 42)
+            .unwrap();
+        assert!(inv.append_bundle::<FakeIo>(&session, &bad, None).is_err());
+    }
+    #[test]
+    fn color_session_real_inventory_and_bundle_preparation() {
+        use std::os::fd::AsFd;
+        let Some(path) = std::env::var_os("TYPHON_TEST_COLOR_DEVICE") else {
+            return;
+        };
+        let plane = PlaneId::new(
+            std::env::var("TYPHON_TEST_COLOR_PLANE")
+                .unwrap()
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        let file = PlaneColorPipelines::open_probe_file(std::path::Path::new(&path)).unwrap();
+        let session = ModernColorSession::discover(file.as_fd()).unwrap();
+        let inv = session.discover_pipeline(plane).unwrap();
+        let entry = session
+            .inventory()
+            .planes()
+            .iter()
+            .find(|p| p.plane == plane)
+            .unwrap();
+        let mut cache = session.cache();
+        let scope = ColorProgramScope {
+            output: OutputId::from_raw(1).unwrap(),
+            epoch: 1,
+            crtc: 42,
+            plane,
+            role: entry.role,
+            fourcc: u32::from_le_bytes(*b"XR24"),
+            modifier: 0,
+            revision: 0,
+        };
+        let a = cache
+            .get_or_prepare(
+                scope,
+                ColorProgram::compile(
+                    &inv,
+                    &[ColorTransformOp::Matrix3x4([
+                        0.8, 0., 0., 0., 0., 0.8, 0., 0., 0., 0., 0.8, 0.,
+                    ])],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let b = cache
+            .get_or_prepare(scope, ColorProgram::compile(&inv, &[]).unwrap())
+            .unwrap();
+        let transition = ColorTransition::new(a, b).unwrap();
+        // Deliberately synthetic FB ID, inspect only. Never submit.
+        let base = AtomicRequest::primary_flip(
+            plane,
+            PlanePropertyId(entry.framebuffer),
+            FramebufferId::new(1).unwrap(),
+        )
+        .unwrap();
+        let prepared = session
+            .prepare(
+                &base,
+                Some((&transition, ColorTransitionKind::Apply, scope)),
+            )
+            .unwrap();
+        let restore = session
+            .prepare(
+                &base,
+                Some((&transition, ColorTransitionKind::Restore, scope)),
+            )
+            .unwrap();
+        assert!(
+            prepared
+                .inspect()
+                .touches_object_kind(DrmObjectKind::ColorOp)
+        );
+        assert_eq!(restore.inspect().assignment_count(), 2);
+        eprintln!(
+            "{} planes, {} modern selectors, all bypass; prepared apply and restore; no TEST_ONLY or commit",
+            session.inventory().planes().len(),
+            session
+                .inventory()
+                .planes()
+                .iter()
+                .filter(|p| p.selector.is_some())
+                .count()
+        );
+    }
+}

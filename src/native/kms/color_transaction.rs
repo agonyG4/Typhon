@@ -84,9 +84,13 @@ impl<'fd> DrmColorProgramCache<'fd> {
 
 impl<I: ColorBlobIo + Clone> ColorProgramCache<I> {
     fn with_io(io: I) -> Self {
+        Self::with_session(io, Arc::new(()))
+    }
+
+    pub(super) fn with_session(io: I, session: Arc<()>) -> Self {
         Self {
             io,
-            session: Arc::new(()),
+            session,
             entries: Default::default(),
             bytes: 0,
         }
@@ -209,6 +213,14 @@ impl<I: ColorBlobIo> ColorTransition<I> {
         }
         Ok(Self { target, restore })
     }
+    pub(super) fn belongs_to(&self, session: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.target.0.session, session)
+    }
+
+    pub(super) fn selector(&self) -> super::PropertyId {
+        self.target.0.program.selector()
+    }
+
     /// TEST_ONLY and real-submit callers append the same immutable program.
     /// This is not an atomic-test proof. The full framebuffer/cursor/overlay
     /// bundle must still be tested, and real submission remains authoritative.

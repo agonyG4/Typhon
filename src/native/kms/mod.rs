@@ -5,6 +5,7 @@ pub mod color_pipeline;
 pub mod color_program;
 pub mod color_transform;
 pub mod color_transaction;
+pub mod color_session;
 mod ioctl;
 mod legacy;
 mod properties;

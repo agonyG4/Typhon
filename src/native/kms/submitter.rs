@@ -28,6 +28,15 @@ impl AtomicCommitSubmitter {
         self.fd
     }
 
+    /// The current executor is a legacy-plane-color executor. Refuse to
+    /// start it against modern plane properties instead of silently
+    /// presenting buffers under untracked color state.
+    pub fn requires_modern_color_contract(&self) -> bool {
+        self.pipeline.plane_props.color_pipeline.is_some()
+            || self.pipeline.cursor_plane.as_ref().is_some_and(|p| p.property_ids.color_pipeline.is_some())
+            || self.pipeline.overlay_planes.iter().any(|p| p.property_ids.color_pipeline.is_some())
+    }
+
     pub fn pipeline(&self) -> &AtomicPipelineProperties {
         &self.pipeline
     }

@@ -202,6 +202,7 @@ pub(crate) enum ValidationBaseInvalidationReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KmsCommitWorkerStartError {
+    ModernColorContractRequired,
     EventFd,
     Thread,
 }
@@ -300,6 +301,9 @@ impl KmsCommitWorkerHandle {
     pub(crate) fn start_atomic(
         submitter: AtomicCommitSubmitter,
     ) -> Result<Self, KmsCommitWorkerStartError> {
+        if submitter.requires_modern_color_contract() {
+            return Err(KmsCommitWorkerStartError::ModernColorContractRequired);
+        }
         Self::start(Arc::new(AtomicKmsWorkerExecutor {
             submitter,
             cursor_deltas_rejected: std::sync::atomic::AtomicBool::new(false),

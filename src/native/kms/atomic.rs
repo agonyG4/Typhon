@@ -1249,6 +1249,14 @@ impl AtomicRequest {
         Ok(())
     }
 
+    /// Inspect frozen per-plane writes without serializing or copying them.
+    pub(super) fn plane_writes(&self) -> impl Iterator<Item = (PlaneId, AtomicPlaneRole, u32, u64)> + '_ {
+        self.assignments.iter().filter_map(|((object, property), value)| match object {
+            AtomicObjectId::Plane(plane, role) => Some((*plane, *role, *property, *value)),
+            _ => None,
+        })
+    }
+
     pub fn assignment_count(&self) -> usize {
         self.assignments.len()
     }
