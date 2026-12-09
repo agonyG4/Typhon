@@ -121,6 +121,8 @@ pub(crate) fn direct_blocker(reason: &str) -> (&'static str, u64) {
         }
         "special_workspace_dim" => ("special_workspace_dim", 1 << 45),
         "pending_or_unpublished_work" => ("pending_or_unpublished_work", 1 << 46),
+        "primary_in_fence_payload_missing" => ("primary_in_fence_payload_missing", 1 << 49),
+        "direct_qualified_reservation_unavailable" => ("direct_qualified_reservation_unavailable", 1 << 50),
         _ => ("candidate_rejected", 1 << 9),
     }
 }
@@ -377,6 +379,14 @@ mod tests {
 
     #[test]
     fn direct_blockers_have_stable_names_and_distinct_bits() {
+        assert_eq!(
+            direct_blocker("primary_in_fence_payload_missing"),
+            ("primary_in_fence_payload_missing", 1 << 49)
+        );
+        assert_eq!(
+            direct_blocker("direct_qualified_reservation_unavailable"),
+            ("direct_qualified_reservation_unavailable", 1 << 50)
+        );
         assert_eq!(
             direct_blocker("worker_unavailable"),
             ("worker_unavailable", 1 << 5)

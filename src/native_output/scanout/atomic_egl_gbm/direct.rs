@@ -1574,9 +1574,7 @@ impl AtomicEglGbmScanout {
                 candidate.surface_id,
                 candidate.surface_presentation_generation,
                 candidate.commit_sequence,
-            )
-            .into_iter()
-            .collect::<Vec<_>>();
+            );
         let client_cursor_presentation_key = cursor_source_key.and_then(|cursor_source_key| {
             server.presentation_commit_key_for_surface_commit(
                 cursor_source_key.surface_id,
@@ -1585,10 +1583,8 @@ impl AtomicEglGbmScanout {
         });
         let protocol_batch_id = server
             .take_frame_batch_for_render_with_presentation_samples(frame_id, presentation_samples);
-        let mut sampled_surface_ids = vec![candidate.surface_id];
-        if let Some(cursor_source_key) = cursor_source_key {
-            sampled_surface_ids.push(cursor_source_key.surface_id);
-        }
+        let sampled_surface_ids = std::iter::once(candidate.surface_id)
+            .chain(cursor_source_key.map(|source_key| source_key.surface_id));
         let surface_damage = server.capture_surface_damage_presentation_for_surface_ids_and_commit(
             sampled_surface_ids,
             cursor_source_key.map(|source_key| {

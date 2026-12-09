@@ -187,23 +187,39 @@ pub(super) fn inspect_direct_presentation(
     let atomic_primary_commit_pending = inputs.page_flip_pending || inputs.atomic_commit_pending;
     let inspect_candidate =
         should_inspect_direct_scanout(inputs.direct_scanout_preference, inputs.direct_active);
-    let scene_analysis = (scaled_probe_enabled || inspect_candidate).then(|| {
+    let mut scene_analysis = (scaled_probe_enabled || inspect_candidate).then(|| {
         inputs
             .server
             .direct_scanout_scene_decision(scaled_probe_enabled)
     });
+    // Allocation preferences must survive ordinary pending commits. Actual
+    // presentation below still requires the fully validated direct candidate.
+    let candidate_surface_id = scene_analysis
+        .as_ref()
+        .filter(|_| inputs.direct_scanout_preference.enabled())
+        .and_then(|analysis| analysis.feedback_surface_id());
+    let feedback_retention_surface_id = scene_analysis
+        .as_ref()
+        .filter(|_| inputs.direct_scanout_preference.enabled())
+        .and_then(|analysis| analysis.feedback_retention_surface_id());
+    let scene_blocker = scene_analysis
+        .as_ref()
+        .and_then(|analysis| analysis.blockers.primary())
+        .map(|reason| reason.as_str());
+    // The analysis owns its DMA-BUF handles. Transfer them instead of
+    // cloning the plane vector and every FD reference on every inspection.
     let direct_candidate = inspect_candidate
         .then(|| {
             scene_analysis
-                .as_ref()
-                .and_then(|analysis| analysis.candidate.clone())
+                .as_mut()
+                .and_then(|analysis| analysis.candidate.take())
         })
         .flatten();
     let scaled_probe_candidate = scaled_probe_enabled
         .then(|| {
             scene_analysis
-                .as_ref()
-                .and_then(|analysis| analysis.probe_candidate.clone())
+                .as_mut()
+                .and_then(|analysis| analysis.probe_candidate.take())
         })
         .flatten();
     let buffer_size_mismatch_rejection = scaled_probe_enabled
@@ -231,16 +247,6 @@ pub(super) fn inspect_direct_presentation(
             })
         })
         .flatten();
-    // Allocation preferences must survive ordinary pending commits. Actual
-    // presentation below still requires the fully validated direct candidate.
-    let candidate_surface_id = scene_analysis
-        .as_ref()
-        .filter(|_| inputs.direct_scanout_preference.enabled())
-        .and_then(|analysis| analysis.feedback_surface_id());
-    let feedback_retention_surface_id = scene_analysis
-        .as_ref()
-        .filter(|_| inputs.direct_scanout_preference.enabled())
-        .and_then(|analysis| analysis.feedback_retention_surface_id());
     let direct_candidate_changed = inspect_candidate
         && direct_candidate_changed(
             direct_candidate_key,
@@ -281,10 +287,7 @@ pub(super) fn inspect_direct_presentation(
         inspected_render_generation: inputs.server.render_generation(),
         candidate_surface_id,
         feedback_retention_surface_id,
-        scene_blocker: scene_analysis
-            .as_ref()
-            .and_then(|analysis| analysis.blockers.primary())
-            .map(|reason| reason.as_str()),
+        scene_blocker,
         scaled_probe_candidate,
         buffer_size_mismatch_rejection,
     }
