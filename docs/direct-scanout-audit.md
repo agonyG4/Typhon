@@ -86,3 +86,16 @@ runtime counters, not a controlled workload or a scanout coverage percentage.
 
 P0 changes documentation only. Existing dirty source files were not modified;
 no new runtime test, rebuild or benchmark was performed.
+
+## P2 implementation follow-up
+
+The positive cache now touches recency on successful lookup, checks the newest
+entry first, and evicts before inserting into a full cache. Capacity stays at
+eight; key semantics are unchanged. Failed TEST_ONLY results remain uncached:
+the complete transient KMS state and failure permanence are not represented by
+the current key. Cache hits do not allocate a test pageflip token. Each actual
+synchronous TEST_ONLY attempt contributes to the existing attempt, rejection
+and timing counters. Doctor distinguishes lookup attempts, cache hits,
+successful uncached imports and validation cache misses. Single-plane DMA-BUF
+image keys store the layout inline; multi-plane keys retain exact equality.
+Hardware hit rates and latency gains require a controlled A/B measurement.

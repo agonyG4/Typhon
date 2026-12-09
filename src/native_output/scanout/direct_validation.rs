@@ -256,18 +256,34 @@ pub(crate) struct DirectPlaneValidationCache {
 impl DirectPlaneValidationCache {
     pub(crate) const CAPACITY: usize = 8;
 
+    #[cfg(test)]
     pub(crate) fn contains(&self, key: DirectPlaneValidationKey) -> bool {
         self.entries.contains(&key)
     }
 
-    pub(crate) fn record_success(&mut self, key: DirectPlaneValidationKey) {
-        if let Some(index) = self.entries.iter().position(|entry| *entry == key) {
-            self.entries.remove(index);
+    /// Touch successful lookups so frequent layouts survive occasional churn.
+    /// The common steady-state key is already newest: no movement or allocation.
+    pub(crate) fn lookup(&mut self, key: DirectPlaneValidationKey) -> bool {
+        if self.entries.back() == Some(&key) {
+            return true;
         }
+        let Some(index) = self.entries.iter().rposition(|entry| *entry == key) else {
+            return false;
+        };
+        self.entries.remove(index);
         self.entries.push_back(key);
-        while self.entries.len() > Self::CAPACITY {
+        true
+    }
+
+    pub(crate) fn record_success(&mut self, key: DirectPlaneValidationKey) {
+        if self.lookup(key) {
+            return;
+        }
+        // Evict before insertion so a full cache never grows its allocation.
+        if self.entries.len() == Self::CAPACITY {
             self.entries.pop_front();
         }
+        self.entries.push_back(key);
     }
 
     pub(crate) fn invalidate(&mut self, key: DirectPlaneValidationKey) {
@@ -566,6 +582,24 @@ mod tests {
         for seed in 3..=9 {
             assert!(cache.contains(key(seed)));
         }
+    }
+
+    #[test]
+    fn successful_lookup_refreshes_recency_without_growing_cache() {
+        let mut cache = DirectPlaneValidationCache::default();
+        for seed in 1..=8 {
+            cache.record_success(key(seed));
+        }
+        let capacity = cache.entries.capacity();
+        assert!(cache.lookup(key(1)));
+        assert!(cache.lookup(key(1)));
+        assert!(!cache.lookup(key(99)));
+        cache.record_success(key(9));
+        assert!(cache.contains(key(1)));
+        assert!(!cache.contains(key(2)));
+        assert_eq!(cache.entries.capacity(), capacity);
+        cache.invalidate(key(1));
+        assert!(!cache.lookup(key(1)));
     }
 
     #[test]

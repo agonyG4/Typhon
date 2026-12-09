@@ -233,7 +233,8 @@ pub struct DmabufImageKey {
     width: u32,
     height: u32,
     format: u32,
-    planes: Vec<DmabufPlaneLayout>,
+    // Single-plane RGB buffers need no heap allocation for cache lookup.
+    planes: smallvec::SmallVec<[DmabufPlaneLayout; 1]>,
 }
 
 impl DmabufImageKey {
@@ -765,13 +766,49 @@ mod identity_tests {
     }
 
     #[test]
+    fn dmabuf_image_key_inlines_single_plane_and_preserves_multiplane_layout() {
+        let make_key = |strides: &[u32]| {
+            let buffer = DmabufBufferHandle::new(
+                BufferSize::new(4, 4).unwrap(),
+                DrmFormat::Xrgb8888,
+                strides
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &stride)| {
+                        DmabufPlane::new(
+                            std::fs::File::open("/dev/null").unwrap().into(),
+                            DmabufPlaneDescriptor {
+                                plane_index: index as u32,
+                                offset: 0,
+                                stride,
+                                modifier: DrmModifier::LINEAR,
+                            },
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            DmabufImageKey::from_handle(BufferId::for_tests(1), &buffer)
+        };
+        let single = make_key(&[16]);
+        assert!(!single.planes.spilled());
+        assert_eq!(single, make_key(&[16]));
+        assert_ne!(single, make_key(&[32]));
+        let multi = make_key(&[16, 32]);
+        assert_eq!(multi.planes.len(), 2);
+        assert_ne!(multi, single);
+        assert_ne!(multi, make_key(&[16, 64]));
+        assert_eq!(multi, make_key(&[16, 32]));
+    }
+
+    #[test]
     fn dmabuf_logical_payload_bytes_only_counts_known_32_bit_formats() {
         let key = |format| DmabufImageKey {
             buffer_id: BufferId::for_tests(1),
             width: 12,
             height: 8,
             format,
-            planes: Vec::new(),
+            planes: smallvec::SmallVec::new(),
         };
 
         assert_eq!(

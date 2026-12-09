@@ -1346,8 +1346,7 @@ impl AtomicEglGbmScanout {
             self.direct.identity_viewport_metadata_logged = true;
         }
         let requested_presentation_mode = presentation_mode;
-        let test_token = PageFlipToken::new(allocate_native_page_flip_token())
-            .expect("allocated native TEST_ONLY pageflip token is nonzero");
+        let mut test_token = None;
         let mut qualified_validation_key = None;
         let import_attempts = &mut self.direct.counters.import_attempts;
         let import_failures = &mut self.direct.counters.import_failures;
@@ -1356,6 +1355,9 @@ impl AtomicEglGbmScanout {
         let validation_cache_hits = &mut self.direct.counters.validation_cache_hits;
         let validation_cache_misses = &mut self.direct.counters.validation_cache_misses;
         let validation_cache = &mut self.direct.validation_cache;
+        let test_only_attempts = &mut self.direct.counters.test_only_attempts;
+        let test_only_rejections = &mut self.direct.counters.test_only_rejections;
+        let test_only_timing = &mut self.direct.counters.test_only_timing;
         let qualification = presentation_flow.qualify(
             || {
                 *import_attempts = import_attempts.saturating_add(1);
@@ -1366,9 +1368,9 @@ impl AtomicEglGbmScanout {
                             *import_cache_hits = import_cache_hits.saturating_add(1);
                         }
                         direct_scanout_debug(if cache_hit {
-                            "import cache hit".to_string()
+                            "import cache hit"
                         } else {
-                            "imported dma-buf framebuffer".to_string()
+                            "imported dma-buf framebuffer"
                         });
                         Ok(framebuffer)
                     }
@@ -1380,15 +1382,20 @@ impl AtomicEglGbmScanout {
             },
             |framebuffer, mode| {
                 let key = validation_key.with_presentation_state(mode, content_type);
-                let qualified = if validation_cache.contains(key) {
+                let qualified = if validation_cache.lookup(key) {
                     *validation_cache_hits = validation_cache_hits.saturating_add(1);
                     true
                 } else {
                     *validation_cache_misses = validation_cache_misses.saturating_add(1);
+                    let token = *test_token.get_or_insert_with(|| {
+                        PageFlipToken::new(allocate_native_page_flip_token())
+                            .expect("allocated native TEST_ONLY pageflip token is nonzero")
+                    });
+                    let started = std::time::Instant::now();
                     let result = if let Some(cursor) = cursor {
                         kms.test_flip_with_presentation(
                             framebuffer.framebuffer,
-                            test_token,
+                            token,
                             Some(cursor),
                             mode,
                             content_type,
@@ -1396,11 +1403,17 @@ impl AtomicEglGbmScanout {
                     } else {
                         kms.test_flip_without_cursor_with_presentation(
                             framebuffer.framebuffer,
-                            test_token,
+                            token,
                             mode,
                             content_type,
                         )
                     };
+                    let elapsed_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                    *test_only_attempts = test_only_attempts.saturating_add(1);
+                    test_only_timing.record(elapsed_ns);
+                    if result.is_err() {
+                        *test_only_rejections = test_only_rejections.saturating_add(1);
+                    }
                     if result.is_ok() {
                         validation_cache.record_success(key);
                     } else {
