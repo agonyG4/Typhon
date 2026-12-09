@@ -421,7 +421,8 @@ fn assign_overlay_planes(
         }
         false
     }
-    let mut assigned = smallvec::smallvec![None; eligible.len()];
+    let mut assigned: smallvec::SmallVec<[Option<u32>; 8]> =
+        smallvec::smallvec![None; eligible.len()];
     // Seed compatible physically presented assignments before matching new
     // windows. Augmentation can still move them when necessary for maximum
     // cardinality; a new window cannot steal an otherwise stable free slot.
@@ -612,11 +613,13 @@ impl AtomicEglGbmScanout {
         if planned.is_empty() { return None; }
         // Complete assignment before GPU submission. Unselected pins are
         // dropped now rather than occupying a READY frame unnecessarily.
-        let eligible = planned.iter().map(|candidate|
-            candidate.eligible_planes.as_slice()).collect::<smallvec::SmallVec<[&[u32]; 8]>>();
-        let preferred = planned.iter().map(|candidate|
-            candidate.preferred_plane).collect::<smallvec::SmallVec<[Option<u32>; 8]>>();
-        let assignments = assign_overlay_planes(&eligible, &preferred);
+        let assignments = {
+            let eligible = planned.iter().map(|candidate|
+                candidate.eligible_planes.as_slice()).collect::<smallvec::SmallVec<[&[u32]; 8]>>();
+            let preferred = planned.iter().map(|candidate|
+                candidate.preferred_plane).collect::<smallvec::SmallVec<[Option<u32>; 8]>>();
+            assign_overlay_planes(&eligible, &preferred)
+        };
         let candidates: Vec<_> = planned.into_iter().zip(assignments)
             .filter_map(|(candidate, plane)| plane.map(|plane| (candidate, plane))).collect();
         if candidates.is_empty() { return None; }
