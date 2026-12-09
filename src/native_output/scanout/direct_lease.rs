@@ -1,5 +1,6 @@
 use std::{
     io,
+    os::fd::OwnedFd,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -29,6 +30,7 @@ pub(crate) struct DirectPrimaryLease {
     surface_presentation_generation: u64,
     commit_sequence: SurfaceCommitSequence,
     _buffer: DmabufBufferHandle,
+    acquire_fence: Option<OwnedFd>,
     framebuffer: Arc<ImportedDirectFramebuffer>,
     surface_damage: Option<SurfaceDamagePresentation>,
     live_lease_count: Arc<AtomicU64>,
@@ -44,6 +46,7 @@ impl DirectPrimaryLease {
         surface_damage: SurfaceDamagePresentation,
         live_lease_count: Arc<AtomicU64>,
         owners: &super::KmsBufferOwners,
+        acquire_fence: Option<OwnedFd>,
     ) -> Self {
         let buffer_use = owners.acquire(candidate.buffer_identity.id().get());
         live_lease_count.fetch_add(1, Ordering::AcqRel);
@@ -61,11 +64,16 @@ impl DirectPrimaryLease {
             surface_presentation_generation: candidate.surface_presentation_generation,
             commit_sequence: candidate.commit_sequence,
             _buffer: candidate.buffer,
+            acquire_fence,
             framebuffer,
             surface_damage: Some(surface_damage),
             live_lease_count,
             _buffer_use: buffer_use,
         }
+    }
+
+    pub(crate) fn take_acquire_fence(&mut self) -> Option<OwnedFd> {
+        self.acquire_fence.take()
     }
 
     pub(crate) const fn key(&self) -> DirectScanoutCandidateKey {
@@ -149,6 +157,11 @@ impl DirectPrimaryLease {
     }
 
     #[cfg(test)]
+    pub(crate) fn require_acquire_fence_for_tests(&mut self) {
+        self.validation_key.synchronization_key |= 1;
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_fixture(key: DirectScanoutCandidateKey, framebuffer_id: u32) -> Self {
         Self::test_fixture_with_probe(key, framebuffer_id).0
     }
@@ -218,6 +231,7 @@ impl DirectPrimaryLease {
                 surface_presentation_generation: 1,
                 commit_sequence: SurfaceCommitSequence::initial(),
                 _buffer: buffer,
+                acquire_fence: None,
                 framebuffer,
                 surface_damage,
                 live_lease_count: Arc::new(AtomicU64::new(1)),

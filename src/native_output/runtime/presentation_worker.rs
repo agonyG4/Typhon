@@ -1777,7 +1777,7 @@ pub(super) fn finish_direct_worker_queued(
     token: u64,
     framebuffer_id: u32,
     presentation_timing: crate::native_output::presentation::kms_timing::KmsPresentationTiming,
-    direct_lease: DirectPrimaryLease,
+    mut direct_lease: DirectPrimaryLease,
     admission: KmsCommitAdmissionPermit,
     test_policy: KmsCommitTestPolicy,
 ) -> NativeResult<DirectWorkerQueueResult> {
@@ -1846,7 +1846,7 @@ pub(super) fn finish_direct_worker_queued(
         primary: KmsPrimaryUpdate::Framebuffer {
             framebuffer: FramebufferId::new(framebuffer_id)
                 .ok_or_else(|| io::Error::other("Direct worker framebuffer ID is zero"))?,
-            in_fence: None,
+            in_fence: direct_lease.take_acquire_fence(),
             request_out_fence: true,
         },
         cursor: effective_cursor.map_or(KmsCursorUpdate::Unchanged, |state| {

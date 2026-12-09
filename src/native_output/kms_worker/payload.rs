@@ -82,7 +82,8 @@ impl KmsCommitJob {
         }
         let lease = self.direct_primary_lease.as_ref()?;
         let key = lease.validation_key();
-        if key.output_id != self.output_id
+        if key.synchronization_key & 1 != 0
+            || key.output_id != self.output_id
             || key.output_generation != self.output_epoch.get()
             || key.crtc_id != self.crtc_id
             || key.presentation_mode != self.presentation_mode()
@@ -552,6 +553,7 @@ pub(crate) enum KmsCommitPayloadError {
     PrimaryAssignmentMismatch,
     CursorAssignmentMismatch,
     MissingExplicitInputFence,
+    DirectAcquireFenceMismatch,
     PlaneDeltaChangesPrimary,
     PlaneDeltaMissingCursorUpdate,
     UnexpectedCompatibilityImmediate,
@@ -675,6 +677,22 @@ impl KmsCommitJob {
             .is_some_and(|ticket| self.ready_submit != ticket.ready_submit())
         {
             return Err(KmsCommitPayloadError::PacingReadySubmitMismatch);
+        }
+        Ok(())
+    }
+
+    /// At enqueue the fence must match the immutable lease contract. A
+    /// successfully submitted job may have already surrendered its FD.
+    pub(crate) fn validate_unsubmitted_direct_fence(&self) -> Result<(), KmsCommitPayloadError> {
+        let Some(lease) = self.direct_primary_lease.as_ref() else { return Ok(()); };
+        let has_fence = matches!(&self.primary,
+            KmsPrimaryUpdate::Framebuffer { in_fence: Some(_), .. });
+        let requires_fence = lease.validation_key().synchronization_key & 1 != 0;
+        if requires_fence != has_fence
+            || (has_fence && (self.presentation_mode().is_async()
+                || self.test_policy.primary != KmsTestOnlyPolicy::Required))
+        {
+            return Err(KmsCommitPayloadError::DirectAcquireFenceMismatch);
         }
         Ok(())
     }
@@ -825,6 +843,9 @@ impl KmsCommitJob {
         submitted: bool,
     ) -> Result<(), KmsCommitPayloadError> {
         self.validate_executable_contract()?;
+        if !submitted {
+            self.validate_unsubmitted_direct_fence()?;
+        }
         if self.output_id != transaction.output_id() {
             return Err(KmsCommitPayloadError::OutputMismatch);
         }

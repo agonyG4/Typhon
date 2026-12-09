@@ -306,6 +306,32 @@ impl AtomicCommitSubmitter {
             presentation_mode, content_type, overlays, None).map(|_| ())
     }
 
+    /// Test a direct client's actual acquire-fence contract together with
+    /// the frozen primary/cursor/overlay assignment. TEST_ONLY does not
+    /// present the buffer or consume userspace FD ownership.
+    #[allow(clippy::too_many_arguments)]
+    pub fn test_primary_with_acquire_fence(
+        &self,
+        framebuffer: FramebufferId,
+        token: PageFlipToken,
+        cursor: Option<&AtomicCursorVisualState>,
+        touch_cursor: bool,
+        in_fence: BorrowedFd<'_>,
+        presentation_mode: OutputPresentationMode,
+        content_type: DrmContentType,
+        overlays: &[super::AtomicOverlayUpdate],
+    ) -> Result<(), AtomicKmsError> {
+        if presentation_mode.is_async() {
+            return Err(AtomicKmsError::new(
+                AtomicKmsErrorKind::Unsupported,
+                "async direct presentation cannot carry an acquire fence",
+            ));
+        }
+        self.submit_primary_inner(framebuffer, token, cursor, touch_cursor,
+            Some(in_fence), false, true, presentation_mode, content_type,
+            overlays, None).map(|_| ())
+    }
+
     /// Worker-only real primary update; confirmed state must belong to the
     /// same output lifetime and follow a matching physical pageflip.
     #[doc(hidden)]

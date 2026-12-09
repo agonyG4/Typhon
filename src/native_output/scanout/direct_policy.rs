@@ -124,6 +124,7 @@ pub(crate) fn direct_blocker(reason: &str) -> (&'static str, u64) {
         "primary_in_fence_payload_missing" => ("primary_in_fence_payload_missing", 1 << 49),
         "direct_qualified_reservation_unavailable" => ("direct_qualified_reservation_unavailable", 1 << 50),
         "direct_validation_cooldown" => ("direct_validation_cooldown", 1 << 51),
+        "primary_in_fence_invalid" => ("primary_in_fence_invalid", 1 << 52),
         _ => ("candidate_rejected", 1 << 9),
     }
 }

@@ -1263,7 +1263,9 @@ pub(crate) struct KmsCommitAdmissionPermit {
 
 impl KmsCommitAdmissionPermit {
     pub(crate) fn enqueue(mut self, job: KmsCommitJob) -> Result<(), Box<KmsCommitEnqueueError>> {
-        if let Err(reason) = job.validate_executable_contract() {
+        if let Err(reason) = job.validate_executable_contract()
+            .and_then(|_| job.validate_unsubmitted_direct_fence())
+        {
             return Err(Box::new(KmsCommitEnqueueError {
                 job,
                 failure: KmsCommitEnqueueFailure::InvalidPayload(reason),

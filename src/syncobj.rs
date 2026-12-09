@@ -255,6 +255,27 @@ impl DrmSyncobjTimeline {
         self.inner.device.point_signaled(self.inner.handle, point)
     }
 
+    /// Export the fence already materialized at this exact timeline point.
+    /// Never wait for a future submission, and never signal the source.
+    /// A missing point or unsupported driver returns an error; the caller
+    /// must retain its normal acquire-readiness path in that case.
+    pub fn export_acquire_fence(&self, point: u64) -> io::Result<OwnedFd> {
+        let device = &self.inner.device;
+        let temporary = device.create_timeline()?;
+        drm_ffi::syncobj::transfer(
+            device.as_file().as_fd(), self.handle(), temporary.handle(), point, 0,
+        )?;
+        let exported = drm_ffi::syncobj::handle_to_fd(
+            device.as_file().as_fd(), temporary.handle(), true,
+        )?;
+        if exported.fd < 0 {
+            return Err(io::Error::other("syncobj export returned invalid FD"));
+        }
+        // SAFETY: successful handle_to_fd transfers a new descriptor; its
+        // fence reference survives destruction of the temporary syncobj.
+        Ok(unsafe { OwnedFd::from_raw_fd(exported.fd) })
+    }
+
     /// Attach a submitted sync-file fence to this timeline point without
     /// waiting for it to signal. The kernel retains the fence on success.
     ///
@@ -717,6 +738,31 @@ mod tests {
         let another = device.create_timeline().unwrap();
         another.import_release_fence(3, fence.as_fd()).unwrap();
         assert!(another.point_signaled(3).unwrap());
+    }
+
+    #[test]
+    fn acquire_fence_export_is_nonblocking_and_owns_exact_point() {
+        let Some(device) = DrmSyncobjDevice::open_available() else {
+            assert!(std::env::var_os("TYPHON_REQUIRE_SYNCOBJ_ACQUIRE_TEST").is_none(),
+                "DRM timeline support required for acquire fence test");
+            return;
+        };
+        let source = device.create_timeline().unwrap();
+        assert!(source.export_acquire_fence(7).is_err());
+        source.signal_point(7).unwrap();
+        let fence = source.export_acquire_fence(7).unwrap();
+        assert!(!source.point_signaled(8).unwrap());
+        drop(source);
+        let destination = device.create_timeline().unwrap();
+        destination.import_release_fence(3, fence.as_fd()).unwrap();
+        assert!(destination.point_signaled(3).unwrap());
+        assert!(!destination.point_signaled(4).unwrap());
+    }
+
+    #[test]
+    fn acquire_export_invalid_drm_device_fails_closed() {
+        let source = DrmSyncobjTimeline::invalid_for_tests(7);
+        assert!(source.export_acquire_fence(1).is_err());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::native_output::presentation::cursor_trace::{
     CursorKmsAssignment, CursorKmsSubmitContext, trace_cursor_kms_submit,
 };
 use oblivion_one::native::kms::{AtomicKmsError, AtomicKmsErrorKind, AtomicOverlayUpdate};
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 
 impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
     fn property_deltas_enabled(&self) -> bool {
@@ -52,6 +52,14 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             KmsCursorUpdate::Disable | KmsCursorUpdate::Unchanged => None,
         };
         let test = match &job.primary {
+            KmsPrimaryUpdate::Framebuffer { framebuffer, in_fence: Some(fence), .. }
+                if matches!(job.kind, crate::native_output::runtime::AtomicCommitKind::DirectPrimary { .. }) =>
+            {
+                self.submitter.test_primary_with_acquire_fence(
+                    *framebuffer, job.token, cursor, touch_cursor, fence.as_fd(),
+                    presentation_mode, content_type, overlay,
+                )
+            }
             KmsPrimaryUpdate::Framebuffer { framebuffer, .. } if !overlay.is_empty() => self
                 .submitter
                 .test_primary_with_overlay_updates(
@@ -184,6 +192,15 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                     delivery: job.cursor_delivery,
                 },
             );
+        }
+        if matches!(job.kind, crate::native_output::runtime::AtomicCommitKind::DirectPrimary { .. })
+            && presentation_mode.is_async()
+            && matches!(&job.primary, KmsPrimaryUpdate::Framebuffer { in_fence: Some(_), .. })
+        {
+            return Err(KmsWorkerSubmitFailure {
+                error: AtomicKmsError::new(AtomicKmsErrorKind::Unsupported,
+                    "async direct submission would discard its acquire fence"),
+            });
         }
         let input_fence = match &job.primary {
             KmsPrimaryUpdate::Framebuffer { in_fence, .. } if !presentation_mode.is_async() => {

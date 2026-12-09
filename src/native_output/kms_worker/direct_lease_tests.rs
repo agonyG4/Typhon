@@ -265,6 +265,24 @@ fn test_direct_job(
 }
 
 #[test]
+fn direct_acquire_fence_contract_requires_owned_fd_and_worker_validation() {
+    let key = test_direct_key(5);
+    let mut lease = DirectPrimaryLease::test_fixture(key, 42);
+    lease.require_acquire_fence_for_tests();
+    let mut job = test_direct_job(65, key, 42, Some(lease));
+    assert_eq!(job.validate_unsubmitted_direct_fence(),
+        Err(KmsCommitPayloadError::DirectAcquireFenceMismatch));
+    let KmsPrimaryUpdate::Framebuffer { in_fence, .. } = &mut job.primary else { panic!() };
+    *in_fence = Some(std::fs::File::open("/dev/null").unwrap().into());
+    assert_eq!(job.validate_unsubmitted_direct_fence(),
+        Err(KmsCommitPayloadError::DirectAcquireFenceMismatch));
+    job.test_policy = KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Required);
+    assert_eq!(job.validate_unsubmitted_direct_fence(), Ok(()));
+    job.test_only_duration_ns = Some(1);
+    assert_eq!(job.tested_direct_validation_key(), None);
+}
+
+#[test]
 fn tested_direct_evidence_is_only_reusable_for_the_exact_tested_bundle() {
     let key = test_direct_key(5);
     let lease = DirectPrimaryLease::test_fixture(key, 42);

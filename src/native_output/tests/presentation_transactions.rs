@@ -275,6 +275,23 @@ fn direct_sync_rejects_unresolved_acquire_and_unproven_buffer() {
 }
 
 #[test]
+fn direct_acquire_contract_rejects_non_sync_file_descriptors() {
+    let fd = || std::fs::File::open("/dev/null").unwrap().into();
+    assert!(matches!(
+        DirectSyncReadiness::from_acquire_fence(false, true, true, true, true, true, Some(fd())),
+        DirectSyncReadiness::Unsupported("primary_in_fence_invalid")
+    ));
+    assert!(matches!(
+        DirectSyncReadiness::from_acquire_fence(false, true, true, false, true, true, Some(fd())),
+        DirectSyncReadiness::Unsupported("primary_in_fence_property_missing")
+    ));
+    assert!(matches!(
+        DirectSyncReadiness::from_acquire_fence(false, false, true, true, true, true, Some(fd())),
+        DirectSyncReadiness::Unsupported("buffer_device_or_modifier_unproven")
+    ));
+}
+
+#[test]
 fn explicit_output_counters_distinguish_atomic_fence_paths() {
     let mut counters = ExplicitOutputCounters::default();
     counters.note_atomic_submission(OutputPresentationMode::Vsync);

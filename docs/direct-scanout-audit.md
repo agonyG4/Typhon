@@ -243,3 +243,33 @@ error was corrected by computing overlay state before disjoint field
 borrows. Tests include unproven same-content admission, weaker-mode
 selection and exact worker evidence rejection for mismatched bundles.
 No new hardware qualification, deployment or latency benchmark.
+
+## P11 — acquire-fence transport foundation (publication integration pending)
+
+Export a materialized DRM timeline point to an owned sync-file via a private
+temporary binary syncobj. Missing points fail without waiting for submission;
+export does not signal the source or retain the temporary handle. The
+qualification helper accepts an owned sync-file only with compatible device,
+atomic backend and IN_FENCE_FD capability; invalid descriptors fail closed.
+The DirectPrimaryLease transfers the FD to the immutable worker job.
+Fenced direct jobs require actual TEST_ONLY with their fence, cannot use an
+async pageflip that drops the fence, and cannot seed or reuse the persistent
+primary-only validation cache. Enqueue verifies the FD contract before
+execution; successful submission retains the existing fence consumption and
+pageflip ownership rules.
+
+The production scene candidate path STILL requires published acquire-ready
+content. This is intentional: admitting unpublished client content requires
+a separate pending-tree reservation with exact lifetime, order, damage,
+protocol obligations, renderer/capture exclusion and cancellation/timeout
+semantics. A never-signaled client fence must not indefinitely occupy the
+physical KMS lane. NVIDIA allocation feedback qualification remains intact.
+No early unpublished scene publication or real unsignaled-fence pageflip
+has been enabled or qualified.
+
+Validation: direct 344 passed (4 ignored), KMS worker 242 passed,
+syncobj library 20 passed; required hardware smoke test
+TYPHON_REQUIRE_SYNCOBJ_ACQUIRE_TEST=1 passed on the available DRM device
+(missing point rejects; signaled point exported and reimported after source
+destruction). The smoke test does not exercise an unsignaled materialized
+fence or actual atomic presentation. No deployment or session restart.

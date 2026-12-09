@@ -1285,7 +1285,7 @@ impl AtomicEglGbmScanout {
                 in_fence,
                 release_mode,
             } => {
-                debug_assert!(in_fence.is_none());
+                debug_assert!(in_fence.is_none(), "publication still requires acquire readiness");
                 direct_scanout_debug(format_args!(
                     "synchronization qualified release_mode={release_mode:?}"
                 ));
@@ -1400,7 +1400,7 @@ impl AtomicEglGbmScanout {
                 output_generation_qualified,
                 explicit_sync_ready: matches!(
                     &sync_readiness,
-                    DirectSyncReadiness::Qualified { .. }
+                    DirectSyncReadiness::Qualified { in_fence: None, .. }
                 ),
                 commit_timing_safe: self.direct.ownership.submitted.is_none(),
                 kms_lane_free: self.direct.ownership.submitted.is_none(),
@@ -1589,7 +1589,8 @@ impl AtomicEglGbmScanout {
         // An overlay retirement changes the complete atomic assignment.
         // Even a positive primary-only cache entry cannot qualify that job.
         let primary_only = self.direct.overlay_ownership.is_empty()
-            && !self.direct.overlay_planes_may_need_retirement();
+            && !self.direct.overlay_planes_may_need_retirement()
+            && validation_key.synchronization_key & 1 == 0;
         let import_attempts = &mut self.direct.counters.import_attempts;
         let import_failures = &mut self.direct.counters.import_failures;
         let import_cache_hits = &mut self.direct.counters.import_cache_hits;
@@ -1970,6 +1971,10 @@ impl AtomicEglGbmScanout {
             surface_damage,
             std::sync::Arc::clone(&self.direct.live_lease_count),
             server.kms_buffer_owners(),
+            match sync_readiness {
+                DirectSyncReadiness::Qualified { in_fence, .. } => in_fence,
+                DirectSyncReadiness::Unsupported(_) => unreachable!("checked above"),
+            },
         );
         debug_assert_eq!(direct_lease.key(), candidate_key);
         debug_assert_eq!(direct_lease.surface_id(), candidate_key.content.surface_id);
