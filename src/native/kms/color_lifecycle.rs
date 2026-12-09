@@ -317,6 +317,42 @@ fn restore_or_disable(
     }
 }
 
+/// Evidence of a completed blocking identity modeset, scoped to the same
+/// DRM file description and output. Construction is private; neither
+/// TEST_ONLY nor software revocation can produce this evidence.
+pub struct ModernColorBoundary {
+    session: Arc<()>,
+    output: OutputId,
+    crtc: u32,
+    epoch: u64,
+    planes: smallvec::SmallVec<[PlaneId; 8]>,
+}
+impl ModernColorBoundary {
+    #[cfg(test)]
+    fn covers_scope(&self, session: &Arc<()>, scope: ColorProgramScope) -> bool {
+        Arc::ptr_eq(&self.session, session) && self.covers_plane(scope)
+    }
+    fn covers_plane(&self, scope: ColorProgramScope) -> bool {
+        scope.output == self.output
+            && scope.crtc == self.crtc
+            && scope.epoch < self.epoch
+            && self.planes.contains(&scope.plane)
+            && scope.role != AtomicPlaneRole::Cursor
+    }
+    pub fn retires(&self, transition: &super::color_session::OwnedColorTransition) -> bool {
+        transition.belongs_to(&self.session)
+            && self.covers_plane(
+                transition.scope_for(super::color_transaction::ColorTransitionKind::Apply),
+            )
+            && self.covers_plane(
+                transition.scope_for(super::color_transaction::ColorTransitionKind::Restore),
+            )
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
 /// Caller must stop/join the worker and retain scanout owners through the
 /// successful blocking boundary. Exclusive session Arc ownership prevents
 /// a live modern executor from racing a lifecycle commit. A failed boundary
@@ -488,7 +524,7 @@ impl ModernColorLifecycle {
     pub fn modeset_identity(
         &mut self,
         frame: ModernModesetFrame<'_>,
-    ) -> Result<(), AtomicKmsError> {
+    ) -> Result<ModernColorBoundary, AtomicKmsError> {
         let scope = frame.scope;
         let p = &self.pipeline;
         if scope.output != self.output
@@ -531,7 +567,16 @@ impl ModernColorLifecycle {
         });
         self.last_epoch = scope.epoch;
         self.phase = ModernColorPhase::Active;
-        Ok(())
+        let mut planes = smallvec::SmallVec::new();
+        planes.push(self.pipeline.plane);
+        planes.extend(self.pipeline.overlay_planes.iter().map(|p| p.plane_id));
+        Ok(ModernColorBoundary {
+            session: Arc::clone(self.session.identity()),
+            output: self.output,
+            crtc: self.pipeline.crtc.get(),
+            epoch: scope.epoch,
+            planes,
+        })
     }
 
     fn build_identity_modeset(
@@ -651,6 +696,56 @@ mod tests {
             )
             .unwrap();
         request
+    }
+
+    #[test]
+    fn color_lifecycle_boundary_requires_same_session_older_epoch_and_owned_plane() {
+        let session = Arc::new(());
+        let plane = PlaneId::new(65).unwrap();
+        let output = OutputId::from_raw(1).unwrap();
+        let proof = ModernColorBoundary {
+            session: session.clone(),
+            output,
+            crtc: 42,
+            epoch: 3,
+            planes: smallvec::smallvec![plane],
+        };
+        let scope = ColorProgramScope {
+            output,
+            epoch: 2,
+            crtc: 42,
+            plane,
+            role: AtomicPlaneRole::Primary,
+            fourcc: u32::from_le_bytes(*b"XR24"),
+            modifier: 0,
+            revision: 0,
+        };
+        assert!(proof.covers_scope(&session, scope));
+        assert!(!proof.covers_scope(&Arc::new(()), scope));
+        assert!(!proof.covers_scope(&session, ColorProgramScope { epoch: 3, ..scope }));
+        assert!(!proof.covers_scope(&session, ColorProgramScope { epoch: 4, ..scope }));
+        assert!(!proof.covers_scope(&session, ColorProgramScope { crtc: 43, ..scope }));
+        assert!(!proof.covers_scope(
+            &session,
+            ColorProgramScope {
+                output: OutputId::from_raw(2).unwrap(),
+                ..scope
+            }
+        ));
+        assert!(!proof.covers_scope(
+            &session,
+            ColorProgramScope {
+                plane: PlaneId::new(66).unwrap(),
+                ..scope
+            }
+        ));
+        assert!(!proof.covers_scope(
+            &session,
+            ColorProgramScope {
+                role: AtomicPlaneRole::Cursor,
+                ..scope
+            }
+        ));
     }
 
     #[test]

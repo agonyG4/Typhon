@@ -583,6 +583,17 @@ struct KmsWorkerQuarantine {
     color_pins: Vec<super::kms_worker::KmsColorProgram>,
 }
 
+impl KmsWorkerQuarantine {
+    /// Release only color programs covered by an actual modern recovery
+    /// modeset. Legacy recovery must not synthesize this proof.
+    #[allow(dead_code)]
+    fn retire_color_after_identity(&mut self, boundary:&oblivion_one::native::kms::color_lifecycle::ModernColorBoundary)->usize{
+        let before=self.color_pins.len();
+        self.color_pins.retain(|program|!boundary.retires(program.transition()));
+        before-self.color_pins.len()
+    }
+}
+
 struct PendingCursorJob {
     token: ReactorToken,
     request_id: u64,

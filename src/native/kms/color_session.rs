@@ -111,6 +111,20 @@ impl ColorSessionInventory {
         base: &AtomicRequest,
         change: Option<(&ColorTransition<I>, ColorTransitionKind, ColorProgramScope)>,
     ) -> Result<AtomicRequest, AtomicKmsError> {
+        self.append_bundle_many(session, base, change.as_slice())
+    }
+
+    /// Every touched plane either receives its exact program or explicit
+    /// bypass. No independent partial request can escape on failure.
+    fn append_bundle_many<I: ColorBlobIo>(
+        &self,
+        session: &Arc<()>,
+        base: &AtomicRequest,
+        changes: &[(&ColorTransition<I>, ColorTransitionKind, ColorProgramScope)],
+    ) -> Result<AtomicRequest, AtomicKmsError> {
+        if changes.len() > 8 {
+            return Err(invalid("too many plane color transitions"));
+        }
         if !self.identity_baseline() || base.touches_object_kind(DrmObjectKind::ColorOp) {
             return Err(invalid("unqualified inherited or prewritten color state"));
         }
@@ -137,7 +151,18 @@ impl ColorSessionInventory {
             }
         }
         let mut request = base.clone();
-        if let Some((transition, kind, scope)) = change {
+        for (index, &(transition, kind, scope)) in changes.iter().enumerate() {
+            if changes[..index].iter().any(|(_, _, previous)| {
+                previous.plane == scope.plane
+                    || (
+                        previous.output,
+                        previous.epoch,
+                        previous.crtc,
+                        previous.revision,
+                    ) != (scope.output, scope.epoch, scope.crtc, scope.revision)
+            }) {
+                return Err(invalid("duplicate plane or mixed color output lifetime"));
+            }
             let plane = self
                 .planes
                 .iter()
@@ -153,7 +178,7 @@ impl ColorSessionInventory {
                 })
             {
                 return Err(invalid(
-                    "color transition requires matching session and primary framebuffer write",
+                    "color transition requires matching session and plane framebuffer write",
                 ));
             }
             transition.append(kind, scope, scope.role, &mut request)?;
@@ -161,7 +186,7 @@ impl ColorSessionInventory {
         // Explicit identity on every other plane modified by this bundle.
         // Untouched planes are NOT modified. This path is synchronous only.
         for id in touched {
-            if change.is_some_and(|(_, _, scope)| scope.plane == id) {
+            if changes.iter().any(|(_, _, scope)| scope.plane == id) {
                 continue;
             }
             let p = self.planes.iter().find(|p| p.plane == id).unwrap();
@@ -348,6 +373,22 @@ impl OwnedModernColorSession {
         )
     }
 
+    /// Combined primary and overlay color programs. Caller must retain
+    /// every pin through submission and its matching physical pageflip.
+    /// This only constructs assignments; it grants no submit authority.
+    pub fn prepare_many(
+        &self,
+        base: &AtomicRequest,
+        changes: &[(
+            &OwnedColorTransition,
+            ColorTransitionKind,
+            ColorProgramScope,
+        )],
+    ) -> Result<AtomicRequest, AtomicKmsError> {
+        self.inventory
+            .append_bundle_many(&self.identity, base, changes)
+    }
+
     /// Build from the *final* base request (after cursor/overlay decisions).
     /// No real-submit API until the complete modern executor is wired.
     pub fn prepare(
@@ -396,6 +437,10 @@ mod tests {
                         value: 70,
                         name: "Matrix".into(),
                     },
+                    DrmPropertyEnum {
+                        value: 71,
+                        name: "Matrix2".into(),
+                    },
                 ],
             ));
         }
@@ -437,15 +482,24 @@ mod tests {
         request
     }
     fn transition(session: Arc<()>) -> (ColorTransition<FakeIo>, ColorProgramScope) {
+        transition_for(session, 65, AtomicPlaneRole::Primary, 70, FakeIo::default())
+    }
+    fn transition_for(
+        session: Arc<()>,
+        plane: u32,
+        role: AtomicPlaneRole,
+        root: u32,
+        io: FakeIo,
+    ) -> (ColorTransition<FakeIo>, ColorProgramScope) {
         let inventory = PlaneColorPipelines {
-            plane: PlaneId::new(65).unwrap(),
+            plane: PlaneId::new(plane).unwrap(),
             selector: id(4),
             rejected_roots: vec![],
             pipelines: vec![ColorPipeline {
-                root: 70,
+                root,
                 name: "matrix".into(),
                 ops: vec![ColorOp {
-                    id: 70,
+                    id: root,
                     bypass: Some(id(20)),
                     kind: ColorOpKind::Matrix3x4 { data: id(21) },
                 }],
@@ -456,12 +510,12 @@ mod tests {
             epoch: 2,
             crtc: 42,
             plane: inventory.plane,
-            role: AtomicPlaneRole::Primary,
+            role,
             fourcc: u32::from_le_bytes(*b"XR24"),
             modifier: 0,
             revision: 2,
         };
-        let mut cache = ColorProgramCache::with_session(FakeIo::default(), session);
+        let mut cache = ColorProgramCache::with_session(io, session);
         let target = cache
             .get_or_prepare(
                 scope,
@@ -474,6 +528,110 @@ mod tests {
             .unwrap();
         (ColorTransition::new(target, restore).unwrap(), scope)
     }
+    #[test]
+    fn color_session_multiple_planes_are_scoped_and_atomic() {
+        let inv = inventory();
+        let session = Arc::new(());
+        let io = FakeIo::default();
+        let (primary, p) = transition_for(
+            session.clone(),
+            65,
+            AtomicPlaneRole::Primary,
+            70,
+            io.clone(),
+        );
+        let (overlay, o) = transition_for(
+            session.clone(),
+            66,
+            AtomicPlaneRole::Overlay,
+            71,
+            io.clone(),
+        );
+        let base = bundle();
+        let both = [
+            (&primary, ColorTransitionKind::Apply, p),
+            (&overlay, ColorTransitionKind::Apply, o),
+        ];
+        let request = inv.append_bundle_many(&session, &base, &both).unwrap();
+        assert_eq!(request.assignment_count(), 9);
+        assert!(
+            request
+                .plane_writes()
+                .any(|(id, _, prop, v)| id == o.plane && prop == 4 && v == 71)
+        );
+        assert!(
+            request
+                .plane_writes()
+                .any(|(id, _, prop, v)| id == p.plane && prop == 4 && v == 70)
+        );
+        assert_eq!(
+            request,
+            inv.append_bundle_many(&session, &base, &[both[1], both[0]])
+                .unwrap()
+        );
+        assert!(
+            inv.append_bundle_many(&session, &base, &[both[0], both[0]])
+                .is_err()
+        );
+        assert!(
+            inv.append_bundle_many(
+                &session,
+                &base,
+                &[
+                    both[0],
+                    (
+                        &overlay,
+                        ColorTransitionKind::Apply,
+                        ColorProgramScope { epoch: 3, ..o }
+                    )
+                ]
+            )
+            .is_err()
+        );
+        let (foreign, f) =
+            transition_for(Arc::new(()), 66, AtomicPlaneRole::Overlay, 71, io.clone());
+        assert!(
+            inv.append_bundle_many(
+                &session,
+                &base,
+                &[both[0], (&foreign, ColorTransitionKind::Apply, f)]
+            )
+            .is_err()
+        );
+        let (collision, c) = transition_for(session.clone(), 66, AtomicPlaneRole::Overlay, 70, io);
+        assert!(
+            inv.append_bundle_many(
+                &session,
+                &base,
+                &[both[0], (&collision, ColorTransitionKind::Apply, c)]
+            )
+            .is_err()
+        );
+        let mut detached = AtomicRequest::new();
+        detached
+            .set_overlay_plane(o.plane, PlanePropertyId(id(2)), 0)
+            .unwrap();
+        assert!(
+            inv.append_bundle_many(&session, &detached, &[both[1]])
+                .is_err()
+        );
+        assert_eq!(base.assignment_count(), 3);
+        let restored = inv
+            .append_bundle_many(
+                &session,
+                &base,
+                &[
+                    (&primary, ColorTransitionKind::Restore, p),
+                    (&overlay, ColorTransitionKind::Restore, o),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            restored,
+            inv.append_bundle::<FakeIo>(&session, &base, None).unwrap()
+        );
+    }
+
     #[test]
     fn color_session_full_bundle_is_explicit_and_immutable() {
         let inventory = inventory();

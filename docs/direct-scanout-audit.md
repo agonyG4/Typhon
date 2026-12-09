@@ -1103,3 +1103,37 @@ submission, installation or restart. No physical qualification claimed.
 Final tests: 167 native DRM/KMS, 264 KMS worker, 31 session tests passed
 serially. The opt-in test accepts the permission-denied diagnostic as
 an expected blocker, not successful hardware qualification.
+
+### P15.5.9 — combined plane programs and recovery retirement proof
+
+The session request builder now accepts a bounded list (at most eight)
+of distinct plane transitions, using the same session identity and
+output/CRTC/epoch/revision. Each program must address an attached
+framebuffer in the frozen base request. Reject duplicate planes,
+mixed lifetimes, foreign session pins, invalid roles, and conflicting
+colorop assignments. A failed build cannot mutate the caller's base
+request. Touched planes not covered by a program receive explicit
+bypass. Combined restore produces the same assignments as the identity
+bundle. The single-transition API delegates to this implementation.
+The existing four-entry cache limit is unchanged; the request bound
+does not imply capacity for eight simultaneously cached transitions.
+
+A successful blocking identity modeset now returns a privately
+constructed retirement proof scoped to the session, output, CRTC,
+new epoch and admitted planes. Neither TEST_ONLY nor suspension alone
+can produce a proof. It covers only older programs from that session
+and output, including both apply and restore scopes. The runtime
+quarantine has a selective retirement method which retains all
+unmatched pins. The caller still owns framebuffer and session
+quiescence obligations. This method is not yet called by production
+resume routing; the legacy recovery guard remains.
+
+The worker transport is still single-primary-program, and per-overlay
+color pins have not yet been wired to its pageflip ledger. Combined
+request construction is not combined physical qualification. The
+production capability and physical offload remain disabled; no
+display commit, installation or restart in this step.
+
+Validation: 5 color-session tests, 169 native DRM/KMS tests (including
+those 5), and cargo check for the executable and test targets passed.
+No physical test was attempted. Concurrent cursor changes preserved.
