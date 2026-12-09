@@ -642,3 +642,36 @@ suites passed, including revision mismatch/unstable-state, cache scope,
 HDR property discovery and modern/legacy exclusion tests. Suites overlap
 and ran on the existing dirty working tree. No physical pixel comparison
 or end-to-end latency measurement.
+
+### P15.2 — bounded color pipeline discovery and planning
+
+Discover COLOR_PIPELINE enum roots and follow immutable NEXT links using
+the COLOROP object type, with a maximum of sixteen chains and thirty-two
+operations per chain. Reject cycles, invalid IDs, missing/duplicate
+properties and truncated chains independently. Interpret exact advertised
+curves, matrix, multiplier, 1D/3D LUT size and interpolation. Unknown
+operations are usable only via advertised bypass. Ordered dynamic
+programming matches requirements without skipping mandatory blocks;
+select the shortest compatible chain with deterministic root tie-break.
+Identity selects whole-pipeline bypass. This is capability planning,
+not a claim of numerical equivalence or a qualified atomic commit.
+
+The probe opens a separate DRM file description, enabling atomic and
+color-pipeline client capabilities only there. No production FD mutation,
+master acquisition request, modeset or atomic property write. Device
+object IDs are ephemeral; do not persist plans across DRM lifetimes.
+
+Real read-only probes: primary plane 65 exposed four complete chains
+(Full 11, Lite 5, FP Full 7, FP Lite 1); overlay plane 202 exposed two
+(Lite 5, FP Lite 1). No rejected chains. A matrix-only request selected
+the one-operation FP Lite on both. The probe does not qualify those chains
+for a particular framebuffer format or physical color accuracy.
+
+Validation: three color-pipeline tests, including the explicit primary
+hardware probe; a separate overlay probe passed. The native::kms library
+filter passed 141 tests serially. An earlier parallel run failed an
+existing raw-FD-number closure assertion (descriptor reuse possible);
+serial rerun passed. No installation or session restart.
+
+References: https://docs.kernel.org/gpu/rfc/color_pipeline.html
+https://docs.kernel.org/gpu/drm-uapi.html
