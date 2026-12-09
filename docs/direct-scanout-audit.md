@@ -1186,3 +1186,38 @@ Final validation: 41 color tests (including real inventory/blob probes),
 worker tests passed. The first compilation encountered an unrelated
 cursor-preview export error during concurrent work; the concurrent
 cursor change resolved it and final executable test compilation passed.
+
+### P15.5.11 — transactional common CRTC color and control boundaries
+
+The experimental modern lifecycle copies the inherited CTM bytes on its
+owned file description and retains the current managed CTM allocation
+separately. A common CRTC CTM update uses identical TEST_ONLY and blocking
+property-only assignments, preserves plane selectors, and publishes the
+managed CTM revision only after successful real submission. Failure does
+not publish a new software layer state. The executor serializes testing
+and submission with common CTM updates; receipts with old revisions
+cannot submit. Gamma, degamma and connector color remain frozen. Terminal
+restore/safe-disable restores the copied inherited CTM if modified.
+
+The runtime whitepoint/Night Shift path uses the existing worker submit
+gate and queue-state lock at an idle control boundary (including no
+reserved job, sidecar, geometry probe or pending pageflip). This
+excludes concurrent cursor admission and serializes with libseat
+revocation. Busy updates are rejected rather than queued. The local
+uncommitted saturation extension also uses this route; the committed
+change only relies on the existing whitepoint/Night Shift implementation,
+not the pending saturation API. No extra legacy per-frame work.
+
+Prevent legacy output-mode mutation and VRR rediscovery when a modern
+lifecycle owns the head. A detected connector inventory change requests
+normal shutdown instead of attempting unsupported hotplug migration.
+DPMS integration remains pending (the local DPMS implementation is
+uncommitted and deliberately not included). These are fail-closed
+guards, not completed hotplug or mode-change support. Startup still
+uses legacy capability and no renderer-side color equivalence is
+claimed. No physical CTM update, modeset or session restart performed.
+
+Validation on worktree: the five lifecycle tests passed including actual
+inherited NVIDIA CTM 811 byte-for-byte copy and request construction;
+173 native DRM/KMS tests and 275 worker tests passed before adding the
+idle-control admission regression. No real color ioctl submission.

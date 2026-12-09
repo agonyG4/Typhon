@@ -669,6 +669,24 @@ impl KmsCommitWorkerHandle {
         sidecar
     }
 
+    /// An infrequent blocking CRTC-only transaction. Hold the same gate
+    /// used by libseat revocation and submission, and exclude new job
+    /// reservations for the duration. Never use this on the frame path.
+    pub(crate) fn with_idle_control_boundary<T>(&self, operation:impl FnOnce()->T)->Option<T>{
+        let _gate=self.shared.submit_gate.try_lock().ok()?;
+        let state=self.shared.state.try_lock().ok()?;
+        if !matches!(state.lifecycle,KmsWorkerLifecycle::Running)
+            || !state.queued.is_empty() || state.reserved!=0 || state.executing
+            || state.inflight.is_some() || state.phase!=KmsWorkerPhase::Idle
+            || state.cursor_sidecar.pending().is_some()
+            || state.primary_geometry_probe.is_some() || state.primary_geometry_probe_executing{
+            return None;
+        }
+        let result=operation();
+        drop(state);
+        Some(result)
+    }
+
     /// One coherent snapshot, without four lock acquisitions or a
     /// check-then-check window across independent worker states.
     pub(crate) fn independent_admission_idle(&self) -> bool {

@@ -102,6 +102,11 @@ impl NativeRuntime {
     }
 
     fn refresh_active_vrr_capability(&mut self, reason: &'static str) {
+        // Rediscovery of the legacy pipeline cannot replace the modern
+        // session's frozen object inventory.
+        if self.head.modern_color.is_some() {
+            return;
+        }
         if let Some(worker) = self.head.kms_commit_worker.as_ref() {
             worker.disable_property_deltas();
         }
@@ -185,6 +190,15 @@ impl NativeRuntime {
         self.output_hotplug.rescan_deferred = false;
         let delta = self.output_hotplug.inventory.diff(&next);
         self.output_hotplug.inventory = next;
+        if self.head.modern_color.is_some() && !delta.is_empty() {
+            // No hotplug migration contract yet. Quiesce before any
+            // legacy capability refresh or output reconfiguration.
+            eprintln!("native modern color: topology changed; requesting safe shutdown");
+            if let Err(error)=self.request_native_shutdown_before_child_processing(){
+                self.termination.record_cleanup_error(error.as_ref());
+            }
+            return;
+        }
         // A sink can change its VRR capability without changing identity (an
         // OSD Adaptive-Sync toggle renegotiates the DP link), so the live
         // capability is re-read on every uevent, not only on inventory deltas.

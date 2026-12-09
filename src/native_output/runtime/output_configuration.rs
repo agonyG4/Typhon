@@ -68,6 +68,7 @@ impl OutputModeMutationPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputModeMutationBlocker {
     ProjectUnqualified,
+    ModernColorBoundaryRequired,
     PolicyDisabled,
     LegacyKms,
     MissingExactModeInventory,
@@ -83,6 +84,7 @@ impl OutputModeMutationBlocker {
     const fn as_str(self) -> &'static str {
         match self {
             Self::ProjectUnqualified => "project_unqualified",
+            Self::ModernColorBoundaryRequired => "modern_color_boundary_required",
             Self::PolicyDisabled => "policy_disabled",
             Self::LegacyKms => "legacy_kms",
             Self::MissingExactModeInventory => "missing_exact_mode_inventory",
@@ -1141,6 +1143,9 @@ impl NativeRuntime {
     }
 
     fn output_mode_mutation_support(&self) -> Result<(), OutputModeMutationBlocker> {
+        if self.head.modern_color.is_some() {
+            return Err(OutputModeMutationBlocker::ModernColorBoundaryRequired);
+        }
         let rollback_failed = self
             .head
             .output_configuration_transactions

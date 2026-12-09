@@ -88,6 +88,45 @@ impl Drop for OwnedModeBlob {
     }
 }
 
+/// Owned copy of a CRTC matrix, or explicit identity. Keep the file
+/// description alive and release the blob only after the blocking boundary.
+pub(super) struct OwnedCtmValue {
+    io: OwnedColorBlobIo,
+    blob: Option<BlobId>,
+}
+impl OwnedCtmValue {
+    fn from_bytes(
+        session: &OwnedModernColorSession,
+        bytes: Option<&mut [u8]>,
+    ) -> Result<Self, AtomicKmsError> {
+        let io = session.blob_io();
+        let blob = match bytes {
+            Some(bytes) if bytes.len() == 72 => Some(io.create(bytes)?),
+            Some(_) => return Err(invalid("invalid CRTC CTM blob length")),
+            None => None,
+        };
+        Ok(Self { io, blob })
+    }
+    fn value(&self) -> u64 {
+        self.blob.map_or(0, |id| u64::from(id.get()))
+    }
+}
+impl Drop for OwnedCtmValue {
+    fn drop(&mut self) {
+        if let Some(id) = self.blob {
+            self.io.destroy(id);
+        }
+    }
+}
+
+fn ctm_bytes(matrix: [u64; 9]) -> [u8; 72] {
+    let mut bytes = [0; 72];
+    for (chunk, word) in bytes.chunks_exact_mut(8).zip(matrix) {
+        chunk.copy_from_slice(&word.to_ne_bytes());
+    }
+    bytes
+}
+
 #[derive(Clone, Copy)]
 pub struct ModernModesetFrame<'a> {
     pub scope: ColorProgramScope,
@@ -102,6 +141,7 @@ struct Baseline {
     _mode: Option<OwnedModeBlob>,
     rotation: Option<u64>,
     cursor_rotation: Option<u64>,
+    ctm: Option<OwnedCtmValue>,
 }
 
 fn value(props: &[DrmProperty], name: &str) -> Option<u64> {
@@ -270,7 +310,16 @@ impl DisplayColorBaseline {
         session: &OwnedModernColorSession,
         p: &AtomicPipelineProperties,
     ) -> Result<(), AtomicKmsError> {
-        if self != Self::capture(session, p)? {
+        let mut expected = self;
+        if let Some(ctm) = session
+            .common_ctm
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            expected.ctm = Some(ctm.value());
+        }
+        if expected != Self::capture(session, p)? {
             return Err(invalid("common display color state changed"));
         }
         Ok(())
@@ -401,6 +450,15 @@ impl ModernColorLifecycle {
             }
         }
         let color = DisplayColorBaseline::capture(&session, &pipeline)?;
+        let ctm = match color.ctm {
+            Some(0) => Some(OwnedCtmValue::from_bytes(&session, None)?),
+            Some(id) => {
+                let id = u32::try_from(id).map_err(|_| invalid("invalid inherited CTM ID"))?;
+                let mut bytes = super::property_blob(session.fd(), id)?;
+                Some(OwnedCtmValue::from_bytes(&session, Some(&mut bytes))?)
+            }
+            None => None,
+        };
         let mut snapshot = discovery.snapshot;
         if pipeline.cursor_plane.is_some() && snapshot.cursor.is_none() {
             return Err(invalid("missing inherited cursor snapshot"));
@@ -448,12 +506,94 @@ impl ModernColorLifecycle {
                 _mode: mode,
                 rotation,
                 cursor_rotation,
+                ctm,
             },
             color,
             output,
             phase: ModernColorPhase::Prepared,
             last_epoch: 0,
         })
+    }
+
+    pub fn supports_common_ctm(&self) -> bool {
+        self.pipeline.crtc_props.ctm.is_some()
+    }
+
+    /// Runtime must stop new admission and ensure no accepted pageflip
+    /// is pending. Serialize with modern test/submit and publish the new
+    /// managed revision only after the blocking commit succeeds.
+    pub fn commit_common_ctm(&mut self, matrix: Option<[u64; 9]>) -> Result<(), AtomicKmsError> {
+        if self.phase != ModernColorPhase::Active {
+            return Err(invalid("modern common CTM requires active session"));
+        }
+        let property = self
+            .pipeline
+            .crtc_props
+            .ctm
+            .ok_or_else(|| invalid("CRTC CTM unavailable"))?;
+        let _gate = self
+            .session
+            .commit_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        verify_topology(&self.session, &self.pipeline)?;
+        self.color.verify(&self.session, &self.pipeline)?;
+        let mut bytes = matrix.map(ctm_bytes);
+        let candidate =
+            OwnedCtmValue::from_bytes(&self.session, bytes.as_mut().map(|b| b.as_mut_slice()))?;
+        let mut request = AtomicRequest::new();
+        request.set_crtc(self.pipeline.crtc, property, candidate.value())?;
+        let revision = super::color::managed_crtc_ctm_revision()
+            .ok_or_else(|| invalid("unstable color revision"))?;
+        super::submit_atomic(
+            self.session.fd(),
+            &AtomicSubmission::test_only(request.clone()),
+            AtomicKmsErrorKind::TestOnlyRejected,
+            "modern common CTM TEST_ONLY",
+        )?;
+        if super::color::managed_crtc_ctm_revision() != Some(revision) {
+            return Err(invalid("common CTM revision changed"));
+        }
+        super::submit_atomic(
+            self.session.fd(),
+            &AtomicSubmission {
+                request,
+                flags: AtomicCommitFlags::blocking_update(),
+                user_data: 0,
+            },
+            AtomicKmsErrorKind::FlipRejected,
+            "modern common CTM update",
+        )?;
+        super::color::set_managed_crtc_ctm(candidate.blob);
+        *self
+            .session
+            .common_ctm
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(candidate);
+        Ok(())
+    }
+
+    fn append_inherited_ctm(&self, request: &mut AtomicRequest) -> Result<(), AtomicKmsError> {
+        if self
+            .session
+            .common_ctm
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+        {
+            let property = self
+                .pipeline
+                .crtc_props
+                .ctm
+                .ok_or_else(|| invalid("missing inherited CTM property"))?;
+            let original = self
+                .baseline
+                .ctm
+                .as_ref()
+                .ok_or_else(|| invalid("missing inherited CTM copy"))?;
+            request.set_crtc(self.pipeline.crtc, property, original.value())?;
+        }
+        Ok(())
     }
 
     pub fn phase(&self) -> ModernColorPhase {
@@ -652,6 +792,7 @@ impl ModernColorLifecycle {
         }
         base.set_test_input_fence_none(p)?;
         detach_active_overlays(&self.session, p, &mut base)?;
+        self.append_inherited_ctm(&mut base)?;
         self.session.prepare_identity(&base)
     }
 
@@ -723,8 +864,9 @@ impl ModernColorLifecycle {
             pipeline
                 .overlay_planes
                 .retain(|p| active.contains(&p.plane_id));
-            self.session
-                .prepare_identity(&AtomicRequest::safe_disable(&pipeline)?)
+            let mut base = AtomicRequest::safe_disable(&pipeline)?;
+            self.append_inherited_ctm(&mut base)?;
+            self.session.prepare_identity(&base)
         };
         let outcome = match policy {
             ModernRestorePolicy::RestoreRetainedInherited => {
@@ -735,6 +877,18 @@ impl ModernColorLifecycle {
                 RestorationOutcome::SafeDisable
             }
         };
+        if self
+            .session
+            .common_ctm
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .is_some()
+        {
+            // The restored kernel state holds its own blob reference. Do
+            // not publish a copied inherited ID as a managed transform.
+            super::color::clear_managed_crtc_ctm();
+        }
         self.session.reset_accepted_roots();
         self.phase = ModernColorPhase::Finished;
         Ok(outcome)
@@ -755,6 +909,26 @@ mod tests {
             )
             .unwrap();
         request
+    }
+
+    #[test]
+    fn color_lifecycle_ctm_serialization_preserves_sign_magnitude() {
+        let words = [
+            0,
+            1,
+            1 << 32,
+            1 << 63,
+            (1 << 63) | (1 << 32),
+            u64::MAX,
+            5,
+            6,
+            7,
+        ];
+        let bytes = ctm_bytes(words);
+        assert_eq!(bytes.len(), 72);
+        for (chunk, expected) in bytes.chunks_exact(8).zip(words) {
+            assert_eq!(u64::from_ne_bytes(chunk.try_into().unwrap()), expected);
+        }
     }
 
     #[test]
@@ -910,6 +1084,14 @@ mod tests {
         .unwrap();
         assert_eq!(lifecycle.phase(), ModernColorPhase::Prepared);
         assert!(lifecycle.executor().is_err());
+        assert!(lifecycle.commit_common_ctm(None).is_err());
+        if let Some(id) = lifecycle.color.ctm.filter(|id| *id != 0) {
+            let copy = lifecycle.baseline.ctm.as_ref().unwrap().blob.unwrap();
+            assert_eq!(
+                super::super::property_blob(lifecycle.session.fd(), id as u32).unwrap(),
+                super::super::property_blob(lifecycle.session.fd(), copy.get()).unwrap()
+            );
+        }
         if std::env::var_os("TYPHON_TEST_COLOR_QUALIFY").as_deref()
             == Some(std::ffi::OsStr::new("1"))
         {

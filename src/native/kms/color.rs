@@ -38,6 +38,14 @@ pub fn set_managed_crtc_ctm(blob: Option<BlobId>) {
     MANAGED_CRTC_CTM_REVISION.fetch_add(1, Ordering::Release);
 }
 
+/// Revoke the compositor's managed CTM authority after a successful
+/// terminal restore. Distinct from publishing explicit identity (zero).
+pub(super) fn clear_managed_crtc_ctm() {
+    MANAGED_CRTC_CTM_REVISION.fetch_add(1, Ordering::AcqRel);
+    MANAGED_CRTC_CTM.store(u64::MAX, Ordering::Release);
+    MANAGED_CRTC_CTM_REVISION.fetch_add(1, Ordering::Release);
+}
+
 /// CIE 1931 xy of D65, the white point an sRGB panel shows with no transform.
 pub const D65_XY: (f64, f64) = (0.3127, 0.3290);
 

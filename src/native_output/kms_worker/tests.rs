@@ -1117,6 +1117,31 @@ fn recovered_worker_replaces_pre_disable_hook_authority() {
 }
 
 #[test]
+fn idle_control_boundary_excludes_admission_and_refuses_reserved_or_quiesced_lane() {
+    let executor = Arc::new(ScriptedExecutor {
+        outcomes: Mutex::new(VecDeque::new()),
+        submitted: Mutex::new(Vec::new()),
+    });
+    let handle = KmsCommitWorkerHandle::start(executor).unwrap();
+    let permit = reserve_for_test(&handle, test_job(20).kind);
+    assert!(handle.with_idle_control_boundary(|| panic!("reserved lane")).is_none());
+    drop(permit);
+    let result = (0..1000).find_map(|_| {
+        let result=handle.with_idle_control_boundary(|| {
+            assert!(matches!(handle.try_reserve_admission(test_job(21).kind),
+                Err(KmsWorkerAdmissionError::AdmissionContention)));
+            42
+        });
+        if result.is_none(){std::thread::yield_now();}
+        result
+    });
+    assert_eq!(result,Some(42));
+    handle.request_quiesce();
+    assert!(handle.with_idle_control_boundary(|| panic!("quiesced lane")).is_none());
+    handle.join().unwrap();
+}
+
+#[test]
 fn idle_worker_has_only_one_reserved_ready_slot() {
     let executor = Arc::new(ScriptedExecutor {
         outcomes: Mutex::new(VecDeque::new()),

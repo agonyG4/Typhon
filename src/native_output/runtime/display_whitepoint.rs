@@ -131,11 +131,10 @@ impl NativeRuntime {
         let Ok(args) = serde_json::from_value::<DisplayWhitepointSetArgs>(request.args) else {
             return invalid(request.id, "invalid_arguments");
         };
-        let supported = self
-            .head
-            .kms_backend
-            .atomic()
-            .is_some_and(|atomic| atomic.supports_crtc_ctm());
+        let supported = self.head.modern_color.as_ref().map_or_else(
+            || self.head.kms_backend.atomic().is_some_and(|atomic| atomic.supports_crtc_ctm()),
+            |lifecycle| lifecycle.supports_common_ctm(),
+        );
         if command == ControlCommand::DisplayWhitepointSet {
             let Some((x, y)) = args.target() else {
                 return invalid(request.id, "expected_xy_kelvin_or_reset");
@@ -198,11 +197,10 @@ impl NativeRuntime {
         let Ok(args) = serde_json::from_value::<DisplayNightShiftSetArgs>(request.args) else {
             return invalid(request.id, "invalid_arguments");
         };
-        let supported = self
-            .head
-            .kms_backend
-            .atomic()
-            .is_some_and(|atomic| atomic.supports_crtc_ctm());
+        let supported = self.head.modern_color.as_ref().map_or_else(
+            || self.head.kms_backend.atomic().is_some_and(|atomic| atomic.supports_crtc_ctm()),
+            |lifecycle| lifecycle.supports_common_ctm(),
+        );
         if command == ControlCommand::DisplayNightShiftSet {
             let Some(target) = args.target() else {
                 return invalid(request.id, "expected_kelvin_1900_to_6500_or_off");
@@ -257,6 +255,26 @@ impl NativeRuntime {
         &mut self,
         update: impl FnOnce(&mut ColorLayers),
     ) -> Result<(), &'static str> {
+        if let Some(lifecycle) = self.head.modern_color.as_mut() {
+            if !self.session.permits_output()
+                || self.head.atomic_commit_arbiter.pending_atomic_token().is_some()
+            {
+                return Err("modern_color_presentation_busy");
+            }
+            let worker = self.head.kms_commit_worker.as_ref().ok_or("modern_worker_unavailable")?;
+            let mut layers = STATE.lock().unwrap_or_else(|p| p.into_inner()).layers;
+            update(&mut layers);
+            let combined = layers.combined_gains();
+            let matrix = (!color::gains_are_identity(combined))
+                .then(|| color::ctm_from_gains(combined));
+            worker.with_idle_control_boundary(|| lifecycle.commit_common_ctm(matrix))
+                .ok_or("modern_color_presentation_busy")?
+                .map_err(|_| "modern_ctm_commit_failed")?;
+            STATE.lock().unwrap_or_else(|p| p.into_inner()).layers = layers;
+            self.server.note_output_color_change();
+            self.queued_redraw_requested = true;
+            return Ok(());
+        }
         let atomic = self
             .head
             .kms_backend

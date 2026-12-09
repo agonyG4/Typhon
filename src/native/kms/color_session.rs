@@ -308,6 +308,9 @@ pub struct OwnedModernColorSession {
     identity: Arc<()>,
     inventory: ColorSessionInventory,
     accepted_roots: std::sync::Mutex<AcceptedColorRoots>,
+    pub(super) commit_gate: std::sync::Mutex<()>,
+    pub(super) common_ctm: std::sync::Mutex<Option<super::color_lifecycle::OwnedCtmValue>>,
+
     // Mutated only under exclusive Arc ownership at a blocking lifecycle
     // boundary. An executor holding this session prevents reconfiguration.
     pub(super) active_output: Option<super::color_lifecycle::ActiveColorOutput>,
@@ -451,6 +454,8 @@ impl OwnedModernColorSession {
             identity,
             inventory,
             accepted_roots: Default::default(),
+            commit_gate: Default::default(),
+            common_ctm: Default::default(),
             active_output: None,
         })
     }

@@ -322,6 +322,11 @@ impl ModernPrimaryExecutor {
         &self,
         args: ModernCursorRequest<'_>,
     ) -> Result<ModernCursorQualification, AtomicKmsError> {
+        let _gate = self
+            .session
+            .commit_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let revision = super::color::managed_crtc_ctm_revision()
             .ok_or_else(|| invalid("unstable color revision"))?;
         let request = self.build_cursor(args, revision)?;
@@ -348,6 +353,11 @@ impl ModernPrimaryExecutor {
         args: ModernCursorRequest<'_>,
         proof: &mut ModernCursorQualification,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
+        let _gate = self
+            .session
+            .commit_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let retry = proof.usage.begin()?;
         if !Arc::ptr_eq(&proof.session, self.session.identity()) || proof.token != args.token {
             return Err(invalid("modern cursor qualification identity mismatch"));
@@ -593,6 +603,11 @@ impl ModernPrimaryExecutor {
         args: ModernPrimaryRequest<'_>,
         transition: Option<Arc<OwnedColorBatch>>,
     ) -> Result<ModernPrimaryQualification, AtomicKmsError> {
+        let _gate = self
+            .session
+            .commit_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let request = self.build(args, transition.as_deref())?;
         self.test_request(&request, args.scope)?;
         Ok(ModernPrimaryQualification {
@@ -616,6 +631,11 @@ impl ModernPrimaryExecutor {
         transition: Option<&Arc<OwnedColorBatch>>,
         proof: &mut ModernPrimaryQualification,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
+        let _gate = self
+            .session
+            .commit_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let retry = proof.usage.begin()?;
         if !Arc::ptr_eq(&proof.session, self.session.identity())
             || !same_transition_pin(proof.transition.as_ref(), transition)
