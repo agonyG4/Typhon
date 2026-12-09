@@ -472,6 +472,7 @@ fn new_content_epoch_can_reuse_validation_key_but_still_submits() {
         buffer_height: 1080,
         plane_layout_hash: 9,
         primary_geometry: None,
+        color_revision: 0,
         cursor_atomic_key: None,
         synchronization_key: 10,
         presentation_mode: OutputPresentationMode::Vsync,

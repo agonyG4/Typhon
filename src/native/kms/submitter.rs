@@ -381,7 +381,7 @@ impl AtomicCommitSubmitter {
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
         self.submit_primary_geometry_bundle(framebuffer, token, cursor, touch_cursor,
             in_fence, request_out_fence, test_only, presentation_mode, content_type,
-            overlay, confirmed, None)
+            overlay, confirmed, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -399,6 +399,7 @@ impl AtomicCommitSubmitter {
         overlay: &[super::AtomicOverlayUpdate],
         confirmed: Option<(OutputPresentationMode, DrmContentType)>,
         geometry: Option<super::AtomicPlaneGeometry>,
+        expected_color_revision: Option<u64>,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
         // This pointer is request-local and remains valid until the ioctl
         // returns. It never crosses the worker boundary in a payload.
@@ -469,6 +470,12 @@ impl AtomicCommitSubmitter {
                 ));
             }
             request.append_overlay_updates(&self.pipeline, overlay)?;
+        }
+        // The request has already sampled the managed CTM. Reject a stale
+        // direct contract before the ioctl, rather than qualifying or
+        // submitting a different color state under the same evidence key.
+        if expected_color_revision.is_some() {
+            validate_primary_color_revision(expected_color_revision, super::color::managed_crtc_ctm_revision())?;
         }
         let submission =
             AtomicSubmission::for_presentation(request, token, presentation_mode, test_only);
@@ -640,5 +647,25 @@ mod tests {
     fn submitter_is_send_sync_without_an_unsafe_impl() {
         assert_send::<AtomicCommitSubmitter>();
         assert_sync::<AtomicCommitSubmitter>();
+    }
+}
+
+fn validate_primary_color_revision(expected: Option<u64>, observed: Option<u64>) -> Result<(), AtomicKmsError> {
+    if expected.is_some() && expected != observed {
+        return Err(AtomicKmsError::new(AtomicKmsErrorKind::InvalidPolicy,
+            "direct primary color revision changed before atomic submission"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod color_revision_tests {
+    use super::*;
+    #[test]
+    fn direct_revision_rejects_changed_or_unstable_color_state() {
+        assert!(validate_primary_color_revision(Some(2),Some(2)).is_ok());
+        assert!(validate_primary_color_revision(Some(2),Some(4)).is_err());
+        assert!(validate_primary_color_revision(Some(2),None).is_err());
+        assert!(validate_primary_color_revision(None,None).is_ok());
     }
 }

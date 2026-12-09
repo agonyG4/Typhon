@@ -44,6 +44,7 @@ impl AtomicEglGbmScanout {
             && !self.direct.overlay_planes_may_need_retirement()
             && key.output_id == self.direct.output_id
             && key.output_generation == self.direct.output_epoch.get()
+            && oblivion_one::native::kms::color::managed_crtc_ctm_revision() == Some(key.color_revision)
         {
             self.direct.record_direct_validation_success(key);
         }
@@ -57,6 +58,7 @@ impl AtomicEglGbmScanout {
             && !self.direct.overlay_planes_may_need_retirement()
             && key.validation.output_id == self.direct.output_id
             && key.validation.output_generation == self.direct.output_epoch.get()
+            && oblivion_one::native::kms::color::managed_crtc_ctm_revision() == Some(key.validation.color_revision)
             && key.confirmed.output_generation == self.direct.output_epoch.get()
         {
             self.direct.validation_cache.invalidate(key.validation);

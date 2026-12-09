@@ -92,6 +92,7 @@ fn test_cursor() -> NativeAtomicCursor {
                 color_encoding: None,
                 color_range: None,
                 color_enums: Default::default(),
+                color_pipeline: None,
                 zpos: None,
             },
             format_modifier: DrmFormatModifierPair {

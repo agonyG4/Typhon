@@ -598,3 +598,47 @@ candidates/four planes 3570.8 -> 3642.9 ns, eight/seven 7426.7 -> 7799.8 ns.
 These results quantify solver overhead only, not the full history
 lookup or any reduction in KMS failures. No physical qualification,
 installation or session restart.
+
+## P15.1 — color-scoped direct validation and capability inventory
+
+The direct primary validation and negative cooldown key now includes the
+stable managed CRTC CTM revision. Admission rejects an unstable publication.
+Both TEST_ONLY and real direct submission carry the expected revision into
+the common primary bundle constructor; after building the request with its
+CTM assignment, reject a changed/unstable revision before the ioctl.
+The built request is immutable; this check does not serialize independent
+subsequent CTM publications. The existing real ioctl remains authoritative.
+The reactor records success or rejection only for a still-current color
+revision, output lifetime and existing primary-only conditions. Composited
+jobs do not acquire this new restriction or sample the additional revision.
+A stale direct request recovers through existing worker failure handling.
+
+Discover optional connector HDR_OUTPUT_METADATA, Colorspace, max bpc and
+plane COLOR_PIPELINE properties. Legacy YUV matrix/range resolution refuses
+a discovered modern pipeline, rather than mixing mutually exclusive APIs.
+Discovery is not activation: do not enable DRM_CLIENT_CAP_PLANE_COLOR_PIPELINE
+on the production FD until all relevant colorop chains are negotiated.
+Legacy YUV matrix/range does not prove chroma siting, sampling equivalence,
+transfer function or gamut conversion. Keep nonqualified YUV on composition.
+No PQ/HLG advertisement or HDR metadata writes, no new per-plane color
+operation offload yet.
+
+Read-only drm_info on Kaiser (/dev/dri/card1, nvidia-drm) confirmed the
+client color-pipeline capability and NVIDIA Full/Lite/FP pipeline options
+on primary and overlay planes, CRTC CTM and 1024-entry gamma/degamma LUTs.
+Connected DisplayPort connector 779 advertises Default, BT2020_RGB and
+BT2020_YCC; HDR_OUTPUT_METADATA is zero. EDID CRS24B reports 10 bits per
+primary, but no HDR static metadata block was reported by edid-decode.
+Neither advertised driver capabilities nor EDID bit depth prove HDR display
+qualification. No modeset, property write or session restart was performed.
+
+References:
+https://www.kernel.org/doc/html/latest/gpu/drm-kms.html
+https://www.kernel.org/doc/html/next/gpu/rfc/color_pipeline.html
+
+Validation: native::kms library filter 138 passed, native direct 355
+passed (4 ignored), KMS worker 248 passed, overlay 66 passed. All final
+suites passed, including revision mismatch/unstable-state, cache scope,
+HDR property discovery and modern/legacy exclusion tests. Suites overlap
+and ran on the existing dirty working tree. No physical pixel comparison
+or end-to-end latency measurement.

@@ -51,13 +51,20 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             KmsCursorUpdate::Set(state) => Some(state),
             KmsCursorUpdate::Disable | KmsCursorUpdate::Unchanged => None,
         };
-        if let Some(geometry) = job.primary_geometry
+        let color_revision = job.direct_primary_lease.as_ref().map(|lease| lease.validation_key().color_revision);
+        if color_revision.is_some() && presentation_mode.is_async()
+            && matches!(&job.primary, KmsPrimaryUpdate::Framebuffer { in_fence: Some(_), .. })
+        {
+            return Err(KmsWorkerSubmitFailure::new(AtomicKmsErrorKind::Unsupported,
+                "async direct TEST_ONLY cannot carry an acquire fence"));
+        }
+        if (job.primary_geometry.is_some() || color_revision.is_some())
             && let KmsPrimaryUpdate::Framebuffer { framebuffer, in_fence, .. } = &job.primary
         {
             return self.submitter.submit_primary_geometry_bundle(
                 *framebuffer, job.token, cursor, touch_cursor,
                 in_fence.as_ref().map(|fence| fence.as_fd()), false, true,
-                presentation_mode, content_type, overlay, None, Some(geometry),
+                presentation_mode, content_type, overlay, None, job.primary_geometry, color_revision,
             ).map(|_| ()).map_err(|error| KmsWorkerSubmitFailure { error });
         }
         let test = match &job.primary {
@@ -262,6 +269,7 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                 overlay,
                 confirmed,
                 geometry,
+                job.direct_primary_lease.as_ref().map(|lease| lease.validation_key().color_revision),
             ) },
             KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => {
                 self.submitter.submit_overlay_only(overlay, job.token, false)

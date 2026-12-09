@@ -134,6 +134,24 @@ fn property_discovery_requires_exact_object_specific_names() {
 }
 
 #[test]
+fn hdr_and_modern_color_properties_are_discovered_without_claiming_support() {
+    let mut properties = complete_connector_properties();
+    let legacy = AtomicConnectorProperties::discover(&properties).unwrap();
+    assert!(legacy.hdr_output_metadata.is_none() && legacy.colorspace.is_none() && legacy.max_bpc.is_none());
+    properties.extend([property(90, "HDR_OUTPUT_METADATA", 0), property(91, "Colorspace", 0),
+        property(92, "max bpc", 8)]);
+    let connector = AtomicConnectorProperties::discover(&properties).unwrap();
+    assert_eq!(connector.hdr_output_metadata.unwrap().0.get(), 90);
+    assert_eq!(connector.colorspace.unwrap().0.get(), 91);
+    assert_eq!(connector.max_bpc.unwrap().0.get(), 92);
+    let mut plane = complete_plane_properties();
+    assert!(AtomicPlaneProperties::discover(&plane).unwrap().color_pipeline.is_none());
+    plane.push(property(93, "COLOR_PIPELINE", 0));
+    let plane = AtomicPlaneProperties::discover(&plane).unwrap();
+    assert_eq!(plane.color_pipeline.unwrap().0.get(), 93);
+}
+
+#[test]
 fn connector_vrr_capability_is_optional_and_preserves_identity_and_value() {
     let missing = AtomicConnectorProperties::discover(&complete_connector_properties()).unwrap();
     assert_eq!(missing.vrr_capable, None);
@@ -2735,6 +2753,13 @@ fn plane_yuv_color_uses_exact_driver_enums_and_rejects_missing_properties() {
     conversion.matrix = EglYuvMatrix::Bt709;
     conversion.range = EglYuvRange::Full;
     assert_eq!(props.yuv_color_assignment(conversion).unwrap().range.1, 31);
+    properties.push(property(82, "COLOR_PIPELINE", 0));
+    let modern = AtomicPlaneProperties::discover(&properties).unwrap();
+    assert!(modern.yuv_color_assignment(conversion).is_none());
+    assert!(modern.rgb_full_range_assignment().is_none());
+    let mut request = AtomicRequest::new();
+    assert!(request.append_plane_yuv_color(plane, AtomicPlaneRole::Primary, &modern, conversion).is_err());
+    assert_eq!(request.assignment_count(),0);
 }
 
 #[test]

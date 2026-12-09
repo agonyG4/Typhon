@@ -126,6 +126,7 @@ pub(crate) fn direct_blocker(reason: &str) -> (&'static str, u64) {
         "direct_validation_cooldown" => ("direct_validation_cooldown", 1 << 51),
         "primary_in_fence_invalid" => ("primary_in_fence_invalid", 1 << 52),
         "primary_plane_rotation_unsupported" => ("primary_plane_rotation_unsupported", 1 << 53),
+        "direct_color_state_unstable" => ("direct_color_state_unstable", 1 << 54),
         _ => ("candidate_rejected", 1 << 9),
     }
 }

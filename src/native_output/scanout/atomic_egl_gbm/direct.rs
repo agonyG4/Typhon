@@ -1827,6 +1827,9 @@ impl AtomicEglGbmScanout {
             DirectSyncReadiness::Qualified { release_mode, .. } => *release_mode,
             DirectSyncReadiness::Unsupported(_) => unreachable!("checked above"),
         };
+        let Some(color_revision) = oblivion_one::native::kms::color::managed_crtc_ctm_revision() else {
+            return Ok(DirectScanoutAttempt::Fallback("direct_color_state_unstable"));
+        };
         let validation_key = DirectPlaneValidationKey {
             output_id: self.direct.output_id,
             output_generation: self.direct.output_epoch.get(),
@@ -1840,6 +1843,7 @@ impl AtomicEglGbmScanout {
             buffer_height: candidate.buffer.size().height,
             plane_layout_hash: plane_layout_hash(&candidate.buffer),
             primary_geometry: candidate.primary_geometry,
+            color_revision,
             cursor_atomic_key: direct_cursor_atomic_validation_key(
                 cursor,
                 true,

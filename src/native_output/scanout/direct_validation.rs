@@ -172,6 +172,8 @@ pub(crate) struct DirectPlaneValidationKey {
     /// Stable plane offsets, strides, count, and modifiers used by AddFB2.
     pub(crate) plane_layout_hash: u64,
     pub(crate) primary_geometry: Option<oblivion_one::native::kms::AtomicPlaneGeometry>,
+    /// Stable managed CRTC color revision sampled at admission.
+    pub(crate) color_revision: u64,
     /// The complete cursor assignment used by atomic TEST_ONLY, if present.
     pub(crate) cursor_atomic_key: Option<CursorAtomicValidationKey>,
     /// Stable input-fence, explicit-sync, and release-fence contract bits.
@@ -243,6 +245,7 @@ pub(crate) fn test_validation_key(seed: u64) -> DirectPlaneValidationKey {
         buffer_height: 1080,
         plane_layout_hash: 0x1000,
         primary_geometry: None,
+        color_revision: 0,
         cursor_atomic_key: None,
         synchronization_key: 0x2000,
         presentation_mode: OutputPresentationMode::Vsync,
@@ -378,6 +381,7 @@ mod tests {
             buffer_height: 1080,
             plane_layout_hash: 0x1000,
             primary_geometry: None,
+            color_revision: 0,
             cursor_atomic_key: None,
             synchronization_key: 0x2000,
             presentation_mode: OutputPresentationMode::Vsync,
@@ -445,6 +449,15 @@ mod tests {
         let mut layout_changed = key(1);
         layout_changed.plane_layout_hash = 8;
         assert_ne!(key(1), layout_changed);
+    }
+
+    #[test]
+    fn validation_cache_never_reuses_a_different_color_revision() {
+        let mut cache = DirectPlaneValidationCache::default();
+        let base = key(1);
+        cache.record_success(base);
+        assert!(cache.lookup(base));
+        assert!(!cache.lookup(DirectPlaneValidationKey { color_revision: 2, ..base }));
     }
 
     #[test]

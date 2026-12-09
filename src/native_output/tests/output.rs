@@ -254,6 +254,7 @@ fn direct_plane_validation_key_changes_for_modifier_and_generation() {
         buffer_height: 1080,
         plane_layout_hash: 3,
         primary_geometry: None,
+        color_revision: 0,
         cursor_atomic_key: None,
         synchronization_key: 4,
         presentation_mode: OutputPresentationMode::Vsync,

@@ -220,6 +220,9 @@ pub struct AtomicConnectorProperties {
     pub content_type: Option<ConnectorPropertyId>,
     pub content_type_value: Option<u64>,
     pub content_type_enums: Option<Vec<DrmPropertyEnum>>,
+    pub hdr_output_metadata: Option<ConnectorPropertyId>,
+    pub colorspace: Option<ConnectorPropertyId>,
+    pub max_bpc: Option<ConnectorPropertyId>,
 }
 
 impl AtomicConnectorProperties {
@@ -241,6 +244,9 @@ impl AtomicConnectorProperties {
             content_type: content_type_property.map(|property| ConnectorPropertyId(property.id())),
             content_type_value: content_type_property.map(|property| property.value),
             content_type_enums: content_type_property.map(|property| property.enums.clone()),
+            hdr_output_metadata: set.optional("HDR_OUTPUT_METADATA").map(ConnectorPropertyId),
+            colorspace: set.optional("Colorspace").map(ConnectorPropertyId),
+            max_bpc: set.optional("max bpc").map(ConnectorPropertyId),
         })
     }
 
@@ -339,6 +345,9 @@ pub struct AtomicPlaneProperties {
     pub color_encoding: Option<PlanePropertyId>,
     pub color_range: Option<PlanePropertyId>,
     pub color_enums: PlaneColorEnums,
+    /// Only visible after the client opts into the color-pipeline API.
+    /// Presence alone does not prove an equivalent programmable chain.
+    pub color_pipeline: Option<PlanePropertyId>,
     pub zpos: Option<PlanePropertyId>,
 }
 
@@ -356,6 +365,7 @@ impl AtomicPlaneProperties {
         conversion: crate::render_backend::yuv::Yuv420Conversion,
     ) -> Option<PlaneYuvColorAssignment> {
         use crate::render_backend::egl_gles::{EglYuvMatrix, EglYuvRange};
+        if self.color_pipeline.is_some() { return None; }
         let matrix = match conversion.matrix {
             EglYuvMatrix::Bt601 => 0,
             EglYuvMatrix::Bt709 => 1,
@@ -371,6 +381,7 @@ impl AtomicPlaneProperties {
         })
     }
     pub fn rgb_full_range_assignment(&self) -> Option<(PlanePropertyId, u64)> {
+        if self.color_pipeline.is_some() { return None; }
         Some((self.color_range?, self.color_enums.ranges[1]?))
     }
 
@@ -422,6 +433,7 @@ impl AtomicPlaneProperties {
             color_encoding: set.optional("COLOR_ENCODING").map(PlanePropertyId),
             color_range: set.optional("COLOR_RANGE").map(PlanePropertyId),
             color_enums: PlaneColorEnums::discover(properties),
+            color_pipeline: set.optional("COLOR_PIPELINE").map(PlanePropertyId),
             zpos: set.optional("zpos").map(PlanePropertyId),
         })
     }
