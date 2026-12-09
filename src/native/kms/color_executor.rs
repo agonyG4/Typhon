@@ -70,6 +70,7 @@ pub struct ModernPrimaryQualification {
     scope: ColorProgramScope,
     kind: ColorTransitionKind,
     out_fence: bool,
+    power_generation: u64,
     usage: QualificationUse,
 }
 
@@ -87,7 +88,11 @@ pub struct ModernCursorQualification {
     session: Arc<()>,
     request: AtomicRequest,
     token: PageFlipToken,
+    output: crate::core::OutputId,
+    epoch: u64,
+    crtc: u32,
     revision: u64,
+    power_generation: u64,
     usage: QualificationUse,
 }
 
@@ -327,6 +332,7 @@ impl ModernPrimaryExecutor {
             .commit_gate
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let power_generation = self.session.powered_generation()?;
         let revision = super::color::managed_crtc_ctm_revision()
             .ok_or_else(|| invalid("unstable color revision"))?;
         let request = self.build_cursor(args, revision)?;
@@ -343,7 +349,11 @@ impl ModernPrimaryExecutor {
             session: Arc::clone(self.session.identity()),
             request,
             token: args.token,
+            output: args.output,
+            epoch: args.epoch,
+            crtc: args.crtc,
             revision,
+            power_generation,
             usage: Default::default(),
         })
     }
@@ -359,7 +369,18 @@ impl ModernPrimaryExecutor {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let retry = proof.usage.begin()?;
-        if !Arc::ptr_eq(&proof.session, self.session.identity()) || proof.token != args.token {
+        if self.session.powered_generation()? != proof.power_generation {
+            return Err(invalid(
+                "modern qualification crossed display power boundary",
+            ));
+        }
+
+        if !Arc::ptr_eq(&proof.session, self.session.identity())
+            || proof.token != args.token
+            || proof.output != args.output
+            || proof.epoch != args.epoch
+            || proof.crtc != args.crtc
+        {
             return Err(invalid("modern cursor qualification identity mismatch"));
         }
         let request = self.build_cursor(args, proof.revision)?;
@@ -608,6 +629,7 @@ impl ModernPrimaryExecutor {
             .commit_gate
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let power_generation = self.session.powered_generation()?;
         let request = self.build(args, transition.as_deref())?;
         self.test_request(&request, args.scope)?;
         Ok(ModernPrimaryQualification {
@@ -618,6 +640,7 @@ impl ModernPrimaryExecutor {
             scope: args.scope,
             kind: args.kind,
             out_fence: args.request_out_fence,
+            power_generation,
             usage: QualificationUse::default(),
         })
     }
@@ -637,6 +660,12 @@ impl ModernPrimaryExecutor {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let retry = proof.usage.begin()?;
+        if self.session.powered_generation()? != proof.power_generation {
+            return Err(invalid(
+                "modern qualification crossed display power boundary",
+            ));
+        }
+
         if !Arc::ptr_eq(&proof.session, self.session.identity())
             || !same_transition_pin(proof.transition.as_ref(), transition)
             || proof.token != args.token

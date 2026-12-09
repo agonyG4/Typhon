@@ -39,6 +39,39 @@ pub enum ModernColorPhase {
     Finished,
 }
 
+/// ACTIVE-only power transitions do not retire plane or blob ownership.
+/// The generation invalidates every pre-DPMS TEST_ONLY receipt.
+#[derive(Default)]
+pub(super) struct ModernPowerState {
+    generation: u64,
+    off_mode: Option<u64>,
+}
+impl ModernPowerState {
+    pub(super) fn powered_generation(&self) -> Result<u64, AtomicKmsError> {
+        if self.off_mode.is_some() {
+            return Err(invalid("modern output powered off"));
+        }
+        Ok(self.generation)
+    }
+    fn prepare(&self, enabled: bool, active: u64, mode: u64) -> Result<u64, AtomicKmsError> {
+        if mode == 0
+            || match self.off_mode {
+                None => enabled || active != 1,
+                Some(expected) => !enabled || active != 0 || mode != expected,
+            }
+        {
+            return Err(invalid("modern power state or retained mode mismatch"));
+        }
+        self.generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("modern power generation exhausted"))
+    }
+    fn complete(&mut self, enabled: bool, mode: u64, generation: u64) {
+        self.generation = generation;
+        self.off_mode = (!enabled).then_some(mode);
+    }
+}
+
 /// An exact inherited restore is only allowed when the caller retains
 /// the original primary/cursor framebuffer owners. Otherwise disable
 /// the selected output instead of trusting a potentially recycled FB ID.
@@ -326,6 +359,28 @@ impl DisplayColorBaseline {
     }
 }
 
+fn power_request(
+    p: &AtomicPipelineProperties,
+    enabled: bool,
+    reassert: bool,
+    mode: u64,
+) -> Result<AtomicRequest, AtomicKmsError> {
+    if mode == 0 || (reassert && !enabled) {
+        return Err(invalid("invalid modern power request"));
+    }
+    let mut request = AtomicRequest::new();
+    request.set_crtc(p.crtc, p.crtc_props.active, u64::from(enabled))?;
+    if reassert {
+        request.set_crtc(p.crtc, p.crtc_props.mode_id, mode)?;
+        request.set_connector(
+            p.connector,
+            p.connector_props.crtc_id,
+            u64::from(p.crtc.get()),
+        )?;
+    }
+    Ok(request)
+}
+
 fn paired_submit(
     request: AtomicRequest,
     mut submit: impl FnMut(&AtomicSubmission, AtomicKmsErrorKind) -> Result<(), AtomicKmsError>,
@@ -515,6 +570,56 @@ impl ModernColorLifecycle {
         })
     }
 
+    /// Must run at the worker's idle control boundary. Keep the same
+    /// framebuffer, colorop and CTM owners on both sides of DPMS. The
+    /// retry may reassert only the exact still-retained connector/mode;
+    /// it is not a legacy modeset and never produces retirement evidence.
+    pub fn set_display_power(
+        &mut self,
+        enabled: bool,
+        reassert: bool,
+    ) -> Result<(), AtomicKmsError> {
+        if self.phase != ModernColorPhase::Active || (reassert && !enabled) {
+            return Err(invalid("modern power requires active lifecycle"));
+        }
+        let _gate = self
+            .session
+            .commit_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut power = self.session.power.lock().unwrap_or_else(|p| p.into_inner());
+        let p = &self.pipeline;
+        verify_topology(&self.session, p)?;
+        self.color.verify(&self.session, p)?;
+        let crtc = super::object_properties(
+            self.session.fd(),
+            p.crtc.get(),
+            drm_sys::DRM_MODE_OBJECT_CRTC,
+        )?;
+        let active = value(&crtc, "ACTIVE").ok_or_else(|| invalid("missing modern ACTIVE"))?;
+        let mode = value(&crtc, "MODE_ID").ok_or_else(|| invalid("missing modern MODE_ID"))?;
+        let connector = super::object_properties(
+            self.session.fd(),
+            p.connector.get(),
+            drm_sys::DRM_MODE_OBJECT_CONNECTOR,
+        )?;
+        if value(&connector, "CRTC_ID") != Some(u64::from(p.crtc.get())) {
+            return Err(invalid("modern DPMS connector binding changed"));
+        }
+        let generation = power.prepare(enabled, active, mode)?;
+        let request = power_request(p, enabled, reassert, mode)?;
+        let revision = super::color::managed_crtc_ctm_revision()
+            .ok_or_else(|| invalid("unstable color revision"))?;
+        paired_submit(request, |submission, kind| {
+            if super::color::managed_crtc_ctm_revision() != Some(revision) {
+                return Err(invalid("modern DPMS color revision changed"));
+            }
+            super::submit_atomic(self.session.fd(), submission, kind, "modern display power")
+        })?;
+        power.complete(enabled, mode, generation);
+        Ok(())
+    }
+
     pub fn supports_common_ctm(&self) -> bool {
         self.pipeline.crtc_props.ctm.is_some()
     }
@@ -536,6 +641,7 @@ impl ModernColorLifecycle {
             .commit_gate
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        self.session.powered_generation()?;
         verify_topology(&self.session, &self.pipeline)?;
         self.color.verify(&self.session, &self.pipeline)?;
         let mut bytes = matrix.map(ctm_bytes);
@@ -734,6 +840,7 @@ impl ModernColorLifecycle {
             color: self.color,
         });
         self.session.reset_accepted_roots();
+        *self.session.power.lock().unwrap_or_else(|p| p.into_inner()) = Default::default();
         self.last_epoch = scope.epoch;
         self.phase = ModernColorPhase::Active;
         let mut planes = smallvec::SmallVec::new();
@@ -912,6 +1019,26 @@ mod tests {
     }
 
     #[test]
+    fn color_lifecycle_dpms_generation_only_advances_on_success() {
+        let mut power = ModernPowerState::default();
+        assert_eq!(power.powered_generation().unwrap(), 0);
+        assert!(power.prepare(true, 1, 42).is_err());
+        assert!(power.prepare(false, 1, 0).is_err());
+        let off = power.prepare(false, 1, 42).unwrap();
+        // TEST_ONLY or failed real submission cannot change state.
+        assert_eq!(power.powered_generation().unwrap(), 0);
+        power.complete(false, 42, off);
+        assert!(power.powered_generation().is_err());
+        assert!(power.prepare(true, 0, 43).is_err());
+        assert!(power.prepare(true, 1, 42).is_err());
+        assert!(power.prepare(false, 0, 42).is_err());
+        let on = power.prepare(true, 0, 42).unwrap();
+        assert!(power.powered_generation().is_err());
+        power.complete(true, 42, on);
+        assert_eq!(power.powered_generation().unwrap(), 2);
+    }
+
+    #[test]
     fn color_lifecycle_ctm_serialization_preserves_sign_magnitude() {
         let words = [
             0,
@@ -1085,6 +1212,8 @@ mod tests {
         assert_eq!(lifecycle.phase(), ModernColorPhase::Prepared);
         assert!(lifecycle.executor().is_err());
         assert!(lifecycle.commit_common_ctm(None).is_err());
+        assert!(lifecycle.set_display_power(false, false).is_err());
+
         if let Some(id) = lifecycle.color.ctm.filter(|id| *id != 0) {
             let copy = lifecycle.baseline.ctm.as_ref().unwrap().blob.unwrap();
             assert_eq!(
@@ -1113,6 +1242,28 @@ mod tests {
         assert_eq!(lifecycle.phase(), ModernColorPhase::Prepared);
         drop(pin);
         let pipeline = &lifecycle.pipeline;
+        let props = super::super::object_properties(
+            lifecycle.session.fd(),
+            crtc.get(),
+            drm_sys::DRM_MODE_OBJECT_CRTC,
+        )
+        .unwrap();
+        let mode = value(&props, "MODE_ID").unwrap();
+        let off = power_request(pipeline, false, false, mode).unwrap();
+        let on = power_request(pipeline, true, false, mode).unwrap();
+        let retry = power_request(pipeline, true, true, mode).unwrap();
+        for (request, count) in [(&off, 1), (&on, 1), (&retry, 3)] {
+            assert_eq!(request.assignment_count(), count);
+            assert_eq!(request.plane_writes().count(), 0);
+            assert!(!request.touches_object_kind(super::super::DrmObjectKind::ColorOp));
+        }
+        assert_eq!(off.serialize().values.as_slice(), &[0]);
+        assert_eq!(on.serialize().values.as_slice(), &[1]);
+        assert!(power_request(pipeline, false, true, mode).is_err());
+        assert!(power_request(pipeline, true, false, 0).is_err());
+        eprintln!(
+            "modern DPMS requests prepared on real CRTC: ACTIVE-only and exact mode reassert; no ioctl submission"
+        );
         let selector = pipeline.plane_props.color_pipeline.unwrap().0.get();
         let restore = lifecycle.restore_base().unwrap();
         assert!(

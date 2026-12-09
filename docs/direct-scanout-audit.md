@@ -1221,3 +1221,33 @@ Validation on worktree: the five lifecycle tests passed including actual
 inherited NVIDIA CTM 811 byte-for-byte copy and request construction;
 173 native DRM/KMS tests and 275 worker tests passed before adding the
 idle-control admission regression. No real color ioctl submission.
+
+### P15.5.12 — modern display power boundary
+
+Add a session-local power state and monotonically increasing generation.
+Under the modern commit gate and worker's idle control boundary, qualify
+and submit blocking ACTIVE-only off/on requests. Verify the selected
+connector binding, retained MODE_ID, known topology and common CRTC
+color state. The retry may reassert the exact retained mode and connector
+only; no fallback to the legacy modeset path. A rejected request changes
+neither power state nor generation. No selector, plane framebuffer or
+CTM assignment is made, so DPMS does not establish a retirement proof.
+Retain all current plane/program owners until a genuine replacement or
+recovery boundary. Refuse CTM and primary/cursor qualification while off.
+
+Bind each primary/cursor qualification to the power generation; cursor
+receipts now also explicitly match logical output, CRTC and output epoch.
+A successful new-epoch identity modeset resets the power state. A
+software test exercises successful and rejected transitions, and the
+opt-in NVIDIA inventory test constructs ACTIVE-only and exact-mode retry
+requests and checks that they contain no plane or colorop writes.
+
+Route the local experimental lock-DPMS off/on path through the modern
+lifecycle and idle worker boundary when present. Keep the existing
+backoff and wake behavior. The local DPMS implementation is untracked,
+so this integration and the local greeter-handoff guard are retained
+in the worktree rather than staging unrelated code. No activation of
+modern client caps, actual DPMS ioctl, install or restart. Production
+admission, renderer equivalence and physical qualification still pending.
+Initial cargo check of executable/tests passed; final regression suite
+was queued behind simultaneous Vulkan cursor compilation.

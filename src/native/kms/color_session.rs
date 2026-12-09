@@ -309,6 +309,7 @@ pub struct OwnedModernColorSession {
     inventory: ColorSessionInventory,
     accepted_roots: std::sync::Mutex<AcceptedColorRoots>,
     pub(super) commit_gate: std::sync::Mutex<()>,
+    pub(super) power: std::sync::Mutex<super::color_lifecycle::ModernPowerState>,
     pub(super) common_ctm: std::sync::Mutex<Option<super::color_lifecycle::OwnedCtmValue>>,
 
     // Mutated only under exclusive Arc ownership at a blocking lifecycle
@@ -433,6 +434,13 @@ impl OwnedModernColorSession {
             .unwrap_or_else(|p| p.into_inner()) = Default::default();
     }
 
+    pub(super) fn powered_generation(&self) -> Result<u64, AtomicKmsError> {
+        self.power
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .powered_generation()
+    }
+
     pub(super) fn identity(&self) -> &Arc<()> {
         &self.identity
     }
@@ -455,6 +463,7 @@ impl OwnedModernColorSession {
             inventory,
             accepted_roots: Default::default(),
             commit_gate: Default::default(),
+            power: Default::default(),
             common_ctm: Default::default(),
             active_output: None,
         })
