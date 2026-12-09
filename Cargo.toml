@@ -12,6 +12,8 @@ default = ["wallpaper-runtime"]
 wallpaper-runtime = []
 vulkan-yuv = ["dep:ash"]
 vulkan-yuv-qualification = ["vulkan-yuv"]
+vulkan-cursor = ["vulkan-yuv"]
+vulkan-cursor-qualification = ["vulkan-cursor"]
 syncobj-qualification = ["dep:ash"]
 
 [dependencies]

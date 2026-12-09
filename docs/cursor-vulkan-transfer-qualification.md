@@ -32,3 +32,18 @@ The CPU readback is verification only. The copy between GPU images does not read
 ## Integration contract
 
 Keep the direct DMA-BUF and existing GLES fast paths. Qualify the transfer path independently per physical device, format, modifier, usage, and DRM session. An experimental Vulkan path must preserve the exact source acquire dependency, external image ownership/layout transitions, destination completion sync-file, and the existing distinct GPU/KMS lifetimes. Reuse a bounded pool and a persistent device/queue, rather than instantiate Vulkan per cursor. Do not allow a pending/cancelled conversion to recycle a buffer. Use ordinary software composition when any proof fails. No default activation until the GLES-to-Vulkan or native Vulkan normalization source and KMS scanout are physically qualified.
+
+## Persistent Rust transfer backend
+
+The optional `vulkan-cursor` feature reuses the existing Vulkan DMA-BUF context infrastructure, with an independent cursor transfer lane owned lazily by the atomic render domain. It caches one source/destination pair by exact allocation identity and layout, owns one reusable command slot, imports producer sync-files, releases both images to the foreign queue family, and exposes completion as a sync-file (or an explicit already-signaled/poll-required outcome). Only successful private Vulkan fence retirement permits slot reuse. Uncertain submissions are quarantined; a future caller must retain its protocol and KMS guards as well.
+
+Run the isolated real-GPU roundtrip:
+
+```sh
+cargo test --bin oblivion-one --features vulkan-cursor-qualification \
+  cursor_vulkan_transfer_real_gles_roundtrip_and_reuse -- --ignored --nocapture
+```
+
+On the same RTX 3060 Ti, the implicit GBM rendering allocation selected modifier 0x0300000000e08013, rejected by the Vulkan transfer-source capability query. Intersecting EGL renderable ARGB formats with Vulkan transfer capabilities produced six modifiers, 0x0300000000606010 through 0x0300000000606015. Explicit allocation selected 0x0300000000606010. Two GLES clears followed by fenced copies into the same LINEAR backing, then an erase and reverse copy into the tiled buffer, passed all 4,096 RGBA pixel checks ([32, 64, 96, 128]). Three submissions used one command slot and four imports (two cached imports for the repeated forward pair and two for the reversed pair).
+
+This qualifies isolated GLES-to-Vulkan transfer and reuse on the tested host. The production cursor scheduler still uses the existing GLES path. Selecting the scanout-only backing, allocating/reusing the tiled intermediate in the worker, retaining all GPU/KMS ownership through the final fence, and real KMS TEST_ONLY/pageflip qualification remain prerequisites for enabling this path.

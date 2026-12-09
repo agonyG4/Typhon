@@ -20,6 +20,9 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+#[cfg(feature = "vulkan-cursor")]
+pub mod cursor_transfer;
+
 const MAX_IMPORTS: usize = 32;
 // Bound resident output storage by bytes as well as a generous slot cap.
 // Several concurrently visible videos must not exhaust a three-slot pool.
@@ -275,11 +278,17 @@ impl Context {
                 format,
                 &mut vk::FormatProperties2::default().push_next(&mut list),
             );
-            let features = if usage.contains(vk::ImageUsageFlags::STORAGE) {
-                vk::FormatFeatureFlags::STORAGE_IMAGE
-            } else {
-                vk::FormatFeatureFlags::SAMPLED_IMAGE
-            };
+            let mut features = vk::FormatFeatureFlags::empty();
+            for (usage_flag, feature) in [
+                (vk::ImageUsageFlags::STORAGE, vk::FormatFeatureFlags::STORAGE_IMAGE),
+                (vk::ImageUsageFlags::SAMPLED, vk::FormatFeatureFlags::SAMPLED_IMAGE),
+                (vk::ImageUsageFlags::TRANSFER_SRC, vk::FormatFeatureFlags::TRANSFER_SRC),
+                (vk::ImageUsageFlags::TRANSFER_DST, vk::FormatFeatureFlags::TRANSFER_DST),
+            ] {
+                if usage.contains(usage_flag) {
+                    features |= feature;
+                }
+            }
             let features = if flags.contains(vk::ImageCreateFlags::DISJOINT) {
                 features | vk::FormatFeatureFlags::DISJOINT
             } else {

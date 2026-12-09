@@ -1,6 +1,8 @@
 use std::{ffi::c_void, io, os::fd::OwnedFd, ptr};
 
 mod virtual_output;
+#[cfg(all(test, feature = "vulkan-cursor-qualification"))]
+mod cursor_vulkan_qualification;
 pub(crate) use virtual_output::VirtualOutputRenderer;
 
 use gbm::AsRaw as _;
@@ -315,6 +317,8 @@ impl AtomicRenderDomainBootstrap {
                         image_target,
                         pool: None,
                         cursor_gpu_shader: None,
+                        #[cfg(feature = "vulkan-cursor")]
+                        cursor_vulkan_transfer: None,
                         pending_cursor_gpu: None,
                         screencopy_destinations: ScreencopyDestinationCache::default(),
                         width,
@@ -355,6 +359,8 @@ pub(super) struct AtomicRenderDomain {
     image_target: GlEglImageTargetTexture2DOes,
     pool: Option<AtomicRenderPool>,
     cursor_gpu_shader: Option<crate::egl_renderer::cursor_gpu::CursorGpuShader>,
+    #[cfg(feature = "vulkan-cursor")]
+    cursor_vulkan_transfer: Option<oblivion_one::render_backend::vulkan_yuv::cursor_transfer::VulkanCursorTransfer>,
     pending_cursor_gpu: Option<PendingDomainCursorGpu>,
     screencopy_destinations: ScreencopyDestinationCache,
     width: u32,
@@ -863,6 +869,25 @@ impl AtomicRenderDomain {
             }
         }
     }
+    /// A separate, lazily initialized transfer lane on the owning render
+    /// worker. Do not instantiate it for ordinary GLES cursor uploads.
+    #[cfg(feature = "vulkan-cursor")]
+    pub(super) fn ensure_cursor_vulkan_transfer(&mut self) -> io::Result<()> {
+        use std::os::{fd::AsFd, unix::fs::MetadataExt};
+        use oblivion_one::render_backend::vulkan_yuv::cursor_transfer::VulkanCursorTransfer;
+        if self.cursor_vulkan_transfer.is_none() {
+            let device = self.native_display.as_ref()
+                .and_then(|display| display.render_device.as_ref())
+                .ok_or_else(|| io::Error::other("cursor Vulkan render device unavailable"))?;
+            let file = std::fs::File::from(device.as_fd().try_clone_to_owned()?);
+            let node = file.metadata()?.rdev();
+            self.cursor_vulkan_transfer = Some(VulkanCursorTransfer::new(
+                libc::major(node).into(), libc::minor(node).into()
+            ).map_err(native_egl_io_error)?);
+        }
+        Ok(())
+    }
+
     pub(super) fn render_cursor_gpu(
         &mut self,
         reservation: crate::native_output::output::cursor_gpu_pool::CursorGpuReservation,
@@ -979,6 +1004,8 @@ impl AtomicRenderDomain {
             );
             self.egl_context = None;
         }
+        #[cfg(feature = "vulkan-cursor")]
+        drop(self.cursor_vulkan_transfer.take());
         drop(self.gl.take());
         if let Some(mut native_display) = self.native_display.take() {
             native_display.terminate_and_drop_device();
