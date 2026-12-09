@@ -8,6 +8,9 @@ pub(crate) struct NativeInputBatch {
     pub(crate) coalesced: Vec<NativeHardwareInputEvent>,
     /// The bounded drain stopped before the backend reported exhaustion.
     pub(crate) budget_exhausted: bool,
+    // A threaded backend may prepare exactly the same semantic chunk before
+    // handing it to the reactor. Raw events remain available for telemetry.
+    pub(super) coalesced_prepared: bool,
 }
 
 impl Default for NativeInputBatch {
@@ -16,41 +19,55 @@ impl Default for NativeInputBatch {
             raw: Vec::with_capacity(NATIVE_INPUT_DRAIN_BUDGET),
             coalesced: Vec::with_capacity(NATIVE_INPUT_DRAIN_BUDGET),
             budget_exhausted: false,
+            coalesced_prepared: false,
         }
     }
 }
 
 impl NativeInputBatch {
     pub(crate) fn coalesce_pointer_motion_events(&mut self) {
-        self.coalesced.clear();
-        let mut pending_motion = None;
-        for event in self.raw.drain(..) {
-            match event {
-                NativeHardwareInputEvent::PointerMotion(sample) => match pending_motion {
-                    Some(PendingPointerMotion::Sample(pending_sample)) => {
-                        if let Some(coalesced_sample) = pending_sample.coalesce(sample) {
-                            pending_motion = Some(PendingPointerMotion::Sample(coalesced_sample));
-                        } else {
-                            flush_pending_pointer_motion(
-                                &mut self.coalesced,
-                                PendingPointerMotion::Sample(pending_sample),
-                            );
-                            pending_motion = Some(PendingPointerMotion::Sample(sample));
-                        }
+        if std::mem::take(&mut self.coalesced_prepared) {
+            self.raw.clear();
+            return;
+        }
+        coalesce_motion_chunk(self.raw.drain(..), &mut self.coalesced);
+    }
+}
+
+/// Pure transport preparation. Never merge across a chunk or a non-motion
+/// event: the reactor still owns focus, constraints and event application.
+pub(super) fn coalesce_motion_chunk(
+    events: impl IntoIterator<Item = NativeHardwareInputEvent>,
+    coalesced: &mut Vec<NativeHardwareInputEvent>,
+) {
+    coalesced.clear();
+    let mut pending_motion = None;
+    for event in events {
+        match event {
+            NativeHardwareInputEvent::PointerMotion(sample) => match pending_motion {
+                Some(PendingPointerMotion::Sample(pending_sample)) => {
+                    if let Some(coalesced_sample) = pending_sample.coalesce(sample) {
+                        pending_motion = Some(PendingPointerMotion::Sample(coalesced_sample));
+                    } else {
+                        flush_pending_pointer_motion(
+                            coalesced,
+                            PendingPointerMotion::Sample(pending_sample),
+                        );
+                        pending_motion = Some(PendingPointerMotion::Sample(sample));
                     }
-                    None => pending_motion = Some(PendingPointerMotion::Sample(sample)),
-                },
-                event => {
-                    if let Some(pending) = pending_motion.take() {
-                        flush_pending_pointer_motion(&mut self.coalesced, pending);
-                    }
-                    self.coalesced.push(event);
                 }
+                None => pending_motion = Some(PendingPointerMotion::Sample(sample)),
+            },
+            event => {
+                if let Some(pending) = pending_motion.take() {
+                    flush_pending_pointer_motion(coalesced, pending);
+                }
+                coalesced.push(event);
             }
         }
-        if let Some(pending) = pending_motion {
-            flush_pending_pointer_motion(&mut self.coalesced, pending);
-        }
+    }
+    if let Some(pending) = pending_motion {
+        flush_pending_pointer_motion(coalesced, pending);
     }
 }
 

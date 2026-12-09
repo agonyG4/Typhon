@@ -7,15 +7,46 @@ use std::thread::{self, JoinHandle};
 
 const CHUNK_CAPACITY: usize = 4;
 
+type InputBuffers = (Vec<NativeHardwareInputEvent>, Vec<NativeHardwareInputEvent>);
+
+fn input_buffers() -> InputBuffers {
+    (
+        Vec::with_capacity(NATIVE_INPUT_DRAIN_BUDGET),
+        Vec::with_capacity(NATIVE_INPUT_DRAIN_BUDGET),
+    )
+}
+
 struct InputChunk {
     events: Vec<NativeHardwareInputEvent>,
+    coalesced: Vec<NativeHardwareInputEvent>,
+    has_absolute: bool,
     more: bool,
+}
+
+impl InputChunk {
+    fn prepare(
+        events: Vec<NativeHardwareInputEvent>,
+        mut coalesced: Vec<NativeHardwareInputEvent>,
+        more: bool,
+    ) -> Self {
+        super::batch::coalesce_motion_chunk(events.iter().copied(), &mut coalesced);
+        let has_absolute = events.iter().any(|event| {
+            matches!(event,
+            NativeHardwareInputEvent::PointerMotion(sample) if sample.absolute.is_some())
+        });
+        Self {
+            events,
+            coalesced,
+            has_absolute,
+            more,
+        }
+    }
 }
 
 #[derive(Default)]
 struct Queue {
     chunks: VecDeque<InputChunk>,
-    spare: Vec<Vec<NativeHardwareInputEvent>>,
+    spare: Vec<InputBuffers>,
     stopped: bool,
 }
 
@@ -48,9 +79,7 @@ impl Shared {
         Ok(Self {
             queue: Mutex::new(Queue {
                 chunks: VecDeque::with_capacity(CHUNK_CAPACITY),
-                spare: (0..CHUNK_CAPACITY)
-                    .map(|_| Vec::with_capacity(NATIVE_INPUT_DRAIN_BUDGET))
-                    .collect(),
+                spare: (0..CHUNK_CAPACITY).map(|_| input_buffers()).collect(),
                 stopped: false,
             }),
             available: Condvar::new(),
@@ -63,7 +92,8 @@ impl Shared {
         let mut queue = self.queue.lock().unwrap();
         while let Some(mut chunk) = queue.chunks.pop_front() {
             chunk.events.clear();
-            queue.spare.push(chunk.events);
+            chunk.coalesced.clear();
+            queue.spare.push((chunk.events, chunk.coalesced));
         }
         let _ = drain(&self.data_fd);
     }
@@ -216,6 +246,8 @@ impl ThreadedDirectInput {
         }
     }
     pub(crate) fn drain_chunk(&self, batch: &mut NativeInputBatch) {
+        batch.coalesced_prepared = false;
+        batch.coalesced.clear();
         let mut queue = self.shared.queue.lock().unwrap();
         // A continuation belongs to the same libinput dispatch. Do not let
         // Wayland constraint changes reinterpret it while the producer fills it.
@@ -246,8 +278,10 @@ impl ThreadedDirectInput {
             // Exchange the preallocated buffers instead of copying every event.
             debug_assert!(batch.raw.is_empty());
             std::mem::swap(&mut batch.raw, &mut chunk.events);
+            std::mem::swap(&mut batch.coalesced, &mut chunk.coalesced);
+            batch.coalesced_prepared = true;
             batch.budget_exhausted = chunk.more;
-            queue.spare.push(chunk.events);
+            queue.spare.push((chunk.events, chunk.coalesced));
             if queue.chunks.is_empty() {
                 let _ = drain(&self.shared.data_fd);
             }
@@ -256,12 +290,15 @@ impl ThreadedDirectInput {
                 // Only wake the producer if backpressure may have parked it.
                 let _ = signal(&self.shared.control_fd);
             }
-            for event in &mut batch.raw {
-                if let NativeHardwareInputEvent::PointerMotion(sample) = event
-                    && let Some((x, y)) = sample.absolute.as_mut()
-                {
-                    *x *= f64::from(self.width);
-                    *y *= f64::from(self.height);
+            // Relative-only batches require no second traversal on the reactor.
+            if chunk.has_absolute {
+                for event in batch.raw.iter_mut().chain(batch.coalesced.iter_mut()) {
+                    if let NativeHardwareInputEvent::PointerMotion(sample) = event
+                        && let Some((x, y)) = sample.absolute.as_mut()
+                    {
+                        *x *= f64::from(self.width);
+                        *y *= f64::from(self.height);
+                    }
                 }
             }
         }
@@ -394,15 +431,15 @@ fn run(
                 if !more && !backend.begin_semantic_epoch() {
                     return Err(io::Error::other("libinput dispatch failed"));
                 }
-                let mut events = shared
+                let (mut events, coalesced) = shared
                     .queue
                     .lock()
                     .unwrap()
                     .spare
                     .pop()
-                    .unwrap_or_else(|| Vec::with_capacity(NATIVE_INPUT_DRAIN_BUDGET));
+                    .unwrap_or_else(input_buffers);
                 more = backend.drain_epoch_chunk_into(&mut events);
-                shared.push(InputChunk { events, more })?;
+                shared.push(InputChunk::prepare(events, coalesced, more))?;
                 continue;
             }
         }
@@ -501,22 +538,21 @@ mod tests {
             height: 1080,
             suspended: false,
         };
-        let mut events = shared.queue.lock().unwrap().spare.pop().unwrap();
+        let (mut events, coalesced) = shared.queue.lock().unwrap().spare.pop().unwrap();
         events.push(NativeHardwareInputEvent::PointerMotion(
             PointerMotionSample::absolute(9, 0.5, 0.25),
         ));
         let allocation = events.as_ptr();
-        shared.push(InputChunk { events, more: true }).unwrap();
-        let mut events = shared.queue.lock().unwrap().spare.pop().unwrap();
+        shared
+            .push(InputChunk::prepare(events, coalesced, true))
+            .unwrap();
+        let (mut events, coalesced) = shared.queue.lock().unwrap().spare.pop().unwrap();
         events.push(NativeHardwareInputEvent::PointerButton {
             button: 272,
             pressed: true,
         });
         shared
-            .push(InputChunk {
-                events,
-                more: false,
-            })
+            .push(InputChunk::prepare(events, coalesced, false))
             .unwrap();
 
         let mut batch = NativeInputBatch::default();
@@ -546,17 +582,74 @@ mod tests {
     }
 
     #[test]
+    fn prepared_chunk_matches_reactor_coalescing_and_keeps_raw_events() {
+        let motion = |t, dx| {
+            NativeHardwareInputEvent::PointerMotion(PointerMotionSample::relative(
+                t,
+                RelativeMotion::accelerated_only(dx, 0.0),
+            ))
+        };
+        let absolute = |t, x| {
+            NativeHardwareInputEvent::PointerMotion(PointerMotionSample::absolute(t, x, 0.25))
+        };
+        let button = NativeHardwareInputEvent::PointerButton {
+            button: 272,
+            pressed: true,
+        };
+        let events = vec![
+            motion(1, 1.0),
+            motion(2, 2.0),
+            button,
+            motion(3, 3.0),
+            absolute(4, 0.25),
+            absolute(5, 0.5),
+            motion(6, 1.0),
+        ];
+        let chunk = InputChunk::prepare(events.clone(), input_buffers().1, false);
+        assert!(chunk.has_absolute);
+        assert_eq!(chunk.events, events);
+        let mut reactor = NativeInputBatch::default();
+        reactor.raw.extend(events);
+        reactor.coalesce_pointer_motion_events();
+        assert_eq!(chunk.coalesced, reactor.coalesced);
+        assert_eq!(
+            chunk.coalesced,
+            vec![
+                motion(2, 3.0),
+                button,
+                motion(3, 3.0),
+                absolute(5, 0.5),
+                motion(6, 1.0)
+            ]
+        );
+        let mut batch = NativeInputBatch::default();
+        batch.raw = chunk.events;
+        batch.coalesced = chunk.coalesced;
+        batch.coalesced_prepared = true;
+        let allocation = batch.coalesced.as_ptr();
+        batch.coalesce_pointer_motion_events();
+        assert!(batch.raw.is_empty());
+        assert_eq!(batch.coalesced.as_ptr(), allocation);
+        assert_eq!(batch.coalesced, reactor.coalesced);
+        assert!(!batch.coalesced_prepared);
+        batch.raw.push(motion(7, 4.0));
+        batch.coalesce_pointer_motion_events();
+        assert_eq!(batch.coalesced, vec![motion(7, 4.0)]);
+    }
+
+    #[test]
     fn threaded_queue_preserves_order_and_clears_notification() {
         let shared = Shared::new().unwrap();
         for i in 0..CHUNK_CAPACITY {
             shared
-                .push(InputChunk {
-                    events: vec![NativeHardwareInputEvent::PointerButton {
+                .push(InputChunk::prepare(
+                    vec![NativeHardwareInputEvent::PointerButton {
                         button: i as u32,
                         pressed: true,
                     }],
-                    more: i + 1 < CHUNK_CAPACITY,
-                })
+                    Vec::new(),
+                    i + 1 < CHUNK_CAPACITY,
+                ))
                 .unwrap();
         }
         {
