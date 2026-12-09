@@ -153,3 +153,30 @@ lease ownership and ordered framebuffer/GEM cleanup are unchanged. This
 removes two heap allocations from successful imports, not the allocation of
 the framebuffer owner or kernel resources. Performance impact on the physical
 GPU is not measured by these structural changes.
+
+## P9 final source review and regression validation
+
+Recovery was strengthened after reviewing the P5 scheduler integration:
+the fallback tracker now independently requests primary repaint, bypasses
+VRR secondary holds, and forces full primary damage, including if admission
+fails within the current cycle. Recovery frames do not promote hardware
+overlays or advertise direct equivalence. The tracker is settled by the
+existing composed pageflip path or explicit teardown; ordinary steady-state
+direct frames do not acquire recovery work.
+
+Validation on the existing worktree:
+- Native direct filter: 336 passed, four unrelated wallpaper/audio tests ignored.
+- Presentation cycle: 10 passed; overlay: 57 passed; VRR: 95 passed.
+- Deduplicated native tests across those filters: 477 passed.
+- Library Direct Scanout: 67 passed.
+- Optional vulkan-yuv feature compiled; eight buffer identity tests passed.
+- Qualification matrix dry-run: 18 combinations, exit 0.
+- git diff --check passed; existing unrelated edits retained.
+
+Scope: software regression review complete for the implemented increments.
+This is not a physical hardware requalification. No new binary was installed,
+no session was restarted, no controlled end-to-end latency or scanout coverage
+benchmark was run. Early input-fence submission, worker-side primary
+qualification, and primary scaling/rotation/color offload remain separate
+engineering and qualification work. Existing local modifications were part
+of the tested worktree, not committed by this review.
