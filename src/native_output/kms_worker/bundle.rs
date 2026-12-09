@@ -32,6 +32,7 @@ pub(crate) struct KmsBundleOwners {
     cursor: Option<KmsCursorOwner>,
     overlay: Option<Arc<OutputTransaction>>,
     color: Option<super::color_transport::KmsColorProgram>,
+    late_motion: Option<super::cursor_motion::LateCursorMotion>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +61,7 @@ impl KmsBundleOwners {
         primary: Option<KmsPrimaryOwner>,
         cursor: Option<KmsCursorOwner>,
     ) -> Result<Self, KmsBundleOwnerError> {
-        let owners = Self { primary, cursor, overlay: None, color: None };
+        let owners = Self { primary, cursor, overlay: None, color: None, late_motion: None };
         let Some(first) = owners
             .primary
             .as_ref()
@@ -104,6 +105,7 @@ impl KmsBundleOwners {
             cursor: None,
             overlay: None,
             color: None,
+            late_motion: None,
         }
     }
 
@@ -120,7 +122,7 @@ impl KmsBundleOwners {
             {
                 return Err(KmsBundleOwnerError::CursorRevisionMismatch);
             }
-            return Ok(Self { primary: None, cursor: None, overlay: Some(transaction), color: None });
+            return Ok(Self { primary: None, cursor: None, overlay: Some(transaction), color: None, late_motion: None });
         }
         let primary =
             kind.is_primary().then(|| KmsPrimaryOwner {
@@ -161,6 +163,20 @@ impl KmsBundleOwners {
 
     pub(crate) fn cursor(&self) -> Option<&KmsCursorOwner> {
         self.cursor.as_ref()
+    }
+
+    pub(crate) fn late_motion(&self) -> Option<super::cursor_motion::LateCursorMotion> { self.late_motion }
+
+    pub(super) fn apply_late_motion(&mut self, proof: super::cursor_motion::LateCursorMotion) {
+        debug_assert!(self.late_motion.is_none());
+        self.cursor.as_mut().expect("late motion requires cursor owner").revision = proof.latest.revision;
+        self.late_motion = Some(proof);
+    }
+
+    pub(super) fn restore_late_motion(&mut self) -> Option<super::cursor_motion::LateCursorMotion> {
+        let proof = self.late_motion.take()?;
+        self.cursor.as_mut().expect("late motion requires cursor owner").revision = proof.original_revision;
+        Some(proof)
     }
 
     pub(crate) fn set_cursor_trace_reveal(&mut self, snapshot: Option<CursorRevealTraceSnapshot>) {

@@ -490,6 +490,7 @@ impl KmsCommitWorkerHandle {
         use super::cursor_motion::CursorMotionPublication;
         self.shared.cursor_motion.publish(cursor.map(|cursor| CursorMotionPublication {
             output_id: cursor.output_id.get(), output_generation: cursor.generation,
+            desired_epoch: cursor.desired_epoch(),
             revision: cursor.desired_revision(), state: *cursor.desired(),
         }));
     }
@@ -1229,6 +1230,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
     let mut overlay_test_cache = super::test_cache::OptionalOverlayTestCache::default();
     let overlay_test_cache_enabled = std::env::var_os("TYPHON_KMS_OVERLAY_TEST_CACHE")
         .is_none_or(|value| value == "1");
+    // Keep opt-in until actual session and cursor presentation qualification.
+    let late_motion_enabled = std::env::var_os("TYPHON_KMS_CURSOR_LATE_MOTION").is_some_and(|v| v == "1");
+    let mut late_motion_driver_rejected = false;
     let rt_worker = scheduling_qos::current_kms_rt_worker();
     'jobs: loop {
         let Some(work) = take_next_work(&shared) else {
@@ -1598,11 +1602,31 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         } else if cached_overlay_test {
                             shared.metrics.overlay_test_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        // Observe at the last safe boundary. The immutable
-                        // transaction, lease, validation and ACK remain authoritative.
                         record_cursor_motion_freshness(&shared, &job);
-                        executor.submit_with_prepared_overlays(&job, updates,
-                            deltas_enabled, confirmed, &confirmed_overlays, confirmed_geometry, confirmed_cursor)
+                        if late_motion_enabled && !late_motion_driver_rejected
+                            && !cached_overlay_test && updates.is_empty()
+                            && let Some(sample) = shared.cursor_motion.sample()
+                            && let Some(proof) = super::cursor_motion::LateCursorMotion::for_job(&job, sample)
+                        {
+                            job.cursor = KmsCursorUpdate::Set(proof.latest.state);
+                            job.owners.apply_late_motion(proof);
+                        }
+                        let result = executor.submit_with_prepared_overlays(&job, updates,
+                            deltas_enabled, confirmed, &confirmed_overlays, confirmed_geometry, confirmed_cursor);
+                        if result.is_err() && let Some(proof) = job.owners.restore_late_motion() {
+                            job.cursor = KmsCursorUpdate::Set(proof.original_state);
+                            // A failed ioctl did not present the override. Fall
+                            // back to the original frozen job for capability errors.
+                            if result.as_ref().err().is_some_and(|failure| matches!(
+                                failure.error.raw_os_error(), Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+                            )) {
+                                late_motion_driver_rejected = true;
+                                shared.metrics.cursor_motion_driver_fallbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                return executor.submit_with_prepared_overlays(&job, updates,
+                                    false, None, &[], None, None);
+                            }
+                        }
+                        result
                     }));
                     let submit_returned_at = monotonic_now_ns();
                     if deltas_enabled {
@@ -1627,6 +1651,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         overlay_test_cache.clear();
                     }
                     if matches!(&result, Ok(Ok(_))) {
+                        if job.owners.late_motion().is_some() {
+                            shared.metrics.cursor_motion_latched.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         executing.transfer_to_inflight(&job,
                             prepared_overlays.as_ref().expect("successful submit requires valid overlay writes"),
                             submit_returned_at);

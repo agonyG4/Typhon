@@ -1,5 +1,5 @@
 //! Latest reactor-authorized cursor state, independent of the commit queue.
-//! This is evidence, not ownership: a snapshot cannot mutate a frozen job.
+//! Late motion is allowed only with an explicit submitted-ownership proof.
 use crate::native_output::presentation::plane::CursorRevision;
 use oblivion_one::native::kms::AtomicCursorVisualState;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
@@ -8,11 +8,151 @@ use std::sync::atomic::{AtomicU64, Ordering, fence};
 pub(crate) struct CursorMotionPublication {
     pub(crate) output_id: u64,
     pub(crate) output_generation: u64,
+    pub(crate) desired_epoch: u64,
     pub(crate) revision: CursorRevision,
     pub(crate) state: AtomicCursorVisualState,
 }
 
-const WORDS: usize = 10;
+/// Physical position override; the original logical owner stays immutable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LateCursorMotion {
+    pub(crate) original_revision: CursorRevision,
+    pub(crate) original_state: AtomicCursorVisualState,
+    pub(crate) latest: CursorMotionPublication,
+}
+
+impl LateCursorMotion {
+    fn eligible(
+        job: &super::KmsCommitJob,
+        original_revision: CursorRevision,
+        original: &AtomicCursorVisualState,
+        latest: CursorMotionPublication,
+    ) -> bool {
+        use super::{KmsPrimaryCursorPresentation, KmsPrimaryUpdate, KmsTestOnlyPolicy};
+        use crate::native_output::CursorPlaneAssignment;
+        use crate::native_output::presentation::plane::PresentedCursorDelivery;
+        use crate::native_output::presentation::plane_policy::{
+            CursorGeometryClass, CursorGeometryInput, normalize_cursor_geometry,
+        };
+        use crate::native_output::runtime::AtomicCommitKind;
+        let AtomicCommitKind::PlaneDelta { cursor_epoch, .. } = job.kind else {
+            return false;
+        };
+        let Some(owner) = job.owners.cursor() else {
+            return false;
+        };
+        let Some(key) = owner.capability_key else {
+            return false;
+        };
+        if owner.sidecar_id.is_some()
+            || owner.trace_reveal.is_some()
+            || owner.transaction.id() != job.transaction_id
+            || owner.transaction.client_cursor_presentation_key().is_some()
+            || owner
+                .transaction
+                .obligations()
+                .presentation_feedback_batch_id()
+                .is_some()
+            || owner.transaction.surface_damage().is_some()
+            || job.owners.primary().is_some()
+            || job.owners.color().is_some()
+            || !matches!(job.primary, KmsPrimaryUpdate::Unchanged)
+            || !job.overlay.is_unchanged()
+            || job.presentation_mode().is_async()
+            || !matches!(
+                job.primary_cursor_presentation,
+                KmsPrimaryCursorPresentation::Preserve
+            )
+            || job.cursor_delivery != PresentedCursorDelivery::Hardware
+            || job.test_policy.effective() != KmsTestOnlyPolicy::Skip
+            || latest.classify(
+                job.output_id.get(),
+                job.output_epoch.get(),
+                original_revision,
+                original,
+            ) != MotionFreshness::NewerPosition
+            || latest.desired_epoch.checked_sub(cursor_epoch)
+                != latest
+                    .revision
+                    .motion
+                    .get()
+                    .checked_sub(original_revision.motion.get())
+            || latest.desired_epoch <= cursor_epoch
+            || !matches!(owner.transaction.planes().cursor(), CursorPlaneAssignment::Atomic {
+                desired_epoch, state: Some(planned),
+            } if *desired_epoch == cursor_epoch && planned == original)
+            || key.output_id != job.output_id
+            || key.output_generation != job.output_epoch.get()
+            || key.crtc_id != job.crtc_id
+            || key.geometry_class != CursorGeometryClass::FullyVisible
+            || key.cursor_width != original.width
+            || key.cursor_height != original.height
+            || original.framebuffer_id.is_none()
+            || job
+                .cursor_pin
+                .as_ref()
+                .is_none_or(|pin| Some(pin.framebuffer_id().get()) != original.framebuffer_id)
+        {
+            return false;
+        }
+        [*original, latest.state].into_iter().all(|state| {
+            normalize_cursor_geometry(CursorGeometryInput {
+                pointer_x: state.x,
+                pointer_y: state.y,
+                hotspot_x: state.hotspot_x,
+                hotspot_y: state.hotspot_y,
+                cursor_width: state.width,
+                cursor_height: state.height,
+                output_width: key.mode_width,
+                output_height: key.mode_height,
+            })
+            .is_some_and(|geometry| {
+                geometry.class == CursorGeometryClass::FullyVisible
+                    && geometry.source.x == key.source_x
+                    && geometry.source.y == key.source_y
+                    && geometry.source.width == key.source_width
+                    && geometry.source.height == key.source_height
+                    && geometry.destination.width == key.destination_width
+                    && geometry.destination.height == key.destination_height
+            })
+        })
+    }
+
+    pub(super) fn for_job(
+        job: &super::KmsCommitJob,
+        latest: CursorMotionPublication,
+    ) -> Option<Self> {
+        let super::KmsCursorUpdate::Set(original_state) = job.cursor else {
+            return None;
+        };
+        let original_revision = job.owners.cursor()?.revision;
+        if job.owners.late_motion().is_some()
+            || !Self::eligible(job, original_revision, &original_state, latest)
+        {
+            return None;
+        }
+        Some(Self {
+            original_revision,
+            original_state,
+            latest,
+        })
+    }
+
+    pub(super) fn matches_job(self, job: &super::KmsCommitJob) -> bool {
+        job.owners
+            .cursor()
+            .is_some_and(|owner| owner.revision == self.latest.revision)
+            && matches!(job.cursor, super::KmsCursorUpdate::Set(state) if state == self.latest.state)
+            && Self::eligible(
+                job,
+                self.original_revision,
+                &self.original_state,
+                self.latest,
+            )
+    }
+}
+
+const WORDS: usize = 11;
 
 #[derive(Debug, Default)]
 pub(super) struct CursorMotionMailbox {
@@ -44,6 +184,7 @@ impl CursorMotionPublication {
             pack(s.width, s.height),
             pack(s.framebuffer_id.unwrap_or(0), u32::from(s.visible)),
             s.image_generation,
+            self.desired_epoch,
         ]
     }
 
@@ -62,6 +203,7 @@ impl CursorMotionPublication {
         Some(Self {
             output_id: w[0],
             output_generation: w[1],
+            desired_epoch: w[10],
             revision: CursorRevision {
                 image: CursorImageEpoch::new(NonZeroU64::new(w[2])?),
                 motion: CursorMotionEpoch::new(NonZeroU64::new(w[3])?),
@@ -186,6 +328,7 @@ mod tests {
         CursorMotionPublication {
             output_id: 1,
             output_generation: 7,
+            desired_epoch: rev.motion.get(),
             revision: rev,
             state: AtomicCursorVisualState {
                 visible: true,
@@ -197,6 +340,148 @@ mod tests {
                 ..AtomicCursorVisualState::hidden(64, 64)
             },
         }
+    }
+
+    fn qualified_job() -> (super::super::KmsCommitJob, CursorMotionPublication) {
+        use super::super::{
+            KmsBundleOwners, KmsCommitTestPolicy, KmsCursorUpdate, KmsPrimaryUpdate,
+            KmsTestOnlyPolicy,
+        };
+        use crate::native_output::presentation::plane::PresentedCursorDelivery;
+        use crate::native_output::presentation::plane_policy::{
+            CursorCapabilityKey, CursorGeometryClass,
+        };
+        use crate::native_output::runtime::AtomicCommitKind;
+        use crate::native_output::{CursorFramebufferPin, OutputReleasePlan, OutputTransaction};
+        use oblivion_one::native::scheduler::NativeOutputPacingMode;
+        use std::sync::Arc;
+        let mut job = super::super::tests::test_job(80);
+        let revision = CursorRevision::initial();
+        let original = AtomicCursorVisualState {
+            visible: true,
+            x: 100,
+            y: 100,
+            framebuffer_id: Some(42),
+            image_generation: 1,
+            ..AtomicCursorVisualState::hidden(32, 32)
+        };
+        job.kind = AtomicCommitKind::PlaneDelta {
+            transaction_id: job.transaction_id,
+            cursor_epoch: 80,
+            framebuffer_id: Some(42),
+        };
+        let transaction = Arc::new(
+            OutputTransaction::cursor_plane_delta(
+                job.output_id,
+                job.transaction_id,
+                job.output_epoch.get(),
+                job.queued_at,
+                job.fixed_target().unwrap(),
+                NativeOutputPacingMode::ReactiveDouble,
+                80,
+                Some(original),
+                OutputReleasePlan::Pageflip,
+            )
+            .unwrap(),
+        );
+        let key = CursorCapabilityKey {
+            output_id: job.output_id,
+            output_generation: job.output_epoch.get(),
+            crtc_id: job.crtc_id,
+            plane_id: 4,
+            mode_width: 1920,
+            mode_height: 1080,
+            output_transform: 0,
+            output_scale_milli: 1000,
+            format: u32::from_le_bytes(*b"AR24"),
+            modifier: 0,
+            cursor_width: 32,
+            cursor_height: 32,
+            hotspot_property_available: false,
+            geometry_class: CursorGeometryClass::FullyVisible,
+            source_x: 0,
+            source_y: 0,
+            source_width: 32 << 16,
+            source_height: 32 << 16,
+            destination_x: 0,
+            destination_y: 0,
+            destination_width: 32,
+            destination_height: 32,
+        };
+        job.owners =
+            KmsBundleOwners::for_transaction(job.kind, transaction, Some(revision), Some(key))
+                .unwrap();
+        job.primary = KmsPrimaryUpdate::Unchanged;
+        job.cursor = KmsCursorUpdate::Set(original);
+        job.cursor_pin = Some(CursorFramebufferPin::for_test(42, Arc::new(())));
+        job.cursor_delivery = PresentedCursorDelivery::Hardware;
+        job.test_policy = KmsCommitTestPolicy::from_cursor(KmsTestOnlyPolicy::Skip);
+        let latest = CursorMotionPublication {
+            output_id: job.output_id.get(),
+            output_generation: job.output_epoch.get(),
+            desired_epoch: 81,
+            revision: revision.advance_motion(),
+            state: AtomicCursorVisualState {
+                x: 150,
+                y: 170,
+                ..original
+            },
+        };
+        (job, latest)
+    }
+
+    #[test]
+    fn late_cursor_motion_preserves_logical_owner_and_qualifies_physical_payload() {
+        use super::super::KmsCursorUpdate;
+        let (mut job, latest) = qualified_job();
+        let owner = job.owners.cursor().unwrap().transaction.clone();
+        let identity = job.identity();
+        assert!(job.validate_against(&owner).is_ok());
+        let proof = LateCursorMotion::for_job(&job, latest).unwrap();
+        job.cursor = KmsCursorUpdate::Set(proof.latest.state);
+        job.owners.apply_late_motion(proof);
+        assert!(job.validate_against(&owner).is_err());
+        assert!(job.validate_submitted_against(&owner).is_ok());
+        assert_eq!(job.identity(), identity);
+        assert_eq!(job.owners.cursor().unwrap().transaction, owner);
+        assert_eq!(job.owners.cursor().unwrap().revision, latest.revision);
+        assert_eq!(job.cursor, KmsCursorUpdate::Set(latest.state));
+
+        // A rejected ioctl restores exact original ownership.
+        let restored = job.owners.restore_late_motion().unwrap();
+        job.cursor = KmsCursorUpdate::Set(restored.original_state);
+        assert!(job.validate_against(&owner).is_ok());
+        assert_eq!(
+            job.owners.cursor().unwrap().revision,
+            restored.original_revision
+        );
+        assert_eq!(job.identity(), identity);
+    }
+
+    #[test]
+    fn late_cursor_motion_rejects_incompatible_changes() {
+        use super::super::KmsTestOnlyPolicy;
+        let (mut job, latest) = qualified_job();
+        let mut invalid = latest;
+        invalid.state.x = 1910;
+        assert!(LateCursorMotion::for_job(&job, invalid).is_none());
+        invalid = latest;
+        invalid.state.visible = false;
+        assert!(LateCursorMotion::for_job(&job, invalid).is_none());
+        invalid = latest;
+        invalid.state.framebuffer_id = Some(43);
+        assert!(LateCursorMotion::for_job(&job, invalid).is_none());
+        invalid = latest;
+        invalid.revision = invalid.revision.advance_image();
+        assert!(LateCursorMotion::for_job(&job, invalid).is_none());
+        invalid = latest;
+        invalid.desired_epoch += 1;
+        assert!(LateCursorMotion::for_job(&job, invalid).is_none());
+        invalid = latest;
+        invalid.output_generation += 1;
+        assert!(LateCursorMotion::for_job(&job, invalid).is_none());
+        job.test_policy.cursor = KmsTestOnlyPolicy::Required;
+        assert!(LateCursorMotion::for_job(&job, latest).is_none());
     }
 
     #[test]

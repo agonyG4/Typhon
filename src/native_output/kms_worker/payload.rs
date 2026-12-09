@@ -1102,7 +1102,13 @@ impl KmsCommitJob {
             ) => state == planned,
             _ => false,
         };
-        if !cursor_matches {
+        // A submitted position-only override is physical evidence, not a
+        // replacement of the reactor's immutable logical transaction.
+        if let Some(proof) = self.owners.late_motion() {
+            if !submitted || cursor_transaction != transaction || !proof.matches_job(self) {
+                return Err(KmsCommitPayloadError::CursorAssignmentMismatch);
+            }
+        } else if !cursor_matches {
             return Err(KmsCommitPayloadError::CursorAssignmentMismatch);
         }
         match (&self.kind, &self.cursor, self.cursor_delivery) {

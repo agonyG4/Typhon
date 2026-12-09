@@ -1768,7 +1768,18 @@ impl NativeRuntime {
                                 })?;
                             let submitted_state = match cursor {
                                 KmsCursorUpdate::Set(state) => {
-                                    if state != queued.visual_state {
+                                    let matches_queued = if let Some(proof) = ownership.job.owners.late_motion() {
+                                        proof.original_state == queued.visual_state
+                                            && proof.original_revision == queued.revision
+                                            && proof.latest.state == state
+                                            && ownership.job.owners.cursor().is_some_and(|owner| {
+                                                owner.revision == proof.latest.revision
+                                                    && owner.capability_key == queued.capability_key
+                                            })
+                                    } else {
+                                        state == queued.visual_state
+                                    };
+                                    if !matches_queued {
                                         if let Some(worker) = self.head.kms_commit_worker.as_ref() {
                                             worker.record_cursor_worker_epoch_mismatch();
                                         }
@@ -1787,7 +1798,9 @@ impl NativeRuntime {
                                     .into());
                                 }
                             };
-                            (submitted_state, queued.revision, queued.capability_key)
+                            let revision = ownership.job.owners.late_motion()
+                                .map_or(queued.revision, |proof| proof.latest.revision);
+                            (submitted_state, revision, queued.capability_key)
                         } else {
                             let submitted_state = match cursor {
                                 KmsCursorUpdate::Set(state) => state.clone(),
@@ -1828,6 +1841,10 @@ impl NativeRuntime {
                                     .and_then(|owner| owner.capability_key),
                             )
                         };
+                    // Logical token/transaction identity stays unchanged; the
+                    // actual cursor revision and epoch settle only after submit.
+                    let cursor_epoch = ownership.job.owners.late_motion()
+                        .map_or(cursor_epoch, |proof| proof.latest.desired_epoch);
                     if let Some(native_cursor) = self.head.atomic_cursor.as_mut() {
                         if matches!(kind, AtomicCommitKind::PlaneDelta { .. })
                             && sidecar_owner.is_none()
