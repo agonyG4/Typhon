@@ -208,3 +208,38 @@ Validation: native direct 339 passed, four ignored; overlay 59 passed;
 KMS ioctl library 4 passed. Initial test used a library-private test
 constructor; corrected to use BufferIdAllocator. No physical measurement or
 deployment. P10/P11/P12/P15/P16/P17/P18 and joint allocation remain open.
+
+## P10 — worker-owned direct primary qualification
+
+The default direct-primary admission path no longer issues synchronous
+TEST_ONLY ioctls. It imports the candidate, checks exact positive evidence
+and bounded negative cooldown, and transfers the frozen transaction and
+lease with an explicit Required/Skip test policy. The worker already owns
+TEST_ONLY, real submission, failure rollback and pageflip sequencing.
+Primary-only positive evidence is not used to bypass tests on overlay
+retirement. A candidate matching current visual content is not a no-op
+when it still requires a test, and duplicate pending jobs restore their
+obligations rather than claiming an unproven no-op.
+
+Success evidence is published only after actual worker testing and real
+submission, matching the output, epoch, CRTC, mode, content type and cursor
+assignment, without a fused cursor sidecar or overlay change. Reactor-side
+publication also checks current output and overlay ownership. Exact worker
+TEST_ONLY EINVAL returns feed the P13 cooldown; no cache entry is inferred
+from transient errors or a different bundle. Cooldown suppression is
+distinct from an actual ioctl failure in diagnostics.
+
+The previous synchronous sequence could try several presentation modes
+within one admission. The worker path instead keeps the descriptor immutable:
+a rejected test recovers through composition, and subsequent admission can
+select a weaker mode if the exact cooldown still applies. Different
+allocations or confirmed states need independent evidence. Optional
+diagnostic overlay probes remain explicitly opt-in; PRIME import and
+AddFB2 still execute in the reactor. No unsignaled-acquire submission yet.
+
+Validation: native direct 342 passed (4 ignored), KMS worker 241 passed,
+VRR 95 passed. Final direct-filter rerun 342 passed. Initial borrow-checker
+error was corrected by computing overlay state before disjoint field
+borrows. Tests include unproven same-content admission, weaker-mode
+selection and exact worker evidence rejection for mismatched bundles.
+No new hardware qualification, deployment or latency benchmark.

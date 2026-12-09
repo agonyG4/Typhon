@@ -123,6 +123,7 @@ pub(crate) fn direct_blocker(reason: &str) -> (&'static str, u64) {
         "pending_or_unpublished_work" => ("pending_or_unpublished_work", 1 << 46),
         "primary_in_fence_payload_missing" => ("primary_in_fence_payload_missing", 1 << 49),
         "direct_qualified_reservation_unavailable" => ("direct_qualified_reservation_unavailable", 1 << 50),
+        "direct_validation_cooldown" => ("direct_validation_cooldown", 1 << 51),
         _ => ("candidate_rejected", 1 << 9),
     }
 }
@@ -386,6 +387,10 @@ mod tests {
         assert_eq!(
             direct_blocker("direct_qualified_reservation_unavailable"),
             ("direct_qualified_reservation_unavailable", 1 << 50)
+        );
+        assert_eq!(
+            direct_blocker("direct_validation_cooldown"),
+            ("direct_validation_cooldown", 1 << 51)
         );
         assert_eq!(
             direct_blocker("worker_unavailable"),

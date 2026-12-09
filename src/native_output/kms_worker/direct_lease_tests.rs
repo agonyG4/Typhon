@@ -265,6 +265,29 @@ fn test_direct_job(
 }
 
 #[test]
+fn tested_direct_evidence_is_only_reusable_for_the_exact_tested_bundle() {
+    let key = test_direct_key(5);
+    let lease = DirectPrimaryLease::test_fixture(key, 42);
+    let validation = lease.validation_key();
+    let mut job = test_direct_job(65, key, 42, Some(lease));
+    assert_eq!(job.tested_direct_validation_key(), None);
+    job.test_policy = KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Required);
+    assert_eq!(job.tested_direct_validation_key(), None);
+    job.test_only_duration_ns = Some(123);
+    assert_eq!(job.tested_direct_validation_key(), Some(validation));
+    job.crtc_id += 1;
+    assert_eq!(job.tested_direct_validation_key(), None);
+    job.crtc_id -= 1;
+    job.overlay = super::KmsOverlayUpdate::Detach { plane_id: 8 };
+    assert_eq!(job.tested_direct_validation_key(), None);
+    job.overlay = Default::default();
+    job.cursor = KmsCursorUpdate::Disable;
+    assert_eq!(job.tested_direct_validation_key(), None);
+    job.cursor = KmsCursorUpdate::Unchanged;
+    assert_eq!(job.tested_direct_validation_key(), Some(validation));
+}
+
+#[test]
 fn invalid_direct_enqueue_releases_candidate_reservation_and_capacity() {
     let executor = Arc::new(DirectLeaseRecordingExecutor {
         outcomes: Mutex::new(VecDeque::new()),

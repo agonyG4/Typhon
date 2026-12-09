@@ -1541,21 +1541,7 @@ impl NativeRuntime {
                     .filter(|owner| owner.sidecar_id.is_some())
                     .cloned();
                 let out_fence = ownership.out_fence.take();
-                let direct_validation_key =
-                    if matches!(kind, AtomicCommitKind::DirectPrimary { .. })
-                        && matches!(
-                            ownership.job.test_policy.effective(),
-                            KmsTestOnlyPolicy::Required
-                        )
-                    {
-                        ownership
-                            .job
-                            .direct_primary_lease
-                            .as_ref()
-                            .map(|lease| lease.validation_key())
-                    } else {
-                        None
-                    };
+                let direct_validation_key = ownership.job.tested_direct_validation_key();
                 let direct_primary_lease = ownership.job.direct_primary_lease.take();
                 if matches!(kind, AtomicCommitKind::DirectPrimary { .. }) {
                     if ownership.job.test_policy.effective() == KmsTestOnlyPolicy::Required

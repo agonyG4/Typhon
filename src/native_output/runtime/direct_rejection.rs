@@ -78,6 +78,21 @@ impl NativeRuntime {
                 .scanout
                 .invalidate_direct_validation(validation_key);
         }
+        if rejection_kind == WorkerRejectionKind::TestOnly
+            && crate::native_output::scanout::cacheable_direct_test_error(&error)
+            && let Some(validation) = job.tested_direct_validation_key()
+            && let Some(lease) = job.direct_primary_lease.as_ref()
+        {
+            let confirmed = self.head.confirmed_kms_presentation.presentation_state_key();
+            self.head.scanout.record_direct_validation_rejection(
+                crate::native_output::scanout::DirectRejectionKey {
+                    validation,
+                    buffer_id: lease.buffer_id(),
+                    framebuffer_id: lease.framebuffer_id(),
+                    confirmed,
+                },
+            );
+        }
         let direct_job = job;
         let callback_owner_leaks = direct_terminal_callback_owner_leaks(
             &mut self.server,

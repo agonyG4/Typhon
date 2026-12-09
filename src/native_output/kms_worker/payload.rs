@@ -66,6 +66,39 @@ pub(crate) struct KmsCommitJob {
 }
 
 impl KmsCommitJob {
+    /// Only learn evidence from the actual tested bundle. A fused cursor,
+    /// overlay detach, or changed presentation contract is not the same
+    /// primary-only validation key that the reactor originally selected.
+    pub(crate) fn tested_direct_validation_key(
+        &self,
+    ) -> Option<crate::native_output::scanout::DirectPlaneValidationKey> {
+        use crate::native_output::scanout::CursorAtomicValidationKey;
+        if self.test_policy.effective() != KmsTestOnlyPolicy::Required
+            || self.test_only_duration_ns.is_none()
+            || !self.overlay.is_unchanged()
+            || self.owners.cursor().is_some_and(|owner| owner.sidecar_id.is_some())
+        {
+            return None;
+        }
+        let lease = self.direct_primary_lease.as_ref()?;
+        let key = lease.validation_key();
+        if key.output_id != self.output_id
+            || key.output_generation != self.output_epoch.get()
+            || key.crtc_id != self.crtc_id
+            || key.presentation_mode != self.presentation_mode()
+            || key.content_type != self.content_type()
+        {
+            return None;
+        }
+        match (&self.cursor, key.cursor_atomic_key) {
+            (KmsCursorUpdate::Unchanged, None) => Some(key),
+            (KmsCursorUpdate::Set(state), Some(cursor_key))
+                if CursorAtomicValidationKey::from_state(state, cursor_key.cursor_plane_id)
+                    == cursor_key => Some(key),
+            _ => None,
+        }
+    }
+
     pub(crate) fn variable_preferred_present_ns(&self) -> Option<u64> {
         let FramePresentationReservation::Variable(reservation) = self.reservation else {
             return None;

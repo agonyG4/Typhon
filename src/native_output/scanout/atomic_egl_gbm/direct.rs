@@ -92,39 +92,61 @@ impl DirectCandidatePresentationFlow {
         self.initial_state_disposition
     }
 
+    #[cfg(test)]
     fn qualify<F, E>(
         &self,
         import_framebuffer: impl FnOnce() -> Result<F, E>,
         mut qualifies: impl FnMut(&F, OutputPresentationMode) -> bool,
     ) -> Result<DirectPresentationQualification<F>, E> {
+        self.qualify_with_policy(import_framebuffer, |framebuffer, mode| {
+            qualifies(framebuffer, mode).then_some(KmsTestOnlyPolicy::Skip)
+        }).map(|(qualification, _)| qualification)
+    }
+
+    /// A cache miss is a request to test the frozen job, not evidence that
+    /// its presentation state is already accepted by KMS.
+    fn qualify_with_policy<F, E>(
+        &self,
+        import_framebuffer: impl FnOnce() -> Result<F, E>,
+        mut policy_for_mode: impl FnMut(&F, OutputPresentationMode) -> Option<KmsTestOnlyPolicy>,
+    ) -> Result<(DirectPresentationQualification<F>, KmsTestOnlyPolicy), E> {
         if self.initial_state_disposition
             == Some(DirectPresentationStateDisposition::DeferUntilPageflip)
         {
-            return Ok(DirectPresentationQualification::DeferUntilPageflip);
+            return Ok((DirectPresentationQualification::DeferUntilPageflip, KmsTestOnlyPolicy::Skip));
         }
 
         let framebuffer = import_framebuffer()?;
+        let mut selected_policy = KmsTestOnlyPolicy::Skip;
         let Some((state, state_disposition)) = first_qualified_direct_presentation_state(
             self.requested_state.mode,
             self.requested_state.content_type,
             self.requested_state.output_generation,
             self.confirmed_state,
-            |mode| qualifies(&framebuffer, mode),
+            |mode| {
+                let Some(policy) = policy_for_mode(&framebuffer, mode) else {
+                    return false;
+                };
+                selected_policy = policy;
+                true
+            },
         ) else {
-            return Ok(DirectPresentationQualification::PresentationRejected);
+            return Ok((DirectPresentationQualification::PresentationRejected, KmsTestOnlyPolicy::Skip));
         };
 
-        if self.same_visual_assignment
+        let qualification = if self.same_visual_assignment
             && state_disposition == DirectPresentationStateDisposition::AlreadyRepresented
+            && selected_policy == KmsTestOnlyPolicy::Skip
         {
-            Ok(DirectPresentationQualification::AlreadyRepresented { state })
+            DirectPresentationQualification::AlreadyRepresented { state }
         } else {
-            Ok(DirectPresentationQualification::TransactionRequired {
+            DirectPresentationQualification::TransactionRequired {
                 framebuffer,
                 state,
                 state_disposition,
-            })
-        }
+            }
+        };
+        Ok((qualification, selected_policy))
     }
 }
 
@@ -1563,23 +1585,20 @@ impl AtomicEglGbmScanout {
             self.direct.identity_viewport_metadata_logged = true;
         }
         let requested_presentation_mode = presentation_mode;
-        let mut test_token = None;
         let mut qualified_validation_key = None;
+        // An overlay retirement changes the complete atomic assignment.
+        // Even a positive primary-only cache entry cannot qualify that job.
+        let primary_only = self.direct.overlay_ownership.is_empty()
+            && !self.direct.overlay_planes_may_need_retirement();
         let import_attempts = &mut self.direct.counters.import_attempts;
         let import_failures = &mut self.direct.counters.import_failures;
         let import_cache_hits = &mut self.direct.counters.import_cache_hits;
         let framebuffer_cache = &mut self.direct.framebuffer_cache;
         let validation_cache_hits = &mut self.direct.counters.validation_cache_hits;
         let validation_cache_misses = &mut self.direct.counters.validation_cache_misses;
-        // The synchronous primary probe inherits existing overlay state.
-        // Avoid negative evidence entirely while any overlay lease is live.
-        let rejection_cooldown_allowed = self.direct.overlay_ownership.is_empty();
         let validation_cache = &mut self.direct.validation_cache;
         let rejection_cooldown_hits = &mut self.direct.counters.validation_rejection_cooldown_hits;
-        let test_only_attempts = &mut self.direct.counters.test_only_attempts;
-        let test_only_rejections = &mut self.direct.counters.test_only_rejections;
-        let test_only_timing = &mut self.direct.counters.test_only_timing;
-        let qualification = presentation_flow.qualify(
+        let qualification = presentation_flow.qualify_with_policy(
             || {
                 *import_attempts = import_attempts.saturating_add(1);
                 match framebuffer_cache.get_or_import(&candidate.buffer_identity, &candidate.buffer)
@@ -1603,82 +1622,39 @@ impl AtomicEglGbmScanout {
             },
             |framebuffer, mode| {
                 let key = validation_key.with_presentation_state(mode, content_type);
-                let qualified = if validation_cache.lookup(key) {
+                let policy = if primary_only && validation_cache.lookup(key) {
                     *validation_cache_hits = validation_cache_hits.saturating_add(1);
-                    true
+                    KmsTestOnlyPolicy::Skip
                 } else {
                     *validation_cache_misses = validation_cache_misses.saturating_add(1);
-                    let rejection_key = crate::native_output::scanout::direct_validation::DirectRejectionKey {
-                        validation: key,
-                        buffer_id: candidate.buffer_identity.id(),
-                        framebuffer_id: framebuffer.framebuffer.get(),
-                        confirmed: confirmed_presentation_state,
-                    };
-                    if rejection_cooldown_allowed && validation_cache.has_rejection_cooldowns()
-                        && validation_cache.rejection_in_cooldown(rejection_key, std::time::Instant::now())
-                    {
-                        *rejection_cooldown_hits = rejection_cooldown_hits.saturating_add(1);
-                        return false;
-                    }
-                    let token = *test_token.get_or_insert_with(|| {
-                        PageFlipToken::new(allocate_native_page_flip_token())
-                            .expect("allocated native TEST_ONLY pageflip token is nonzero")
-                    });
-                    let started = std::time::Instant::now();
-                    let result = if let Some(cursor) = cursor {
-                        kms.test_flip_with_presentation(
-                            framebuffer.framebuffer,
-                            token,
-                            Some(cursor),
-                            mode,
-                            content_type,
-                        )
-                    } else {
-                        kms.test_flip_without_cursor_with_presentation(
-                            framebuffer.framebuffer,
-                            token,
-                            mode,
-                            content_type,
-                        )
-                    };
-                    let elapsed_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-                    *test_only_attempts = test_only_attempts.saturating_add(1);
-                    test_only_timing.record(elapsed_ns);
-                    if result.is_err() {
-                        *test_only_rejections = test_only_rejections.saturating_add(1);
-                    }
-                    if result.is_ok() {
-                        validation_cache.record_success(key);
-                    } else {
-                        if rejection_cooldown_allowed && result.as_ref().err().is_some_and(
-                            crate::native_output::scanout::direct_validation::cacheable_direct_test_error)
-                        {
-                            validation_cache.record_rejection_cooldown(rejection_key, std::time::Instant::now());
+                    if primary_only && validation_cache.has_rejection_cooldowns() {
+                        let rejection_key = crate::native_output::scanout::direct_validation::DirectRejectionKey {
+                            validation: key,
+                            buffer_id: candidate.buffer_identity.id(),
+                            framebuffer_id: framebuffer.framebuffer.get(),
+                            confirmed: confirmed_presentation_state,
+                        };
+                        if validation_cache.rejection_in_cooldown(rejection_key, std::time::Instant::now()) {
+                            *rejection_cooldown_hits = rejection_cooldown_hits.saturating_add(1);
+                            return None;
                         }
-                        direct_scanout_debug(format_args!(
-                            "exact presentation TEST_ONLY rejected mode={}",
-                            mode.as_str()
-                        ));
                     }
-                    result.is_ok()
+                    KmsTestOnlyPolicy::Required
                 };
-                if qualified {
-                    qualified_validation_key = Some(key);
-                }
-                qualified
+                qualified_validation_key = Some(key);
+                Some(policy)
             },
         );
-        let (framebuffer, qualified_state, qualified_state_disposition) = match qualification {
-            Ok(DirectPresentationQualification::DeferUntilPageflip) => {
+        let (framebuffer, qualified_state, qualified_state_disposition, test_only) = match qualification {
+            Ok((DirectPresentationQualification::DeferUntilPageflip, _)) => {
                 return Ok(DirectScanoutAttempt::TimingDeferred);
             }
-            Ok(DirectPresentationQualification::PresentationRejected) => {
-                self.note_direct_rejection(true, cursor.is_some());
-                return Ok(DirectScanoutAttempt::Fallback(
-                    "presentation_test_only_rejected",
-                ));
+            Ok((DirectPresentationQualification::PresentationRejected, _)) => {
+                // Every mode is cooling down; no kernel rejection occurred
+                // during this admission. Keep it separate in diagnostics.
+                return Ok(DirectScanoutAttempt::Fallback("direct_validation_cooldown"));
             }
-            Ok(DirectPresentationQualification::AlreadyRepresented { state }) => {
+            Ok((DirectPresentationQualification::AlreadyRepresented { state }, _)) => {
                 presentation_mode = state.mode;
                 if presentation_mode != requested_presentation_mode {
                     direct_scanout_debug(format_args!(
@@ -1721,11 +1697,11 @@ impl AtomicEglGbmScanout {
                 }
                 return Ok(DirectScanoutAttempt::Unchanged);
             }
-            Ok(DirectPresentationQualification::TransactionRequired {
+            Ok((DirectPresentationQualification::TransactionRequired {
                 framebuffer,
                 state,
                 state_disposition,
-            }) => (framebuffer, state, state_disposition),
+            }, test_only)) => (framebuffer, state, state_disposition, test_only),
             Err(error) => {
                 eprintln!("direct scanout: dma-buf import rejected: {error}");
                 return Ok(DirectScanoutAttempt::Fallback("import_failed"));
@@ -1753,9 +1729,8 @@ impl AtomicEglGbmScanout {
                 presentation_mode.as_str()
             ));
         }
-        // Every chosen exact direct state was either tested here or has a
-        // matching successful mode-specific validation-cache entry.
-        let test_only = KmsTestOnlyPolicy::Skip;
+        // Cache misses carry Required into the worker's immutable job.
+        // Only a successful exact cache hit can bypass TEST_ONLY.
 
         let frame_id = self.swapchain()?.next_frame_id();
         let presentation_samples = server
@@ -1900,8 +1875,9 @@ impl AtomicEglGbmScanout {
             Err(crate::native_output::kms_worker::KmsWorkerAdmissionError::DuplicateCandidate) => {
                 self.note_direct_worker_admission_rejected(false);
                 self.note_direct_same_buffer_resubmission();
-                if qualified_state_disposition
-                    == DirectPresentationStateDisposition::TransitionRequired
+                if test_only == KmsTestOnlyPolicy::Required
+                    || qualified_state_disposition
+                        == DirectPresentationStateDisposition::TransitionRequired
                 {
                     let callback_owner_leaks = direct_terminal_callback_owner_leaks(
                         server,
@@ -2549,6 +2525,36 @@ mod tests {
             OutputPresentationMode::Vsync
         );
         assert_eq!(qualify(7, confirmed, false), OutputPresentationMode::Vsync);
+    }
+
+    #[test]
+    fn worker_required_validation_cannot_settle_unproven_same_content_as_noop() {
+        use super::KmsTestOnlyPolicy;
+        let flow = same_candidate_flow(candidate_key(), OutputPresentationMode::Vsync, OutputPresentationMode::Vsync);
+        let (qualification, policy) = flow.qualify_with_policy(
+            || Ok::<_, ()>(73u32), |_, _| Some(KmsTestOnlyPolicy::Required),
+        ).unwrap();
+        assert_eq!(policy, KmsTestOnlyPolicy::Required);
+        assert!(matches!(qualification, DirectPresentationQualification::TransactionRequired { framebuffer: 73, .. }));
+        let (qualification, policy) = flow.qualify_with_policy(
+            || Ok::<_, ()>(73u32), |_, _| Some(KmsTestOnlyPolicy::Skip),
+        ).unwrap();
+        assert_eq!(policy, KmsTestOnlyPolicy::Skip);
+        assert!(matches!(qualification, DirectPresentationQualification::AlreadyRepresented { .. }));
+    }
+
+    #[test]
+    fn worker_validation_selects_weaker_mode_after_exact_cooldown() {
+        use super::KmsTestOnlyPolicy;
+        let flow = same_candidate_flow(candidate_key(), OutputPresentationMode::AdaptiveSync, OutputPresentationMode::AdaptiveSync);
+        let (qualification, policy) = flow.qualify_with_policy(
+            || Ok::<_, ()>(73u32),
+            |_, mode| (mode == OutputPresentationMode::Vsync).then_some(KmsTestOnlyPolicy::Required),
+        ).unwrap();
+        assert_eq!(policy, KmsTestOnlyPolicy::Required);
+        assert!(matches!(qualification, DirectPresentationQualification::TransactionRequired {
+            state: OutputPresentationStateKey { mode: OutputPresentationMode::Vsync, .. }, ..
+        }));
     }
 
     #[test]

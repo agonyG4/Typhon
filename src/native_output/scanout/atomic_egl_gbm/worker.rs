@@ -40,7 +40,28 @@ impl AtomicEglGbmScanout {
     }
 
     pub(crate) fn record_direct_validation_success(&mut self, key: DirectPlaneValidationKey) {
-        self.direct.record_direct_validation_success(key);
+        if self.direct.overlay_ownership.is_empty()
+            && !self.direct.overlay_planes_may_need_retirement()
+            && key.output_id == self.direct.output_id
+            && key.output_generation == self.direct.output_epoch.get()
+        {
+            self.direct.record_direct_validation_success(key);
+        }
+    }
+
+    pub(crate) fn record_direct_validation_rejection(
+        &mut self,
+        key: crate::native_output::scanout::DirectRejectionKey,
+    ) {
+        if self.direct.overlay_ownership.is_empty()
+            && !self.direct.overlay_planes_may_need_retirement()
+            && key.validation.output_id == self.direct.output_id
+            && key.validation.output_generation == self.direct.output_epoch.get()
+            && key.confirmed.output_generation == self.direct.output_epoch.get()
+        {
+            self.direct.validation_cache.invalidate(key.validation);
+            self.direct.validation_cache.record_rejection_cooldown(key, std::time::Instant::now());
+        }
     }
 
     pub(crate) fn invalidate_direct_validation(&mut self, key: DirectPlaneValidationKey) {

@@ -111,6 +111,15 @@ impl NativeScanoutBackend {
         }
     }
 
+    pub(crate) fn record_direct_validation_rejection(
+        &mut self,
+        key: crate::native_output::scanout::DirectRejectionKey,
+    ) {
+        if let Self::AtomicEglGbm(scanout) = self {
+            scanout.record_direct_validation_rejection(key);
+        }
+    }
+
     pub(crate) fn invalidate_direct_validation(&mut self, key: DirectPlaneValidationKey) {
         if let Self::AtomicEglGbm(scanout) = self {
             scanout.invalidate_direct_validation(key);
