@@ -1164,6 +1164,7 @@ impl WorkerShared {
     }
 
     pub(crate) fn request_quiesce(&self) {
+        self.cursor_motion.revoke();
         let started = Instant::now();
         let _submit_gate = self
             .submit_gate
@@ -1191,6 +1192,7 @@ impl WorkerShared {
     pub(crate) fn begin_shutdown_quiesce(
         &self,
     ) -> Result<KmsWorkerShutdownSnapshot, KmsWorkerAdmissionError> {
+        self.cursor_motion.revoke();
         let started = Instant::now();
         // Serializing admission-stop with the submit boundary means that once
         // this method acquires the gate, every successful ioctl that returned

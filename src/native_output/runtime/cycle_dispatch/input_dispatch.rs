@@ -95,6 +95,11 @@ impl NativeRuntime {
         let mut input_event_timestamp_usec = None;
         let timing_enabled = pointer_timing.enabled();
         let cursor_trace_enabled = cursor_responsiveness.enabled();
+        // Settlement, native input and protocol dispatch can all change the
+        // meaning of the previously published position. Revoke before them.
+        if let Some(worker) = kms_commit_worker.as_ref() {
+            worker.revoke_cursor_motion();
+        }
         let pending_constraint_requests_before_settlement =
             server.pointer_constraint_backend_request_count();
         native_pointer_debug_log_lazy(|| {
@@ -149,9 +154,6 @@ impl NativeRuntime {
         }
         let cursor_sync_start_at_ns = timing_enabled.then(monotonic_now_ns).transpose()?;
         synchronize_cursor_state_for_server(server, atomic_cursor, legacy_cursor, input_state)?;
-        if let Some(worker) = kms_commit_worker.as_ref() {
-            worker.publish_cursor_motion(atomic_cursor.as_ref().filter(|_| *cursor_render_mode == NativeCursorRenderMode::Hardware));
-        }
         if let Some(start_ns) = cursor_sync_start_at_ns {
             pointer_timing.record_cursor_sync(start_ns, monotonic_now_ns()?);
         }
@@ -677,7 +679,10 @@ impl NativeRuntime {
                 return Err(error.into());
             }
             if let Some(worker) = kms_commit_worker.as_ref() {
-                worker.publish_cursor_motion(atomic_cursor.as_ref().filter(|_| *cursor_render_mode == NativeCursorRenderMode::Hardware));
+                worker.publish_cursor_motion(atomic_cursor.as_ref().filter(|_|
+                    *cursor_render_mode == NativeCursorRenderMode::Hardware
+                    && !input_epoch.backlog_pending()
+                    && server.pointer_constraint_backend_request_count() == 0));
             }
             if let Some(start_ns) = cursor_sync_start_at_ns {
                 pointer_timing.record_cursor_sync(start_ns, monotonic_now_ns()?);
@@ -743,6 +748,9 @@ impl NativeRuntime {
             && !input_backlog_continuation
             && (dispatch_wayland || deferred_wayland_progression);
         if should_dispatch_after_input {
+            if let Some(worker) = kms_commit_worker.as_ref() {
+                worker.revoke_cursor_motion();
+            }
             let wayland_read_start = timing_enabled.then(capture_timing_point).transpose()?;
             let tick_start = Instant::now();
             let pending_before_read = server.pointer_constraint_backend_request_count();
@@ -814,6 +822,11 @@ impl NativeRuntime {
         let final_settlement_start = final_settlement_timing_enabled
             .then(capture_timing_point)
             .transpose()?;
+        if server.pointer_constraint_backend_request_count() > 0
+            && let Some(worker) = kms_commit_worker.as_ref()
+        {
+            worker.revoke_cursor_motion();
+        }
         let final_settlement = settle_native_pointer_constraint_backend_requests(
             input_epoch,
             server,
@@ -872,7 +885,10 @@ impl NativeRuntime {
             return Err(error.into());
         }
         if let Some(worker) = kms_commit_worker.as_ref() {
-            worker.publish_cursor_motion(atomic_cursor.as_ref().filter(|_| *cursor_render_mode == NativeCursorRenderMode::Hardware));
+            worker.publish_cursor_motion(atomic_cursor.as_ref().filter(|_|
+                *cursor_render_mode == NativeCursorRenderMode::Hardware
+                && !input_epoch.backlog_pending()
+                && server.pointer_constraint_backend_request_count() == 0));
         }
         if let Some(start_ns) = cursor_sync_start_at_ns {
             pointer_timing.record_cursor_sync(start_ns, monotonic_now_ns()?);

@@ -487,10 +487,15 @@ impl KmsCommitWorkerHandle {
         self.shared.pause_frozen_for_test()
     }
 
+    /// Invalidate speculative motion admission before mutating pointer semantics.
+    pub(crate) fn revoke_cursor_motion(&self) {
+        self.shared.cursor_motion.revoke();
+    }
+
     /// Publish resolved motion only after the reactor applies pointer policy.
     pub(crate) fn publish_cursor_motion(&self, cursor: Option<&crate::native_output::NativeAtomicCursor>) {
         use super::cursor_motion::CursorMotionPublication;
-        self.shared.cursor_motion.publish(cursor.map(|cursor| CursorMotionPublication {
+        self.shared.cursor_motion.publish(cursor.filter(|cursor| cursor.desired().visible).map(|cursor| CursorMotionPublication {
             output_id: cursor.output_id.get(), output_generation: cursor.generation,
             desired_epoch: cursor.desired_epoch(),
             revision: cursor.desired_revision(), state: *cursor.desired(),
@@ -939,7 +944,10 @@ impl ExecutingDirectCandidateGuard {
         if let Some(program) = job.owners.color() {
             state.color.submit(bundle, program.clone());
         } else if modern_color {
-            state.color.submit_identity(bundle);
+            if matches!(job.primary, KmsPrimaryUpdate::Framebuffer { .. }) {
+                state.color.submit_identity(bundle);
+            }
+            // Independent cursor ACK does not replace the primary program.
         } else if state.color.owns_color() {
             state.color.invalidate();
         }
@@ -1611,8 +1619,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         record_cursor_motion_freshness(&shared, &job);
                         if late_motion_enabled && !late_motion_driver_rejected
                             && !cached_overlay_test && updates.is_empty()
-                            && let Some(sample) = shared.cursor_motion.sample()
+                            && let Some((sample, permit)) = shared.cursor_motion.authorized_sample()
                             && let Some(proof) = super::cursor_motion::LateCursorMotion::for_job(&job, sample)
+                            && shared.cursor_motion.claim(permit)
                         {
                             job.cursor = KmsCursorUpdate::Set(proof.latest.state);
                             job.owners.apply_late_motion(proof);

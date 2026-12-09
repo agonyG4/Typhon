@@ -4,6 +4,7 @@ mod bundle;
 mod color_transport;
 mod cursor_sidecar;
 mod cursor_motion;
+mod motion_authority;
 mod dependency;
 mod metrics;
 mod payload;

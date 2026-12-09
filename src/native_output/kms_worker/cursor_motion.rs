@@ -1,5 +1,6 @@
 //! Latest reactor-authorized cursor state, independent of the commit queue.
 //! Late motion is allowed only with an explicit submitted-ownership proof.
+use super::motion_authority::{MotionAuthority, MotionPermit};
 use crate::native_output::presentation::plane::CursorRevision;
 use oblivion_one::native::kms::AtomicCursorVisualState;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
@@ -157,6 +158,7 @@ const WORDS: usize = 11;
 #[derive(Debug, Default)]
 pub(super) struct CursorMotionMailbox {
     sequence: AtomicU64,
+    authority: MotionAuthority,
     // All fields are atomic: readers never access a concurrently mutated
     // non-atomic Rust object. No allocation, refcount or queue mutex.
     words: [AtomicU64; WORDS],
@@ -266,14 +268,21 @@ pub(super) enum MotionFreshness {
 
 impl CursorMotionMailbox {
     pub(super) fn publish(&self, value: Option<CursorMotionPublication>) {
-        let words = value.map_or([0; WORDS], CursorMotionPublication::encode);
+        let Some(value) = value else {
+            self.revoke();
+            return;
+        };
+        let words = value.encode();
+        if self.authority.available().is_some() && self.read_words() == Some(words) {
+            return;
+        }
+        // Revoke before touching the payload. A later independent revocation
+        // prevents this writer from rearming its now-obsolete publication.
+        let reservation = self.authority.revoke();
         // Single reactor writer in production; reject concurrent writers rather
         // than spinning or publishing a torn sample if that invariant is broken.
         let sequence = self.sequence.load(Ordering::Acquire);
         if sequence & 1 != 0 {
-            return;
-        }
-        if self.read_words() == Some(words) {
             return;
         }
         if self
@@ -297,6 +306,15 @@ impl CursorMotionMailbox {
         }
         self.sequence
             .store(sequence.wrapping_add(2), Ordering::Release);
+        let _ = self.authority.grant(reservation);
+    }
+
+    pub(super) fn revoke(&self) {
+        self.authority.revoke();
+    }
+
+    pub(super) fn claim(&self, permit: MotionPermit) -> bool {
+        self.authority.claim(permit)
     }
 
     fn read_words(&self) -> Option<[u64; WORDS]> {
@@ -315,8 +333,14 @@ impl CursorMotionMailbox {
         None
     }
 
+    pub(super) fn authorized_sample(&self) -> Option<(CursorMotionPublication, MotionPermit)> {
+        let permit = self.authority.available()?;
+        let sample = CursorMotionPublication::decode(self.read_words()?)?;
+        (self.authority.available() == Some(permit)).then_some((sample, permit))
+    }
+
     pub(super) fn sample(&self) -> Option<CursorMotionPublication> {
-        CursorMotionPublication::decode(self.read_words()?)
+        self.authorized_sample().map(|(sample, _)| sample)
     }
 }
 
@@ -541,6 +565,25 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn cursor_motion_mailbox_revocation_invalidates_retained_snapshot() {
+        let mailbox = CursorMotionMailbox::default();
+        let old = sample(20, CursorRevision::initial());
+        mailbox.publish(Some(old));
+        let (_, stale) = mailbox.authorized_sample().unwrap();
+        mailbox.revoke();
+        assert!(mailbox.sample().is_none());
+        assert!(!mailbox.claim(stale));
+        let newer = sample(30, old.revision.advance_motion());
+        mailbox.publish(Some(newer));
+        let (observed, permit) = mailbox.authorized_sample().unwrap();
+        assert_eq!(observed, newer);
+        assert!(!mailbox.claim(stale));
+        assert!(mailbox.claim(permit));
+        assert!(!mailbox.claim(permit));
+        assert!(mailbox.sample().is_none());
     }
 
     #[test]
