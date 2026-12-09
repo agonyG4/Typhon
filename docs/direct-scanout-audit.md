@@ -1039,3 +1039,33 @@ mandatory TEST_ONLY have not been optimized or benchmarked.
 
 Final native KMS worker suite: 257 passed, including the ordinary
 composed primary admission and identity pageflip retirement tests.
+
+### P15.5.7a — independent modern cursor presentation
+
+Add a cursor-only request and one-use TEST_ONLY receipt to the modern
+executor. Verify the active session, output epoch, CRTC, topology,
+common color baseline and stable managed-color revision. The request
+writes only cursor-plane properties, adding a bypass selector if
+advertised. It does not write primary properties, colorops, CRTC
+content type, VRR, or managed CTM. The worker accepts only owned
+independent fixed-Vsync cursor jobs with no primary/overlay mutation.
+Rebuild the exact assignments at real submission, consume the receipt
+on success/nonbusy failure, and retest after Busy.
+
+An independent plane pageflip must not be interpreted as a primary
+identity replacement. Preserve the existing primary color ledger and
+pin until an actual primary replacement ACK. The small corresponding
+thread.rs correction was included by the concurrent cursor work in
+7ec45b94; retain that history. Late cursor latching remains disabled
+for modern jobs and no legacy delta proof is used.
+
+This substep does not admit active overlays or independently change
+their color. The current topology/lifecycle guard rejects active
+overlays, so combined overlay bundles and their detach/restore
+ownership must be extended together. Production libseat suspend/resume
+and actual modern capability activation remain pending. No physical
+TEST_ONLY, pageflip, installation or session restart in this substep.
+
+Validation: executable/test targets cargo check passed; 3 executor
+tests passed (real NVIDIA cursor plane 195 request construction),
+167 native DRM/KMS tests and 263 worker tests passed serially.

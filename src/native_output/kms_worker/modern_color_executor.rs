@@ -11,7 +11,10 @@ use oblivion_one::compositor::OutputPresentationMode;
 use oblivion_one::native::kms::color_transaction::ColorTransitionKind;
 use oblivion_one::native::kms::{
     AtomicKmsErrorKind,
-    color_executor::{ModernPrimaryExecutor, ModernPrimaryQualification, ModernPrimaryRequest},
+    color_executor::{
+        ModernCursorQualification, ModernCursorRequest, ModernPrimaryExecutor,
+        ModernPrimaryQualification, ModernPrimaryRequest,
+    },
 };
 use std::{
     os::fd::AsFd,
@@ -20,7 +23,43 @@ use std::{
 
 struct ModernColorWorkerExecutor {
     executor: ModernPrimaryExecutor,
-    qualified: Mutex<Option<(super::KmsCommitBundleIdentity, ModernPrimaryQualification)>>,
+    qualified: Mutex<Option<(super::KmsCommitBundleIdentity, ModernQualification)>>,
+}
+
+enum ModernQualification {
+    Primary(ModernPrimaryQualification),
+    Cursor(ModernCursorQualification),
+}
+
+fn cursor_args(job: &KmsCommitJob) -> Result<ModernCursorRequest<'_>, KmsWorkerSubmitFailure> {
+    if !matches!(job.kind, AtomicCommitKind::PlaneDelta { .. })
+        || !matches!(job.primary, KmsPrimaryUpdate::Unchanged)
+        || job.owners.primary().is_some()
+        || job.owners.cursor().is_none()
+        || job.owners.color().is_some()
+        || !job.overlay.is_unchanged()
+        || job.presentation_mode() != OutputPresentationMode::Vsync
+        || job.test_policy.effective() != KmsTestOnlyPolicy::Required
+        || job.validate_executable_contract().is_err()
+    {
+        return Err(unsupported(
+            "modern cursor requires exact independent fixed cursor ownership",
+        ));
+    }
+    let cursor = match &job.cursor {
+        KmsCursorUpdate::Set(state) => Some(state),
+        KmsCursorUpdate::Disable => None,
+        KmsCursorUpdate::Unchanged => {
+            return Err(unsupported("modern cursor must change cursor state"));
+        }
+    };
+    Ok(ModernCursorRequest {
+        output: job.output_id,
+        epoch: job.output_epoch.get(),
+        crtc: job.crtc_id,
+        token: job.token,
+        cursor,
+    })
 }
 
 fn unsupported(detail: &'static str) -> KmsWorkerSubmitFailure {
@@ -117,15 +156,24 @@ impl KmsCommitExecutor for ModernColorWorkerExecutor {
         // Never retain successful evidence from a different job when the
         // next candidate fails its local contract or atomic qualification.
         *slot = None;
-        let args = args(&self.executor, job)?;
-        let transition = job
-            .owners
-            .color()
-            .map(|program| program.transition_pin().clone());
-        let proof = self
-            .executor
-            .test_primary(args, transition)
-            .map_err(|error| KmsWorkerSubmitFailure { error })?;
+        let proof = if matches!(job.kind, AtomicCommitKind::PlaneDelta { .. }) {
+            ModernQualification::Cursor(
+                self.executor
+                    .test_cursor(cursor_args(job)?)
+                    .map_err(|error| KmsWorkerSubmitFailure { error })?,
+            )
+        } else {
+            let args = args(&self.executor, job)?;
+            let transition = job
+                .owners
+                .color()
+                .map(|program| program.transition_pin().clone());
+            ModernQualification::Primary(
+                self.executor
+                    .test_primary(args, transition)
+                    .map_err(|error| KmsWorkerSubmitFailure { error })?,
+            )
+        };
         *slot = Some((job.identity(), proof));
         Ok(())
     }
@@ -140,14 +188,21 @@ impl KmsCommitExecutor for ModernColorWorkerExecutor {
                 "modern color qualification belongs to a different bundle",
             ));
         }
-        let args = args(&self.executor, job)?;
-        job.validate_direct_fence_before_submit()
-            .map_err(|error| KmsWorkerSubmitFailure { error })?;
-        let result = self.executor.submit_primary(
-            args,
-            job.owners.color().map(|program| program.transition_pin()),
-            &mut proof,
-        );
+        let result = match &mut proof {
+            ModernQualification::Cursor(proof) => {
+                self.executor.submit_cursor(cursor_args(job)?, proof)
+            }
+            ModernQualification::Primary(proof) => {
+                let args = args(&self.executor, job)?;
+                job.validate_direct_fence_before_submit()
+                    .map_err(|error| KmsWorkerSubmitFailure { error })?;
+                self.executor.submit_primary(
+                    args,
+                    job.owners.color().map(|program| program.transition_pin()),
+                    proof,
+                )
+            }
+        };
         match result {
             Ok(submission) => Ok(KmsWorkerSubmission {
                 out_fence: submission.out_fence,
@@ -181,6 +236,48 @@ impl KmsCommitWorkerHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn modern_color_worker_accepts_independent_owned_cursor_only() {
+        use crate::native_output::kms_worker::KmsBundleOwners;
+        use crate::native_output::presentation::plane::CursorRevision;
+        use crate::native_output::{OutputReleasePlan, OutputTransaction};
+        use oblivion_one::native::scheduler::NativeOutputPacingMode;
+        let mut job = crate::native_output::kms_worker::tests::test_job(101);
+        job.kind = AtomicCommitKind::PlaneDelta {
+            transaction_id: job.transaction_id,
+            cursor_epoch: 101,
+            framebuffer_id: None,
+        };
+        job.primary = KmsPrimaryUpdate::Unchanged;
+        job.cursor = KmsCursorUpdate::Disable;
+        job.test_policy.primary = KmsTestOnlyPolicy::Required;
+        let transaction = OutputTransaction::cursor_plane_delta(
+            job.output_id,
+            job.transaction_id,
+            job.output_epoch.get(),
+            job.queued_at,
+            job.fixed_target().unwrap(),
+            NativeOutputPacingMode::ReactiveDouble,
+            101,
+            None,
+            OutputReleasePlan::Pageflip,
+        )
+        .unwrap();
+        job.owners = KmsBundleOwners::for_transaction(
+            job.kind,
+            Arc::new(transaction),
+            Some(CursorRevision::initial()),
+            None,
+        )
+        .unwrap();
+        assert!(cursor_args(&job).is_ok());
+        job.cursor = KmsCursorUpdate::Unchanged;
+        assert!(cursor_args(&job).is_err());
+        job.cursor = KmsCursorUpdate::Disable;
+        job.test_policy.primary = KmsTestOnlyPolicy::Skip;
+        assert!(cursor_args(&job).is_err());
+    }
+
     #[test]
     fn modern_color_worker_accepts_owned_full_composed_primary_without_color_pin() {
         use crate::native_output::kms_worker::KmsBundleOwners;

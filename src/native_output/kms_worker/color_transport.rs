@@ -124,6 +124,22 @@ mod tests {
         }
     }
     #[test]
+    fn color_transport_independent_flip_preserves_primary_pin_and_evidence() {
+        let a = Arc::new(1);
+        let mut ledger = ColorFlipLedger::default();
+        ledger.submit(bundle(1), a.clone());
+        ledger.ack(bundle(1));
+        ledger.ack(bundle(2)); // independent cursor; no primary replacement
+        assert_eq!(ledger.confirmed().map(|p| **p), Some(1));
+        assert_eq!(Arc::strong_count(&a), 2);
+        ledger.invalidate();
+        ledger.ack(bundle(3));
+        assert!(ledger.confirmed().is_none());
+        assert!(ledger.owns_color());
+        assert_eq!(Arc::strong_count(&a), 2);
+    }
+
+    #[test]
     fn color_transport_identity_retires_program_only_after_exact_ack() {
         let a = Arc::new(1);
         let mut ledger = ColorFlipLedger::default();

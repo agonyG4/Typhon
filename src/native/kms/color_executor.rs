@@ -72,6 +72,24 @@ pub struct ModernPrimaryQualification {
     usage: QualificationUse,
 }
 
+/// A cursor-only update must not acquire authority to change primary color.
+#[derive(Clone, Copy)]
+pub struct ModernCursorRequest<'a> {
+    pub output: crate::core::OutputId,
+    pub epoch: u64,
+    pub crtc: u32,
+    pub token: PageFlipToken,
+    pub cursor: Option<&'a AtomicCursorVisualState>,
+}
+
+pub struct ModernCursorQualification {
+    session: Arc<()>,
+    request: AtomicRequest,
+    token: PageFlipToken,
+    revision: u64,
+    usage: QualificationUse,
+}
+
 pub struct ModernPrimaryExecutor {
     session: Arc<OwnedModernColorSession>,
     pipeline: AtomicPipelineProperties,
@@ -253,6 +271,115 @@ impl ModernPrimaryExecutor {
             return Err(invalid("ordinary modern framebuffer metadata mismatch"));
         }
         Ok((scope, geometry))
+    }
+
+    fn build_cursor(
+        &self,
+        args: ModernCursorRequest<'_>,
+        revision: u64,
+    ) -> Result<AtomicRequest, AtomicKmsError> {
+        let active = self
+            .session
+            .active_output
+            .ok_or_else(|| invalid("modern session has no active lifecycle"))?;
+        if active.output != self.output
+            || active.epoch != self.epoch
+            || active.connector != self.pipeline.connector
+            || active.crtc != self.pipeline.crtc
+            || active.plane != self.pipeline.plane
+            || args.output != self.output
+            || args.epoch != self.epoch
+            || args.crtc != self.pipeline.crtc.get()
+            || super::color::managed_crtc_ctm_revision() != Some(revision)
+            || self.pipeline.cursor_plane.is_none()
+        {
+            return Err(invalid("modern cursor scope mismatch"));
+        }
+        super::color_lifecycle::verify_topology(&self.session, &self.pipeline)?;
+        active.color.verify(&self.session, &self.pipeline)?;
+        let crtc = drm_ffi::mode::get_crtc(self.session.fd(), args.crtc).map_err(|e| {
+            AtomicKmsError::new(
+                AtomicKmsErrorKind::Io,
+                format!("modern cursor CRTC query: {e}"),
+            )
+            .with_errno(e.raw_os_error())
+        })?;
+        if crtc.mode_valid == 0 {
+            return Err(invalid("modern cursor requires active CRTC"));
+        }
+        self.cursor_request(args.cursor)
+    }
+
+    fn cursor_request(
+        &self,
+        cursor: Option<&AtomicCursorVisualState>,
+    ) -> Result<AtomicRequest, AtomicKmsError> {
+        let base = AtomicRequest::cursor_only(&self.pipeline, cursor)?;
+        // Cursor-only never writes CRTC presentation properties, primary
+        // geometry, selector or colorops. Preserve the displayed transform.
+        self.session.prepare_identity(&base)
+    }
+
+    pub fn test_cursor(
+        &self,
+        args: ModernCursorRequest<'_>,
+    ) -> Result<ModernCursorQualification, AtomicKmsError> {
+        let revision = super::color::managed_crtc_ctm_revision()
+            .ok_or_else(|| invalid("unstable color revision"))?;
+        let request = self.build_cursor(args, revision)?;
+        if super::color::managed_crtc_ctm_revision() != Some(revision) {
+            return Err(invalid("modern cursor color revision changed"));
+        }
+        super::submit_atomic(
+            self.session.fd(),
+            &AtomicSubmission::test_only(request.clone()),
+            AtomicKmsErrorKind::TestOnlyRejected,
+            "modern cursor TEST_ONLY",
+        )?;
+        Ok(ModernCursorQualification {
+            session: Arc::clone(self.session.identity()),
+            request,
+            token: args.token,
+            revision,
+            usage: Default::default(),
+        })
+    }
+
+    pub fn submit_cursor(
+        &self,
+        args: ModernCursorRequest<'_>,
+        proof: &mut ModernCursorQualification,
+    ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
+        let retry = proof.usage.begin()?;
+        if !Arc::ptr_eq(&proof.session, self.session.identity()) || proof.token != args.token {
+            return Err(invalid("modern cursor qualification identity mismatch"));
+        }
+        let request = self.build_cursor(args, proof.revision)?;
+        if request != proof.request {
+            return Err(invalid("modern cursor request changed after TEST_ONLY"));
+        }
+        if retry {
+            super::submit_atomic(
+                self.session.fd(),
+                &AtomicSubmission::test_only(request.clone()),
+                AtomicKmsErrorKind::TestOnlyRejected,
+                "modern cursor retry TEST_ONLY",
+            )?;
+        }
+        if super::color::managed_crtc_ctm_revision() != Some(proof.revision) {
+            return Err(invalid("modern cursor color revision changed"));
+        }
+        let result = super::submit_atomic(
+            self.session.fd(),
+            &AtomicSubmission::page_flip(request, args.token),
+            AtomicKmsErrorKind::FlipRejected,
+            "modern cursor atomic update",
+        );
+        proof.usage.complete(&result);
+        result.map(|()| AtomicFlipSubmission {
+            out_fence: None,
+            omitted_properties: 0,
+        })
     }
 
     fn verify_live(&self, args: ModernPrimaryRequest<'_>) -> Result<(), AtomicKmsError> {
@@ -496,6 +623,21 @@ mod tests {
             executor.pipeline.crtc.get()
         );
         assert!(executor.pipeline.plane_props.color_pipeline.is_some());
+        if let Some(cursor) = executor.pipeline.cursor_plane.as_ref() {
+            let request = executor.cursor_request(None).unwrap();
+            assert!(request.assignment_count() >= 2);
+            assert!(
+                request
+                    .plane_writes()
+                    .all(|(plane, role, _, _)| plane.get() == cursor.plane_id
+                        && role == AtomicPlaneRole::Cursor)
+            );
+            assert!(!request.touches_object_kind(super::super::DrmObjectKind::ColorOp));
+            eprintln!(
+                "cursor plane {}: independent bypass request, no primary writes",
+                cursor.plane_id
+            );
+        }
     }
 
     #[test]
