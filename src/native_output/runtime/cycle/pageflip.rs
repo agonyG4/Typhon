@@ -2358,11 +2358,58 @@ impl NativeRuntime {
         Ok((cycle, parked_cycles))
     }
 
+    fn arm_idle_cursor_preview(&self) -> Option<crate::native_output::kms_worker::CursorPreviewWindow> {
+        let NativeInputBackend::ThreadedDirect(backend) = &self.input_devices else { return None; };
+        if !backend.motion_preview_enabled() { return None; }
+        let worker = self.head.kms_commit_worker.as_ref()?;
+        worker.invalidate_cursor_preview();
+        if !self.session.permits_output() || !self.shutdown.is_running() || self.display_power.off()
+            || self.parked_head_count() != 0 || self.input_epoch.backlog_pending()
+            || self.head.cursor_render_mode != NativeCursorRenderMode::Hardware
+            || self.server.pointer_constraint_backend_request_count() != 0
+            || self.input_state.pointer_constraint != NativePointerConstraintState::None
+            || self.input_state.pointer_buttons_held() || self.input_state.hot_corners.enabled()
+        { return None; }
+        let cursor = self.head.atomic_cursor.as_ref()?;
+        let region = self.server.semantic_motion_region()?;
+        let position = self.input_state.cursor_position_f64();
+        let origin = (position.x, position.y);
+        let key = cursor.capability_key_for(cursor.desired())?;
+        if !region.contains(origin) || !cursor.desired().visible
+            || cursor.client_source_key().is_some()
+            || key.output_transform != 0 || key.output_scale_milli != 1000
+            || (cursor.desired().x, cursor.desired().y) != (origin.0.round() as i32, origin.1.round() as i32)
+        { return None; }
+        let grant = MotionPreviewGrant {
+            region, origin, output_extent: (self.input_state.output_width, self.input_state.output_height),
+        };
+        let publisher = worker.reserve_cursor_preview(cursor);
+        backend.set_motion_preview_grant(Some(grant), Some(publisher));
+        // Observation stays available more broadly. Physical admission is
+        // limited to the exact queued cursor state and excludes shake effects.
+        if self.server.cursor_shake_settings().enabled || self.cursor_manager.cursor_magnifier_engaged()
+            || cursor.worker_queued_submission().is_none_or(|queued| {
+                queued.cursor_epoch != cursor.desired_epoch()
+                    || queued.revision != cursor.desired_revision()
+                    || queued.visual_state != *cursor.desired()
+            })
+        { return None; }
+        Some(worker.open_cursor_preview_window())
+    }
+
     /// Global: blocks in the reactor and services wake bookkeeping that is not
     /// owned by any output head.
     fn wait_for_runtime_events(&mut self) -> NativeResult<(NativeWakeup, Option<u64>)> {
         self.termination.set_phase(RuntimePhase::ReactorWait);
-        let wakeup = self.event_loop.wait()?;
+        // Arm only at the final semantic boundary, after every cycle-tail
+        // operation. Close before processing *any* wake, including KMS ACKs.
+        let preview_window = self.arm_idle_cursor_preview();
+        let wakeup = self.event_loop.wait();
+        drop(preview_window);
+        if let NativeInputBackend::ThreadedDirect(backend) = &self.input_devices {
+            backend.set_motion_preview_grant(None, None);
+        }
+        let wakeup = wakeup?;
         self.termination.set_phase(RuntimePhase::RuntimeCycle);
         if let Some(report) = self.busy_loop.observe(
             monotonic_now_ns()?,

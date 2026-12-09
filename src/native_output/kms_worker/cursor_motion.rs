@@ -21,6 +21,7 @@ pub(crate) struct LateCursorMotion {
     pub(crate) original_revision: CursorRevision,
     pub(crate) original_state: AtomicCursorVisualState,
     pub(crate) latest: CursorMotionPublication,
+    pub(crate) early: bool,
 }
 
 impl LateCursorMotion {
@@ -137,10 +138,19 @@ impl LateCursorMotion {
             original_revision,
             original_state,
             latest,
+            early: false,
         })
     }
 
     pub(super) fn matches_job(self, job: &super::KmsCommitJob) -> bool {
+        if self.early
+            && (!matches!(job.kind,
+            crate::native_output::runtime::AtomicCommitKind::PlaneDelta { cursor_epoch, .. }
+                if cursor_epoch.checked_add(1) == Some(self.latest.desired_epoch))
+                || self.original_revision.advance_motion() != self.latest.revision)
+        {
+            return false;
+        }
         job.owners
             .cursor()
             .is_some_and(|owner| owner.revision == self.latest.revision)
@@ -413,6 +423,52 @@ impl CursorPreviewPublisher {
     }
 }
 
+/// The compositor may authorize a single speculative submission only while
+/// it is blocked in the reactor wait. Closing the window is fail-closed.
+#[derive(Debug)]
+pub(crate) struct CursorPreviewWindow {
+    authority: Arc<MotionAuthority>,
+}
+impl CursorPreviewWindow {
+    pub(super) fn open(authority: &Arc<MotionAuthority>) -> Self {
+        let generation = authority.revoke();
+        let _ = authority.grant(generation);
+        Self {
+            authority: authority.clone(),
+        }
+    }
+}
+impl Drop for CursorPreviewWindow {
+    fn drop(&mut self) {
+        self.authority.revoke();
+    }
+}
+
+pub(super) fn claim_early_preview(
+    window: &MotionAuthority,
+    mailbox: &CursorMotionMailbox,
+    job: &super::KmsCommitJob,
+) -> Option<LateCursorMotion> {
+    let idle_permit = window.available()?;
+    let (sample, permit) = mailbox.authorized_sample()?;
+    let mut proof = LateCursorMotion::for_job(job, sample)?;
+    let crate::native_output::runtime::AtomicCommitKind::PlaneDelta { cursor_epoch, .. } = job.kind
+    else {
+        return None;
+    };
+    // Only one future semantic step from the exact frozen transaction.
+    if cursor_epoch.checked_add(1) != Some(sample.desired_epoch)
+        || proof.original_revision.advance_motion() != sample.revision
+    {
+        return None;
+    }
+    if !mailbox.claim(permit) || !window.claim(idle_permit) {
+        return None;
+    }
+    proof.early = true;
+    Some(proof)
+}
+
 pub(super) fn reconcile_preview(
     provisional: &CursorMotionMailbox,
     authoritative: &CursorMotionMailbox,
@@ -652,6 +708,34 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn early_preview_requires_live_idle_window_and_exact_next_revision() {
+        let (job, latest) = qualified_job();
+        let mailbox = CursorMotionMailbox::default();
+        let window = Arc::new(MotionAuthority::default());
+        mailbox.publish(Some(latest));
+        assert!(claim_early_preview(&window, &mailbox, &job).is_none());
+
+        let guard = CursorPreviewWindow::open(&window);
+        let proof = claim_early_preview(&window, &mailbox, &job).unwrap();
+        assert!(proof.early);
+        assert_eq!(proof.latest, latest);
+        assert!(claim_early_preview(&window, &mailbox, &job).is_none());
+        drop(guard);
+
+        let guard = CursorPreviewWindow::open(&window);
+        mailbox.publish(Some(latest));
+        drop(guard);
+        assert!(claim_early_preview(&window, &mailbox, &job).is_none());
+
+        let _guard = CursorPreviewWindow::open(&window);
+        let mut skipped = latest;
+        skipped.desired_epoch += 1;
+        skipped.revision = skipped.revision.advance_motion();
+        mailbox.publish(Some(skipped));
+        assert!(claim_early_preview(&window, &mailbox, &job).is_none());
     }
 
     #[test]

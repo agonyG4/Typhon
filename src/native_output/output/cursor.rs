@@ -525,7 +525,23 @@ impl NativeAtomicCursor {
         if self.desired.x != x || self.desired.y != y {
             self.desired.x = x;
             self.desired.y = y;
-            self.advance_motion_revision();
+            // An early physical submit can precede semantic input dispatch.
+            // Adopt its epoch only for the exact next motion and exact state.
+            if self.desired_epoch.checked_add(1) == Some(self.submitted_epoch)
+                && self.revisions.desired().advance_motion() == self.revisions.submitted()
+                && self.desired == self.submitted
+            {
+                self.desired_epoch = self.submitted_epoch;
+                self.revisions.advance_motion();
+            } else {
+                self.advance_motion_revision();
+                // The same revision must never name two physical positions.
+                if self.revisions.desired() == self.revisions.submitted()
+                    && self.desired != self.submitted
+                {
+                    self.advance_motion_revision();
+                }
+            }
             self.dirty.position = true;
             self.counters.updates_requested = self.counters.updates_requested.saturating_add(1);
             if !self.desired.visible && !self.current.visible {
@@ -563,6 +579,21 @@ impl NativeAtomicCursor {
         };
         let desired = desired.unwrap_or(&hidden);
         !desired.kms_equivalent(&self.current) && self.pending_token.is_none()
+    }
+
+    /// A predicted epoch must not mask newer, different logical work when
+    /// the submit ACK arrives after the semantic input batch.
+    pub(crate) fn reconcile_late_motion_ack(
+        &mut self, state: &AtomicCursorVisualState, epoch: u64,
+        revision: crate::native_output::presentation::plane::CursorRevision,
+    ) {
+        if self.desired == *state && self.desired_revision() == revision { return; }
+        if self.desired_revision() == revision {
+            self.advance_motion_revision();
+        }
+        if self.desired_epoch == epoch {
+            self.advance_desired_epoch();
+        }
     }
 
     pub(crate) fn begin_submission_at_revision_with_capability_key(

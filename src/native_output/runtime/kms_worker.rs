@@ -1849,6 +1849,9 @@ impl NativeRuntime {
                         if matches!(kind, AtomicCommitKind::PlaneDelta { .. })
                             && sidecar_owner.is_none()
                         {
+                            if ownership.job.owners.late_motion().is_some_and(|proof| proof.early) {
+                                native_cursor.reconcile_late_motion_ack(&submitted_state, cursor_epoch, submitted_revision);
+                            }
                             native_cursor.begin_submission_at_revision_with_capability_key(
                                 token,
                                 submitted_state,
@@ -1867,6 +1870,12 @@ impl NativeRuntime {
                         }
                     }
                     self.head.last_submitted_cursor_epoch = cursor_epoch;
+                    if ownership.job.owners.late_motion().is_some_and(|proof| proof.early) {
+                        self.perf.log("native.cursor_early_motion", || vec![
+                            NativePerfField::u64("submitted_epoch", cursor_epoch),
+                            NativePerfField::u64("motion_revision", submitted_revision.motion.get()),
+                        ]);
+                    }
                     if matches!(kind, AtomicCommitKind::PlaneDelta { .. })
                         && sidecar_owner.is_none()
                     {

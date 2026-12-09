@@ -260,6 +260,43 @@ fn cursor_output_liveness_uses_worker_owned_state() {
 }
 
 #[test]
+fn early_motion_ack_before_input_adopts_exact_epoch() {
+    let mut cursor = test_cursor();
+    cursor.set_visible(true);
+    let epoch = cursor.desired_epoch() + 1;
+    let revision = cursor.desired_revision().advance_motion();
+    let state = AtomicCursorVisualState { x: 300, y: 400, ..*cursor.desired() };
+    let token = PageFlipToken::new(83).unwrap();
+    cursor.reconcile_late_motion_ack(&state, epoch, revision);
+    cursor.begin_submission_at_revision_with_capability_key(token, state, epoch, revision, None);
+    cursor.set_position(300, 400);
+    assert_eq!(cursor.desired_epoch(), epoch);
+    assert_eq!(cursor.desired_revision(), revision);
+    cursor.complete_submission(token, cursor.generation).unwrap();
+    assert!(!cursor.needs_submission());
+}
+
+#[test]
+fn early_motion_ack_divergence_preserves_corrective_work() {
+    for ack_first in [true, false] {
+        let mut cursor = test_cursor();
+        cursor.set_visible(true);
+        let epoch = cursor.desired_epoch() + 1;
+        let revision = cursor.desired_revision().advance_motion();
+        let state = AtomicCursorVisualState { x: 300, y: 400, ..*cursor.desired() };
+        let token = PageFlipToken::new(84).unwrap();
+        if !ack_first { cursor.set_position(350, 450); }
+        cursor.reconcile_late_motion_ack(&state, epoch, revision);
+        cursor.begin_submission_at_revision_with_capability_key(token, state, epoch, revision, None);
+        if ack_first { cursor.set_position(350, 450); }
+        assert_ne!(cursor.desired_epoch(), epoch);
+        assert_ne!(cursor.desired_revision(), revision);
+        cursor.complete_submission(token, cursor.generation).unwrap();
+        assert!(cursor.needs_submission());
+    }
+}
+
+#[test]
 fn cursor_output_liveness_survives_a_newer_state_during_inflight_submission() {
     let mut cursor = test_cursor();
     cursor.current.visible = true;

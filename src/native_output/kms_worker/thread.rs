@@ -492,6 +492,15 @@ impl KmsCommitWorkerHandle {
         self.shared.cursor_motion.revoke();
     }
 
+    pub(crate) fn invalidate_cursor_preview(&self) {
+        self.shared.cursor_preview_window.revoke();
+        self.shared.cursor_preview.revoke();
+    }
+
+    pub(crate) fn open_cursor_preview_window(&self) -> super::cursor_motion::CursorPreviewWindow {
+        super::cursor_motion::CursorPreviewWindow::open(&self.shared.cursor_preview_window)
+    }
+
     pub(crate) fn reserve_cursor_preview(&self, cursor: &crate::native_output::NativeAtomicCursor) -> super::CursorPreviewPublisher {
         use super::cursor_motion::{CursorMotionPublication, CursorPreviewPublisher};
         CursorPreviewPublisher::reserve(&self.shared.cursor_preview, CursorMotionPublication {
@@ -1269,6 +1278,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         .is_none_or(|value| value == "1");
     // Keep opt-in until actual session and cursor presentation qualification.
     let late_motion_enabled = !modern_color && std::env::var_os("TYPHON_KMS_CURSOR_LATE_MOTION").is_some_and(|v| v == "1");
+    let early_motion_enabled = late_motion_enabled
+        && std::env::var_os("TYPHON_KMS_CURSOR_EARLY_MOTION").is_some_and(|v| v == "1");
     let mut late_motion_driver_rejected = false;
     let rt_worker = scheduling_qos::current_kms_rt_worker();
     'jobs: loop {
@@ -1646,6 +1657,13 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                             && let Some((sample, permit)) = shared.cursor_motion.authorized_sample()
                             && let Some(proof) = super::cursor_motion::LateCursorMotion::for_job(&job, sample)
                             && shared.cursor_motion.claim(permit)
+                        {
+                            job.cursor = KmsCursorUpdate::Set(proof.latest.state);
+                            job.owners.apply_late_motion(proof);
+                        } else if early_motion_enabled && !late_motion_driver_rejected
+                            && !cached_overlay_test && updates.is_empty()
+                            && let Some(proof) = super::cursor_motion::claim_early_preview(
+                                &shared.cursor_preview_window, &shared.cursor_preview, &job)
                         {
                             job.cursor = KmsCursorUpdate::Set(proof.latest.state);
                             job.owners.apply_late_motion(proof);

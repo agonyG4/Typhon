@@ -938,36 +938,6 @@ impl NativeRuntime {
         if let Some(start_ns) = cursor_sync_start_at_ns {
             pointer_timing.record_cursor_sync(start_ns, monotonic_now_ns()?);
         }
-        if let NativeInputBackend::ThreadedDirect(backend) = input_devices
-            && backend.motion_preview_enabled()
-        {
-            let grant = if !input_epoch.backlog_pending()
-                && *cursor_render_mode == NativeCursorRenderMode::Hardware
-                && server.pointer_constraint_backend_request_count() == 0
-                && input_state.pointer_constraint == NativePointerConstraintState::None
-                && !input_state.pointer_buttons_held()
-                && !input_state.hot_corners.enabled()
-            {
-                let position = input_state.cursor_position_f64();
-                server.semantic_motion_region().filter(|region| region.contains((position.x, position.y)))
-                    .map(|region| MotionPreviewGrant {
-                        region, origin: (position.x, position.y),
-                        output_extent: (input_state.output_width, input_state.output_height),
-                    })
-            } else { None };
-            let publisher = grant.as_ref().and_then(|grant| {
-                let worker = kms_commit_worker.as_ref()?;
-                let cursor = atomic_cursor.as_ref()?;
-                // Only the primary logical coordinate system with a matching
-                // rounded anchor is eligible for this first implementation.
-                (cursor.desired().visible
-                    && cursor.client_source_key().is_none()
-                    && (cursor.desired().x, cursor.desired().y)
-                        == (grant.origin.0.round() as i32, grant.origin.1.round() as i32))
-                    .then(|| worker.reserve_cursor_preview(cursor))
-            });
-            backend.set_motion_preview_grant(grant, publisher);
-        }
         if timing_enabled {
             pointer_timing.record_dispatch_return(monotonic_now_ns()?);
         }
