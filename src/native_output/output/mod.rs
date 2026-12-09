@@ -4,6 +4,7 @@ mod bootstrap;
 mod configuration;
 mod cursor;
 mod cursor_buffer;
+pub(crate) mod cursor_dmabuf;
 mod cursor_state;
 mod damage;
 mod edid;

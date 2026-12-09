@@ -817,6 +817,10 @@ impl NativeAtomicCursor {
         }
     }
 
+    pub(crate) fn qualify_client_dmabuf(&self, surface: &RenderableSurface, hotspot: (i32,i32)) -> Result<super::cursor_dmabuf::CursorDmabufCandidate, super::cursor_dmabuf::CursorDmabufRejection> {
+        super::cursor_dmabuf::qualify_cursor_dmabuf(surface, hotspot, self.output_scale(), self.output_transform, self.plane.format_modifier, self.buffer_extent())
+    }
+
     pub(crate) fn client_image_matches(&self, key: NativeCursorImageKey) -> bool {
         self.source_key == NativeCursorSourceKey::Client(key)
     }
@@ -1353,9 +1357,55 @@ pub(crate) fn native_cursor_argb_bytes(
     target_height: u32,
     pitch: u32,
 ) -> io::Result<Vec<u8>> {
-    if source_width > target_width || source_height > target_height {
+    let (_, _, _, byte_len) = cursor_upload_layout(pixels, source_width, source_height, target_width, target_height, pitch)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(byte_len).map_err(io::Error::other)?;
+    bytes.resize(byte_len, 0);
+    write_native_cursor_argb_bytes(pixels, source_width, source_height, target_width, target_height, pitch, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Copy directly into a preallocated cursor backing. Validate all dimensions
+/// before touching the destination, and clear padding on every reuse.
+pub(crate) fn write_native_cursor_argb_bytes(
+    pixels: &[u32],
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+    pitch: u32,
+    destination: &mut [u8],
+) -> io::Result<()> {
+    let (row_bytes, source_height, pitch, byte_len) =
+        cursor_upload_layout(pixels, source_width, source_height, target_width, target_height, pitch)?;
+    let source_bytes_len = source_height * row_bytes;
+    let source_bytes =
+        unsafe { slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), source_bytes_len) };
+    if destination.len() < byte_len {
+        return Err(io::Error::other("native cursor mapping is too small"));
+    }
+    let destination = &mut destination[..byte_len];
+    let (image_rows, bottom) = destination.split_at_mut(source_height * pitch);
+    if row_bytes == pitch {
+        image_rows.copy_from_slice(source_bytes);
+    } else {
+        for (row, source) in image_rows.chunks_exact_mut(pitch).zip(source_bytes.chunks_exact(row_bytes)) {
+            let (image, padding) = row.split_at_mut(row_bytes);
+            image.copy_from_slice(source);
+            padding.fill(0);
+        }
+    }
+    bottom.fill(0);
+    Ok(())
+}
+
+fn cursor_upload_layout(
+    pixels: &[u32], source_width: u32, source_height: u32,
+    target_width: u32, target_height: u32, pitch: u32,
+) -> io::Result<(usize, usize, usize, usize)> {
+    if source_width == 0 || source_height == 0 || source_width > target_width || source_height > target_height {
         return Err(io::Error::other(
-            "native cursor texture exceeds target buffer",
+            "native cursor texture exceeds target buffer or is empty",
         ));
     }
     let source_width = usize::try_from(source_width)
@@ -1386,21 +1436,7 @@ pub(crate) fn native_cursor_argb_bytes(
     let byte_len = pitch
         .checked_mul(target_height)
         .ok_or_else(|| io::Error::other("native cursor target overflow"))?;
-    let source_bytes_len = pixel_count
-        .checked_mul(mem::size_of::<u32>())
+    pixel_count.checked_mul(mem::size_of::<u32>())
         .ok_or_else(|| io::Error::other("native cursor source byte overflow"))?;
-    let source_bytes =
-        unsafe { slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), source_bytes_len) };
-    let mut bytes = vec![0; byte_len];
-    for y in 0..source_height {
-        let source_start = y
-            .checked_mul(row_bytes)
-            .ok_or_else(|| io::Error::other("native cursor source offset overflow"))?;
-        let target_start = y
-            .checked_mul(pitch)
-            .ok_or_else(|| io::Error::other("native cursor target offset overflow"))?;
-        bytes[target_start..target_start + row_bytes]
-            .copy_from_slice(&source_bytes[source_start..source_start + row_bytes]);
-    }
-    Ok(bytes)
+    Ok((row_bytes, source_height, pitch, byte_len))
 }

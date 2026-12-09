@@ -288,17 +288,17 @@ impl AtomicCursorBuffer {
     }
 
     pub(super) fn upload_image(&mut self, image: &Arc<CompositorCursorImage>) -> io::Result<()> {
-        let bytes = native_cursor_argb_bytes(
+        let destination =
+            unsafe { slice::from_raw_parts_mut(self.mapping.cast::<u8>(), self.size) };
+        write_native_cursor_argb_bytes(
             &image.pixels_argb8888,
             image.width,
             image.height,
             self.width,
             self.height,
             self.pitch,
+            destination,
         )?;
-        let destination =
-            unsafe { slice::from_raw_parts_mut(self.mapping.cast::<u8>(), self.size) };
-        destination.copy_from_slice(&bytes);
         self.image_owner = Some(image.clone());
         Ok(())
     }

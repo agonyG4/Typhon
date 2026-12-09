@@ -12,6 +12,40 @@ use oblivion_one::native::kms::{
 use oblivion_one::native::scheduler::NativeFrameScheduler;
 use std::collections::VecDeque;
 
+#[test]
+fn cursor_upload_direct_mapping_clears_padding_and_preserves_tail() {
+    let pixels = [0xff11_2233, 0x8044_5566, 0xff77_8899, 0];
+    let mut destination = [0xff; 84];
+    write_native_cursor_argb_bytes(&pixels, 2, 2, 4, 4, 20, &mut destination).unwrap();
+    assert_eq!(&destination[..8], &[0x33,0x22,0x11,0xff,0x66,0x55,0x44,0x80]);
+    assert_eq!(&destination[20..24], &pixels[2].to_ne_bytes());
+    assert!(destination[8..20].iter().all(|byte| *byte == 0));
+    assert!(destination[24..80].iter().all(|byte| *byte == 0));
+    assert_eq!(&destination[80..], &[0xff;4]);
+}
+
+#[test]
+fn cursor_upload_rejects_invalid_layout_without_touching_destination() {
+    let mut destination = [0xaa; 16];
+    for (w,h,pitch) in [(3,1,8),(2,2,4),(2,2,12),(0,1,8)] {
+        assert!(write_native_cursor_argb_bytes(&[1,2,3,4],w,h,2,2,pitch,&mut destination).is_err());
+        assert_eq!(destination,[0xaa;16]);
+    }
+    assert!(write_native_cursor_argb_bytes(&[1],2,2,2,2,8,&mut destination).is_err());
+    assert_eq!(destination,[0xaa;16]);
+}
+
+#[test]
+fn cursor_upload_direct_mapping_contiguous_path() {
+    let pixels = [1u32,2,3,4];
+    let mut destination = [0xff;24];
+    write_native_cursor_argb_bytes(&pixels,2,2,2,3,8,&mut destination).unwrap();
+    for (pixel,bytes) in pixels.iter().zip(destination.chunks_exact(4)) {
+        assert_eq!(bytes,&pixel.to_ne_bytes());
+    }
+    assert_eq!(&destination[16..], &[0;8]);
+}
+
 fn property(id: u32) -> PlanePropertyId {
     PlanePropertyId(PropertyId::new(id).expect("test property id is nonzero"))
 }

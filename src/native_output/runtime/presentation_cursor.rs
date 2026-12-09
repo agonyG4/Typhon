@@ -252,6 +252,16 @@ pub(super) fn prepare_cursor_image(
                 }
             }
         } else {
+            // Static DMA-BUF qualification is diagnostic only until the
+            // cursor plane owns an exact client release and acquire proof.
+            if client.surface.dmabuf_handle().is_some() {
+                let qualification = cursor.qualify_client_dmabuf(client.surface, (client.hotspot_x, client.hotspot_y));
+                perf.log("native.cursor", || vec![
+                    NativePerfField::str("event", "dmabuf_qualification"),
+                    NativePerfField::str("result", qualification.as_ref().map_or_else(|reason| reason.as_str(), |_| "eligible_layout")),
+                    NativePerfField::str("delivery", "software_client"),
+                ]);
+            }
             cursor.note_client_image_failure(source_key);
             false
         };
