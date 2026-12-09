@@ -1170,33 +1170,42 @@ impl AtomicEglGbmScanout {
         width: u32,
         height: u32,
     ) {
+        let now = std::time::Instant::now();
+        if self.direct.pending_preparation.as_ref().is_some_and(|record| record.reservation.expired(now)) {
+            self.direct.pending_preparation = None;
+        }
         let Some(root) = root else { return; };
-        let Some(prep) = server.pending_direct_preparation(root, std::time::Instant::now()) else {
+        let Some(prep) = server.pending_direct_preparation(root, now) else {
             return;
         };
-        if self.direct.pending_preparation == Some(prep.reservation) { return; }
-        self.direct.pending_preparation = Some(prep.reservation);
+        if self.direct.pending_preparation.as_ref().is_some_and(|record| record.reservation == prep.reservation) {
+            return;
+        }
+        let mut record = super::super::atomic_direct::PendingDirectPreparationRecord {
+            reservation: prep.reservation,
+            framebuffer: None,
+        };
         let size = prep.buffer.size();
-        if size.width != width || size.height != height
-            || !server.surface_buffer_allocated_for_scanout(root, prep.identity.id().get())
-            || !prep.buffer.planes().first().is_some_and(|plane| {
+        if size.width == width && size.height == height
+            && server.surface_buffer_allocated_for_scanout(root, prep.identity.id().get())
+            && prep.buffer.planes().first().is_some_and(|plane| {
                 self.dmabuf_scanout_capabilities.supports(
                     prep.buffer.format().as_fourcc(), plane.descriptor().modifier.0)
             })
         {
-            return;
-        }
-        // The existing cache is bounded and holds weak allocation identity.
-        // Import creates kernel metadata, not permission to read pixels.
-        // Normal publication and full admission still validate the buffer.
-        match self.direct.framebuffer_cache.get_or_import(prep.identity, prep.buffer) {
-            Ok((_, hit)) => {
-                direct_scanout_debug(format_args!("pending direct preparation buffer={} cache_hit={hit}", prep.identity.id().get()));
+            match self.direct.framebuffer_cache.prepare_if_spare(prep.identity, prep.buffer) {
+                Ok(Some(framebuffer)) => {
+                    self.direct.counters.pending_prepare_imports = self.direct.counters.pending_prepare_imports.saturating_add(1);
+                    record.framebuffer = Some(framebuffer);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.direct.counters.pending_prepare_failures = self.direct.counters.pending_prepare_failures.saturating_add(1);
+                    direct_scanout_debug(format_args!("pending direct preparation skipped: {error}"));
+                }
             }
-            Err(error) => {
-                direct_scanout_debug(format_args!("pending direct preparation skipped: {error}"));
-            }
         }
+        self.direct.pending_preparation = Some(record);
     }
 
     /// A direct primary commit replaces the composition the overlay sat on, so
@@ -1629,6 +1638,9 @@ impl AtomicEglGbmScanout {
         let primary_only = self.direct.overlay_ownership.is_empty()
             && !self.direct.overlay_planes_may_need_retirement()
             && validation_key.synchronization_key & 1 == 0;
+        let prepared_framebuffer = self.direct.pending_preparation.take()
+            .and_then(|record| record.take_for_published(&candidate, std::time::Instant::now()));
+        let pending_prepare_reuses = &mut self.direct.counters.pending_prepare_reuses;
         let import_attempts = &mut self.direct.counters.import_attempts;
         let import_failures = &mut self.direct.counters.import_failures;
         let import_cache_hits = &mut self.direct.counters.import_cache_hits;
@@ -1645,6 +1657,11 @@ impl AtomicEglGbmScanout {
                     Ok((framebuffer, cache_hit)) => {
                         if cache_hit {
                             *import_cache_hits = import_cache_hits.saturating_add(1);
+                            if prepared_framebuffer.as_ref().is_some_and(|prepared| {
+                                prepared.as_ptr() == std::sync::Arc::as_ptr(&framebuffer)
+                            }) {
+                                *pending_prepare_reuses = pending_prepare_reuses.saturating_add(1);
+                            }
                         }
                         direct_scanout_debug(if cache_hit {
                             "import cache hit"

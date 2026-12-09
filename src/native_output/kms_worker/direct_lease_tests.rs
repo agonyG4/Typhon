@@ -283,6 +283,36 @@ fn direct_acquire_fence_contract_requires_owned_fd_and_worker_validation() {
 }
 
 #[test]
+fn direct_acquire_real_submission_requires_a_successful_sync_file() {
+    use oblivion_one::native::kms::AtomicKmsErrorKind;
+    let key = test_direct_key(5);
+    let mut lease = DirectPrimaryLease::test_fixture(key, 42);
+    lease.require_acquire_fence_for_tests();
+    let mut job = test_direct_job(65, key, 42, Some(lease));
+    job.test_policy = KmsCommitTestPolicy::from_primary(KmsTestOnlyPolicy::Required);
+    assert_eq!(job.validate_direct_fence_before_submit().unwrap_err().kind, AtomicKmsErrorKind::InvalidPolicy);
+    let KmsPrimaryUpdate::Framebuffer { in_fence, .. } = &mut job.primary else { panic!() };
+    *in_fence = Some(std::fs::File::open("/dev/null").unwrap().into());
+    assert_eq!(job.validate_direct_fence_before_submit().unwrap_err().kind, AtomicKmsErrorKind::InvalidPolicy);
+    // Test the actual DRM sync-file path when a render node is available.
+    let device = std::fs::read_dir("/dev/dri").ok().into_iter().flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
+        .filter_map(|entry| std::fs::OpenOptions::new().read(true).write(true).open(entry.path()).ok())
+        .find_map(|file| oblivion_one::syncobj::DrmSyncobjDevice::from_active_drm_file(&file).ok());
+    let Some(device) = device else {
+        assert!(std::env::var_os("TYPHON_REQUIRE_SYNCOBJ_ACQUIRE_TEST").is_none());
+        return;
+    };
+    let timeline = device.create_timeline().unwrap();
+    timeline.signal_point(3).unwrap();
+    let fence = timeline.export_acquire_fence(3).unwrap();
+    let KmsPrimaryUpdate::Framebuffer { in_fence, .. } = &mut job.primary else { panic!() };
+    *in_fence = Some(fence);
+    assert!(job.validate_direct_fence_before_submit().is_ok());
+}
+
+#[test]
 fn tested_direct_evidence_is_only_reusable_for_the_exact_tested_bundle() {
     let key = test_direct_key(5);
     let lease = DirectPrimaryLease::test_fixture(key, 42);

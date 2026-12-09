@@ -281,6 +281,9 @@ pub(crate) struct DirectScanoutCounters {
     pub(crate) validation_cache_hits: u64,
     pub(crate) validation_cache_misses: u64,
     pub(crate) validation_rejection_cooldown_hits: u64,
+    pub(crate) pending_prepare_imports: u64,
+    pub(crate) pending_prepare_reuses: u64,
+    pub(crate) pending_prepare_failures: u64,
     pub(crate) real_submit_attempts: u64,
     pub(crate) fallback_cycles: u64,
     pub(crate) fallback_cycles_current: u64,
@@ -366,11 +369,31 @@ impl DirectAllocationStability {
     }
 }
 
+/// The record owns neither client pixels nor a physical presentation slot.
+pub(crate) struct PendingDirectPreparationRecord {
+    pub(crate) reservation: oblivion_one::compositor::PendingDirectReservation,
+    pub(crate) framebuffer: Option<std::sync::Weak<super::ImportedDirectFramebuffer>>,
+}
+
+impl PendingDirectPreparationRecord {
+    pub(crate) fn take_for_published(
+        self,
+        candidate: &DirectScanoutSceneCandidate,
+        now: std::time::Instant,
+    ) -> Option<std::sync::Weak<super::ImportedDirectFramebuffer>> {
+        if !self.reservation.expired(now) && self.reservation.matches_published(candidate) {
+            self.framebuffer
+        } else {
+            None
+        }
+    }
+}
+
 pub(crate) struct DirectScanoutControl {
     pub(crate) output_id: OutputId,
     pub(crate) ownership: DirectPrimaryOwnership,
     pub(crate) framebuffer_cache: DirectFramebufferCache,
-    pub(crate) pending_preparation: Option<oblivion_one::compositor::PendingDirectReservation>,
+    pub(crate) pending_preparation: Option<PendingDirectPreparationRecord>,
     pub(crate) inhibit_until_composited_present: bool,
     pub(crate) counters: DirectScanoutCounters,
     pub(crate) drm_session_generation: DrmSessionGeneration,

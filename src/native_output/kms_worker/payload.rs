@@ -681,6 +681,36 @@ impl KmsCommitJob {
         Ok(())
     }
 
+    /// Client-controlled sync files have no portable cancellation guarantee
+    /// after the real atomic ioctl. Check readiness at the irreversible
+    /// boundary, without waiting or manufacturing a signal. TEST_ONLY may
+    /// still inspect a pending fence; the real submission may not.
+    pub(crate) fn validate_direct_fence_before_submit(
+        &self,
+    ) -> Result<(), oblivion_one::native::kms::AtomicKmsError> {
+        use oblivion_one::native::kms::{AtomicKmsError, AtomicKmsErrorKind};
+        use std::os::fd::AsFd;
+        if !matches!(self.kind, AtomicCommitKind::DirectPrimary { .. }) {
+            return Ok(());
+        }
+        self.validate_unsubmitted_direct_fence().map_err(|_| {
+            AtomicKmsError::new(AtomicKmsErrorKind::InvalidPolicy,
+                "direct acquire fence does not match frozen lease")
+        })?;
+        if let KmsPrimaryUpdate::Framebuffer { in_fence: Some(fence), .. } = &self.primary {
+            oblivion_one::native::sync_file::query_sync_file_info(fence.as_fd())
+                .map_err(|error| {
+                    AtomicKmsError::new(AtomicKmsErrorKind::InvalidPolicy,
+                        if error.kind() == std::io::ErrorKind::WouldBlock {
+                            "direct acquire fence is still pending at real submission"
+                        } else {
+                            "direct acquire fence is invalid or failed at real submission"
+                        })
+                })?;
+        }
+        Ok(())
+    }
+
     /// At enqueue the fence must match the immutable lease contract. A
     /// successfully submitted job may have already surrendered its FD.
     pub(crate) fn validate_unsubmitted_direct_fence(&self) -> Result<(), KmsCommitPayloadError> {

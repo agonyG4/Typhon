@@ -223,6 +223,8 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                 .collect::<smallvec::SmallVec<[AtomicOverlayUpdate; 4]>>();
             filtered.as_slice()
         } else { overlays };
+        job.validate_direct_fence_before_submit()
+            .map_err(|error| KmsWorkerSubmitFailure { error })?;
         let submission = match &job.primary {
             KmsPrimaryUpdate::Framebuffer {
                 framebuffer,

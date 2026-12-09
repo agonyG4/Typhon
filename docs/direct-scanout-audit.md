@@ -307,3 +307,51 @@ this increment. Future work: a reversible pending-tree presentation owner
 with publication-at-readiness ordering, exact callback/damage settlement,
 and bounded fence handling before irrevocable atomic submission. No
 deployment, real scanout benchmark, or session restart.
+
+### P11.3 — reversible preparation handoff and irreversible submit guard
+
+The pending preparation record keeps only a weak reference to a newly
+registered framebuffer. Speculative registration never evicts production
+entries, refreshes an existing entry, or occupies the last free cache slot.
+It starts with the coldest recency and is promoted by the normal lookup.
+Only a fully published, independently qualified candidate with the exact
+surface lifetime, commit sequence and allocation, within the reservation
+deadline, may consume the record. A reuse is counted only for the exact
+imported framebuffer instance (not a recycled numeric framebuffer ID).
+No callback ownership or physical queue permit is acquired speculatively.
+Expired/mismatched records cannot bypass normal admission. The cache
+remains bounded, and session invalidation clears the reservation.
+Doctor separately exposes pending_prepare_imports, pending_prepare_reuses,
+and pending_prepare_failures; reuse is not a presentation count.
+
+A direct-primary job with a client acquire FD now rechecks the frozen lease
+contract and successful sync-file completion immediately before real atomic
+submission. This is nonblocking. Pending, invalid, failed or mismatched
+fences are rejected via the existing worker failure/recovery path instead
+of transferring an indefinitely pending client fence to DRM. No signal is
+manufactured and no timeout extends the physical reservation. Composited
+render fences retain their existing behavior.
+
+Design constraint: Linux DRM IN_FENCE_FD makes the kernel wait for the
+fence; TEST_ONLY validates the sync-file, not its eventual completion.
+The generic atomic API does not provide a portable cancellation guarantee
+after an accepted nonblocking commit. A userspace 16 ms expiry therefore
+cannot safely bound a stalled hardware commit. See Linux DRM/KMS
+documentation, explicit fencing properties and atomic commit semantics:
+https://www.kernel.org/doc/html/v6.19/gpu/drm-kms.html
+The requested unrestricted early real submission of unpublished content
+is deliberately NOT enabled. It needs a demonstrably bounded/cancellable
+driver contract and separate unpublished-content ownership integration;
+the P11 experimental alternative prepares metadata before acquire and
+hands off after ordinary publication. No claims of reduced physical
+latency without A/B measurement. TYPHON_DIRECT_PENDING_PREPARE=1 is still
+opt-in; production default unchanged.
+
+Validation: native direct 347 passed, 4 ignored; KMS worker 243 passed.
+The direct suite ran with TYPHON_REQUIRE_SYNCOBJ_ACQUIRE_TEST=1, verifying
+the final guard with a successfully exported signaled sync-file from a
+real DRM render node. The two new cache tests check weak ownership,
+deduplication, spare-slot protection, cold eviction and exact reuse.
+Initial binary test compilation used a library test-only constructor;
+corrected to open render nodes through the public DRM-device constructor.
+No unsignaled hardware pageflip, install or session restart.

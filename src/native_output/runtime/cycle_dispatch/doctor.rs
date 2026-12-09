@@ -338,7 +338,7 @@ fn format_direct_scanout_counters(counters: Option<&DirectScanoutCounters>) -> S
         return "unavailable".to_string();
     };
     format!(
-        "{{candidate_checks:{} candidates_accepted:{} import_attempts:{} import_cache_hits:{} import_successes_uncached:{} import_failures:{} validation_cache_hits:{} validation_cache_misses:{} validation_rejection_cooldown_hits:{} test_only_attempts:{} test_only_rejections:{} real_submit_attempts:{} submit_rejections:{} submissions:{} presentations:{} entries:{} exits:{} first_blocker:{} last_blocker:{} blocker_set:{}}}",
+        "{{candidate_checks:{} candidates_accepted:{} import_attempts:{} import_cache_hits:{} import_successes_uncached:{} import_failures:{} validation_cache_hits:{} validation_cache_misses:{} validation_rejection_cooldown_hits:{} pending_prepare_imports:{} pending_prepare_reuses:{} pending_prepare_failures:{} test_only_attempts:{} test_only_rejections:{} real_submit_attempts:{} submit_rejections:{} submissions:{} presentations:{} entries:{} exits:{} first_blocker:{} last_blocker:{} blocker_set:{}}}",
         counters.candidate_checks,
         counters.candidates_accepted,
         counters.import_attempts,
@@ -350,6 +350,9 @@ fn format_direct_scanout_counters(counters: Option<&DirectScanoutCounters>) -> S
         counters.validation_cache_hits,
         counters.validation_cache_misses,
         counters.validation_rejection_cooldown_hits,
+        counters.pending_prepare_imports,
+        counters.pending_prepare_reuses,
+        counters.pending_prepare_failures,
         counters.test_only_attempts,
         counters.test_only_rejections,
         counters.real_submit_attempts,

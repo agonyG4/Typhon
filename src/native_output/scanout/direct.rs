@@ -458,6 +458,38 @@ impl DirectFramebufferCache {
         self.get_or_import_as(identity, buffer, None)
     }
 
+    /// Speculative registration must not evict live or reusable production
+    /// entries, touch their recency, or consume the last free cache slot.
+    /// Return a weak reference only for a newly imported allocation.
+    pub(crate) fn prepare_if_spare(
+        &mut self,
+        identity: &BufferIdentity,
+        buffer: &DmabufBufferHandle,
+    ) -> io::Result<Option<std::sync::Weak<ImportedDirectFramebuffer>>> {
+        let key = DmabufImageKey::from_handle(identity.id(), buffer);
+        if self.entries.contains_key(&key)
+            || self.entries.len().saturating_add(1) >= self.capacity
+        {
+            return Ok(None);
+        }
+        let framebuffer = Arc::new(ImportedDirectFramebuffer::import(
+            Arc::clone(&self.io),
+            Arc::clone(&self.cleanup_failures),
+            identity,
+            buffer,
+        )?);
+        let prepared = Arc::downgrade(&framebuffer);
+        self.imports_total = self.imports_total.saturating_add(1);
+        // A speculative entry is colder than every normally used entry.
+        // The ordinary cache lookup promotes it only when actually needed.
+        self.entries.insert(key, DirectFramebufferCacheEntry {
+            framebuffer,
+            identity: identity.downgrade(),
+            last_used: 0,
+        });
+        Ok(Some(prepared))
+    }
+
     /// Like `get_or_import`, registering the framebuffer as `fourcc` when
     /// given. The alias is cached under its own key, so the same buffer can be
     /// a primary ARGB framebuffer and an overlay XRGB one at once.
@@ -953,6 +985,52 @@ mod tests {
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.diagnostics().dead_identity_evictions_total, 1);
         assert_eq!(cache.diagnostics().imports_total, 2);
+    }
+
+    #[test]
+    fn speculative_import_is_cold_deduplicated_and_cannot_displace_production() {
+        let mut ids = oblivion_one::render_backend::buffer::BufferIdAllocator::default();
+        let mut cache = DirectFramebufferCache::with_io(
+            Arc::new(FakeIo::default()), DrmSessionGeneration::new(1).unwrap(),
+        );
+        cache.capacity = 3;
+        let first = ids.allocate().unwrap();
+        let pending = ids.allocate().unwrap();
+        let next = ids.allocate().unwrap();
+        let last = ids.allocate().unwrap();
+        let first_buffer = test_buffer(&first);
+        let pending_buffer = test_buffer(&pending);
+        let next_buffer = test_buffer(&next);
+        let last_buffer = test_buffer(&last);
+        let (resident, _) = cache.get_or_import(&first, &first_buffer).unwrap();
+        let weak = cache.prepare_if_spare(&pending, &pending_buffer).unwrap().unwrap();
+        assert_eq!(weak.strong_count(), 1);
+        assert!(cache.prepare_if_spare(&pending, &pending_buffer).unwrap().is_none());
+        assert!(cache.prepare_if_spare(&next, &next_buffer).unwrap().is_none());
+        assert_eq!(cache.diagnostics().capacity_evictions_total, 0);
+        assert_eq!(cache.diagnostics().hits_total, 0);
+        // A normal frame may use the spare slot. The next normal import
+        // preferentially evicts the unconsumed speculative allocation.
+        cache.get_or_import(&next, &next_buffer).unwrap();
+        cache.get_or_import(&last, &last_buffer).unwrap();
+        assert!(weak.upgrade().is_none());
+        assert!(Arc::ptr_eq(&resident, &cache.get_or_import(&first, &first_buffer).unwrap().0));
+    }
+
+    #[test]
+    fn speculative_registration_promotes_the_exact_cached_framebuffer() {
+        let mut ids = oblivion_one::render_backend::buffer::BufferIdAllocator::default();
+        let mut cache = DirectFramebufferCache::with_io(
+            Arc::new(FakeIo::default()), DrmSessionGeneration::new(1).unwrap(),
+        );
+        let identity = ids.allocate().unwrap();
+        let buffer = test_buffer(&identity);
+        let weak = cache.prepare_if_spare(&identity, &buffer).unwrap().unwrap();
+        let (framebuffer, hit) = cache.get_or_import(&identity, &buffer).unwrap();
+        assert!(hit);
+        assert!(weak.ptr_eq(&Arc::downgrade(&framebuffer)));
+        assert_eq!(cache.diagnostics().imports_total, 1);
+        assert_eq!(cache.diagnostics().hits_total, 1);
     }
 
     #[test]
