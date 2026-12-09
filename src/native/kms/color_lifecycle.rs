@@ -181,6 +181,115 @@ fn value(props: &[DrmProperty], name: &str) -> Option<u64> {
     props.iter().find(|p| p.name() == name).map(|p| p.value)
 }
 
+/// Exact timing, not merely the rounded refresh rate or mode name.
+fn same_timing(a: &drm_sys::drm_mode_modeinfo, b: &drm_sys::drm_mode_modeinfo) -> bool {
+    a.clock == b.clock
+        && a.hdisplay == b.hdisplay
+        && a.hsync_start == b.hsync_start
+        && a.hsync_end == b.hsync_end
+        && a.htotal == b.htotal
+        && a.hskew == b.hskew
+        && a.vdisplay == b.vdisplay
+        && a.vsync_start == b.vsync_start
+        && a.vsync_end == b.vsync_end
+        && a.vtotal == b.vtotal
+        && a.vscan == b.vscan
+        && a.flags == b.flags
+}
+
+fn advertised_mode(
+    session: &OwnedModernColorSession,
+    connector: ConnectorId,
+    expected: &drm_sys::drm_mode_modeinfo,
+) -> Result<(), AtomicKmsError> {
+    let mut modes = Vec::new();
+    let info = drm_ffi::mode::get_connector(
+        session.fd(),
+        connector.get(),
+        None,
+        None,
+        Some(&mut modes),
+        None,
+        false,
+    )
+    .map_err(|e| {
+        AtomicKmsError::new(
+            AtomicKmsErrorKind::DeviceLost,
+            format!("modern connector mode inventory: {e}"),
+        )
+        .with_errno(e.raw_os_error())
+    })?;
+    if info.connection != 1 || !modes.iter().any(|mode| same_timing(mode, expected)) {
+        return Err(invalid(
+            "modern connector no longer advertises exact mode timing",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_retained_output(
+    session: &OwnedModernColorSession,
+    p: &AtomicPipelineProperties,
+    mode: &drm_sys::drm_mode_modeinfo,
+) -> Result<(), AtomicKmsError> {
+    let fd = session.fd();
+    let crtc = super::object_properties(fd, p.crtc.get(), drm_sys::DRM_MODE_OBJECT_CRTC)?;
+    let connector =
+        super::object_properties(fd, p.connector.get(), drm_sys::DRM_MODE_OBJECT_CONNECTOR)?;
+    let primary = super::object_properties(fd, p.plane.get(), drm_sys::DRM_MODE_OBJECT_PLANE)?;
+    let bound = u64::from(p.crtc.get());
+    if value(&crtc, "ACTIVE") != Some(1)
+        || value(&connector, "CRTC_ID") != Some(bound)
+        || value(&primary, "CRTC_ID") != Some(bound)
+        || !value(&primary, "FB_ID").is_some_and(|id| id != 0)
+        || connector
+            .iter()
+            .find(|p| p.name() == "link-status")
+            .is_some_and(|p| {
+                !p.enums
+                    .iter()
+                    .any(|e| e.name == "Good" && e.value == p.value)
+            })
+    {
+        return Err(invalid(
+            "modern retained output no longer active or link unhealthy",
+        ));
+    }
+    let live = drm_ffi::mode::get_crtc(fd, p.crtc.get()).map_err(|e| {
+        AtomicKmsError::new(
+            AtomicKmsErrorKind::DeviceLost,
+            format!("modern retained CRTC: {e}"),
+        )
+        .with_errno(e.raw_os_error())
+    })?;
+    if live.mode_valid == 0 || !same_timing(&live.mode, mode) {
+        return Err(invalid("modern retained output timing changed"));
+    }
+    Ok(())
+}
+
+fn read_sink_edid(
+    session: &OwnedModernColorSession,
+    connector: ConnectorId,
+) -> Result<Option<Vec<u8>>, AtomicKmsError> {
+    let props = super::object_properties(
+        session.fd(),
+        connector.get(),
+        drm_sys::DRM_MODE_OBJECT_CONNECTOR,
+    )?;
+    match value(&props, "EDID") {
+        Some(id) if id != 0 => {
+            let id = u32::try_from(id).map_err(|_| invalid("invalid EDID blob ID"))?;
+            Ok(Some(super::property_blob(session.fd(), id)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn same_known_sink(before: Option<&[u8]>, after: Option<&[u8]>) -> bool {
+    matches!((before,after),(Some(a),Some(b)) if !a.is_empty() && a==b)
+}
+
 /// Only this output's selected primary, cursor and admitted overlays may be attached.
 /// Do not detach a plane or clone connector owned by another output.
 pub(super) fn verify_topology(
@@ -472,6 +581,7 @@ pub struct ModernColorLifecycle {
     output: OutputId,
     phase: ModernColorPhase,
     last_epoch: u64,
+    sink_edid: Option<Vec<u8>>,
 }
 
 impl ModernColorLifecycle {
@@ -505,6 +615,7 @@ impl ModernColorLifecycle {
             }
         }
         let color = DisplayColorBaseline::capture(&session, &pipeline)?;
+        let sink_edid = read_sink_edid(&session, connector)?;
         let ctm = match color.ctm {
             Some(0) => Some(OwnedCtmValue::from_bytes(&session, None)?),
             Some(id) => {
@@ -567,7 +678,37 @@ impl ModernColorLifecycle {
             output,
             phase: ModernColorPhase::Prepared,
             last_epoch: 0,
+            sink_edid,
         })
+    }
+
+    /// Read-only revalidation of the current output after a DRM uevent.
+    /// A different sink, removed timing, changed object authority or
+    /// connector color state requires a new lifecycle. No legacy refresh.
+    pub fn revalidate_hotplug(
+        &self,
+        mode: &drm_sys::drm_mode_modeinfo,
+    ) -> Result<(), AtomicKmsError> {
+        if self.phase != ModernColorPhase::Active {
+            return Err(invalid("modern hotplug requires active session"));
+        }
+        let _gate = self
+            .session
+            .commit_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        verify_topology(&self.session, &self.pipeline)?;
+        self.color.verify(&self.session, &self.pipeline)?;
+        self.session.powered_generation()?;
+        advertised_mode(&self.session, self.pipeline.connector, mode)?;
+        verify_retained_output(&self.session, &self.pipeline, mode)?;
+        let now = read_sink_edid(&self.session, self.pipeline.connector)?;
+        if !same_known_sink(self.sink_edid.as_deref(), now.as_deref()) {
+            return Err(invalid(
+                "modern hotplug sink identity changed or unavailable",
+            ));
+        }
+        Ok(())
     }
 
     /// Must run at the worker's idle control boundary. Keep the same
@@ -810,10 +951,19 @@ impl ModernColorLifecycle {
         {
             return Err(invalid("modern modeset scope mismatch"));
         }
-        self.begin_boundary()?;
+        // No executor may retain the session. Preparation failures must
+        // not revoke an otherwise valid old output epoch.
+        if self.phase == ModernColorPhase::Finished || Arc::get_mut(&mut self.session).is_none() {
+            return Err(invalid("modern modeset requires exclusive live lifecycle"));
+        }
         let p = &self.pipeline;
         verify_topology(&self.session, p)?;
         self.color.verify(&self.session, p)?;
+        advertised_mode(&self.session, p.connector, frame.mode)?;
+        let sink = read_sink_edid(&self.session, p.connector)?;
+        if self.sink_edid != sink {
+            return Err(invalid("modern modeset sink changed"));
+        }
         let geometry = AtomicPlaneGeometry::fullscreen(
             u32::from(frame.mode.hdisplay),
             u32::from(frame.mode.vdisplay),
@@ -821,14 +971,42 @@ impl ModernColorLifecycle {
         verify_framebuffer_metadata(self.session.fd(), frame.framebuffer, scope, geometry)?;
         let mode = OwnedModeBlob::from_mode(&self.session, frame.mode)?;
         let request = self.build_identity_modeset(frame, mode.id, geometry)?;
-        let fd = self.session.fd();
-        paired_submit(request, |submission, kind| {
-            if super::color::managed_crtc_ctm_revision() != Some(scope.revision) {
-                return Err(invalid("modern modeset color revision changed"));
-            }
-            self.color.verify(&self.session, p)?;
-            super::submit_atomic(fd, submission, kind, "modern identity modeset")
-        })?;
+        let test = AtomicSubmission {
+            request: request.clone(),
+            flags: AtomicCommitFlags::initial_test(),
+            user_data: 0,
+        };
+        super::submit_atomic(
+            self.session.fd(),
+            &test,
+            AtomicKmsErrorKind::TestOnlyRejected,
+            "modern identity modeset TEST_ONLY",
+        )?;
+
+        // Revalidate the cold-path facts before revoking old authority.
+        // If the real commit fails, the lifecycle remains RecoveryRequired
+        // and the caller must retain both generations of framebuffer owners.
+        verify_topology(&self.session, p)?;
+        self.color.verify(&self.session, p)?;
+        advertised_mode(&self.session, p.connector, frame.mode)?;
+        verify_framebuffer_metadata(self.session.fd(), frame.framebuffer, scope, geometry)?;
+        if self.sink_edid != read_sink_edid(&self.session, p.connector)?
+            || super::color::managed_crtc_ctm_revision() != Some(scope.revision)
+            || self.build_identity_modeset(frame, mode.id, geometry)? != request
+        {
+            return Err(invalid("modern modeset candidate changed after TEST_ONLY"));
+        }
+        self.begin_boundary()?;
+        super::submit_atomic(
+            self.session.fd(),
+            &AtomicSubmission {
+                request,
+                flags: AtomicCommitFlags::initial_real(),
+                user_data: 0,
+            },
+            AtomicKmsErrorKind::InitialCommitRejected,
+            "modern identity modeset commit",
+        )?;
         Arc::get_mut(&mut self.session)
             .expect("exclusive lifecycle session")
             .active_output = Some(ActiveColorOutput {
@@ -1016,6 +1194,39 @@ mod tests {
             )
             .unwrap();
         request
+    }
+
+    #[test]
+    fn color_lifecycle_exact_timing_and_sink_revalidation() {
+        let a = drm_sys::drm_mode_modeinfo {
+            clock: 148500,
+            hdisplay: 1920,
+            hsync_start: 2008,
+            hsync_end: 2052,
+            htotal: 2200,
+            vdisplay: 1080,
+            vsync_start: 1084,
+            vsync_end: 1089,
+            vtotal: 1125,
+            vrefresh: 60,
+            ..Default::default()
+        };
+        let mut b = a;
+        b.type_ = drm_sys::DRM_MODE_TYPE_PREFERRED;
+        b.name[0] = b'X' as _;
+        assert!(same_timing(&a, &b));
+        b.clock += 1;
+        assert!(!same_timing(&a, &b));
+        b = a;
+        b.htotal += 1;
+        assert!(!same_timing(&a, &b));
+        b = a;
+        b.flags ^= 1;
+        assert!(!same_timing(&a, &b));
+        assert!(same_known_sink(Some(&[1, 2]), Some(&[1, 2])));
+        assert!(!same_known_sink(Some(&[1, 2]), Some(&[1, 3])));
+        assert!(!same_known_sink(None, None));
+        assert!(!same_known_sink(Some(&[]), Some(&[])));
     }
 
     #[test]
@@ -1300,6 +1511,19 @@ mod tests {
         let mode = drm_ffi::mode::get_crtc(lifecycle.session.fd(), crtc.get())
             .unwrap()
             .mode;
+        advertised_mode(&lifecycle.session, connector, &mode).unwrap();
+        verify_retained_output(&lifecycle.session, pipeline, &mode).unwrap();
+        let mut bad = mode;
+        bad.clock = bad.clock.saturating_add(1);
+        assert!(advertised_mode(&lifecycle.session, connector, &bad).is_err());
+        assert!(same_known_sink(
+            lifecycle.sink_edid.as_deref(),
+            read_sink_edid(&lifecycle.session, connector)
+                .unwrap()
+                .as_deref()
+        ));
+        eprintln!("exact current timing and sink EDID revalidated; altered timing rejected");
+
         let scope = ColorProgramScope {
             output,
             epoch: 1,

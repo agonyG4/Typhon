@@ -190,12 +190,22 @@ impl NativeRuntime {
         self.output_hotplug.rescan_deferred = false;
         let delta = self.output_hotplug.inventory.diff(&next);
         self.output_hotplug.inventory = next;
-        if self.head.modern_color.is_some() && !delta.is_empty() {
-            // No hotplug migration contract yet. Quiesce before any
-            // legacy capability refresh or output reconfiguration.
-            eprintln!("native modern color: topology changed; requesting safe shutdown");
-            if let Err(error)=self.request_native_shutdown_before_child_processing(){
-                self.termination.record_cleanup_error(error.as_ref());
+        if let Some(lifecycle) = self.head.modern_color.as_ref() {
+            // Even a zero-delta uevent can replace EDID or remove a
+            // timing without changing the summary inventory. A verified
+            // same-sink event is harmless; do not rediscover legacy KMS.
+            match lifecycle.revalidate_hotplug(&self.head.target.mode) {
+                Ok(()) => {
+                    if !delta.is_empty() {
+                        eprintln!("native modern color: retained output revalidated; additional heads not admitted");
+                    }
+                }
+                Err(error) => {
+                    eprintln!("native modern color: hotplug revalidation failed: {error}; requesting safe shutdown");
+                    if let Err(error)=self.request_native_shutdown_before_child_processing(){
+                        self.termination.record_cleanup_error(error.as_ref());
+                    }
+                }
             }
             return;
         }

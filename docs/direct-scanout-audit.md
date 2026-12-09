@@ -1251,3 +1251,34 @@ modern client caps, actual DPMS ioctl, install or restart. Production
 admission, renderer equivalence and physical qualification still pending.
 Initial cargo check of executable/tests passed; final regression suite
 was queued behind simultaneous Vulkan cursor compilation.
+
+### P15.5.13 — exact mode admission and retained-output hotplug
+
+The modern lifecycle snapshots the connector EDID bytes and validates
+the complete advertised mode timing (clock, sync positions, totals,
+skew, scan and flags), not a rounded refresh rate/name. For a quiesced
+exclusive session, construct and TEST_ONLY the identity modeset before
+revoking the old epoch. Revalidate topology, common color, connector
+timing, EDID, framebuffer metadata and exact assignments before the real
+blocking commit. A preflight failure does not change the lifecycle
+phase; a real commit failure after revocation requires recovery.
+Both generations of framebuffer owners remain caller obligations.
+
+For a modern output, revalidate even summary-inventory zero-delta
+hotplug events instead of rediscovering legacy VRR properties. Require
+the same nonempty EDID, advertised timing, active CRTC, selected primary
+and connector binding, nonzero framebuffer and healthy link when
+exposed. Preserve the session on a verified retained-output event;
+request normal safe shutdown on failed revalidation. Do not automatically
+admit another head. EDID equality is a configuration check, not proof
+of unique physical monitor identity. Runtime UI mode mutations and
+cross-connector migration remain blocked pending end-to-end candidate
+scanout ownership, rollback and publication integration.
+
+Previous P15.5.12 final tests passed: 174 DRM/KMS and 3 DPMS. For this
+step the initial compiled lifecycle suite passed seven tests, including
+real NVIDIA EDID/timing inventory and rejected altered timing, and
+175 native DRM/KMS tests passed using that compiled binary. The final
+follow-up retained-link/active-binding check was added during compilation;
+final source rebuild and binary check are not yet confirmed. No real
+atomic display commit, capability activation, installation or restart.
