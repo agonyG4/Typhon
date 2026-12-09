@@ -86,6 +86,7 @@ fn test_cursor() -> NativeAtomicCursor {
                 in_formats_async: None,
                 damage_clips: None,
                 rotation: None,
+                rotation_mask: 0,
                 alpha: None,
                 pixel_blend_mode: None,
                 color_encoding: None,

@@ -125,6 +125,7 @@ pub(crate) fn direct_blocker(reason: &str) -> (&'static str, u64) {
         "direct_qualified_reservation_unavailable" => ("direct_qualified_reservation_unavailable", 1 << 50),
         "direct_validation_cooldown" => ("direct_validation_cooldown", 1 << 51),
         "primary_in_fence_invalid" => ("primary_in_fence_invalid", 1 << 52),
+        "primary_plane_rotation_unsupported" => ("primary_plane_rotation_unsupported", 1 << 53),
         _ => ("candidate_rejected", 1 << 9),
     }
 }

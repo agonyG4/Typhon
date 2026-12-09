@@ -438,6 +438,7 @@ fn full_source_to_output_geometry_scales_full_buffer_to_full_output() {
     assert_eq!(
         geometry,
         AtomicPlaneGeometry {
+            rotation: drm_sys::DRM_MODE_ROTATE_0,
             src_x: 0,
             src_y: 0,
             src_w: 1600u64 << 16,
@@ -474,6 +475,34 @@ fn cropped_primary_geometry_encodes_bounds_and_restores_identity() {
     assert!(AtomicPlaneGeometry::cropped_source_to_output(1920,1080,321,0,1600,900,1920,1080).is_err());
     assert!(AtomicPlaneGeometry::cropped_source_to_output(u32::MAX,1080,u32::MAX,0,1,1,1920,1080).is_err());
     assert!(AtomicPlaneGeometry::cropped_source_to_output(1920,1080,0,0,0,900,1920,1080).is_err());
+}
+
+#[test]
+fn primary_rotation_checks_advertised_bits_and_restores_normal() {
+    use drm_sys::*;
+    let mut pipeline = explicit_fence_pipeline();
+    let fb = FramebufferId::new(81).unwrap();
+    let normal = AtomicPlaneGeometry::fullscreen(1920,1080).unwrap();
+    let rotated = normal.with_rotation(DRM_MODE_ROTATE_270 | DRM_MODE_REFLECT_X).unwrap();
+    assert!(AtomicRequest::primary_flip_with_geometry(&pipeline, fb, rotated).is_err());
+    let mut properties = complete_plane_properties();
+    properties.push(DrmProperty::with_metadata(PropertyId::new(99).unwrap(), "rotation",
+        u64::from(DRM_MODE_ROTATE_0), Vec::new(), vec![
+            DrmPropertyEnum { value: 0, name: "rotate-0".into() },
+            DrmPropertyEnum { value: 3, name: "rotate-270".into() },
+            DrmPropertyEnum { value: 4, name: "reflect-x".into() },
+        ]));
+    pipeline.plane_props = AtomicPlaneProperties::discover(&properties).unwrap();
+    assert!(pipeline.plane_props.supports_rotation(rotated.rotation));
+    assert!(!pipeline.plane_props.supports_rotation(DRM_MODE_ROTATE_90));
+    for geometry in [rotated, normal] {
+        let request = AtomicRequest::primary_flip_with_geometry(&pipeline, fb, geometry).unwrap().serialize();
+        let assignments: std::collections::HashMap<_,_> = request.properties.into_iter().zip(request.values).collect();
+        assert_eq!(assignments[&99], u64::from(geometry.rotation));
+    }
+    assert!(normal.with_rotation(0).is_err());
+    assert!(normal.with_rotation(DRM_MODE_ROTATE_0 | DRM_MODE_ROTATE_90).is_err());
+    assert!(normal.with_rotation(DRM_MODE_ROTATE_0 | (1 << 31)).is_err());
 }
 
 #[test]

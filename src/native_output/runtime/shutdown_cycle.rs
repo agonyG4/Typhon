@@ -49,6 +49,7 @@ impl NativeRuntime {
                     .map(|ownership| super::super::kms_worker::WorkerInFlight {
                         bundle: ownership.job.identity(),
                         presentation_properties: None,
+                        primary_geometry: None,
                         token: ownership.job.token,
                         transaction_id: ownership.job.transaction_id,
                         output_generation: ownership.job.output_epoch.get(),

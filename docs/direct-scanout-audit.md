@@ -382,3 +382,51 @@ conservative initial contract, not a measured hot-path optimization.
 Confirmed geometry delta elision, rotation/reflection, fractional
 sampling and buffer-scale support are subsequent work. No real
 hardware scanout qualification or deployment was performed.
+
+### P12.2 — transformed primary geometry and confirmed deltas
+
+The opt-in geometry path now derives its raw source rectangle from the
+same SurfaceBufferMapping used by the renderer. All eight Wayland
+orientations map to DRM counterclockwise rotation and source-axis
+reflection, with reflection applied before rotation. Integer buffer
+scale is supported when the protocol mapping is valid; fractional
+logical coordinates may be accepted only when every raw crop boundary
+is an exact integer. No outward rounding of the source rectangle.
+
+Primary rotation bitmask capabilities are discovered from DRM property
+enum bit positions. Unsupported transforms are rejected before import,
+and supported combinations still require exact atomic qualification.
+The geometry value carries the rotation bitmask through the candidate,
+validation cache, lease and immutable worker payload. Identity geometry
+restores normal rotation on the return to composition. Transformed
+overlays are deliberately rejected; this is primary-plane offload only.
+Equivalent alternative reflection encodings are not yet negotiated.
+
+The worker now carries the geometry into the in-flight record and
+publishes its proof only on the matching pageflip acknowledgement.
+An exact proof in the same output/CRTC/epoch, with synchronous mode
+and no required TEST_ONLY, can omit 9 mandatory geometry writes and
+up to two optional rotation/damage writes. The existing invalidation
+and disarm rules apply. A plane-only pageflip conservatively drops the
+geometry proof, and a required test always writes full geometry.
+No extra heap allocation, timer or queue operation for the proof.
+
+The feature remains opt-in via TYPHON_DIRECT_GEOMETRY=1, with direct
+async flips and virtual-resolution coexistence disabled as in P12.1.
+The renderer's crop/orientation equivalence is tested against the
+DRM coordinate transform, not a physical display color/pixel capture.
+No hardware support, latency or GPU-power improvement is claimed
+without qualification.
+
+Reference: Linux DRM KMS rotation property and drm_rect_rotate:
+https://dri.freedesktop.org/docs/drm/gpu/drm-kms.html
+https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_rect.c
+
+Validation: library direct-scanout 70 passed, DRM/KMS 99 passed,
+native direct 350 passed (4 ignored), KMS worker 245 passed; opt-in
+fullscreen crop integration passed. All eight transformations were
+compared at two integer scales against renderer UV coordinates.
+The rotation test verifies advertised bit positions and normal-state
+restoration. The worker proof test rejects changed geometry, required
+tests, absent geometry and a different output epoch. Initial check
+identified a missing policy import, corrected before the final suites.

@@ -2294,6 +2294,7 @@ impl KmsCommitExecutor for RecordingExecutor {
         _deltas_enabled: bool,
         _confirmed: Option<(oblivion_one::compositor::OutputPresentationMode, oblivion_one::compositor::DrmContentType)>,
         _confirmed_overlays: &[oblivion_one::native::kms::AtomicOverlayUpdate],
+        _confirmed_geometry: Option<oblivion_one::native::kms::AtomicPlaneGeometry>,
     ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
         assert_eq!(overlays, job.overlay.kms_updates().unwrap().as_slice());
         self.submit(job)

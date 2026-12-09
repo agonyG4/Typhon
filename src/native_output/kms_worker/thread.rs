@@ -77,6 +77,7 @@ pub(crate) trait KmsCommitExecutor: Send + Sync {
         deltas_enabled: bool,
         confirmed: Option<(oblivion_one::compositor::OutputPresentationMode, DrmContentType)>,
         confirmed_overlays: &[AtomicOverlayUpdate],
+        _confirmed_geometry: Option<AtomicPlaneGeometry>,
     ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
         if deltas_enabled {
             self.submit_with_confirmed_planes(job, confirmed, confirmed_overlays)
@@ -898,6 +899,7 @@ impl ExecutingDirectCandidateGuard {
             Default::default()
         };
         state.inflight = Some(WorkerInFlight {
+            primary_geometry: job.primary_geometry,
             bundle,
             presentation_properties: state.property_deltas_enabled.then_some(presentation),
             token: job.token,
@@ -1463,6 +1465,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     } else {
                         None
                     };
+                    let confirmed_geometry = if deltas_enabled {
+                        state.confirmed_presentation.and_then(|proof| proof.geometry_for_job(&job))
+                    } else { None };
                     let confirmed_overlays = if deltas_enabled
                         && !job.overlay.is_unchanged()
                         && state.confirmed_presentation.is_some_and(|proof| proof.exact_overlay_domain(&job))
@@ -1505,7 +1510,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                             shared.metrics.overlay_test_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         executor.submit_with_prepared_overlays(&job, updates,
-                            deltas_enabled, confirmed, &confirmed_overlays)
+                            deltas_enabled, confirmed, &confirmed_overlays, confirmed_geometry)
                     }));
                     let submit_returned_at = monotonic_now_ns();
                     if deltas_enabled {
@@ -2635,6 +2640,7 @@ mod scaled_primary_probe_tests {
             {
                 let mut state = shared.state.lock().unwrap();
                 state.inflight = Some(WorkerInFlight {
+                    primary_geometry: job.primary_geometry,
                     bundle: job.identity(),
                     presentation_properties: enabled.then_some(values),
                     token: job.token,
@@ -2649,6 +2655,7 @@ mod scaled_primary_probe_tests {
                 if enabled {
                     state.confirmed_presentation =
                         Some(super::super::queue::ConfirmedPresentationProperties {
+                            primary_geometry: job.primary_geometry,
                             bundle: job.identity(),
                             values,
                         });

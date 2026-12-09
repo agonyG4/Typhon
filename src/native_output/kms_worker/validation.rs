@@ -221,6 +221,7 @@ impl KmsCommitWorkerHandle {
             state.confirmed_overlays = std::mem::take(&mut state.pending_overlays);
             state.confirmed_presentation = inflight.presentation_properties.map(|values| {
                 super::super::queue::ConfirmedPresentationProperties {
+                    primary_geometry: inflight.primary_geometry,
                     bundle: inflight.bundle,
                     values,
                 }

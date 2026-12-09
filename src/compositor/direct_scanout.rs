@@ -349,26 +349,32 @@ pub(crate) fn direct_offload_geometry(
     source: Option<ViewportSourceRect>, destination: Option<BufferSize>,
 ) -> Result<crate::native::kms::AtomicPlaneGeometry, DirectScanoutSceneRejection> {
     use crate::native::kms::AtomicPlaneGeometry;
-    if scale != 1 { return Err(DirectScanoutSceneRejection::BufferScaleUnsupported); }
-    if transform != wl_output::Transform::Normal {
-        return Err(DirectScanoutSceneRejection::BufferTransformUnsupported);
-    }
-    let source = source.unwrap_or(ViewportSourceRect {
-        x: 0.0, y: 0.0, width: f64::from(buffer.width), height: f64::from(buffer.height),
-    });
-    // Avoid rounding or changing the renderer's sampling contract.
-    let integer = |value: f64| {
-        (value.is_finite() && value >= 0.0 && value <= f64::from(u32::MAX)
-            && value.fract() == 0.0).then_some(value as u32)
+    use crate::compositor::geometry::{SurfaceBufferMapping, SurfaceGeometryRect, SurfaceMappingError};
+    let rotation = match transform {
+        wl_output::Transform::Normal => drm_sys::DRM_MODE_ROTATE_0,
+        wl_output::Transform::_90 => drm_sys::DRM_MODE_ROTATE_270,
+        wl_output::Transform::_180 => drm_sys::DRM_MODE_ROTATE_180,
+        wl_output::Transform::_270 => drm_sys::DRM_MODE_ROTATE_90,
+        wl_output::Transform::Flipped => drm_sys::DRM_MODE_ROTATE_0 | drm_sys::DRM_MODE_REFLECT_X,
+        wl_output::Transform::Flipped90 => drm_sys::DRM_MODE_ROTATE_90 | drm_sys::DRM_MODE_REFLECT_X,
+        wl_output::Transform::Flipped180 => drm_sys::DRM_MODE_ROTATE_180 | drm_sys::DRM_MODE_REFLECT_X,
+        wl_output::Transform::Flipped270 => drm_sys::DRM_MODE_ROTATE_270 | drm_sys::DRM_MODE_REFLECT_X,
+        _ => return Err(DirectScanoutSceneRejection::BufferTransformUnsupported),
     };
-    let (Some(x), Some(y), Some(w), Some(h)) =
-        (integer(source.x), integer(source.y), integer(source.width), integer(source.height))
-    else { return Err(DirectScanoutSceneRejection::ViewportSourceNonIdentity); };
-    if destination.unwrap_or(BufferSize { width: w, height: h }) != output {
+    let mapping = SurfaceBufferMapping::new(buffer, scale, transform,
+        source.map(|s| SurfaceGeometryRect::new(s.x, s.y, s.width, s.height)), destination)
+        .map_err(|error| match error {
+            SurfaceMappingError::BufferScaleNotIntegral => DirectScanoutSceneRejection::BufferScaleUnsupported,
+            _ => DirectScanoutSceneRejection::ViewportSourceNonIdentity,
+        })?;
+    if mapping.surface_extent() != output {
         return Err(DirectScanoutSceneRejection::ViewportDestinationNonIdentity);
     }
+    let (x, y, w, h) = mapping.integer_raw_source()
+        .ok_or(DirectScanoutSceneRejection::ViewportSourceNonIdentity)?;
     AtomicPlaneGeometry::cropped_source_to_output(buffer.width, buffer.height,
         x, y, w, h, output.width, output.height)
+        .and_then(|geometry| geometry.with_rotation(rotation))
         .map_err(|_| DirectScanoutSceneRejection::ViewportSourceNonIdentity)
 }
 
@@ -481,9 +487,60 @@ mod tests {
         assert!(direct_offload_geometry(buffer, output, 1, normal, None, None).is_err());
         assert!(direct_offload_geometry(buffer, output, 1, normal, Some(ViewportSourceRect { x: 320.5, ..crop }), Some(output)).is_err());
         assert!(direct_offload_geometry(buffer, output, 1, normal, Some(ViewportSourceRect { x: 700.0, ..crop }), Some(output)).is_err());
-        assert!(direct_offload_geometry(buffer, output, 2, normal, None, Some(output)).is_err());
-        assert!(direct_offload_geometry(buffer, output, 1, wl_output::Transform::_90, None, Some(output)).is_err());
+        assert!(direct_offload_geometry(buffer, output, 2, normal, None, Some(output)).is_ok());
+        assert!(direct_offload_geometry(buffer, output, 1, wl_output::Transform::_90, None, Some(output)).is_ok());
     }
+    #[test]
+    fn direct_geometry_transform_matches_renderer_for_all_eight_orientations() {
+        use crate::compositor::geometry::{SurfaceBufferMapping, SurfaceGeometryRect};
+        use wl_output::Transform::*;
+        use drm_sys::*;
+        let buffer = BufferSize::new(240, 160).unwrap();
+        let output = BufferSize::new(120, 80).unwrap();
+        let crop = ViewportSourceRect { x: 3.5, y: 8.0, width: 51.0, height: 33.0 };
+        for transform in [Normal, _90, _180, _270, Flipped, Flipped90, Flipped180, Flipped270] {
+            for scale in [1, 2] {
+                let mut source = crop;
+                // A half logical pixel is integral in raw pixels at scale 2.
+                if scale == 1 { source.x = 3.0; }
+                let geometry = direct_offload_geometry(buffer, output, scale, transform, Some(source), Some(output)).unwrap();
+                let mapping = SurfaceBufferMapping::new(buffer, scale, transform,
+                    Some(SurfaceGeometryRect::new(source.x, source.y, source.width, source.height)), Some(output)).unwrap();
+                let uv = mapping.source_uv_quad().unwrap();
+                let raw_width = (geometry.src_w >> 16) as f64;
+                let raw_height = (geometry.src_h >> 16) as f64;
+                let mut actual = [None; 4];
+                // Independent forward transform using drm_rect_rotate's
+                // reflection-before-counterclockwise-rotation semantics.
+                for (raw_x, raw_y) in [(0.0,0.0),(0.0,raw_height),(raw_width,raw_height),(raw_width,0.0)] {
+                    let x = if geometry.rotation & DRM_MODE_REFLECT_X != 0 { raw_width - raw_x } else { raw_x };
+                    let y = if geometry.rotation & DRM_MODE_REFLECT_Y != 0 { raw_height - raw_y } else { raw_y };
+                    let (u,v) = match geometry.rotation & 15 {
+                        DRM_MODE_ROTATE_0 => (x/raw_width, y/raw_height),
+                        DRM_MODE_ROTATE_90 => (y/raw_height, 1.0-x/raw_width),
+                        DRM_MODE_ROTATE_180 => (1.0-x/raw_width,1.0-y/raw_height),
+                        DRM_MODE_ROTATE_270 => (1.0-y/raw_height,x/raw_width),
+                        _ => unreachable!(),
+                    };
+                    let i = match (u as u32,v as u32) {(0,0)=>0,(0,1)=>1,(1,1)=>2,(1,0)=>3,_=>unreachable!()};
+                    actual[i] = Some([
+                        ((geometry.src_x >> 16) as f64 + raw_x) / f64::from(buffer.width),
+                        ((geometry.src_y >> 16) as f64 + raw_y) / f64::from(buffer.height),
+                    ]);
+                }
+                for (actual, expected) in actual.into_iter().zip([uv.top_left,uv.bottom_left,uv.bottom_right,uv.top_right]) {
+                    let actual = actual.unwrap();
+                    for axis in 0..2 {
+                        assert!((actual[axis]-f64::from(expected[axis])).abs() < 1e-6,
+                            "{transform:?} scale {scale} {actual:?} {expected:?}");
+                    }
+                }
+            }
+        }
+        assert!(direct_offload_geometry(buffer, output, 3, Normal, None, Some(output)).is_err());
+        assert!(direct_offload_geometry(buffer, output, 0, Normal, None, Some(output)).is_err());
+    }
+
     use crate::compositor::{EffectAnchorScope, EffectSceneOrder, VisualGroupId};
     use crate::effects::{
         EffectFrameDemand, EffectInstanceId, EffectParameterBlock, EffectProgramId, EffectRect,

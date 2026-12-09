@@ -1579,6 +1579,11 @@ impl AtomicEglGbmScanout {
         let atomic = kms
             .atomic()
             .expect("qualified direct scanout requires an Atomic backend");
+        if candidate.primary_geometry.is_some_and(|geometry|
+            !atomic.discovery().pipeline.plane_props.supports_rotation(geometry.rotation))
+        {
+            return Ok(DirectScanoutAttempt::Fallback("primary_plane_rotation_unsupported"));
+        }
         let release_mode = match &sync_readiness {
             DirectSyncReadiness::Qualified { release_mode, .. } => *release_mode,
             DirectSyncReadiness::Unsupported(_) => unreachable!("checked above"),

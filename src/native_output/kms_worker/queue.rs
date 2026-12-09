@@ -314,6 +314,7 @@ pub(crate) struct KmsWorkerFatalJob {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WorkerInFlight {
+    pub(crate) primary_geometry: Option<oblivion_one::native::kms::AtomicPlaneGeometry>,
     pub(crate) bundle: KmsCommitBundleIdentity,
     pub(crate) presentation_properties: Option<(
         oblivion_one::compositor::OutputPresentationMode,
@@ -482,6 +483,7 @@ pub(crate) struct KmsPrimaryGeometryProbe {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ConfirmedPresentationProperties {
+    pub(crate) primary_geometry: Option<oblivion_one::native::kms::AtomicPlaneGeometry>,
     pub(crate) bundle: KmsCommitBundleIdentity,
     pub(crate) values: (
         oblivion_one::compositor::OutputPresentationMode,
@@ -515,6 +517,15 @@ impl ConfirmedPresentationProperties {
             && self.bundle.crtc_id == job.crtc_id
             && self.values == (job.presentation_mode(), job.content_type())
             && !job.presentation_mode().is_async()
+    }
+
+    /// Only exact, pageflip-confirmed state may elide geometry. Required
+    /// qualification and a changed output lifetime always rewrite it.
+    pub(crate) fn geometry_for_job(self, job: &KmsCommitJob)
+        -> Option<oblivion_one::native::kms::AtomicPlaneGeometry>
+    {
+        self.for_job(job)?;
+        self.primary_geometry.filter(|geometry| job.primary_geometry == Some(*geometry))
     }
 
     pub(crate) fn for_job(
@@ -1442,6 +1453,32 @@ mod cancellation_tests {
     }
 
     #[test]
+    fn geometry_delta_requires_exact_confirmed_assignment_and_epoch() {
+        use oblivion_one::native::kms::AtomicPlaneGeometry;
+        use oblivion_one::compositor::{DrmContentType, OutputPresentationMode};
+        let mut job = composited_job(904, 1904);
+        job.test_policy = super::super::KmsCommitTestPolicy::from_primary(super::super::KmsTestOnlyPolicy::Skip);
+        let geometry = AtomicPlaneGeometry::fullscreen(1920,1080).unwrap();
+        job.primary_geometry = Some(geometry);
+        let proof = ConfirmedPresentationProperties {
+            bundle: job.identity(),
+            values: (OutputPresentationMode::Vsync,DrmContentType::Graphics),
+            primary_geometry: Some(geometry),
+        };
+        assert_eq!(proof.geometry_for_job(&job),Some(geometry));
+        job.primary_geometry = Some(AtomicPlaneGeometry::fullscreen(1280,720).unwrap());
+        assert_eq!(proof.geometry_for_job(&job),None);
+        job.primary_geometry = None;
+        assert_eq!(proof.geometry_for_job(&job),None);
+        job.primary_geometry = Some(geometry);
+        job.test_policy.primary = super::super::KmsTestOnlyPolicy::Required;
+        assert_eq!(proof.geometry_for_job(&job),None);
+        job.test_policy.primary = super::super::KmsTestOnlyPolicy::Skip;
+        job.output_epoch = job.output_epoch.next();
+        assert_eq!(proof.geometry_for_job(&job),None);
+    }
+
+    #[test]
     fn presentation_property_proof_is_scoped_and_never_bypasses_required_test() {
         use oblivion_one::compositor::{DrmContentType, OutputPresentationMode};
         let mut job = composited_job(904, 1904);
@@ -1449,6 +1486,7 @@ mod cancellation_tests {
             super::super::KmsCommitTestPolicy::from_primary(super::super::KmsTestOnlyPolicy::Skip);
         let values = (OutputPresentationMode::Vsync, DrmContentType::Graphics);
         let proof = ConfirmedPresentationProperties {
+            primary_geometry: None,
             bundle: job.identity(),
             values,
         };

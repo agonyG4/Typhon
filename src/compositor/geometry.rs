@@ -301,6 +301,24 @@ impl SurfaceBufferMapping {
         ))
     }
 
+    /// Exact raw crop for plane offload. Unlike damage projection, never
+    /// round a fractional sampling boundary outward.
+    pub(crate) fn integer_raw_source(self) -> Option<(u32, u32, u32, u32)> {
+        let x = self.source.x * f64::from(self.buffer_scale);
+        let y = self.source.y * f64::from(self.buffer_scale);
+        let right = (self.source.x + self.source.width) * f64::from(self.buffer_scale);
+        let bottom = (self.source.y + self.source.height) * f64::from(self.buffer_scale);
+        let a = self.transformed_point_to_raw(x, y)?;
+        let b = self.transformed_point_to_raw(right, bottom)?;
+        let integer = |value: f64| (value.is_finite() && value >= 0.0
+            && value <= f64::from(u32::MAX) && value.fract() == 0.0).then_some(value as u32);
+        let left = integer(a.0.min(b.0))?;
+        let top = integer(a.1.min(b.1))?;
+        let width = integer(a.0.max(b.0))?.checked_sub(left)?;
+        let height = integer(a.1.max(b.1))?.checked_sub(top)?;
+        (width != 0 && height != 0).then_some((left, top, width, height))
+    }
+
     fn surface_point_to_raw(self, x: f64, y: f64) -> Option<(f64, f64)> {
         let (logical_x, logical_y) = self.surface_point_to_logical(x, y)?;
         self.transformed_point_to_raw(

@@ -2,7 +2,7 @@ use super::super::payload::{KmsCursorUpdate, KmsPrimaryUpdate};
 use super::{
     AtomicKmsWorkerExecutor, KmsCommitExecutor, KmsWorkerSubmission, KmsWorkerSubmitFailure,
 };
-use crate::native_output::kms_worker::KmsCommitJob;
+use crate::native_output::kms_worker::{KmsCommitJob, KmsTestOnlyPolicy};
 use crate::native_output::presentation::cursor_trace::{
     CursorKmsAssignment, CursorKmsSubmitContext, trace_cursor_kms_submit,
 };
@@ -134,7 +134,7 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
         confirmed_overlays: &[oblivion_one::native::kms::AtomicOverlayUpdate],
     ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
         let overlay = job.overlay.kms_updates().map_err(|error| KmsWorkerSubmitFailure { error })?;
-        self.submit_with_prepared_overlays(job, &overlay, self.property_deltas, confirmed, confirmed_overlays)
+        self.submit_with_prepared_overlays(job, &overlay, self.property_deltas, confirmed, confirmed_overlays, None)
     }
 
     fn submit_with_prepared_overlays(
@@ -142,6 +142,7 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
         deltas_enabled: bool,
         confirmed: Option<(oblivion_one::compositor::OutputPresentationMode, oblivion_one::compositor::DrmContentType)>,
         confirmed_overlays: &[AtomicOverlayUpdate],
+        confirmed_geometry: Option<oblivion_one::native::kms::AtomicPlaneGeometry>,
     ) -> Result<KmsWorkerSubmission, KmsWorkerSubmitFailure> {
         let deltas_enabled = self.property_deltas && deltas_enabled;
         let confirmed = if deltas_enabled { confirmed } else { None };
@@ -234,6 +235,14 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
         } else { overlays };
         job.validate_direct_fence_before_submit()
             .map_err(|error| KmsWorkerSubmitFailure { error })?;
+        let omit_geometry = deltas_enabled && confirmed_geometry.is_some()
+            && confirmed_geometry == job.primary_geometry
+            && job.test_policy.effective() == KmsTestOnlyPolicy::Skip;
+        let geometry = if omit_geometry { None } else { job.primary_geometry };
+        let geometry_omissions = if omit_geometry {
+            let props = &self.submitter.pipeline().plane_props;
+            9 + u8::from(props.rotation.is_some()) + u8::from(props.damage_clips.is_some())
+        } else { 0 };
         let submission = match &job.primary {
             KmsPrimaryUpdate::Framebuffer {
                 framebuffer,
@@ -252,7 +261,7 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                 content_type,
                 overlay,
                 confirmed,
-                job.primary_geometry,
+                geometry,
             ) },
             KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => {
                 self.submitter.submit_overlay_only(overlay, job.token, false)
@@ -268,7 +277,7 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
         submission
             .map(|submission| KmsWorkerSubmission {
                 out_fence: submission.out_fence,
-                omitted_properties: submission.omitted_properties,
+                omitted_properties: submission.omitted_properties.saturating_add(geometry_omissions),
             })
             .map_err(|error| KmsWorkerSubmitFailure { error })
     }

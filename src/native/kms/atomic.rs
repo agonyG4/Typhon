@@ -205,6 +205,8 @@ pub fn select_overlay_planes(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AtomicPlaneGeometry {
+    /// DRM rotation/reflection bitmask; source rect remains in raw pixels.
+    pub rotation: u32,
     pub src_x: u64,
     pub src_y: u64,
     pub src_w: u64,
@@ -296,6 +298,19 @@ impl<I: ModeBlobIo> Drop for ModeBlob<I> {
 }
 
 impl AtomicPlaneGeometry {
+    pub fn with_rotation(mut self, rotation: u32) -> Result<Self, AtomicKmsError> {
+        let mask = drm_sys::DRM_MODE_ROTATE_0 | drm_sys::DRM_MODE_ROTATE_90
+            | drm_sys::DRM_MODE_ROTATE_180 | drm_sys::DRM_MODE_ROTATE_270;
+        if (rotation & mask).count_ones() != 1
+            || rotation & !(mask | drm_sys::DRM_MODE_REFLECT_X | drm_sys::DRM_MODE_REFLECT_Y) != 0
+        {
+            return Err(AtomicKmsError::new(AtomicKmsErrorKind::InvalidGeometry,
+                "invalid plane rotation bitmask"));
+        }
+        self.rotation = rotation;
+        Ok(self)
+    }
+
     pub fn fullscreen(width: u32, height: u32) -> Result<Self, AtomicKmsError> {
         Self::full_source_to_output(width, height, width, height)
     }
@@ -375,6 +390,7 @@ impl AtomicPlaneGeometry {
         let src_w = source_extent_16_16(source_width, "width")?;
         let src_h = source_extent_16_16(source_height, "height")?;
         Ok(Self {
+            rotation: drm_sys::DRM_MODE_ROTATE_0,
             src_x: 0,
             src_y: 0,
             src_w,
@@ -739,6 +755,11 @@ impl AtomicRequest {
     ) -> Result<(), AtomicKmsError> {
         let props = &overlay.property_ids;
         let plane = overlay.plane_id;
+        geometry.with_rotation(geometry.rotation)?;
+        if geometry.rotation != drm_sys::DRM_MODE_ROTATE_0 {
+            return Err(AtomicKmsError::new(AtomicKmsErrorKind::Unsupported,
+                "transformed overlays are not yet qualified"));
+        }
         self.set_overlay_plane(plane, props.fb_id, u64::from(framebuffer.get()))?;
         self.set_overlay_plane(plane, props.crtc_id, u64::from(crtc.get()))?;
         self.set_overlay_plane(plane, props.src_x, geometry.src_x)?;
@@ -984,6 +1005,11 @@ impl AtomicRequest {
         pipeline: &AtomicPipelineProperties,
         geometry: AtomicPlaneGeometry,
     ) -> Result<(), AtomicKmsError> {
+        geometry.with_rotation(geometry.rotation)?;
+        if !pipeline.plane_props.supports_rotation(geometry.rotation) {
+            return Err(AtomicKmsError::new(AtomicKmsErrorKind::Unsupported,
+                "primary plane does not advertise requested rotation"));
+        }
         self.set_plane(
             pipeline.plane,
             pipeline.plane_props.crtc_id,
@@ -1002,11 +1028,10 @@ impl AtomicRequest {
             self.set_plane(
                 pipeline.plane,
                 rotation,
-                u64::from(drm_sys::DRM_MODE_ROTATE_0),
+                u64::from(geometry.rotation),
             )?;
         }
         Ok(())
-
     }
 
     pub fn primary_flip_with_cursor(

@@ -332,6 +332,8 @@ pub struct AtomicPlaneProperties {
     pub in_formats_async: Option<PlanePropertyId>,
     pub damage_clips: Option<PlanePropertyId>,
     pub rotation: Option<PlanePropertyId>,
+    /// Bit positions advertised by the rotation bitmask property.
+    pub rotation_mask: u32,
     pub alpha: Option<PlanePropertyId>,
     pub pixel_blend_mode: Option<PlanePropertyId>,
     pub color_encoding: Option<PlanePropertyId>,
@@ -341,6 +343,11 @@ pub struct AtomicPlaneProperties {
 }
 
 impl AtomicPlaneProperties {
+    pub fn supports_rotation(&self, rotation: u32) -> bool {
+        rotation == drm_sys::DRM_MODE_ROTATE_0
+            || (self.rotation.is_some() && rotation != 0 && rotation & !self.rotation_mask == 0)
+    }
+
     /// Only the matrix and range are represented by these legacy KMS
     /// properties. The caller must independently prove format/modifier,
     /// chroma siting, geometry, color pipeline, and TEST_ONLY validity.
@@ -406,6 +413,10 @@ impl AtomicPlaneProperties {
             in_formats_async: set.optional("IN_FORMATS_ASYNC").map(PlanePropertyId),
             damage_clips: set.optional("FB_DAMAGE_CLIPS").map(PlanePropertyId),
             rotation: set.optional("rotation").map(PlanePropertyId),
+            rotation_mask: properties.iter().find(|property| property.name() == "rotation")
+                .map_or(0, |property| property.enums.iter().filter_map(|entry|
+                    u32::try_from(entry.value).ok().and_then(|bit| 1u32.checked_shl(bit)))
+                    .fold(0, |mask, bit| mask | bit)),
             alpha: set.optional("alpha").map(PlanePropertyId),
             pixel_blend_mode: set.optional("pixel blend mode").map(PlanePropertyId),
             color_encoding: set.optional("COLOR_ENCODING").map(PlanePropertyId),
