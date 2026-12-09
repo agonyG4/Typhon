@@ -109,6 +109,17 @@ impl ImportedDirectFramebuffer {
         fourcc: Option<u32>,
     ) -> io::Result<Self> {
         validate_direct_dma_buf(buffer)?;
+        Self::import_validated(io, cleanup_failures, identity, buffer, fourcc)
+    }
+
+    // Only callers that have checked their plane-specific layout may enter.
+    fn import_validated(
+        io: Arc<dyn DirectFramebufferIo>,
+        cleanup_failures: Arc<AtomicU64>,
+        identity: &BufferIdentity,
+        buffer: &DmabufBufferHandle,
+        fourcc: Option<u32>,
+    ) -> io::Result<Self> {
         let framebuffer_fourcc = fourcc.unwrap_or_else(|| buffer.format().as_fourcc());
         let key =
             DmabufImageKey::from_handle(identity.id(), buffer).with_format(framebuffer_fourcc);
@@ -499,6 +510,30 @@ impl DirectFramebufferCache {
         buffer: &DmabufBufferHandle,
         fourcc: Option<u32>,
     ) -> io::Result<(Arc<ImportedDirectFramebuffer>, bool)> {
+        // Validate before cache lookup too: a cursor import must never
+        // allow an otherwise ineligible primary buffer through a cache hit.
+        validate_direct_dma_buf(buffer)?;
+        self.get_or_import_validated(identity, buffer, fourcc)
+    }
+
+    pub(crate) fn get_or_import_cursor(
+        &mut self, identity: &BufferIdentity, buffer: &DmabufBufferHandle,
+    ) -> io::Result<(Arc<ImportedDirectFramebuffer>, bool)> {
+        use oblivion_one::render_backend::buffer::DrmFormat;
+        let [plane] = buffer.planes() else { return Err(io::Error::other("cursor requires one plane")); };
+        let descriptor = plane.descriptor();
+        let size = buffer.size();
+        if buffer.format() != DrmFormat::Argb8888 || descriptor.modifier != DrmModifier::LINEAR
+            || descriptor.plane_index != 0 || descriptor.offset % 4 != 0 || descriptor.stride % 4 != 0
+            || size.width == 0 || size.height == 0
+            || size.width.checked_mul(4).is_none_or(|minimum| descriptor.stride < minimum)
+        { return Err(io::Error::other("invalid linear ARGB cursor layout")); }
+        self.get_or_import_validated(identity, buffer, None)
+    }
+
+    fn get_or_import_validated(
+        &mut self, identity: &BufferIdentity, buffer: &DmabufBufferHandle, fourcc: Option<u32>,
+    ) -> io::Result<(Arc<ImportedDirectFramebuffer>, bool)> {
         let mut key = DmabufImageKey::from_handle(identity.id(), buffer);
         if let Some(fourcc) = fourcc {
             key = key.with_format(fourcc);
@@ -514,7 +549,7 @@ impl DirectFramebufferCache {
                 "direct scanout framebuffer cache is full of live frames",
             ));
         }
-        let framebuffer = Arc::new(ImportedDirectFramebuffer::import_as(
+        let framebuffer = Arc::new(ImportedDirectFramebuffer::import_validated(
             Arc::clone(&self.io),
             Arc::clone(&self.cleanup_failures),
             identity,

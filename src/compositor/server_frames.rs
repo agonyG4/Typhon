@@ -610,6 +610,31 @@ impl OwnCompositorServer {
         &self.state.kms_buffer_owners
     }
 
+    /// Acquire a physical-use guard only for the currently published cursor
+    /// attachment and its exact commit. Explicit acquire points have already
+    /// passed the surface-transaction publication gate. The caller must
+    /// separately capture implicit synchronization and retain the guard
+    /// until every queued, submitted and presented use has retired.
+    pub fn acquire_cursor_kms_buffer_use(
+        &self,
+        surface_id: u32,
+        buffer_id: u64,
+        commit_sequence: SurfaceCommitSequence,
+    ) -> Option<crate::native::kms_buffer_ownership::KmsBufferUse> {
+        let cursor = self.state.client_cursor_render_state()?;
+        let surface = cursor.surface;
+        if surface.surface_id != surface_id
+            || surface.buffer_id().get() != buffer_id
+            || surface.commit_sequence != commit_sequence
+            || surface.dmabuf_handle().is_none()
+            || self.state.active_dmabuf_buffers.get(&surface_id)
+                .is_none_or(|obligation| obligation.buffer_id.get() != buffer_id)
+        {
+            return None;
+        }
+        Some(self.state.kms_buffer_owners.acquire(buffer_id))
+    }
+
     /// Releases superseded DMA-BUFs at their last use; `scanout_holds` names
     /// buffer ids a KMS plane still holds. See
     /// `CompositorState::release_superseded_dmabufs_at_last_use`.

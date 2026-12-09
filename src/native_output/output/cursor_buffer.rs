@@ -322,10 +322,21 @@ fn remove_failed_cursor_framebuffer(drm: BorrowedFd<'_>, framebuffer: Framebuffe
 pub(crate) struct CursorFramebufferPin {
     framebuffer: FramebufferId,
     #[allow(dead_code)]
-    lease: Arc<()>,
+    owner: CursorFramebufferPinOwner,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+enum CursorFramebufferPinOwner {
+    Pool(Arc<()>),
+    // Retain protocol and GEM ownership together. No extra allocation per pin.
+    Dmabuf(Arc<super::cursor_dmabuf_lease::CursorDmabufLease>),
 }
 
 impl CursorFramebufferPin {
+    pub(crate) fn for_dmabuf(lease: Arc<super::cursor_dmabuf_lease::CursorDmabufLease>) -> Self {
+        Self { framebuffer: lease.framebuffer_id(), owner: CursorFramebufferPinOwner::Dmabuf(lease) }
+    }
     pub(crate) fn framebuffer_id(&self) -> FramebufferId {
         self.framebuffer
     }
@@ -334,13 +345,16 @@ impl CursorFramebufferPin {
     pub(crate) fn for_test(framebuffer: u32, lease: Arc<()>) -> Self {
         Self {
             framebuffer: FramebufferId::new(framebuffer).expect("test framebuffer is nonzero"),
-            lease,
+            owner: CursorFramebufferPinOwner::Pool(lease),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn is_job_owned(&self) -> bool {
-        Arc::strong_count(&self.lease) > 1
+        match &self.owner {
+            CursorFramebufferPinOwner::Pool(lease) => Arc::strong_count(lease) > 1,
+            CursorFramebufferPinOwner::Dmabuf(lease) => Arc::strong_count(lease) > 1,
+        }
     }
 }
 
@@ -530,7 +544,7 @@ impl AtomicCursorResources {
             .or_else(|| self.retired.iter().find(|buffer| matches(buffer)))
             .map(|buffer| CursorFramebufferPin {
                 framebuffer,
-                lease: Arc::clone(&buffer.lease),
+                owner: CursorFramebufferPinOwner::Pool(Arc::clone(&buffer.lease)),
             })
     }
 
