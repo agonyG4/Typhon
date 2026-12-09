@@ -712,3 +712,50 @@ assertion failure, not reproduced serially. No physical scanout or
 color measurement, installation, or session restart.
 
 Native executable cargo check passed (four existing dead-code warnings).
+
+### P15.4 — normalized RGB transform optimizer
+
+Reference RGB conversion derives D65 primary matrices from chromaticities
+for sRGB/Rec.709, Display P3 and BT.2020; compose source RGB to XYZ and
+destination XYZ to RGB, folding the explicit peak-luminance ratio into
+a single linear matrix. Reference evaluation supports linear, piecewise
+sRGB, gamma 2.2 and ST 2084 PQ. PQ always uses a 10,000-nit normalization;
+the DRM PQ 125 named curve is deliberately not treated as normalized PQ.
+This model is display-referred full-range RGB, not YCbCr, scene-referred
+HLG, arbitrary ICC or different whitepoints. Peak nits is the luminance
+of normalized linear white, not diffuse white or HDR metadata.
+
+Before planning, prove range over the entire normalized linear RGB cube
+using row minima/maxima (with floating-point endpoint tolerance). Return
+a fallback reason when gamut mapping or tone mapping would be required;
+do not silently clip or invent a rendering intent. This is a routing
+decision, not an implementation of renderer tone mapping. The optimizer
+first tries identity bypass or named curves plus a fused linear matrix.
+Then it tries a combined separable 1D LUT when gamuts are identical;
+finally tries ordered decode/matrix/encode candidates using advertised
+linear-interpolation LUT sizes and named curves. LUT generation is
+bounded to 16 distinct sizes of at most 16,384 entries, and performed
+offline. Samples use a uniform grid with sixteen subdivisions per LUT
+interval, including the quantized knot values. Caller supplies a maximum
+sampled per-stage error; it is not a continuous error bound, a bound on
+the entire composed transform, or a guarantee of hardware precision.
+The S31.32 matrix quantization is separate from this LUT statistic.
+
+Reference checks include known sRGB-to-BT.2020 matrix, D65 preservation,
+nine gamut inverse pairs, 3,000 transfer round trips, ST 2084 100-nit
+reference code, luminance scaling, range rejection, named-curve preference,
+fused LUT, ordered stages and precision rejection. Initial test expected
+1024 entries to approximate the inverse sRGB transfer below 1e-4;
+observed sampled error about 2.448e-4. Corrected the fixture to require
+2048 entries for the encode stage and retained explicit 1024 rejection.
+Read-only NVIDIA primary inventory compiled a seven-assignment program
+with one 1024-entry LUT for sRGB decode; sampled error 3.81e-7.
+No atomic property submission, physical color accuracy measurement,
+production capability enablement, renderer integration or HDR activation.
+
+References: https://docs.kernel.org/gpu/drm-kms.html
+https://www.w3.org/TR/css-color-4/
+
+Final validation: five optimizer tests passed (including real inventory),
+150 native::kms library tests passed serially; executable cargo check
+passed with four existing dead-code warnings.

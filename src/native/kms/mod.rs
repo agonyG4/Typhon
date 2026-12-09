@@ -3,6 +3,7 @@ mod backend;
 pub mod color;
 pub mod color_pipeline;
 pub mod color_program;
+pub mod color_transform;
 mod ioctl;
 mod legacy;
 mod properties;
