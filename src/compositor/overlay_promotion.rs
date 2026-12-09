@@ -100,6 +100,8 @@ pub struct OverlayPromotionCandidate {
     /// square window; for a rounded one, the interior inside the corner arcs,
     /// so the primary plane keeps drawing the rounded ring around it.
     pub promoted: SurfaceTargetRect,
+    /// Exact full-window offload, or None for the existing aligned 1:1 path.
+    pub offload_geometry: Option<crate::native::kms::AtomicPlaneGeometry>,
     /// The buffer is ARGB8888 but the client declared the promoted part
     /// opaque, so it may be scanned out as XRGB8888 (same bytes, alpha
     /// ignored).

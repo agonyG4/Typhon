@@ -430,3 +430,45 @@ The rotation test verifies advertised bit positions and normal-state
 restoration. The worker proof test rejects changed geometry, required
 tests, absent geometry and a different output epoch. Initial check
 identified a missing policy import, corrected before the final suites.
+
+### P12.3 — exact transformed overlay candidates and split coverage
+
+Under the existing TYPHON_DIRECT_GEOMETRY=1 experiment, a non-identity
+overlay candidate can carry an exact raw crop, transform and output
+rectangle derived from the common Wayland surface mapping. Initially
+limit this to intrinsically opaque RGB and complete unrounded window
+destinations: scaled sampling of a partial ARGB opaque region or rounded
+interior is not independently qualified. Legacy 1:1 rounded windows
+retain their existing aligned inward crop. Never align a transformed
+destination by pretending its coordinates are raw buffer coordinates.
+
+The reactor independently validates source bounds, integer sampling
+boundaries, rotation and output bounds. Solver edges now require plane
+format/modifier and advertised rotation compatibility. Scaler range,
+driver-specific alignment and shared hardware bandwidth are still
+validated by the exact combined atomic TEST_ONLY, not inferred from
+static support. Rotation is included in the overlay property writes,
+including restoration to normal, and batch preflight checks transform
+support before appending any overlay assignment.
+
+For opt-in split primary, the physical coverage complement uses exact
+destination rectangles. The required attachment contract preserves the
+entire source/transform/plane/framebuffer assignment; a changed crop
+or rotation cannot satisfy it. Independent refresh and equivalent
+primary retirement stay restricted to legacy overlays. The optional
+combined-test cache now scopes its proof to confirmed primary geometry
+as well as the full overlay assignment. Existing safety gates for
+effects, geometry/scene lifetime, allocation feedback and capture stay
+in place. Corrected potential unsigned overflow in alignment rounding.
+
+No installation, real KMS scanout or GPU-time measurement. Default
+production promotion remains unchanged, and this is not a claim of
+driver support for every transformed assignment.
+
+Validation: library overlay 50 passed, opt-in transformed scene 1 passed,
+native overlay 61 passed, KMS worker 246 passed, native direct 351 passed
+(4 ignored), primary coverage 6 passed. The new tests verify exact
+transformed crop, output/source bounds, per-plane rotation capability,
+preflight without partial assignments, exact split coverage and cache
+invalidation on primary/overlay geometry changes. Initial compile caught
+a missing geometry import, corrected before the final suites.

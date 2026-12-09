@@ -466,6 +466,14 @@ pub struct AtomicOverlayPlaneProperties {
 }
 
 impl AtomicOverlayPlaneProperties {
+    /// Static filtering only: scaler limits and shared bandwidth remain
+    /// subject to an exact combined atomic test.
+    pub fn supports_geometry(&self, format: u32, modifier: u64, geometry: super::AtomicPlaneGeometry) -> bool {
+        self.supports(format, modifier)
+            && self.property_ids.supports_rotation(geometry.rotation)
+            && geometry.has_integer_source()
+    }
+
     /// Whether the plane can scan out `format` with `modifier`.
     pub fn supports(&self, format: u32, modifier: u64) -> bool {
         if self.scanout_formats.is_empty() {

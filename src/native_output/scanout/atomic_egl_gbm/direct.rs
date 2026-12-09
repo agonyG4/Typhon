@@ -1,4 +1,5 @@
 use super::*;
+use oblivion_one::native::kms::AtomicPlaneGeometry;
 use crate::native_output::kms_worker::KmsTestOnlyPolicy;
 use crate::native_output::presentation::plane::CursorRevision;
 use crate::native_output::presentation::transaction::{
@@ -378,7 +379,7 @@ impl FrozenOverlayPlan {
 fn full_surface_overlay_geometry(candidate: &oblivion_one::compositor::OverlayPromotionCandidate)
     -> Option<oblivion_one::native::kms::AtomicPlaneGeometry>
 {
-    if candidate.promoted != candidate.target { return None; }
+    if candidate.promoted != candidate.target || candidate.offload_geometry.is_some() { return None; }
     let target = candidate.target;
     oblivion_one::native::kms::AtomicPlaneGeometry::window_at(
         u32::try_from(target.x()).ok()?, u32::try_from(target.y()).ok()?,
@@ -390,16 +391,39 @@ fn overlay_region_in_bounds(
     geometry: oblivion_one::native::kms::AtomicPlaneGeometry,
     buffer_width: u32, buffer_height: u32, output_width: u32, output_height: u32,
 ) -> bool {
-    // Require exact 1:1 integer sampling, not a scaled or fractional plane.
+    if !geometry.is_untransformed_one_to_one() { return false; }
+    overlay_offload_region_in_bounds(geometry, buffer_width, buffer_height, output_width, output_height)
+}
+
+fn overlay_offload_region_in_bounds(
+    geometry: AtomicPlaneGeometry, buffer_width: u32, buffer_height: u32,
+    output_width: u32, output_height: u32,
+) -> bool {
+    // The scene already proved the mapping; independently bound the exact
+    // source and destination before allowing the solver to use this edge.
     let fixed = |extent: u32| u64::from(extent) << 16;
     geometry.crtc_w != 0 && geometry.crtc_h != 0
-        && geometry.src_x & 0xffff == 0 && geometry.src_y & 0xffff == 0
-        && geometry.crtc_w.checked_mul(65536) == Some(geometry.src_w)
-        && geometry.crtc_h.checked_mul(65536) == Some(geometry.src_h)
+        && geometry.has_integer_source()
+        && geometry.with_rotation(geometry.rotation).is_ok()
         && geometry.src_x.checked_add(geometry.src_w).is_some_and(|end| end <= fixed(buffer_width))
         && geometry.src_y.checked_add(geometry.src_h).is_some_and(|end| end <= fixed(buffer_height))
         && geometry.crtc_x.checked_add(geometry.crtc_w).is_some_and(|end| end <= u64::from(output_width))
         && geometry.crtc_y.checked_add(geometry.crtc_h).is_some_and(|end| end <= u64::from(output_height))
+}
+
+#[test]
+fn overlay_offload_bounds_validate_transformed_source_independent_of_destination() {
+    let mut geometry = AtomicPlaneGeometry::cropped_source_to_output(640,480,40,20,320,240,160,200)
+        .unwrap().with_rotation(8).unwrap();
+    geometry.crtc_x = 100;
+    geometry.crtc_y = 60;
+    assert!(overlay_offload_region_in_bounds(geometry,640,480,260,260));
+    assert!(!overlay_region_in_bounds(geometry,640,480,260,260));
+    assert!(!overlay_offload_region_in_bounds(geometry,359,480,260,260));
+    assert!(!overlay_offload_region_in_bounds(geometry,640,259,260,260));
+    assert!(!overlay_offload_region_in_bounds(geometry,640,480,259,260));
+    assert!(!overlay_offload_region_in_bounds(AtomicPlaneGeometry { src_w: geometry.src_w+1, ..geometry },640,480,260,260));
+    assert!(!overlay_offload_region_in_bounds(AtomicPlaneGeometry { rotation: 0, ..geometry },640,480,260,260));
 }
 
 #[test]
@@ -844,7 +868,8 @@ impl AtomicEglGbmScanout {
                 std::sync::Arc::clone(&self.direct.live_lease_count), server.kms_buffer_owners());
             attachments.try_push_leaf(KmsOverlayUpdate::Attach { framebuffer: framebuffer_id, geometry: frozen.geometry, lease }).ok()?;
         }
-        let coverage = PrimaryCoverage::split(self.width, self.height, &attachments.kms_updates().ok()?)?;
+        let coverage = PrimaryCoverage::split_with_geometry(self.width, self.height,
+            &attachments.kms_updates().ok()?, oblivion_one::compositor::direct_geometry_enabled())?;
         plan.required = Some(attachments);
         Some(coverage)
     }
@@ -923,7 +948,8 @@ impl AtomicEglGbmScanout {
             );
             // Only the stricter multi-window eligibility proof authorizes
             // independent retirement. Full primary composition is unchanged.
-            let lease = if super::super::atomic_direct::multi_overlay_enabled() {
+            let lease = if super::super::atomic_direct::multi_overlay_enabled()
+                && candidate.offload_geometry.is_none() {
                 lease.with_equivalent_primary(primary_token)
             } else { lease };
             let lease = if full_surface { lease.with_refresh_primary(primary_token) } else { lease };
@@ -1004,22 +1030,30 @@ impl AtomicEglGbmScanout {
             ));
             return None;
         }
-        let promoted = candidate.promoted;
-        let (Ok(src_x), Ok(src_y)) = (
-            u32::try_from(promoted.x().saturating_sub(candidate.target.x())),
-            u32::try_from(promoted.y().saturating_sub(candidate.target.y())),
-        ) else {
-            return None;
+        let geometry = if let Some(geometry) = candidate.offload_geometry {
+            // Never align a scaled or transformed crop in destination
+            // coordinates: this would silently change its source sampling.
+            if !overlay_offload_region_in_bounds(geometry, candidate.buffer_size.width,
+                candidate.buffer_size.height, candidate.output_size.width, candidate.output_size.height)
+            { return None; }
+            geometry
+        } else {
+            let promoted = candidate.promoted;
+            let src_x = u32::try_from(promoted.x().checked_sub(candidate.target.x())?).ok()?;
+            let src_y = u32::try_from(promoted.y().checked_sub(candidate.target.y())?).ok()?;
+            let (x, y, src_x, src_y, width, height) = align_overlay_crop(
+                overlay_crop_alignment(), (candidate.target.x(), candidate.target.y()),
+                (src_x, src_y), (promoted.width(), promoted.height()),
+            )?;
+            let geometry = AtomicPlaneGeometry::window_region(src_x, src_y, x, y, width, height).ok()?;
+            if !overlay_region_in_bounds(geometry, candidate.buffer_size.width, candidate.buffer_size.height,
+                candidate.output_size.width, candidate.output_size.height) { return None; }
+            geometry
         };
-        let (x, y, src_x, src_y, width, height) = match align_overlay_crop(
-            overlay_crop_alignment(),
-            (candidate.target.x(), candidate.target.y()),
-            (src_x, src_y),
-            (promoted.width(), promoted.height()),
-        ) {
-            Some(aligned) => aligned,
-            None => return None,
-        };
+        let (x, y, width, height) = (
+            u32::try_from(geometry.crtc_x).ok()?, u32::try_from(geometry.crtc_y).ok()?,
+            u32::try_from(geometry.crtc_w).ok()?, u32::try_from(geometry.crtc_h).ok()?,
+        );
         let seen = (candidate.surface_id, x, y, width, height);
         let stable = if multi {
             let count = super::super::atomic_direct::next_overlay_offer_count(previous_offers, seen);
@@ -1037,16 +1071,6 @@ impl AtomicEglGbmScanout {
         else {
             return None;
         };
-        let Ok(geometry) = oblivion_one::native::kms::AtomicPlaneGeometry::window_region(
-            src_x, src_y, x, y, width, height,
-        ) else {
-            direct_scanout_debug("overlay promotion: invalid window geometry");
-            return None;
-        };
-        if !overlay_region_in_bounds(geometry, candidate.buffer_size.width, candidate.buffer_size.height,
-            candidate.output_size.width, candidate.output_size.height) {
-            return None;
-        }
         // An ARGB buffer the client declared opaque is scanned out as XRGB.
         let scanout_fourcc = if candidate.opaque_alias {
             oblivion_one::render_backend::buffer::DrmFormat::XRGB8888_FOURCC
@@ -1057,7 +1081,7 @@ impl AtomicEglGbmScanout {
             self.direct.overlay_ownership.presented_lease(*id).is_some_and(|lease| lease.surface_id() == candidate.surface_id));
         let mut eligible_planes = smallvec::SmallVec::<[u32; 4]>::new();
         for overlay in overlays {
-            if overlay.supports(scanout_fourcc, modifier) {
+            if overlay.supports_geometry(scanout_fourcc, modifier, geometry) {
                 if Some(overlay.plane_id.get()) == previous {
                     eligible_planes.insert(0, overlay.plane_id.get());
                 } else {
@@ -2990,10 +3014,10 @@ fn align_overlay_crop(
     (width, height): (u32, u32),
 ) -> Option<(u32, u32, u32, u32, u32, u32)> {
     let align = align.max(1);
-    let up = |value: u32| value.div_ceil(align) * align;
+    let up = |value: u32| value.div_ceil(align).checked_mul(align);
     let down = |value: u32| value / align * align;
-    let left = up(src_x);
-    let top = up(src_y);
+    let left = up(src_x)?;
+    let top = up(src_y)?;
     let right = down(src_x.checked_add(width)?);
     let bottom = down(src_y.checked_add(height)?);
     if right <= left || bottom <= top {

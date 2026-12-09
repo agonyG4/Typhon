@@ -26,15 +26,23 @@ impl PrimaryCoverage {
     /// The caller must separately prove opacity, color, stacking and ownership.
     #[allow(dead_code, reason = "split primary renderer qualification before KMS admission")]
     pub(crate) fn split(width: u32, height: u32, updates: &[AtomicOverlayUpdate]) -> Option<Self> {
+        Self::split_with_geometry(width, height, updates, false)
+    }
+
+    /// Coverage is the destination rectangle, independent of its source
+    /// orientation. The frozen candidate must independently prove mapping
+    /// and opacity, and the exact attachment must be mandatory at commit.
+    pub(crate) fn split_with_geometry(width: u32, height: u32, updates: &[AtomicOverlayUpdate],
+        allow_offload: bool) -> Option<Self> {
         let output = EffectRect::new(0, 0, width, height)?;
         if updates.is_empty() || updates.len() > 8 { return None; }
         let mut regions = smallvec::SmallVec::<[EffectRect; 8]>::new();
         for (index, update) in updates.iter().enumerate() {
             let AtomicOverlayUpdate::Attach { geometry, .. } = update else { return None; };
             if updates[..index].iter().any(|other| other.plane_id() == update.plane_id())
-                || geometry.src_x & 0xffff != 0 || geometry.src_y & 0xffff != 0
-                || geometry.crtc_w.checked_mul(65536) != Some(geometry.src_w)
-                || geometry.crtc_h.checked_mul(65536) != Some(geometry.src_h)
+                || !geometry.has_integer_source()
+                || geometry.with_rotation(geometry.rotation).is_err()
+                || (!allow_offload && !geometry.is_untransformed_one_to_one())
             { return None; }
             let region = EffectRect::new(
                 i32::try_from(geometry.crtc_x).ok()?, i32::try_from(geometry.crtc_y).ok()?,
@@ -186,6 +194,25 @@ mod tests {
         assert_eq!(planner.plan_required_commit(OutputDamage::Empty,BufferAge::Value(2)).repair_damage,damage);
         assert_eq!(planner.plan_required_commit(OutputDamage::Empty,BufferAge::Value(1)).repair_damage,OutputDamage::Empty);
         assert_eq!(planner.plan(OutputDamage::Empty,BufferAge::Value(0)).mode,RepaintMode::Skip);
+    }
+
+    #[test]
+    fn split_offload_excludes_exact_destination_and_requires_exact_transform() {
+        let mut geometry = AtomicPlaneGeometry::full_source_to_output(80,60,30,40).unwrap()
+            .with_rotation(8).unwrap();
+        geometry.crtc_x=10;
+        geometry.crtc_y=20;
+        let update = |geometry| AtomicOverlayUpdate::Attach {
+            plane_id: PlaneId::new(8).unwrap(), framebuffer: FramebufferId::new(70).unwrap(),geometry,
+        };
+        let a = update(geometry);
+        assert!(PrimaryCoverage::split(100,100,&[a]).is_none());
+        let coverage = PrimaryCoverage::split_with_geometry(100,100,&[a],true).unwrap();
+        assert!(coverage.covers_with(&[a]));
+        assert!(!coverage.covers_with(&[update(AtomicPlaneGeometry { rotation: 1, ..geometry })]));
+        assert!(!coverage.covers_with(&[update(AtomicPlaneGeometry { src_x: 1<<16, ..geometry })]));
+        assert_eq!(coverage.missing_pixels().pixels(100,100),Some(1200));
+        assert!(PrimaryCoverage::split_with_geometry(100,100,&[update(AtomicPlaneGeometry {src_w: 1, ..geometry})],true).is_none());
     }
 
     #[test]

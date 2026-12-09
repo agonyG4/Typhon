@@ -298,6 +298,21 @@ impl<I: ModeBlobIo> Drop for ModeBlob<I> {
 }
 
 impl AtomicPlaneGeometry {
+    /// The source rectangle is representable without fractional pixels.
+    pub fn has_integer_source(self) -> bool {
+        self.src_w != 0 && self.src_h != 0
+            && (self.src_x | self.src_y | self.src_w | self.src_h) & 0xffff == 0
+            && [self.src_x, self.src_y, self.src_w, self.src_h].into_iter()
+                .all(|value| value <= u64::from(u32::MAX))
+    }
+
+    pub fn is_untransformed_one_to_one(self) -> bool {
+        self.rotation == drm_sys::DRM_MODE_ROTATE_0
+            && self.has_integer_source()
+            && self.crtc_w.checked_mul(65536) == Some(self.src_w)
+            && self.crtc_h.checked_mul(65536) == Some(self.src_h)
+    }
+
     pub fn with_rotation(mut self, rotation: u32) -> Result<Self, AtomicKmsError> {
         let mask = drm_sys::DRM_MODE_ROTATE_0 | drm_sys::DRM_MODE_ROTATE_90
             | drm_sys::DRM_MODE_ROTATE_180 | drm_sys::DRM_MODE_ROTATE_270;
@@ -756,9 +771,9 @@ impl AtomicRequest {
         let props = &overlay.property_ids;
         let plane = overlay.plane_id;
         geometry.with_rotation(geometry.rotation)?;
-        if geometry.rotation != drm_sys::DRM_MODE_ROTATE_0 {
+        if !props.supports_rotation(geometry.rotation) {
             return Err(AtomicKmsError::new(AtomicKmsErrorKind::Unsupported,
-                "transformed overlays are not yet qualified"));
+                "overlay plane does not advertise requested rotation"));
         }
         self.set_overlay_plane(plane, props.fb_id, u64::from(framebuffer.get()))?;
         self.set_overlay_plane(plane, props.crtc_id, u64::from(crtc.get()))?;
@@ -774,7 +789,7 @@ impl AtomicRequest {
             self.set_overlay_plane(plane, damage_clips, 0)?;
         }
         if let Some(rotation) = props.rotation {
-            self.set_overlay_plane(plane, rotation, u64::from(drm_sys::DRM_MODE_ROTATE_0))?;
+            self.set_overlay_plane(plane, rotation, u64::from(geometry.rotation))?;
         }
         if let Some(fd) = in_fence_fd {
             let property = props.in_fence_fd.ok_or_else(|| {
@@ -812,6 +827,13 @@ impl AtomicRequest {
                 .ok_or_else(|| AtomicKmsError::new(AtomicKmsErrorKind::MissingObject, "invalid overlay plane in batch"))?;
             if updates[..index].iter().any(|previous| previous.plane_id() == id) {
                 return Err(AtomicKmsError::new(AtomicKmsErrorKind::DuplicateAssignment, "duplicate overlay plane in batch"));
+            }
+            if let AtomicOverlayUpdate::Attach { geometry, .. } = update {
+                geometry.with_rotation(geometry.rotation)?;
+                if !overlay.property_ids.supports_rotation(geometry.rotation) {
+                    return Err(AtomicKmsError::new(AtomicKmsErrorKind::Unsupported,
+                        "overlay plane does not advertise requested rotation"));
+                }
             }
             resolved.push(overlay);
         }

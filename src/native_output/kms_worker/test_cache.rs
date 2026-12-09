@@ -23,6 +23,7 @@ struct Scope {
     pool: u64,
     clock: u64,
     color_revision: u64,
+    primary_geometry: Option<oblivion_one::native::kms::AtomicPlaneGeometry>,
     content: DrmContentType,
     cursor: PresentedCursorState,
     overlays: ConfirmedOverlayAssignments,
@@ -48,6 +49,7 @@ impl OptionalOverlayTestKey {
                     && proof.bundle.output_id == self.scope.output
                     && proof.bundle.output_generation == self.scope.generation
                     && proof.bundle.crtc_id == self.scope.crtc
+                    && proof.primary_geometry == self.scope.primary_geometry
                     && proof.values == (OutputPresentationMode::Vsync, self.scope.content))
             && state.confirmed_overlays.len() == self.scope.overlays.len()
             && self.scope.overlays.iter().all(|update| state.confirmed_overlays.contains(update))
@@ -72,6 +74,7 @@ impl OptionalOverlayTestKey {
         let confirmed = state.confirmed_presentation?;
         if pool != pool_generation || !confirmed.exact_overlay_domain(job)
             || confirmed.bundle.token != token || job.cursor_delivery != snapshot.cursor.delivery
+            || confirmed.primary_geometry != job.primary_geometry
         { return None; }
         if overlays.is_empty() || overlays.len() != state.confirmed_overlays.len()
             || overlays.iter().any(|u| !matches!(u, AtomicOverlayUpdate::Attach { .. })
@@ -81,7 +84,7 @@ impl OptionalOverlayTestKey {
         overlays.sort_unstable_by_key(|u| u.plane_id().get());
         Some(Self { scope: Scope { output: job.output_id, generation: job.output_epoch.get(),
             crtc: job.crtc_id, pool, clock: target.clock_generation, color_revision: color_revision?, content: job.content_type(),
-            cursor: snapshot.cursor, overlays }, from, to: framebuffer.get(), base_token: token })
+            primary_geometry: job.primary_geometry, cursor: snapshot.cursor, overlays }, from, to: framebuffer.get(), base_token: token })
     }
 }
 
@@ -127,7 +130,7 @@ mod tests {
     fn key(from: u32,to: u32,base: u64) -> OptionalOverlayTestKey {
         OptionalOverlayTestKey { scope: Scope { output: OutputId::from_raw(1).unwrap(),
             generation: 1, crtc: 7, pool: 2, clock: 1, color_revision: 0, content: DrmContentType::Graphics,
-            cursor: PresentedCursorState::hidden(), overlays: smallvec::smallvec![AtomicOverlayUpdate::Attach {
+            primary_geometry: None, cursor: PresentedCursorState::hidden(), overlays: smallvec::smallvec![AtomicOverlayUpdate::Attach {
                 plane_id: PlaneId::new(8).unwrap(), framebuffer: FramebufferId::new(70).unwrap(),
                 geometry: AtomicPlaneGeometry::window_at(10,10,20,20).unwrap(),
             }] }, from,to,base_token:token(base) }
@@ -149,6 +152,23 @@ mod tests {
         assert!(!cache.lookup(&key(42,41,4)));
         cache.record_submission(key(42,41,4),token(5));
         assert!(!cache.lookup(&key(42,41,6)));
+    }
+
+    #[test]
+    fn cache_rejects_changed_primary_or_overlay_transform() {
+        let mut cache = OptionalOverlayTestCache::default();
+        cache.record_submission(key(41,42,1),token(2));
+        cache.record_submission(key(42,41,2),token(3));
+        assert!(cache.lookup(&key(41,42,3)));
+        let mut changed = key(41,42,3);
+        changed.scope.primary_geometry = Some(AtomicPlaneGeometry::fullscreen(1920,1080).unwrap());
+        assert!(!cache.lookup(&changed));
+        cache.record_submission(key(41,42,3),token(4));
+        cache.record_submission(key(42,41,4),token(5));
+        let mut changed = key(41,42,5);
+        let AtomicOverlayUpdate::Attach { geometry, .. } = &mut changed.scope.overlays[0] else { panic!() };
+        geometry.rotation = 8;
+        assert!(!cache.lookup(&changed));
     }
 
     #[test]

@@ -223,19 +223,30 @@ impl CompositorState {
                 };
                 let target_size = BufferSize::new(selection.target.width(), selection.target.height())
                     .ok_or(Reject::OutsideOutput)?;
-                if buffer.size() != target_size
-                    || direct_scanout_viewport_compatibility(
-                        buffer.size(),
-                        target_size,
-                        source.buffer_scale,
-                        source.buffer_transform,
-                        source.viewport_source,
-                        source.viewport_destination,
-                    )
-                    .is_err()
-                {
-                    return Err(Reject::BufferNotOneToOne);
-                }
+                let identity_mapping = buffer.size() == target_size
+                    && direct_scanout_viewport_compatibility(
+                        buffer.size(), target_size, source.buffer_scale, source.buffer_transform,
+                        source.viewport_source, source.viewport_destination,
+                    ).is_ok();
+                let offload_geometry = if identity_mapping {
+                    None
+                } else {
+                    // Scaled sampling may read outside a client's declared
+                    // opaque subregion. Initially allow only intrinsically
+                    // opaque RGB and a complete, unrounded destination.
+                    if !crate::compositor::direct_geometry_enabled()
+                        || opaque_alias || promoted != selection.target
+                    {
+                        return Err(Reject::BufferNotOneToOne);
+                    }
+                    let mut geometry = crate::compositor::direct_scanout::direct_offload_geometry(
+                        buffer.size(), target_size, source.buffer_scale, source.buffer_transform,
+                        source.viewport_source, source.viewport_destination,
+                    ).map_err(|_| Reject::BufferNotOneToOne)?;
+                    geometry.crtc_x = u64::try_from(selection.target.x()).map_err(|_| Reject::OutsideOutput)?;
+                    geometry.crtc_y = u64::try_from(selection.target.y()).map_err(|_| Reject::OutsideOutput)?;
+                    Some(geometry)
+                };
 
                 // Effects: an output post-process would be skipped by the overlay, and
                 // an effect that draws at or after the window would be hidden by it.
@@ -285,6 +296,7 @@ impl CompositorState {
                     window_scene_node_id,
                     target: selection.target,
                     promoted,
+                    offload_geometry,
                     opaque_alias,
                     render_generation: self.scene_render_generation,
                     content_epoch: self

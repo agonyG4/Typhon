@@ -2445,6 +2445,44 @@ fn overlay_plane_assignment_sets_geometry_and_fence_without_touching_primary_or_
 }
 
 #[test]
+fn overlay_transform_capability_is_per_plane_and_batch_preflight_is_atomic() {
+    let xr24 = u32::from_le_bytes(*b"XR24");
+    let mut rotated_plane = overlay_properties(8);
+    let ordinary_plane = overlay_properties(9);
+    let mut properties = complete_plane_properties();
+    properties.push(DrmProperty::with_metadata(PropertyId::new(99).unwrap(), "rotation",
+        1, Vec::new(), vec![
+            DrmPropertyEnum { value: 0, name: "rotate-0".into() },
+            DrmPropertyEnum { value: 3, name: "rotate-270".into() },
+        ]));
+    rotated_plane.property_ids = AtomicPlaneProperties::discover_overlay(&properties).unwrap();
+    let normal = AtomicPlaneGeometry::window_at(0,0,100,100).unwrap();
+    let geometry = AtomicPlaneGeometry::full_source_to_output(320,240,120,160).unwrap()
+        .with_rotation(drm_sys::DRM_MODE_ROTATE_270).unwrap();
+    assert!(rotated_plane.supports_geometry(xr24,0,geometry));
+    assert!(!ordinary_plane.supports_geometry(xr24,0,geometry));
+    assert!(ordinary_plane.supports_geometry(xr24,0,normal));
+    assert!(!rotated_plane.supports_geometry(u32::from_le_bytes(*b"AR24"),0,geometry));
+    for g in [geometry, normal] {
+        let mut request = AtomicRequest::new();
+        request.append_overlay_plane(CrtcId::new(42).unwrap(), &rotated_plane,
+            FramebufferId::new(77).unwrap(),g,None).unwrap();
+        let request = request.serialize();
+        let values: std::collections::HashMap<_,_> = request.properties.into_iter().zip(request.values).collect();
+        assert_eq!(values[&99],u64::from(g.rotation));
+    }
+    let mut pipeline = explicit_fence_pipeline();
+    pipeline.overlay_planes = vec![rotated_plane,ordinary_plane];
+    let mut request = AtomicRequest::new();
+    let updates = [
+        AtomicOverlayUpdate::Attach { plane_id: PlaneId::new(8).unwrap(), framebuffer: FramebufferId::new(77).unwrap(),geometry },
+        AtomicOverlayUpdate::Attach { plane_id: PlaneId::new(9).unwrap(), framebuffer: FramebufferId::new(78).unwrap(),geometry },
+    ];
+    assert!(request.append_overlay_updates(&pipeline,&updates).is_err());
+    assert_eq!(request.assignment_count(),0);
+}
+
+#[test]
 fn overlay_plane_assignment_requires_in_fence_property_for_a_fence() {
     let mut overlay = overlay_properties(8);
     overlay.property_ids.in_fence_fd = None;

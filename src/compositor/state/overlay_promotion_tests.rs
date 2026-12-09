@@ -113,3 +113,34 @@ fn independent_windows_are_both_candidates_and_bad_topmost_does_not_block_disjoi
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].surface_id, 410);
 }
+
+#[test]
+fn transformed_overlay_candidate_requires_opt_in_and_opaque_full_destination() {
+    use wayland_server::protocol::wl_output::Transform;
+    let make = |state: &mut CompositorState, id, format| {
+        let generation = XwaylandGeneration::new(NonZeroU64::new(u64::from(id)).unwrap());
+        let mut surface = x11_scanout_surface(id,640,480,SurfacePlacement::absolute_root_at(100,60),format);
+        surface.buffer_transform = Transform::_90;
+        surface.buffer_scale = 2;
+        surface.viewport_source = Some(ViewportSourceRect::new(10.0,20.0,200.0,280.0).unwrap());
+        surface.viewport_destination = Some(BufferSize::new(320,400).unwrap());
+        surface.width=320;
+        surface.height=400;
+        install_x11_scanout_surface(state,surface,x11_output_snapshot(generation,id,id));
+    };
+    let mut state = square_state();
+    make(&mut state,420,DrmFormat::Xrgb8888);
+    if crate::compositor::direct_geometry_enabled() {
+        let candidate=state.overlay_promotion_scene_decision().unwrap();
+        let geometry=candidate.offload_geometry.unwrap();
+        assert_eq!((geometry.crtc_x,geometry.crtc_y,geometry.crtc_w,geometry.crtc_h),(100,60,320,400));
+        assert_eq!((geometry.src_x,geometry.src_y,geometry.src_w,geometry.src_h),(40<<16,60<<16,560<<16,400<<16));
+        assert_eq!(geometry.rotation,8);
+    } else {
+        assert_eq!(state.overlay_promotion_scene_decision().unwrap_err(),Reject::BufferNotOneToOne);
+    }
+    let mut rounded = square_state();
+    rounded.window_corner_radius=12.0;
+    make(&mut rounded,421,DrmFormat::Xrgb8888);
+    assert_eq!(rounded.overlay_promotion_scene_decision().unwrap_err(),Reject::BufferNotOneToOne);
+}
