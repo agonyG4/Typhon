@@ -14,6 +14,7 @@ mod state;
 mod symbolic;
 mod trace;
 mod threaded;
+mod seat_broker;
 pub(crate) use threaded::ThreadedDirectInput;
 
 pub(crate) use backend::*;

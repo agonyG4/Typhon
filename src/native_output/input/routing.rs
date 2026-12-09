@@ -44,6 +44,7 @@ fn libinput_queue_has_event(input: &::input::Libinput) -> bool {
 
 pub(crate) enum NativeInputEventFds<'a> {
     Libinput(Option<RawFd>),
+    Threaded([Option<RawFd>; 2]),
     Raw(std::slice::Iter<'a, NativeInputDevice>),
 }
 
@@ -105,6 +106,7 @@ impl Iterator for NativeInputEventFds<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Libinput(fd) => fd.take(),
+            Self::Threaded(fds) => fds.iter_mut().find_map(Option::take),
             Self::Raw(devices) => devices.next().map(|device| device.file.as_raw_fd()),
         }
     }
@@ -148,6 +150,12 @@ impl NativeInputBackend {
                 let session = seat_session.ok_or_else(|| {
                     io::Error::other("libseat/libinput requested but no active seat session exists")
                 })?;
+                if std::env::var_os("TYPHON_THREADED_INPUT").is_some_and(|v| v == "1") {
+                    match ThreadedDirectInput::open_seat(output_width, output_height, session.clone()) {
+                        Ok(worker) => return Ok(Self::ThreadedDirect(worker)),
+                        Err(error) => eprintln!("native input: threaded libseat fallback: {error}"),
+                    }
+                }
                 let backend = LibinputInputBackend::open_with_libseat(
                     session,
                     "seat0",
@@ -181,6 +189,7 @@ impl NativeInputBackend {
     pub(crate) const fn kind(&self) -> NativeInputBackendKind {
         match self {
             Self::LibseatLibinput(_) => NativeInputBackendKind::LibseatLibinputUdev,
+            Self::ThreadedDirect(worker) if worker.uses_libseat() => NativeInputBackendKind::LibseatLibinputUdev,
             Self::DirectLibinput(_) | Self::ThreadedDirect(_) => NativeInputBackendKind::DirectLibinputUdev,
             Self::RawEvdev(_) => NativeInputBackendKind::RawEvdev,
         }
@@ -202,7 +211,7 @@ impl NativeInputBackend {
             Self::LibseatLibinput(backend) | Self::DirectLibinput(backend) => {
                 NativeInputEventFds::Libinput(Some(backend.input.as_fd().as_raw_fd()))
             }
-            Self::ThreadedDirect(backend) => NativeInputEventFds::Libinput(Some(backend.event_fd())),
+            Self::ThreadedDirect(backend) => NativeInputEventFds::Threaded([Some(backend.event_fd()), backend.broker_fd()]),
             Self::RawEvdev(backend) => NativeInputEventFds::Raw(backend.devices.iter()),
         }
     }
@@ -378,7 +387,16 @@ impl LibinputInputBackend {
         output_width: u32,
         output_height: u32,
     ) -> io::Result<Self> {
-        let mut input = ::input::Libinput::new_with_udev(DirectLibinputInterface);
+        Self::open_with_interface(DirectLibinputInterface, seat_name, output_width, output_height)
+    }
+
+    pub(super) fn open_with_interface(
+        interface: impl ::input::LibinputInterface + 'static,
+        seat_name: &str,
+        output_width: u32,
+        output_height: u32,
+    ) -> io::Result<Self> {
+        let mut input = ::input::Libinput::new_with_udev(interface);
         input.udev_assign_seat(seat_name).map_err(|()| {
             io::Error::other(format!("failed to assign libinput seat {seat_name}"))
         })?;

@@ -1,5 +1,6 @@
 //! Thread-owned libinput acquisition. Semantic input remains reactor-owned.
-//! Direct backend pilot: libseat needs its own ownership-safe device broker.
+//! libseat requests are brokered by the reactor without transferring seat ownership.
+use super::seat_broker::{BrokeredSeatInterface, SeatDeviceBroker};
 use super::*;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -36,6 +37,7 @@ pub(crate) struct ThreadedDirectInput {
     shared: Arc<Shared>,
     commands: mpsc::Sender<(Command, mpsc::SyncSender<io::Result<()>>)>,
     join: Option<JoinHandle<()>>,
+    broker: Option<SeatDeviceBroker>,
     width: u32,
     height: u32,
     suspended: bool,
@@ -88,6 +90,26 @@ impl Shared {
 
 impl ThreadedDirectInput {
     pub(crate) fn open(width: u32, height: u32) -> io::Result<Self> {
+        Self::open_inner(width, height, None, None, "seat0".into())
+    }
+
+    pub(crate) fn open_seat(
+        width: u32,
+        height: u32,
+        session: NativeSeatSession,
+    ) -> io::Result<Self> {
+        let seat = session.seat_name().unwrap_or_else(|| "seat0".into());
+        let (broker, interface) = SeatDeviceBroker::new(session)?;
+        Self::open_inner(width, height, Some(broker), Some(interface), seat)
+    }
+
+    fn open_inner(
+        width: u32,
+        height: u32,
+        mut broker: Option<SeatDeviceBroker>,
+        interface: Option<BrokeredSeatInterface>,
+        seat: String,
+    ) -> io::Result<Self> {
         let shared = Arc::new(Shared::new()?);
         let (commands, rx) = mpsc::channel();
         let (started, startup) = mpsc::sync_channel(1);
@@ -98,7 +120,13 @@ impl ThreadedDirectInput {
                 // Never transfer libinput's !Send context or device objects.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     // Absolute coordinates are captured in normalized output space.
-                    match LibinputInputBackend::open_direct("seat0", 1, 1).and_then(|backend| {
+                    let backend = match interface {
+                        Some(interface) => {
+                            LibinputInputBackend::open_with_interface(interface, &seat, 1, 1)
+                        }
+                        None => LibinputInputBackend::open_direct(&seat, 1, 1),
+                    };
+                    match backend.and_then(|backend| {
                         backend.ensure_initial_devices()?;
                         Ok(backend)
                     }) {
@@ -119,17 +147,29 @@ impl ThreadedDirectInput {
                 }
                 worker.stop();
             })?;
-        match startup.recv() {
+        let startup_result = if let Some(broker) = &broker {
+            broker.wait(&startup)
+        } else {
+            startup
+                .recv()
+                .map_err(|_| io::Error::other("input worker startup failed"))
+        };
+        match startup_result {
             Ok(Ok(())) => Ok(Self {
                 shared,
                 commands,
                 join: Some(join),
+                broker,
                 width: width.max(1),
                 height: height.max(1),
                 suspended: false,
             }),
             result => {
-                let _ = join.join();
+                // A failed startup must disconnect the command channel and
+                // wake any worker that entered its poll loop.
+                drop(commands);
+                let _ = signal(&shared.control_fd);
+                join_worker(join, &mut broker);
                 Err(result
                     .ok()
                     .and_then(Result::err)
@@ -141,7 +181,18 @@ impl ThreadedDirectInput {
     pub(crate) fn event_fd(&self) -> RawFd {
         self.shared.data_fd.as_raw_fd()
     }
+    pub(crate) fn broker_fd(&self) -> Option<RawFd> {
+        self.broker.as_ref().map(SeatDeviceBroker::fd)
+    }
+
+    pub(crate) const fn uses_libseat(&self) -> bool {
+        self.broker.is_some()
+    }
+
     pub(crate) fn ready_nonblocking(&self) -> io::Result<bool> {
+        if let Some(broker) = &self.broker {
+            broker.service()?;
+        }
         let queue = self.shared.queue.lock().unwrap();
         if queue.stopped {
             return Err(io::Error::other("input worker stopped"));
@@ -169,7 +220,26 @@ impl ThreadedDirectInput {
         // A continuation belongs to the same libinput dispatch. Do not let
         // Wayland constraint changes reinterpret it while the producer fills it.
         while queue.chunks.is_empty() && !queue.stopped && !self.suspended {
-            queue = self.shared.available.wait(queue).unwrap();
+            if let Some(broker) = &self.broker {
+                // A continuation can encounter hotplug callbacks. Do not
+                // hold the queue mutex while servicing their device requests.
+                drop(queue);
+                if let Err(error) = broker.service() {
+                    eprintln!("native input broker: {error}");
+                    return;
+                }
+                queue = self.shared.queue.lock().unwrap();
+                if queue.chunks.is_empty() && !queue.stopped {
+                    drop(queue);
+                    if let Err(error) = wait_for_input_or_broker(self.event_fd(), broker.fd()) {
+                        eprintln!("native input broker wait: {error}");
+                        return;
+                    }
+                    queue = self.shared.queue.lock().unwrap();
+                }
+            } else {
+                queue = self.shared.available.wait(queue).unwrap();
+            }
         }
         let was_full = queue.chunks.len() == CHUNK_CAPACITY;
         if let Some(mut chunk) = queue.chunks.pop_front() {
@@ -202,9 +272,13 @@ impl ThreadedDirectInput {
             .send((command, reply))
             .map_err(|_| io::Error::other("input worker unavailable"))?;
         signal(&self.shared.control_fd)?;
-        response
-            .recv()
-            .map_err(|_| io::Error::other("input worker exited"))?
+        if let Some(broker) = &self.broker {
+            broker.wait(&response)?
+        } else {
+            response
+                .recv()
+                .map_err(|_| io::Error::other("input worker exited"))?
+        }
     }
     pub(crate) fn suspend(&mut self) {
         self.suspended = true;
@@ -228,9 +302,58 @@ impl Drop for ThreadedDirectInput {
     fn drop(&mut self) {
         let _ = self.request(Command::Stop);
         if let Some(join) = self.join.take() {
-            let _ = join.join();
+            join_worker(join, &mut self.broker);
         }
     }
+}
+
+fn wait_for_input_or_broker(input: RawFd, broker: RawFd) -> io::Result<()> {
+    let mut fds = [
+        libc::pollfd {
+            fd: input,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: broker,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        // SAFETY: both descriptors remain owned for the duration of the call.
+        let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if result >= 0 {
+            if fds
+                .iter()
+                .any(|fd| fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0)
+            {
+                return Err(io::Error::other("input broker descriptor lost"));
+            }
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn join_worker(join: JoinHandle<()>, broker: &mut Option<SeatDeviceBroker>) {
+    // The final libinput_unref may close devices after the Stop reply.
+    // Keep servicing callbacks until the owning thread has actually exited.
+    while !join.is_finished() {
+        let Some(active) = broker.as_ref() else {
+            break;
+        };
+        if active.service().is_err() {
+            // Disconnect the callback channel before joining on failure.
+            broker.take();
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let _ = join.join();
 }
 
 fn run(
@@ -240,7 +363,12 @@ fn run(
 ) -> io::Result<()> {
     let mut more = false;
     loop {
-        while let Ok((command, reply)) = commands.try_recv() {
+        loop {
+            let (command, reply) = match commands.try_recv() {
+                Ok(command) => command,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            };
             let result = match command {
                 Command::Suspend => {
                     backend.suspend_for_session();
@@ -312,7 +440,7 @@ fn run(
     }
 }
 
-fn eventfd() -> io::Result<OwnedFd> {
+pub(super) fn eventfd() -> io::Result<OwnedFd> {
     // SAFETY: eventfd returns a fresh owned descriptor on success.
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     if fd < 0 {
@@ -322,10 +450,10 @@ fn eventfd() -> io::Result<OwnedFd> {
     }
 }
 
-fn signal(fd: &OwnedFd) -> io::Result<()> {
+pub(super) fn signal(fd: &OwnedFd) -> io::Result<()> {
     eventfd_io(fd, true)
 }
-fn drain(fd: &OwnedFd) -> io::Result<()> {
+pub(super) fn drain(fd: &OwnedFd) -> io::Result<()> {
     eventfd_io(fd, false)
 }
 fn eventfd_io(fd: &OwnedFd, write: bool) -> io::Result<()> {
@@ -368,6 +496,7 @@ mod tests {
             shared: Arc::clone(&shared),
             commands,
             join: None,
+            broker: None,
             width: 1920,
             height: 1080,
             suspended: false,
