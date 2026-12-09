@@ -610,6 +610,13 @@ impl OwnCompositorServer {
         &self.state.kms_buffer_owners
     }
 
+    /// Internal GPU allocations share the same non-reusing ID namespace
+    /// as Wayland buffers, so framebuffer cache identities cannot collide.
+    #[doc(hidden)]
+    pub fn allocate_internal_buffer_identity(&mut self) -> Option<crate::render_backend::buffer::BufferIdentity> {
+        self.state.allocate_buffer_identity()
+    }
+
     /// Acquire a physical-use guard only for the currently published cursor
     /// attachment and its exact commit. Explicit acquire points have already
     /// passed the surface-transaction publication gate. The caller must

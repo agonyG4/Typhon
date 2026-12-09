@@ -794,6 +794,19 @@ impl AtomicRenderDomain {
         }
     }
 
+    /// Owns the context for cursor normalization; no GL handle crosses the
+    /// worker boundary. The returned ticket owns GPU completion resources.
+    pub(super) fn render_cursor_gpu(
+        &mut self,
+        reservation: crate::native_output::output::cursor_gpu_pool::CursorGpuReservation,
+        source: crate::native_output::output::cursor_gpu_pool::CursorGpuSource,
+    ) -> io::Result<crate::native_output::output::cursor_gpu_pool::PendingCursorGpuImage> {
+        self.activate_context()?;
+        let display = self.native_display.as_ref().ok_or_else(|| io::Error::other("cursor GPU display unavailable"))?;
+        let gl = self.gl.as_ref().ok_or_else(|| io::Error::other("cursor GPU context unavailable"))?;
+        reservation.render(source, &display.egl, display.display, gl, self.image_target, self.native_fence_functions)
+    }
+
     pub(super) fn capture_scene(
         &mut self,
         frozen_frame: &mut FrozenNativeRenderFrame,

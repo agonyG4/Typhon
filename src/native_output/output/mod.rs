@@ -6,6 +6,7 @@ mod cursor;
 mod cursor_buffer;
 pub(crate) mod cursor_dmabuf;
 pub(crate) mod cursor_dmabuf_lease;
+pub(crate) mod cursor_gpu_pool;
 mod cursor_state;
 mod damage;
 mod edid;

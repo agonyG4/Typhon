@@ -62,7 +62,7 @@ impl CursorGpuPlan {
         Ok(plan)
     }
 
-    fn new(
+    pub(crate) fn new(
         source: CursorSize,
         scale: u32,
         transform: Transform,
@@ -248,9 +248,19 @@ pub(crate) fn normalize_cursor_dmabuf(
     if !acquire_ready(acquire)? {
         return Err(io::Error::from(io::ErrorKind::WouldBlock));
     }
-    let source = DmabufRenderTarget::import(egl, display, gl, image_target, source)?;
-    let destination = match DmabufRenderTarget::import(egl, display, gl, image_target, destination)
-    {
+    // Import helpers may bind a texture temporarily. Restore the owning
+    // renderer's binding even when either import fails.
+    let previous_texture = unsafe { gl.get_parameter_texture(glow::TEXTURE_BINDING_2D) };
+    let result = DmabufRenderTarget::import(egl, display, gl, image_target, source);
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, previous_texture);
+    }
+    let source = result?;
+    let result = DmabufRenderTarget::import(egl, display, gl, image_target, destination);
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, previous_texture);
+    }
+    let destination = match result {
         Ok(target) => target,
         Err(error) => {
             source.destroy(gl, egl, display);

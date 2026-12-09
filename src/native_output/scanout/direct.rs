@@ -516,6 +516,10 @@ impl DirectFramebufferCache {
         self.get_or_import_validated(identity, buffer, fourcc)
     }
 
+    pub(crate) fn drm_session_generation(&self) -> DrmSessionGeneration {
+        self.drm_session_generation
+    }
+
     pub(crate) fn get_or_import_cursor(
         &mut self, identity: &BufferIdentity, buffer: &DmabufBufferHandle,
     ) -> io::Result<(Arc<ImportedDirectFramebuffer>, bool)> {

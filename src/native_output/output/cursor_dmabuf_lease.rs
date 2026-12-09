@@ -21,7 +21,8 @@ pub(crate) struct CursorDmabufLease {
     // Drop the imported framebuffer before the protocol physical-use guard.
     framebuffer: Arc<ImportedDirectFramebuffer>,
     _buffer: DmabufBufferHandle,
-    _buffer_use: KmsBufferUse,
+    _buffer_use: Option<KmsBufferUse>,
+    _gpu_backing: Option<Arc<super::cursor_gpu_pool::CursorGpuBacking>>,
     acquire: Arc<OwnedFd>,
 }
 
@@ -47,6 +48,28 @@ pub(crate) struct PreparedCursorDmabuf {
 }
 
 impl PreparedCursorDmabuf {
+    /// Construct only from a completed GPU normalization ticket. The
+    /// compositor-owned backing, not the source client, is now the KMS owner.
+    pub(super) fn from_gpu_completed(
+        key: NativeCursorImageKey,
+        candidate: CursorDmabufCandidate,
+        backing: Arc<super::cursor_gpu_pool::CursorGpuBacking>,
+        acquire: Arc<OwnedFd>,
+    ) -> Self {
+        Self {
+            lease: Arc::new(CursorDmabufLease {
+                key,
+                candidate,
+                framebuffer: backing.framebuffer.clone(),
+                _buffer: backing.buffer.clone(),
+                _buffer_use: None,
+                _gpu_backing: Some(backing),
+                acquire: acquire.clone(),
+            }),
+            acquire,
+        }
+    }
+
     pub(crate) fn prepare(
         server: &OwnCompositorServer,
         cache: &mut DirectFramebufferCache,
@@ -125,7 +148,8 @@ impl PreparedCursorDmabuf {
                 candidate,
                 framebuffer,
                 _buffer: buffer.clone(),
-                _buffer_use: buffer_use,
+                _buffer_use: Some(buffer_use),
+                _gpu_backing: None,
                 acquire: acquire.clone(),
             }),
             acquire,
@@ -228,7 +252,7 @@ struct DmaBufExportSyncFile {
 /// Linux DMA_BUF_IOCTL_EXPORT_SYNC_FILE, READ: wait for all prior writers.
 /// Returns a new owned sync_file without waiting. Explicit acquire readiness
 /// is independently enforced by Wayland surface publication.
-fn export_read_sync_file(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+pub(super) fn export_read_sync_file(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
     const DMA_BUF_SYNC_READ: u32 = 1;
     // _IOWR('b', 2, struct dma_buf_export_sync_file), same Linux generic
     // ioctl layout as the native DRM/sync-file helpers.
