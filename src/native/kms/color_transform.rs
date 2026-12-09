@@ -87,7 +87,7 @@ fn rgb_to_xyz(gamut: Gamut) -> Matrix {
     std::array::from_fn(|i| std::array::from_fn(|j| m[i][j] * gains[j]))
 }
 impl Transfer {
-    fn decode(self, v: f64) -> f64 {
+    pub(super) fn decode(self, v: f64) -> f64 {
         match self {
             Self::Linear => v,
             Self::Srgb => {
@@ -105,7 +105,7 @@ impl Transfer {
             }
         }
     }
-    fn encode(self, v: f64) -> f64 {
+    pub(super) fn encode(self, v: f64) -> f64 {
         match self {
             Self::Linear => v,
             Self::Srgb => {
@@ -174,6 +174,13 @@ impl RgbTransform {
     pub fn linear_matrix(&self) -> [[f64; 3]; 3] {
         self.linear
     }
+    pub(super) fn is_separable(&self) -> bool {
+        self.linear
+            .iter()
+            .enumerate()
+            .all(|(i, row)| row.iter().enumerate().all(|(j, v)| i == j || *v == 0.))
+    }
+
     pub fn is_identity(&self) -> bool {
         self.source == self.destination
     }

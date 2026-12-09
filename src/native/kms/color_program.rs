@@ -238,6 +238,82 @@ impl ColorProgram {
         Ok(program)
     }
 
+    /// Decode the exact compiled UAPI bytes for the offline numerical
+    /// model. This is not a model of a particular GPU's internal precision.
+    pub(super) fn model<'a>(
+        &'a self,
+        inventory: &PlaneColorPipelines,
+    ) -> Result<super::color_equivalence::ProgramModel<'a>, AtomicKmsError> {
+        use super::color_equivalence::{ModelStage, ProgramModel};
+        use super::color_pipeline::ColorOpKind;
+        if self.plane != inventory.plane || self.selector() != inventory.selector {
+            return Err(invalid("color model inventory mismatch"));
+        }
+        let mut stages = smallvec::SmallVec::new();
+        if self.is_bypass() {
+            return Ok(ProgramModel::new(stages));
+        }
+        let chain = inventory
+            .pipelines
+            .iter()
+            .find(|p| u64::from(p.root) == self.root())
+            .ok_or_else(|| invalid("color model root absent"))?;
+        let mut consumed = 1;
+        for op in &chain.ops {
+            let read = |property| {
+                self.writes
+                    .iter()
+                    .find(|w| w.object == ColorObject::Op(op.id) && w.property == property)
+                    .map(|w| w.value)
+                    .ok_or_else(|| invalid("color model missing assignment"))
+            };
+            if let Some(bypass) = op.bypass {
+                consumed += 1;
+                match read(bypass)? {
+                    Value::Inline(1) => continue,
+                    Value::Inline(0) => {}
+                    _ => return Err(invalid("invalid color bypass value")),
+                }
+            }
+            let bytes = |property| match read(property)? {
+                Value::Blob(index) => self
+                    .blobs
+                    .get(index)
+                    .map(Vec::as_slice)
+                    .ok_or_else(|| invalid("missing color model blob")),
+                _ => Err(invalid("color model expected blob")),
+            };
+            let stage = match &op.kind {
+                ColorOpKind::Curve { property, choices } => {
+                    let Value::Inline(value) = read(*property)? else {
+                        return Err(invalid("invalid curve value"));
+                    };
+                    let name = choices
+                        .iter()
+                        .find(|c| c.value == value)
+                        .ok_or_else(|| invalid("unknown color model curve"))?;
+                    ModelStage::curve(&name.name)
+                        .ok_or_else(|| invalid("unsupported curve model"))?
+                }
+                ColorOpKind::Matrix3x4 { data } => ModelStage::matrix(bytes(*data)?)
+                    .ok_or_else(|| invalid("invalid matrix model"))?,
+                ColorOpKind::Lut1d {
+                    data,
+                    size,
+                    interpolation: 0,
+                } => ModelStage::lut(bytes(*data)?, *size)
+                    .ok_or_else(|| invalid("invalid LUT model"))?,
+                _ => return Err(invalid("unsupported color stage model")),
+            };
+            consumed += 1;
+            stages.push(stage);
+        }
+        if consumed != self.writes.len() {
+            return Err(invalid("color model has unused assignments"));
+        }
+        Ok(ProgramModel::new(stages))
+    }
+
     pub fn plane(&self) -> PlaneId {
         self.plane
     }

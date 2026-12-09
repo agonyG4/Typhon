@@ -85,6 +85,19 @@ fn validate_job(job: &KmsCommitJob) -> Result<(), KmsWorkerSubmitFailure> {
             "modern executor requires explicit color or complete composed primary",
         ));
     }
+    // The present renderer has no per-surface nonidentity color contract.
+    // Numerical agreement and atomic TEST_ONLY are not renderer evidence.
+    // Restoration/bypass stays legal; an Apply must fail before any ioctl.
+    if job.owners.color().is_some_and(|batch| {
+        batch
+            .changes()
+            .iter()
+            .any(|change| change.kind == ColorTransitionKind::Apply)
+    }) {
+        return Err(unsupported(
+            "nonidentity offload requires renderer equivalence evidence",
+        ));
+    }
     Ok(())
 }
 

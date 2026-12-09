@@ -1282,3 +1282,33 @@ real NVIDIA EDID/timing inventory and rejected altered timing, and
 follow-up retained-link/active-binding check was added during compilation;
 final source rebuild and binary check are not yet confirmed. No real
 atomic display commit, capability activation, installation or restart.
+
+### P15.5.14a — encoded program numerical equivalence and renderer gate
+
+Decode the actual compiled DRM assignments and blob bytes into a
+bounded offline numerical model. Support known named sRGB/gamma curves,
+S31.32 affine matrices and normalized 1D LUTs with linear interpolation.
+Validate selector, ordered operation assignments and blob shape; reject
+unknown curves, unsupported stages and materially out-of-domain values.
+Compare the encoded model against the normalized RGB reference at
+8/10-bit input and output. Separable transforms cover every discrete
+code per channel; coupled transforms sample a 33^3 grid of actual
+input codes. Report maximum normalized error, maximum rounded output
+code delta and differing channel-sample count. This is not physical
+precision, continuous error certification, or pixel equivalence with
+the current renderer. No alpha, filtering, blending, dithering, CRTC
+or connector transforms modeled.
+
+Until a renderer-side per-surface color contract exists, the modern
+worker rejects nonidentity Apply before atomic qualification. Restore
+and ordinary bypass frames remain admitted under the existing contract.
+Tests cover exact bypass, intentionally wrong matrices and LUTs,
+coupled matrix sampling and an opt-in comparison using the actual
+NVIDIA plane inventory. No changes to the legacy presentation path.
+No physical color submission, installation or restart.
+
+Previous P15.5.13 final rebuild and executable check passed (175
+native DRM/KMS tests). Current equivalence tests and final binary
+check are not yet confirmed; concurrent builds contended for the
+artifact directory and memory. Renderer implementation and physical
+pixel qualification remain pending.
