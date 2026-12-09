@@ -1161,6 +1161,44 @@ impl AtomicEglGbmScanout {
         self.direct.overlay_multi_offers.clear();
     }
 
+    /// Speculative registration only. No KMS queue permit, fence wait,
+    /// sample, lease or Wayland obligation is acquired here.
+    pub(crate) fn prepare_pending_direct(
+        &mut self,
+        server: &OwnCompositorServer,
+        root: Option<u32>,
+        width: u32,
+        height: u32,
+    ) {
+        let Some(root) = root else { return; };
+        let Some(prep) = server.pending_direct_preparation(root, std::time::Instant::now()) else {
+            return;
+        };
+        if self.direct.pending_preparation == Some(prep.reservation) { return; }
+        self.direct.pending_preparation = Some(prep.reservation);
+        let size = prep.buffer.size();
+        if size.width != width || size.height != height
+            || !server.surface_buffer_allocated_for_scanout(root, prep.identity.id().get())
+            || !prep.buffer.planes().first().is_some_and(|plane| {
+                self.dmabuf_scanout_capabilities.supports(
+                    prep.buffer.format().as_fourcc(), plane.descriptor().modifier.0)
+            })
+        {
+            return;
+        }
+        // The existing cache is bounded and holds weak allocation identity.
+        // Import creates kernel metadata, not permission to read pixels.
+        // Normal publication and full admission still validate the buffer.
+        match self.direct.framebuffer_cache.get_or_import(prep.identity, prep.buffer) {
+            Ok((_, hit)) => {
+                direct_scanout_debug(format_args!("pending direct preparation buffer={} cache_hit={hit}", prep.identity.id().get()));
+            }
+            Err(error) => {
+                direct_scanout_debug(format_args!("pending direct preparation skipped: {error}"));
+            }
+        }
+    }
+
     /// A direct primary commit replaces the composition the overlay sat on, so
     /// it must take any attached overlay away with it.
     pub(crate) fn overlay_detach_for_direct(

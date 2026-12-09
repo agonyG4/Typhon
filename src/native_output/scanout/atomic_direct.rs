@@ -370,6 +370,7 @@ pub(crate) struct DirectScanoutControl {
     pub(crate) output_id: OutputId,
     pub(crate) ownership: DirectPrimaryOwnership,
     pub(crate) framebuffer_cache: DirectFramebufferCache,
+    pub(crate) pending_preparation: Option<oblivion_one::compositor::PendingDirectReservation>,
     pub(crate) inhibit_until_composited_present: bool,
     pub(crate) counters: DirectScanoutCounters,
     pub(crate) drm_session_generation: DrmSessionGeneration,
@@ -894,6 +895,7 @@ impl DirectScanoutControl {
             output_id,
             ownership: DirectPrimaryOwnership::default(),
             framebuffer_cache: DirectFramebufferCache::new(drm, drm_session_generation),
+            pending_preparation: None,
             inhibit_until_composited_present: true,
             counters: DirectScanoutCounters::default(),
             drm_session_generation,
@@ -1019,6 +1021,7 @@ impl DirectScanoutControl {
 
     pub(crate) fn invalidate_direct_validation_cache(&mut self) {
         self.validation_cache.invalidate_all();
+        self.pending_preparation = None;
         self.overlay_client_probe.invalidate();
     }
 
@@ -1036,6 +1039,7 @@ impl DirectScanoutControl {
     }
 
     pub(crate) fn disarm_drm_cleanup(&mut self) {
+        self.pending_preparation = None;
         self.framebuffer_cache.clear_disarmed();
         self.ownership.disarm_drm_cleanup();
         self.overlay_ownership.disarm_drm_cleanup();

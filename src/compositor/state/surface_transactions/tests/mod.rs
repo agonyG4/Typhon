@@ -115,11 +115,24 @@ fn test_pending_dmabuf_buffer(
     width: u32,
     height: u32,
 ) -> PendingSurfaceBuffer {
+    test_pending_dmabuf_buffer_with_format(state, client, display_handle, object_id,
+        width, height, DrmFormat::Argb8888)
+}
+
+fn test_pending_dmabuf_buffer_with_format(
+    state: &mut CompositorState,
+    client: &wayland_server::Client,
+    display_handle: &wayland_server::DisplayHandle,
+    object_id: u32,
+    width: u32,
+    height: u32,
+    format: DrmFormat,
+) -> PendingSurfaceBuffer {
     let size = BufferSize::new(width, height).expect("test buffer size");
     let stride = width.checked_mul(4).expect("test buffer stride");
     let handle = DmabufBufferHandle::new(
         size,
-        DrmFormat::Argb8888,
+        format,
         vec![crate::render_backend::buffer::DmabufPlane::new(
             std::fs::File::open("/dev/null")
                 .expect("test dma-buf plane")

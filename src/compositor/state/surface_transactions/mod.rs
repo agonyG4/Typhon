@@ -3,6 +3,7 @@ use super::*;
 mod lineage;
 mod model;
 mod queue;
+mod direct_reservation;
 mod settlement;
 mod state;
 

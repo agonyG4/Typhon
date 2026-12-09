@@ -102,6 +102,74 @@ fn tree_acquire_preparation_consumes_raw_state_and_preserves_release_ownership()
 }
 
 #[test]
+fn pending_direct_reservation_expires_and_never_publishes_unready_buffer() {
+    let mut state = CompositorState {
+        external_acquire_readiness: true,
+        ..CompositorState::default()
+    };
+    let (display, client, surface_id) = test_surface_and_client(&mut state);
+    let surface = state.surface_resource_by_id(surface_id).unwrap();
+    let sync_state = std::sync::Arc::new(SyncobjSurfaceState::new(surface_id, surface.downgrade()));
+    let acquire = ExplicitSyncPoint::for_tests_with_signal_script(30, 31, [false]);
+    sync_state.set_pending_acquire(acquire.clone());
+    sync_state.set_pending_release(ExplicitSyncPoint::for_tests(40, 41));
+    let mut commit = test_mergeable_commit(1);
+    let mut buffer = test_pending_dmabuf_buffer_with_format(
+        &mut state, &client, &display.handle(), 2, 64, 64, DrmFormat::Xrgb8888,
+    );
+    buffer.commit_sequence = commit.commit_sequence;
+    let buffer_id = buffer.data.buffer_id();
+    commit.attachment = Some(PendingSurfaceAttachment::Buffer(buffer));
+    commit.explicit_sync = Some(CapturedExplicitSyncState::capture(sync_state));
+    state.commit_surface_tree_request(surface_id, commit);
+    let tree = state.surface_transactions.pending_tree_at_for_test(0).unwrap();
+    let acquire_id = tree.dependencies[0].commit_id;
+    let received_at = tree.received_at;
+    assert!(state.pending_direct_preparation(surface_id, received_at).is_none());
+    assert!(state.mark_acquire_commit_eventfd_backed(acquire_id));
+    let reservation = state.pending_direct_preparation(surface_id, received_at).expect("eligible metadata").reservation;
+    assert_eq!(state.pending_direct_preparation(surface_id, received_at).unwrap().reservation, reservation);
+    assert!(state.pending_direct_preparation(surface_id, received_at + std::time::Duration::from_millis(16)).is_none());
+    assert!(state.current_surface_buffers.get(&surface_id).is_none());
+    assert!(state.mark_acquire_commit_ready(acquire_id, surface_id, &acquire));
+    assert!(state.pending_direct_preparation(surface_id, received_at).is_none());
+    state.commit_ready_surface_tree_transactions();
+    assert_eq!(state.surface_publications.get(&surface_id).and_then(|p| p.latest_published_buffer_id), Some(buffer_id));
+}
+
+#[test]
+fn pending_direct_reservation_rejects_stale_lifetime_and_cancelled_tree() {
+    let mut state = CompositorState {
+        external_acquire_readiness: true,
+        ..CompositorState::default()
+    };
+    let (display, client, surface_id) = test_surface_and_client(&mut state);
+    let surface = state.surface_resource_by_id(surface_id).unwrap();
+    let sync_state = std::sync::Arc::new(SyncobjSurfaceState::new(surface_id, surface.downgrade()));
+    sync_state.set_pending_acquire(ExplicitSyncPoint::for_tests_with_signal_script(30, 31, [false]));
+    sync_state.set_pending_release(ExplicitSyncPoint::for_tests(40, 41));
+    let mut commit = test_mergeable_commit(1);
+    let mut buffer = test_pending_dmabuf_buffer_with_format(
+        &mut state, &client, &display.handle(), 2, 64, 64, DrmFormat::Xrgb8888,
+    );
+    buffer.commit_sequence = commit.commit_sequence;
+    commit.attachment = Some(PendingSurfaceAttachment::Buffer(buffer));
+    commit.explicit_sync = Some(CapturedExplicitSyncState::capture(sync_state));
+    state.commit_surface_tree_request(surface_id, commit);
+    let tree = state.surface_transactions.pending_tree_at_for_test(0).unwrap();
+    let acquire_id = tree.dependencies[0].commit_id;
+    let received_at = tree.received_at;
+    assert!(state.mark_acquire_commit_eventfd_backed(acquire_id));
+    assert!(state.pending_direct_preparation(surface_id, received_at).is_some());
+    state.surface_presentation_generations.insert(surface_id, 2);
+    assert!(state.pending_direct_preparation(surface_id, received_at).is_none());
+    state.surface_presentation_generations.insert(surface_id, 1);
+    let _ = state.cancel_pending_surface_trees_for_root(surface_id, AcquireWatchCancelReason::SurfaceDestroyed);
+    assert!(state.pending_direct_preparation(surface_id, received_at).is_none());
+    assert!(state.current_surface_buffers.get(&surface_id).is_none());
+}
+
+#[test]
 fn captured_explicit_sync_commit_registers_one_surface_tree_acquire() {
     let mut state = CompositorState {
         external_acquire_readiness: true,

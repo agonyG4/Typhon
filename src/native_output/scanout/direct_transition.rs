@@ -2,6 +2,18 @@ use super::*;
 use crate::native_output::runtime::DirectCallbackLeakMetrics;
 
 impl NativeScanoutBackend {
+    pub(crate) fn prepare_pending_direct(
+        &mut self,
+        server: &OwnCompositorServer,
+        root: Option<u32>,
+        width: u32,
+        height: u32,
+    ) {
+        if let Self::AtomicEglGbm(scanout) = self {
+            scanout.prepare_pending_direct(server, root, width, height);
+        }
+    }
+
     pub(crate) fn direct_scanout_pending(&self) -> bool {
         match self {
             Self::AtomicEglGbm(scanout) => scanout.direct_scanout_pending(),

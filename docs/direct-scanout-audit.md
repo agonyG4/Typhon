@@ -273,3 +273,37 @@ TYPHON_REQUIRE_SYNCOBJ_ACQUIRE_TEST=1 passed on the available DRM device
 (missing point rejects; signaled point exported and reimported after source
 destruction). The smoke test does not exercise an unsignaled materialized
 fence or actual atomic presentation. No deployment or session restart.
+
+### P11.2 — bounded pending allocation preparation
+
+A pending-tree reservation identifies the exact tree, surface lifetime,
+commit, acquire dependency and buffer, expiring 16 ms after receipt without
+renewal. It is available only for one root attachment with one eventfd-backed
+unready acquire and no predecessors, FIFO/timing or partial-present hold.
+The source must be an opaque, identity-mapped DMA-BUF with an explicit
+release point. Current publication/lifetime checks are repeated on observation.
+The reservation is metadata, not a lease, and does not consume callbacks,
+signal a release, publish pixels, or claim a physical KMS opportunity.
+
+An opt-in scheduler path (TYPHON_DIRECT_PENDING_PREPARE=1) may pre-register
+the exact allocation through the existing bounded framebuffer cache when
+the sole fullscreen source is blocked on pending work, the KMS lane is
+idle, and rendering is not scheduled. It requires scanout allocation
+feedback and compatible plane format/modifier and dimensions. The retained
+record deduplicates repeated attempts and is cleared on output invalidation
+or DRM teardown. Cache entries are ordinary weak-identity allocation
+registrations; they do not pin protocol ownership or confer permission
+to scan out. Normal publication and admission remain authoritative.
+The 16 ms limit bounds admission of preparation, NOT the duration of
+DRM import ioctls. Driver latency and hit rate require real A/B testing.
+No speculative import by default. The renderer and capture never consume
+the unpublished reservation; no additional timer or worker queue slot.
+
+Validation: cargo check --bin oblivion-one succeeded; 66 surface-tree
+tests passed, including the two new expiry/lifetime/cancellation tests.
+Initial new fixtures used an inconsistent buffer sequence and were corrected.
+Actual unsignaled-fence KMS submission remains disabled and is not covered by
+this increment. Future work: a reversible pending-tree presentation owner
+with publication-at-readiness ordering, exact callback/damage settlement,
+and bounded fence handling before irrevocable atomic submission. No
+deployment, real scanout benchmark, or session restart.

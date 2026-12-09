@@ -95,6 +95,42 @@ pub struct DirectScanoutSceneCandidate {
     pub presentation: crate::compositor::SurfacePresentationMetadata,
 }
 
+/// A short-lived, exact reservation for metadata-only preparation of one
+/// unpublished attachment. It confers no right to sample or present pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingDirectReservation {
+    pub(crate) tree_id: u64,
+    pub(crate) commit_id: u64,
+    pub(crate) acquire_id: u64,
+    pub(crate) surface_id: u32,
+    pub(crate) surface_generation: u64,
+    pub(crate) sequence: SurfaceCommitSequence,
+    pub(crate) buffer_id: crate::render_backend::buffer::BufferId,
+    pub(crate) expires_at: std::time::Instant,
+}
+
+impl PendingDirectReservation {
+    pub fn matches_published(&self, candidate: &DirectScanoutSceneCandidate) -> bool {
+        candidate.surface_id == self.surface_id
+            && candidate.root_surface_id == self.surface_id
+            && candidate.surface_presentation_generation == self.surface_generation
+            && candidate.commit_sequence == self.sequence
+            && candidate.buffer_identity.id() == self.buffer_id
+    }
+
+    pub fn expired(&self, now: std::time::Instant) -> bool {
+        now >= self.expires_at
+    }
+}
+
+/// Borrowed allocation metadata. Only import/register it; never read it,
+/// enqueue a KMS commit, or claim a release/callback from this descriptor.
+pub struct PendingDirectPreparation<'a> {
+    pub reservation: PendingDirectReservation,
+    pub identity: &'a BufferIdentity,
+    pub buffer: &'a DmabufBufferHandle,
+}
+
 /// A scene that passes every direct-scanout scene check except for the
 /// source-buffer/output-mode size mismatch. This is diagnostic metadata only;
 /// it must never be used to plan presentation.

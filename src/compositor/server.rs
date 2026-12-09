@@ -2733,6 +2733,19 @@ impl OwnCompositorServer {
             .direct_scanout_candidate_still_current(candidate, observed_render_generation)
     }
 
+    /// Metadata-only preparation for a solitary fullscreen candidate.
+    /// The existing scene decision and normal publication remain authoritative.
+    pub fn pending_direct_preparation(
+        &self,
+        root: u32,
+        now: std::time::Instant,
+    ) -> Option<crate::compositor::PendingDirectPreparation<'_>> {
+        if !self.direct_scanout_solitary_fullscreen(root) {
+            return None;
+        }
+        self.state.pending_direct_preparation(root, now)
+    }
+
     pub fn direct_scanout_scene_candidate(
         &self,
     ) -> Result<DirectScanoutSceneCandidate, DirectScanoutSceneRejection> {

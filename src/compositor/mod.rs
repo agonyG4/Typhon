@@ -265,6 +265,7 @@ pub(crate) use direct_scanout::direct_scanout_scene_rejection_for_effects;
 pub use direct_scanout::{
     DirectScanoutEffectAnalysis, DirectScanoutEffectDisposition, DirectScanoutEffectDoctorDetails,
     DirectScanoutEffectInstanceAnalysis, DirectScanoutSceneCandidate, DirectScanoutSceneRejection,
+    PendingDirectPreparation, PendingDirectReservation,
 };
 pub(crate) use effects::ProtocolSurfaceEffectBinding;
 pub use effects::{

@@ -1337,6 +1337,22 @@ impl NativeRuntime {
             direct_inspection.candidate_surface_id,
             direct_inspection.feedback_retention_surface_id,
         );
+        // Experimental P11 preparation is allocation-only and opportunistic.
+        // In particular it must not add work on a ready render or busy KMS lane.
+        if pending_direct_preparation_enabled() {
+            let root = (worker_mode && kms_commit_worker.is_some()
+                && direct_scanout_preference.enabled()
+                && direct_fallback_tracker.is_none()
+                && !pending_interactive_visual_work
+                && direct_inspection.cursor_direct_compatible
+                && !direct_inspection.atomic_primary_commit_pending
+                && !scanout.ready_frame_queued()
+                && !scanout.output_render_in_progress()
+                && direct_inspection.scene_blocker == Some("pending_or_unpublished_work")
+                && !matches!(scheduler_decision, SchedulerDecision::Render | SchedulerDecision::RenderAhead))
+                .then_some(direct_inspection.candidate_surface_id).flatten();
+            scanout.prepare_pending_direct(server, root, target.width, target.height);
+        }
         if scaled_probe_enabled && direct_inspection.buffer_size_mismatch_rejection {
             scaled_primary_probe.record_buffer_size_mismatch_rejection();
         }
@@ -3856,4 +3872,10 @@ fn log_fullscreen_plan_change(server: &OwnCompositorServer) {
             ]
         });
     }
+}
+
+fn pending_direct_preparation_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_DIRECT_PENDING_PREPARE").as_deref()
+        == Some(std::ffi::OsStr::new("1")))
 }
