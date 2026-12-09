@@ -1571,7 +1571,11 @@ impl AtomicEglGbmScanout {
         let framebuffer_cache = &mut self.direct.framebuffer_cache;
         let validation_cache_hits = &mut self.direct.counters.validation_cache_hits;
         let validation_cache_misses = &mut self.direct.counters.validation_cache_misses;
+        // The synchronous primary probe inherits existing overlay state.
+        // Avoid negative evidence entirely while any overlay lease is live.
+        let rejection_cooldown_allowed = self.direct.overlay_ownership.is_empty();
         let validation_cache = &mut self.direct.validation_cache;
+        let rejection_cooldown_hits = &mut self.direct.counters.validation_rejection_cooldown_hits;
         let test_only_attempts = &mut self.direct.counters.test_only_attempts;
         let test_only_rejections = &mut self.direct.counters.test_only_rejections;
         let test_only_timing = &mut self.direct.counters.test_only_timing;
@@ -1604,6 +1608,18 @@ impl AtomicEglGbmScanout {
                     true
                 } else {
                     *validation_cache_misses = validation_cache_misses.saturating_add(1);
+                    let rejection_key = crate::native_output::scanout::direct_validation::DirectRejectionKey {
+                        validation: key,
+                        buffer_id: candidate.buffer_identity.id(),
+                        framebuffer_id: framebuffer.framebuffer.get(),
+                        confirmed: confirmed_presentation_state,
+                    };
+                    if rejection_cooldown_allowed && validation_cache.has_rejection_cooldowns()
+                        && validation_cache.rejection_in_cooldown(rejection_key, std::time::Instant::now())
+                    {
+                        *rejection_cooldown_hits = rejection_cooldown_hits.saturating_add(1);
+                        return false;
+                    }
                     let token = *test_token.get_or_insert_with(|| {
                         PageFlipToken::new(allocate_native_page_flip_token())
                             .expect("allocated native TEST_ONLY pageflip token is nonzero")
@@ -1634,6 +1650,11 @@ impl AtomicEglGbmScanout {
                     if result.is_ok() {
                         validation_cache.record_success(key);
                     } else {
+                        if rejection_cooldown_allowed && result.as_ref().err().is_some_and(
+                            crate::native_output::scanout::direct_validation::cacheable_direct_test_error)
+                        {
+                            validation_cache.record_rejection_cooldown(rejection_key, std::time::Instant::now());
+                        }
                         direct_scanout_debug(format_args!(
                             "exact presentation TEST_ONLY rejected mode={}",
                             mode.as_str()

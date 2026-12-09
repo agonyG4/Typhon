@@ -1649,6 +1649,10 @@ impl NativeRuntime {
                         counters.validation_cache_misses,
                     ),
                     NativePerfField::u64(
+                        "direct_scanout_validation_rejection_cooldown_hits",
+                        counters.validation_rejection_cooldown_hits,
+                    ),
+                    NativePerfField::u64(
                         "direct_scanout_fallback_cycles",
                         counters.fallback_cycles,
                     ),

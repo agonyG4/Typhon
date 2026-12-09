@@ -280,6 +280,7 @@ pub(crate) struct DirectScanoutCounters {
     pub(crate) live_leases: u64,
     pub(crate) validation_cache_hits: u64,
     pub(crate) validation_cache_misses: u64,
+    pub(crate) validation_rejection_cooldown_hits: u64,
     pub(crate) real_submit_attempts: u64,
     pub(crate) fallback_cycles: u64,
     pub(crate) fallback_cycles_current: u64,

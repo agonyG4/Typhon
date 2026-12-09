@@ -123,6 +123,7 @@ pub enum AtomicKmsErrorKind {
 pub struct AtomicKmsError {
     pub kind: AtomicKmsErrorKind,
     pub detail: String,
+    errno: Option<i32>,
 }
 
 impl AtomicKmsError {
@@ -130,7 +131,17 @@ impl AtomicKmsError {
         Self {
             kind,
             detail: detail.into(),
+            errno: None,
         }
+    }
+
+    pub(crate) fn with_errno(mut self, errno: Option<i32>) -> Self {
+        self.errno = errno;
+        self
+    }
+
+    pub const fn raw_os_error(&self) -> Option<i32> {
+        self.errno
     }
 }
 

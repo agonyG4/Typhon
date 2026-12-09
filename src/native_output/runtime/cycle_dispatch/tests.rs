@@ -277,6 +277,7 @@ fn direct_scanout_doctor_detail_reports_candidate_and_downstream_counters() {
         import_failures: 1,
         validation_cache_hits: 4,
         validation_cache_misses: 2,
+        validation_rejection_cooldown_hits: 1,
         test_only_attempts: 2,
         test_only_rejections: 1,
         real_submit_attempts: 1,
@@ -316,6 +317,7 @@ fn direct_scanout_doctor_detail_reports_candidate_and_downstream_counters() {
     assert!(detail.contains("import_successes_uncached:1"));
     assert!(detail.contains("validation_cache_hits:4"));
     assert!(detail.contains("validation_cache_misses:2"));
+    assert!(detail.contains("validation_rejection_cooldown_hits:1"));
     assert!(detail.contains("test_only_rejections:1"));
     assert!(detail.contains("first_blocker:import_failed"));
     assert!(detail.contains("last_blocker:test_only_rejected"));

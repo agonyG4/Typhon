@@ -251,6 +251,31 @@ pub(crate) fn test_validation_key(seed: u64) -> DirectPlaneValidationKey {
 #[derive(Debug, Default)]
 pub(crate) struct DirectPlaneValidationCache {
     entries: VecDeque<DirectPlaneValidationKey>,
+    rejected: smallvec::SmallVec<[DirectRejectionCooldown; 4]>,
+}
+
+/// A failed kernel test is not permanent capability evidence. Only the
+/// exact allocation and confirmed presentation contract may temporarily
+/// suppress a repeat. No buffer pins or extra timer wakeups are retained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectRejectionKey {
+    pub(crate) validation: DirectPlaneValidationKey,
+    pub(crate) buffer_id: oblivion_one::render_backend::buffer::BufferId,
+    pub(crate) framebuffer_id: u32,
+    pub(crate) confirmed: OutputPresentationStateKey,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DirectRejectionCooldown {
+    key: DirectRejectionKey,
+    until: std::time::Instant,
+}
+
+pub(crate) fn cacheable_direct_test_error(
+    error: &oblivion_one::native::kms::AtomicKmsError,
+) -> bool {
+    error.kind == oblivion_one::native::kms::AtomicKmsErrorKind::TestOnlyRejected
+        && error.raw_os_error() == Some(libc::EINVAL)
 }
 
 impl DirectPlaneValidationCache {
@@ -276,6 +301,7 @@ impl DirectPlaneValidationCache {
     }
 
     pub(crate) fn record_success(&mut self, key: DirectPlaneValidationKey) {
+        self.rejected.retain(|entry| entry.key.validation != key);
         if self.lookup(key) {
             return;
         }
@@ -286,12 +312,44 @@ impl DirectPlaneValidationCache {
         self.entries.push_back(key);
     }
 
+    pub(crate) fn rejection_in_cooldown(
+        &mut self,
+        key: DirectRejectionKey,
+        now: std::time::Instant,
+    ) -> bool {
+        self.rejected.retain(|entry| now < entry.until);
+        self.rejected.iter().any(|entry| entry.key == key)
+    }
+
+    pub(crate) fn has_rejection_cooldowns(&self) -> bool {
+        !self.rejected.is_empty()
+    }
+
+    pub(crate) fn record_rejection_cooldown(
+        &mut self,
+        key: DirectRejectionKey,
+        now: std::time::Instant,
+    ) {
+        // Never extend on lookup: the driver is retried after a fixed bound.
+        self.rejected
+            .retain(|entry| now < entry.until && entry.key != key);
+        if self.rejected.len() == 4 {
+            self.rejected.remove(0);
+        }
+        self.rejected.push(DirectRejectionCooldown {
+            key,
+            until: now + std::time::Duration::from_millis(80),
+        });
+    }
+
     pub(crate) fn invalidate(&mut self, key: DirectPlaneValidationKey) {
         self.entries.retain(|entry| *entry != key);
+        self.rejected.retain(|entry| entry.key.validation != key);
     }
 
     pub(crate) fn invalidate_all(&mut self) {
         self.entries.clear();
+        self.rejected.clear();
     }
 }
 
@@ -630,6 +688,69 @@ mod tests {
         for seed in 1..=3 {
             assert!(!cache.contains(key(seed)));
         }
+    }
+
+    #[test]
+    fn negative_cooldown_is_exact_bounded_and_never_extended_by_lookup() {
+        let mut cache = DirectPlaneValidationCache::default();
+        let now = std::time::Instant::now();
+        let mut ids = oblivion_one::render_backend::buffer::BufferIdAllocator::default();
+        let first = ids.allocate().unwrap();
+        let second = ids.allocate().unwrap();
+        let k = DirectRejectionKey {
+            validation: key(1),
+            buffer_id: first.id(),
+            framebuffer_id: 10,
+            confirmed: OutputPresentationStateKey {
+                mode: OutputPresentationMode::Vsync,
+                content_type: DrmContentType::Graphics,
+                output_generation: 1,
+            },
+        };
+        cache.record_rejection_cooldown(k, now);
+        assert!(cache.rejection_in_cooldown(k, now));
+        assert!(!cache.rejection_in_cooldown(
+            DirectRejectionKey {
+                framebuffer_id: 11,
+                ..k
+            },
+            now
+        ));
+        assert!(!cache.rejection_in_cooldown(
+            DirectRejectionKey {
+                buffer_id: second.id(),
+                ..k
+            },
+            now
+        ));
+        assert!(!cache.rejection_in_cooldown(
+            DirectRejectionKey {
+                confirmed: OutputPresentationStateKey {
+                    mode: OutputPresentationMode::AdaptiveSync,
+                    ..k.confirmed
+                },
+                ..k
+            },
+            now
+        ));
+        assert!(cache.rejection_in_cooldown(k, now + std::time::Duration::from_millis(79)));
+        assert!(!cache.rejection_in_cooldown(k, now + std::time::Duration::from_millis(80)));
+        for i in 0..5 {
+            cache.record_rejection_cooldown(
+                DirectRejectionKey {
+                    framebuffer_id: 10 + i,
+                    ..k
+                },
+                now,
+            );
+        }
+        assert_eq!(cache.rejected.len(), 4);
+        assert!(!cache.rejected.spilled());
+        cache.record_success(k.validation);
+        assert!(!cache.has_rejection_cooldowns());
+        cache.record_rejection_cooldown(k, now);
+        cache.invalidate_all();
+        assert!(!cache.has_rejection_cooldowns());
     }
 
     #[test]

@@ -375,6 +375,7 @@ fn classify_io_error(
         _ => default_kind,
     };
     AtomicKmsError::new(kind, format!("{operation} failed: {error}"))
+        .with_errno(error.raw_os_error())
 }
 
 const fn drm_iowr<T>(number: u8) -> libc::c_ulong {
@@ -447,6 +448,28 @@ mod tests {
                 .contains(&format!("object_type={}", drm_sys::DRM_MODE_OBJECT_PLANE))
         );
         assert!(error.detail.contains("property_id=73"));
+    }
+
+    #[test]
+    fn test_only_error_preserves_kernel_errno() {
+        for errno in [
+            libc::EINVAL,
+            libc::EBUSY,
+            libc::EAGAIN,
+            libc::EPERM,
+            libc::ENOMEM,
+        ] {
+            let error = classify_io_error(
+                io::Error::from_raw_os_error(errno),
+                AtomicKmsErrorKind::TestOnlyRejected,
+                "test",
+            );
+            assert_eq!(error.raw_os_error(), Some(errno));
+        }
+        assert_eq!(
+            AtomicKmsError::new(AtomicKmsErrorKind::TestOnlyRejected, "synthetic").raw_os_error(),
+            None
+        );
     }
 
     #[test]
