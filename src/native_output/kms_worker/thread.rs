@@ -1165,7 +1165,7 @@ fn publish_terminal_sidecar_return(
 
 fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
     let mut dispatch_models = KmsDispatchModels::default();
-    let mut overlay_batch_cooldown_until_ns = 0;
+    let mut overlay_rejections = super::test_cache::OverlayRejectionCache::default();
     let mut overlay_test_cache = super::test_cache::OptionalOverlayTestCache::default();
     let overlay_test_cache_enabled = std::env::var_os("TYPHON_KMS_OVERLAY_TEST_CACHE")
         .is_none_or(|value| value == "1");
@@ -1182,6 +1182,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
             WorkerWork::Job(job) => job,
             WorkerWork::PrimaryGeometryProbe(probe) => {
                 overlay_test_cache.clear();
+                overlay_rejections.clear();
                 let _fair = scheduling_qos::inhibit_kms_diagnostic_rt(rt_worker);
                 run_primary_geometry_probe(&shared, &executor, probe);
                 continue;
@@ -1267,27 +1268,36 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         }
 
         let mut retries = 0u8;
-        // A rejected combined configuration is not a permanent per-plane
-        // failure. Cool down optional promotion without stalling frames.
-        if job.primary_coverage.is_complete()
-            && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
-            && monotonic_now_ns() < overlay_batch_cooldown_until_ns
-        {
-            job.overlay.discard_batch_attachments();
-        }
-        // Translate the exact frozen ownership once. A rejection fallback
-        // that changes the overlay payload must rebuild this list before
-        // re-testing. Invalid leaves still fail closed without an ioctl.
+        // Freeze the actual bundle once. Negative evidence only suppresses
+        // the exact optional configuration; it never qualifies a replacement.
         let mut prepared_overlays = job.overlay.kms_updates();
-        // Only the extra test imposed by optional overlay promotion can
-        // be reused. The original caller-required policy is never bypassed.
-        let mut overlay_test_key = if overlay_test_cache_enabled && job.overlay.requires_combined_test()
-            && job.test_policy.effective() == KmsTestOnlyPolicy::Skip
-        {
+        let positive_test_candidate = overlay_test_cache_enabled && job.test_policy.effective() == KmsTestOnlyPolicy::Skip;
+        let negative_test_candidate = job.primary_coverage.is_complete()
+            && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. });
+        let (mut rejection_key, mut overlay_test_key) = if job.overlay.requires_combined_test()
+            && (positive_test_candidate || negative_test_candidate) {
             let state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            prepared_overlays.as_ref().ok().and_then(|updates|
-                super::test_cache::OptionalOverlayTestKey::for_job(&job, &state, updates, executor.overlay_test_color_revision()))
-        } else { None };
+            let color = executor.overlay_test_color_revision();
+            let rejection = if negative_test_candidate {
+                prepared_overlays.as_ref().ok().and_then(|updates|
+                    super::test_cache::OverlayRejectionKey::for_job(&job, &state, updates, color))
+            } else { None };
+            let positive = if positive_test_candidate {
+                prepared_overlays.as_ref().ok().and_then(|updates|
+                    super::test_cache::OptionalOverlayTestKey::for_job(&job, &state, updates, color))
+            } else { None };
+            (rejection, positive)
+        } else { (None, None) };
+        if rejection_key.as_ref().is_some_and(|key| overlay_rejections.lookup(key, monotonic_now_ns()))
+            && job.overlay.discard_batch_attachments()
+        {
+            shared.metrics.overlay_rejection_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            job.test_policy.primary = KmsTestOnlyPolicy::Required;
+            prepared_overlays = job.overlay.kms_updates();
+            rejection_key = None;
+            overlay_test_key = None;
+        }
+        let mut subset_retry_used = false;
         let cached_overlay_test = if let Some(key) = &overlay_test_key {
             overlay_test_cache.lookup(key)
         } else {
@@ -1339,6 +1349,14 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                 (Ok(Err(failure)), duration_ns) => {
                     overlay_test_key = None;
                     overlay_test_cache.clear();
+                    if let Some(key) = rejection_key.take()
+                        && failure.error.kind == AtomicKmsErrorKind::TestOnlyRejected
+                        && failure.error.raw_os_error() == Some(libc::EINVAL)
+                        && key.context_matches(executor.overlay_test_color_revision())
+                    {
+                        overlay_rejections.record(key, monotonic_now_ns());
+                        shared.metrics.overlay_rejection_cache_records.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     if failure.error.kind == AtomicKmsErrorKind::TestOnlyRejected
                         && let Some(fallback) = fusion_fallback.take()
                     {
@@ -1377,9 +1395,11 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                                     model.dispatch_budget_ns(),
                                 )
                         })
-                        && job.overlay.retain_largest_batch_attachment()
+                        && !subset_retry_used
+                        && job.overlay.reduce_optional_batch()
                     {
-                        overlay_batch_cooldown_until_ns = monotonic_now_ns().saturating_add(500_000_000);
+                        subset_retry_used = true;
+                        shared.metrics.overlay_subset_retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         prepared_overlays = job.overlay.kms_updates();
                         job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(duration_ns));
                         continue;
@@ -1389,7 +1409,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
                         && job.overlay.discard_batch_attachments()
                     {
-                        overlay_batch_cooldown_until_ns = monotonic_now_ns().saturating_add(500_000_000);
+                        shared.metrics.overlay_full_fallbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         job.test_only_duration_ns = Some(job.test_only_duration_ns.unwrap_or(0).saturating_add(duration_ns));
                         // Retest primary + detaches, keeping existing visible
                         // leases alive until the successful real pageflip.

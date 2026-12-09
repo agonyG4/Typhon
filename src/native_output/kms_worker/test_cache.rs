@@ -15,6 +15,97 @@ use oblivion_one::{compositor::{DrmContentType, OutputPresentationMode},
 
 const MAX_TRANSITIONS: usize = 8;
 
+// Negative evidence is deliberately separate from successful TEST_ONLY
+// evidence. A hit merely selects full composition, never authorizes a commit.
+const REJECTION_LIMIT: usize = 4;
+const REJECTION_NS: u64 = 80_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OverlayRejectionKey {
+    scope: Scope,
+    base_framebuffer: u32,
+    target_framebuffer: u32,
+    base_geometry: Option<oblivion_one::native::kms::AtomicPlaneGeometry>,
+    base_values: (OutputPresentationMode, DrmContentType),
+    target_mode: OutputPresentationMode,
+    target_cursor: KmsCursorUpdate,
+    target_fence: bool,
+    target_out_fence: bool,
+    writes: smallvec::SmallVec<[(AtomicOverlayUpdate, Option<u64>); 8]>,
+}
+
+impl OverlayRejectionKey {
+    pub(super) fn for_job(job: &KmsCommitJob, state: &WorkerState,
+        updates: &[AtomicOverlayUpdate], color_revision: Option<u64>) -> Option<Self>
+    {
+        if !state.property_deltas_enabled
+            || !job.primary_coverage.is_complete()
+            || !matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
+            || job.presentation_mode().is_async()
+            || job.owners.cursor().is_some() || job.cursor_pin.is_some()
+            || !matches!(job.primary_cursor_presentation, KmsPrimaryCursorPresentation::Preserve)
+            || !matches!(job.cursor, KmsCursorUpdate::Unchanged)
+            || updates.len() > 8 || state.confirmed_overlays.len() > 4
+            || !updates.iter().any(|update| matches!(update, AtomicOverlayUpdate::Attach { .. }))
+        { return None; }
+        let KmsValidationBase::Presented { snapshot, .. } = job.validation_base else { return None; };
+        let PresentedPrimaryState::Composed { token, framebuffer_id: base_framebuffer, pool_generation, .. } = snapshot.primary? else { return None; };
+        let OutputTransactionContent::Composited { pool_generation: pool, .. } = job.owners.primary()?.transaction.content() else { return None; };
+        let KmsPrimaryUpdate::Framebuffer { framebuffer, in_fence, request_out_fence } = &job.primary else { return None; };
+        let proof = state.confirmed_presentation?;
+        if pool != pool_generation || proof.bundle.token != token
+            || proof.bundle.output_id != job.output_id
+            || proof.bundle.output_generation != job.output_epoch.get()
+            || proof.bundle.crtc_id != job.crtc_id
+            || job.cursor_delivery != snapshot.cursor.delivery
+        { return None; }
+        let mut writes = smallvec::SmallVec::<[(AtomicOverlayUpdate, Option<u64>); 8]>::new();
+        for &update in updates {
+            let identity = match update {
+                AtomicOverlayUpdate::Attach { plane_id, .. } => Some(job.overlay.attachment_buffer_id(plane_id.get())?),
+                AtomicOverlayUpdate::Detach { .. } => None,
+            };
+            writes.push((update, identity));
+        }
+        writes.sort_unstable_by_key(|(update,_)| update.plane_id().get());
+        let mut overlays = state.confirmed_overlays.clone();
+        overlays.sort_unstable_by_key(|update| update.plane_id().get());
+        Some(Self {
+            scope: Scope { output: job.output_id, generation: job.output_epoch.get(),
+                crtc: job.crtc_id, pool, clock: job.fixed_target()?.clock_generation,
+                color_revision: color_revision?, primary_geometry: job.primary_geometry,
+                content: job.content_type(), cursor: snapshot.cursor, overlays },
+            base_framebuffer, target_framebuffer: framebuffer.get(),
+            base_geometry: proof.primary_geometry, base_values: proof.values,
+            target_mode: job.presentation_mode(), target_cursor: job.cursor.clone(),
+            target_fence: in_fence.is_some(), target_out_fence: *request_out_fence, writes,
+        })
+    }
+
+    pub(super) fn context_matches(&self, color_revision: Option<u64>) -> bool {
+        color_revision == Some(self.scope.color_revision)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct OverlayRejectionCache {
+    entries: smallvec::SmallVec<[(OverlayRejectionKey, u64); REJECTION_LIMIT]>,
+}
+
+impl OverlayRejectionCache {
+    pub(super) fn clear(&mut self) { self.entries.clear(); }
+    pub(super) fn lookup(&mut self, key: &OverlayRejectionKey, now: u64) -> bool {
+        self.entries.retain(|(_, until)| now < *until);
+        self.entries.iter().any(|(entry,_)| entry == key)
+    }
+    pub(super) fn record(&mut self, key: OverlayRejectionKey, now: u64) {
+        self.entries.retain(|(entry, until)| now < *until && *entry != key);
+        if self.entries.len() == REJECTION_LIMIT { self.entries.remove(0); }
+        self.entries.push((key, now.saturating_add(REJECTION_NS)));
+    }
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Scope {
     output: OutputId,
@@ -134,6 +225,42 @@ mod tests {
                 plane_id: PlaneId::new(8).unwrap(), framebuffer: FramebufferId::new(70).unwrap(),
                 geometry: AtomicPlaneGeometry::window_at(10,10,20,20).unwrap(),
             }] }, from,to,base_token:token(base) }
+    }
+
+    #[test]
+    fn rejection_cooldown_is_bounded_exact_and_nonrenewing() {
+        let scope = key(41,42,1).scope;
+        let original = OverlayRejectionKey {
+            scope, base_framebuffer: 41, target_framebuffer: 42,
+            base_geometry: None, base_values: (OutputPresentationMode::Vsync,DrmContentType::Graphics),
+            target_mode: OutputPresentationMode::Vsync, target_cursor: KmsCursorUpdate::Unchanged,
+            target_fence: true, target_out_fence: false,
+            writes: smallvec::smallvec![(AtomicOverlayUpdate::Attach {
+                plane_id: PlaneId::new(8).unwrap(), framebuffer: FramebufferId::new(70).unwrap(),
+                geometry: AtomicPlaneGeometry::window_at(10,10,20,20).unwrap(),
+            }, Some(19))],
+        };
+        let mut cache = OverlayRejectionCache::default();
+        cache.record(original.clone(), 100);
+        for changed in [
+            OverlayRejectionKey { target_framebuffer: 43, ..original.clone() },
+            OverlayRejectionKey { target_cursor: KmsCursorUpdate::Disable, ..original.clone() },
+            OverlayRejectionKey { target_fence: false, ..original.clone() },
+        ] { assert!(!cache.lookup(&changed, 101)); }
+        let mut changed = original.clone();
+        changed.scope.generation += 1;
+        assert!(!cache.lookup(&changed, 101));
+        changed = original.clone();
+        changed.writes[0].1 = Some(20);
+        assert!(!cache.lookup(&changed, 101));
+        assert!(cache.lookup(&original, 100 + REJECTION_NS - 1));
+        assert!(!cache.lookup(&original, 100 + REJECTION_NS));
+        for fb in 42..47 {
+            cache.record(OverlayRejectionKey { target_framebuffer: fb, ..original.clone() }, 200);
+        }
+        assert_eq!(cache.entries.len(), REJECTION_LIMIT);
+        assert!(!cache.entries.spilled());
+        assert!(!cache.lookup(&original, 201));
     }
 
     #[test]

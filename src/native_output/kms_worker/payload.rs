@@ -419,30 +419,42 @@ impl KmsOverlayUpdate {
         true
     }
 
-    /// Prefer the largest covered rectangle when full multi-plane
-    /// qualification failed. Do not remove detach writes: they may be
-    /// necessary to retire an already visible overlay.
-    pub(crate) fn retain_largest_batch_attachment(&mut self) -> bool {
+    /// Remove one optional attachment, retaining the largest feasible
+    /// cardinality for a *single* bounded retry. Prefer to relieve scaler/
+    /// transform pressure, then minimize lost destination area. These are
+    /// heuristics, not driver bandwidth measurements. Preserve every detach.
+    pub(crate) fn reduce_optional_batch(&mut self) -> bool {
         let Self::Batch(updates) = self else { return false; };
         let mut attached = 0;
-        let mut largest = None;
+        let mut worst = None;
         for (index, update) in updates.iter().enumerate() {
             if let Self::Attach { geometry, lease, .. } = update {
                 attached += 1;
-                let rank = (geometry.crtc_w.saturating_mul(geometry.crtc_h), std::cmp::Reverse(lease.plane_id()));
-                if largest.is_none_or(|(_, best)| rank > best) {
-                    largest = Some((index, rank));
+                let transformed = !geometry.is_untransformed_one_to_one();
+                let source_pixels = (geometry.src_w >> 16).saturating_mul(geometry.src_h >> 16);
+                let destination_pixels = geometry.crtc_w.saturating_mul(geometry.crtc_h);
+                let rank = (transformed, if transformed { source_pixels } else { 0 },
+                    std::cmp::Reverse(destination_pixels), lease.plane_id());
+                if worst.is_none_or(|(_, best)| rank > best) {
+                    worst = Some((index, rank));
                 }
             }
         }
         if attached < 2 { return false; }
-        let keep = largest.unwrap().0;
-        for (index, update) in updates.iter_mut().enumerate() {
-            if index != keep && let Self::Attach { lease, .. } = update {
-                *update = Self::Detach { plane_id: lease.plane_id() };
-            }
-        }
+        let index = worst.unwrap().0;
+        let Self::Attach { lease, .. } = &updates[index] else { unreachable!() };
+        updates[index] = Self::Detach { plane_id: lease.plane_id() };
         true
+    }
+
+    /// Exact allocation identity for cache entries; a recycled DRM ID
+    /// alone cannot identify an attachment.
+    pub(crate) fn attachment_buffer_id(&self, plane_id: u32) -> Option<u64> {
+        match self {
+            Self::Attach { lease, .. } if lease.plane_id() == plane_id => Some(lease.buffer_id()),
+            Self::Batch(updates) => updates.iter().find_map(|update| update.attachment_buffer_id(plane_id)),
+            _ => None,
+        }
     }
 
     /// A new overlay attachment or combined overlay configuration must be
@@ -1274,8 +1286,8 @@ mod overlay_update_tests {
         let (small, small_cleanup) = attach(8, 70, 320);
         let (large, large_cleanup) = attach(9, 71, 640);
         let mut batch = KmsOverlayUpdate::try_batch(vec![small, large, KmsOverlayUpdate::Detach { plane_id: 10 }]).unwrap();
-        assert!(batch.retain_largest_batch_attachment());
-        assert!(!batch.retain_largest_batch_attachment());
+        assert!(batch.reduce_optional_batch());
+        assert!(!batch.reduce_optional_batch());
         assert_eq!(small_cleanup.load(std::sync::atomic::Ordering::Acquire), 1);
         assert_eq!(large_cleanup.load(std::sync::atomic::Ordering::Acquire), 0);
         assert_eq!(live.load(std::sync::atomic::Ordering::Acquire), 1);
@@ -1285,6 +1297,37 @@ mod overlay_update_tests {
         assert!(matches!(writes[2], AtomicOverlayUpdate::Detach { .. }));
         assert!(batch.discard_batch_attachments());
         assert_eq!(large_cleanup.load(std::sync::atomic::Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn overlay_subset_relaxes_shared_scaler_pressure_without_discarding_other_planes() {
+        let live = Arc::new(AtomicU64::new(0));
+        let owners = crate::native_output::scanout::KmsBufferOwners::default();
+        let attach = |id, fb_id, geometry| {
+            let (fb, buffer, cleanup) = test_direct_primary_framebuffer(fb_id);
+            let update = KmsOverlayUpdate::Attach {
+                framebuffer: FramebufferId::new(fb_id).unwrap(), geometry,
+                lease: OverlayPlaneLease::new(id, 1, geometry, buffer, fb,
+                    Arc::clone(&live), &owners),
+            };
+            (update, cleanup)
+        };
+        let (a, a_cleanup) = attach(8, 70, AtomicPlaneGeometry::window_at(0,0,40,40).unwrap());
+        let (b, b_cleanup) = attach(9, 71, AtomicPlaneGeometry::window_at(80,0,60,60).unwrap());
+        let (c, c_cleanup) = attach(10, 72, AtomicPlaneGeometry::full_source_to_output(640,480,320,240).unwrap());
+        let mut batch = KmsOverlayUpdate::try_batch(vec![a,b,c,KmsOverlayUpdate::Detach {plane_id:11}]).unwrap();
+        assert!(batch.reduce_optional_batch());
+        let writes = batch.kms_updates().unwrap();
+        assert!(matches!(writes[0], AtomicOverlayUpdate::Attach { .. }));
+        assert!(matches!(writes[1], AtomicOverlayUpdate::Attach { .. }));
+        assert!(matches!(writes[2], AtomicOverlayUpdate::Detach { .. }));
+        assert!(matches!(writes[3], AtomicOverlayUpdate::Detach { .. }));
+        assert_eq!(live.load(std::sync::atomic::Ordering::Acquire),2);
+        assert_eq!(c_cleanup.load(std::sync::atomic::Ordering::Acquire),1);
+        assert_eq!(a_cleanup.load(std::sync::atomic::Ordering::Acquire),0);
+        assert_eq!(b_cleanup.load(std::sync::atomic::Ordering::Acquire),0);
+        assert!(batch.discard_batch_attachments());
+        assert_eq!(live.load(std::sync::atomic::Ordering::Acquire),0);
     }
 
     #[test]

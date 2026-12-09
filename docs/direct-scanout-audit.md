@@ -472,3 +472,38 @@ transformed crop, output/source bounds, per-plane rotation capability,
 preflight without partial assignments, exact split coverage and cache
 invalidation on primary/overlay geometry changes. Initial compile caught
 a missing geometry import, corrected before the final suites.
+
+### P14.2 — scoped joint-bundle rejection and bounded subset recovery
+
+Replace the worker-wide 500 ms optional-overlay cooldown with four inline
+negative entries, each expiring after 80 ms without lookup renewal. Record
+only actual TEST_ONLY EINVAL on an exact optional composed bundle. The key
+requires confirmed presentation proof, a presented composed base in the
+same allocation pool, stable cursor preservation, output/CRTC/epoch,
+clock and color revision, base and target primary framebuffer/geometry,
+presentation mode, content type, fence presence, confirmed overlay
+assignments, and sorted target overlay writes with attachment buffer
+identities. No client lease is retained. Unknown evidence, cursor-sidecar
+updates, incomplete primary and larger batches are not cached. A hit
+drops optional attachments but still requires TEST_ONLY of the resulting
+complete primary and detaches. It never authorizes an untested commit.
+
+When a full optional batch fails, allow at most one intermediate N-1
+subset retry if warm measured dispatch history and the binding deadline
+permit it, then full-composition fallback. Prefer removing a transformed
+attachment with high source area, otherwise the smallest destination
+area. This heuristic relieves potential shared scaler pressure without
+discarding all but one overlay. Preserve all existing detach writes.
+Required split coverage cannot use this fallback. The actual combined
+atomic test remains authoritative.
+
+Expose negative records/hits, subset retries and full fallback counts in
+KMS performance snapshots and traces. No new timer or worker wakeup.
+This is joint-bundle recovery, not yet a global allocator that migrates
+primary/cursor roles or enumerates all possible assignments. Cache hit
+rate and cost proxy need physical measurements. No installation or reboot.
+
+Validation: KMS worker 248 passed, overlay 62 passed, direct 351 passed
+(4 ignored). New unit tests verify cache scoping, bounded expiry, buffer
+identity and subset lease ownership. Initial ambiguous SmallVec type was
+corrected. Tests use the existing dirty working tree.

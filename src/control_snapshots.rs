@@ -1055,6 +1055,14 @@ pub struct KmsPerformanceSnapshot {
     #[serde(default)]
     pub overlay_test_cache_hits: u64,
     #[serde(default)]
+    pub overlay_rejection_cache_hits: u64,
+    #[serde(default)]
+    pub overlay_rejection_cache_records: u64,
+    #[serde(default)]
+    pub overlay_subset_retries: u64,
+    #[serde(default)]
+    pub overlay_full_fallbacks: u64,
+    #[serde(default)]
     pub property_delta_invalidations: u64,
     #[serde(default)]
     pub cursor_sidecar_promotion_deferrals: u64,
