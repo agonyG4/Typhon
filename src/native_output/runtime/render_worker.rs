@@ -1058,6 +1058,18 @@ impl NativeRuntime {
                 crate::native_output::scanout::AtomicRenderWorkerEvent::CandidateDiscarded {
                     identity,
                 } => self.render_worker_candidate_discarded(identity)?,
+                crate::native_output::scanout::AtomicRenderWorkerEvent::CursorGpuCompleted {identity,result} => {
+                    // Scheduling and selection are not enabled in production yet.
+                    self.perf.log("native.cursor_gpu_worker", || vec![
+                        NativePerfField::u64("job_id",identity.job_id.get()),
+                        NativePerfField::str("result",match &result {
+                            Ok(crate::native_output::scanout::CursorGpuWorkerOutcome::Pending { .. })=>"pending",
+                            Ok(crate::native_output::scanout::CursorGpuWorkerOutcome::Ready(_))=>"ready",
+                            Ok(crate::native_output::scanout::CursorGpuWorkerOutcome::Cancelled)=>"cancelled",
+                            Err(_)=>"error",
+                        }),
+                    ]);
+                }
                 crate::native_output::scanout::AtomicRenderWorkerEvent::ReleaseFenceReady {
                     job_id,
                     control_epoch,

@@ -277,6 +277,31 @@ pub(crate) struct AtomicRenderWorkerCapture {
     pub(crate) controls_before: Vec<SequencedRenderControl>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CursorGpuJobIdentity {
+    pub(crate) job_id: RenderWorkerJobId,
+    pub(crate) output_epoch: OutputEpochId,
+    pub(crate) key: crate::native_output::NativeCursorImageKey,
+}
+pub(crate) enum CursorGpuWorkerCommand {
+    Submit {
+        identity: CursorGpuJobIdentity,
+        reservation: crate::native_output::output::cursor_gpu_pool::CursorGpuReservation,
+        source: crate::native_output::output::cursor_gpu_pool::CursorGpuSource,
+    },
+    Poll { identity: CursorGpuJobIdentity, cancel: bool },
+}
+impl CursorGpuWorkerCommand {
+    fn identity(&self) -> CursorGpuJobIdentity {
+        match self { Self::Submit {identity,..} | Self::Poll {identity,..} => *identity }
+    }
+}
+#[derive(Debug)]
+pub(crate) enum CursorGpuWorkerOutcome {
+    Pending { fence: OwnedFd },
+    Ready(crate::native_output::output::cursor_dmabuf_lease::PreparedCursorDmabuf),
+    Cancelled,
+}
 pub(crate) struct AtomicRenderWorkerReleaseFence {
     pub(crate) job_id: RenderWorkerJobId,
     pub(crate) required_control_epoch: u64,
@@ -389,6 +414,7 @@ pub(crate) enum AtomicRenderWorkerEvent {
     CandidateDiscarded {
         identity: AtomicRenderCandidateIdentity,
     },
+    CursorGpuCompleted { identity: CursorGpuJobIdentity, result: io::Result<CursorGpuWorkerOutcome> },
     ReleaseFenceReady {
         job_id: RenderWorkerJobId,
         control_epoch: u64,
@@ -434,6 +460,7 @@ enum RenderWorkerCommand {
         response: SyncSender<AtomicRenderWorkerInitialFrameResult>,
     },
     CreateReleaseFence(AtomicRenderWorkerReleaseFence),
+    CursorGpu(CursorGpuWorkerCommand),
     PrepareCandidate(AtomicRenderCandidateJob),
     PromoteCandidate {
         identity: AtomicRenderCandidateIdentity,
@@ -726,6 +753,16 @@ impl AtomicRenderWorkerHandle {
         }
     }
 
+    /// Opportunistic admission; never wait for the normal worker lane.
+    pub(crate) fn try_dispatch_cursor_gpu(&mut self, command: CursorGpuWorkerCommand) -> Result<(), CursorGpuWorkerCommand> {
+        if !self.initialized || self.busy || self.fatal.load(Ordering::Acquire) {return Err(command);}
+        match self.commands.try_send(RenderWorkerCommand::CursorGpu(command)) {
+            Ok(()) => {self.busy=true;Ok(())},
+            Err(TrySendError::Full(RenderWorkerCommand::CursorGpu(command))) |
+            Err(TrySendError::Disconnected(RenderWorkerCommand::CursorGpu(command))) => Err(command),
+            Err(_) => unreachable!("only cursor command offered"),
+        }
+    }
     /// Bootstrap-only render admission. The process has not entered the
     /// realtime reactor yet, so startup may await its single bounded reply.
     pub(crate) fn render_initial_frame(
@@ -1570,6 +1607,17 @@ fn render_worker_loop(
                     }
                 }
             }
+            RenderWorkerCommand::CursorGpu(command) => {
+                let identity=command.identity();
+                let result=match domain.as_mut() {
+                    Some(active)=>active.service_cursor_gpu(command),
+                    None=>Err(io::Error::other("cursor GPU command before initialization")),
+                };
+                if publish_event(&events,&event_fd,AtomicRenderWorkerEvent::CursorGpuCompleted {identity,result}).is_err() {
+                    fatal.store(true,Ordering::Release);
+                    return;
+                }
+            }
             RenderWorkerCommand::CreateReleaseFence(request) => {
                 let AtomicRenderWorkerReleaseFence {
                     job_id,
@@ -2321,6 +2369,8 @@ fn assert_atomic_render_worker_transport_is_send() {
     assert_send::<PreparedWorkerEffectReload>();
     assert_send::<AtomicRenderWorkerCompletion>();
     assert_send::<AtomicRenderWorkerReleaseFence>();
+    assert_send::<CursorGpuWorkerCommand>();
+    assert_send::<CursorGpuWorkerOutcome>();
     assert_send::<AtomicRenderWorkerEvent>();
 }
 
@@ -2391,6 +2441,31 @@ impl RenderWorkerAdmission {
 mod tests {
     use super::*;
     use std::num::NonZeroU64;
+
+    #[test]
+    fn cursor_gpu_worker_admission_is_bounded_and_preserves_identity() {
+        let mut handle = AtomicRenderWorkerHandle::test_handle();
+        let (tx, rx) = mpsc::sync_channel(1);
+        handle.commands = tx;
+        let identity = CursorGpuJobIdentity {
+            job_id: RenderWorkerJobId::new(1).unwrap(),
+            output_epoch: OutputEpochId::new(1).unwrap(),
+            key: crate::native_output::NativeCursorImageKey {
+                output_id: crate::native_output::OutputId::from_raw(1).unwrap(),
+                surface_id:1,buffer_id:2,commit_sequence:3,hotspot_x:0,hotspot_y:0,
+                width:32,height:32,buffer_scale:1,buffer_transform:0,output_scale_milli:1000,
+            },
+        };
+        let command = || CursorGpuWorkerCommand::Poll {identity,cancel:true};
+        assert!(handle.try_dispatch_cursor_gpu(command()).is_ok());
+        assert!(handle.busy);
+        assert!(matches!(rx.try_recv().unwrap(),RenderWorkerCommand::CursorGpu(CursorGpuWorkerCommand::Poll {identity:actual,cancel:true}) if actual==identity));
+        assert!(matches!(handle.try_dispatch_cursor_gpu(command()),Err(CursorGpuWorkerCommand::Poll {identity:actual,..}) if actual==identity));
+        handle.busy=false;
+        drop(rx);
+        assert!(handle.try_dispatch_cursor_gpu(command()).is_err());
+        assert!(!handle.busy);
+    }
 
     #[test]
     fn worker_policy_defaults_auto_and_parses_explicit_modes() {

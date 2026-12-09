@@ -64,6 +64,7 @@ pub(crate) use overlay_ownership::*;
 pub(crate) use render_worker::{
     AtomicRenderCandidateIdentity, AtomicRenderWorkerCompletion, AtomicRenderWorkerEvent,
     AtomicRenderWorkerIdentity, PreparedWorkerEffectReload, RenderWorkerJobId,
+    CursorGpuJobIdentity, CursorGpuWorkerCommand, CursorGpuWorkerOutcome,
     completion_matches_job,
 };
 pub(crate) use scaled_probe::*;

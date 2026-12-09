@@ -128,6 +128,10 @@ impl AtomicEglGbmScanout {
             .render_target_request(slot, presentation_serial)
     }
 
+    pub(crate) fn try_dispatch_cursor_gpu(&mut self, command: crate::native_output::scanout::CursorGpuWorkerCommand) -> Result<(), crate::native_output::scanout::CursorGpuWorkerCommand> {
+        match self.render_worker_mut() { Some(worker)=>worker.try_dispatch_cursor_gpu(command), None=>Err(command) }
+    }
+
     pub(crate) fn try_take_render_worker_event(
         &mut self,
     ) -> io::Result<Option<AtomicRenderWorkerEvent>> {

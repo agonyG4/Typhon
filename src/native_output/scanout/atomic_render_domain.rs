@@ -315,6 +315,7 @@ impl AtomicRenderDomainBootstrap {
                         image_target,
                         pool: None,
                         cursor_gpu_shader: None,
+                        pending_cursor_gpu: None,
                         screencopy_destinations: ScreencopyDestinationCache::default(),
                         width,
                         height,
@@ -354,12 +355,18 @@ pub(super) struct AtomicRenderDomain {
     image_target: GlEglImageTargetTexture2DOes,
     pool: Option<AtomicRenderPool>,
     cursor_gpu_shader: Option<crate::egl_renderer::cursor_gpu::CursorGpuShader>,
+    pending_cursor_gpu: Option<PendingDomainCursorGpu>,
     screencopy_destinations: ScreencopyDestinationCache,
     width: u32,
     height: u32,
     torn_down: bool,
 }
 
+struct PendingDomainCursorGpu {
+    identity: super::render_worker::CursorGpuJobIdentity,
+    ticket: crate::native_output::output::cursor_gpu_pool::PendingCursorGpuImage,
+    cancelled: bool,
+}
 impl AtomicRenderDomain {
     pub(super) fn set_scratch_residency_publisher(
         &mut self,
@@ -798,6 +805,40 @@ impl AtomicRenderDomain {
 
     /// Owns the context for cursor normalization; no GL handle crosses the
     /// worker boundary. The returned ticket owns GPU completion resources.
+    pub(super) fn service_cursor_gpu(&mut self, command: super::render_worker::CursorGpuWorkerCommand)
+        -> io::Result<super::render_worker::CursorGpuWorkerOutcome> {
+        use super::render_worker::{CursorGpuWorkerCommand as Command, CursorGpuWorkerOutcome as Outcome};
+        let identity=match command {
+            Command::Submit {identity,reservation,source}=>{
+                if self.pending_cursor_gpu.is_some(){return Err(io::Error::from(io::ErrorKind::WouldBlock));}
+                if source.key!=identity.key{return Err(io::Error::other("cursor GPU source identity mismatch"));}
+                let ticket=self.render_cursor_gpu(reservation,source)?;
+                self.pending_cursor_gpu=Some(PendingDomainCursorGpu{identity,ticket,cancelled:false});
+                identity
+            },
+            Command::Poll {identity,cancel}=>{
+                let pending=self.pending_cursor_gpu.as_mut().ok_or_else(||io::Error::other("no pending GPU cursor"))?;
+                if pending.identity!=identity{return Err(io::Error::other("stale GPU cursor completion request"));}
+                pending.cancelled|=cancel;
+                identity
+            }
+        };
+        let pending=self.pending_cursor_gpu.as_mut().unwrap();
+        debug_assert_eq!(pending.identity,identity);
+        match pending.ticket.try_finish() {
+            Ok(None)=>Ok(Outcome::Pending {fence:pending.ticket.completion_fd().try_clone_to_owned()?}),
+            Ok(Some(prepared))=>{
+                let cancelled=self.pending_cursor_gpu.take().unwrap().cancelled;
+                if cancelled{drop(prepared);Ok(Outcome::Cancelled)}else{Ok(Outcome::Ready(prepared))}
+            },
+            Err(error)=>{
+                self.activate_context()?;
+                self.finish_render_work();
+                self.pending_cursor_gpu.take().unwrap().ticket.discard_after_renderer_quiescence();
+                Err(error)
+            }
+        }
+    }
     pub(super) fn render_cursor_gpu(
         &mut self,
         reservation: crate::native_output::output::cursor_gpu_pool::CursorGpuReservation,
@@ -884,11 +925,14 @@ impl AtomicRenderDomain {
         if let (Some(native_display), Some(context)) =
             (self.native_display.as_ref(), self.egl_context)
         {
-            let _ =
-                native_display
-                    .egl
-                    .make_current(native_display.display, None, None, Some(context));
-            self.finish_render_work();
+            let context_bound=native_display.egl.make_current(native_display.display,None,None,Some(context)).is_ok();
+            if context_bound {
+                self.finish_render_work();
+                if let Some(pending)=self.pending_cursor_gpu.take(){
+                    pending.ticket.discard_after_renderer_quiescence();
+                }
+            }
+            // On failed binding, the pending ticket retains unproven ownership.
             if let Some(gl) = self.gl.as_ref() {
                 if let Some(shader) = self.cursor_gpu_shader.take() { shader.destroy(gl); }
                 self.screencopy_destinations.teardown(
