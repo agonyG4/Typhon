@@ -276,8 +276,14 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
             let props = &self.submitter.pipeline().plane_props;
             9 + u8::from(props.rotation.is_some()) + u8::from(props.damage_clips.is_some())
         } else { 0 };
-        let cursor_fence = job.cursor_pin.as_ref().and_then(|pin| pin.acquire_fence());
-        if cursor_fence.is_some() && (presentation_mode.is_async() || !touch_cursor
+        let original_cursor_fence = job.cursor_pin.as_ref().and_then(|pin| pin.acquire_fence());
+        // Only an exact, physically confirmed image generation proves the
+        // acquire dependency was consumed. The job keeps its lifetime pin.
+        let cursor_fence = original_cursor_fence.filter(|_| {
+            !(deltas_enabled && confirmed.is_some()
+                && confirmed_cursor_acquire_consumed(cursor, confirmed_cursor.as_ref()))
+        });
+        if original_cursor_fence.is_some() && (presentation_mode.is_async() || !touch_cursor
             || (matches!(job.primary, KmsPrimaryUpdate::Unchanged) && !overlay.is_empty())) {
             return Err(KmsWorkerSubmitFailure::new(AtomicKmsErrorKind::Unsupported, "unsupported cursor acquire submission"));
         }
@@ -340,6 +346,24 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
     }
 }
 
+/// The worker only passes confirmed_cursor after exact output/CRTC pageflip
+/// acknowledgement. Matching FB alone is insufficient: a new surface commit
+/// can reuse the same imported FB with a different producer fence.
+fn confirmed_cursor_acquire_consumed(
+    next: Option<&oblivion_one::native::kms::AtomicCursorVisualState>,
+    confirmed: Option<&oblivion_one::native::kms::AtomicCursorVisualState>,
+) -> bool {
+    match (next, confirmed) {
+        (Some(next), Some(old)) if next.visible && old.visible && next.framebuffer_id.is_some() => {
+            let mut previous = *old;
+            previous.x = next.x;
+            previous.y = next.y;
+            previous == *next
+        }
+        _ => false,
+    }
+}
+
 fn can_omit_overlay_write(update: &AtomicOverlayUpdate, confirmed: &[AtomicOverlayUpdate]) -> bool {
     matches!(update, AtomicOverlayUpdate::Attach { .. }) && confirmed.contains(update)
 }
@@ -348,6 +372,28 @@ fn can_omit_overlay_write(update: &AtomicOverlayUpdate, confirmed: &[AtomicOverl
 mod tests {
     use super::*;
     use oblivion_one::native::kms::{AtomicOverlayUpdate, AtomicPlaneGeometry, FramebufferId, PlaneId};
+
+    #[test]
+    fn cursor_acquire_omission_requires_exact_confirmed_image() {
+        use oblivion_one::native::kms::AtomicCursorVisualState;
+        let old = AtomicCursorVisualState {
+            visible: true, framebuffer_id: Some(42), image_generation: 8,
+            ..AtomicCursorVisualState::hidden(32, 32)
+        };
+        let next = AtomicCursorVisualState { x: 10, y: -2, ..old };
+        assert!(confirmed_cursor_acquire_consumed(Some(&next), Some(&old)));
+        assert!(!confirmed_cursor_acquire_consumed(Some(&next), None));
+        assert!(!confirmed_cursor_acquire_consumed(None, Some(&old)));
+        for changed in [
+            AtomicCursorVisualState { image_generation: 9, ..next },
+            AtomicCursorVisualState { framebuffer_id: Some(43), ..next },
+            AtomicCursorVisualState { hotspot_x: 1, ..next },
+            AtomicCursorVisualState { width: 64, ..next },
+            AtomicCursorVisualState { visible: false, ..next },
+        ] {
+            assert!(!confirmed_cursor_acquire_consumed(Some(&changed), Some(&old)));
+        }
+    }
 
     #[test]
     fn only_exact_confirmed_attachment_writes_are_omitted() {

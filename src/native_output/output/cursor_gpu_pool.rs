@@ -28,6 +28,14 @@ use std::{
 
 const CAPACITY: usize = 3;
 const MAX_EXTENT: u32 = 512;
+const REJECTION_CAPACITY: usize = 8;
+
+fn permanent_allocation_rejection(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+    )
+}
 
 #[derive(Debug)]
 pub(crate) struct CursorGpuBacking {
@@ -41,6 +49,7 @@ pub(crate) struct CursorGpuBacking {
 pub(crate) struct CursorGpuPool {
     generation: DrmSessionGeneration,
     slots: Vec<Arc<CursorGpuBacking>>,
+    rejected_extents: Vec<BufferSize>,
 }
 
 #[derive(Debug)]
@@ -53,6 +62,7 @@ impl CursorGpuPool {
         Self {
             generation,
             slots: Vec::with_capacity(CAPACITY),
+            rejected_extents: Vec::new(),
         }
     }
 
@@ -69,17 +79,26 @@ impl CursorGpuPool {
                 "cursor pool framebuffer cache belongs to another DRM session",
             ));
         }
-        self.reserve_with(generation, size, || {
+        if generation != self.generation {
+            return Err(io::Error::other("stale cursor pool generation"));
+        }
+        if self.rejected_extents.contains(&size) {
+            return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        }
+        let mut rejected = false;
+        let result = self.reserve_with(generation, size, || {
+            let bo = device
+                .create_buffer_object_with_modifiers2::<()>(
+                    size.width,
+                    size.height,
+                    gbm::Format::Argb8888,
+                    std::iter::once(gbm::Modifier::from(DrmModifier::LINEAR.0)),
+                    gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::RENDERING,
+                )
+                .inspect_err(|error| rejected = permanent_allocation_rejection(error))?;
             let identity = server
                 .allocate_internal_buffer_identity()
                 .ok_or_else(|| io::Error::other("cursor buffer identity exhausted"))?;
-            let bo = device.create_buffer_object_with_modifiers2::<()>(
-                size.width,
-                size.height,
-                gbm::Format::Argb8888,
-                std::iter::once(gbm::Modifier::from(DrmModifier::LINEAR.0)),
-                gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::RENDERING,
-            )?;
             if bo.plane_count() != 1
                 || bo.width() != size.width
                 || bo.height() != size.height
@@ -115,7 +134,21 @@ impl CursorGpuPool {
                 buffer,
                 _identity: identity,
             })
-        })
+        });
+        if rejected {
+            self.remember_rejected_extent(size);
+        }
+        result
+    }
+
+    fn remember_rejected_extent(&mut self, size: BufferSize) {
+        if self.rejected_extents.contains(&size) {
+            return;
+        }
+        if self.rejected_extents.len() == REJECTION_CAPACITY {
+            self.rejected_extents.remove(0);
+        }
+        self.rejected_extents.push(size);
     }
 
     fn reserve_with(
@@ -429,6 +462,47 @@ mod tests {
             buffer,
             _identity: identity,
         })
+    }
+
+    #[test]
+    fn cursor_gpu_pool_negative_capability_cache_is_bounded_and_extent_specific() {
+        let generation = DrmSessionGeneration::new(1).unwrap();
+        let mut pool = CursorGpuPool::new(generation);
+        for width in 1..=10 {
+            pool.remember_rejected_extent(BufferSize::new(width, 32).unwrap());
+        }
+        assert_eq!(pool.rejected_extents.len(), REJECTION_CAPACITY);
+        assert!(
+            !pool
+                .rejected_extents
+                .contains(&BufferSize::new(1, 32).unwrap())
+        );
+        assert!(
+            pool.rejected_extents
+                .contains(&BufferSize::new(10, 32).unwrap())
+        );
+        assert!(
+            !pool
+                .rejected_extents
+                .contains(&BufferSize::new(10, 64).unwrap())
+        );
+        pool.remember_rejected_extent(BufferSize::new(10, 32).unwrap());
+        assert_eq!(pool.rejected_extents.len(), REJECTION_CAPACITY);
+        for errno in [libc::ENOMEM, libc::EBUSY, libc::EAGAIN] {
+            assert!(!permanent_allocation_rejection(
+                &io::Error::from_raw_os_error(errno)
+            ));
+        }
+        for errno in [libc::EINVAL, libc::EOPNOTSUPP] {
+            assert!(permanent_allocation_rejection(
+                &io::Error::from_raw_os_error(errno)
+            ));
+        }
+        assert!(
+            CursorGpuPool::new(DrmSessionGeneration::new(2).unwrap())
+                .rejected_extents
+                .is_empty()
+        );
     }
 
     #[test]
