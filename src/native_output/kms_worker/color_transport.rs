@@ -28,6 +28,9 @@ impl KmsColorProgram {
     pub(crate) fn kind(&self) -> ColorTransitionKind {
         self.kind
     }
+    pub(crate) fn transition_pin(&self) -> &Arc<OwnedColorTransition> {
+        &self.transition
+    }
     pub(crate) fn transition(&self) -> &OwnedColorTransition {
         &self.transition
     }

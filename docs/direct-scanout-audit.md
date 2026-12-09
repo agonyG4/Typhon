@@ -897,3 +897,50 @@ worker 249 passed serially, including the exact-ACK ledger test.
 Initial test compilation used an incorrect bundle-ID constructor;
 corrected before the final suites. No physical color TEST_ONLY or
 atomic commit. Concurrent input changes were left untouched.
+
+### P15.5.4 — explicit modern primary executor
+
+The experimental executor discovers its pipeline on the owned modern
+session FD and binds it to a logical output and epoch. It supports a
+synchronous Vsync primary covering the active CRTC, with explicit
+geometry, RGB framebuffer formats (8/10-bit packed RGB), explicit
+modifier, no active overlays and an explicit apply or bypass restore.
+Recheck current CRTC mode, overlay attachment state, framebuffer
+format/modifier/source bounds and managed color revision. GETFB2
+temporary GEM handles are closed once per unique nonzero handle,
+including mismatch paths. The caller owns the framebuffer and fence
+through qualification and submission. These additional queries are
+intentionally conservative and not a production hot-path design.
+
+Build a complete request including primary, cursor if changed, input
+fence (or explicit no-fence), presentation state and the session's
+colorop/bypass assignments. TEST_ONLY creates one noncloneable receipt
+bound to session, exact transition pin, token, scope, transition kind,
+out-fence intent and full assignment equality. Before the real ioctl
+rebuild and compare the entire request, validate the revision, then
+append the request-local OUT_FENCE_PTR only for real submission. No
+legacy property-delta elision. The receipt is consumed by success or
+nonbusy failure; after a real EBUSY it requires another full TEST_ONLY.
+A failed re-test does not establish new submission authority.
+
+A dedicated KMS worker adapter uses the existing worker lifecycle,
+test gate, exact bundle identity and pageflip ledger. It rejects
+ordinary jobs and unqualified apply/restore jobs, requires explicit
+geometry and checks the direct input fence immediately before submit.
+A single receipt slot is replaced on each new test; cancellation may
+retain it until the next test or executor teardown. The experimental
+worker constructor is not called by production startup. The modern
+capability is not enabled on the active session. Complete session
+initialization, ownership of ordinary modern-mode primary/cursor
+updates, mode restore and teardown, and a real pixel-equivalence
+qualification remain prerequisites for production use. No HDR
+metadata programming or physical color transition in this phase.
+
+Reference: https://docs.kernel.org/gpu/drm-uapi.html#drm-ioctl-mode-getfb2
+
+Validation: three modern executor tests passed, including actual NVIDIA
+primary plane 65 / CRTC 201 discovery on a separate FD, GETFB2 metadata
+and handle-deduplication logic, and receipt consumption/Busy retry.
+The compiled library passed 163 native::kms tests serially. The binary
+and test targets passed cargo check before the final library-only
+scope/receipt refinements. No physical TEST_ONLY or real commit.

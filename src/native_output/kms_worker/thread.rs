@@ -995,6 +995,8 @@ pub(crate) struct AtomicKmsWorkerExecutor {
 
 #[path = "presentation_executor.rs"]
 mod presentation_executor;
+#[path = "modern_color_executor.rs"]
+mod modern_color_executor;
 
 impl Drop for KmsCommitWorkerHandle {
     fn drop(&mut self) {

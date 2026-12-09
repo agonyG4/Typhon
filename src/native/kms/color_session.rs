@@ -284,6 +284,19 @@ pub struct OwnedModernColorSession {
 pub type OwnedColorTransition = ColorTransition<super::color_program::OwnedColorBlobIo>;
 
 impl OwnedModernColorSession {
+    pub(super) fn fd(&self) -> BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.fd.as_fd()
+    }
+
+    pub(super) fn identity(&self) -> &Arc<()> {
+        &self.identity
+    }
+
+    pub(super) fn inventory(&self) -> &ColorSessionInventory {
+        &self.inventory
+    }
+
     pub fn discover(fd: std::os::fd::OwnedFd) -> Result<Self, AtomicKmsError> {
         use std::os::fd::AsFd;
         let session = ModernColorSession::discover(fd.as_fd())?;
