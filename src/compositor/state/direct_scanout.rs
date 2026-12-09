@@ -92,11 +92,24 @@ mod feedback_tests;
 enum DirectScanoutAnalysisDetail {
     /// Every field, for diagnostics and tests.
     Full,
-    /// Only what the presentation decision reads.
+    /// Decision and feedback data, without per-instance diagnostic payloads.
     Decision,
 }
 
 impl CompositorState {
+    /// Borrowed canonical scenes preserve the active-scene index. Filtered
+    /// scenes have their own ordering and must resolve against that ordering.
+    fn direct_scene_surface_index(
+        &self,
+        scene: &CanonicalPresentationScene<'_>,
+        surface_id: u32,
+    ) -> Option<usize> {
+        match &scene.surfaces {
+            std::borrow::Cow::Borrowed(_) => self.active_scene_surface_index(surface_id),
+            std::borrow::Cow::Owned(_) => scene.surface_index(surface_id),
+        }
+    }
+
     pub(in crate::compositor) fn direct_scanout_effect_identity_scene(
         &self,
         scene: &CanonicalPresentationScene<'_>,
@@ -160,7 +173,14 @@ impl CompositorState {
         source: Option<DirectScanoutEffectSource>,
     ) -> DirectScanoutEffectAnalysis {
         let scene = self.canonical_presentation_scene();
-        self.direct_scanout_effect_analysis_for_scene(&scene, fullscreen_plan, output_size, source)
+        self.direct_scanout_effect_analysis_for_scene(
+            &scene,
+            fullscreen_plan,
+            output_size,
+            source,
+            DirectScanoutAnalysisDetail::Full,
+            None,
+        )
     }
 
     fn direct_scanout_effect_analysis_for_scene(
@@ -169,6 +189,8 @@ impl CompositorState {
         fullscreen_plan: &FullscreenCompositionPlan,
         output_size: BufferSize,
         source: Option<DirectScanoutEffectSource>,
+        detail: DirectScanoutAnalysisDetail,
+        visual_group_orders: Option<&[Option<u32>]>,
     ) -> DirectScanoutEffectAnalysis {
         if self.effect_scene_summary().visible_instance_count == 0 {
             return DirectScanoutEffectAnalysis::default();
@@ -180,13 +202,13 @@ impl CompositorState {
         let lifecycle = self.lifecycle_scene_sample_at(
             AnimationTime::monotonic_now().unwrap_or(AnimationTime::from_nanos(0)),
         );
-        let visual_group_orders = source
-            .is_some()
-            .then(|| {
-                matches!(&scene_view.surfaces, std::borrow::Cow::Owned(_))
-                    .then(|| scene_view.visual_group_orders())
-            })
-            .flatten();
+        // Tests and standalone diagnostic callers may not have computed the
+        // filtered ordering yet. The presentation path shares its existing one.
+        let owned_orders = (visual_group_orders.is_none()
+            && source.is_some()
+            && matches!(&scene_view.surfaces, std::borrow::Cow::Owned(_)))
+        .then(|| scene_view.visual_group_orders());
+        let visual_group_orders = visual_group_orders.or(owned_orders.as_deref());
         let mut analysis = DirectScanoutEffectAnalysis {
             raw_instance_count: scene.summary.visible_instance_count,
             instances_truncated: scene.instances.len() > MAX_DIRECT_SCANOUT_EFFECT_DETAILS,
@@ -212,7 +234,7 @@ impl CompositorState {
                             instance,
                             source,
                             scene_view,
-                            visual_group_orders.as_deref(),
+                            visual_group_orders,
                         );
                         match disposition {
                             DirectScanoutEffectDisposition::OccludedByOpaqueScanoutSource => {
@@ -233,7 +255,9 @@ impl CompositorState {
                     }
                 };
 
-            if analysis.instances.len() < MAX_DIRECT_SCANOUT_EFFECT_DETAILS {
+            if detail == DirectScanoutAnalysisDetail::Full
+                && analysis.instances.len() < MAX_DIRECT_SCANOUT_EFFECT_DETAILS
+            {
                 analysis
                     .instances
                     .push(DirectScanoutEffectInstanceAnalysis {
@@ -270,7 +294,7 @@ impl CompositorState {
         }) else {
             return DirectScanoutEffectDisposition::UnknownOrder;
         };
-        let anchor_index = scene_view.surface_index(anchor_surface_id);
+        let anchor_index = self.direct_scene_surface_index(scene_view, anchor_surface_id);
         let anchor_surface_order = anchor_index.and_then(|index| u32::try_from(index).ok());
         let anchor_group_order = if let Some(orders) = visual_group_orders {
             anchor_index.and_then(|index| orders.get(index).copied().flatten())
@@ -304,6 +328,8 @@ impl CompositorState {
     /// stay default and it lacks the `EffectRequiresComposition` blocker.
     /// Those only feed diagnostics there; resolving every effect instance
     /// each cycle cost ~13% of the main thread under a maximized window.
+    /// For a known source all effect dispositions are still evaluated, but
+    /// per-instance diagnostic payloads are not materialized.
     pub(in crate::compositor) fn direct_scanout_scene_decision(
         &self,
         include_scaled_probe_candidate: bool,
@@ -346,6 +372,8 @@ impl CompositorState {
                 fullscreen_plan,
                 output_size,
                 None,
+                detail,
+                None,
             ),
             DirectScanoutAnalysisDetail::Decision => DirectScanoutEffectAnalysis::default(),
         };
@@ -375,8 +403,7 @@ impl CompositorState {
             .into_iter()
             .chain(self.visible_input_popup_surface_ids())
             .filter_map(|surface_id| {
-                scene
-                    .surface_index(surface_id)
+                self.direct_scene_surface_index(&scene, surface_id)
                     .and_then(|index| render_targets.get(index))
             })
             .any(|target| target.intersects(output_rect));
@@ -410,8 +437,14 @@ impl CompositorState {
         {
             blockers.push(DirectScanoutSceneRejection::SpecialWorkspaceDim);
         }
-        let candidate_scene_node_id = scene
-            .owner_root_for_surface(root_surface_id)
+        let candidate_scene_node_id = self
+            .direct_scene_surface_index(&scene, root_surface_id)
+            .and_then(|index| {
+                scene
+                    .presentation_owner_root_surface_ids
+                    .get(index)
+                    .copied()
+            })
             .filter(|owner_root| *owner_root == root_surface_id)
             .and_then(|_| self.presentation_scene_node_id_for_root(root_surface_id));
 
@@ -427,24 +460,16 @@ impl CompositorState {
             }
         }
 
-        if self
-            .window_id_for_surface(root_surface_id)
-            .and_then(|window_id| self.window(window_id))
-            .is_some_and(|window| !window.canonical_opacity().is_opaque())
-        {
+        let window_id = self.window_id_for_surface(root_surface_id);
+        let window = window_id.and_then(|window_id| self.window(window_id));
+        if window.is_some_and(|window| !window.canonical_opacity().is_opaque()) {
             blockers.push(DirectScanoutSceneRejection::PresentationOpacity);
         }
-        if self
-            .window_id_for_surface(root_surface_id)
-            .and_then(|window_id| self.window(window_id))
-            .is_some_and(|window| !window.canonical_clip().is_unbounded())
-        {
+        if window.is_some_and(|window| !window.canonical_clip().is_unbounded()) {
             blockers.push(DirectScanoutSceneRejection::PresentationClip);
         }
 
-        if !self.toplevel_surfaces.contains_key(&root_surface_id)
-            && self.window_id_for_surface(root_surface_id).is_none()
-        {
+        if !self.toplevel_surfaces.contains_key(&root_surface_id) && window_id.is_none() {
             blockers.push(DirectScanoutSceneRejection::OwnerMissing);
         }
         if !self.surface_is_visible_in_active_scene(root_surface_id)
@@ -514,10 +539,7 @@ impl CompositorState {
             };
         };
         let source_surface_id = covering_surface.surface_id;
-        let Some(source) = active_surfaces
-            .iter()
-            .find(|surface| surface.surface_id == source_surface_id)
-        else {
+        let Some(source_index) = self.direct_scene_surface_index(&scene, source_surface_id) else {
             blockers.push(DirectScanoutSceneRejection::OwnerRootBufferMissing);
             if self.has_pending_frame_prepare_work() {
                 blockers.push(DirectScanoutSceneRejection::PendingOrUnpublishedWork);
@@ -534,18 +556,24 @@ impl CompositorState {
                 blockers,
             };
         };
-        if scene.owner_root_for_surface(source.surface_id) != Some(root_surface_id) {
+        let source = &active_surfaces[source_index];
+        if scene
+            .presentation_owner_root_surface_ids
+            .get(source_index)
+            .copied()
+            != Some(root_surface_id)
+        {
             blockers.push(DirectScanoutSceneRejection::OwnerMissing);
         }
 
-        let buffer = source.dmabuf_handle().cloned();
+        let buffer = source.dmabuf_handle();
         if source.buffer_source() != SurfaceBufferSource::Dmabuf {
             blockers.push(DirectScanoutSceneRejection::NonDmabuf);
         }
         if buffer.is_none() {
             blockers.push(DirectScanoutSceneRejection::OwnerRootBufferMissing);
         }
-        if let Some(buffer) = buffer.as_ref() {
+        if let Some(buffer) = buffer {
             if !source.alpha_is_identity() || !buffer.format().is_opaque_rgb8888() {
                 blockers.push(DirectScanoutSceneRejection::FormatNotProvenOpaque);
             }
@@ -576,11 +604,11 @@ impl CompositorState {
                 blockers.push(rejection);
             }
         }
-        let visual_group_orders = matches!(&scene.surfaces, std::borrow::Cow::Owned(_))
-            .then(|| scene.visual_group_orders());
-        let source_index = scene.surface_index(source_surface_id);
+        let visual_group_orders = (self.effect_scene_summary().visible_instance_count != 0
+            && matches!(&scene.surfaces, std::borrow::Cow::Owned(_)))
+        .then(|| scene.visual_group_orders());
         let source_group_order = if let Some(orders) = visual_group_orders.as_deref() {
-            source_index.and_then(|index| orders.get(index).copied().flatten())
+            orders.get(source_index).copied().flatten()
         } else {
             self.visual_group_for_surface(source_surface_id)
                 .map(|group| group.get())
@@ -591,15 +619,15 @@ impl CompositorState {
             output_size,
             Some(DirectScanoutEffectSource {
                 group_order: source_group_order,
-                surface_order: scene.surface_order(source_surface_id),
+                surface_order: u32::try_from(source_index).ok(),
                 can_occlude: covering_surface.target
                     == SurfaceTargetRect::new(0, 0, output_size.width, output_size.height)
                     && coverage.geometrically_covers_output()
                     && coverage.can_occlude_behind_content()
-                    && buffer
-                        .as_ref()
-                        .is_some_and(|buffer| buffer.format().is_opaque_rgb8888()),
+                    && buffer.is_some_and(|buffer| buffer.format().is_opaque_rgb8888()),
             }),
+            detail,
+            visual_group_orders.as_deref(),
         );
         if effects.requires_composition {
             blockers.push(DirectScanoutSceneRejection::EffectRequiresComposition);
@@ -635,7 +663,7 @@ impl CompositorState {
             blockers.push(DirectScanoutSceneRejection::PendingOrUnpublishedWork);
         }
         let window_scene_node_id = candidate_scene_node_id;
-        let surface_scene_node_id = scene.scene_node_for_surface(source.surface_id);
+        let surface_scene_node_id = scene.scene_node_ids.get(source_index).copied();
         if window_scene_node_id.is_none() || surface_scene_node_id.is_none() {
             blockers.push(DirectScanoutSceneRejection::PendingOrUnpublishedWork);
         }
@@ -663,7 +691,7 @@ impl CompositorState {
                     )
                 });
             match (
-                buffer.as_ref(),
+                buffer,
                 surface_presentation_generation,
                 presented_window_rect,
             ) {
@@ -736,7 +764,7 @@ impl CompositorState {
                 buffer_identity: source.buffer_identity().clone(),
                 buffer_size: buffer.size(),
                 output_size,
-                buffer,
+                buffer: buffer.clone(),
             })
         } else {
             None

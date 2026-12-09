@@ -60,10 +60,6 @@ impl CanonicalPresentationScene<'_> {
             .copied()
     }
 
-    pub(in crate::compositor) fn surface_order(&self, surface_id: u32) -> Option<u32> {
-        u32::try_from(self.surface_index(surface_id)?).ok()
-    }
-
     pub(in crate::compositor) fn visual_group_orders(&self) -> Vec<Option<u32>> {
         let mut orders = vec![None; self.surfaces.len()];
         for (group_order, group) in crate::compositor::render::visual_stack_groups(

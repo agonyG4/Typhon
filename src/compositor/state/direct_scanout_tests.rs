@@ -1696,3 +1696,31 @@ fn same_cycle_direct_candidate_reuse_checks_generation_and_exact_publication() {
         .add_prepare_work(state.scene_work_owner_for_surface(candidate.surface_id));
     assert!(!state.direct_scanout_candidate_still_current(&candidate, generation));
 }
+
+#[test]
+fn direct_decision_omits_effect_payloads_but_preserves_dispositions_and_identity() {
+    let mut state = CompositorState::new(None);
+    let size = BufferSize::new(state.output_size.width, state.output_size.height).unwrap();
+    install_probe_scanout_surface(&mut state, 372, size);
+    assert!(state.set_internal_surface_effect(
+        372,
+        EffectAnchor::BeforeSurface(372),
+        crate::effects::builtin_background_blur_program_id(),
+        EffectRegion::from_rect(EffectRect::new(0, 0, 32, 32).unwrap()),
+    ));
+    let full = state.direct_scanout_scene_analysis();
+    let decision = state.direct_scanout_scene_decision(false);
+    assert!(!full.effects.instances.is_empty());
+    assert!(decision.effects.instances.is_empty());
+    let mut expected = full.effects.clone();
+    expected.instances.clear();
+    assert_eq!(decision.effects, expected);
+    assert_eq!(decision.blockers.reasons(), full.blockers.reasons());
+    assert_eq!(
+        decision
+            .candidate
+            .as_ref()
+            .map(|c| c.effect_identity_signature),
+        full.candidate.as_ref().map(|c| c.effect_identity_signature),
+    );
+}
