@@ -200,6 +200,7 @@ pub(crate) enum ValidationBaseInvalidationReason {
     BundleMismatch,
     SpeculativeExpired,
     SpeculativeContextChanged,
+    DeferredCursorExpired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,6 +336,10 @@ impl KmsCommitWorkerHandle {
     ) -> Result<KmsCommitAdmissionPermit, KmsWorkerAdmissionError> {
         self.shared.try_reserve()
     }
+    pub(crate) fn try_reserve_idle_cursor(&self) -> Result<KmsCommitAdmissionPermit, KmsWorkerAdmissionError> {
+        self.shared.try_reserve_idle_cursor()
+    }
+
     pub(crate) fn try_reserve_admission_slot(
         &self,
     ) -> Result<KmsCommitAdmissionPermit, KmsWorkerAdmissionError> {
@@ -1623,7 +1628,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     drop(state);
                     let submit_started_at = monotonic_now_ns();
                     let overlap = job.reservation.overlap_context();
-                    speculative_rejection = overlap.and_then(|context| {
+                    speculative_rejection = if job.owners.deferred_cursor()
+                        && job.presentation_timing.fixed_commit_complete_deadline_ns().is_none_or(|end| submit_started_at > end)
+                    { Some(ValidationBaseInvalidationReason::DeferredCursorExpired) } else { overlap.and_then(|context| {
                         if submit_started_at > context.expires_at.get() {
                             Some(ValidationBaseInvalidationReason::SpeculativeExpired)
                         } else if context.owner_generation.is_some_and(|(output,generation)| {
@@ -1632,7 +1639,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         }) {
                             Some(ValidationBaseInvalidationReason::SpeculativeContextChanged)
                         } else { None }
-                    });
+                    }) };
                     if speculative_rejection.is_some() {
                         None
                     } else {
@@ -1670,6 +1677,11 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                             job.cursor = KmsCursorUpdate::Set(proof.latest.state);
                             job.owners.apply_late_motion(proof);
                         }
+                        if job.owners.deferred_cursor() && job.owners.late_motion().is_none() {
+                            speculative_rejection = Some(ValidationBaseInvalidationReason::DeferredCursorExpired);
+                            return Err(KmsWorkerSubmitFailure { error: AtomicKmsError::new(
+                                AtomicKmsErrorKind::Busy, "deferred cursor authorization expired") });
+                        }
                         let result = executor.submit_with_prepared_overlays(&job, updates,
                             deltas_enabled, confirmed, &confirmed_overlays, confirmed_geometry, confirmed_cursor);
                         if result.is_err() && let Some(proof) = job.owners.restore_late_motion() {
@@ -1681,6 +1693,10 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                             )) {
                                 late_motion_driver_rejected = true;
                                 shared.metrics.cursor_motion_driver_fallbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if job.owners.deferred_cursor() {
+                                    speculative_rejection = Some(ValidationBaseInvalidationReason::DeferredCursorExpired);
+                                    return result;
+                                }
                                 return executor.submit_with_prepared_overlays(&job, updates,
                                     false, None, &[], None, None);
                             }

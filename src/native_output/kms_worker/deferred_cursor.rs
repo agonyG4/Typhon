@@ -16,13 +16,13 @@ pub(super) enum DeferredCursorError {
 #[derive(Debug)]
 struct Reservation {
     job: KmsCommitJob,
-    permit: KmsCommitAdmissionPermit,
+    permit: Option<KmsCommitAdmissionPermit>,
 }
 
 /// A shared, bounded slot. The reactor can recover unused ownership; the
 /// acquisition thread never waits on the lock to try to claim a reservation.
 #[derive(Debug)]
-pub(super) struct DeferredCursorAdmission {
+pub(crate) struct DeferredCursorAdmission {
     reservation: Mutex<Option<Reservation>>,
     shared: Arc<WorkerShared>,
 }
@@ -58,9 +58,65 @@ impl DeferredCursorAdmission {
             Err(error) => return Err((job, DeferredCursorError::Admission(error))),
         };
         Ok(Self {
-            reservation: Mutex::new(Some(Reservation { job, permit })),
+            reservation: Mutex::new(Some(Reservation {
+                job,
+                permit: Some(permit),
+            })),
             shared: shared.clone(),
         })
+    }
+
+    pub(crate) fn from_reserved(permit: KmsCommitAdmissionPermit, job: KmsCommitJob) -> Self {
+        let shared = permit.shared.clone();
+        Self {
+            reservation: Mutex::new(Some(Reservation {
+                job,
+                permit: Some(permit),
+            })),
+            shared,
+        }
+    }
+
+    /// Publish the baseline job only when an exact prospective motion exists.
+    /// The worker must claim the still-live authorization at the ioctl gate.
+    pub(crate) fn enqueue_if_preview(&self, now_ns: u64) -> bool {
+        let mut slot = match self.reservation.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        let Some(reservation) = slot.as_ref() else {
+            return false;
+        };
+        if reservation.permit.is_none()
+            || reservation
+                .job
+                .presentation_timing
+                .fixed_commit_complete_deadline_ns()
+                .is_none_or(|end| now_ns > end)
+            || self.shared.cursor_preview_window.available().is_none()
+            || self
+                .shared
+                .cursor_preview
+                .authorized_sample()
+                .is_none_or(|(sample, _)| {
+                    LateCursorMotion::for_job(&reservation.job, sample).is_none()
+                })
+        {
+            return false;
+        }
+        let Reservation { mut job, permit } = slot.take().unwrap();
+        job.owners.mark_deferred_cursor();
+        match permit.unwrap().enqueue(job) {
+            Ok(()) => true,
+            Err(error) => {
+                *slot = Some(Reservation {
+                    job: error.job,
+                    permit: None,
+                });
+                false
+            }
+        }
     }
 
     /// No publication, expired deadline, invalid geometry or lock contention
@@ -86,12 +142,16 @@ impl DeferredCursorAdmission {
             &reservation.job,
         )?;
         let Reservation { job, permit } = slot.take()?;
-        Some(ActivatedCursorAdmission { job, permit, proof })
+        Some(ActivatedCursorAdmission {
+            job,
+            permit: permit.expect("test activation has reservation"),
+            proof,
+        })
     }
 
     /// Drop the transport reservation but return the exact unsubmitted job.
     /// Only the reactor can settle its transaction and arbiter ownership.
-    pub(super) fn cancel(&self) -> Option<KmsCommitJob> {
+    pub(crate) fn cancel(&self) -> Option<KmsCommitJob> {
         let mut slot = self.reservation.lock().unwrap_or_else(|p| p.into_inner());
         let Reservation { job, permit } = slot.take()?;
         drop(slot);
@@ -172,6 +232,28 @@ mod tests {
             }
         });
         assert!(shared.try_reserve().is_ok());
+    }
+
+    #[test]
+    fn deferred_cursor_enqueue_uses_existing_ownership_and_requires_live_window() {
+        let shared = shared();
+        let (job, latest) = qualified_job();
+        let identity = job.identity();
+        let ticket = DeferredCursorAdmission::reserve(&shared, job).unwrap();
+        shared.cursor_preview.publish(Some(latest));
+        assert!(!ticket.enqueue_if_preview(0));
+        let window = CursorPreviewWindow::open(&shared.cursor_preview_window);
+        assert!(!ticket.enqueue_if_preview(1));
+        assert!(ticket.enqueue_if_preview(0));
+        assert!(!ticket.enqueue_if_preview(0));
+        assert!(ticket.cancel().is_none());
+        let state = shared.state.lock().unwrap();
+        let queued = state.queued.front().unwrap();
+        assert_eq!(queued.identity(), identity);
+        assert!(queued.owners.deferred_cursor());
+        assert!(queued.owners.late_motion().is_none());
+        drop(state);
+        drop(window);
     }
 
     #[test]

@@ -2358,7 +2358,73 @@ impl NativeRuntime {
         Ok((cycle, parked_cycles))
     }
 
-    fn arm_idle_cursor_preview(&self) -> Option<crate::native_output::kms_worker::CursorPreviewWindow> {
+    fn reserve_idle_deferred_cursor(&mut self) -> NativeResult<Option<std::sync::Arc<crate::native_output::kms_worker::DeferredCursorAdmission>>> {
+        use crate::native_output::presentation::plane_policy::{CursorGeometryClass, CursorPlaneAction, KmsCursorTestPolicy};
+        // This is deliberately opt-in: never reserve a slot on ordinary idle cycles.
+        if !std::env::var_os("TYPHON_KMS_CURSOR_DEFERRED_ADMISSION").is_some_and(|v| v == "1")
+            || !std::env::var_os("TYPHON_KMS_CURSOR_EARLY_MOTION").is_some_and(|v| v == "1")
+            || !std::env::var_os("TYPHON_KMS_CURSOR_LATE_MOTION").is_some_and(|v| v == "1")
+        { return Ok(None); }
+        let NativeInputBackend::ThreadedDirect(backend) = &self.input_devices else { return Ok(None); };
+        if !backend.motion_preview_enabled() || !self.session.permits_output()
+            || !self.shutdown.is_running() || self.display_power.off()
+            || self.parked_head_count() != 0 || self.input_epoch.backlog_pending()
+            || self.head.cursor_render_mode != NativeCursorRenderMode::Hardware
+            || self.server.pointer_constraint_backend_request_count() != 0
+            || self.input_state.pointer_constraint != NativePointerConstraintState::None
+            || self.input_state.pointer_buttons_held() || self.input_state.hot_corners.enabled()
+            || self.server.cursor_shake_settings().enabled || self.cursor_manager.cursor_magnifier_engaged()
+            || self.head.modern_color.is_some()
+            || self.head.atomic_commit_arbiter.atomic_commit_pending()
+            || self.head.scanout.ready_frame_queued() || self.head.scanout.render_worker_busy()
+            || self.head.frame_scheduler.state() != oblivion_one::native::scheduler::SchedulerState::Idle
+        { return Ok(None); }
+        let Some(worker) = self.head.kms_commit_worker.as_ref() else { return Ok(None); };
+        if !worker.independent_admission_idle() { return Ok(None); }
+        let Some(cursor) = self.head.atomic_cursor.as_mut() else { return Ok(None); };
+        let Some(region) = self.server.semantic_motion_region() else { return Ok(None); };
+        let position = self.input_state.cursor_position_f64();
+        let Some(key) = cursor.capability_key_for(cursor.desired()) else { return Ok(None); };
+        if !region.contains((position.x, position.y)) || !cursor.desired().visible
+            || cursor.desired() != cursor.current() || cursor.pending_token().is_some()
+            || cursor.worker_queued_submission().is_some() || cursor.client_source_key().is_some()
+            || key.output_transform != 0 || key.output_scale_milli != 1000
+            || key.geometry_class != CursorGeometryClass::FullyVisible
+            || !cursor.current_capability_proven()
+            || (cursor.desired().x, cursor.desired().y) != (position.x.round() as i32, position.y.round() as i32)
+        { return Ok(None); }
+        let generation = self.head.output_epoch.get();
+        let (mode, content_type) = super::super::presentation_transactions::plane_delta_presentation(self.head.confirmed_kms_presentation, generation);
+        if mode != oblivion_one::compositor::OutputPresentationMode::Vsync { return Ok(None); }
+        let now = MonotonicTimestampNs::new(monotonic_now_ns()?);
+        let Some(opportunity) = super::super::planner::plan_runtime_cursor_service_opportunity(
+            &self.head.presentation_deadline, &self.head.cursor_timing, now, None,
+            worker.dispatch_budget_ns(crate::native_output::kms_worker::KmsServiceClass::CursorPlaneDelta, generation),
+            None, self.head.kms_commit_worker_transport, false,
+        ) else { return Ok(None); };
+        let base = crate::native_output::kms_worker::KmsValidationBase::Presented {
+            snapshot: self.head.presented_planes, output_id: self.head.output_id,
+            output_generation: generation, crtc_id: self.head.target.crtc_id,
+        };
+        let epoch = cursor.desired_epoch();
+        let desired = *cursor.desired();
+        let old_policy = cursor.scheduled_test_policy();
+        cursor.set_scheduled_test_policy(KmsCursorTestPolicy::SkipProven);
+        let mut ticket = None;
+        let result = super::super::plane_cycle::queue_plane_delta(
+            worker, &mut self.server, cursor, Some(desired),
+            &mut self.head.atomic_commit_arbiter, &mut self.head.output_transactions,
+            &mut self.presentation_trace, opportunity.target, opportunity.submit_window,
+            self.head.target.crtc_id, generation, oblivion_one::native::scheduler::NativeOutputPacingMode::ReactiveDouble,
+            epoch, base, None, CursorPlaneAction::Independent, crate::native_output::presentation::plane::PresentedCursorDelivery::Hardware,
+            mode, content_type, None, None, None, Some(&mut ticket),
+        );
+        cursor.set_scheduled_test_policy(old_policy);
+        result?;
+        Ok(ticket)
+    }
+
+    fn arm_idle_cursor_preview(&self, deferred: Option<std::sync::Arc<crate::native_output::kms_worker::DeferredCursorAdmission>>) -> Option<crate::native_output::kms_worker::CursorPreviewWindow> {
         let NativeInputBackend::ThreadedDirect(backend) = &self.input_devices else { return None; };
         if !backend.motion_preview_enabled() { return None; }
         let worker = self.head.kms_commit_worker.as_ref()?;
@@ -2384,17 +2450,18 @@ impl NativeRuntime {
             region, origin, output_extent: (self.input_state.output_width, self.input_state.output_height),
         };
         let publisher = worker.reserve_cursor_preview(cursor);
-        backend.set_motion_preview_grant(Some(grant), Some(publisher));
-        // Observation stays available more broadly. Physical admission is
-        // limited to the exact queued cursor state and excludes shake effects.
-        if self.server.cursor_shake_settings().enabled || self.cursor_manager.cursor_magnifier_engaged()
-            || cursor.worker_queued_submission().is_none_or(|queued| {
-                queued.cursor_epoch != cursor.desired_epoch()
-                    || queued.revision != cursor.desired_revision()
-                    || queued.visual_state != *cursor.desired()
-            })
-        { return None; }
-        Some(worker.open_cursor_preview_window())
+        // Arm the physical window before handing the one-shot publisher to
+        // the acquisition thread. Otherwise a fast input batch could consume
+        // the reservation before the window becomes available.
+        let window = (!self.server.cursor_shake_settings().enabled
+            && !self.cursor_manager.cursor_magnifier_engaged()
+            && cursor.worker_queued_submission().is_some_and(|queued| {
+                queued.cursor_epoch == cursor.desired_epoch()
+                    && queued.revision == cursor.desired_revision()
+                    && queued.visual_state == *cursor.desired()
+            })).then(|| worker.open_cursor_preview_window());
+        backend.set_motion_preview_grant_with_deferred(Some(grant), Some(publisher), deferred);
+        window
     }
 
     /// Global: blocks in the reactor and services wake bookkeeping that is not
@@ -2403,11 +2470,17 @@ impl NativeRuntime {
         self.termination.set_phase(RuntimePhase::ReactorWait);
         // Arm only at the final semantic boundary, after every cycle-tail
         // operation. Close before processing *any* wake, including KMS ACKs.
-        let preview_window = self.arm_idle_cursor_preview();
+        let deferred = self.reserve_idle_deferred_cursor()?;
+        let preview_window = self.arm_idle_cursor_preview(deferred.clone());
         let wakeup = self.event_loop.wait();
         drop(preview_window);
         if let NativeInputBackend::ThreadedDirect(backend) = &self.input_devices {
             backend.set_motion_preview_grant(None, None);
+        }
+        if let Some(ticket) = deferred
+            && let Some(job) = ticket.cancel()
+        {
+            self.cancel_deferred_cursor_job(job)?;
         }
         let wakeup = wakeup?;
         self.termination.set_phase(RuntimePhase::RuntimeCycle);

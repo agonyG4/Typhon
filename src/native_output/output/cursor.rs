@@ -1069,7 +1069,6 @@ impl NativeAtomicCursor {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn current_capability_proven(&self) -> bool {
         self.capability_key_for(&self.desired)
             .is_some_and(|key| self.capability_cache.status(key) == CursorCapabilityStatus::Proven)

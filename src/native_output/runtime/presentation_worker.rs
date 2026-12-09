@@ -1202,6 +1202,7 @@ pub(super) fn queue_plane_delta_for_presentation(
         cursor_surface_damage,
         cursor_reveal,
         cursor_reveal_trace,
+        None,
     )? {
         WorkerQueueOutcome::CursorQueued { .. } => {
             cursor_timing.observe_preparation(admitted_at_ns, monotonic_now_ns()?);

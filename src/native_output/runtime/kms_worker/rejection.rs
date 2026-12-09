@@ -417,6 +417,29 @@ fn preflight_compatibility_replan_scene(
 }
 
 impl NativeRuntime {
+    /// Retire an unused or invalidated speculative cursor reservation without
+    /// requesting a primary redraw or retaining a Built transaction.
+    pub(in crate::native_output::runtime) fn cancel_deferred_cursor_job(
+        &mut self, job: KmsCommitJob,
+    ) -> NativeResult<()> {
+        let AtomicCommitKind::PlaneDelta { cursor_epoch, .. } = job.kind else {
+            return Err(io::Error::other("deferred reservation is not a cursor job").into());
+        };
+        let cursor = self.head.atomic_cursor.as_mut()
+            .ok_or_else(|| io::Error::other("deferred cursor lost owner"))?;
+        cursor.cancel_worker_submission(job.transaction_id, job.token, cursor_epoch)?;
+        if self.head.atomic_commit_arbiter.reject_worker_queued(job.token).is_none() {
+            return Err(io::Error::other("deferred cursor lost arbiter reservation").into());
+        }
+        settle_superseded_output_transaction(&mut self.head.output_transactions, job.transaction_id,
+            None, OutputTransactionSupersedeReason::SameContentSuppressed,
+            MonotonicTimestampNs::new(monotonic_now_ns()?), |obligations| {
+                restore_presentation_feedback_obligation(&mut self.server, obligations);
+                Ok(())
+            })?;
+        Ok(())
+    }
+
     pub(super) fn replan_invalidated_worker_job(
         &mut self,
         mut job: KmsCommitJob,

@@ -94,6 +94,7 @@ pub(super) fn queue_plane_delta(
     cursor_surface_damage: Option<SurfaceDamagePresentation>,
     cursor_reveal: Option<(u64, u64)>,
     cursor_reveal_trace: Option<CursorRevealTraceSnapshot>,
+    deferred: Option<&mut Option<Arc<crate::native_output::kms_worker::DeferredCursorAdmission>>>,
 ) -> NativeResult<WorkerQueueOutcome> {
     let preparation = prepare_plane_delta_with_presentation(
         worker,
@@ -153,7 +154,7 @@ pub(super) fn queue_plane_delta(
             )
         }
     };
-    let permit = match worker.try_reserve_admission_slot() {
+    let permit = match if deferred.is_some() { worker.try_reserve_idle_cursor() } else { worker.try_reserve_admission_slot() } {
         Ok(permit) => permit,
         Err(error) => {
             settle_superseded_output_transaction(
@@ -411,6 +412,10 @@ pub(super) fn queue_plane_delta(
             },
         )?;
         return Err(error.into());
+    }
+    if let Some(ticket) = deferred {
+        *ticket = Some(Arc::new(crate::native_output::kms_worker::DeferredCursorAdmission::from_reserved(permit, job)));
+        return Ok(WorkerQueueOutcome::CursorQueued { transaction_id, token });
     }
     if let Err(error) = permit.enqueue(job) {
         let failure = error.failure;

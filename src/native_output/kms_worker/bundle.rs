@@ -33,6 +33,7 @@ pub(crate) struct KmsBundleOwners {
     overlay: Option<Arc<OutputTransaction>>,
     color: Option<super::color_transport::KmsColorProgram>,
     late_motion: Option<super::cursor_motion::LateCursorMotion>,
+    deferred_cursor: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +62,7 @@ impl KmsBundleOwners {
         primary: Option<KmsPrimaryOwner>,
         cursor: Option<KmsCursorOwner>,
     ) -> Result<Self, KmsBundleOwnerError> {
-        let owners = Self { primary, cursor, overlay: None, color: None, late_motion: None };
+        let owners = Self { primary, cursor, overlay: None, color: None, late_motion: None, deferred_cursor: false };
         let Some(first) = owners
             .primary
             .as_ref()
@@ -106,6 +107,7 @@ impl KmsBundleOwners {
             overlay: None,
             color: None,
             late_motion: None,
+            deferred_cursor: false,
         }
     }
 
@@ -122,7 +124,7 @@ impl KmsBundleOwners {
             {
                 return Err(KmsBundleOwnerError::CursorRevisionMismatch);
             }
-            return Ok(Self { primary: None, cursor: None, overlay: Some(transaction), color: None, late_motion: None });
+            return Ok(Self { primary: None, cursor: None, overlay: Some(transaction), color: None, late_motion: None, deferred_cursor: false });
         }
         let primary =
             kind.is_primary().then(|| KmsPrimaryOwner {
@@ -164,6 +166,10 @@ impl KmsBundleOwners {
     pub(crate) fn cursor(&self) -> Option<&KmsCursorOwner> {
         self.cursor.as_ref()
     }
+
+    pub(crate) fn deferred_cursor(&self) -> bool { self.deferred_cursor }
+
+    pub(super) fn mark_deferred_cursor(&mut self) { self.deferred_cursor = true; }
 
     pub(crate) fn late_motion(&self) -> Option<super::cursor_motion::LateCursorMotion> { self.late_motion }
 

@@ -52,6 +52,7 @@ struct Queue {
     stopped: bool,
     preview_grant: Option<MotionPreviewGrant>,
     preview_publisher: Option<crate::native_output::kms_worker::CursorPreviewPublisher>,
+    deferred_cursor: Option<Arc<crate::native_output::kms_worker::DeferredCursorAdmission>>,
 }
 
 struct Shared {
@@ -88,6 +89,7 @@ impl Shared {
                 stopped: false,
                 preview_grant: None,
                 preview_publisher: None,
+                deferred_cursor: None,
             }),
             available: Condvar::new(),
             data_fd: eventfd()?,
@@ -101,6 +103,7 @@ impl Shared {
         let mut queue = self.queue.lock().unwrap();
         queue.preview_grant = None;
         queue.preview_publisher = None;
+        queue.deferred_cursor = None;
         while let Some(mut chunk) = queue.chunks.pop_front() {
             chunk.events.clear();
             chunk.coalesced.clear();
@@ -114,6 +117,7 @@ impl Shared {
         queue.stopped = true;
         queue.preview_grant = None;
         queue.preview_publisher = None;
+        queue.deferred_cursor = None;
         let _ = signal(&self.data_fd);
         self.available.notify_all();
     }
@@ -125,11 +129,19 @@ impl Shared {
         // One grant covers exactly one queue admission. A non-motion batch
         // or continuation consumes it too, preventing reordering.
         let publisher = queue.preview_publisher.take();
+        let deferred = queue.deferred_cursor.take();
         if let Some(grant) = queue.preview_grant.take() {
             if was_empty {
                 chunk.preview = grant.preview(&chunk.events, &chunk.coalesced, chunk.more);
                 if let (Some(preview), Some(publisher)) = (&mut chunk.preview, publisher) {
                     preview.published_to_kms = publisher.publish(preview.position);
+                    if preview.published_to_kms
+                        && let Some(ticket) = deferred
+                    {
+                        if let Ok(now) = crate::native_output::monotonic_now_ns() {
+                            ticket.enqueue_if_preview(now);
+                        }
+                    }
                 }
             }
         }
@@ -262,6 +274,15 @@ impl ThreadedDirectInput {
         grant: Option<MotionPreviewGrant>,
         publisher: Option<crate::native_output::kms_worker::CursorPreviewPublisher>,
     ) {
+        self.set_motion_preview_grant_with_deferred(grant, publisher, None);
+    }
+
+    pub(crate) fn set_motion_preview_grant_with_deferred(
+        &self,
+        grant: Option<MotionPreviewGrant>,
+        publisher: Option<crate::native_output::kms_worker::CursorPreviewPublisher>,
+        deferred: Option<Arc<crate::native_output::kms_worker::DeferredCursorAdmission>>,
+    ) {
         if !self.shared.preview_enabled {
             return;
         }
@@ -269,6 +290,7 @@ impl ThreadedDirectInput {
         queue.preview_grant =
             grant.filter(|_| !self.suspended && !queue.stopped && queue.chunks.is_empty());
         queue.preview_publisher = publisher.filter(|_| queue.preview_grant.is_some());
+        queue.deferred_cursor = deferred.filter(|_| queue.preview_publisher.is_some());
     }
 
     pub(crate) fn reconfigure(&mut self, width: u32, height: u32) {

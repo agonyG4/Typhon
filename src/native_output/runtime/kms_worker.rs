@@ -2237,6 +2237,13 @@ impl NativeRuntime {
                 drop(sidecar);
             }
             KmsWorkerEvent::ValidationBaseInvalidated { job, reason, .. } => {
+                if job.owners.deferred_cursor()
+                    && self.session.permits_output() && !self.shutdown.is_shutting_down()
+                    && self.head.output_epoch.get() == job.output_epoch.get()
+                {
+                    self.cancel_deferred_cursor_job(job)?;
+                    return Ok(());
+                }
                 let expired_transaction = matches!(reason, ValidationBaseInvalidationReason::SpeculativeExpired | ValidationBaseInvalidationReason::SpeculativeContextChanged).then_some(job.transaction_id);
                 let disposition = validation_base_invalidation_disposition(
                     self.session.permits_output(),
