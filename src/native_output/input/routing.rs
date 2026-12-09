@@ -271,8 +271,7 @@ impl NativeInputBackend {
     }
 
     pub(crate) fn drain_epoch_chunk_into(&mut self, batch: &mut NativeInputBatch) {
-        batch.raw.clear();
-        batch.budget_exhausted = false;
+        batch.reset();
         if let Self::ThreadedDirect(backend) = self {
             backend.drain_chunk(batch);
             return;

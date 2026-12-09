@@ -284,8 +284,7 @@ impl NativeRuntime {
                 if dispatch_succeeded {
                     input_devices.drain_epoch_chunk_into(input_batch);
                 } else {
-                    input_batch.raw.clear();
-                    input_batch.coalesced.clear();
+                    input_batch.reset();
                     input_batch.budget_exhausted = false;
                 }
                 let queue_drain_end_at_ns = if timing_enabled {

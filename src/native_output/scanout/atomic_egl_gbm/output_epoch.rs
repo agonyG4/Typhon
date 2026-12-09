@@ -29,6 +29,9 @@ impl AtomicEglGbmScanout {
     ) -> io::Result<()> {
         self.vrr_connector_capable = vrr_connector_capable;
         self.vrr_crtc_property_available = vrr_crtc_property_available;
+        if self.direct.drm_session_generation != drm_session_generation {
+            self.cursor_gpu_pool = None;
+        }
         let Some(pool) = self.physical_pool.as_ref() else {
             self.bind_output_epoch(output_epoch);
             self.direct

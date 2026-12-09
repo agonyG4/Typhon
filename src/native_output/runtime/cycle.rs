@@ -1073,6 +1073,7 @@ impl NativeRuntime {
                 .transpose()?;
             self.resource_efficiency_mut()
                 .record_surface_pacing_service_run();
+            if let Some(worker) = self.head.kms_commit_worker.as_ref() { worker.revoke_cursor_motion(); }
             let result = self.server.progress_surface_pacing(monotonic_now_ns()?);
             let pacing_visual_work = result?;
             if let Some(start_ns) = phase_started_at_ns {
@@ -1127,9 +1128,11 @@ impl NativeRuntime {
             )?;
         }
         if work_domains.control {
+            if let Some(worker) = self.head.kms_commit_worker.as_ref() { worker.revoke_cursor_motion(); }
             self.service_control_events(&cycle.wakeup)?;
         }
         if work_domains.cursor {
+            if let Some(worker) = self.head.kms_commit_worker.as_ref() { worker.revoke_cursor_motion(); }
             self.service_cursor_io_completions(&cycle.wakeup)?;
         }
         self.service_keyboard_persistence_completions(&cycle.wakeup)?;
@@ -1147,6 +1150,7 @@ impl NativeRuntime {
         );
         if output_configuration_cycle {
             let now_ns = monotonic_now_ns()?;
+            if let Some(worker) = self.head.kms_commit_worker.as_ref() { worker.revoke_cursor_motion(); }
             if self.advance_output_configuration(now_ns)?
                 == super::output_configuration::OutputConfigurationAdvance::Waiting
             {
@@ -1183,6 +1187,7 @@ impl NativeRuntime {
                 .enabled()
                 .then(monotonic_now_ns)
                 .transpose()?;
+            if let Some(worker) = self.head.kms_commit_worker.as_ref() { worker.revoke_cursor_motion(); }
             self.dispatch_xwayland_client_disconnects()?;
             self.dispatch_xwayland_shell_binds()?;
             self.initialize_managed_xwayland()?;

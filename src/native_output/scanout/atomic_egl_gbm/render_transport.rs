@@ -128,6 +128,15 @@ impl AtomicEglGbmScanout {
             .render_target_request(slot, presentation_serial)
     }
 
+    pub(crate) fn reserve_cursor_gpu_backing(
+        &mut self, server: &mut OwnCompositorServer, size: oblivion_one::render_backend::buffer::BufferSize,
+    ) -> io::Result<crate::native_output::output::cursor_gpu_pool::CursorGpuReservation> {
+        let generation = self.direct.drm_session_generation;
+        let device = self._physical_device.as_ref().ok_or_else(|| io::Error::other("cursor GBM device unavailable"))?;
+        self.cursor_gpu_pool.get_or_insert_with(|| crate::native_output::output::cursor_gpu_pool::CursorGpuPool::new(generation))
+            .reserve_gbm(generation,size,device,server,&mut self.direct.framebuffer_cache)
+    }
+
     pub(crate) fn try_dispatch_cursor_gpu(&mut self, command: crate::native_output::scanout::CursorGpuWorkerCommand) -> Result<(), crate::native_output::scanout::CursorGpuWorkerCommand> {
         match self.render_worker_mut() { Some(worker)=>worker.try_dispatch_cursor_gpu(command), None=>Err(command) }
     }

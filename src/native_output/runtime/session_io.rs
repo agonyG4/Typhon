@@ -323,6 +323,7 @@ impl NativeSessionIo for NativeRuntime {
                     NativeCycleState::for_worker_quiescence(self.head.scanout.page_flip_pending());
                 self.settle_pending_render_worker_completion(&mut cycle)?;
             }
+            if self.drain_cursor_gpu_for_quiescence()? { continue; }
             if !self.quiesce_worker_output_candidate_step()? {
                 break;
             }

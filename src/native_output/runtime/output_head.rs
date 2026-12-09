@@ -32,6 +32,7 @@ pub(crate) struct OutputHead {
     pub(super) kms_commit_worker_reactor_token: Option<ReactorToken>,
     pub(super) render_worker_reactor_token: Option<ReactorToken>,
     pub(super) render_worker_admission_stopped: bool,
+    pub(super) cursor_gpu_schedule: super::cursor_gpu_schedule::CursorGpuSchedule,
     pub(super) pending_render_worker_identity:
         Option<super::super::scanout::AtomicRenderWorkerIdentity>,
     pub(super) pending_render_worker_context:

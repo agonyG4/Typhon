@@ -290,10 +290,11 @@ pub(crate) enum CursorGpuWorkerCommand {
         source: crate::native_output::output::cursor_gpu_pool::CursorGpuSource,
     },
     Poll { identity: CursorGpuJobIdentity, cancel: bool },
+    Drain { identity: CursorGpuJobIdentity },
 }
 impl CursorGpuWorkerCommand {
     fn identity(&self) -> CursorGpuJobIdentity {
-        match self { Self::Submit {identity,..} | Self::Poll {identity,..} => *identity }
+        match self { Self::Submit {identity,..} | Self::Poll {identity,..} | Self::Drain {identity} => *identity }
     }
 }
 #[derive(Debug)]
@@ -1609,9 +1610,21 @@ fn render_worker_loop(
             }
             RenderWorkerCommand::CursorGpu(command) => {
                 let identity=command.identity();
-                let result=match domain.as_mut() {
-                    Some(active)=>active.service_cursor_gpu(command),
-                    None=>Err(io::Error::other("cursor GPU command before initialization")),
+                let result=match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match domain.as_mut() {
+                        Some(active)=>active.service_cursor_gpu(command),
+                        None=>Err(io::Error::other("cursor GPU command before initialization")),
+                    }
+                })) {
+                    Ok(result)=>result,
+                    Err(_)=>{
+                        fatal.store(true,Ordering::Release);
+                        let _=publish_event(&events,&event_fd,AtomicRenderWorkerEvent::Fatal {
+                            job_id:Some(identity.job_id),gpu_execution_uncertain:true,
+                            reason:"panic_during_cursor_gpu_normalization",
+                        });
+                        return;
+                    }
                 };
                 if publish_event(&events,&event_fd,AtomicRenderWorkerEvent::CursorGpuCompleted {identity,result}).is_err() {
                     fatal.store(true,Ordering::Release);

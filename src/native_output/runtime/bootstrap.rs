@@ -731,6 +731,7 @@ impl NativeRuntime {
                 kms_commit_worker_reactor_token,
                 render_worker_reactor_token,
                 render_worker_admission_stopped: false,
+                cursor_gpu_schedule: Default::default(),
                 pending_render_worker_identity: None,
                 pending_render_worker_context: None,
                 pending_render_worker_outer: None,

@@ -782,6 +782,8 @@ impl NativeAtomicCursor {
     }
 
     /// Pixel size of the cursor plane buffers; images must fit inside it.
+    pub(crate) fn output_transform(&self) -> u32 { self.output_transform }
+
     pub(crate) fn buffer_extent(&self) -> (u32, u32) {
         self.resources
             .current

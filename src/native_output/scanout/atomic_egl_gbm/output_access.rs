@@ -230,6 +230,7 @@ impl AtomicEglGbmScanout {
     pub(crate) fn disarm_drm_cleanup(&mut self) {
         self.drm_cleanup_armed = false;
         self.direct.disarm_drm_cleanup();
+        if let Some(pool) = &self.cursor_gpu_pool { pool.disarm_drm_cleanup(); }
     }
 
     pub(super) fn physical_slot(&self, slot: OutputSlotId) -> io::Result<&AtomicOutputSlotBacking> {

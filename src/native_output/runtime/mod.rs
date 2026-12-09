@@ -177,6 +177,7 @@ mod presentation_ready;
 mod presentation_transactions;
 mod presentation_worker;
 mod render_worker;
+mod cursor_gpu_schedule;
 mod resource_efficiency;
 mod scene_history;
 mod scene_liveness;

@@ -27,6 +27,16 @@ impl Default for NativeInputBatch {
 }
 
 impl NativeInputBatch {
+    /// Discard the entire semantic chunk, including transport metadata.
+    /// Preserve allocated storage for the next hardware acquisition.
+    pub(crate) fn reset(&mut self) {
+        self.raw.clear();
+        self.coalesced.clear();
+        self.budget_exhausted = false;
+        self.coalesced_prepared = false;
+        self.motion_preview = None;
+    }
+
     pub(crate) fn coalesce_pointer_motion_events(&mut self) {
         if std::mem::take(&mut self.coalesced_prepared) {
             self.raw.clear();
@@ -76,6 +86,20 @@ pub(super) fn coalesce_motion_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_input_batch_cannot_reuse_prepared_metadata() {
+        let mut batch = NativeInputBatch::default();
+        batch.coalesced_prepared = true;
+        batch.budget_exhausted = true;
+        let capacity = batch.coalesced.capacity();
+        batch.reset();
+        assert!(!batch.coalesced_prepared);
+        assert!(!batch.budget_exhausted);
+        assert!(batch.motion_preview.is_none());
+        assert!(batch.raw.is_empty() && batch.coalesced.is_empty());
+        assert_eq!(batch.coalesced.capacity(), capacity);
+    }
 
     #[test]
     fn warm_batches_retain_raw_and_coalesced_capacity() {

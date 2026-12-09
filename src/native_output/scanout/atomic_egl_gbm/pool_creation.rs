@@ -233,6 +233,7 @@ impl AtomicEglGbmScanout {
             lifecycle_animation_available: render_info.lifecycle_animation_available,
             squash_animation_available: render_info.squash_animation_available,
             swapchain: None,
+            cursor_gpu_pool: None,
             direct: DirectScanoutControl::new(
                 kms.as_fd(),
                 drm_session_generation,

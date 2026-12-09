@@ -2482,10 +2482,16 @@ impl NativeRuntime {
         self.termination.set_phase(RuntimePhase::ReactorWait);
         // Arm only at the final semantic boundary, after every cycle-tail
         // operation. Close before processing *any* wake, including KMS ACKs.
+        self.service_cursor_gpu_schedule(true)?;
         let deferred = self.reserve_idle_deferred_cursor()?;
         let preview_window = self.arm_idle_cursor_preview(deferred.clone());
         let wakeup = self.event_loop.wait();
         drop(preview_window);
+        // The reactor is about to process protocol, control, seat and scene
+        // mutations. No publication from the preceding wait is still authority.
+        if let Some(worker) = self.head.kms_commit_worker.as_ref() {
+            worker.revoke_cursor_motion();
+        }
         if let NativeInputBackend::ThreadedDirect(backend) = &self.input_devices {
             backend.set_motion_preview_grant(None, None);
         }
@@ -2559,6 +2565,7 @@ impl NativeRuntime {
         }
         if wakeup.reasons.render_worker() {
             self.process_render_worker_events(true)?;
+            self.service_cursor_gpu_schedule(false)?;
         }
         self.termination.set_phase(RuntimePhase::RuntimeCycle);
         self.retire_settled_output_terminals();

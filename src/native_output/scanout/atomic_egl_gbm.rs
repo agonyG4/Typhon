@@ -577,6 +577,7 @@ pub(crate) struct AtomicEglGbmScanout {
     squash_animation_available: bool,
     swapchain: Option<AtomicOutputSwapchain>,
     direct: DirectScanoutControl,
+    cursor_gpu_pool: Option<crate::native_output::output::cursor_gpu_pool::CursorGpuPool>,
     width: u32,
     height: u32,
     renderable_dmabuf_formats: Vec<EglGlesDmabufFormat>,

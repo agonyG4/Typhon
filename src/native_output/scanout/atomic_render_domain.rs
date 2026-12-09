@@ -816,6 +816,18 @@ impl AtomicRenderDomain {
                 self.pending_cursor_gpu=Some(PendingDomainCursorGpu{identity,ticket,cancelled:false});
                 identity
             },
+            Command::Drain {identity}=>{
+                if self.pending_cursor_gpu.as_ref().is_none_or(|p|p.identity != identity) {
+                    return Err(io::Error::other("stale GPU cursor drain"));
+                }
+                let pending = self.pending_cursor_gpu.take().unwrap();
+                // On context activation failure Drop quarantines unproven
+                // storage. No stale pending identity survives a terminal ACK.
+                self.activate_context()?;
+                self.finish_render_work();
+                pending.ticket.discard_after_renderer_quiescence();
+                return Ok(Outcome::Cancelled);
+            }
             Command::Poll {identity,cancel}=>{
                 let pending=self.pending_cursor_gpu.as_mut().ok_or_else(||io::Error::other("no pending GPU cursor"))?;
                 if pending.identity!=identity{return Err(io::Error::other("stale GPU cursor completion request"));}
@@ -826,15 +838,27 @@ impl AtomicRenderDomain {
         let pending=self.pending_cursor_gpu.as_mut().unwrap();
         debug_assert_eq!(pending.identity,identity);
         match pending.ticket.try_finish() {
-            Ok(None)=>Ok(Outcome::Pending {fence:pending.ticket.completion_fd().try_clone_to_owned()?}),
+            Ok(None)=>match pending.ticket.completion_fd().try_clone_to_owned() {
+                Ok(fence)=>Ok(Outcome::Pending {fence}),
+                Err(error)=>{
+                    let pending = self.pending_cursor_gpu.take().unwrap();
+                    self.activate_context()?;
+                    self.finish_render_work();
+                    pending.ticket.discard_after_renderer_quiescence();
+                    Err(error)
+                }
+            },
             Ok(Some(prepared))=>{
                 let cancelled=self.pending_cursor_gpu.take().unwrap().cancelled;
                 if cancelled{drop(prepared);Ok(Outcome::Cancelled)}else{Ok(Outcome::Ready(prepared))}
             },
             Err(error)=>{
+                let pending = self.pending_cursor_gpu.take().unwrap();
+                // On context activation failure Drop quarantines unproven
+                // storage. No stale pending identity survives a terminal ACK.
                 self.activate_context()?;
                 self.finish_render_work();
-                self.pending_cursor_gpu.take().unwrap().ticket.discard_after_renderer_quiescence();
+                pending.ticket.discard_after_renderer_quiescence();
                 Err(error)
             }
         }

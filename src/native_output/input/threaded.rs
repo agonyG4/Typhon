@@ -352,9 +352,7 @@ impl ThreadedDirectInput {
         }
     }
     pub(crate) fn drain_chunk(&self, batch: &mut NativeInputBatch) {
-        batch.coalesced_prepared = false;
-        batch.motion_preview = None;
-        batch.coalesced.clear();
+        batch.reset();
         let mut queue = self.shared.queue.lock().unwrap();
         // A continuation belongs to the same libinput dispatch. Do not let
         // Wayland constraint changes reinterpret it while the producer fills it.
