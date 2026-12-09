@@ -2534,7 +2534,7 @@ impl NativeRuntime {
         &self,
         target: &NativeAppliedOutputConfiguration,
     ) -> Option<AtomicCursorVisualState> {
-        let mut state = self.head.atomic_cursor.as_ref()?.current().clone();
+        let mut state = self.head.atomic_cursor.as_ref()?.current_for_unfenced_modeset();
         let (x, y) = self.input_state.cursor_position();
         state.x = x.clamp(0, target.width.saturating_sub(1) as i32);
         state.y = y.clamp(0, target.height.saturating_sub(1) as i32);

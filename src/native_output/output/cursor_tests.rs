@@ -154,6 +154,7 @@ fn test_cursor() -> NativeAtomicCursor {
         mode_width: 1920,
         mode_height: 1080,
         client_image_failure: None,
+        import_inhibited_generation: None,
         pending_token: None,
         pending_is_primary: false,
         worker_queued: None,

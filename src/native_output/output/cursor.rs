@@ -134,6 +134,7 @@ pub(crate) struct NativeAtomicCursor {
     output_transform: u32,
     output_scale_milli: u32,
     client_image_failure: Option<NativeCursorImageKey>,
+    import_inhibited_generation: Option<u64>,
     pending_token: Option<PageFlipToken>,
     pending_is_primary: bool,
     worker_queued: Option<WorkerQueuedCursorSubmission>,
@@ -195,6 +196,7 @@ impl NativeAtomicCursor {
             output_transform: output.output_transform,
             output_scale_milli: output.output_scale_milli,
             client_image_failure: None,
+            import_inhibited_generation: None,
             pending_token: None,
             pending_is_primary: false,
             worker_queued: None,
@@ -766,14 +768,14 @@ impl NativeAtomicCursor {
         image: Arc<CompositorCursorImage>,
         source_key: NativeCursorImageKey,
     ) -> io::Result<()> {
-        if self.source_key == NativeCursorSourceKey::Client(source_key) {
+        if self.client_image_matches(source_key) && self.imported_source_key().is_none() {
             return Ok(());
         }
         self.replace_image_with_source(file, image, NativeCursorSourceKey::Client(source_key))
     }
 
     pub(crate) fn restore_theme_image(&mut self, file: &fs::File) -> io::Result<()> {
-        if self.source_key == NativeCursorSourceKey::Theme {
+        if self.source_key == NativeCursorSourceKey::Theme && self.imported_source_key().is_none() {
             return Ok(());
         }
         self.replace_image_with_source(file, self.theme_image.clone(), NativeCursorSourceKey::Theme)
@@ -808,11 +810,26 @@ impl NativeAtomicCursor {
         Ok(())
     }
 
-    pub(crate) const fn using_theme_image(&self) -> bool {
-        matches!(self.source_key, NativeCursorSourceKey::Theme)
+    pub(crate) fn using_theme_image(&self) -> bool {
+        self.imported_source_key().is_none() && matches!(self.source_key, NativeCursorSourceKey::Theme)
     }
 
-    pub(crate) const fn client_source_key(&self) -> Option<NativeCursorImageKey> {
+    pub(crate) fn imported_source_key(&self) -> Option<NativeCursorImageKey> {
+        self.resources.imported.key_for(&self.desired)
+    }
+
+    /// Synchronous modeset paths cannot carry a cursor acquire dependency.
+    pub(crate) fn current_for_unfenced_modeset(&self) -> AtomicCursorVisualState {
+        if self.resources.imported.key_for(&self.current).is_some() {
+            let mut hidden = atomic_cursor_state_for_image(&self.image,
+                self.resources.current.as_ref().map(|buffer| buffer.framebuffer.get()));
+            hidden.visible = false;
+            hidden
+        } else { self.current }
+    }
+
+    pub(crate) fn client_source_key(&self) -> Option<NativeCursorImageKey> {
+        if let Some(key) = self.imported_source_key() { return Some(key); }
         match self.source_key {
             NativeCursorSourceKey::Theme => None,
             NativeCursorSourceKey::Client(key) => Some(key),
@@ -824,7 +841,58 @@ impl NativeAtomicCursor {
     }
 
     pub(crate) fn client_image_matches(&self, key: NativeCursorImageKey) -> bool {
-        self.source_key == NativeCursorSourceKey::Client(key)
+        self.client_source_key() == Some(key)
+    }
+
+    pub(crate) fn dmabuf_import_allowed(&self) -> bool {
+        self.plane.property_ids.in_fence_fd.is_some()
+            && self.import_inhibited_generation != Some(self.generation)
+    }
+
+    pub(crate) fn note_dmabuf_rejection(&mut self) {
+        self.import_inhibited_generation = Some(self.generation);
+    }
+
+    pub(crate) fn install_imported_cursor(
+        &mut self, prepared: super::cursor_dmabuf_lease::PreparedCursorDmabuf,
+    ) -> io::Result<()> {
+        if !self.dmabuf_import_allowed() || prepared.lease.key.output_id != self.output_id {
+            return Err(io::Error::other("cursor DMA-BUF path is inhibited or belongs to another output"));
+        }
+        let generation = self.resources.imported.next_generation(self.desired.image_generation)
+            .ok_or_else(|| io::Error::other("cursor image generation exhausted"))?;
+        let framebuffer = prepared.lease.framebuffer_id();
+        let geometry = prepared.lease.candidate.geometry;
+        self.resources.imported.register(generation, prepared.lease)?;
+        // The CPU backing and source key remain untouched. They are the
+        // recovery image; only the desired KMS visual selects the import.
+        self.desired.framebuffer_id = Some(framebuffer.get());
+        self.desired.width = geometry.physical_size.width;
+        self.desired.height = geometry.physical_size.height;
+        self.desired.hotspot_x = geometry.physical_hotspot.x;
+        self.desired.hotspot_y = geometry.physical_hotspot.y;
+        self.desired.image_generation = generation;
+        self.client_image_failure = None;
+        self.advance_image_revision();
+        self.dirty.image = true;
+        Ok(())
+    }
+
+    /// Return to a valid CPU backing without allocating or relabelling it.
+    /// The old imported lease stays registered until confirmed retirement.
+    pub(crate) fn detach_imported_desired(&mut self) {
+        if self.imported_source_key().is_none() { return; }
+        self.desired.framebuffer_id = self.resources.current.as_ref().map(|buffer| buffer.framebuffer.get());
+        self.desired.width = self.image.width;
+        self.desired.height = self.image.height;
+        self.desired.hotspot_x = self.image.hotspot_x;
+        self.desired.hotspot_y = self.image.hotspot_y;
+        self.desired.visible = false;
+        self.desired.image_generation = self.desired.image_generation.saturating_add(1);
+        self.advance_image_revision();
+        self.advance_visibility_revision();
+        self.dirty.image = true;
+        self.dirty.visibility = true;
     }
 
     pub(crate) fn client_image_failure_matches(&self, key: NativeCursorImageKey) -> bool {
@@ -933,6 +1001,14 @@ impl NativeAtomicCursor {
         height: u32,
         generation: u64,
     ) -> io::Result<AtomicCursorVisualState> {
+        // Synchronous recovery has no cursor acquire-fence transport. Use
+        // a hidden CPU backing; retain imports until the recovery modeset.
+        let imported = self.imported_source_key().is_some()
+            || self.suspended_desired.as_ref().is_some_and(|state| self.resources.imported.key_for(state).is_some());
+        if imported {
+            self.detach_imported_desired();
+            self.suspended_desired = Some(*self.desired());
+        }
         validate_atomic_cursor_image(&self.image, width, height)?;
         let mut replacement = AtomicCursorBuffer::create(file, width, height)?;
         if let Err(error) = replacement.upload_image(&self.image) {
@@ -1045,7 +1121,11 @@ impl NativeAtomicCursor {
         &mut self,
         policy: crate::native_output::presentation::plane_policy::KmsCursorTestPolicy,
     ) {
-        self.scheduled_test_policy = policy;
+        self.scheduled_test_policy = if self.imported_source_key().is_some()
+            && (self.current.image_generation != self.desired.image_generation || !self.current.visible)
+        {
+            crate::native_output::presentation::plane_policy::KmsCursorTestPolicy::Required
+        } else { policy };
     }
 
     pub(crate) const fn scheduled_test_policy(

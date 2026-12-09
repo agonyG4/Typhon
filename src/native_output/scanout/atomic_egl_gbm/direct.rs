@@ -914,6 +914,15 @@ fn frozen_overlay_plan_matches_only_exact_ready_frame_and_live_generation() {
 }
 
 impl AtomicEglGbmScanout {
+    pub(crate) fn prepare_cursor_dmabuf(
+        &mut self, server: &OwnCompositorServer, surface: &RenderableSurface,
+        key: crate::native_output::NativeCursorImageKey,
+        candidate: crate::native_output::output::cursor_dmabuf::CursorDmabufCandidate,
+    ) -> io::Result<crate::native_output::output::cursor_dmabuf_lease::PreparedCursorDmabuf> {
+        crate::native_output::output::cursor_dmabuf_lease::PreparedCursorDmabuf::prepare(
+            server, &mut self.direct.framebuffer_cache, surface, key, candidate)
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// The overlay change to carry with the next primary commit: attach the
     /// promotable window's client buffer, detach a previous attachment that

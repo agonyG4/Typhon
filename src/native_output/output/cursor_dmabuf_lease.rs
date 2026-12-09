@@ -141,15 +141,39 @@ pub(super) struct CursorDmabufRegistry {
 }
 
 impl CursorDmabufRegistry {
+    pub(super) fn key_for(
+        &self,
+        state: &oblivion_one::native::kms::AtomicCursorVisualState,
+    ) -> Option<NativeCursorImageKey> {
+        self.entries
+            .iter()
+            .find(|(generation, lease)| {
+                *generation == state.image_generation
+                    && state.framebuffer_id == Some(lease.framebuffer_id().get())
+            })
+            .map(|(_, lease)| lease.key)
+    }
+
+    pub(super) fn next_generation(&self, current: u64) -> Option<u64> {
+        self.entries
+            .iter()
+            .map(|(generation, _)| *generation)
+            .fold(current, u64::max)
+            .checked_add(1)
+    }
+
     pub(super) fn register(
         &mut self,
         image_generation: u64,
         lease: Arc<CursorDmabufLease>,
     ) -> io::Result<()> {
-        if self
-            .entries
-            .iter()
-            .any(|(generation, _)| *generation == image_generation)
+        // Bound unpresented imports even when a stalled output cannot retire
+        // its old leases yet. Software composition remains available.
+        if self.entries.len() >= 8
+            || self
+                .entries
+                .iter()
+                .any(|(generation, _)| *generation == image_generation)
         {
             return Err(io::Error::other(
                 "duplicate imported cursor image generation",
@@ -169,7 +193,9 @@ impl CursorDmabufRegistry {
                 *generation == state.image_generation
                     && Some(lease.framebuffer_id().get()) == state.framebuffer_id
             })
-            .map(|(generation, lease)| super::CursorFramebufferPin::for_dmabuf(*generation, lease.clone()))
+            .map(|(generation, lease)| {
+                super::CursorFramebufferPin::for_dmabuf(*generation, lease.clone())
+            })
     }
 
     /// Only call after an exact physical retirement proof (pageflip or
@@ -362,6 +388,61 @@ mod tests {
         drop(worker_pin);
         assert!(!owners.holds(key.buffer_id));
         assert_eq!(io.removes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cursor_dmabuf_install_and_reject_keeps_presented_lease_until_detach() {
+        use oblivion_one::native::kms::{PageFlipToken, PlanePropertyId, PropertyId};
+        let owners = KmsBufferOwners::default();
+        let mut cache = DirectFramebufferCache::with_io(
+            Arc::new(FakeIo::default()),
+            DrmSessionGeneration::new(1).unwrap(),
+        );
+        let (identity, buffer, key, candidate) = fixture();
+        let prepared = PreparedCursorDmabuf::prepare_owned(
+            &mut cache,
+            &identity,
+            &buffer,
+            key,
+            candidate,
+            owners.acquire(key.buffer_id),
+            fake_export,
+        )
+        .unwrap();
+        let mut cursor = super::super::test_cursor_for_worker();
+        cursor.plane.property_ids.in_fence_fd = Some(PlanePropertyId(PropertyId::new(99).unwrap()));
+        cursor.install_imported_cursor(prepared).unwrap();
+        cursor.set_visible(true);
+        assert_eq!(cursor.client_source_key(), Some(key));
+        let imported = *cursor.desired();
+        assert_eq!(imported.framebuffer_id, Some(42));
+        assert!(
+            cursor
+                .pin_framebuffer_for(&imported)
+                .unwrap()
+                .acquire_fence()
+                .is_some()
+        );
+        let token = PageFlipToken::new(91).unwrap();
+        cursor.begin_primary_submission(token, imported);
+        cursor
+            .complete_submission(token, cursor.generation)
+            .unwrap();
+        assert!(!cursor.current_for_unfenced_modeset().visible);
+        assert!(owners.holds(key.buffer_id));
+        cursor.note_dmabuf_rejection();
+        cursor.detach_imported_desired();
+        assert!(!cursor.dmabuf_import_allowed());
+        assert!(cursor.using_theme_image());
+        assert!(!cursor.desired().visible);
+        assert!(owners.holds(key.buffer_id));
+        let token = PageFlipToken::new(92).unwrap();
+        let hidden = oblivion_one::native::kms::AtomicCursorVisualState::hidden(32, 32);
+        cursor.begin_primary_submission(token, hidden);
+        cursor
+            .complete_submission(token, cursor.generation)
+            .unwrap();
+        assert!(!owners.holds(key.buffer_id));
     }
 
     #[test]

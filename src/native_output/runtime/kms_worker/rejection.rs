@@ -790,6 +790,15 @@ impl NativeRuntime {
         error: AtomicKmsError,
         rejection_kind: WorkerRejectionKind,
     ) -> NativeResult<()> {
+        if error.kind != AtomicKmsErrorKind::Busy
+            && job.cursor_pin.as_ref().is_some_and(|pin| pin.acquire_fence().is_some())
+            && let Some(cursor) = self.head.atomic_cursor.as_mut()
+        {
+            cursor.note_dmabuf_rejection();
+            cursor.detach_imported_desired();
+            self.head.last_client_cursor_damage = None;
+            self.queued_redraw_requested = true;
+        }
         if matches!(job.kind, AtomicCommitKind::OverlayDelta { .. }) {
             return self.reject_overlay_delta(job);
         }
@@ -865,7 +874,7 @@ impl NativeRuntime {
                     .atomic_cursor
                     .as_mut()
                     .ok_or_else(|| io::Error::other("cursor worker rejection has no cursor"))?;
-                cursor.note_submit_failure_for(cursor_capability_key);
+                cursor.note_submit_failure_for(if job.cursor_pin.as_ref().is_some_and(|pin| pin.acquire_fence().is_some()) { None } else { cursor_capability_key });
                 cursor.note_software_fallback();
                 cursor.note_composed_software_fallback();
                 cursor.set_visible(false);

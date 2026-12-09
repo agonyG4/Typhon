@@ -301,6 +301,7 @@ impl NativeRuntime {
             head:
                 OutputHead {
                     kms_backend,
+                    modern_color,
                     output_id,
                     target,
                     mode_label,
@@ -434,6 +435,13 @@ impl NativeRuntime {
                 input_state,
                 cursor_manager,
                 perf,
+                server,
+                scanout,
+                worker_mode && kms_commit_worker.is_some() && modern_color.is_none()
+                    && *cursor_preference != NativeCursorPreference::Software
+                    && *cursor_scheduling_policy != NativeCursorSchedulingPolicy::Software
+                    && cursor_visible && confirmed_kms_presentation.mode == OutputPresentationMode::Vsync
+                    && super::presentation_cursor::cursor_dmabuf_enabled(),
             );
             trace_cursor_desired_state(server, cursor);
             let plan = apply_cursor_policy_with_runtime_inputs(

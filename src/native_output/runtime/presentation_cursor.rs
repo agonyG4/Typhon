@@ -215,6 +215,11 @@ pub(super) fn refresh_legacy_cursor_theme(
     Ok(())
 }
 
+pub(super) fn cursor_dmabuf_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_CURSOR_DMABUF").is_some_and(|v| v == "1"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_cursor_image(
     cursor: &mut NativeAtomicCursor,
@@ -225,7 +230,14 @@ pub(super) fn prepare_cursor_image(
     input_state: &NativeInputState,
     cursor_manager: &mut oblivion_one::cursor_manager::CursorThemeManager,
     perf: NativePerfLogger,
+    server: &OwnCompositorServer,
+    scanout: &mut NativeScanoutBackend,
+    allow_dmabuf: bool,
 ) -> bool {
+    // Leave the imported state before any path that cannot carry its fence.
+    if !allow_dmabuf || !cursor.dmabuf_import_allowed() {
+        cursor.detach_imported_desired();
+    }
     if let Some(client) = client_cursor {
         let source_key = NativeCursorImageKey::for_surface_at_output_scale_for_output(
             cursor.output_id,
@@ -234,10 +246,10 @@ pub(super) fn prepare_cursor_image(
             client.hotspot_y,
             cursor.output_scale_milli(),
         );
-        let image_ready = if cursor.client_image_matches(source_key) {
-            true
-        } else if cursor.client_image_failure_matches(source_key) {
+        let image_ready = if cursor.client_image_failure_matches(source_key) {
             false
+        } else if cursor.client_image_matches(source_key) {
+            true
         } else if let Some(image) = client_cursor_image(
             client.surface,
             client.hotspot_x,
@@ -251,20 +263,33 @@ pub(super) fn prepare_cursor_image(
                     false
                 }
             }
-        } else {
-            // Static DMA-BUF qualification is diagnostic only until the
-            // cursor plane owns an exact client release and acquire proof.
-            if client.surface.dmabuf_handle().is_some() {
-                let qualification = cursor.qualify_client_dmabuf(client.surface, (client.hotspot_x, client.hotspot_y));
-                perf.log("native.cursor", || vec![
-                    NativePerfField::str("event", "dmabuf_qualification"),
-                    NativePerfField::str("result", qualification.as_ref().map_or_else(|reason| reason.as_str(), |_| "eligible_layout")),
-                    NativePerfField::str("delivery", "software_client"),
-                ]);
-            }
-            cursor.note_client_image_failure(source_key);
+        } else if !allow_dmabuf || !cursor.dmabuf_import_allowed() {
+            cursor.detach_imported_desired();
             false
+        } else {
+            let result = if let NativeScanoutBackend::AtomicEglGbm(explicit) = scanout {
+                cursor.qualify_client_dmabuf(client.surface, (client.hotspot_x, client.hotspot_y))
+                    .map_err(|reason| io::Error::other(reason.as_str()))
+                    .and_then(|candidate| explicit.prepare_cursor_dmabuf(server, client.surface, source_key, candidate))
+                    .and_then(|prepared| cursor.install_imported_cursor(prepared))
+            } else {
+                Err(io::Error::other("cursor DMA-BUF path unavailable"))
+            };
+            let imported = result.is_ok();
+            if !imported {
+                cursor.detach_imported_desired();
+                cursor.note_client_image_failure(source_key);
+            }
+            perf.log("native.cursor", || vec![
+                NativePerfField::str("event", "dmabuf_selection"),
+                NativePerfField::str("result", if imported { "imported" } else { "software_client" }),
+                NativePerfField::str("reason", result.as_ref().err().map_or_else(String::new, |error| error.to_string())),
+            ]);
+            imported
         };
+        if !image_ready {
+            cursor.detach_imported_desired();
+        }
         if image_ready {
             let x = oblivion_one::compositor::scale_logical_coordinate(
                 client
@@ -284,6 +309,7 @@ pub(super) fn prepare_cursor_image(
         }
         image_ready
     } else {
+        cursor.detach_imported_desired();
         let mut theme_image_ready = cursor.theme_image_matches(theme_image);
         if !theme_image_ready {
             if let Err(error) =
