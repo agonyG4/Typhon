@@ -2200,3 +2200,34 @@ host waits to the rendering path. Next isolate producer-local
 content versus consumer import visibility after a failed first
 read without altering pre-failure GPU work. No public protocol,
 physical offload, installation or restart.
+
+### P15.7 — post-failure producer and import inspection
+
+Add TYPHON_TEST_RGB_POST_FAILURE, requiring raw consumer tracing
+and forbidding earlier producer capture. Defer the second write
+until first-read validation; after a raw mismatch and successful
+GL readback, send a separate inspection command to the producer.
+Read its existing framebuffer without writing new content, then
+sample the original consumer import again and a freshly imported
+texture. The inspection never changes the initial failure verdict
+or admits the allocation. No new producer GL commands are issued
+before the initial failing observation.
+
+RTX 3060 Ti, NVIDIA 620.85.02, AR24 modifier
+0x0300000000606010, three rounds of 48 fresh allocations:
+37/48, 37/48, 42/48 initially passed (116/144).
+All 28 failures occurred on iteration zero: nine 64x64,
+nine 128x256 and ten 257x129. All three subsequent captures
+matched every expected raw RGBA code in every failing allocation:
+663,306 pixels per stage, 1,989,918 total, zero mismatches.
+No second write or replacement allocation was needed for the
+original import to recover. The producer framebuffer read itself
+can force progress or visibility, and no consumer-only retry
+preceded it in this experiment. This does not establish that
+the contents were already visible when the initial fence
+signaled, nor identify a specific driver defect.
+Next compare consumer-only retry before producer inspection,
+and separate producer submission/visibility controls.
+Five GLES color regressions passed; debug test binary compiled.
+Keep the production admission gate closed; no production change,
+offload, protocol activation, installation or restart.

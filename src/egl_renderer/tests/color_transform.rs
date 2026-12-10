@@ -1129,11 +1129,17 @@ pub(crate) fn qualify_native_rgb_source(
         let info = oblivion_one::native::sync_file::query_sync_file_info(fd.as_fd());
         format!("poll={ready}, revents={:#x}, info={info:?}", p.revents)
     };
+    let post_failure = std::env::var_os("TYPHON_TEST_RGB_POST_FAILURE").is_some();
+    assert!(
+        !post_failure || (trace_source && !trace_producer && !trace_async_producer),
+        "post-failure capture requires raw consumer tracing without prior producer capture"
+    );
     let serialized = std::env::var_os("TYPHON_TEST_RGB_SERIALIZED_CONTROL").is_some();
     // Split the two effects of the serialized diagnostic. Neither
     // independent control changes the reservation fence exchange.
-    let defer_next_write =
-        serialized || std::env::var_os("TYPHON_TEST_RGB_DEFER_NEXT_WRITE").is_some();
+    let defer_next_write = post_failure
+        || serialized
+        || std::env::var_os("TYPHON_TEST_RGB_DEFER_NEXT_WRITE").is_some();
     let finish_producer =
         serialized || std::env::var_os("TYPHON_TEST_RGB_FINISH_PRODUCER").is_some();
 
@@ -1172,9 +1178,30 @@ pub(crate) fn qualify_native_rgb_source(
     assert_eq!(early_target.is_some(), import_timing == "early");
     let initial_clear = std::env::var_os("TYPHON_TEST_RGB_INITIAL_CLEAR").is_some();
     let producer_first = import_timing == "producer-first";
+    let report_raw = |stage: &str, iteration: usize, pixels: &[u8]| {
+        let mut count = 0;
+        let mut first = None;
+        for (index, p) in pixels.chunks_exact(4).enumerate() {
+            let (x, y) = (index as u32 % w, index as u32 / w);
+            let want = input(x, y, iteration);
+            if p != want {
+                count += 1;
+                first.get_or_insert((x, y, want, [p[0], p[1], p[2], p[3]]));
+            }
+        }
+        eprintln!(
+            "RGB post-failure {stage} iteration {iteration}: {count}/{} raw mismatches; first {first:?}",
+            w * h
+        );
+    };
+    enum ProducerCommand {
+        Write(usize, Option<OwnedFd>),
+        Inspect(usize),
+    }
     let mut late_target = None;
     let result = std::thread::scope(|scope| -> RendererResult<()> {
-        let (commands_tx, commands_rx) = std::sync::mpsc::channel::<(usize, Option<OwnedFd>)>();
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel::<ProducerCommand>();
+        let (inspected_tx, inspected_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let (submitted_tx, submitted_rx) = std::sync::mpsc::channel::<Result<OwnedFd, String>>();
         let (imported_tx, imported_rx) = std::sync::mpsc::channel::<()>();
 
@@ -1249,7 +1276,27 @@ pub(crate) fn qualify_native_rgb_source(
                     }
                 }
                 let worker_result=(||->RendererResult<()>{
-                    while let Ok((iteration,previous_read))=commands_rx.recv(){
+                    while let Ok(command)=commands_rx.recv(){
+                        let (iteration,previous_read)=match command {
+                            ProducerCommand::Write(iteration, previous_read)=>(iteration,previous_read),
+                            ProducerCommand::Inspect(iteration)=>{
+                                // Consumer has already completed readback; no next write
+                                // has been queued. This is the first added producer GPU work.
+                                let result=unsafe {
+                                    producer_gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(producer_target.framebuffer()));
+                                    let pixels=read_effect_test_pixels(&producer_gl,w,h);
+                                    let error=producer_gl.get_error();
+                                    if error==glow::NO_ERROR {
+                                        report_raw("producer framebuffer",iteration,&pixels);
+                                        Ok(())
+                                    } else {
+                                        Err(format!("producer post-failure readback GL {error:#x}"))
+                                    }
+                                };
+                                if inspected_tx.send(result).is_err(){break;}
+                                continue;
+                            }
+                        };
                         let result=(||->RendererResult<OwnedFd>{
                             unsafe{
                 // A new write must also wait for any previous readers.
@@ -1409,7 +1456,9 @@ pub(crate) fn qualify_native_rgb_source(
             );
         }
         // Queue the first producer before beginning consumer work.
-        commands_tx.send((0, None)).map_err(std::io::Error::other)?;
+        commands_tx
+            .send(ProducerCommand::Write(0, None))
+            .map_err(std::io::Error::other)?;
         let result = (|| -> RendererResult<()> {
             unsafe {
                 gl.bind_texture(glow::TEXTURE_2D, Some(output));
@@ -1590,7 +1639,10 @@ pub(crate) fn qualify_native_rgb_source(
                         };
                     if iteration == 0 && !defer_next_write {
                         commands_tx
-                            .send((1, (direct || host_wait).then_some(consumer)))
+                            .send(ProducerCommand::Write(
+                                1,
+                                (direct || host_wait).then_some(consumer),
+                            ))
                             .map_err(std::io::Error::other)?;
                     }
                     let pixels = read_effect_test_pixels(gl, w, h);
@@ -1657,6 +1709,71 @@ pub(crate) fn qualify_native_rgb_source(
                     }
                     let error = gl.get_error();
                     if error != glow::NO_ERROR || count != 0 || raw_mismatch != 0 {
+                        if post_failure && raw_mismatch != 0 && error == glow::NO_ERROR {
+                            // Keep the original rejection even if a subsequent read
+                            // makes the content visible or the diagnostic itself fails.
+                            let inspect = (|| -> RendererResult<()> {
+                                commands_tx
+                                    .send(ProducerCommand::Inspect(iteration))
+                                    .map_err(std::io::Error::other)?;
+                                inspected_rx
+                                    .recv_timeout(std::time::Duration::from_secs(5))
+                                    .map_err(std::io::Error::other)?
+                                    .map_err(std::io::Error::other)?;
+                                let raw = raw_output.expect("post-failure raw output");
+                                let sample =
+                                    |stage: &str, texture: glow::Texture| -> RendererResult<()> {
+                                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                                        gl.framebuffer_texture_2d(
+                                            glow::FRAMEBUFFER,
+                                            glow::COLOR_ATTACHMENT0,
+                                            glow::TEXTURE_2D,
+                                            Some(raw),
+                                            0,
+                                        );
+                                        gl.viewport(0, 0, wi, hi);
+                                        gl.use_program(Some(program));
+                                        gl.bind_vertex_array(Some(vao));
+                                        gl.active_texture(glow::TEXTURE0);
+                                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                                        gl.tex_parameter_i32(
+                                            glow::TEXTURE_2D,
+                                            glow::TEXTURE_MIN_FILTER,
+                                            glow::NEAREST as i32,
+                                        );
+                                        gl.tex_parameter_i32(
+                                            glow::TEXTURE_2D,
+                                            glow::TEXTURE_MAG_FILTER,
+                                            glow::NEAREST as i32,
+                                        );
+                                        gl.uniform_1_i32(loc("u_identity").as_ref(), 1);
+                                        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                                        let pixels = read_effect_test_pixels(gl, w, h);
+                                        let error = gl.get_error();
+                                        if error != glow::NO_ERROR {
+                                            return Err(std::io::Error::other(format!(
+                                                "{stage} readback GL {error:#x}"
+                                            ))
+                                            .into());
+                                        }
+                                        report_raw(stage, iteration, &pixels);
+                                        Ok(())
+                                    };
+                                sample("original import retry", target.texture())?;
+                                let fresh=crate::egl_renderer::screencopy_blit::DmabufRenderTarget::import(
+                                    egl,display,gl,
+                                    crate::egl_renderer::load_egl_image_target_texture_2d(egl)
+                                        .ok_or_else(|| std::io::Error::other("fresh RGB import unavailable"))?,
+                                    handle,
+                                )?;
+                                let result = sample("fresh import", fresh.texture());
+                                fresh.destroy(gl, egl, display);
+                                result
+                            })();
+                            if let Err(error) = inspect {
+                                eprintln!("RGB post-failure inspection incomplete: {error}");
+                            }
+                        }
                         return Err(std::io::Error::other(format!("RGB iteration {iteration} mismatch {count}/{} pixels; raw mismatches {raw_mismatch}; max code delta {max_delta}; first {first:?}; GL {error:#x}",w*h)).into());
                     }
                     eprintln!(
@@ -1665,7 +1782,7 @@ pub(crate) fn qualify_native_rgb_source(
                     );
                     if iteration == 0 && defer_next_write {
                         commands_tx
-                            .send((1, deferred_read))
+                            .send(ProducerCommand::Write(1, deferred_read))
                             .map_err(std::io::Error::other)?;
                     }
                 }
