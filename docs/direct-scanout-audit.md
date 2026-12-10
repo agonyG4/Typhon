@@ -2489,3 +2489,68 @@ plane layout with a u64 hash rather than comparing every descriptor;
 the normal production import and real commit remain authoritative.
 Physical A/B and production deployment are separate P18 requirements.
 No activation, installation, restart or physical presentation changes.
+
+## P18.1 — non-disruptive hardware baseline and isolated qualification
+
+2026-12-10, Kaiser, RTX 3060 Ti / NVIDIA 620.85.02. Active Typhon
+PID 1062 started at 18:23 local time, executable inode 3420032
+(169839376 bytes, timestamp 2026-12-09 20:31, deleted/replaced).
+Installed path inode 3420291 (172759712 bytes, 2026-12-10 18:30).
+Source HEAD c5509b32 at measurement. The live process is not the
+current source build. Treat these read-only session counters as a
+historical operational baseline only, not P16/P17 hardware evidence.
+
+DP-1 1920x1080 at 164999 mHz, 10-bit, atomic backend, hardware
+cursor, worker transport, VRR auto/available, triple auto.
+Doctor: direct available but not active at sampling; no covering
+application and contributing effects require composition. Cumulative
+direct candidate checks 471552, accepted 471390, import cache hits
+471296/471390 (99.9801%), validation cache hits 384667/471390
+(81.6027%), TEST_ONLY attempts 86714 with zero rejections, real
+submissions/presentations 471302 with zero submit rejections,
+405 entries and 405 exits. This is not a scanout coverage fraction
+or a controlled workload. No physical latency advantage inferred.
+
+First performance observation, p50/p95/p99 in us:
+commit-to-present 3988/5371/5475, pageflip interval 6060/6101/6153,
+worker ioctl 150/250/375, queue residence 50/150/375, CPU render
+1000/2000/5000. A later saved snapshot has commit-to-present
+4344/5365/5428 and pageflip interval 6060/6111/6145; ioctl, queue
+and CPU percentiles unchanged. Worker enqueued/submitted 930388
+each, rejected zero (all job types). Histograms and rolling statistics
+have different scopes; do not subtract percentiles or call them
+input-to-photon. Doctor also reports unrelated degraded dmem.low
+and ordinary SCHED_OTHER background scheduling.
+
+On current debug test binaries, actual separate DRM FD capability
+and property-blob tests passed for plane 65 (4 color chains) and
+202 (2 chains). No rejected roots; 96-byte CTM blob roundtrip
+passed on both without atomic submission. Primary encoded-program
+model: 256 8-bit and 1024 10-bit separable input samples, zero
+rounded output-code differences. Real render-node syncobj acquire
+guard passed with required device access. This validates discovery,
+blob lifecycle, numerical model and signaled-fence transport, not
+physical pixel accuracy or modern color modesetting.
+modetest -D did not accept the device path in this invocation;
+actual Rust probe succeeded on /dev/dri/card1.
+
+Three fresh AR24 0x0300000000606010 render-node diagnostic rounds
+with source tracing: 48/48, 47/48, 48/48 (143/144). Failure at
+128x256, first iteration: 32640/32768 raw and converted pixels
+incorrect, maximum code delta 253, GL error 0. Repeat mode exits
+successfully by design even when a pair is excluded; count extents,
+not libtest process status. External RGB admission remains closed.
+Existing qualify-direct-scanout self-test passed; qualify-presentation
+dry-run printed the existing matrix. Live matrix is session-owning,
+not executed. Evidence retained locally in
+/tmp/typhon-p18-baseline.wcbsLy.
+
+Next qualification stages: P18.2 provenance-bound release build and
+paired trace capture with a controlled fullscreen workload; P18.3
+direct/composed and VRR/pacing transitions including below-floor
+cadence, cursor and overlay; P18.4 opt-in geometry and preparation
+A/B; P18.5 authorized modern color master/pixel qualification;
+P18.6 repeated stress, comparative measurements and deployment gate.
+Do not start another native compositor or acquire DRM master while
+the active session owns it. No installation, restart, modeset,
+trace configuration change or experimental feature activation.
