@@ -1790,3 +1790,36 @@ cause or demonstrate that an added wait fixes it. No production
 CPU wait, new layout allowlist, protocol activation or KMS changes.
 No install/restart. Further work requires a reproducible failure
 with per-iteration fence and producer/source readback evidence.
+
+### P15.6 — per-stage RGB corruption instrumentation
+
+Add independent diagnostic switches TYPHON_TEST_RGB_TRACE_SOURCE,
+TYPHON_TEST_RGB_TRACE_PRODUCER and TYPHON_TEST_RGB_TRACE_FENCES.
+Source capture renders an identity sample to a private RGBA8
+attachment before publication of the shared read fence; readback
+occurs after publication. Compare raw encoded codes against the
+producer pattern as well as converted output against the transform
+reference. Producer-local capture reads its own framebuffer before
+exporting its write fence, deliberately introducing serialization.
+Fence trace records zero-time poll and sync-file metadata before
+the acquire wait, after consumer submit and after output readback,
+retaining separate descriptors until the last observation.
+
+RTX 3060 Ti: source/fence instrumentation reproduced two failures
+among 96 previously accepted cases: XB24 modifiers
+0x0300000000606011 and 0x0300000000606012 at 64x64, iteration zero.
+In both, all 4096 raw samples were black RGB with opaque alpha,
+and all converted samples failed. The original producer fence
+and reservation export were both already readable before the
+GPU wait; consumer completion was pending after submit and
+readable after readback. No GL error. These observations locate
+the corruption upstream of the color transform, not necessarily
+in the driver: producer-local writing, import visibility, fixture
+behavior and fence semantics remain candidates. The separate
+producer-local readback control passed 96/96, and the source/fence
+repeat passed 96/96. Producer readback can change ordering and
+mask a race; the successful control is not proof that the failing
+producer wrote valid pixels. The added consumer capture also
+changes the GPU command stream. Three GLES regressions passed.
+Keep production admission closed. No additional production waits,
+layout allowlist, protocol activation, KMS changes or installation.

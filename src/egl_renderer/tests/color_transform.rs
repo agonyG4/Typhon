@@ -636,7 +636,7 @@ pub(crate) fn qualify_native_rgb_source(
 ) -> crate::egl_renderer::RendererResult<()> {
     use super::*;
     use crate::egl_renderer::native_fence::{NativeRenderFence, wait_native_acquire};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
     // Attach the producer's write fence to the DMA-BUF reservation before
     // consuming it. No glFinish between the producer and conversion.
     #[repr(C)]
@@ -754,6 +754,27 @@ pub(crate) fn qualify_native_rgb_source(
     let vao = unsafe { gl.create_vertex_array().map_err(std::io::Error::other)? };
     let output = unsafe { gl.create_texture().map_err(std::io::Error::other)? };
     let fbo = unsafe { gl.create_framebuffer().map_err(std::io::Error::other)? };
+    // Separate opt-in instrumentation: producer readback is deliberately
+    // serializing; consumer capture adds a GPU draw but no CPU wait
+    // before the read fence is published.
+    let trace_producer = std::env::var_os("TYPHON_TEST_RGB_TRACE_PRODUCER").is_some();
+    let trace_source = std::env::var_os("TYPHON_TEST_RGB_TRACE_SOURCE").is_some();
+    let trace_fences = std::env::var_os("TYPHON_TEST_RGB_TRACE_FENCES").is_some();
+    let raw_output = if trace_source {
+        Some(unsafe { gl.create_texture().map_err(std::io::Error::other)? })
+    } else {
+        None
+    };
+    let fence_state = |fd: &OwnedFd| {
+        let mut p = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut p, 1, 0) };
+        let info = oblivion_one::native::sync_file::query_sync_file_info(fd.as_fd());
+        format!("poll={ready}, revents={:#x}, info={info:?}", p.revents)
+    };
     let serialized = std::env::var_os("TYPHON_TEST_RGB_SERIALIZED_CONTROL").is_some();
     // Reservation-only is the baseline. Direct controls keep the exact
     // exported producer/consumer sync-files in addition to the reservation
@@ -887,6 +908,17 @@ pub(crate) fn qualify_native_rgb_source(
                 if producer_gl.get_error() != glow::NO_ERROR {
                     return Err(std::io::Error::other("producer pattern draw failed").into());
                 }
+                if trace_producer {
+                    let raw=read_effect_test_pixels(&producer_gl,w,h);
+                    let count=raw.chunks_exact(4).zip(pattern.chunks_exact(4))
+                        .filter(|(a,b)|a!=b).count();
+                    if count!=0 || producer_gl.get_error()!=glow::NO_ERROR {
+                        let first=raw.chunks_exact(4).zip(pattern.chunks_exact(4)).enumerate()
+                            .find(|(_, (a,b))|a!=b);
+                        return Err(std::io::Error::other(format!("producer local iteration {iteration}: {count}/{} raw mismatches; first {first:?}",w*h)).into());
+                    }
+                    eprintln!("RGB producer local iteration {iteration}: {} raw pixels exact",w*h);
+                }
                 let producer =
                     NativeRenderFence::export_submission_fd(&egl, display, &producer_gl, functions)?;
                 import(&producer, 2)?; // DMA_BUF_SYNC_WRITE
@@ -919,6 +951,10 @@ pub(crate) fn qualify_native_rgb_source(
             unsafe {
                 gl.bind_texture(glow::TEXTURE_2D, Some(output));
                 gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, wi, hi);
+                if let Some(raw) = raw_output {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(raw));
+                    gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, wi, hi);
+                }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
                 gl.framebuffer_texture_2d(
                     glow::FRAMEBUFFER,
@@ -942,6 +978,17 @@ pub(crate) fn qualify_native_rgb_source(
                         })?
                         .map_err(std::io::Error::other)?;
                     let acquire = export(1)?;
+                    let trace = if trace_fences {
+                        eprintln!(
+                            "RGB iteration {iteration} before wait: producer [{}], reservation [{}]",
+                            fence_state(&producer_fence),
+                            fence_state(&acquire)
+                        );
+                        Some((producer_fence.try_clone()?, acquire.try_clone()?))
+                    } else {
+                        None
+                    };
+
                     let mut poll = libc::pollfd {
                         fd: acquire.as_raw_fd(),
                         events: libc::POLLIN,
@@ -992,15 +1039,95 @@ pub(crate) fn qualify_native_rgb_source(
                         );
                     }
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                    // Capture raw sampling in a private attachment before
+                    // releasing the source to the next producer. Readback
+                    // happens only after the shared read fence is submitted.
+                    if let Some(raw) = raw_output {
+                        gl.framebuffer_texture_2d(
+                            glow::FRAMEBUFFER,
+                            glow::COLOR_ATTACHMENT0,
+                            glow::TEXTURE_2D,
+                            Some(raw),
+                            0,
+                        );
+                        if gl.check_framebuffer_status(glow::FRAMEBUFFER)
+                            != glow::FRAMEBUFFER_COMPLETE
+                        {
+                            return Err(std::io::Error::other("raw capture incomplete").into());
+                        }
+                        gl.uniform_1_i32(loc("u_identity").as_ref(), 1);
+                        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                        gl.framebuffer_texture_2d(
+                            glow::FRAMEBUFFER,
+                            glow::COLOR_ATTACHMENT0,
+                            glow::TEXTURE_2D,
+                            Some(output),
+                            0,
+                        );
+                    }
                     let consumer =
                         NativeRenderFence::export_submission_fd(egl, display, gl, functions)?;
                     import(&consumer, 1)?;
+                    let completion_trace = if trace_fences {
+                        Some(consumer.try_clone()?)
+                    } else {
+                        None
+                    };
+                    if let Some(fd) = completion_trace.as_ref() {
+                        eprintln!(
+                            "RGB iteration {iteration} after read submit: [{}]",
+                            fence_state(fd)
+                        );
+                    }
                     if iteration == 0 && !serialized {
                         commands_tx
                             .send((1, (direct || host_wait).then_some(consumer)))
                             .map_err(std::io::Error::other)?;
                     }
                     let pixels = read_effect_test_pixels(gl, w, h);
+                    let mut raw_mismatch = 0;
+                    if let Some(raw) = raw_output {
+                        gl.framebuffer_texture_2d(
+                            glow::FRAMEBUFFER,
+                            glow::COLOR_ATTACHMENT0,
+                            glow::TEXTURE_2D,
+                            Some(raw),
+                            0,
+                        );
+                        let sampled = read_effect_test_pixels(gl, w, h);
+                        gl.framebuffer_texture_2d(
+                            glow::FRAMEBUFFER,
+                            glow::COLOR_ATTACHMENT0,
+                            glow::TEXTURE_2D,
+                            Some(output),
+                            0,
+                        );
+                        let mut count = 0;
+                        let mut first = None;
+                        for (index, p) in sampled.chunks_exact(4).enumerate() {
+                            let (x, y) = (index as u32 % w, index as u32 / w);
+                            let want = input(x, y, iteration);
+                            if p != want {
+                                count += 1;
+                                first.get_or_insert((x, y, want, [p[0], p[1], p[2], p[3]]));
+                            }
+                        }
+                        raw_mismatch = count;
+                        eprintln!(
+                            "RGB consumer raw iteration {iteration}: {count}/{} mismatches; first {first:?}",
+                            w * h
+                        );
+                    }
+                    if let (Some((producer, reservation)), Some(completion)) =
+                        (trace.as_ref(), completion_trace.as_ref())
+                    {
+                        eprintln!(
+                            "RGB iteration {iteration} after readback: producer [{}], reservation [{}], consumer [{}]",
+                            fence_state(producer),
+                            fence_state(reservation),
+                            fence_state(completion)
+                        );
+                    }
                     if iteration == 0 && serialized {
                         commands_tx.send((1, None)).map_err(std::io::Error::other)?;
                     }
@@ -1023,8 +1150,8 @@ pub(crate) fn qualify_native_rgb_source(
                         }
                     }
                     let error = gl.get_error();
-                    if error != glow::NO_ERROR || count != 0 {
-                        return Err(std::io::Error::other(format!("RGB iteration {iteration} mismatch {count}/{} pixels; max code delta {max_delta}; first {first:?}; GL {error:#x}",w*h)).into());
+                    if error != glow::NO_ERROR || count != 0 || raw_mismatch != 0 {
+                        return Err(std::io::Error::other(format!("RGB iteration {iteration} mismatch {count}/{} pixels; raw mismatches {raw_mismatch}; max code delta {max_delta}; first {first:?}; GL {error:#x}",w*h)).into());
                     }
                     eprintln!(
                         "{} pixels matched four-quadrant pattern {iteration}; max code delta {max_delta}",
@@ -1297,6 +1424,9 @@ pub(crate) fn qualify_native_rgb_source(
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         gl.delete_framebuffer(fbo);
         gl.delete_texture(output);
+        if let Some(raw) = raw_output {
+            gl.delete_texture(raw);
+        }
         gl.delete_vertex_array(vao);
         gl.delete_program(program);
     }
