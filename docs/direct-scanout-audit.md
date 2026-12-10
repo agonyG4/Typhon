@@ -2342,3 +2342,41 @@ multi-surface scenes use the existing path. No release benchmark,
 physical qualification, installation or restart. Continue with exact
 multi-surface structural proofs and differential invalidation tests
 without weakening admission guards.
+
+## P16.2–P16.6 — bounded incremental structural coverage
+
+Use the existing exact-input shared visual topology for 2–32 surfaces,
+with equal target count and no decoration instances. Larger or decorated
+scenes retain the reference grouped analyzer. Encode coverage/intersection
+per surface and application/layer/popup classifications per group as five
+u32 masks. Cache one structural proof per reactor thread, including negative
+proofs; the owning Arc prevents pointer reuse from aliasing a prior topology.
+A hit requires pointer identity of the shared topology and equality of all
+five masks. Topology itself is keyed by ordered IDs, parent links, render
+parent links and popup membership. Role and geometry predicates are
+recomputed each invocation. Exact target rectangles, opacity, backend,
+buffer format and modifier are materialized from the current surfaces,
+never from the cached proof. The optional full coverage memo is unchanged.
+This is cross-frame structural proof reuse, not cross-frame candidate,
+effect, acquire-fence, lease or KMS qualification reuse.
+
+Differential test: 4,096 deterministic mutation rounds, two opacity states
+per round (8,192 comparisons); reorder, missing parents, cycles, popup
+splits, role classifications, render parents, coverage/intersection and
+live opacity. Assert equality against the grouped reference and actual
+structural cache hits. Coverage suite 9 passed, 2 benchmark tests ignored;
+library direct scanout 70 passed; native direct scanout 50 passed. Debug
+compilation and git diff --check passed in the existing mixed worktree.
+
+Debug CPU microbenchmark, eight interleaved rounds of 10,000 calls per
+variant, stable topology, one covering root and off-output independent
+roots; upper median nanoseconds:
+  2 surfaces: 3001.2 -> 1230.8
+  4 surfaces: 3942.7 -> 1576.3
+  8 surfaces: 5971.5 -> 2149.5
+ 16 surfaces: 9648.3 -> 3202.6
+ 32 surfaces: 16605.3 -> 5325.0
+Results isolate coverage, not full eligibility or end-to-end latency.
+No release, topology-churn, physical or full-compositor A/B benchmark.
+P16 software increment complete for the bounded scope; external
+DMA-BUF color admission restrictions unchanged. No installation/restart.

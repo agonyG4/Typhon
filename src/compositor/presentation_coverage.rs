@@ -1,6 +1,10 @@
-use super::{DecorationRenderInstance, RenderableSurface, SurfaceTargetRect, WindowVisualGroup};
+use super::{
+    DecorationRenderInstance, RenderableSurface, SurfaceTargetRect, VisualStackGroup,
+    WindowVisualGroup, shared_visual_stack_groups,
+};
 use crate::compositor::surface::SurfaceRenderBackend;
 use crate::render_backend::buffer::{BufferSize, DrmFormat, DrmModifier, SurfaceBufferSource};
+use std::{cell::RefCell, sync::Arc};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PresentationCoverageOpacity {
@@ -110,6 +114,20 @@ pub(crate) fn analyze_presentation_coverage(
             visible_content_above: Vec::new(),
         };
     }
+    if decorations.is_empty()
+        && (2..=32).contains(&surfaces.len())
+        && render_targets.len() == surfaces.len()
+    {
+        return analyze_incremental_coverage(
+            surfaces,
+            render_targets,
+            popup_surface_ids,
+            output_size,
+            &is_application_group,
+            &is_layer_group,
+            &surface_opacity,
+        );
+    }
     analyze_grouped_presentation_coverage(
         surfaces,
         decorations,
@@ -120,6 +138,195 @@ pub(crate) fn analyze_presentation_coverage(
         is_layer_group,
         surface_opacity,
     )
+}
+
+// A structural proof contains indices and classifications, never a buffer,
+// publication generation, opacity, or final eligibility decision.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CoverageStructure {
+    covers: u32,
+    intersects: u32,
+    applications: u32,
+    layers: u32,
+    popups: u32,
+}
+
+#[derive(Clone, Copy)]
+struct CoverageProof {
+    group: usize,
+    source: usize,
+    above_source: u32,
+    above_groups: u32,
+}
+
+struct CoverageProofEntry {
+    topology: Arc<Vec<VisualStackGroup>>,
+    structure: CoverageStructure,
+    proof: Option<CoverageProof>,
+}
+
+thread_local! {
+    static STRUCTURAL_COVERAGE: RefCell<Option<CoverageProofEntry>> = const { RefCell::new(None) };
+}
+#[cfg(test)]
+thread_local! {
+    static STRUCTURAL_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn make_coverage_proof(
+    groups: &[VisualStackGroup],
+    key: CoverageStructure,
+) -> Option<CoverageProof> {
+    let (group, source) = groups
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(i, _)| key.applications & (1 << i) != 0 && key.popups & (1 << i) == 0)
+        .find_map(|(i, g)| {
+            g.surface_indices()
+                .iter()
+                .copied()
+                .rev()
+                .find(|s| key.covers & (1 << s) != 0)
+                .map(|s| (i, s))
+        })?;
+    let mut above_source = 0;
+    let mut after_source = false;
+    for &index in groups[group].surface_indices() {
+        if after_source && key.intersects & (1 << index) != 0 {
+            above_source |= 1 << index;
+        }
+        after_source |= index == source;
+    }
+    let mut above_groups = 0;
+    for (i, g) in groups.iter().enumerate().skip(group + 1) {
+        if (key.applications | key.layers | key.popups) & (1 << i) != 0
+            && g.surface_indices()
+                .iter()
+                .any(|s| key.intersects & (1 << s) != 0)
+        {
+            above_groups |= 1 << i;
+        }
+    }
+    Some(CoverageProof {
+        group,
+        source,
+        above_source,
+        above_groups,
+    })
+}
+
+fn analyze_incremental_coverage(
+    surfaces: &[RenderableSurface],
+    targets: &[SurfaceTargetRect],
+    popup_ids: &[u32],
+    size: BufferSize,
+    is_application: &impl Fn(u32) -> bool,
+    is_layer: &impl Fn(u32) -> bool,
+    opacity: &impl Fn(&RenderableSurface, SurfaceTargetRect) -> PresentationCoverageOpacity,
+) -> PresentationCoverageAnalysis {
+    let groups = shared_visual_stack_groups(surfaces, popup_ids);
+    let output = SurfaceTargetRect::new(0, 0, size.width, size.height);
+    let mut key = CoverageStructure {
+        covers: 0,
+        intersects: 0,
+        applications: 0,
+        layers: 0,
+        popups: 0,
+    };
+    for (i, target) in targets.iter().enumerate() {
+        if let Some(intersection) = target.intersection(output) {
+            key.intersects |= 1 << i;
+            if intersection == output {
+                key.covers |= 1 << i;
+            }
+        }
+    }
+    if key.covers == 0 {
+        return PresentationCoverageAnalysis::default();
+    }
+    for (i, g) in groups.iter().enumerate() {
+        let id = g.root_surface_id();
+        if is_application(id) {
+            key.applications |= 1 << i;
+        }
+        if is_layer(id) {
+            key.layers |= 1 << i;
+        }
+        if g.is_popup() {
+            key.popups |= 1 << i;
+        }
+    }
+    let proof = STRUCTURAL_COVERAGE.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if let Some(entry) = memo.as_ref() {
+            if Arc::ptr_eq(&entry.topology, &groups) && entry.structure == key {
+                #[cfg(test)]
+                STRUCTURAL_HITS.with(|hits| hits.set(hits.get() + 1));
+                return entry.proof;
+            }
+        }
+        let proof = make_coverage_proof(&groups, key);
+        *memo = Some(CoverageProofEntry {
+            topology: Arc::clone(&groups),
+            structure: key,
+            proof,
+        });
+        proof
+    });
+    let Some(proof) = proof else {
+        return PresentationCoverageAnalysis::default();
+    };
+    let group = &groups[proof.group];
+    let indices = group.surface_indices();
+    let mut ids = Vec::with_capacity(indices.len());
+    let mut details = Vec::with_capacity(indices.len());
+    let mut above = Vec::new();
+    let mut covering = None;
+    // Rebuild exact live details even when structural inputs match.
+    for &index in indices {
+        let surface = &surfaces[index];
+        let detail = coverage_surface(surface, targets[index], opacity);
+        ids.push(surface.surface_id);
+        if index == proof.source {
+            covering = Some(detail.clone());
+        }
+        if proof.above_source & (1 << index) != 0 {
+            above.push(surface.surface_id);
+        }
+        details.push(detail);
+    }
+    let mut visible = Vec::with_capacity(proof.above_groups.count_ones() as usize);
+    let mut remaining = proof.above_groups;
+    while remaining != 0 {
+        let i = remaining.trailing_zeros() as usize;
+        let bit = 1 << i;
+        remaining &= !bit;
+        let kind = if key.popups & bit != 0 {
+            PresentationCoverageContentKind::Popup
+        } else if key.layers & bit != 0 {
+            PresentationCoverageContentKind::LayerShell
+        } else {
+            PresentationCoverageContentKind::Application
+        };
+        visible.push(PresentationCoverageContent {
+            root_surface_id: groups[i].root_surface_id(),
+            kind,
+        });
+    }
+    PresentationCoverageAnalysis {
+        opacity: covering
+            .as_ref()
+            .map_or(PresentationCoverageOpacity::Unknown, |s| s.opacity),
+        covering_application_group: Some(PresentationCoverageApplicationGroup {
+            root_surface_id: group.root_surface_id(),
+            surface_ids: ids,
+            surface_details: details,
+            covering_surface: covering,
+            visible_surface_ids_above_covering: above,
+        }),
+        visible_content_above: visible,
+    }
 }
 
 fn coverage_surface(
@@ -711,6 +918,155 @@ mod tests {
             eprintln!(
                 "singleton coverage {name}: grouped {:.1} ns, fast {:.1} ns",
                 baseline[4], fast[4]
+            );
+        }
+    }
+    #[test]
+    fn incremental_coverage_matches_reference_under_mutations() {
+        let mut surfaces = (0..6)
+            .map(|i| test_surface(10 + i, 0, 0, 1, 1))
+            .collect::<Vec<_>>();
+        let size = BufferSize::new(1280, 800).unwrap();
+        let mut seed = 0x982f37acu32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let options = [
+            SurfaceTargetRect::new(0, 0, 1280, 800),
+            SurfaceTargetRect::new(-10, -10, 1300, 820),
+            SurfaceTargetRect::new(10, 10, 50, 50),
+            SurfaceTargetRect::new(2000, 0, 1, 1),
+            SurfaceTargetRect::new(0, 0, 0, 0),
+        ];
+        let hits_before = STRUCTURAL_HITS.with(|h| h.get());
+        for round in 0..4096 {
+            // Include cycles, absent parents, root/subsurface ordering, popup
+            // splits, role changes, moving targets and live opacity changes.
+            if round % 4 == 0 {
+                for i in 0..surfaces.len() {
+                    surfaces[i].placement.parent_surface_id = match next() % 4 {
+                        0 => None,
+                        1 => Some(999),
+                        _ => Some(10 + next() % 6),
+                    };
+                    surfaces[i].render_placement = None;
+                    if next() % 4 == 0 {
+                        surfaces[i].render_placement = Some(
+                            crate::compositor::SurfacePlacement::subsurface(10 + next() % 6, 0, 0),
+                        );
+                    }
+                }
+                surfaces.rotate_left((next() % 6) as usize);
+            }
+            let targets = (0..6)
+                .map(|_| options[(next() % 5) as usize])
+                .collect::<Vec<_>>();
+            let app = next();
+            let layer = next();
+            let popup = next();
+            let opaque = next();
+            let popups = (10..16)
+                .filter(|id| popup & (1 << (id - 10)) != 0)
+                .collect::<Vec<_>>();
+            let is_app = |id: u32| app & (1 << (id - 10)) != 0;
+            let is_layer = |id: u32| layer & (1 << (id - 10)) != 0;
+            for pass in 0..2 {
+                let opacity = |surface: &RenderableSurface, _| {
+                    if (opaque ^ if pass == 0 { 0 } else { u32::MAX })
+                        & (1 << (surface.surface_id - 10))
+                        != 0
+                    {
+                        PresentationCoverageOpacity::OpaqueRgb8888
+                    } else {
+                        PresentationCoverageOpacity::Unknown
+                    }
+                };
+                let expected = analyze_grouped_presentation_coverage(
+                    &surfaces,
+                    &[],
+                    &targets,
+                    &popups,
+                    size,
+                    is_app,
+                    is_layer,
+                    opacity,
+                );
+                let actual = analyze_presentation_coverage(
+                    &surfaces,
+                    &[],
+                    &targets,
+                    &popups,
+                    size,
+                    is_app,
+                    is_layer,
+                    opacity,
+                );
+                assert_eq!(actual, expected, "round {round}, pass {pass}");
+            }
+        }
+        assert!(STRUCTURAL_HITS.with(|h| h.get()) > hits_before);
+    }
+
+    #[test]
+    #[ignore = "CPU coverage microbenchmark"]
+    fn incremental_coverage_microbenchmark() {
+        use std::{hint::black_box, time::Instant};
+        let size = BufferSize::new(1280, 800).unwrap();
+        for count in [2, 4, 8, 16, 32] {
+            let surfaces = (0..count)
+                .map(|i| test_surface(10 + i, 0, 0, 1, 1))
+                .collect::<Vec<_>>();
+            let mut targets = vec![SurfaceTargetRect::new(2000, 0, 1, 1); count as usize];
+            targets[0] = SurfaceTargetRect::new(0, 0, 1280, 800);
+            let mut baseline = Vec::new();
+            let mut incremental = Vec::new();
+            for round in 0..8 {
+                for fast in [round % 2 == 0, round % 2 != 0] {
+                    let start = Instant::now();
+                    for _ in 0..10_000 {
+                        let a = black_box(&surfaces);
+                        let t = black_box(&targets);
+                        let result = if fast {
+                            analyze_presentation_coverage(
+                                a,
+                                &[],
+                                t,
+                                &[],
+                                size,
+                                |_| true,
+                                |_| false,
+                                |_, _| PresentationCoverageOpacity::OpaqueRgb8888,
+                            )
+                        } else {
+                            analyze_grouped_presentation_coverage(
+                                a,
+                                &[],
+                                t,
+                                &[],
+                                size,
+                                |_| true,
+                                |_| false,
+                                |_, _| PresentationCoverageOpacity::OpaqueRgb8888,
+                            )
+                        };
+                        black_box(result);
+                    }
+                    let ns = start.elapsed().as_nanos() as f64 / 10_000.;
+                    if fast {
+                        incremental.push(ns);
+                    } else {
+                        baseline.push(ns);
+                    }
+                }
+            }
+            baseline.sort_by(f64::total_cmp);
+            incremental.sort_by(f64::total_cmp);
+            eprintln!(
+                "incremental coverage {count} surfaces: grouped {:.1} ns, incremental {:.1} ns",
+                baseline[4], incremental[4]
             );
         }
     }
