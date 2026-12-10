@@ -400,6 +400,9 @@ impl RendererResourceState {
         client_cursor: Option<&RenderableSurface>,
         telemetry: &mut ResourceTelemetry<'_>,
     ) -> RendererResult<()> {
+        if let Some(store) = self.rgb_color.as_mut() {
+            store.retain(gl, surfaces.iter().chain(lifecycle_surfaces).chain(client_cursor));
+        }
         self.dmabuf.evict_dead(gl, egl, egl_display, telemetry);
         #[cfg(feature = "vulkan-yuv")]
         if let Some(bridge) = self.yuv_vulkan.as_mut() {
@@ -579,6 +582,24 @@ impl RendererResourceState {
                 }
             }
             self.realize_surface_resource(gl, egl, egl_display, surface, sync_state, telemetry)?;
+            if !surface.buffer.rgb_transfer().is_identity() {
+                // First integration is opaque SHM only. DMA-BUF read
+                // completion and import colorspace need their own proof.
+                if surface.cpu_pixels().is_none()
+                    || !surface.buffer.shm_format().is_some_and(oblivion_one::render_backend::buffer::DrmFormat::is_opaque_rgb8888)
+                {
+                    return Err(std::io::Error::other("RGB color resource outside opaque SHM contract").into());
+                }
+                let Some(EglSurfaceResource::Uploaded { image, .. }) = self.surfaces.resources.get(&surface.surface_id) else {
+                    return Err(std::io::Error::other("missing RGB source texture").into());
+                };
+                if self.rgb_color.is_none() {
+                    self.rgb_color = Some(Box::new(super::rgb_color::RgbColorStore::new(gl)?));
+                }
+                self.rgb_color.as_mut().unwrap().prepare(gl, surface, image.texture, sync_state.authoritative)?;
+            } else if let Some(store) = self.rgb_color.as_mut() {
+                store.remove(gl, surface.surface_id);
+            }
         }
         self.publish_current_dmabuf_owner_metrics(telemetry);
         Ok(())

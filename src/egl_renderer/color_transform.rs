@@ -1,7 +1,6 @@
-//! Opaque normalized SDR RGB transform for a prospective dedicated
-//! composition path. No implicit alpha, gamut clipping or PQ support.
-//! Not used by normal scene draws until surface color state is wired.
-#![allow(dead_code)]
+//! Opaque normalized SDR RGB transform for the internal surface prepass.
+//! No implicit alpha, gamut clipping or PQ support. Client color protocol
+//! admission is deliberately not enabled.
 use oblivion_one::native::kms::color_transform::{RgbTransform, Transfer};
 
 #[derive(Clone, Copy, Debug)]
@@ -33,7 +32,7 @@ impl GlesRgbTransform {
     }
 }
 
-// Shared GLSL function for qualification and eventual dedicated draw path.
+// Shared GLSL function for qualification and the surface texture prepass.
 // Identity returns the original encoded values, avoiding a lossy roundtrip.
 pub(super) const OPAQUE_RGB_GLSL: &str = r#"
 uniform highp int u_decode;

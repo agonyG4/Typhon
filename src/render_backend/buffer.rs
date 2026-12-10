@@ -484,15 +484,33 @@ impl ShmBufferSnapshot {
     }
 }
 
+/// Explicit normalized SDR transfer for an opaque RGB surface. The
+/// default preserves the existing encoded sRGB composition contract.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SurfaceRgbTransfer {
+    #[default]
+    Srgb,
+    Linear,
+    Gamma22,
+}
+impl SurfaceRgbTransfer {
+    pub const fn is_identity(self) -> bool {
+        matches!(self, Self::Srgb)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum CommittedSurfaceBuffer {
     ShmSnapshot {
         identity: BufferIdentity,
+        rgb_transfer: SurfaceRgbTransfer,
         snapshot: ShmBufferSnapshot,
         format: DrmFormat,
     },
     DmabufHandle {
         identity: BufferIdentity,
+        rgb_transfer: SurfaceRgbTransfer,
         handle: DmabufBufferHandle,
         yuv_conversion: Option<super::yuv::Yuv420Conversion>,
     },
@@ -511,6 +529,7 @@ impl CommittedSurfaceBuffer {
     ) -> Self {
         Self::ShmSnapshot {
             identity,
+            rgb_transfer: SurfaceRgbTransfer::Srgb,
             snapshot: ShmBufferSnapshot::new(size, pixels)
                 .expect("wl_shm snapshots must match their committed buffer size"),
             format,
@@ -524,6 +543,7 @@ impl CommittedSurfaceBuffer {
     ) -> Self {
         Self::ShmSnapshot {
             identity,
+            rgb_transfer: SurfaceRgbTransfer::Srgb,
             snapshot,
             format,
         }
@@ -546,9 +566,36 @@ impl CommittedSurfaceBuffer {
     pub const fn dmabuf_handle(identity: BufferIdentity, handle: DmabufBufferHandle) -> Self {
         Self::DmabufHandle {
             identity,
+            rgb_transfer: SurfaceRgbTransfer::Srgb,
             handle,
             yuv_conversion: None,
         }
+    }
+
+    pub const fn rgb_transfer(&self) -> SurfaceRgbTransfer {
+        match self {
+            Self::ShmSnapshot { rgb_transfer, .. } | Self::DmabufHandle { rgb_transfer, .. } => {
+                *rgb_transfer
+            }
+        }
+    }
+
+    /// Internal opaque SHM admission only; never reinterpret an alpha-capable or
+    /// non-RGB format. The caller must publish full visual damage when
+    /// changing this metadata on an already committed surface.
+    pub fn set_rgb_transfer(&mut self, transfer: SurfaceRgbTransfer) -> bool {
+        if !transfer.is_identity()
+            && !(self.source() == SurfaceBufferSource::Shm
+                && self.shm_format().is_some_and(DrmFormat::is_opaque_rgb8888))
+        {
+            return false;
+        }
+        match self {
+            Self::ShmSnapshot { rgb_transfer, .. } | Self::DmabufHandle { rgb_transfer, .. } => {
+                *rgb_transfer = transfer
+            }
+        }
+        true
     }
 
     pub const fn yuv_conversion(&self) -> Option<super::yuv::Yuv420Conversion> {

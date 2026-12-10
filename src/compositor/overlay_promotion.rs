@@ -27,6 +27,7 @@ pub enum OverlayPromotionRejection {
     RoundedCorners,
     NonDmabuf,
     FormatNotProvenOpaque,
+    ColorRequiresComposition,
     /// The buffer is not shown 1:1 at its target rectangle (scale, viewport,
     /// transform, or a size that differs from the rectangle).
     BufferNotOneToOne,
@@ -64,6 +65,7 @@ impl OverlayPromotionRejection {
             Self::RoundedCorners => "rounded_corners",
             Self::NonDmabuf => "non_dmabuf",
             Self::FormatNotProvenOpaque => "format_not_proven_opaque",
+            Self::ColorRequiresComposition => "color_requires_composition",
             Self::BufferNotOneToOne => "buffer_not_one_to_one",
             Self::VisualClipPresent => "visual_clip_present",
             Self::ResizePreviewActive => "resize_preview_active",

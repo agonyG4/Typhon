@@ -172,6 +172,9 @@ impl CompositorState {
                     return Err(Reject::ResizePreviewActive);
                 }
 
+                if !source.buffer.rgb_transfer().is_identity() {
+                    return Err(Reject::ColorRequiresComposition);
+                }
                 if !source.alpha_is_identity() { return Err(Reject::PresentationOpacity); }
                 let buffer = match (source.buffer_source(), source.dmabuf_handle()) {
                     (SurfaceBufferSource::Dmabuf, Some(buffer)) => buffer.clone(),

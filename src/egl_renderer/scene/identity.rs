@@ -392,6 +392,10 @@ fn geometry_extension_signature(surface: &RenderableSurface) -> u64 {
     }
     mix(surface.render_backend as u64);
     mix(u64::from(surface.alpha_multiplier));
+    // Preserve the exact legacy signature for ordinary sRGB surfaces.
+    if !surface.buffer.rgb_transfer().is_identity() {
+        mix(0x5247420000000000 | surface.buffer.rgb_transfer() as u64);
+    }
     if let Some(conversion) = surface.buffer.yuv_conversion() {
         mix(conversion.signature());
     }

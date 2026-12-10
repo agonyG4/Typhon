@@ -372,3 +372,116 @@ fn gles_color_transform_readback_matches_encoded_program() {
         gl.delete_program(program);
     }
 }
+
+#[test]
+fn gles_surface_rgb_metadata_realizes_and_draws_normal_composition() {
+    use super::*;
+    use crate::egl_renderer::{
+        geometry::SurfaceConsumerPlan,
+        resources::{ResourceTelemetry, surface::SurfaceResourceInputs},
+    };
+    use oblivion_one::render_backend::buffer::{
+        CommittedSurfaceBuffer, DrmFormat, SurfaceRgbTransfer,
+    };
+    let mut h = GlesEffectTestHarness::new(2, 2);
+    let mut surface = test_shm_surface(RenderableSurfaceDamage::Full);
+    assert!(!surface.buffer.set_rgb_transfer(SurfaceRgbTransfer::Linear)); // ARGB rejected
+    surface.buffer = CommittedSurfaceBuffer::shm_snapshot_with_format(
+        surface.buffer_identity().clone(),
+        surface.buffer_size(),
+        vec![0xff404040; 4],
+        DrmFormat::Xrgb8888,
+    );
+    assert_eq!(surface.buffer.rgb_transfer(), SurfaceRgbTransfer::Srgb);
+    let mut consumers = SurfaceConsumerPlan::default();
+    consumers.add_surface(surface.surface_id);
+    consumers.finish();
+    let mut stats = Default::default();
+    let realize =
+        |h: &mut GlesEffectTestHarness, s: &RenderableSurface, stats: &mut GlesSceneFrameStats| {
+            h.renderer
+                .resources
+                .reconcile_surface_resource_lifetimes(
+                    &h.gl,
+                    &h.egl,
+                    h.display,
+                    std::slice::from_ref(s),
+                    &[],
+                    None,
+                    &mut ResourceTelemetry::new(stats),
+                )
+                .unwrap();
+            h.renderer
+                .resources
+                .realize_surface_resources_for_consumers(
+                    &h.gl,
+                    &h.egl,
+                    h.display,
+                    SurfaceResourceInputs {
+                        canonical: std::slice::from_ref(s),
+                        lifecycle: &[],
+                        client_cursor: None,
+                    },
+                    &consumers,
+                    || false,
+                    &[],
+                    &mut ResourceTelemetry::new(stats),
+                )
+                .unwrap();
+            h.renderer
+                .resources
+                .texture_view()
+                .texture_for_surface(s.surface_id)
+                .unwrap()
+        };
+    let original = realize(&mut h, &surface, &mut stats);
+    assert!(surface.buffer.set_rgb_transfer(SurfaceRgbTransfer::Linear));
+    let converted = realize(&mut h, &surface, &mut stats);
+    assert_ne!(converted, original);
+    assert_eq!(converted, realize(&mut h, &surface, &mut stats));
+    let scene = &mut h.renderer.scene_state;
+    scene.vertices.clear();
+    scene.commands.clear();
+    push_draw_command(
+        &mut scene.vertices,
+        &mut scene.commands,
+        EglDrawLayer::Surface(surface.surface_id),
+        EglRect::new(0., 0., 2., 2.),
+        2,
+        2,
+        OutputFramebufferOrigin::BottomLeft,
+    );
+    scene.presentation_opacities = vec![1.];
+    scene
+        .scene_region_plan
+        .build(&scene.commands, &[OutputRect::new(0, 0, 2, 2)]);
+    unsafe {
+        h.gl.disable(glow::SCISSOR_TEST);
+        h.gl.clear_color(0., 0., 0., 0.);
+        h.gl.clear(glow::COLOR_BUFFER_BIT);
+    }
+    h.renderer
+        .effect_execution_context()
+        .draw_scene_region_plan()
+        .unwrap();
+    let pixels = read_effect_test_pixels(&h.gl, 2, 2);
+    let reference = RgbTransform::new(
+        enc(Gamut::Srgb, Transfer::Linear),
+        enc(Gamut::Srgb, Transfer::Srgb),
+    )
+    .unwrap();
+    let expected = (reference.evaluate([64. / 255.; 3]).unwrap()[0] * 255.).round() as u8;
+    eprintln!(
+        "opaque SHM linear -> sRGB normal composition: expected {expected}, actual {:?}",
+        &pixels[..4]
+    );
+    for p in pixels.chunks_exact(4) {
+        assert!(p[..3].iter().all(|v| v.abs_diff(expected) <= 1));
+        assert_eq!(p[3], 255);
+    }
+    assert!(surface.buffer.set_rgb_transfer(SurfaceRgbTransfer::Gamma22));
+    // Transfer is part of the cache identity; the destination may be reused.
+    assert_eq!(converted, realize(&mut h, &surface, &mut stats));
+    assert!(surface.buffer.set_rgb_transfer(SurfaceRgbTransfer::Srgb));
+    assert_eq!(original, realize(&mut h, &surface, &mut stats));
+}

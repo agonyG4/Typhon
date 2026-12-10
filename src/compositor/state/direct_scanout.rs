@@ -566,6 +566,9 @@ impl CompositorState {
             blockers.push(DirectScanoutSceneRejection::OwnerMissing);
         }
 
+        if !source.buffer.rgb_transfer().is_identity() {
+            blockers.push(DirectScanoutSceneRejection::ColorRequiresComposition);
+        }
         let buffer = source.dmabuf_handle();
         if source.buffer_source() != SurfaceBufferSource::Dmabuf {
             blockers.push(DirectScanoutSceneRejection::NonDmabuf);

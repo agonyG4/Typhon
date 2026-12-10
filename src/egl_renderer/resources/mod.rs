@@ -1,6 +1,7 @@
 mod dmabuf_import;
 mod dmabuf_registry;
 mod image;
+mod rgb_color;
 pub(in crate::egl_renderer) mod surface;
 #[cfg(test)]
 mod tests;
@@ -69,6 +70,7 @@ impl WallpaperImportedImage {
 #[derive(Clone, Copy)]
 pub(in crate::egl_renderer) struct ResourceTextureView<'a> {
     surfaces: &'a HashMap<u32, EglSurfaceResource>,
+    rgb_color: Option<&'a rgb_color::RgbColorStore>,
     #[cfg(feature = "vulkan-yuv")]
     yuv_vulkan: Option<&'a yuv_vulkan::YuvRenderBridge>,
     #[cfg(feature = "vulkan-yuv")]
@@ -157,6 +159,9 @@ impl ResourceTextureView<'_> {
             .yuv_vulkan
             .and_then(|bridge| bridge.surface_texture(surface_id))
         {
+            return Some(texture);
+        }
+        if let Some(texture) = self.rgb_color.and_then(|store| store.texture(surface_id)) {
             return Some(texture);
         }
         match self.surfaces.get(&surface_id)? {
@@ -257,6 +262,7 @@ pub(super) struct RendererResourceState {
     dmabuf: DmabufResourceState,
     ui: UiResourceStore,
     upload: UploadScratch,
+    rgb_color: Option<Box<rgb_color::RgbColorStore>>,
     #[cfg(feature = "vulkan-yuv")]
     yuv_vulkan: Option<Box<yuv_vulkan::YuvRenderBridge>>,
     #[cfg(feature = "vulkan-yuv")]
@@ -276,6 +282,7 @@ impl RendererResourceState {
             dmabuf: DmabufResourceState::new(image_target_texture_2d),
             ui: UiResourceStore::default(),
             upload: UploadScratch::default(),
+            rgb_color: None,
             #[cfg(feature = "vulkan-yuv")]
             yuv_vulkan: None,
             #[cfg(feature = "vulkan-yuv")]
@@ -354,6 +361,7 @@ impl RendererResourceState {
     pub(in crate::egl_renderer) fn texture_view(&self) -> ResourceTextureView<'_> {
         ResourceTextureView {
             surfaces: &self.surfaces.resources,
+            rgb_color: self.rgb_color.as_deref(),
             #[cfg(feature = "vulkan-yuv")]
             yuv_vulkan: self.yuv_vulkan.as_deref(),
             #[cfg(feature = "vulkan-yuv")]
@@ -473,6 +481,9 @@ impl RendererResourceState {
         self.ui.destroy_cursor(gl, egl, egl_display);
         self.ui.destroy_frames(gl, egl, egl_display);
         self.ui.destroy_decorations(gl, egl, egl_display);
+        if let Some(store) = self.rgb_color.take() {
+            store.destroy(gl);
+        }
         self.surfaces.destroy_all(gl, egl, egl_display);
         self.dmabuf.destroy_all(gl, egl, egl_display);
     }

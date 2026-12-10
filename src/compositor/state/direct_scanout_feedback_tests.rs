@@ -133,6 +133,7 @@ fn structural_blockers_never_retain_an_allocation_preference() {
         R::BufferSizeMismatch,
         R::NonDmabuf,
         R::FormatNotProvenOpaque,
+        R::ColorRequiresComposition,
         R::PlacementMismatch,
         R::ResizePreviewActive,
         R::WorkspaceOverview,

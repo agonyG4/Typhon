@@ -1,0 +1,316 @@
+//! Explicit nonidentity surface conversion before ordinary sampling,
+//! effects and composition. Internal opaque SHM experiment only.
+//! Default sRGB never allocates a converter or intermediate texture.
+use crate::egl_renderer::{
+    RendererResult,
+    color_transform::{GlesRgbTransform, OPAQUE_RGB_GLSL},
+};
+use crate::gpu_residency::{
+    GpuResourceClass as Class, record_gpu_resource_allocation as alloc,
+    record_gpu_resource_retirement as retire,
+};
+use glow::HasContext;
+use oblivion_one::{
+    compositor::RenderableSurface,
+    native::kms::color_transform::{Gamut, RgbEncoding, RgbTransform, Transfer},
+    render_backend::buffer::{BufferId, SurfaceRgbTransfer},
+};
+use std::{collections::HashMap, io};
+
+const MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SURFACES: usize = 8;
+const DISABLED: [u32; 7] = [
+    glow::BLEND,
+    glow::SCISSOR_TEST,
+    glow::DEPTH_TEST,
+    glow::STENCIL_TEST,
+    glow::CULL_FACE,
+    glow::RASTERIZER_DISCARD,
+    glow::DITHER,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key {
+    id: BufferId,
+    generation: u64,
+    commit: u64,
+    transfer: SurfaceRgbTransfer,
+    source: glow::Texture,
+    size: (u32, u32),
+}
+struct Entry {
+    key: Key,
+    texture: glow::Texture,
+    bytes: u64,
+}
+pub(super) struct RgbColorStore {
+    program: glow::Program,
+    vao: glow::VertexArray,
+    fbo: glow::Framebuffer,
+    entries: HashMap<u32, Entry>,
+    bytes: u64,
+}
+impl RgbColorStore {
+    pub(super) fn new(gl: &glow::Context) -> RendererResult<Self> {
+        let vertex = "#version 300 es\nvoid main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
+        let fragment = format!(
+            "#version 300 es\nprecision highp float;precision highp int;uniform highp sampler2D u_source;out vec4 result;\n{OPAQUE_RGB_GLSL}\nvoid main(){{vec3 src=texelFetch(u_source,ivec2(gl_FragCoord.xy),0).rgb;result=vec4(typhon_opaque_rgb_transform(src),1.0);}}"
+        );
+        let program =
+            crate::egl_renderer::program::create_program_from_sources(gl, vertex, &fragment)?;
+        unsafe {
+            let vao = match gl.create_vertex_array() {
+                Ok(v) => v,
+                Err(e) => {
+                    gl.delete_program(program);
+                    retire(Class::ShaderProgram, None);
+                    return Err(io::Error::other(e).into());
+                }
+            };
+            let fbo = match gl.create_framebuffer() {
+                Ok(v) => v,
+                Err(e) => {
+                    gl.delete_vertex_array(vao);
+                    gl.delete_program(program);
+                    retire(Class::ShaderProgram, None);
+                    return Err(io::Error::other(e).into());
+                }
+            };
+            alloc(Class::VertexArrayObject, None);
+            alloc(Class::FramebufferObject, None);
+            Ok(Self {
+                program,
+                vao,
+                fbo,
+                entries: HashMap::new(),
+                bytes: 0,
+            })
+        }
+    }
+    pub(super) fn texture(&self, id: u32) -> Option<glow::Texture> {
+        self.entries.get(&id).map(|e| e.texture)
+    }
+    pub(super) fn remove(&mut self, gl: &glow::Context, id: u32) {
+        if let Some(e) = self.entries.remove(&id) {
+            unsafe {
+                gl.delete_texture(e.texture);
+            }
+            self.bytes -= e.bytes;
+            retire(Class::EffectTextureBacking, Some(e.bytes));
+            retire(Class::GlTextureObject, None);
+        }
+    }
+    pub(super) fn retain<'a>(
+        &mut self,
+        gl: &glow::Context,
+        surfaces: impl Iterator<Item = &'a RenderableSurface> + Clone,
+    ) {
+        let stale: smallvec::SmallVec<[u32; 8]> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|id| {
+                !surfaces
+                    .clone()
+                    .any(|s| s.surface_id == *id && !s.buffer.rgb_transfer().is_identity())
+            })
+            .collect();
+        for id in stale {
+            self.remove(gl, id);
+        }
+    }
+    pub(super) fn destroy(mut self, gl: &glow::Context) {
+        while let Some(id) = self.entries.keys().next().copied() {
+            self.remove(gl, id);
+        }
+        unsafe {
+            gl.delete_framebuffer(self.fbo);
+            gl.delete_vertex_array(self.vao);
+            gl.delete_program(self.program);
+        }
+        retire(Class::FramebufferObject, None);
+        retire(Class::ShaderProgram, None);
+        retire(Class::VertexArrayObject, None);
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        gl: &glow::Context,
+        surface: &RenderableSurface,
+        source: glow::Texture,
+        authoritative: bool,
+    ) -> RendererResult<()> {
+        let transfer = surface.buffer.rgb_transfer();
+        if transfer.is_identity() {
+            self.remove(gl, surface.surface_id);
+            return Ok(());
+        }
+        let size = surface.buffer_size();
+        let key = Key {
+            id: surface.buffer_id(),
+            generation: surface.generation,
+            commit: surface.commit_sequence.0,
+            transfer,
+            source,
+            size: (size.width, size.height),
+        };
+        if authoritative
+            && self
+                .entries
+                .get(&surface.surface_id)
+                .is_some_and(|e| e.key == key)
+        {
+            return Ok(());
+        }
+        let bytes = u64::from(size.width)
+            .checked_mul(u64::from(size.height))
+            .and_then(|v| v.checked_mul(4))
+            .filter(|v| *v > 0 && *v <= MAX_BYTES)
+            .ok_or_else(|| io::Error::other("RGB conversion extent exceeds budget"))?;
+        let reusable = self
+            .entries
+            .get(&surface.surface_id)
+            .filter(|e| e.key.size == key.size)
+            .map(|e| e.texture);
+        if reusable.is_none() {
+            self.remove(gl, surface.surface_id);
+            if self.entries.len() >= MAX_SURFACES || self.bytes + bytes > MAX_BYTES {
+                return Err(io::Error::other("RGB conversion cache capacity exceeded").into());
+            }
+        }
+        let encode = |transfer| RgbEncoding {
+            gamut: Gamut::Srgb,
+            transfer,
+            peak_nits: 100.,
+        };
+        let reference = RgbTransform::new(
+            encode(match transfer {
+                SurfaceRgbTransfer::Linear => Transfer::Linear,
+                SurfaceRgbTransfer::Gamma22 => Transfer::Gamma22,
+                SurfaceRgbTransfer::Srgb => Transfer::Srgb,
+            }),
+            encode(Transfer::Srgb),
+        )
+        .map_err(|_| io::Error::other("RGB transform unavailable"))?;
+        let state = GlesRgbTransform::new(&reference)
+            .ok_or_else(|| io::Error::other("RGB shader transform unavailable"))?;
+        let width = i32::try_from(size.width)?;
+        let height = i32::try_from(size.height)?;
+        unsafe {
+            let old_fbo = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+            let old_program = gl.get_parameter_program(glow::CURRENT_PROGRAM);
+            let old_vao = gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING);
+            let old_active = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
+            let mut viewport = [0; 4];
+            gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+            let mask = gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK);
+            let enabled = DISABLED.map(|cap| gl.is_enabled(cap));
+            gl.active_texture(glow::TEXTURE0);
+            let old_tex = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+            let texture = match reusable {
+                Some(t) => t,
+                None => match gl.create_texture() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        gl.active_texture(old_active);
+                        return Err(io::Error::other(e).into());
+                    }
+                },
+            };
+            let result = (|| -> RendererResult<()> {
+                if reusable.is_none() {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGB10_A2, width, height);
+                    for (p, v) in [
+                        (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
+                        (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
+                        (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                        (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                    ] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
+                    }
+                }
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
+                gl.framebuffer_texture_2d(
+                    glow::DRAW_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(texture),
+                    0,
+                );
+                if gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE
+                {
+                    return Err(io::Error::other("RGB conversion framebuffer incomplete").into());
+                }
+                for cap in DISABLED {
+                    gl.disable(cap);
+                }
+                gl.color_mask(true, true, true, true);
+                gl.viewport(0, 0, width, height);
+                gl.use_program(Some(self.program));
+                gl.bind_vertex_array(Some(self.vao));
+                gl.bind_texture(glow::TEXTURE_2D, Some(source));
+                let loc = |n: &str| gl.get_uniform_location(self.program, n);
+                gl.uniform_1_i32(loc("u_source").as_ref(), 0);
+                gl.uniform_1_i32(loc("u_decode").as_ref(), state.decode);
+                gl.uniform_1_i32(loc("u_encode").as_ref(), state.encode);
+                gl.uniform_1_i32(loc("u_identity").as_ref(), i32::from(state.identity));
+                for (i, row) in state.rows.iter().enumerate() {
+                    gl.uniform_3_f32_slice(loc(["u_row0", "u_row1", "u_row2"][i]).as_ref(), row);
+                }
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                let error = gl.get_error();
+                if error != glow::NO_ERROR {
+                    return Err(
+                        io::Error::other(format!("RGB conversion GL error {error:#x}")).into(),
+                    );
+                }
+                Ok(())
+            })();
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
+            gl.framebuffer_texture_2d(
+                glow::DRAW_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                None,
+                0,
+            );
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, old_fbo);
+            gl.use_program(old_program);
+            gl.bind_vertex_array(old_vao);
+            gl.bind_texture(glow::TEXTURE_2D, old_tex);
+            gl.active_texture(old_active);
+            gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+            gl.color_mask(mask[0], mask[1], mask[2], mask[3]);
+            for (cap, on) in DISABLED.into_iter().zip(enabled) {
+                if on {
+                    gl.enable(cap);
+                } else {
+                    gl.disable(cap);
+                }
+            }
+            if let Err(error) = result {
+                if reusable.is_none() {
+                    gl.delete_texture(texture);
+                } else {
+                    self.remove(gl, surface.surface_id);
+                }
+                return Err(error);
+            }
+            if reusable.is_none() {
+                self.bytes += bytes;
+                alloc(Class::EffectTextureBacking, Some(bytes));
+                alloc(Class::GlTextureObject, None);
+            }
+            self.entries.insert(
+                surface.surface_id,
+                Entry {
+                    key,
+                    texture,
+                    bytes,
+                },
+            );
+        }
+        Ok(())
+    }
+}

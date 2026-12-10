@@ -1386,3 +1386,38 @@ activation is NOT complete: actual per-surface color semantics
 and the final renderer/planner integration remain absent, and the
 nonidentity worker admission gate stays closed. The renderer color
 management Wayland global remains disabled by default.
+
+### P15.6 — internal surface RGB composition integration
+
+Add an explicit committed-buffer SDR transfer tag (default sRGB).
+Nonidentity admission is deliberately limited to opaque packed
+8-bit SHM (linear or Gamma 2.2 with sRGB primaries and normalized
+white). The normal GLES resource realization path lazily converts
+tagged textures with the validated highp shader into RGB10_A2
+storage before ordinary texture consumers, including effects.
+A bounded eight-surface / 64 MiB store reuses the target allocation
+and keys converted content by surface, buffer, generation, commit,
+transfer, source texture and extent; untrusted SHM sync metadata
+forces refresh. Reconcile retired/identity surfaces and destroy
+GL objects on renderer teardown. Ordinary sRGB surfaces allocate
+no conversion target and do not execute the conversion pass.
+
+Include nonidentity transfer in the scene identity, preserving
+the default identity signature. A structural
+color_requires_composition rejection prevents direct or overlay
+promotion and scanout allocation-hint retention without a qualified
+hardware equivalent. The setter is internal; callers must publish
+full visual damage for a changed tag. Do not enable the Wayland
+color-management global or claim client-side color description
+publication. DMA-BUF conversion, alpha/premultiplication, YUV,
+software composition, cursor/other special consumers and HDR
+still require contracts before advertising the protocol.
+
+The initial real NVIDIA GLES normal composition regression passed:
+opaque linear SHM pixel 64 mapped to expected sRGB 137 exactly,
+converted texture retained/reused, transfer changes and return to
+the raw sRGB resource exercised. The final executable/test
+cargo check passed after adding structural feedback rejection and
+the non-authoritative SHM refresh rule. No physical KMS activation,
+installation or restart. Final repeated GLES and feedback tests
+are separate from this initial successful regression.
