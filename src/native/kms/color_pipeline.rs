@@ -316,6 +316,24 @@ impl PlaneColorPipelines {
         result
     }
 
+    /// Terminal diagnostic on a newly opened, unpublished startup
+    /// descriptor. The caller MUST dispose of the whole file description
+    /// after this call, even on failure; never use it for legacy KMS.
+    /// No real display commit and no acquisition of DRM master here.
+    pub fn qualify_on_disposable_startup_fd(
+        fd: std::os::fd::OwnedFd,
+        connector: super::ConnectorId,
+        crtc: super::CrtcId,
+        format: u32,
+        output: crate::core::OutputId,
+    ) -> Result<(), AtomicKmsError> {
+        Self::enable_probe_caps(fd.as_fd())?;
+        let lifecycle = super::color_lifecycle::ModernColorLifecycle::discover(
+            fd, connector, crtc, format, output,
+        )?;
+        lifecycle.qualify_inherited_identity()
+    }
+
     /// A fresh file description is required: dup() would share the live
     /// client's capabilities. The FD is opened here and never exported.
     /// Only capability/property ioctls; no master, modeset or atomic commit.

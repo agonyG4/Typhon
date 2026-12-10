@@ -1351,3 +1351,38 @@ closed. Do not claim production activation from shader readback.
 Final repeated GLES and hardware qualification regression builds
 were still in progress at the time of this commit. No installation,
 session restart or physical real commit.
+
+### P15.6 — startup master diagnostic and final target precision
+
+Add the explicitly selected terminal diagnostic
+TYPHON_KMS_COLOR_PIPELINE=qualify-master. It acquires the startup
+libseat device, selects a connector/CRTC, enables the modern API
+only on that disposable file description, and attempts an inherited
+identity TEST_ONLY. The seat/device remains owned until all diagnostic
+FD aliases are dropped. No master acquisition ioctl, direct-device
+fallback, real commit, compositor worker startup, or legacy reuse of
+the descriptor. Exit instead of entering normal runtime. The
+uncommitted greeter/prepared-seat path also checks seat activation
+and refuses this diagnostic in greeter mode; those unrelated changes
+are preserved in the worktree, not included in the commit.
+Do not use this mode to start a normal desktop session. It has
+compiled but has not been executed against an acquired startup master.
+
+Extend the GLES probe to render into actual RGBA8 and RGB10_A2
+normalized attachments, with blending and dithering disabled, then
+read their stored samples. On NVIDIA RTX 3060 Ti, identity is exact,
+and the three nonidentity transformations differ by at most one
+quantized code per channel across the tested samples. Float readback
+remains exact after reference rounding, but normalized attachment
+storage is not bit-identical for all nonidentity samples. Do not
+mistake a one-code bound in these samples for a general equivalence
+proof or physical KMS scanout precision measurement.
+
+Previous final regression: 48 color tests and 180 DRM/KMS tests
+passed; both isolated physical TEST_ONLY paths were denied by the
+active DRM master (EACCES). The extended GLES regression passed.
+No new hardware modeset or session interruption. Production
+activation is NOT complete: actual per-surface color semantics
+and the final renderer/planner integration remain absent, and the
+nonidentity worker admission gate stays closed. The renderer color
+management Wayland global remains disabled by default.

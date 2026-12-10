@@ -51,11 +51,51 @@ pub(crate) use pageflip::{
     ExplicitWorkerReplanRequest, preflight_explicit_worker_replan, restore_explicit_worker_replan,
 };
 pub(super) use pageflip::{abandon_overtaken_ready, observe_pending_render_fence, retire_split_primary_for_retry};
+/// An explicitly selected terminal diagnostic, never a backend fallback.
+/// Consume the startup seat and its DRM device; all descriptor aliases
+/// are dropped before returning, and no worker or scanout pool is started.
+fn qualify_modern_startup_master(
+    server:&OwnCompositorServer,prepared_seat:Option<NativeSeatSession>,
+)->NativeResult<()>{
+    use oblivion_one::native::kms::color_pipeline::PlaneColorPipelines;
+    let seat=match prepared_seat{
+        Some(seat)=>{seat.dispatch()?;Some(seat)},
+        None=>open_native_seat_session(&NativeSessionProbe::detect()),
+    }.ok_or_else(||io::Error::other("modern master qualification requires an active seat"))?;
+    if !seat.active.get() || seat.disable_pending.get(){
+        return Err(io::Error::other("modern master qualification requires stable seat activation").into());
+    }
+    let bootstrap=NativeOutputBootstrap::discover();
+    let path=bootstrap.kms_device.as_deref().ok_or_else(||io::Error::other("no KMS device for qualification"))?;
+    // Never fall back to opening or taking an unrelated DRM master.
+    let kms=NativeDrmDevice::open_kind(NativeDrmBackendKind::Libseat,path,Some(&seat))?;
+    let target=select_kms_target_with_capabilities(kms.file(),NativeModePreference::from_env_override().unwrap_or(NativeModePreference::Auto))?.target;
+    let output=server.native_output_id().ok_or_else(||io::Error::other("missing diagnostic output"))?;
+    let connector=ConnectorId::new(target.connector_id).ok_or_else(||io::Error::other("invalid connector"))?;
+    let crtc=CrtcId::new(target.crtc_id).ok_or_else(||io::Error::other("invalid CRTC"))?;
+    seat.dispatch()?;
+    if !seat.active.get()||seat.disable_pending.get(){
+        return Err(io::Error::other("seat lost activation before qualification").into());
+    }
+    // Dup is intentional ONLY on this disposable startup description:
+    // the seat lease outlives the diagnostic, and is closed below.
+    let fd:std::os::fd::OwnedFd=kms.file().try_clone()?.into();
+    let result=PlaneColorPipelines::qualify_on_disposable_startup_fd(fd,connector,crtc,u32::from_le_bytes(*b"XR24"),output);
+    drop(kms);
+    drop(seat);
+    result?;
+    println!("native modern color: startup master identity TEST_ONLY accepted; diagnostic complete, no real display commit");
+    Ok(())
+}
+
 pub fn run(
     server: OwnCompositorServer,
     app: Vec<String>,
     app_gpu_preference: CompositorAppGpuPreference,
 ) -> NativeResult<()> {
+    if std::env::var_os("TYPHON_KMS_COLOR_PIPELINE").as_deref()==Some(std::ffi::OsStr::new("qualify-master")){
+        return qualify_modern_startup_master(&server,None);
+    }
     let mut runtime = NativeRuntime::bootstrap(NativeRuntimeConfig {
         server,
         app,
