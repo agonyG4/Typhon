@@ -1654,10 +1654,15 @@ wait covering prior readers. No explicit CPU fence wait or glFinish
 between these submissions. Scoped ownership, command-channel shutdown
 and a bounded acknowledgement wait keep diagnostic resources isolated.
 
-RTX 3060 Ti native GBM test passed all 96 previously accepted
-format/modifier/extent cases (24 pairs across all three extents);
-0 producer fences observed pending before EGL wait. Existing
-linear import and small 14/15 variant failures remain excluded.
+RTX 3060 Ti native GBM test passed 95/96 previously accepted
+format/modifier/extent cases on the first run, and 96/96 on repeat
+(24 pairs across all three extents on both runs). One ARGB8888
+0x0300000000606015 at 257x129 failed on the first run with 33023/33153
+pixels mismatching, then passed on repeat. Treat it as unstable, not
+qualified for production. No producer fences were observed pending
+before EGL wait on either run. Existing LINEAR import and small
+14/15 variant failures remain excluded. The aggregate test only
+requires some passing pairs and is not an assertion of all 96 cases.
 Three GLES color regressions and invalid-fence rejection passed.
 The test exercises actual concurrent threads, but does not guarantee
 an externally held unsignaled fence or prove arbitrary producer
