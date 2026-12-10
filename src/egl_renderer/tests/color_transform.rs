@@ -648,7 +648,7 @@ pub(crate) fn qualify_native_rgb_source(
         handle.format() == oblivion_one::render_backend::buffer::DrmFormat::Argb8888;
     // Integer premultiplied codes: alpha ramp spans every code on large
     // extents. Include transparent, low-alpha and fully opaque samples.
-    let input = |x: u32, y: u32, iteration: usize| -> [u8; 4] {
+    let input = move |x: u32, y: u32, iteration: usize| -> [u8; 4] {
         let quadrant = usize::from(x >= w / 2) + 2 * usize::from(y >= h / 2);
         let index = (quadrant + iteration) % 4;
         let rgb = [[64u8, 128, 192], [192, 32, 96], [17, 231, 53], [251, 89, 7]][index];
@@ -699,9 +699,8 @@ pub(crate) fn qualify_native_rgb_source(
         }
         Ok(unsafe { OwnedFd::from_raw_fd(data.fd) })
     };
-    // Non-shared producer on the same EGLDisplay. Keep it alive until
-    // the consumer has completed the readback. Context switching is
-    // explicit; no glFinish or CPU fence wait between write and read.
+    // Keep the consumer current on this thread. The producer uses a
+    // distinct, non-shared EGL context on a scoped worker thread.
     let consumer_context = egl
         .get_current_context()
         .ok_or_else(|| std::io::Error::other("missing consumer context"))?;
@@ -712,71 +711,11 @@ pub(crate) fn qualify_native_rgb_source(
         &[khronos_egl::CONFIG_ID, config_id, khronos_egl::NONE],
         &mut configs,
     )?;
-    let producer_context = egl.create_context(
-        display,
-        *configs
-            .first()
-            .ok_or_else(|| std::io::Error::other("missing producer config"))?,
-        None,
-        &[khronos_egl::CONTEXT_CLIENT_VERSION, 3, khronos_egl::NONE],
-    )?;
-    struct ProducerContext<'a> {
-        egl: &'a crate::egl_renderer::EglInstance,
-        display: khronos_egl::Display,
-        producer: khronos_egl::Context,
-        consumer: khronos_egl::Context,
-    }
-    impl Drop for ProducerContext<'_> {
-        fn drop(&mut self) {
-            self.egl
-                .make_current(self.display, None, None, Some(self.consumer))
-                .expect("restore consumer context");
-            self.egl
-                .destroy_context(self.display, self.producer)
-                .expect("destroy independent producer");
-        }
-    }
-    let _producer_owner = ProducerContext {
-        egl,
-        display,
-        producer: producer_context,
-        consumer: consumer_context,
-    };
-    assert_ne!(producer_context, consumer_context);
-    egl.make_current(display, None, None, Some(producer_context))?;
-    let producer_gl = unsafe {
-        glow::Context::from_loader_function(|name| {
-            egl.get_proc_address(name)
-                .map(|p| p as *const std::ffi::c_void)
-                .unwrap_or(std::ptr::null())
-        })
-    };
-    let producer_target = crate::egl_renderer::screencopy_blit::DmabufRenderTarget::import(
-        egl,
-        display,
-        &producer_gl,
-        crate::egl_renderer::load_egl_image_target_texture_2d(egl)
-            .ok_or_else(|| std::io::Error::other("producer image import unavailable"))?,
-        handle,
-    )?;
-    let producer_pattern = unsafe {
-        producer_gl
-            .create_texture()
-            .map_err(std::io::Error::other)?
-    };
-    let producer_vao = unsafe {
-        producer_gl
-            .create_vertex_array()
-            .map_err(std::io::Error::other)?
-    };
-    let producer_program = crate::egl_renderer::program::create_program_from_sources(
-        &producer_gl,
-        "#version 300 es\nvoid main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}",
-        "#version 300 es\nprecision highp float;uniform highp sampler2D u_source;out vec4 result;void main(){result=texelFetch(u_source,ivec2(gl_FragCoord.xy),0);}",
-    )?;
-    // A separate GL object namespace imports the same DMA-BUF; the
-    // contexts do not share textures, programs or framebuffer objects.
-    egl.make_current(display, None, None, Some(consumer_context))?;
+    let config_bits = configs
+        .first()
+        .ok_or_else(|| std::io::Error::other("missing producer config"))?
+        .as_ptr() as usize;
+    let display_bits = display.as_ptr() as usize;
     let reference = RgbTransform::new(
         enc(Gamut::Srgb, Transfer::Linear),
         enc(Gamut::Srgb, Transfer::Srgb),
@@ -811,29 +750,66 @@ pub(crate) fn qualify_native_rgb_source(
     let vao = unsafe { gl.create_vertex_array().map_err(std::io::Error::other)? };
     let output = unsafe { gl.create_texture().map_err(std::io::Error::other)? };
     let fbo = unsafe { gl.create_framebuffer().map_err(std::io::Error::other)? };
-    let result = (|| -> RendererResult<()> {
-        unsafe {
-            gl.bind_texture(glow::TEXTURE_2D, Some(output));
-            gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, wi, hi);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(output),
-                0,
-            );
-            if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
-                return Err(std::io::Error::other("qualification output incomplete").into());
-            }
-            gl.disable(glow::BLEND);
-            gl.disable(glow::SCISSOR_TEST);
-            gl.disable(glow::DITHER);
-            gl.color_mask(true, true, true, true);
-            for iteration in 0..2 {
-                egl.make_current(display, None, None, Some(producer_context))?;
+    let result = std::thread::scope(|scope| -> RendererResult<()> {
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel::<usize>();
+        let (submitted_tx, submitted_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        // EGL display/config handles are valid throughout the scope;
+        // each context and its GL objects are used on their own thread.
+        let producer=scope.spawn(move || -> Result<(),String>{
+            let run=||->RendererResult<()>{
+                let egl=unsafe{crate::egl_renderer::EglInstance::load_required()}
+                    .map_err(|e|std::io::Error::other(e.to_string()))?;
+                let display=unsafe{khronos_egl::Display::from_ptr(display_bits as _)};
+                let config=unsafe{khronos_egl::Config::from_ptr(config_bits as _)};
+                egl.bind_api(khronos_egl::OPENGL_ES_API)?;
+                let producer_context=egl.create_context(display,config,None,&[khronos_egl::CONTEXT_CLIENT_VERSION,3,khronos_egl::NONE])?;
+                struct ContextOwner<'a>{egl:&'a crate::egl_renderer::EglInstance,display:khronos_egl::Display,context:khronos_egl::Context}
+                impl Drop for ContextOwner<'_>{
+                    fn drop(&mut self){
+                        let _=self.egl.make_current(self.display,None,None,None);
+                        let _=self.egl.destroy_context(self.display,self.context);
+                    }
+                }
+                let _owner=ContextOwner{egl:&egl,display,context:producer_context};
+                egl.make_current(display,None,None,Some(producer_context))?;
+                let functions=crate::egl_renderer::native_fence::NativeFenceFunctions::load(&egl,display)?;
+    let producer_gl = unsafe {
+        glow::Context::from_loader_function(|name| {
+            egl.get_proc_address(name)
+                .map(|p| p as *const std::ffi::c_void)
+                .unwrap_or(std::ptr::null())
+        })
+    };
+    let producer_target = crate::egl_renderer::screencopy_blit::DmabufRenderTarget::import(
+        &egl,
+        display,
+        &producer_gl,
+        crate::egl_renderer::load_egl_image_target_texture_2d(&egl)
+            .ok_or_else(|| std::io::Error::other("producer image import unavailable"))?,
+        handle,
+    )?;
+    let producer_pattern = unsafe {
+        producer_gl
+            .create_texture()
+            .map_err(std::io::Error::other)?
+    };
+    let producer_vao = unsafe {
+        producer_gl
+            .create_vertex_array()
+            .map_err(std::io::Error::other)?
+    };
+    let producer_program = crate::egl_renderer::program::create_program_from_sources(
+        &producer_gl,
+        "#version 300 es\nvoid main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}",
+        "#version 300 es\nprecision highp float;uniform highp sampler2D u_source;out vec4 result;void main(){result=texelFetch(u_source,ivec2(gl_FragCoord.xy),0);}",
+    )?;
+
+                let worker_result=(||->RendererResult<()>{
+                    while let Ok(iteration)=commands_rx.recv(){
+                        let result=(||->RendererResult<()>{
+                            unsafe{
                 // A new write must also wait for any previous readers.
-                wait_native_acquire(egl, display, export(3)?)?;
+                wait_native_acquire(&egl, display, export(3)?)?;
                 producer_gl
                     .bind_framebuffer(glow::FRAMEBUFFER, Some(producer_target.framebuffer()));
                 producer_gl.viewport(0, 0, wi, hi);
@@ -880,214 +856,284 @@ pub(crate) fn qualify_native_rgb_source(
                     return Err(std::io::Error::other("producer pattern draw failed").into());
                 }
                 let producer =
-                    NativeRenderFence::export_submission_fd(egl, display, &producer_gl, functions)?;
+                    NativeRenderFence::export_submission_fd(&egl, display, &producer_gl, functions)?;
                 import(&producer, 2)?; // DMA_BUF_SYNC_WRITE
-                egl.make_current(display, None, None, Some(consumer_context))?;
-                let acquire = export(1)?;
-                let mut poll = libc::pollfd {
-                    fd: acquire.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let status = libc::poll(&mut poll, 1, 0);
-                if status < 0
-                    || poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
-                {
-                    return Err(std::io::Error::other("producer fence poll failed").into());
+
+                            }
+                            Ok(())
+                        })();
+                        let failed=result.is_err();
+                        if submitted_tx.send(result.map_err(|e|e.to_string())).is_err()||failed{break;}
+                    }
+                    Ok(())
+                })();
+    unsafe {
+        producer_gl.use_program(None);
+        producer_gl.bind_vertex_array(None);
+        producer_gl.delete_program(producer_program);
+        producer_gl.delete_vertex_array(producer_vao);
+        producer_gl.delete_texture(producer_pattern);
+    }
+    producer_target.destroy(&producer_gl, &egl, display);
+
+                worker_result
+            };
+            let result=run().map_err(|e|e.to_string());
+            result
+        });
+        // Queue the first producer before beginning consumer work.
+        commands_tx.send(0).map_err(std::io::Error::other)?;
+        let result = (|| -> RendererResult<()> {
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(output));
+                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, wi, hi);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(output),
+                    0,
+                );
+                if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                    return Err(std::io::Error::other("qualification output incomplete").into());
                 }
-                if status == 0 {
+                gl.disable(glow::BLEND);
+                gl.disable(glow::SCISSOR_TEST);
+                gl.disable(glow::DITHER);
+                gl.color_mask(true, true, true, true);
+                for iteration in 0..2 {
+                    submitted_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .map_err(|e| {
+                            std::io::Error::other(format!("producer acknowledgement: {e}"))
+                        })?
+                        .map_err(std::io::Error::other)?;
+                    let acquire = export(1)?;
+                    let mut poll = libc::pollfd {
+                        fd: acquire.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let status = libc::poll(&mut poll, 1, 0);
+                    if status < 0
+                        || poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                    {
+                        return Err(std::io::Error::other("producer fence poll failed").into());
+                    }
+                    if status == 0 {
+                        eprintln!(
+                            "RGB producer reservation fence observed pending before EGL GPU wait"
+                        );
+                    }
+                    wait_native_acquire(egl, display, acquire)?;
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                    // Viewport is per-context, not shared with the producer.
+                    gl.viewport(0, 0, wi, hi);
+                    gl.use_program(Some(program));
+                    gl.bind_vertex_array(Some(vao));
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(target.texture()));
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MIN_FILTER,
+                        glow::NEAREST as i32,
+                    );
+                    gl.tex_parameter_i32(
+                        glow::TEXTURE_2D,
+                        glow::TEXTURE_MAG_FILTER,
+                        glow::NEAREST as i32,
+                    );
+                    let loc = |n: &str| gl.get_uniform_location(program, n);
+                    gl.uniform_1_i32(loc("u_source").as_ref(), 0);
+                    gl.uniform_1_i32(loc("u_preserve_alpha").as_ref(), i32::from(preserve_alpha));
+                    gl.uniform_1_i32(loc("u_decode").as_ref(), state.decode);
+                    gl.uniform_1_i32(loc("u_encode").as_ref(), state.encode);
+                    gl.uniform_1_i32(loc("u_identity").as_ref(), i32::from(state.identity));
+                    for (i, row) in state.rows.iter().enumerate() {
+                        gl.uniform_3_f32_slice(
+                            loc(["u_row0", "u_row1", "u_row2"][i]).as_ref(),
+                            row,
+                        );
+                    }
+                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                    let consumer =
+                        NativeRenderFence::export_submission_fd(egl, display, gl, functions)?;
+                    import(&consumer, 1)?;
+                    if iteration == 0 {
+                        commands_tx.send(1).map_err(std::io::Error::other)?;
+                    }
+                    let pixels = read_effect_test_pixels(gl, w, h);
+                    let mut count = 0;
+                    let mut first = None;
+                    let mut max_delta = 0u8;
+                    for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+                        let (x, y) = ((index as u32) % w, (index as u32) / w);
+                        let want = expected_pixel(x, y, iteration);
+                        let delta = (0..3).map(|c| pixel[c].abs_diff(want[c])).max().unwrap();
+                        max_delta = max_delta.max(delta);
+                        if delta > 1 || pixel[3] != want[3] {
+                            count += 1;
+                            first.get_or_insert((
+                                x,
+                                y,
+                                want,
+                                [pixel[0], pixel[1], pixel[2], pixel[3]],
+                            ));
+                        }
+                    }
+                    let error = gl.get_error();
+                    if error != glow::NO_ERROR || count != 0 {
+                        return Err(std::io::Error::other(format!("RGB mismatch {count}/{} pixels; max code delta {max_delta}; first {first:?}; GL {error:#x}",w*h)).into());
+                    }
                     eprintln!(
-                        "RGB producer reservation fence observed pending before EGL GPU wait"
+                        "{} pixels matched four-quadrant pattern {iteration}; max code delta {max_delta}",
+                        w * h
                     );
                 }
-                wait_native_acquire(egl, display, acquire)?;
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-                // Viewport is per-context, not shared with the producer.
-                gl.viewport(0, 0, wi, hi);
-                gl.use_program(Some(program));
-                gl.bind_vertex_array(Some(vao));
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(target.texture()));
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MIN_FILTER,
-                    glow::NEAREST as i32,
-                );
-                gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MAG_FILTER,
-                    glow::NEAREST as i32,
-                );
-                let loc = |n: &str| gl.get_uniform_location(program, n);
-                gl.uniform_1_i32(loc("u_source").as_ref(), 0);
-                gl.uniform_1_i32(loc("u_preserve_alpha").as_ref(), i32::from(preserve_alpha));
-                gl.uniform_1_i32(loc("u_decode").as_ref(), state.decode);
-                gl.uniform_1_i32(loc("u_encode").as_ref(), state.encode);
-                gl.uniform_1_i32(loc("u_identity").as_ref(), i32::from(state.identity));
-                for (i, row) in state.rows.iter().enumerate() {
-                    gl.uniform_3_f32_slice(loc(["u_row0", "u_row1", "u_row2"][i]).as_ref(), row);
-                }
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                let consumer =
-                    NativeRenderFence::export_submission_fd(egl, display, gl, functions)?;
-                import(&consumer, 1)?;
-                let pixels = read_effect_test_pixels(gl, w, h);
-                let mut count = 0;
-                let mut first = None;
-                let mut max_delta = 0u8;
-                for (index, pixel) in pixels.chunks_exact(4).enumerate() {
-                    let (x, y) = ((index as u32) % w, (index as u32) / w);
-                    let want = expected_pixel(x, y, iteration);
-                    let delta = (0..3).map(|c| pixel[c].abs_diff(want[c])).max().unwrap();
-                    max_delta = max_delta.max(delta);
-                    if delta > 1 || pixel[3] != want[3] {
-                        count += 1;
-                        first.get_or_insert((x, y, want, [pixel[0], pixel[1], pixel[2], pixel[3]]));
-                    }
-                }
-                let error = gl.get_error();
-                if error != glow::NO_ERROR || count != 0 {
-                    return Err(std::io::Error::other(format!("RGB mismatch {count}/{} pixels; max code delta {max_delta}; first {first:?}; GL {error:#x}",w*h)).into());
-                }
-                eprintln!(
-                    "{} pixels matched four-quadrant pattern {iteration}; max code delta {max_delta}",
-                    w * h
-                );
             }
-        }
-        // Admit the exact allocation that passed readback, in this
-        // renderer domain only. Then exercise the real resource path.
-        if handle.rgb_transfer_candidate() {
-            use crate::egl_renderer::{
-                geometry::SurfaceConsumerPlan,
-                resources::{ResourceTelemetry, surface::SurfaceResourceInputs},
-            };
-            use oblivion_one::render_backend::buffer::{
-                CommittedSurfaceBuffer, DmabufBufferHandle, DmabufPlane, SurfaceRgbTransfer,
-            };
-            let mut surface = test_shm_surface(RenderableSurfaceDamage::Full);
-            surface.width = w;
-            surface.height = h;
-            surface.buffer = CommittedSurfaceBuffer::dmabuf_handle(
-                surface.buffer_identity().clone(),
-                handle.clone(),
-            );
-            assert!(
-                surface
-                    .buffer
-                    .set_rgb_transfer_candidate(SurfaceRgbTransfer::Linear)
-            );
-            let mut plan = SurfaceConsumerPlan::default();
-            plan.add_surface(surface.surface_id);
-            plan.finish();
-            let mut stats = Default::default();
-            let realize = |renderer: &mut GlesSceneRenderer,
-                           surface: &RenderableSurface,
-                           stats: &mut GlesSceneFrameStats| {
-                renderer.resources.realize_surface_resources_for_consumers(
+            // Admit the exact allocation that passed readback, in this
+            // renderer domain only. Then exercise the real resource path.
+            if handle.rgb_transfer_candidate() {
+                use crate::egl_renderer::{
+                    geometry::SurfaceConsumerPlan,
+                    resources::{ResourceTelemetry, surface::SurfaceResourceInputs},
+                };
+                use oblivion_one::render_backend::buffer::{
+                    CommittedSurfaceBuffer, DmabufBufferHandle, DmabufPlane, SurfaceRgbTransfer,
+                };
+                let mut surface = test_shm_surface(RenderableSurfaceDamage::Full);
+                surface.width = w;
+                surface.height = h;
+                surface.buffer = CommittedSurfaceBuffer::dmabuf_handle(
+                    surface.buffer_identity().clone(),
+                    handle.clone(),
+                );
+                assert!(
+                    surface
+                        .buffer
+                        .set_rgb_transfer_candidate(SurfaceRgbTransfer::Linear)
+                );
+                let mut plan = SurfaceConsumerPlan::default();
+                plan.add_surface(surface.surface_id);
+                plan.finish();
+                let mut stats = Default::default();
+                let realize = |renderer: &mut GlesSceneRenderer,
+                               surface: &RenderableSurface,
+                               stats: &mut GlesSceneFrameStats| {
+                    renderer.resources.realize_surface_resources_for_consumers(
+                        gl,
+                        egl,
+                        display,
+                        SurfaceResourceInputs {
+                            canonical: std::slice::from_ref(surface),
+                            lifecycle: &[],
+                            client_cursor: None,
+                        },
+                        &plan,
+                        || false,
+                        &[],
+                        &mut ResourceTelemetry::new(stats),
+                    )
+                };
+                renderer.resources.reconcile_surface_resource_lifetimes(
                     gl,
                     egl,
                     display,
-                    SurfaceResourceInputs {
-                        canonical: std::slice::from_ref(surface),
-                        lifecycle: &[],
-                        client_cursor: None,
-                    },
-                    &plan,
-                    || false,
+                    std::slice::from_ref(&surface),
                     &[],
-                    &mut ResourceTelemetry::new(stats),
-                )
-            };
-            renderer.resources.reconcile_surface_resource_lifetimes(
-                gl,
-                egl,
-                display,
-                std::slice::from_ref(&surface),
-                &[],
-                None,
-                &mut ResourceTelemetry::new(&mut stats),
-            )?;
-            assert!(
-                realize(renderer, &surface, &mut stats).is_err(),
-                "unqualified source admitted"
-            );
-            renderer
-                .resources
-                .record_qualified_rgb_source(gl, egl, display, handle)?;
-            realize(renderer, &surface, &mut stats)?;
-            let converted = renderer
-                .resources
-                .texture_view()
-                .texture_for_surface(surface.surface_id)
-                .ok_or_else(|| std::io::Error::other("qualified conversion missing"))?;
-            assert_ne!(converted, target.texture());
-            // Copy the actual RGB10_A2 resource to the RGBA8 diagnostic
-            // framebuffer without transforming it a second time.
-            unsafe {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-                gl.viewport(0, 0, wi, hi);
-                gl.use_program(Some(program));
-                gl.bind_vertex_array(Some(vao));
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(converted));
-                gl.uniform_1_i32(gl.get_uniform_location(program, "u_identity").as_ref(), 1);
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
-                let pixels = read_effect_test_pixels(gl, w, h);
-                for (index, pixel) in pixels.chunks_exact(4).enumerate() {
-                    let (x, y) = ((index as u32) % w, (index as u32) / w);
-                    let want = expected_pixel(x, y, 1);
-                    if (0..3).any(|c| pixel[c].abs_diff(want[c]) > 1) || pixel[3] != want[3] {
-                        return Err(std::io::Error::other(format!("resource conversion mismatch at {x},{y}: expected {want:?}, actual {pixel:?}")).into());
+                    None,
+                    &mut ResourceTelemetry::new(&mut stats),
+                )?;
+                assert!(
+                    realize(renderer, &surface, &mut stats).is_err(),
+                    "unqualified source admitted"
+                );
+                renderer
+                    .resources
+                    .record_qualified_rgb_source(gl, egl, display, handle)?;
+                realize(renderer, &surface, &mut stats)?;
+                let converted = renderer
+                    .resources
+                    .texture_view()
+                    .texture_for_surface(surface.surface_id)
+                    .ok_or_else(|| std::io::Error::other("qualified conversion missing"))?;
+                assert_ne!(converted, target.texture());
+                // Copy the actual RGB10_A2 resource to the RGBA8 diagnostic
+                // framebuffer without transforming it a second time.
+                unsafe {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                    gl.viewport(0, 0, wi, hi);
+                    gl.use_program(Some(program));
+                    gl.bind_vertex_array(Some(vao));
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(converted));
+                    gl.uniform_1_i32(gl.get_uniform_location(program, "u_identity").as_ref(), 1);
+                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                    let pixels = read_effect_test_pixels(gl, w, h);
+                    for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+                        let (x, y) = ((index as u32) % w, (index as u32) / w);
+                        let want = expected_pixel(x, y, 1);
+                        if (0..3).any(|c| pixel[c].abs_diff(want[c]) > 1) || pixel[3] != want[3] {
+                            return Err(std::io::Error::other(format!("resource conversion mismatch at {x},{y}: expected {want:?}, actual {pixel:?}")).into());
+                        }
+                    }
+                    if gl.get_error() != glow::NO_ERROR {
+                        return Err(std::io::Error::other("resource conversion GL error").into());
                     }
                 }
-                if gl.get_error() != glow::NO_ERROR {
-                    return Err(std::io::Error::other("resource conversion GL error").into());
-                }
+                // Even a separately owned alias to the same DMA-BUF with
+                // identical metadata cannot borrow this authorization.
+                let alias = DmabufBufferHandle::new(
+                    handle.size(),
+                    handle.format(),
+                    vec![DmabufPlane::new(
+                        handle.planes()[0].fd().try_clone_to_owned()?,
+                        handle.planes()[0].descriptor(),
+                    )],
+                )
+                .unwrap();
+                let mut other = surface.clone();
+                other.buffer =
+                    CommittedSurfaceBuffer::dmabuf_handle(surface.buffer_identity().clone(), alias);
+                assert!(
+                    other
+                        .buffer
+                        .set_rgb_transfer_candidate(SurfaceRgbTransfer::Linear)
+                );
+                assert!(
+                    realize(renderer, &other, &mut stats).is_err(),
+                    "independent alias admitted"
+                );
+                renderer.resources.reconcile_surface_resource_lifetimes(
+                    gl,
+                    egl,
+                    display,
+                    &[],
+                    &[],
+                    None,
+                    &mut ResourceTelemetry::new(&mut stats),
+                )?;
+                assert!(
+                    realize(renderer, &surface, &mut stats).is_err(),
+                    "retired proof reused"
+                );
+                eprintln!(
+                    "{} actual packed resource pixels matched; unqualified, aliased and retired sources rejected",
+                    w * h
+                );
             }
-            // Even a separately owned alias to the same DMA-BUF with
-            // identical metadata cannot borrow this authorization.
-            let alias = DmabufBufferHandle::new(
-                handle.size(),
-                handle.format(),
-                vec![DmabufPlane::new(
-                    handle.planes()[0].fd().try_clone_to_owned()?,
-                    handle.planes()[0].descriptor(),
-                )],
-            )
-            .unwrap();
-            let mut other = surface.clone();
-            other.buffer =
-                CommittedSurfaceBuffer::dmabuf_handle(surface.buffer_identity().clone(), alias);
-            assert!(
-                other
-                    .buffer
-                    .set_rgb_transfer_candidate(SurfaceRgbTransfer::Linear)
-            );
-            assert!(
-                realize(renderer, &other, &mut stats).is_err(),
-                "independent alias admitted"
-            );
-            renderer.resources.reconcile_surface_resource_lifetimes(
-                gl,
-                egl,
-                display,
-                &[],
-                &[],
-                None,
-                &mut ResourceTelemetry::new(&mut stats),
-            )?;
-            assert!(
-                realize(renderer, &surface, &mut stats).is_err(),
-                "retired proof reused"
-            );
-            eprintln!(
-                "{} actual packed resource pixels matched; unqualified, aliased and retired sources rejected",
-                w * h
-            );
-        }
+            Ok(())
+        })();
+        drop(commands_tx);
+        let producer_result = producer
+            .join()
+            .map_err(|_| std::io::Error::other("RGB producer panicked"))?
+            .map_err(std::io::Error::other);
+        result?;
+        producer_result?;
         Ok(())
-    })();
+    });
     egl.make_current(display, None, None, Some(consumer_context))?;
     unsafe {
         gl.finish();
@@ -1099,18 +1145,8 @@ pub(crate) fn qualify_native_rgb_source(
         gl.delete_vertex_array(vao);
         gl.delete_program(program);
     }
-    egl.make_current(display, None, None, Some(producer_context))?;
-    unsafe {
-        producer_gl.use_program(None);
-        producer_gl.bind_vertex_array(None);
-        producer_gl.delete_program(producer_program);
-        producer_gl.delete_vertex_array(producer_vao);
-        producer_gl.delete_texture(producer_pattern);
-    }
-    producer_target.destroy(&producer_gl, egl, display);
-    egl.make_current(display, None, None, Some(consumer_context))?;
     if result.is_ok() {
-        eprintln!("independent non-shared EGL producer/consumer reservation roundtrip passed");
+        eprintln!("concurrent non-shared EGL producer/consumer reservation roundtrip passed");
     }
     result
 }

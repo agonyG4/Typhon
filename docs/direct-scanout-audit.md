@@ -1640,3 +1640,26 @@ Production evidence creation, public protocol, and physical
 master-authorized offload remain gated. No installation or restart.
 No KDE/Gamescope comparative performance claim without equivalent
 workloads and actual measurements.
+
+### P15.6 — concurrent independent EGL producer/consumer qualification
+
+Move the diagnostic producer to a scoped worker thread with its own
+non-shared EGL context, GL object namespace and separate image import.
+The consumer remains current on its original thread. Producer write
+submission publishes its reservation fence before acknowledging the
+command; consumer exports the acquire dependency and queues an EGL
+GPU wait, then publishes its read fence. Queue the second producer
+write before the first consumer output readback, with a reservation
+wait covering prior readers. No explicit CPU fence wait or glFinish
+between these submissions. Scoped ownership, command-channel shutdown
+and a bounded acknowledgement wait keep diagnostic resources isolated.
+
+RTX 3060 Ti native GBM test passed all 96 previously accepted
+format/modifier/extent cases (24 pairs across all three extents);
+0 producer fences observed pending before EGL wait. Existing
+linear import and small 14/15 variant failures remain excluded.
+Three GLES color regressions and invalid-fence rejection passed.
+The test exercises actual concurrent threads, but does not guarantee
+an externally held unsignaled fence or prove arbitrary producer
+behavior; production evidence generation and master-authorized
+physical offload remain gated. No installation or restart.
