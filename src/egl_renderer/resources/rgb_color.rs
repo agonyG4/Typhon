@@ -203,11 +203,93 @@ fn precomputed_transform(transfer: Transfer) -> RendererResult<GlesRgbTransform>
         .ok_or_else(|| io::Error::other("RGB shader transform unavailable").into())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ConversionDamage {
     Full,
     Empty,
     Rect(SurfaceDamageRect),
+    Regions(smallvec::SmallVec<[SurfaceDamageRect; 4]>),
+}
+fn rect_area(r: SurfaceDamageRect) -> u64 {
+    u64::from(r.width) * u64::from(r.height)
+}
+fn rect_union(a: SurfaceDamageRect, b: SurfaceDamageRect) -> SurfaceDamageRect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    SurfaceDamageRect {
+        x,
+        y,
+        width: (a.x + a.width).max(b.x + b.width) - x,
+        height: (a.y + a.height).max(b.y + b.height) - y,
+    }
+}
+
+/// Bounded, allocation-free region planner. The extra-draw penalty is
+/// deliberately a heuristic, not a calibrated hardware timing model.
+fn plan_conversion_regions(rects: &[SurfaceDamageRect], size: (u32, u32)) -> ConversionDamage {
+    if rects.len() > 32 {
+        return ConversionDamage::Full;
+    }
+    let (w, h) = size;
+    let full = u64::from(w) * u64::from(h);
+    let penalty = (full / 64).clamp(1, 32768);
+    let mut regions = smallvec::SmallVec::<[SurfaceDamageRect; 5]>::new();
+    for r in rects {
+        let right = r.x.saturating_add(r.width).min(w);
+        let bottom = r.y.saturating_add(r.height).min(h);
+        if right <= r.x || bottom <= r.y {
+            continue;
+        }
+        regions.push(SurfaceDamageRect {
+            x: r.x,
+            y: r.y,
+            width: right - r.x,
+            height: bottom - r.y,
+        });
+        loop {
+            let mut best = None;
+            for i in 0..regions.len() {
+                for j in i + 1..regions.len() {
+                    let union = rect_union(regions[i], regions[j]);
+                    let cost = i128::from(rect_area(union))
+                        - i128::from(rect_area(regions[i]))
+                        - i128::from(rect_area(regions[j]));
+                    if best.is_none_or(|(prior, _, _, _)| cost < prior) {
+                        best = Some((cost, i, j, union));
+                    }
+                }
+            }
+            let Some((cost, i, j, union)) = best else {
+                break;
+            };
+            if regions.len() <= 4 && cost > i128::from(penalty) {
+                break;
+            }
+            regions[i] = union;
+            regions.remove(j);
+        }
+    }
+    if regions.is_empty() {
+        return ConversionDamage::Empty;
+    }
+    let cost = regions
+        .iter()
+        .copied()
+        .map(rect_area)
+        .fold(0u64, u64::saturating_add)
+        .saturating_add(penalty.saturating_mul(regions.len().saturating_sub(1) as u64));
+    let bound = regions.iter().copied().reduce(rect_union).unwrap();
+    if rect_area(bound) <= cost {
+        if rect_area(bound) > full / 2 {
+            ConversionDamage::Full
+        } else {
+            ConversionDamage::Rect(bound)
+        }
+    } else if cost > full / 2 {
+        ConversionDamage::Full
+    } else {
+        ConversionDamage::Regions(regions.into_iter().collect())
+    }
 }
 
 fn conversion_damage(
@@ -232,35 +314,7 @@ fn conversion_damage(
     }
     match &surface.damage {
         RenderableSurfaceDamage::Empty => ConversionDamage::Empty,
-        RenderableSurfaceDamage::Partial(rects) if rects.len() <= 32 => {
-            // Bound the number of GPU draws to one. Convert a conservative
-            // bounding rectangle, using a full pass when it is too large.
-            let (w, h) = key.size;
-            let (mut x, mut y, mut right, mut bottom) = (w, h, 0, 0);
-            for rect in rects {
-                let r = rect.x.saturating_add(rect.width).min(w);
-                let b = rect.y.saturating_add(rect.height).min(h);
-                if r <= rect.x || b <= rect.y {
-                    continue;
-                }
-                x = x.min(rect.x);
-                y = y.min(rect.y);
-                right = right.max(r);
-                bottom = bottom.max(b);
-            }
-            if right <= x || bottom <= y {
-                return ConversionDamage::Empty;
-            }
-            if u64::from(right - x) * u64::from(bottom - y) > u64::from(w) * u64::from(h) / 2 {
-                return ConversionDamage::Full;
-            }
-            ConversionDamage::Rect(SurfaceDamageRect {
-                x,
-                y,
-                width: right - x,
-                height: bottom - y,
-            })
-        }
+        RenderableSurfaceDamage::Partial(rects) => plan_conversion_regions(rects, key.size),
         _ => ConversionDamage::Full,
     }
 }
@@ -786,13 +840,13 @@ impl RgbColorStore {
             gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
             let mask = gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK);
             let enabled = DISABLED.map(|cap| gl.is_enabled(cap));
-            let partial = if let ConversionDamage::Rect(rect) = damage {
-                Some(rect)
-            } else {
-                None
+            let partial = match &damage {
+                ConversionDamage::Rect(rect) => std::slice::from_ref(rect),
+                ConversionDamage::Regions(rects) => rects.as_slice(),
+                _ => &[],
             };
             let mut old_scissor = [0; 4];
-            if partial.is_some() {
+            if !partial.is_empty() {
                 gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut old_scissor);
             }
 
@@ -894,18 +948,23 @@ impl RgbColorStore {
                         gl.uniform_3_f32_slice(Some(loc), row);
                     }
                 }
-                if let Some(rect) = partial {
-                    // SHM upload row zero is GL texture row zero, and the
-                    // prepass uses texelFetch(gl_FragCoord.xy) without a flip.
-                    gl.scissor(
-                        rect.x as i32,
-                        rect.y as i32,
-                        rect.width as i32,
-                        rect.height as i32,
-                    );
+                if partial.is_empty() {
+                    gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                } else {
+                    // The framebuffer and transform stay bound throughout.
+                    // A repeated pixel is harmless: texelFetch is pointwise
+                    // and blending is disabled.
                     gl.enable(glow::SCISSOR_TEST);
+                    for rect in partial {
+                        gl.scissor(
+                            rect.x as i32,
+                            rect.y as i32,
+                            rect.width as i32,
+                            rect.height as i32,
+                        );
+                        gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                    }
                 }
-                gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 let error = gl.get_error();
                 if error != glow::NO_ERROR {
                     return Err(
@@ -927,7 +986,7 @@ impl RgbColorStore {
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, old_fbo);
             }
             if draw_state_applied {
-                if partial.is_some() {
+                if !partial.is_empty() {
                     gl.disable(glow::SCISSOR_TEST);
                     gl.scissor(
                         old_scissor[0],
@@ -1388,6 +1447,50 @@ mod tests {
     }
 
     #[test]
+    fn rgb_region_planner_conservatively_covers_all_damage() {
+        let mut seed = 19u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as u32
+        };
+        for n in 0..=33 {
+            for _ in 0..64 {
+                let rects = (0..n)
+                    .map(|_| SurfaceDamageRect {
+                        x: next() % 40,
+                        y: next() % 32,
+                        width: next() % 12,
+                        height: next() % 12,
+                    })
+                    .collect::<Vec<_>>();
+                let plan = plan_conversion_regions(&rects, (32, 24));
+                let covered = |x, y| match &plan {
+                    ConversionDamage::Full => true,
+                    ConversionDamage::Empty => false,
+                    ConversionDamage::Rect(r) => {
+                        (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y)
+                    }
+                    ConversionDamage::Regions(rs) => {
+                        assert!(rs.len() <= 4);
+                        rs.iter().any(|r| {
+                            (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y)
+                        })
+                    }
+                };
+                for y in 0..24 {
+                    for x in 0..32 {
+                        if rects.iter().any(|r| {
+                            (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y)
+                        }) {
+                            assert!(covered(x, y));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rgb_partial_damage_matches_full_conversion_and_restores_scissor() {
         use crate::egl_renderer::tests::GlesEffectTestHarness;
         use oblivion_one::{
@@ -1570,6 +1673,40 @@ mod tests {
                         ConversionDamage::Full
                     );
                 }
+                let corners = [
+                    SurfaceDamageRect {
+                        x: 0,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                    },
+                    SurfaceDamageRect {
+                        x: w - 1,
+                        y: hgt - 1,
+                        width: 1,
+                        height: 1,
+                    },
+                ];
+                for r in corners {
+                    let i = ((r.y * w + r.x) * 4) as usize;
+                    pixels[i..i + 4].copy_from_slice(&[20, 25, 30, 64]);
+                }
+                upload(&pixels);
+                surface.generation += 1;
+                surface.commit_sequence.0 += 1;
+                surface.damage = RenderableSurfaceDamage::Partial(corners.to_vec());
+                store.retain(gl, std::iter::once(&surface));
+                assert!(
+                    matches!(conversion_damage(store.entries.get(&7),Key::new(&surface,source),&surface,Some(sync(Some(3),4,true))),ConversionDamage::Regions(ref r) if r.len()==2)
+                );
+                store
+                    .prepare_shm(gl, &surface, source, sync(Some(3), 4, true), true)
+                    .unwrap();
+                reference.prepare(gl, &surface, source, None).unwrap();
+                assert_eq!(
+                    read(store.texture(7).unwrap()),
+                    read(reference.texture(7).unwrap())
+                );
                 store.invalidate(7);
                 assert_eq!(
                     conversion_damage(
@@ -1794,6 +1931,124 @@ mod tests {
                 median(&mut miss),
                 store.bytes
             );
+            use oblivion_one::compositor::SurfaceCommitCounter;
+            let mut commit = 1u64;
+            // capture only ID, not a reference to surface during mutation
+            let sid = surface.surface_id;
+            let sync = |old, current| SurfaceResourceSyncState {
+                surface_id: sid,
+                complete_since: Some(SurfaceCommitCounter(old)),
+                current_commit: SurfaceCommitCounter(current),
+                authoritative: true,
+            };
+            store
+                .prepare_shm(gl, &surface, source, sync(0, commit), false)
+                .unwrap();
+            let shapes = [
+                (
+                    "1%",
+                    vec![SurfaceDamageRect {
+                        x: 0,
+                        y: 0,
+                        width: w / 10,
+                        height: height / 10,
+                    }],
+                ),
+                (
+                    "5%",
+                    vec![SurfaceDamageRect {
+                        x: 0,
+                        y: 0,
+                        width: w / 5,
+                        height: height / 4,
+                    }],
+                ),
+                (
+                    "25%",
+                    vec![SurfaceDamageRect {
+                        x: 0,
+                        y: 0,
+                        width: w / 2,
+                        height: height / 2,
+                    }],
+                ),
+                (
+                    "50%",
+                    vec![SurfaceDamageRect {
+                        x: 0,
+                        y: 0,
+                        width: w,
+                        height: height / 2,
+                    }],
+                ),
+                (
+                    "sparse4",
+                    vec![
+                        SurfaceDamageRect {
+                            x: 0,
+                            y: 0,
+                            width: w / 10,
+                            height: height / 10,
+                        },
+                        SurfaceDamageRect {
+                            x: w - w / 10,
+                            y: 0,
+                            width: w / 10,
+                            height: height / 10,
+                        },
+                        SurfaceDamageRect {
+                            x: 0,
+                            y: height - height / 10,
+                            width: w / 10,
+                            height: height / 10,
+                        },
+                        SurfaceDamageRect {
+                            x: w - w / 10,
+                            y: height - height / 10,
+                            width: w / 10,
+                            height: height / 10,
+                        },
+                    ],
+                ),
+                ("full", vec![SurfaceDamageRect::full(w, height)]),
+            ];
+            for (name, rects) in shapes {
+                let plan = plan_conversion_regions(&rects, (w, height));
+                surface.damage = RenderableSurfaceDamage::Partial(rects);
+                let (draws, pixels) = match &plan {
+                    ConversionDamage::Full => (1, u64::from(w) * u64::from(height)),
+                    ConversionDamage::Empty => (0, 0),
+                    ConversionDamage::Rect(r) => (1, rect_area(*r)),
+                    ConversionDamage::Regions(rs) => {
+                        (rs.len(), rs.iter().copied().map(rect_area).sum())
+                    }
+                };
+                let mut submits = Vec::new();
+                let mut totals = Vec::new();
+                for i in 0..40 {
+                    surface.generation += 1;
+                    surface.commit_sequence.0 += 1;
+                    let now = Instant::now();
+                    store
+                        .prepare_shm(gl, &surface, source, sync(commit, commit + 1), true)
+                        .unwrap();
+                    let submit = now.elapsed().as_secs_f64() * 1e6;
+                    unsafe {
+                        gl.finish();
+                    }
+                    let total = now.elapsed().as_secs_f64() * 1e6;
+                    commit += 1;
+                    if i >= 8 {
+                        submits.push(submit);
+                        totals.push(total);
+                    }
+                }
+                eprintln!(
+                    "RGB damage {w}x{height} {name}: draws {draws}, pixels {pixels}, submit {:.2} us, total {:.2} us",
+                    median(&mut submits),
+                    median(&mut totals)
+                );
+            }
             store.remove(gl, surface.surface_id);
             unsafe {
                 gl.delete_texture(source);

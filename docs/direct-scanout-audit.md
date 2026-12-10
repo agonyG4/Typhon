@@ -2109,3 +2109,38 @@ partial-update timing measurement or independent full renderer
 integration stress yet. Earlier concurrent DMA-BUF corruption
 remains unresolved. No public protocol, physical offload,
 installation or restart.
+
+### P15.7 — bounded multi-region RGB damage planner
+
+Replace a single bounding rectangle with up to four inline regions,
+processing at most 32 input rectangles. Clip before union; greedily
+merge the lowest extra-area pair when required by the region cap or
+when cheaper under a heuristic per-extra-draw penalty of min(32768,
+max(1, surface_area/64)) pixels. Compare aggregate region cost with
+the single bounding rectangle; fall back to full conversion above
+half the texture. The penalty and threshold are conservative policy,
+not a hardware-calibrated optimum. One state capture/restore and
+one bound framebuffer per conversion; scissor and draw per region.
+No additional synchronization or target allocations.
+
+Coverage property test: 2176 deterministic randomized rectangle sets
+on 32x24, including clipping, overlap and input-cap fallback.
+Pixel-equivalence test now also covers two distant changed corners
+for ARGB Linear and XRGB Gamma22. RGB filter 17 passed, 3 ignored;
+GLES color filter 4/4 (overlapping); native serialized producer
+pending-gate diagnostic 3/3. Earlier unsynchronized-observation
+corruption remains unqualified.
+
+RTX 3060 Ti debug microbenchmark, preuploaded source and reused
+target, 3 runs x 32 measured samples per shape after 8 warmups,
+median of run medians, CPU submit plus glFinish wall time (us).
+1080p: 1% 44.00, 5% 44.92, 25% 50.89, 50% 60.56,
+4 separate 1% corner rectangles 50.55, full 74.16.
+1440p: 44.19, 45.81, 57.78, 71.84, 50.79, 99.22.
+4K: 45.09, 49.37, 75.41, 106.33, 53.88, 166.88.
+4-corner CPU submit 34.16/33.55/33.99 us vs full
+26.96/28.22/27.60 us. Previous bounding policy would choose
+full conversion on this shape; no separate old-binary benchmark.
+No actual SHM upload in timed region, GPU-only timestamps,
+whole-frame or release-build speedup claim. DMA-BUF policy unchanged.
+No protocol activation, physical offload, installation or restart.
