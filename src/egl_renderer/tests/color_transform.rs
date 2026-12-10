@@ -1139,6 +1139,23 @@ pub(crate) fn qualify_native_rgb_source(
         !post_failure || (trace_source && !trace_producer && !trace_async_producer),
         "post-failure capture requires raw consumer tracing without prior producer capture"
     );
+    // Diagnostic-only interventions. The delay starts after the acquire
+    // wait has been queued, not necessarily after GPU completion.
+    let pre_sample_delay_us = std::env::var("TYPHON_TEST_RGB_PRE_SAMPLE_DELAY_US")
+        .map(|s| s.parse::<u64>().expect("invalid pre-sample delay"))
+        .unwrap_or(0);
+    assert!(
+        pre_sample_delay_us <= 10_000,
+        "pre-sample delay exceeds diagnostic bound"
+    );
+    let pre_sample_finish = std::env::var_os("TYPHON_TEST_RGB_PRE_SAMPLE_FINISH").is_some();
+    let retry_probe =
+        std::env::var("TYPHON_TEST_RGB_RETRY_PROBE").unwrap_or_else(|_| "none".into());
+    assert!(matches!(retry_probe.as_str(), "none" | "stored" | "source"));
+    assert!(
+        retry_probe == "none" || consumer_first_retry,
+        "retry probe requires consumer-first retry"
+    );
     let serialized = std::env::var_os("TYPHON_TEST_RGB_SERIALIZED_CONTROL").is_some();
     // Split the two effects of the serialized diagnostic. Neither
     // independent control changes the reservation fence exchange.
@@ -1563,6 +1580,12 @@ pub(crate) fn qualify_native_rgb_source(
                     if direct || host_wait {
                         wait_exact(egl, display, producer_fence)?;
                     }
+                    if pre_sample_delay_us != 0 {
+                        std::thread::sleep(std::time::Duration::from_micros(pre_sample_delay_us));
+                    }
+                    if pre_sample_finish {
+                        gl.finish(); // diagnostic consumer-side queue drain
+                    }
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
                     // Viewport is per-context, not shared with the producer.
                     gl.viewport(0, 0, wi, hi);
@@ -1760,6 +1783,56 @@ pub(crate) fn qualify_native_rgb_source(
                                 // No producer command, new import, or new write before this
                                 // optional retry. Keep the original failure regardless.
                                 if consumer_first_retry {
+                                    // Read either the already-produced private capture or
+                                    // the existing source FBO without submitting a new draw.
+                                    // These probes run only after the initial mismatch.
+                                    if retry_probe != "none" {
+                                        let previous = gl.get_parameter_framebuffer(
+                                            glow::READ_FRAMEBUFFER_BINDING,
+                                        );
+                                        if retry_probe == "stored" {
+                                            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+                                            gl.framebuffer_texture_2d(
+                                                glow::READ_FRAMEBUFFER,
+                                                glow::COLOR_ATTACHMENT0,
+                                                glow::TEXTURE_2D,
+                                                Some(raw),
+                                                0,
+                                            );
+                                        } else {
+                                            gl.bind_framebuffer(
+                                                glow::READ_FRAMEBUFFER,
+                                                Some(target.framebuffer()),
+                                            );
+                                        }
+                                        let pixels = read_effect_test_pixels(gl, w, h);
+                                        let error = gl.get_error();
+                                        if retry_probe == "stored" {
+                                            gl.framebuffer_texture_2d(
+                                                glow::READ_FRAMEBUFFER,
+                                                glow::COLOR_ATTACHMENT0,
+                                                glow::TEXTURE_2D,
+                                                Some(output),
+                                                0,
+                                            );
+                                        }
+                                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous);
+                                        if error != glow::NO_ERROR {
+                                            return Err(std::io::Error::other(format!(
+                                                "retry probe GL {error:#x}"
+                                            ))
+                                            .into());
+                                        }
+                                        report_raw(
+                                            if retry_probe == "stored" {
+                                                "stored capture reread"
+                                            } else {
+                                                "consumer source FBO read"
+                                            },
+                                            iteration,
+                                            &pixels,
+                                        );
+                                    }
                                     sample("consumer-only original retry", target.texture())?;
                                 }
                                 commands_tx

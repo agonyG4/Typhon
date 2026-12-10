@@ -2257,3 +2257,31 @@ Debug binary compiled and five GLES color regressions passed.
 Next isolate retry timing and individual consumer operations,
 without treating a correct second sample as initial qualification.
 No installation, restart, public protocol or offload activation.
+
+### P15.7 — distinguish stored readback from fresh texture sampling
+
+Add bounded diagnostic TYPHON_TEST_RGB_PRE_SAMPLE_DELAY_US (0 to
+10,000 microseconds after queuing the acquire wait),
+TYPHON_TEST_RGB_PRE_SAMPLE_FINISH (consumer queue drain), and
+TYPHON_TEST_RGB_RETRY_PROBE=stored|source. The latter reads the
+already-rendered private capture or the existing consumer source
+FBO, respectively, without a new draw, before the ordinary
+consumer-only retry. These probes require post-failure inspection
+and do not change the original failure verdict.
+
+RTX 3060 Ti, NVIDIA 620.85.02, AR24 0x0300000000606010:
+stored probe 47/48, source probe 48/48, 1 ms delay 48/48,
+5 ms delay 48/48, consumer finish 48/48, unmodified baseline
+48/48 (287/288 aggregate). GPU utilization was 1% when checked
+before the experiment; workloads were not controlled.
+The sole failure was 128x256. Re-reading the existing private
+capture still returned 32,640/32,768 incorrect pixels; a fresh
+sample of the same import immediately returned all 32,768 correct
+pixels, before producer intervention. All later captures matched.
+Thus a transient readback of the private output alone does not
+explain this observation. The source-FBO probe was not exercised
+by a failure. The baseline also passed, so neither delay nor
+consumer finish is a proven mitigation or a measured recovery
+interval. Five GLES color regressions passed, debug binary built.
+Keep external admission closed; no production waits, retries,
+installation, restart, or offload activation.
