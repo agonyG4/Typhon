@@ -222,14 +222,35 @@ impl CursorDmabufRegistry {
             })
     }
 
-    /// Only call after an exact physical retirement proof (pageflip or
-    /// synchronous modeset). Outstanding worker pins retain their own guard.
+    /// Before registering another image, discard superseded imports which
+    /// were never submitted or are already retired. Frozen jobs, sidecars
+    /// and physical owners retain independent Arc pins; queued visual
+    /// state is also retained even if its transport pin has moved.
+    pub(super) fn prune_unreferenced(
+        &mut self,
+        states: [&oblivion_one::native::kms::AtomicCursorVisualState; 3],
+        queued: Option<&oblivion_one::native::kms::AtomicCursorVisualState>,
+    ) {
+        self.entries.retain(|(generation, lease)| {
+            Arc::strong_count(lease) > 1
+                || states.into_iter().chain(queued).any(|state| {
+                    state.image_generation == *generation
+                        && state.framebuffer_id == Some(lease.framebuffer_id().get())
+                })
+        });
+    }
+
+    /// Physical retirement can drop the registry's reference; queued
+    /// states remain discoverable and independent job pins retain ownership.
+    /// Do not leave an extra registry pin waiting for a future cursor update
+    /// after a client is already entitled to wl_buffer.release.
     pub(super) fn retire_confirmed(
         &mut self,
         states: [&oblivion_one::native::kms::AtomicCursorVisualState; 3],
+        queued: Option<&oblivion_one::native::kms::AtomicCursorVisualState>,
     ) {
         self.entries.retain(|(generation, lease)| {
-            states.iter().any(|state| {
+            states.into_iter().chain(queued).any(|state| {
                 state.image_generation == *generation
                     && state.framebuffer_id == Some(lease.framebuffer_id().get())
             })
@@ -365,6 +386,50 @@ mod tests {
     }
     fn fake_export(_: BorrowedFd<'_>) -> io::Result<OwnedFd> {
         Ok(std::fs::File::open("/dev/null")?.into())
+    }
+
+    #[test]
+    fn cursor_dmabuf_registry_prunes_superseded_unsubmitted_images() {
+        use oblivion_one::native::kms::AtomicCursorVisualState;
+        let owners = KmsBufferOwners::default();
+        let mut cache = DirectFramebufferCache::with_io(
+            Arc::new(FakeIo::default()),
+            DrmSessionGeneration::new(1).unwrap(),
+        );
+        let (identity, buffer, key, candidate) = fixture();
+        let mut registry = CursorDmabufRegistry::default();
+        let hidden = AtomicCursorVisualState::hidden(32, 32);
+        let mut desired = hidden;
+        for generation in 1..=32 {
+            registry.prune_unreferenced([&desired, &hidden, &hidden], None);
+            let prepared = PreparedCursorDmabuf::prepare_owned(
+                &mut cache,
+                &identity,
+                &buffer,
+                NativeCursorImageKey {
+                    commit_sequence: generation,
+                    ..key
+                },
+                candidate,
+                owners.acquire(key.buffer_id),
+                fake_export,
+            )
+            .unwrap();
+            desired = AtomicCursorVisualState {
+                visible: true,
+                framebuffer_id: Some(prepared.lease.framebuffer_id().get()),
+                image_generation: generation,
+                ..hidden
+            };
+            registry.register(generation, prepared.lease).unwrap();
+            assert!(registry.entries.len() <= 2);
+        }
+        let queued = desired;
+        registry.prune_unreferenced([&hidden, &hidden, &hidden], Some(&queued));
+        assert!(registry.pin(&queued).is_some());
+        registry.prune_unreferenced([&hidden, &hidden, &hidden], None);
+        assert!(registry.entries.is_empty());
+        assert!(!owners.holds(key.buffer_id));
     }
 
     #[test]
@@ -521,12 +586,17 @@ mod tests {
         );
         drop(a);
         drop(b);
-        registry.retire_confirmed([&next, &next, &old]);
+        // Superseded but independently pinned images cannot be pruned.
+        registry.prune_unreferenced([&next, &next, &next], None);
         assert!(registry.pin(&old).is_some());
-        registry.retire_confirmed([&next, &next, &next]);
+        registry.retire_confirmed([&next, &next, &old], None);
+        assert!(registry.pin(&old).is_some());
+        registry.retire_confirmed([&next, &next, &next], None);
         assert!(registry.pin(&old).is_none());
         let hidden = AtomicCursorVisualState::hidden(32, 32);
-        registry.retire_confirmed([&hidden, &hidden, &hidden]);
+        registry.retire_confirmed([&hidden, &hidden, &hidden], Some(&next));
+        assert!(registry.pin(&next).is_some());
+        registry.retire_confirmed([&hidden, &hidden, &hidden], None);
         assert!(registry.pin(&next).is_none());
         drop(new_pin);
         assert!(owners.holds(key.buffer_id));

@@ -30,6 +30,25 @@ const CAPACITY: usize = 3;
 const MAX_EXTENT: u32 = 512;
 const REJECTION_CAPACITY: usize = 8;
 
+fn isolated_cursor_allocation_device(
+    device: &gbm::Device<OwnedFd>,
+) -> io::Result<gbm::Device<OwnedFd>> {
+    use std::os::fd::AsRawFd;
+    let card = std::fs::read_link(format!("/proc/self/fd/{}", device.as_fd().as_raw_fd()))?;
+    let render = super::matching_render_node_for_card(
+        &card,
+        std::path::Path::new("/sys/class/drm"),
+        std::path::Path::new("/dev/dri"),
+    )
+    .ok_or_else(|| io::Error::other("no matching render node for isolated cursor allocation"))?;
+    let fd: OwnedFd = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(render)?
+        .into();
+    gbm::Device::new(fd)
+}
+
 fn permanent_allocation_rejection(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
@@ -139,7 +158,11 @@ impl CursorGpuPool {
                 #[cfg(feature = "vulkan-cursor")]
                 CursorGpuBackingKind::Vulkan => gbm::BufferObjectFlags::SCANOUT,
             };
-            let bo = device
+            // A dup of the KMS file shares the GEM handle namespace.
+            // Allocating on a separately opened render node avoids closing
+            // the same GEM handle that the framebuffer cache just imported.
+            let allocation_device = isolated_cursor_allocation_device(device)?;
+            let bo = allocation_device
                 .create_buffer_object_with_modifiers2::<()>(
                     size.width,
                     size.height,

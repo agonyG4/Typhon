@@ -116,13 +116,14 @@ impl DeferredCursorAdmission {
             return false;
         }
         let Reservation { mut job, permit } = slot.take().unwrap();
+        let mut permit = permit.unwrap();
         job.owners.mark_deferred_cursor();
-        match permit.unwrap().enqueue(job) {
+        match permit.try_enqueue_deferred(job) {
             Ok(()) => true,
-            Err(error) => {
+            Err(job) => {
                 *slot = Some(Reservation {
-                    job: error.job,
-                    permit: None,
+                    job,
+                    permit: Some(permit),
                 });
                 false
             }
@@ -264,6 +265,25 @@ mod tests {
         assert!(queued.owners.late_motion().is_none());
         drop(state);
         drop(window);
+    }
+
+    #[test]
+    fn deferred_cursor_admission_contention_keeps_exact_reservation() {
+        let shared = shared();
+        let (job, latest) = qualified_job();
+        let identity = job.identity();
+        let ticket = DeferredCursorAdmission::reserve(&shared, job).unwrap();
+        shared.cursor_preview.publish(Some(latest));
+        let _window = CursorPreviewWindow::open(&shared.cursor_preview_window);
+        // Calling with the same thread holding state would deadlock if the
+        // input fast path regressed to the blocking enqueue API.
+        let state = shared.state.lock().unwrap();
+        assert!(!ticket.enqueue_if_preview(0));
+        assert_eq!(state.reserved, 1);
+        assert!(state.queued.is_empty());
+        drop(state);
+        assert_eq!(ticket.cancel().unwrap().identity(), identity);
+        assert!(shared.try_reserve().is_ok());
     }
 
     #[test]

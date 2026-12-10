@@ -1363,6 +1363,46 @@ pub(crate) struct KmsCommitAdmissionPermit {
 }
 
 impl KmsCommitAdmissionPermit {
+    /// Input-thread admission is strictly nonblocking. On any rejection
+    /// retain the original job and reservation for reactor-side cancellation.
+    pub(super) fn try_enqueue_deferred(&mut self, job: KmsCommitJob) -> Result<(), KmsCommitJob> {
+        if !self.active || self.direct_content_key.is_some() || !job.owners.deferred_cursor()
+            || job.validate_executable_contract().and_then(|_| job.validate_unsubmitted_direct_fence()).is_err()
+        {
+            return Err(job);
+        }
+        let mut state = match self.shared.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.shared.metrics.admission_contention.fetch_add(1, Ordering::Relaxed);
+                return Err(job);
+            }
+        };
+        if !matches!(state.lifecycle, KmsWorkerLifecycle::Running)
+            || state.reserved != 1 || !state.queued.is_empty() || state.executing
+            || state.inflight.is_some() || state.phase != KmsWorkerPhase::Idle
+            || state.cursor_sidecar.pending().is_some()
+            || state.primary_geometry_probe.is_some() || state.primary_geometry_probe_executing
+        {
+            return Err(job);
+        }
+        if state.established_base.is_none()
+            && let KmsValidationBase::Presented {snapshot,output_id,output_generation,crtc_id} = job.validation_base
+        {
+            state.established_base = Some(EstablishedKmsBase::Presented {
+                revision:snapshot.revision,output_id,output_generation,crtc_id,
+            });
+        }
+        self.active=false;
+        state.reserved-=1;
+        state.queued.push_back(job);
+        self.shared.metrics.jobs_enqueued.fetch_add(1,Ordering::Relaxed);
+        drop(state);
+        self.shared.work_wakeup.notify_one();
+        Ok(())
+    }
+
     pub(crate) fn enqueue(mut self, job: KmsCommitJob) -> Result<(), Box<KmsCommitEnqueueError>> {
         if let Err(reason) = job.validate_executable_contract()
             .and_then(|_| job.validate_unsubmitted_direct_fence())

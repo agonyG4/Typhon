@@ -515,7 +515,10 @@ impl NativeAtomicCursor {
         self.revisions.mark_initial_presented();
         self.dirty = AtomicCursorDirty::default();
         self.plane_lifecycle.confirm_initial_clear(self.generation);
-        self.resources.imported.retire_confirmed([&self.desired, &self.submitted, &self.current]);
+        self.resources.imported.retire_confirmed(
+            [&self.desired, &self.submitted, &self.current],
+            self.worker_queued.as_ref().map(|queued| &queued.visual_state),
+        );
     }
 
     /// The initial modeset has already made `state` the kernel-owned state.
@@ -664,7 +667,10 @@ impl NativeAtomicCursor {
             self.current.framebuffer_id,
         ];
         self.resources.retire_safe(&keep);
-        self.resources.imported.retire_confirmed([&self.desired, &self.submitted, &self.current]);
+        self.resources.imported.retire_confirmed(
+            [&self.desired, &self.submitted, &self.current],
+            self.worker_queued.as_ref().map(|queued| &queued.visual_state),
+        );
     }
 
     pub(crate) fn pending_token(&self) -> Option<PageFlipToken> {
@@ -861,6 +867,10 @@ impl NativeAtomicCursor {
         if !self.dmabuf_import_allowed() || prepared.lease.key.output_id != self.output_id {
             return Err(io::Error::other("cursor DMA-BUF path is inhibited or belongs to another output"));
         }
+        self.resources.imported.prune_unreferenced(
+            [&self.desired, &self.submitted, &self.current],
+            self.worker_queued.as_ref().map(|queued| &queued.visual_state),
+        );
         let generation = self.resources.imported.next_generation(self.desired.image_generation)
             .ok_or_else(|| io::Error::other("cursor image generation exhausted"))?;
         let framebuffer = prepared.lease.framebuffer_id();
