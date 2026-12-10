@@ -1698,3 +1698,30 @@ diagnostic; it is not a general production proof or permission to
 write test patterns into client-owned buffers. Production evidence
 creation, public protocol and physical KMS offload remain disabled.
 No installation, restart or physical display changes.
+
+### P15.6 — private native RGB evidence producer
+
+Add a non-test renderer entry point that allocates its own bounded
+single-plane explicit ARGB8888 GBM buffer (2..512 per dimension),
+requires exact requested modifier and validates structural eligibility.
+It never receives a client buffer for pattern writes. Independent
+producer/reader EGL imports in the current domain, two asymmetric
+premultiplied patterns (Linear and Gamma22), explicit reservation
+write/read fences and actual GLES prepass readback must pass before
+recording exact allocation ownership and context evidence. Alpha is
+exact; RGB tolerance is one code. Restore touched GL state and settle
+diagnostic submissions before destroying temporary objects. Prepass
+now unbinds any inherited sampler on texture unit zero and restores
+it afterward.
+
+Opt-in native initialization diagnostic TYPHON_RGB_PRIVATE_PROBE=1
+probes up to 16 advertised explicit ARGB modifiers at 128x256.
+Retires each private proof and destroys an otherwise empty conversion
+store after each probe. RTX 3060 Ti: all 12 advertised tested
+modifiers passed (786,432 pixel comparisons across two transforms).
+This does not establish client buffer provenance or transfer
+qualification to another allocation, dimension, device or context.
+It is a production-code private evidence producer, not activation of
+nonidentity client descriptions. No default activation, no physical
+KMS offload, and no installation or restart. Existing known small
+layout failures and intermittent ARGB layout remain unqualified.

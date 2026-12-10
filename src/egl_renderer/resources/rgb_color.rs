@@ -301,8 +301,7 @@ impl RgbColorStore {
     /// Called only after the exact owned allocation has passed the
     /// explicit RGB readback qualification. No automatic admission from
     /// EGL format advertisement. Keep the registry bounded.
-    #[cfg(test)]
-    pub(in crate::egl_renderer) fn record_qualified_source(
+    pub(super) fn record_qualified_source(
         &mut self,
         egl: &EglInstance,
         display: egl::Display,
@@ -459,6 +458,7 @@ impl RgbColorStore {
             let enabled = DISABLED.map(|cap| gl.is_enabled(cap));
             gl.active_texture(glow::TEXTURE0);
             let old_tex = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+            let old_sampler = gl.get_parameter_sampler(glow::SAMPLER_BINDING);
             let texture = match reusable {
                 Some(t) => t,
                 None => match gl.create_texture() {
@@ -510,6 +510,7 @@ impl RgbColorStore {
                 gl.use_program(Some(self.program));
                 gl.bind_vertex_array(Some(self.vao));
                 gl.bind_texture(glow::TEXTURE_2D, Some(source));
+                gl.bind_sampler(0, None);
                 if update_uniforms {
                     let u = &self.uniforms;
                     gl.uniform_1_i32(Some(&u.source), 0);
@@ -542,6 +543,7 @@ impl RgbColorStore {
             gl.use_program(old_program);
             gl.bind_vertex_array(old_vao);
             gl.bind_texture(glow::TEXTURE_2D, old_tex);
+            gl.bind_sampler(0, old_sampler);
             gl.active_texture(old_active);
             gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
             gl.color_mask(mask[0], mask[1], mask[2], mask[3]);
@@ -578,6 +580,361 @@ impl RgbColorStore {
             );
         }
         Ok(())
+    }
+}
+
+// The private qualification producer cannot accept an existing handle:
+// it owns the allocation and every write to it. Evidence from this
+// path is intentionally non-transferable to external/client buffers.
+impl crate::egl_renderer::GlesSceneRenderer {
+    pub(crate) fn allocate_qualified_private_rgb_source(
+        &mut self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        display: egl::Display,
+        device: &gbm::Device<OwnedFd>,
+        size: oblivion_one::render_backend::buffer::BufferSize,
+        modifier: oblivion_one::render_backend::buffer::DrmModifier,
+    ) -> RendererResult<DmabufBufferHandle> {
+        use oblivion_one::render_backend::buffer::{DmabufPlane, DmabufPlaneDescriptor};
+        if size.width < 2
+            || size.height < 2
+            || size.width > 512
+            || size.height > 512
+            || modifier == oblivion_one::render_backend::buffer::DrmModifier::INVALID
+            || egl.get_current_display() != Some(display)
+            || egl.get_current_context().is_none()
+        {
+            return Err(io::Error::other(
+                "private RGB qualification outside bounded current-domain contract",
+            )
+            .into());
+        }
+        let bo = [
+            gbm::BufferObjectFlags::RENDERING,
+            gbm::BufferObjectFlags::SCANOUT,
+        ]
+        .into_iter()
+        .find_map(|flags| {
+            device
+                .create_buffer_object_with_modifiers2::<()>(
+                    size.width,
+                    size.height,
+                    gbm::Format::Argb8888,
+                    std::iter::once(gbm::Modifier::from(modifier.0)),
+                    flags,
+                )
+                .ok()
+        })
+        .ok_or_else(|| io::Error::other("private RGB GBM allocation failed"))?;
+        if bo.plane_count() != 1 || u64::from(bo.modifier()) != modifier.0 {
+            return Err(io::Error::other("private RGB allocator changed layout").into());
+        }
+        let handle = DmabufBufferHandle::new(
+            size,
+            DrmFormat::Argb8888,
+            vec![DmabufPlane::new(
+                bo.fd_for_plane(0)?,
+                DmabufPlaneDescriptor {
+                    plane_index: 0,
+                    offset: bo.offset(0),
+                    stride: bo.stride_for_plane(0),
+                    modifier,
+                },
+            )],
+        )
+        .map_err(|e| io::Error::other(format!("private RGB layout: {e:?}")))?;
+        if !handle.rgb_transfer_candidate() {
+            return Err(io::Error::other("private RGB layout rejected").into());
+        }
+        qualify_private_allocation(gl, egl, display, &handle)?;
+        if self.resources.rgb_color.is_none() {
+            self.resources.rgb_color = Some(Box::new(RgbColorStore::new(gl)?));
+        }
+        self.resources
+            .rgb_color
+            .as_mut()
+            .unwrap()
+            .record_qualified_source(egl, display, &handle)?;
+        Ok(handle)
+    }
+
+    /// The opt-in startup diagnostic does not retain its scratch allocation.
+    pub(crate) fn retire_private_rgb_qualification(
+        &mut self,
+        gl: &glow::Context,
+        handle: &DmabufBufferHandle,
+    ) {
+        let empty = if let Some(store) = self.resources.rgb_color.as_mut() {
+            store
+                .qualified_sources
+                .retain(|proof| !proof.handle.same_owned_layout(handle));
+            store.qualified_sources.is_empty() && store.entries.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            if let Some(store) = self.resources.rgb_color.take() {
+                store.destroy(gl);
+            }
+        }
+    }
+}
+
+fn qualify_private_allocation(
+    gl: &glow::Context,
+    egl: &EglInstance,
+    display: egl::Display,
+    handle: &DmabufBufferHandle,
+) -> RendererResult<()> {
+    use crate::egl_renderer::screencopy_blit::DmabufRenderTarget;
+    use oblivion_one::compositor::{
+        RenderableSurfaceDamage, SurfaceCommitSequence, SurfaceOpaqueRegion, SurfacePlacement,
+        SurfaceRenderBackend,
+    };
+    use oblivion_one::render_backend::buffer::{BufferIdAllocator, CommittedSurfaceBuffer};
+    let size = handle.size();
+    let (w, h) = (size.width as i32, size.height as i32);
+    let functions = NativeFenceFunctions::load(egl, display)?;
+    let importer = crate::egl_renderer::load_egl_image_target_texture_2d(egl)
+        .ok_or_else(|| io::Error::other("private RGB import unavailable"))?;
+    let mut surface = RenderableSurface {
+        alpha_multiplier: u32::MAX,
+        surface_id: 1,
+        x: 0,
+        y: 0,
+        width: size.width,
+        height: size.height,
+        placement: SurfacePlacement::root(),
+        render_backend: SurfaceRenderBackend::NativeWayland,
+        render_placement: None,
+        visual_clip: None,
+        render_target_size: None,
+        content_uv_extent: None,
+        generation: 1,
+        commit_sequence: SurfaceCommitSequence::initial(),
+        buffer: CommittedSurfaceBuffer::dmabuf_handle(
+            BufferIdAllocator::default()
+                .allocate()
+                .ok_or_else(|| io::Error::other("private RGB identity exhausted"))?,
+            handle.clone(),
+        ),
+        viewport_source: None,
+        viewport_destination: None,
+        buffer_scale: 1,
+        buffer_transform: wayland_server::protocol::wl_output::Transform::Normal,
+        opaque_region: SurfaceOpaqueRegion::None,
+        damage: RenderableSurfaceDamage::Full,
+    };
+    let mut store = RgbColorStore::new(gl)?;
+    unsafe {
+        let old_draw = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
+        let old_read = gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
+        let old_active = gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
+        let old_pack = gl.get_parameter_buffer(glow::PIXEL_PACK_BUFFER_BINDING);
+        let old_alignment = gl.get_parameter_i32(glow::PACK_ALIGNMENT);
+        let old_row = gl.get_parameter_i32(glow::PACK_ROW_LENGTH);
+        let old_skip_rows = gl.get_parameter_i32(glow::PACK_SKIP_ROWS);
+        let old_skip_pixels = gl.get_parameter_i32(glow::PACK_SKIP_PIXELS);
+        let mut clear = [0.; 4];
+        gl.get_parameter_f32_slice(glow::COLOR_CLEAR_VALUE, &mut clear);
+        let mut scissor = [0; 4];
+        gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor);
+        let mask = gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK);
+        let enabled = DISABLED.map(|cap| gl.is_enabled(cap));
+        gl.active_texture(glow::TEXTURE0);
+        let old_tex = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
+        let result = (|| -> RendererResult<()> {
+            // Independently import producer and sampler views of the same
+            // private allocation. No caller-provided memory is written.
+            let producer = DmabufRenderTarget::import(egl, display, gl, importer, handle)?;
+            let reader = match DmabufRenderTarget::import(egl, display, gl, importer, handle) {
+                Ok(v) => v,
+                Err(e) => {
+                    producer.destroy(gl, egl, display);
+                    return Err(e.into());
+                }
+            };
+            let run = (|| -> RendererResult<()> {
+                gl.bind_texture(glow::TEXTURE_2D, Some(reader.texture()));
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::NEAREST as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAG_FILTER,
+                    glow::NEAREST as i32,
+                );
+                let colors = [
+                    [64u8, 32, 16, 128],
+                    [1, 0, 1, 1],
+                    [192, 64, 96, 255],
+                    [0, 0, 0, 0],
+                ];
+                let regions = [
+                    (0, 0, w / 2, h / 2),
+                    (w / 2, 0, w - w / 2, h / 2),
+                    (0, h / 2, w / 2, h - h / 2),
+                    (w / 2, h / 2, w - w / 2, h - h / 2),
+                ];
+                let mut pixels = vec![0u8; (size.width * size.height * 4) as usize];
+                for (iteration, (transfer, tf)) in [
+                    (SurfaceRgbTransfer::Linear, Transfer::Linear),
+                    (SurfaceRgbTransfer::Gamma22, Transfer::Gamma22),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(producer.framebuffer()));
+                    for cap in DISABLED {
+                        gl.disable(cap);
+                    }
+                    gl.enable(glow::SCISSOR_TEST);
+                    gl.color_mask(true, true, true, true);
+                    for (index, (x, y, width, height)) in regions.into_iter().enumerate() {
+                        let p = colors[(index + iteration) % 4];
+                        gl.scissor(x, y, width, height);
+                        gl.clear_color(
+                            p[0] as f32 / 255.,
+                            p[1] as f32 / 255.,
+                            p[2] as f32 / 255.,
+                            p[3] as f32 / 255.,
+                        );
+                        gl.clear(glow::COLOR_BUFFER_BIT);
+                    }
+                    gl.disable(glow::SCISSOR_TEST);
+                    if gl.get_error() != glow::NO_ERROR {
+                        return Err(io::Error::other("private RGB pattern write failed").into());
+                    }
+                    let producer_fence =
+                        NativeRenderFence::export_submission_fd(egl, display, gl, functions)?;
+                    let mut arg = DmabufSyncFile {
+                        flags: 2,
+                        fd: producer_fence.as_raw_fd(),
+                    };
+                    if libc::ioctl(handle.planes()[0].fd().as_raw_fd(), IMPORT_READ, &mut arg) < 0 {
+                        return Err(io::Error::last_os_error().into());
+                    }
+                    wait_native_acquire(
+                        egl,
+                        display,
+                        export_reader_acquire(handle.planes()[0].fd())?,
+                    )?;
+                    if !surface.buffer.set_rgb_transfer_candidate(transfer) {
+                        return Err(io::Error::other("private RGB tag rejected").into());
+                    }
+                    store.prepare(gl, &surface, reader.texture(), false)?;
+                    let completion =
+                        NativeRenderFence::export_submission_fd(egl, display, gl, functions)?;
+                    import_reader_completion(handle.planes()[0].fd(), completion.as_fd())?;
+                    let texture = store
+                        .texture(surface.surface_id)
+                        .ok_or_else(|| io::Error::other("private RGB conversion missing"))?;
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(store.fbo));
+                    gl.framebuffer_texture_2d(
+                        glow::READ_FRAMEBUFFER,
+                        glow::COLOR_ATTACHMENT0,
+                        glow::TEXTURE_2D,
+                        Some(texture),
+                        0,
+                    );
+                    if gl.check_framebuffer_status(glow::READ_FRAMEBUFFER)
+                        != glow::FRAMEBUFFER_COMPLETE
+                    {
+                        return Err(io::Error::other("private RGB readback incomplete").into());
+                    }
+                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                    gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+                    gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+                    gl.pixel_store_i32(glow::PACK_SKIP_ROWS, 0);
+                    gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, 0);
+                    gl.read_pixels(
+                        0,
+                        0,
+                        w,
+                        h,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(Some(&mut pixels)),
+                    );
+                    gl.framebuffer_texture_2d(
+                        glow::READ_FRAMEBUFFER,
+                        glow::COLOR_ATTACHMENT0,
+                        glow::TEXTURE_2D,
+                        None,
+                        0,
+                    );
+                    if gl.get_error() != glow::NO_ERROR {
+                        return Err(io::Error::other("private RGB readback failed").into());
+                    }
+                    let encoding = |transfer| RgbEncoding {
+                        gamut: Gamut::Srgb,
+                        transfer,
+                        peak_nits: 100.,
+                    };
+                    let reference = RgbTransform::new(encoding(tf), encoding(Transfer::Srgb))
+                        .map_err(|_| io::Error::other("private RGB reference unavailable"))?;
+                    for (index, actual) in pixels.chunks_exact(4).enumerate() {
+                        let x = index as i32 % w;
+                        let y = index as i32 / w;
+                        let p = colors[(usize::from(x >= w / 2)
+                            + 2 * usize::from(y >= h / 2)
+                            + iteration)
+                            % 4];
+                        let a = f64::from(p[3]);
+                        let rgb = if a == 0. {
+                            [0.; 3]
+                        } else {
+                            reference
+                                .evaluate([
+                                    f64::from(p[0]) / a,
+                                    f64::from(p[1]) / a,
+                                    f64::from(p[2]) / a,
+                                ])
+                                .map_err(|_| io::Error::other("private RGB reference failed"))?
+                        };
+                        if actual[3] != p[3]
+                            || (0..3).any(|c| actual[c].abs_diff((rgb[c] * a).round() as u8) > 1)
+                        {
+                            return Err(io::Error::other(format!(
+                                "private RGB mismatch {transfer:?} at {x},{y}: {actual:?}"
+                            ))
+                            .into());
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            // Diagnostic only: settle any enqueued reads/writes before
+            // deleting the private objects, also on failure.
+            gl.finish();
+            reader.destroy(gl, egl, display);
+            producer.destroy(gl, egl, display);
+            run
+        })();
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, old_draw);
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, old_read);
+        gl.bind_texture(glow::TEXTURE_2D, old_tex);
+        gl.active_texture(old_active);
+        gl.bind_buffer(glow::PIXEL_PACK_BUFFER, old_pack);
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, old_alignment);
+        gl.pixel_store_i32(glow::PACK_ROW_LENGTH, old_row);
+        gl.pixel_store_i32(glow::PACK_SKIP_ROWS, old_skip_rows);
+        gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, old_skip_pixels);
+        gl.clear_color(clear[0], clear[1], clear[2], clear[3]);
+        gl.scissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+        gl.color_mask(mask[0], mask[1], mask[2], mask[3]);
+        for (cap, on) in DISABLED.into_iter().zip(enabled) {
+            if on {
+                gl.enable(cap);
+            } else {
+                gl.disable(cap);
+            }
+        }
+        store.destroy(gl);
+        result
     }
 }
 

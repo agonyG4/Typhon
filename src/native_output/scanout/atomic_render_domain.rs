@@ -285,6 +285,37 @@ impl AtomicRenderDomainBootstrap {
             let (dmabuf_main_device_path, dmabuf_main_device) =
                 crate::egl_renderer::dmabuf::query_egl_main_device(egl, display)
                     .map_or((None, None), |(path, device)| (Some(path), Some(device)));
+            // Opt-in private allocation probe. No protocol capability or
+            // client-buffer authority is inferred from this result.
+            let scene = if std::env::var_os("TYPHON_RGB_PRIVATE_PROBE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                let mut scene = scene;
+                if let Some(device) = self.native_display.render_device.as_ref() {
+                    use oblivion_one::render_backend::buffer::{BufferSize, DrmFormat, DrmModifier};
+                    for candidate in self.renderable_dmabuf_formats.iter()
+                        .filter(|f| f.format == DrmFormat::Argb8888
+                            && f.modifier != DrmModifier::INVALID)
+                        .take(16)
+                    {
+                        let size = BufferSize::new(128, 256).unwrap();
+                        match scene.allocate_qualified_private_rgb_source(
+                            &gl, egl, display, device, size, candidate.modifier,
+                        ) {
+                            Ok(handle) => {
+                                eprintln!("Typhon private RGB probe {:#x}: passed", candidate.modifier.0);
+                                scene.retire_private_rgb_qualification(&gl, &handle);
+                            }
+                            Err(error) => eprintln!(
+                                "Typhon private RGB probe {:#x}: rejected: {error}", candidate.modifier.0
+                            ),
+                        }
+                    }
+                }
+                scene
+            } else {
+                scene
+            };
             let lifecycle_animation_available = scene.lifecycle_animation_available();
             let squash_animation_available = scene.squash_animation_available();
 
