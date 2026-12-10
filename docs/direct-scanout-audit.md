@@ -1905,3 +1905,33 @@ unqualified external DMA-BUF conversion and physical offload gated;
 prioritize independently verifiable renderer correctness and
 bounded production admission next. No production change,
 installation or restart.
+
+### P15.6 — special consumer admission and texture precedence
+
+Validate selected nonidentity snapshots before resource realization or
+wallpaper/YUV shortcuts. Reject a cursor, mixed YUV/RGB interpretation,
+unqualified DMA-BUF or conflicting canonical/lifecycle snapshots sharing
+one draw-layer ID. Compare content identity and exact DMA-BUF ownership;
+matching duplicate snapshots remain accepted. This is a renderer-level
+frame admission check, not protocol transaction admission.
+
+Only identity SHM may skip upload for wallpaper substitution. RGB
+converted/invalid entries have precedence over provider wallpaper,
+ordinary DMA-BUF, Vulkan YUV and external YUV draw routes. On identity
+transition remove the RGB entry before any shortcut. Nonidentity
+native CPU cursor upload, direct cursor DMA-BUF and GLES/Vulkan
+normalization plan creation are rejected until their color contract
+is qualified. Software/capture cursor nonidentity remains rejected by
+the renderer preflight; no claim that arbitrary cursor descriptions
+are supported.
+
+Tests on mixed worktree: four GLES color tests including wallpaper
+priority, invalidated output, conflicting lifecycle commit, cursor
+rejection and identity restoration; two cursor DMA-BUF layout tests,
+six GPU cursor tests, 21 wallpaper tests passed (one ignored).
+Controlled native pending-fence qualification passed three extents.
+Preflight adds a linear scan of inputs, conflict checks only for
+selected nonidentity surfaces; no new GPU allocation or synchronous
+wait for default sRGB. No performance delta measured. Public protocol,
+external arbitrary client admission and physical KMS offload remain
+gated. No install or restart.

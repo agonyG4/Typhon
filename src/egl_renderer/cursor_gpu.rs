@@ -37,6 +37,9 @@ impl CursorGpuPlan {
         output_transform: u32,
         limit: (u32, u32),
     ) -> io::Result<Self> {
+        if !surface.buffer.rgb_transfer().is_identity() {
+            return Err(io::Error::other("cursor color conversion not qualified"));
+        }
         let buffer = surface
             .dmabuf_handle()
             .ok_or_else(|| io::Error::other("cursor has no DMA-BUF"))?;

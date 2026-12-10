@@ -144,6 +144,9 @@ impl ResourceTextureView<'_> {
         &self,
         id: u32,
     ) -> Option<yuv_external::ExternalDraw> {
+        if self.rgb_color.is_some_and(|store| store.lookup(id).is_some()) {
+            return None;
+        }
         self.yuv_external?.draw(id)
     }
 
@@ -151,6 +154,9 @@ impl ResourceTextureView<'_> {
         &self,
         surface_id: u32,
     ) -> Option<glow::Texture> {
+        if let Some(texture) = self.rgb_color.and_then(|store| store.lookup(surface_id)) {
+            return texture;
+        }
         if self.wallpaper_surface == Some(surface_id) && self.wallpaper_texture.is_some() {
             return self.wallpaper_texture;
         }
@@ -160,9 +166,6 @@ impl ResourceTextureView<'_> {
             .and_then(|bridge| bridge.surface_texture(surface_id))
         {
             return Some(texture);
-        }
-        if let Some(texture) = self.rgb_color.and_then(|store| store.lookup(surface_id)) {
-            return texture;
         }
         match self.surfaces.get(&surface_id)? {
             EglSurfaceResource::Uploaded { image, .. } => Some(image.texture),

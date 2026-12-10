@@ -487,6 +487,147 @@ fn gles_surface_rgb_metadata_realizes_and_draws_normal_composition() {
 }
 
 #[test]
+fn gles_rgb_special_consumers_cannot_bypass_conversion() {
+    use super::*;
+    use crate::egl_renderer::{
+        geometry::SurfaceConsumerPlan,
+        resources::{ResourceTelemetry, surface::SurfaceResourceInputs},
+    };
+    use oblivion_one::render_backend::buffer::SurfaceRgbTransfer;
+    let mut h = GlesEffectTestHarness::new(2, 2);
+    let mut s = test_shm_surface(RenderableSurfaceDamage::Full);
+    assert!(s.buffer.set_rgb_transfer(SurfaceRgbTransfer::Linear));
+    let mut plan = SurfaceConsumerPlan::default();
+    plan.add_surface(s.surface_id);
+    plan.finish();
+    let mut stats = Default::default();
+    #[cfg(feature = "wallpaper-runtime")]
+    let wallpaper = unsafe { h.gl.create_texture().unwrap() };
+    #[cfg(feature = "wallpaper-runtime")]
+    {
+        h.renderer
+            .resources
+            .set_wallpaper_surface(Some(s.surface_id));
+        h.renderer.resources.set_wallpaper_texture(Some(wallpaper));
+        assert!(!h.renderer.resources.wallpaper_replaces_shm(&s));
+    }
+    let realize = |h: &mut GlesEffectTestHarness,
+                   canonical: &[RenderableSurface],
+                   lifecycle: &[RenderableSurface],
+                   cursor: Option<&RenderableSurface>,
+                   stats: &mut GlesSceneFrameStats| {
+        h.renderer
+            .resources
+            .realize_surface_resources_for_consumers(
+                &h.gl,
+                &h.egl,
+                h.display,
+                SurfaceResourceInputs {
+                    canonical,
+                    lifecycle,
+                    client_cursor: cursor,
+                },
+                &plan,
+                || false,
+                &[],
+                &mut ResourceTelemetry::new(stats),
+            )
+    };
+    realize(&mut h, std::slice::from_ref(&s), &[], None, &mut stats).unwrap();
+    let converted = h
+        .renderer
+        .resources
+        .texture_view()
+        .texture_for_surface(s.surface_id)
+        .unwrap();
+    #[cfg(feature = "wallpaper-runtime")]
+    assert_ne!(converted, wallpaper);
+    // Exact duplicate snapshots are harmless; conflicting ones must
+    // never overwrite a single draw-layer ID before the frame abort.
+    realize(
+        &mut h,
+        std::slice::from_ref(&s),
+        std::slice::from_ref(&s),
+        None,
+        &mut stats,
+    )
+    .unwrap();
+    let mut identity = s.clone();
+    assert!(identity.buffer.set_rgb_transfer(SurfaceRgbTransfer::Srgb));
+    assert!(
+        realize(
+            &mut h,
+            std::slice::from_ref(&identity),
+            std::slice::from_ref(&s),
+            None,
+            &mut stats
+        )
+        .is_err()
+    );
+    assert!(
+        h.renderer
+            .resources
+            .texture_view()
+            .texture_for_surface(s.surface_id)
+            .is_none()
+    );
+    realize(&mut h, std::slice::from_ref(&s), &[], None, &mut stats).unwrap();
+    let mut newer = s.clone();
+    newer.commit_sequence.0 += 1;
+    assert!(
+        realize(
+            &mut h,
+            std::slice::from_ref(&s),
+            std::slice::from_ref(&newer),
+            None,
+            &mut stats
+        )
+        .is_err()
+    );
+    assert!(
+        h.renderer
+            .resources
+            .texture_view()
+            .texture_for_surface(s.surface_id)
+            .is_none()
+    );
+    realize(&mut h, std::slice::from_ref(&s), &[], None, &mut stats).unwrap();
+    assert!(realize(&mut h, &[], &[], Some(&s), &mut stats).is_err());
+    assert!(
+        h.renderer
+            .resources
+            .texture_view()
+            .texture_for_surface(s.surface_id)
+            .is_none()
+    );
+    // Restoring sRGB must clear the invalid RGB entry before a wallpaper shortcut.
+    realize(
+        &mut h,
+        std::slice::from_ref(&identity),
+        &[],
+        None,
+        &mut stats,
+    )
+    .unwrap();
+    #[cfg(feature = "wallpaper-runtime")]
+    {
+        assert_eq!(
+            h.renderer
+                .resources
+                .texture_view()
+                .texture_for_surface(s.surface_id),
+            Some(wallpaper)
+        );
+        h.renderer.resources.set_wallpaper_texture(None);
+        unsafe {
+            h.gl.delete_texture(wallpaper);
+        }
+    }
+    #[cfg(not(feature = "wallpaper-runtime"))]
+    let _ = converted;
+}
+
+#[test]
 fn gles_premultiplied_shm_preserves_all_alpha_codes_and_composites() {
     use super::*;
     use crate::egl_renderer::{

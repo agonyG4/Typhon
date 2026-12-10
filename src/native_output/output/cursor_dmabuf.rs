@@ -19,6 +19,7 @@ pub(crate) enum CursorDmabufRejection {
     Geometry,
     Transform,
     Alpha,
+    Color,
 }
 
 impl CursorDmabufRejection {
@@ -30,6 +31,7 @@ impl CursorDmabufRejection {
             Self::Geometry => "geometry",
             Self::Transform => "transform_or_viewport",
             Self::Alpha => "alpha_multiplier",
+            Self::Color => "color_requires_composition",
         }
     }
 }
@@ -91,6 +93,9 @@ pub(crate) fn qualify_cursor_dmabuf(
     extent: (u32, u32),
 ) -> Result<CursorDmabufCandidate, CursorDmabufRejection> {
     use CursorDmabufRejection::*;
+    if !surface.buffer.rgb_transfer().is_identity() {
+        return Err(Color);
+    }
     let buffer = surface.dmabuf_handle().ok_or(NotDmabuf)?;
     if !surface.alpha_is_identity() {
         return Err(Alpha);

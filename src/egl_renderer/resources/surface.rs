@@ -270,6 +270,7 @@ impl RendererResourceState {
         self.wallpaper_texture.is_some()
             && self.wallpaper_surface == Some(surface.surface_id)
             && surface.cpu_pixels().is_some()
+            && surface.buffer.rgb_transfer().is_identity()
     }
 
     /// Run an infrequent pressure check, not a full-scene scan per repaint.
@@ -494,6 +495,23 @@ impl RendererResourceState {
         sync_states: &[SurfaceResourceSyncState],
         telemetry: &mut ResourceTelemetry<'_>,
     ) -> RendererResult<()> {
+        // Validate before mutation or wallpaper/YUV shortcuts. A draw-layer
+        // ID cannot select two different committed content snapshots.
+        let all = inputs.canonical.iter().chain(inputs.lifecycle).chain(inputs.client_cursor);
+        for surface in all.clone().filter(|s| !s.buffer.rgb_transfer().is_identity()
+            && consumers.surface_ids().binary_search(&s.surface_id).is_ok()) {
+            let admitted = match surface.dmabuf_handle() {
+                Some(_) => self.rgb_color.as_ref().is_some_and(|store| store.admits_dmabuf(egl, egl_display, surface, None)),
+                None => surface.buffer.supports_rgb_transfer(surface.buffer.rgb_transfer()),
+            };
+            let conflicting = all.clone().any(|other| other.surface_id == surface.surface_id
+                && !super::rgb_color::same_rgb_snapshot(surface, other));
+            if !admitted || conflicting || surface.buffer.yuv_conversion().is_some()
+                || inputs.client_cursor.is_some_and(|cursor| cursor.surface_id == surface.surface_id) {
+                if let Some(store) = self.rgb_color.as_mut() { store.invalidate(surface.surface_id); }
+                return Err(std::io::Error::other("RGB color resource outside admitted surface contract").into());
+            }
+        }
         #[cfg(feature = "vulkan-yuv")]
         let external_allowed = std::cell::OnceCell::new();
         for surface in inputs
@@ -508,6 +526,9 @@ impl RendererResourceState {
                 .is_err()
             {
                 continue;
+            }
+            if surface.buffer.rgb_transfer().is_identity() {
+                if let Some(store)=self.rgb_color.as_mut(){store.remove(gl,surface.surface_id);}
             }
             if !self.surfaces.cold_since.is_empty() {
                 self.surfaces.cold_since.remove(&surface.surface_id);
@@ -581,18 +602,6 @@ impl RendererResourceState {
                     }
                 }
             }
-            if !surface.buffer.rgb_transfer().is_identity() {
-                let admitted = match surface.dmabuf_handle() {
-                    Some(_) => self.rgb_color.as_ref().is_some_and(|store|store.admits_dmabuf(egl,egl_display,surface,None)),
-                    None => surface.buffer.supports_rgb_transfer(surface.buffer.rgb_transfer()),
-                };
-                if !admitted
-                    || inputs.client_cursor.is_some_and(|cursor| cursor.surface_id == surface.surface_id)
-                {
-                    if let Some(store)=self.rgb_color.as_mut(){store.invalidate(surface.surface_id);}
-                    return Err(std::io::Error::other("RGB color resource outside admitted surface contract").into());
-                }
-            }
             if let Err(error)=self.realize_surface_resource(gl, egl, egl_display, surface, sync_state, telemetry){
                 if let Some(store)=self.rgb_color.as_mut(){store.invalidate(surface.surface_id);}
                 return Err(error);
@@ -618,8 +627,6 @@ impl RendererResourceState {
                 } else {
                     store.prepare(gl, surface, source, sync_state.authoritative.then_some(sync_state.current_commit.0))?;
                 }
-            } else if let Some(store) = self.rgb_color.as_mut() {
-                store.remove(gl, surface.surface_id);
             }
         }
         self.publish_current_dmabuf_owner_metrics(telemetry);

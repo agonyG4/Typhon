@@ -71,6 +71,22 @@ impl Key {
     }
 }
 
+/// A surface ID is the draw-layer lookup key, not a content identity.
+pub(super) fn same_rgb_snapshot(a: &RenderableSurface, b: &RenderableSurface) -> bool {
+    a.surface_id == b.surface_id
+        && a.buffer_id() == b.buffer_id()
+        && a.generation == b.generation
+        && a.commit_sequence == b.commit_sequence
+        && a.buffer.rgb_transfer() == b.buffer.rgb_transfer()
+        && a.buffer_size() == b.buffer_size()
+        && a.buffer.shm_format() == b.buffer.shm_format()
+        && match (a.dmabuf_handle(), b.dmabuf_handle()) {
+            (Some(a), Some(b)) => a.same_owned_layout(b),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
 // Linux DMA_BUF_IOCTL_{EXPORT,IMPORT}_SYNC_FILE; only a single
 // validated plane is admitted here. Do not assume a descriptor is a
 // DMA-BUF just because the layout passes structural validation.

@@ -1212,6 +1212,9 @@ pub(crate) fn client_cursor_image(
     hotspot_y: i32,
     output_scale: f64,
 ) -> Option<Arc<CompositorCursorImage>> {
+    if !surface.buffer.rgb_transfer().is_identity() {
+        return None;
+    }
     // A viewport can crop or scale a cursor buffer. Until that transformation
     // is represented in the native image conversion, use software composition
     // rather than uploading an image with the wrong dimensions or hotspot.
