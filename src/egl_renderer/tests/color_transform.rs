@@ -1130,6 +1130,11 @@ pub(crate) fn qualify_native_rgb_source(
         format!("poll={ready}, revents={:#x}, info={info:?}", p.revents)
     };
     let post_failure = std::env::var_os("TYPHON_TEST_RGB_POST_FAILURE").is_some();
+    let consumer_first_retry = std::env::var_os("TYPHON_TEST_RGB_CONSUMER_FIRST_RETRY").is_some();
+    assert!(
+        !consumer_first_retry || post_failure,
+        "consumer-first retry requires post-failure inspection"
+    );
     assert!(
         !post_failure || (trace_source && !trace_producer && !trace_async_producer),
         "post-failure capture requires raw consumer tracing without prior producer capture"
@@ -1713,13 +1718,6 @@ pub(crate) fn qualify_native_rgb_source(
                             // Keep the original rejection even if a subsequent read
                             // makes the content visible or the diagnostic itself fails.
                             let inspect = (|| -> RendererResult<()> {
-                                commands_tx
-                                    .send(ProducerCommand::Inspect(iteration))
-                                    .map_err(std::io::Error::other)?;
-                                inspected_rx
-                                    .recv_timeout(std::time::Duration::from_secs(5))
-                                    .map_err(std::io::Error::other)?
-                                    .map_err(std::io::Error::other)?;
                                 let raw = raw_output.expect("post-failure raw output");
                                 let sample =
                                     |stage: &str, texture: glow::Texture| -> RendererResult<()> {
@@ -1759,6 +1757,18 @@ pub(crate) fn qualify_native_rgb_source(
                                         report_raw(stage, iteration, &pixels);
                                         Ok(())
                                     };
+                                // No producer command, new import, or new write before this
+                                // optional retry. Keep the original failure regardless.
+                                if consumer_first_retry {
+                                    sample("consumer-only original retry", target.texture())?;
+                                }
+                                commands_tx
+                                    .send(ProducerCommand::Inspect(iteration))
+                                    .map_err(std::io::Error::other)?;
+                                inspected_rx
+                                    .recv_timeout(std::time::Duration::from_secs(5))
+                                    .map_err(std::io::Error::other)?
+                                    .map_err(std::io::Error::other)?;
                                 sample("original import retry", target.texture())?;
                                 let fresh=crate::egl_renderer::screencopy_blit::DmabufRenderTarget::import(
                                     egl,display,gl,

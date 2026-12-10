@@ -2231,3 +2231,29 @@ and separate producer submission/visibility controls.
 Five GLES color regressions passed; debug test binary compiled.
 Keep the production admission gate closed; no production change,
 offload, protocol activation, installation or restart.
+
+### P15.7 — consumer-only retry before producer inspection
+
+Add TYPHON_TEST_RGB_CONSUMER_FIRST_RETRY, requiring the existing
+post-failure mode. After the first raw mismatch, sample the same
+consumer import again before sending any producer inspection
+command or importing a fresh image. The producer is still waiting
+for a command; no second write is permitted. The initial failure
+verdict remains unchanged irrespective of subsequent captures.
+
+RTX 3060 Ti, NVIDIA 620.85.02, AR24 modifier
+0x0300000000606010: three rounds of 48 allocations, 44/48,
+47/48 and 43/48 initially passed (134/144). Ten initial failures
+(four 64x64, one 128x256, five 257x129). All ten consumer-only
+retries matched all 214,917 expected pixels, before intervention
+in the producer. Subsequent producer framebuffer, original import
+and fresh import captures also matched 214,917 pixels each.
+No incomplete inspections. This demonstrates recovery without
+producer-side readback, glFinish or reimport in the observed cases.
+It does not distinguish elapsed time from additional consumer GL
+operations or establish a safe retry policy for arbitrary content.
+No production retry, additional waits or new qualification.
+Debug binary compiled and five GLES color regressions passed.
+Next isolate retry timing and individual consumer operations,
+without treating a correct second sample as initial qualification.
+No installation, restart, public protocol or offload activation.
