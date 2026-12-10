@@ -16,7 +16,9 @@ use crate::gpu_residency::{
 use glow::HasContext;
 use khronos_egl as egl;
 use oblivion_one::{
-    compositor::RenderableSurface,
+    compositor::{
+        RenderableSurface, RenderableSurfaceDamage, SurfaceDamageRect, SurfaceResourceSyncState,
+    },
     native::kms::color_transform::{Gamut, RgbEncoding, RgbTransform, Transfer},
     render_backend::buffer::{BufferId, DmabufBufferHandle, DrmFormat, SurfaceRgbTransfer},
 };
@@ -68,6 +70,14 @@ impl Key {
     }
     fn matches_surface(self, surface: &RenderableSurface) -> bool {
         self == Self::new(surface, self.source)
+    }
+    fn same_conversion(self, next: Self) -> bool {
+        self.surface_id == next.surface_id
+            && self.id == next.id
+            && self.transfer == next.transfer
+            && self.source == next.source
+            && self.size == next.size
+            && self.preserve_alpha == next.preserve_alpha
     }
 }
 
@@ -193,6 +203,68 @@ fn precomputed_transform(transfer: Transfer) -> RendererResult<GlesRgbTransform>
         .ok_or_else(|| io::Error::other("RGB shader transform unavailable").into())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConversionDamage {
+    Full,
+    Empty,
+    Rect(SurfaceDamageRect),
+}
+
+fn conversion_damage(
+    entry: Option<&Entry>,
+    key: Key,
+    surface: &RenderableSurface,
+    sync: Option<SurfaceResourceSyncState>,
+) -> ConversionDamage {
+    let Some((entry, sync)) = entry.zip(sync) else {
+        return ConversionDamage::Full;
+    };
+    if !sync.authoritative
+        || sync.surface_id != key.surface_id
+        || surface.cpu_pixels().is_none()
+        || !entry.key.same_conversion(key)
+        || !entry
+            .journal_commit
+            .zip(sync.complete_since)
+            .is_some_and(|(old, floor)| floor.0 <= old && old < sync.current_commit.0)
+    {
+        return ConversionDamage::Full;
+    }
+    match &surface.damage {
+        RenderableSurfaceDamage::Empty => ConversionDamage::Empty,
+        RenderableSurfaceDamage::Partial(rects) if rects.len() <= 32 => {
+            // Bound the number of GPU draws to one. Convert a conservative
+            // bounding rectangle, using a full pass when it is too large.
+            let (w, h) = key.size;
+            let (mut x, mut y, mut right, mut bottom) = (w, h, 0, 0);
+            for rect in rects {
+                let r = rect.x.saturating_add(rect.width).min(w);
+                let b = rect.y.saturating_add(rect.height).min(h);
+                if r <= rect.x || b <= rect.y {
+                    continue;
+                }
+                x = x.min(rect.x);
+                y = y.min(rect.y);
+                right = right.max(r);
+                bottom = bottom.max(b);
+            }
+            if right <= x || bottom <= y {
+                return ConversionDamage::Empty;
+            }
+            if u64::from(right - x) * u64::from(bottom - y) > u64::from(w) * u64::from(h) / 2 {
+                return ConversionDamage::Full;
+            }
+            ConversionDamage::Rect(SurfaceDamageRect {
+                x,
+                y,
+                width: right - x,
+                height: bottom - y,
+            })
+        }
+        _ => ConversionDamage::Full,
+    }
+}
+
 struct Entry {
     key: Key,
     texture: glow::Texture,
@@ -279,6 +351,7 @@ impl RgbColorStore {
     pub(super) fn invalidate(&mut self, id: u32) {
         if let Some(entry) = self.entries.get_mut(&id) {
             entry.valid = false;
+            entry.journal_commit = None;
         }
     }
     pub(super) fn remove(&mut self, gl: &glow::Context, id: u32) {
@@ -320,7 +393,12 @@ impl RgbColorStore {
                 if present & (1u16 << index) == 0 {
                     self.remove(gl, id);
                 } else if !exact {
-                    self.invalidate(id);
+                    // Hide the stale draw result but retain the successfully
+                    // converted journal baseline. Admission checks decide
+                    // whether it can be used for a partial refresh.
+                    if let Some(entry) = self.entries.get_mut(&id) {
+                        entry.valid = false;
+                    }
                 }
             }
         }
@@ -607,6 +685,39 @@ impl RgbColorStore {
         source: glow::Texture,
         journal_commit: Option<u64>,
     ) -> RendererResult<()> {
+        self.prepare_with_damage(gl, surface, source, journal_commit, None)
+    }
+
+    pub(super) fn prepare_shm(
+        &mut self,
+        gl: &glow::Context,
+        surface: &RenderableSurface,
+        source: glow::Texture,
+        sync: SurfaceResourceSyncState,
+        allow_partial: bool,
+    ) -> RendererResult<()> {
+        if !allow_partial {
+            // Source recreation can recycle the same numeric GL texture
+            // name. Never permit an exact-key hit without source continuity.
+            self.invalidate(surface.surface_id);
+        }
+        self.prepare_with_damage(
+            gl,
+            surface,
+            source,
+            sync.authoritative.then_some(sync.current_commit.0),
+            allow_partial.then_some(sync),
+        )
+    }
+
+    fn prepare_with_damage(
+        &mut self,
+        gl: &glow::Context,
+        surface: &RenderableSurface,
+        source: glow::Texture,
+        journal_commit: Option<u64>,
+        sync: Option<SurfaceResourceSyncState>,
+    ) -> RendererResult<()> {
         let transfer = surface.buffer.rgb_transfer();
         if transfer.is_identity() {
             self.remove(gl, surface.surface_id);
@@ -620,6 +731,24 @@ impl RgbColorStore {
                 .get(&surface.surface_id)
                 .is_some_and(|e| e.valid && e.key == key && e.journal_commit == journal_commit)
         {
+            return Ok(());
+        }
+        let damage = conversion_damage(self.entries.get(&surface.surface_id), key, surface, sync);
+        if damage == ConversionDamage::Empty {
+            let error = unsafe { gl.get_error() };
+            if error != glow::NO_ERROR {
+                self.invalidate(surface.surface_id);
+                return Err(
+                    io::Error::other(format!("RGB empty update GL error {error:#x}")).into(),
+                );
+            }
+            let entry = self
+                .entries
+                .get_mut(&surface.surface_id)
+                .expect("damage baseline");
+            entry.key = key;
+            entry.journal_commit = journal_commit;
+            entry.valid = true;
             return Ok(());
         }
         self.invalidate(surface.surface_id);
@@ -657,6 +786,16 @@ impl RgbColorStore {
             gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
             let mask = gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK);
             let enabled = DISABLED.map(|cap| gl.is_enabled(cap));
+            let partial = if let ConversionDamage::Rect(rect) = damage {
+                Some(rect)
+            } else {
+                None
+            };
+            let mut old_scissor = [0; 4];
+            if partial.is_some() {
+                gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut old_scissor);
+            }
+
             let active_changed = old_active != glow::TEXTURE0;
             if active_changed {
                 gl.active_texture(glow::TEXTURE0);
@@ -755,6 +894,17 @@ impl RgbColorStore {
                         gl.uniform_3_f32_slice(Some(loc), row);
                     }
                 }
+                if let Some(rect) = partial {
+                    // SHM upload row zero is GL texture row zero, and the
+                    // prepass uses texelFetch(gl_FragCoord.xy) without a flip.
+                    gl.scissor(
+                        rect.x as i32,
+                        rect.y as i32,
+                        rect.width as i32,
+                        rect.height as i32,
+                    );
+                    gl.enable(glow::SCISSOR_TEST);
+                }
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 let error = gl.get_error();
                 if error != glow::NO_ERROR {
@@ -777,6 +927,15 @@ impl RgbColorStore {
                 gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, old_fbo);
             }
             if draw_state_applied {
+                if partial.is_some() {
+                    gl.disable(glow::SCISSOR_TEST);
+                    gl.scissor(
+                        old_scissor[0],
+                        old_scissor[1],
+                        old_scissor[2],
+                        old_scissor[3],
+                    );
+                }
                 if program_changed {
                     gl.use_program(old_program);
                 }
@@ -1226,6 +1385,209 @@ mod tests {
             damage: RenderableSurfaceDamage::Full,
         };
         surface
+    }
+
+    #[test]
+    fn rgb_partial_damage_matches_full_conversion_and_restores_scissor() {
+        use crate::egl_renderer::tests::GlesEffectTestHarness;
+        use oblivion_one::{
+            compositor::SurfaceCommitCounter,
+            render_backend::buffer::{BufferSize, CommittedSurfaceBuffer},
+        };
+        let h = GlesEffectTestHarness::new(2, 2);
+        let gl = &h.gl;
+        let mut store = RgbColorStore::new(gl).unwrap();
+        let mut reference = RgbColorStore::new(gl).unwrap();
+        let mut surface = rgb_test_surface();
+        let (w, hgt) = (8, 6);
+        let size = BufferSize::new(w, hgt).unwrap();
+        let id = surface.buffer_identity().clone();
+        let sync = |floor: Option<u64>, current, authoritative| SurfaceResourceSyncState {
+            surface_id: 7,
+            complete_since: floor.map(SurfaceCommitCounter),
+            current_commit: SurfaceCommitCounter(current),
+            authoritative,
+        };
+        unsafe {
+            let source = gl.create_texture().unwrap();
+            let fbo = gl.create_framebuffer().unwrap();
+            gl.bind_texture(glow::TEXTURE_2D, Some(source));
+            gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, w as i32, hgt as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            let upload = |pixels: &[u8]| {
+                gl.bind_texture(glow::TEXTURE_2D, Some(source));
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    w as i32,
+                    hgt as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(pixels)),
+                );
+            };
+            let read = |texture: glow::Texture| {
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+                gl.framebuffer_texture_2d(
+                    glow::READ_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(texture),
+                    0,
+                );
+                assert_eq!(
+                    gl.check_framebuffer_status(glow::READ_FRAMEBUFFER),
+                    glow::FRAMEBUFFER_COMPLETE
+                );
+                let mut out = vec![0u8; (w * hgt * 4) as usize];
+                gl.read_pixels(
+                    0,
+                    0,
+                    w as i32,
+                    hgt as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut out)),
+                );
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+                out
+            };
+            for (format, transfer) in [
+                (DrmFormat::Argb8888, SurfaceRgbTransfer::Linear),
+                (DrmFormat::Xrgb8888, SurfaceRgbTransfer::Gamma22),
+            ] {
+                let mut pixels = vec![0u8; (w * hgt * 4) as usize];
+                for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
+                    p.copy_from_slice(&[(i * 3 % 97) as u8, 32, 64, 128]);
+                }
+                surface.buffer = CommittedSurfaceBuffer::shm_snapshot_with_format(
+                    id.clone(),
+                    size,
+                    vec![0; (w * hgt) as usize],
+                    format,
+                );
+                assert!(surface.buffer.set_rgb_transfer(transfer));
+                surface.generation += 1;
+                surface.damage = RenderableSurfaceDamage::Full;
+                upload(&pixels);
+                store
+                    .prepare_shm(gl, &surface, source, sync(None, 1, true), false)
+                    .unwrap();
+                let before = read(store.texture(7).unwrap());
+                let rect = SurfaceDamageRect {
+                    x: 2,
+                    y: 3,
+                    width: 3,
+                    height: 2,
+                };
+                for y in rect.y..rect.y + rect.height {
+                    for x in rect.x..rect.x + rect.width {
+                        let i = ((y * w + x) * 4) as usize;
+                        pixels[i..i + 4].copy_from_slice(&[8, 17, 23, 32]);
+                    }
+                }
+                upload(&pixels);
+                surface.generation += 1;
+                surface.commit_sequence.0 += 1;
+                surface.damage = RenderableSurfaceDamage::Partial(vec![rect]);
+                store.retain(gl, std::iter::once(&surface));
+                assert_eq!(store.lookup(7), Some(None));
+                let key = Key::new(&surface, source);
+                assert_eq!(
+                    conversion_damage(
+                        store.entries.get(&7),
+                        key,
+                        &surface,
+                        Some(sync(Some(1), 2, true))
+                    ),
+                    ConversionDamage::Rect(rect)
+                );
+                gl.scissor(1, 2, 3, 4);
+                gl.enable(glow::SCISSOR_TEST);
+                store
+                    .prepare_shm(gl, &surface, source, sync(Some(1), 2, true), true)
+                    .unwrap();
+                assert!(gl.is_enabled(glow::SCISSOR_TEST));
+                let mut box_ = [0; 4];
+                gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut box_);
+                assert_eq!(box_, [1, 2, 3, 4]);
+                let after = read(store.texture(7).unwrap());
+                reference.prepare(gl, &surface, source, None).unwrap();
+                assert_eq!(after, read(reference.texture(7).unwrap()));
+                assert_ne!(before, after);
+                for y in 0..hgt {
+                    for x in 0..w {
+                        if !(rect.x..rect.x + rect.width).contains(&x)
+                            || !(rect.y..rect.y + rect.height).contains(&y)
+                        {
+                            let i = ((y * w + x) * 4) as usize;
+                            assert_eq!(&before[i..i + 4], &after[i..i + 4]);
+                        }
+                    }
+                }
+                surface.generation += 1;
+                surface.commit_sequence.0 += 1;
+                surface.damage = RenderableSurfaceDamage::Empty;
+                store.retain(gl, std::iter::once(&surface));
+                assert_eq!(
+                    conversion_damage(
+                        store.entries.get(&7),
+                        Key::new(&surface, source),
+                        &surface,
+                        Some(sync(Some(2), 3, true))
+                    ),
+                    ConversionDamage::Empty
+                );
+                store
+                    .prepare_shm(gl, &surface, source, sync(Some(2), 3, true), true)
+                    .unwrap();
+                assert_eq!(read(store.texture(7).unwrap()), after);
+                surface.damage = RenderableSurfaceDamage::Partial(vec![rect]);
+                for st in [
+                    sync(None, 4, true),
+                    sync(Some(4), 5, true),
+                    sync(Some(3), 2, true),
+                    sync(Some(3), 4, false),
+                ] {
+                    assert_eq!(
+                        conversion_damage(
+                            store.entries.get(&7),
+                            Key::new(&surface, source),
+                            &surface,
+                            Some(st)
+                        ),
+                        ConversionDamage::Full
+                    );
+                }
+                store.invalidate(7);
+                assert_eq!(
+                    conversion_damage(
+                        store.entries.get(&7),
+                        Key::new(&surface, source),
+                        &surface,
+                        Some(sync(Some(3), 4, true))
+                    ),
+                    ConversionDamage::Full
+                );
+                gl.disable(glow::SCISSOR_TEST);
+            }
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(source);
+        }
+        store.destroy(gl);
+        reference.destroy(gl);
     }
 
     #[test]

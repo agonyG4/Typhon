@@ -2081,3 +2081,31 @@ Cache hit 276.9 -> 293.5 ns, 277.8 -> 291.2 ns,
 Small sequential benchmark sample, mixed worktree/live GPU,
 not a statistically controlled whole-compositor speedup.
 No public protocol, physical offload, install or restart.
+
+### P15.7 — authoritative SHM damage-scoped RGB conversion
+
+Keep a completed conversion journal baseline independently of
+draw visibility: reconciliation hides stale output but a real
+failure invalidates its journal evidence. Require canonical SHM,
+authoritative complete damage coverage, increasing commit counter,
+same surface/buffer/texture/extent/transfer/alpha storage and
+continuity of the uploaded source (reuse or incremental upload).
+Source recreation/full resync forces full conversion even if GL
+recycles the numeric name. Empty damage advances the exact
+snapshot without a draw. Up to 32 rectangles are conservatively
+bounded into one scissor rectangle; if it covers more than half
+the texture, or history/identity is uncertain, redraw the whole
+texture. Preserve scissor state and texture row orientation.
+DMA-BUF remains full-conversion only; no change to its fence contract.
+
+Mixed-worktree GLES test compares partial versus complete output
+for asymmetric 8x6 ARGB Linear and XRGB Gamma22 snapshots, exact
+outside-damage pixels, empty damage, lost history, counter rollback,
+untrusted journal and invalidated baseline, and scissor restoration.
+Four GLES color regressions and GL state test passed; serialized
+producer native controlled fence diagnostic 3/3 extents and
+70,017 actual packed resource pixels passed. No end-to-end
+partial-update timing measurement or independent full renderer
+integration stress yet. Earlier concurrent DMA-BUF corruption
+remains unresolved. No public protocol, physical offload,
+installation or restart.

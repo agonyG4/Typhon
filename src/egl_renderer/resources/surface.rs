@@ -602,6 +602,23 @@ impl RendererResourceState {
                     }
                 }
             }
+            // Partial color conversion is only legal when the uploaded
+            // SHM source also retains a proven damage baseline. A source
+            // recreation or full resync forces a complete RGB refresh.
+            let partial_shm_source = if !surface.buffer.rgb_transfer().is_identity()
+                && self.rgb_color.is_some() && surface.cpu_pixels().is_some() && sync_state.authoritative
+                && inputs.canonical.iter().any(|current| super::rgb_color::same_rgb_snapshot(current,surface))
+            {
+                self.surfaces.resources.get(&surface.surface_id).and_then(|resource| {
+                    match resource {
+                        EglSurfaceResource::Uploaded { image, shm_synced_commit: Some(_) }
+                            if matches!(resource.update_for(surface,sync_state),
+                                EglSurfaceResourceUpdate::Reuse | EglSurfaceResourceUpdate::ReuseShm | EglSurfaceResourceUpdate::UploadDamage)
+                            => Some(image.texture),
+                        _ => None,
+                    }
+                })
+            } else {None};
             if let Err(error)=self.realize_surface_resource(gl, egl, egl_display, surface, sync_state, telemetry){
                 if let Some(store)=self.rgb_color.as_mut(){store.invalidate(surface.surface_id);}
                 return Err(error);
@@ -625,7 +642,7 @@ impl RendererResourceState {
                 if let Some(handle) = surface.dmabuf_handle() {
                     store.prepare_dmabuf(gl, egl, egl_display, surface, source, handle, sync_state.authoritative.then_some(sync_state.current_commit.0))?;
                 } else {
-                    store.prepare(gl, surface, source, sync_state.authoritative.then_some(sync_state.current_commit.0))?;
+                    store.prepare_shm(gl, surface, source, sync_state, partial_shm_source == Some(source))?;
                 }
             }
         }
