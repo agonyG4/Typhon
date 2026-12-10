@@ -712,3 +712,36 @@ fn rgb_tree_projection_uses_preceding_attachment_and_description_reset() {
     nodes[1].1.rgb_transfer=Some(SurfaceRgbTransfer::Srgb);
     assert!(state.surface_tree_rgb_publication_rejection(&nodes).is_none());
 }
+
+#[test]
+fn rgb_cursor_role_rejection_preserves_precommitted_content_and_role() {
+    use crate::render_backend::buffer::SurfaceRgbTransfer;
+    let mut state = CompositorState::default();
+    let (display, client, id) = test_surface_and_client(&mut state);
+    let mut pending = test_pending_shm_buffer(&mut state, &client, &display.handle(), 2, 16, 16);
+    let buffer_id = pending.data.buffer_id();
+    pending.rgb_transfer = SurfaceRgbTransfer::Linear;
+    state.current_surface_buffers.insert(id, CurrentSurfaceBuffer::Unmaterialized(pending));
+    let generation = state.render_generation;
+    assert_eq!(state.assign_surface_role(id, SurfaceRole::Cursor), Err(SurfaceRoleError::CursorColorContract));
+    assert_eq!(state.surface_role(id), SurfaceRole::Unassigned);
+    assert!(state.permanent_surface_role(id).is_none());
+    assert!(!state.is_cursor_surface(id));
+    assert_eq!(state.render_generation, generation);
+    let current = state.current_surface_buffers.get_mut(&id).unwrap();
+    assert_eq!(current.buffer_id(), buffer_id);
+    assert_eq!(current.rgb_transfer(), SurfaceRgbTransfer::Linear);
+    current.set_rgb_transfer(SurfaceRgbTransfer::Srgb);
+    state.assign_surface_role(id, SurfaceRole::Cursor).unwrap();
+    // A permanent role alone must reject queued nonidentity commits,
+    // even if a cursor selection has not yet populated its ID set.
+    assert!(!state.is_cursor_surface(id));
+    let mut commit = test_mergeable_commit(1);
+    commit.rgb_transfer = Some(SurfaceRgbTransfer::Gamma22);
+    assert!(state.surface_tree_rgb_publication_rejection(&[(id, commit)]).is_some());
+    // Defense in depth for a stale or synthetic already-assigned role.
+    state.current_surface_buffers.get_mut(&id).unwrap().set_rgb_transfer(SurfaceRgbTransfer::Linear);
+    assert!(!state.adopt_current_cursor_surface_content(id));
+    assert!(!state.client_cursor_surfaces.contains_key(&id));
+    assert_eq!(state.current_surface_buffers.get(&id).unwrap().buffer_id(), buffer_id);
+}

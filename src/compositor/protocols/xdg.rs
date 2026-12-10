@@ -17,7 +17,7 @@ fn xdg_surface_role_error(error: SurfaceRoleError) -> xdg_surface::Error {
         SurfaceRoleError::MissingXdgAssociation | SurfaceRoleError::MissingSurface => {
             xdg_surface::Error::NotConstructed
         }
-        SurfaceRoleError::MissingParent | SurfaceRoleError::Cycle => {
+        SurfaceRoleError::MissingParent | SurfaceRoleError::Cycle | SurfaceRoleError::CursorColorContract => {
             xdg_surface::Error::NotConstructed
         }
     }

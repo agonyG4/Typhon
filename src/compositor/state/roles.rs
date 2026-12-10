@@ -358,6 +358,7 @@ pub(in crate::compositor) enum SurfaceRoleError {
     Cycle,
     XdgAssociationExists,
     MissingXdgAssociation,
+    CursorColorContract,
 }
 
 impl SurfaceRoleError {
@@ -369,6 +370,7 @@ impl SurfaceRoleError {
                 requested.label()
             ),
             Self::MissingSurface => "wl_surface is not known to this compositor".to_string(),
+            Self::CursorColorContract => "cursor color conversion is not qualified".to_string(),
             Self::MissingParent => "parent wl_surface is not known to this compositor".to_string(),
             Self::Cycle => "subsurface parent relationship would create a cycle".to_string(),
             Self::XdgAssociationExists => "wl_surface already has an xdg_surface".to_string(),
@@ -730,6 +732,16 @@ impl CompositorState {
             if self.subsurface_role_would_cycle(surface_id, parent_id) {
                 return Err(SurfaceRoleError::Cycle);
             }
+        }
+
+        // A precommitted unassigned surface may become a cursor without
+        // another wl_surface.commit. Reject before reserving a role or
+        // altering cursor selection, rather than reinterpreting its pixels.
+        if matches!(requested, SurfaceRole::Cursor)
+            && self.current_surface_buffers.get(&surface_id)
+                .is_some_and(|buffer| !buffer.rgb_transfer().is_identity())
+        {
+            return Err(SurfaceRoleError::CursorColorContract);
         }
 
         let current = self.surface_role_for_error(surface_id);

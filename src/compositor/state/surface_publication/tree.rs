@@ -78,7 +78,8 @@ impl CompositorState {
                 Some(PendingSurfaceAttachment::RemoveContent)=>(true,None),
                 None=>(current.is_none_or(|b|b.is_shm() && b.supports_rgb_transfer(transfer)),current.map(|b|b.buffer_id())),
             };
-            if !supported || conversion.is_some() || self.is_cursor_surface(*id){
+            if !supported || conversion.is_some() || self.is_cursor_surface(*id)
+                || self.permanent_surface_role(*id)==Some(PermanentSurfaceRole::Cursor){
                 return Some((*id,commit.commit_sequence,buffer_id));
             }
         }

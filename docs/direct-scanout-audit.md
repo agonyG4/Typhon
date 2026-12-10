@@ -1960,3 +1960,33 @@ SHM versus DMA-BUF attachment, cursor and identity reset.
 This does not prove admission of arbitrary client descriptions,
 post-publication cursor role changes, GPU availability or physical
 KMS offload. Public protocol remains gated. No installation/restart.
+
+### P15.6 — post-publication cursor role admission
+
+Reject assignment of a cursor role to a surface with precommitted
+nonidentity RGB content before changing the permanent role or scene
+metadata. Defensively reject adoption of existing nonidentity content
+before materializing or cloning the current attachment. Whole-tree
+color admission now checks the permanent cursor role as well as the
+selected cursor ID set, including commits queued before role assignment.
+Do not reinterpret the published buffer or discard the old role.
+This is internal admission, not support for arbitrary cursor descriptions.
+
+Mixed-worktree library tests: new role rejection test 1/1 (included
+in surface_tree 83/83), image_color_wire 1/1 (versions 1 and 3).
+Cursor filter 245/248, with three repeatable failures in resize
+cursor restoration: custom_client_cursor_is_restored_after_resize,
+hidden_client_cursor_is_overridden_during_resize, and
+hidden_client_cursor_state_is_restored_after_resize. Existing ordinary
+precommitted adoption and cursor commit/identity tests passed.
+The three failures were reproduced individually; no isolated baseline
+build was performed, so their origin is not established. Preserve
+concurrent cursor/interaction changes rather than masking failures.
+
+Protocol review: vendored wayland-protocols 0.32.13
+color-management-v1 set_image_description requires acceptance of
+every ready image description. Internal SHM-only nonidentity
+admission, arbitrary external DMA-BUF restrictions and unsupported
+cursor conversion cannot satisfy a general nonidentity advertisement.
+Keep qualified_native.color_management false; no new public flag,
+KMS offload, installation or restart.

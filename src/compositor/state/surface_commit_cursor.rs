@@ -12,9 +12,13 @@ impl CompositorState {
             return false;
         }
 
-        let Some(current) = self.current_surface_buffers.get(&surface_id).cloned() else {
+        let Some(current) = self.current_surface_buffers.get(&surface_id) else {
             return false;
         };
+        if !current.rgb_transfer().is_identity() {
+            return false;
+        }
+        let current = current.clone();
         let (materialized, shm_release, copy_to_release_us) = match current {
             CurrentSurfaceBuffer::Materialized(materialized) => (materialized, None, 0),
             CurrentSurfaceBuffer::Unmaterialized(pending) => {
