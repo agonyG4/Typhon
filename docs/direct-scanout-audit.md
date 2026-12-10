@@ -1518,3 +1518,34 @@ LINEAR-only. No Wayland global, offload, installation, restart or
 physical display state changes. Next: qualify actual resource prepass
 for tiled allocations with scoped runtime layout evidence and separate
 producer context, then premultiplied alpha.
+
+### P15.6 — scoped RGB DMA-BUF admission and actual resource prepass
+
+Separate structural eligibility (opaque, explicit single-plane RGB
+layout) from renderer admission. Retain the previous narrow LINEAR
+publication contract; the internal candidate setter is not publication
+authority. For nonidentity DMA-BUF, the real resource realization
+requires a matching scoped qualification before import, and the
+conversion store rechecks it before submitting the read. Evidence
+pins the exact immutable plane ownership and matches current EGL
+display/context. A separately imported alias with identical metadata
+cannot inherit it. The bounded registry retires evidence when no live
+nonidentity surface retains the qualified source. Ordinary sRGB
+allocates no qualification objects and performs no qualification ioctl.
+
+The evidence producer is deliberately test-only; no production
+nonidentity DMA-BUF route can yet publish a qualification. Even the
+previous experimental LINEAR path now requires evidence. The protocol
+remains sRGB-only and hidden. The native GBM diagnostic now runs the
+actual RGB10_A2 surface resource conversion for every successful
+format/modifier/extent, checks the stored texture against the RGB
+reference (within one output code/channel), and rejects missing,
+independent alias and retired qualifications. 64 resource cases passed
+on the RTX 3060 Ti; 16 pairs across all three extents, with the larger
+dimensions also passing for the eight previously extent-dependent
+pairs. LINEAR and 64x64 14/15 variants remain rejected by the native
+probe. The earlier ignored surfaceless LINEAR-only test is superseded
+by this native test. No global modifier allowlist, independent
+producer-context proof, alpha admission, actual KMS offload or
+installation/restart. This is integration of the gated prepass, not
+public Wayland or hardware activation.

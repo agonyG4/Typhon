@@ -358,6 +358,19 @@ impl RendererResourceState {
         bridge.release(gl, egl, display, lease)
     }
 
+    /// Explicit qualification harness only. Production does not yet have
+    /// an authorized nonidentity DMA-BUF qualification producer.
+    #[cfg(test)]
+    pub(in crate::egl_renderer) fn record_qualified_rgb_source(
+        &mut self, gl:&glow::Context, egl:&EglInstance, display:egl::Display,
+        handle:&oblivion_one::render_backend::buffer::DmabufBufferHandle,
+    )->RendererResult<()> {
+        if self.rgb_color.is_none(){
+            self.rgb_color=Some(Box::new(rgb_color::RgbColorStore::new(gl)?));
+        }
+        self.rgb_color.as_mut().unwrap().record_qualified_source(egl,display,handle)
+    }
+
     pub(in crate::egl_renderer) fn texture_view(&self) -> ResourceTextureView<'_> {
         ResourceTextureView {
             surfaces: &self.surfaces.resources,

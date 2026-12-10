@@ -581,13 +581,19 @@ impl RendererResourceState {
                     }
                 }
             }
-            self.realize_surface_resource(gl, egl, egl_display, surface, sync_state, telemetry)?;
             if !surface.buffer.rgb_transfer().is_identity() {
-                if !surface.buffer.supports_rgb_transfer(surface.buffer.rgb_transfer())
+                let admitted = match surface.dmabuf_handle() {
+                    Some(handle) => self.rgb_color.as_ref().is_some_and(|store|store.admits_dmabuf(egl,egl_display,handle)),
+                    None => surface.buffer.supports_rgb_transfer(surface.buffer.rgb_transfer()),
+                };
+                if !admitted
                     || inputs.client_cursor.is_some_and(|cursor| cursor.surface_id == surface.surface_id)
                 {
                     return Err(std::io::Error::other("RGB color resource outside opaque surface contract").into());
                 }
+            }
+            self.realize_surface_resource(gl, egl, egl_display, surface, sync_state, telemetry)?;
+            if !surface.buffer.rgb_transfer().is_identity() {
                 let source = match self.surfaces.resources.get(&surface.surface_id) {
                     Some(EglSurfaceResource::Uploaded { image, .. }) if surface.cpu_pixels().is_some() => Some(image.texture),
                     Some(EglSurfaceResource::Dmabuf { key }) if surface.dmabuf_handle()

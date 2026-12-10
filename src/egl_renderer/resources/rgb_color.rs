@@ -106,6 +106,27 @@ fn import_reader_completion(fd: BorrowedFd<'_>, fence: BorrowedFd<'_>) -> io::Re
     Ok(())
 }
 
+/// Scoped evidence for one buffer ownership and one EGL domain.
+#[derive(Clone)]
+pub(super) struct QualifiedRgbSource {
+    handle: DmabufBufferHandle,
+    context: egl::Context,
+    display: egl::Display,
+}
+impl QualifiedRgbSource {
+    fn matches(
+        &self,
+        egl: &EglInstance,
+        display: egl::Display,
+        handle: &DmabufBufferHandle,
+    ) -> bool {
+        self.display == display
+            && egl.get_current_display() == Some(display)
+            && egl.get_current_context() == Some(self.context)
+            && self.handle.same_owned_layout(handle)
+    }
+}
+
 struct Entry {
     key: Key,
     texture: glow::Texture,
@@ -118,6 +139,7 @@ pub(super) struct RgbColorStore {
     entries: HashMap<u32, Entry>,
     bytes: u64,
     fences: Option<NativeFenceFunctions>,
+    qualified_sources: smallvec::SmallVec<[QualifiedRgbSource; 2]>,
 }
 impl RgbColorStore {
     pub(super) fn new(gl: &glow::Context) -> RendererResult<Self> {
@@ -154,6 +176,7 @@ impl RgbColorStore {
                 entries: HashMap::new(),
                 bytes: 0,
                 fences: None,
+                qualified_sources: smallvec::SmallVec::new(),
             })
         }
     }
@@ -188,6 +211,14 @@ impl RgbColorStore {
         for id in stale {
             self.remove(gl, id);
         }
+        self.qualified_sources.retain(|proof| {
+            surfaces.clone().any(|surface| {
+                !surface.buffer.rgb_transfer().is_identity()
+                    && surface
+                        .dmabuf_handle()
+                        .is_some_and(|handle| proof.handle.same_owned_layout(handle))
+            })
+        });
     }
     pub(super) fn destroy(mut self, gl: &glow::Context) {
         while let Some(id) = self.entries.keys().next().copied() {
@@ -201,6 +232,53 @@ impl RgbColorStore {
         retire(Class::FramebufferObject, None);
         retire(Class::ShaderProgram, None);
         retire(Class::VertexArrayObject, None);
+    }
+
+    /// Called only after the exact owned allocation has passed the
+    /// explicit RGB readback qualification. No automatic admission from
+    /// EGL format advertisement. Keep the registry bounded.
+    #[cfg(test)]
+    pub(in crate::egl_renderer) fn record_qualified_source(
+        &mut self,
+        egl: &EglInstance,
+        display: egl::Display,
+        handle: &DmabufBufferHandle,
+    ) -> RendererResult<()> {
+        if !handle.opaque_rgb_transfer_candidate() || egl.get_current_display() != Some(display) {
+            return Err(io::Error::other("invalid scoped RGB qualification").into());
+        }
+        let context = egl
+            .get_current_context()
+            .ok_or_else(|| io::Error::other("RGB qualification requires current context"))?;
+        if self
+            .qualified_sources
+            .iter()
+            .any(|proof| proof.matches(egl, display, handle))
+        {
+            return Ok(());
+        }
+        if self.qualified_sources.len() >= MAX_SURFACES {
+            return Err(io::Error::other("RGB qualification capacity exceeded").into());
+        }
+        self.qualified_sources.push(QualifiedRgbSource {
+            handle: handle.clone(),
+            context,
+            display,
+        });
+        Ok(())
+    }
+
+    pub(super) fn admits_dmabuf(
+        &self,
+        egl: &EglInstance,
+        display: egl::Display,
+        handle: &DmabufBufferHandle,
+    ) -> bool {
+        handle.opaque_rgb_transfer_candidate()
+            && self
+                .qualified_sources
+                .iter()
+                .any(|proof| proof.matches(egl, display, handle))
     }
 
     /// The transaction scheduler has already admitted explicit Wayland
@@ -217,7 +295,8 @@ impl RgbColorStore {
         handle: &DmabufBufferHandle,
         authoritative: bool,
     ) -> RendererResult<()> {
-        if !handle.supports_opaque_rgb_transfer() || surface.buffer.rgb_transfer().is_identity() {
+        if !self.admits_dmabuf(egl, display, handle) || surface.buffer.rgb_transfer().is_identity()
+        {
             return Err(io::Error::other("RGB DMA-BUF layout not admitted").into());
         }
         if authoritative

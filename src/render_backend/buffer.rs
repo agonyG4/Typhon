@@ -223,6 +223,13 @@ impl DmabufBufferHandle {
     /// Narrow internal RGB conversion contract. Explicit LINEAR only;
     /// no auxiliary planes, implicit modifiers, YUV or alpha.
     pub fn supports_opaque_rgb_transfer(&self) -> bool {
+        self.opaque_rgb_transfer_candidate()
+            && self.planes[0].descriptor.modifier == DrmModifier::LINEAR
+    }
+
+    /// Structural eligibility is not proof of import or pixel correctness.
+    /// Tiled layouts require separate renderer-domain admission.
+    pub fn opaque_rgb_transfer_candidate(&self) -> bool {
         if !self.format.is_opaque_rgb8888() {
             return false;
         }
@@ -231,7 +238,7 @@ impl DmabufBufferHandle {
         };
         let d = plane.descriptor();
         d.plane_index == 0
-            && d.modifier == DrmModifier::LINEAR
+            && d.modifier != DrmModifier::INVALID
             && self
                 .size
                 .width
@@ -239,6 +246,15 @@ impl DmabufBufferHandle {
                 .is_some_and(|row| d.stride >= row)
             && d.offset % 4 == 0
             && d.stride % 4 == 0
+    }
+
+    /// Exact immutable plane ownership, not a reused numeric FD or an
+    /// equal format/stride tuple. Independently imported aliases do not
+    /// inherit qualification.
+    pub fn same_owned_layout(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self.format == other.format
+            && Arc::ptr_eq(&self.planes, &other.planes)
     }
 
     pub fn planes(&self) -> &[DmabufPlane] {
@@ -623,6 +639,27 @@ impl CommittedSurfaceBuffer {
         true
     }
 
+    /// Internal qualification candidate only. Does not grant publication
+    /// or rendering authority. The renderer must hold a matching scoped
+    /// qualification for nonidentity DMA-BUF; ordinary surface publication
+    /// continues to use set_rgb_transfer and the narrower contract.
+    pub fn set_rgb_transfer_candidate(&mut self, transfer: SurfaceRgbTransfer) -> bool {
+        if let Self::DmabufHandle {
+            handle,
+            rgb_transfer,
+            ..
+        } = self
+            && !transfer.is_identity()
+        {
+            if !handle.opaque_rgb_transfer_candidate() {
+                return false;
+            }
+            *rgb_transfer = transfer;
+            return true;
+        }
+        self.set_rgb_transfer(transfer)
+    }
+
     pub const fn yuv_conversion(&self) -> Option<super::yuv::Yuv420Conversion> {
         match self {
             Self::DmabufHandle { yuv_conversion, .. } => *yuv_conversion,
@@ -879,6 +916,40 @@ mod identity_tests {
         )
         .unwrap();
         assert!(!handle.supports_opaque_rgb_transfer());
+    }
+
+    #[test]
+    fn rgb_candidate_requires_exact_owned_layout_for_qualification() {
+        let size = BufferSize::new(64, 64).unwrap();
+        let descriptor = DmabufPlaneDescriptor {
+            plane_index: 0,
+            offset: 0,
+            stride: 256,
+            modifier: DrmModifier(0x0300000000606010),
+        };
+        let make = || {
+            DmabufBufferHandle::new(
+                size,
+                DrmFormat::Xrgb8888,
+                vec![DmabufPlane::new(
+                    std::fs::File::open("/dev/null").unwrap().into(),
+                    descriptor,
+                )],
+            )
+            .unwrap()
+        };
+        let source = make();
+        assert!(source.opaque_rgb_transfer_candidate());
+        assert!(!source.supports_opaque_rgb_transfer());
+        assert!(source.same_owned_layout(&source.clone()));
+        assert!(!source.same_owned_layout(&make()));
+        let mut buffer = CommittedSurfaceBuffer::dmabuf_handle(
+            BufferIdAllocator::default().allocate().unwrap(),
+            source,
+        );
+        assert!(!buffer.set_rgb_transfer(SurfaceRgbTransfer::Linear));
+        assert!(buffer.set_rgb_transfer_candidate(SurfaceRgbTransfer::Linear));
+        assert!(!buffer.supports_rgb_transfer(SurfaceRgbTransfer::Linear));
     }
 
     #[test]
