@@ -2165,3 +2165,38 @@ RGB filter 32 passed (3 ignored), SHM resource update 7/7,
 normal RGB composition 1/1 (overlapping filters). No production
 change, benchmark rerun, physical offload, install or restart.
 The earlier native DMA-BUF corruption remains unqualified.
+
+### P15.7 — split producer completion and consumer ordering controls
+
+Add TYPHON_TEST_RGB_AR24_REPEAT: 16 fresh allocations at each of
+64x64, 128x256 and 257x129, restricted to the previously failing
+AR24 modifier 0x0300000000606010. A failed extent excludes the
+pair; the repeat mode is diagnostic and does not assert success.
+Split the serialized control into TYPHON_TEST_RGB_FINISH_PRODUCER
+(glFinish after write-fence export/import, before acknowledgement)
+and TYPHON_TEST_RGB_DEFER_NEXT_WRITE (send the second command only
+after the first readback has been validated). Preserve exact read
+fence ownership when combining deferral with direct/host controls.
+
+RTX 3060 Ti, NVIDIA 620.85.02, current mixed worktree, raw consumer
+tracing enabled: reservation-only 43/48, defer-only 42/48,
+producer-finish-only 48/48, both 48/48. A second series with
+additional fence tracing: exact GPU waits 38/48, checked exact
+host waits 39/48, reservation-only 37/48. Total 295/336.
+All 41 failures reported first-iteration raw and transformed
+mismatches, with zero-valued samples and no GL error. One traced
+host-wait failure had readable original and reservation sync-files
+before wait, pending consumer fence after submit, and readable
+completion after readback. Second-write overlap is not necessary
+for failure. Exact fence waiting alone is insufficient on this
+fixture. Producer finish suppresses the observed corruption in
+these runs, but may change command submission, memory visibility
+or timing; no proof of the driver-level root cause or permanent fix.
+No producer-side capture of a failing allocation in this series.
+
+Five GLES color tests passed; debug test binary built successfully.
+Retain the production admission gates and do not add glFinish or
+host waits to the rendering path. Next isolate producer-local
+content versus consumer import visibility after a failed first
+read without altering pre-failure GPU work. No public protocol,
+physical offload, installation or restart.

@@ -57,8 +57,13 @@ fn native_gbm_rgb_color_qualification() {
     let controlled = std::env::var_os("TYPHON_TEST_RGB_PENDING_GATE").is_some();
     let suspect = std::env::var_os("TYPHON_TEST_RGB_SUSPECT_REPEAT").is_some();
     let xb24_repeat = std::env::var_os("TYPHON_TEST_RGB_XB24_REPEAT").is_some();
+    let ar24_repeat = std::env::var_os("TYPHON_TEST_RGB_AR24_REPEAT").is_some();
     assert!(
-        usize::from(controlled) + usize::from(suspect) + usize::from(xb24_repeat) <= 1,
+        usize::from(controlled)
+            + usize::from(suspect)
+            + usize::from(xb24_repeat)
+            + usize::from(ar24_repeat)
+            <= 1,
         "select one diagnostic mode"
     );
 
@@ -78,7 +83,9 @@ fn native_gbm_rgb_color_qualification() {
         modifiers.sort_unstable();
         modifiers.dedup();
         for modifier in modifiers.into_iter().take(32) {
-            if controlled && (format != DrmFormat::Argb8888 || modifier != 0x0300000000606010) {
+            if (controlled || ar24_repeat)
+                && (format != DrmFormat::Argb8888 || modifier != 0x0300000000606010)
+            {
                 continue;
             }
             if suspect && (format != DrmFormat::Argb8888 || modifier != 0x0300000000606015) {
@@ -94,6 +101,8 @@ fn native_gbm_rgb_color_qualification() {
             let mut passed = 0;
             let sizes = if xb24_repeat {
                 vec![(64, 64); 32]
+            } else if ar24_repeat {
+                extents.repeat(16)
             } else if suspect {
                 vec![(257, 129); 12]
             } else {
@@ -200,7 +209,7 @@ fn native_gbm_rgb_color_qualification() {
         assert_eq!(results.len(), 1, "controlled fence qualification failed");
         return;
     }
-    if suspect || xb24_repeat {
+    if suspect || xb24_repeat || ar24_repeat {
         eprintln!("suspect repeat is diagnostic; any failed iteration excludes the pair");
         return;
     }

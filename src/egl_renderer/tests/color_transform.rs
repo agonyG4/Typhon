@@ -1130,6 +1130,13 @@ pub(crate) fn qualify_native_rgb_source(
         format!("poll={ready}, revents={:#x}, info={info:?}", p.revents)
     };
     let serialized = std::env::var_os("TYPHON_TEST_RGB_SERIALIZED_CONTROL").is_some();
+    // Split the two effects of the serialized diagnostic. Neither
+    // independent control changes the reservation fence exchange.
+    let defer_next_write =
+        serialized || std::env::var_os("TYPHON_TEST_RGB_DEFER_NEXT_WRITE").is_some();
+    let finish_producer =
+        serialized || std::env::var_os("TYPHON_TEST_RGB_FINISH_PRODUCER").is_some();
+
     // Reservation-only is the baseline. Direct controls keep the exact
     // exported producer/consumer sync-files in addition to the reservation
     // dependencies, not a substitute for external ownership ordering.
@@ -1328,7 +1335,7 @@ pub(crate) fn qualify_native_rgb_source(
                 let producer =
                     NativeRenderFence::export_submission_fd(&egl, display, &producer_gl, functions)?;
                 import(&producer, 2)?; // DMA_BUF_SYNC_WRITE
-                if serialized {producer_gl.finish();} // diagnostic control only
+                if finish_producer {producer_gl.finish();} // diagnostic control only
                 Ok(producer)
                             }
                         })();
@@ -1575,7 +1582,13 @@ pub(crate) fn qualify_native_rgb_source(
                             fence_state(fd)
                         );
                     }
-                    if iteration == 0 && !serialized {
+                    let deferred_read =
+                        if iteration == 0 && defer_next_write && (direct || host_wait) {
+                            Some(consumer.try_clone()?)
+                        } else {
+                            None
+                        };
+                    if iteration == 0 && !defer_next_write {
                         commands_tx
                             .send((1, (direct || host_wait).then_some(consumer)))
                             .map_err(std::io::Error::other)?;
@@ -1624,9 +1637,6 @@ pub(crate) fn qualify_native_rgb_source(
                             fence_state(completion)
                         );
                     }
-                    if iteration == 0 && serialized {
-                        commands_tx.send((1, None)).map_err(std::io::Error::other)?;
-                    }
                     let mut count = 0;
                     let mut first = None;
                     let mut max_delta = 0u8;
@@ -1653,6 +1663,11 @@ pub(crate) fn qualify_native_rgb_source(
                         "{} pixels matched four-quadrant pattern {iteration}; max code delta {max_delta}",
                         w * h
                     );
+                    if iteration == 0 && defer_next_write {
+                        commands_tx
+                            .send((1, deferred_read))
+                            .map_err(std::io::Error::other)?;
+                    }
                 }
             }
             // Admit the exact allocation that passed readback, in this
