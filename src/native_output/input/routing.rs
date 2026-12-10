@@ -150,7 +150,7 @@ impl NativeInputBackend {
                 let session = seat_session.ok_or_else(|| {
                     io::Error::other("libseat/libinput requested but no active seat session exists")
                 })?;
-                if std::env::var_os("TYPHON_THREADED_INPUT").is_some_and(|v| v == "1") {
+                if std::env::var_os("TYPHON_THREADED_INPUT").is_none_or(|v| v == "1") {
                     match ThreadedDirectInput::open_seat(output_width, output_height, session.clone()) {
                         Ok(worker) => return Ok(Self::ThreadedDirect(worker)),
                         Err(error) => eprintln!("native input: threaded libseat fallback: {error}"),
@@ -166,7 +166,7 @@ impl NativeInputBackend {
                 Ok(Self::LibseatLibinput(backend))
             }
             NativeInputBackendKind::DirectLibinputUdev => {
-                if std::env::var_os("TYPHON_THREADED_INPUT").is_some_and(|v| v == "1") {
+                if std::env::var_os("TYPHON_THREADED_INPUT").is_none_or(|v| v == "1") {
                     match ThreadedDirectInput::open(output_width, output_height) {
                         Ok(worker) => return Ok(Self::ThreadedDirect(worker)),
                         Err(error) => eprintln!("native input: threaded direct fallback: {error}"),

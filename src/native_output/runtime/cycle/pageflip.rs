@@ -2360,10 +2360,10 @@ impl NativeRuntime {
 
     fn reserve_idle_deferred_cursor(&mut self) -> NativeResult<Option<std::sync::Arc<crate::native_output::kms_worker::DeferredCursorAdmission>>> {
         use crate::native_output::presentation::plane_policy::{CursorGeometryClass, CursorPlaneAction, KmsCursorTestPolicy};
-        // This is deliberately opt-in: never reserve a slot on ordinary idle cycles.
-        if !std::env::var_os("TYPHON_KMS_CURSOR_DEFERRED_ADMISSION").is_some_and(|v| v == "1")
-            || !std::env::var_os("TYPHON_KMS_CURSOR_EARLY_MOTION").is_some_and(|v| v == "1")
-            || !std::env::var_os("TYPHON_KMS_CURSOR_LATE_MOTION").is_some_and(|v| v == "1")
+        // Reserve only during a qualified recent motion burst; explicit 0 disables.
+        if !std::env::var_os("TYPHON_KMS_CURSOR_DEFERRED_ADMISSION").is_none_or(|v| v == "1")
+            || !std::env::var_os("TYPHON_KMS_CURSOR_EARLY_MOTION").is_none_or(|v| v == "1")
+            || !std::env::var_os("TYPHON_KMS_CURSOR_LATE_MOTION").is_none_or(|v| v == "1")
         { return Ok(None); }
         let NativeInputBackend::ThreadedDirect(backend) = &self.input_devices else { return Ok(None); };
         if !backend.motion_preview_enabled() || !self.session.permits_output()

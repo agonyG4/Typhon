@@ -8,7 +8,7 @@ name = "astreactl"
 path = "src/bin/astreactl.rs"
 
 [features]
-default = ["wallpaper-runtime"]
+default = ["wallpaper-runtime", "vulkan-cursor"]
 wallpaper-runtime = []
 vulkan-yuv = ["dep:ash"]
 vulkan-yuv-qualification = ["vulkan-yuv"]

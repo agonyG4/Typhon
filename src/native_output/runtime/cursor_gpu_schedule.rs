@@ -50,7 +50,7 @@ impl CursorGpuSchedule {
 fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var_os("TYPHON_CURSOR_GPU_NORMALIZATION").is_some_and(|v| v == "1")
+        std::env::var_os("TYPHON_CURSOR_GPU_NORMALIZATION").is_none_or(|v| v == "1")
     })
 }
 

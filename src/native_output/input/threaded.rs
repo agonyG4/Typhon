@@ -104,7 +104,7 @@ impl Shared {
             data_fd: eventfd()?,
             control_fd: eventfd()?,
             preview_enabled: std::env::var_os("TYPHON_SEMANTIC_MOTION_PREVIEW")
-                .is_some_and(|value| value == "1"),
+                .is_none_or(|value| value == "1"),
         })
     }
 

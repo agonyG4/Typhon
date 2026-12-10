@@ -99,7 +99,7 @@ impl CursorGpuPool {
             CursorGpuBackingKind::Gles,
         );
         #[cfg(feature = "vulkan-cursor")]
-        if std::env::var_os("TYPHON_CURSOR_VULKAN_TRANSFER").is_some_and(|v| v == "1")
+        if std::env::var_os("TYPHON_CURSOR_VULKAN_TRANSFER").is_none_or(|v| v == "1")
             && self.rejected_extents.contains(&size)
             && direct
                 .as_ref()

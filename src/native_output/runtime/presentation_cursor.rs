@@ -217,7 +217,7 @@ pub(super) fn refresh_legacy_cursor_theme(
 
 pub(super) fn cursor_dmabuf_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_CURSOR_DMABUF").is_some_and(|v| v == "1"))
+    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_CURSOR_DMABUF").is_none_or(|v| v == "1"))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1299,10 +1299,10 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
     let mut overlay_test_cache = super::test_cache::OptionalOverlayTestCache::default();
     let overlay_test_cache_enabled = std::env::var_os("TYPHON_KMS_OVERLAY_TEST_CACHE")
         .is_none_or(|value| value == "1");
-    // Keep opt-in until actual session and cursor presentation qualification.
-    let late_motion_enabled = !modern_color && std::env::var_os("TYPHON_KMS_CURSOR_LATE_MOTION").is_some_and(|v| v == "1");
+    // Default on; retain exact semantic and driver qualification gates.
+    let late_motion_enabled = !modern_color && std::env::var_os("TYPHON_KMS_CURSOR_LATE_MOTION").is_none_or(|v| v == "1");
     let early_motion_enabled = late_motion_enabled
-        && std::env::var_os("TYPHON_KMS_CURSOR_EARLY_MOTION").is_some_and(|v| v == "1");
+        && std::env::var_os("TYPHON_KMS_CURSOR_EARLY_MOTION").is_none_or(|v| v == "1");
     let mut late_motion_driver_rejected = false;
     let rt_worker = scheduling_qos::current_kms_rt_worker();
     'jobs: loop {
