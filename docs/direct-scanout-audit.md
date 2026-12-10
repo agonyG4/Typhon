@@ -2048,3 +2048,36 @@ controlled gate passed the 20 ms pending observation. Earlier
 intermittent corruption remains unresolved and not qualified.
 No public protocol, new modifier allowlist, physical offload,
 installation or restart.
+
+### P15.7 — avoid redundant GLES prepass state mutations
+
+Use the actual queried context state rather than a global shadow
+cache. Disable/re-enable only capabilities initially enabled;
+change and restore active texture, sampler, viewport, color mask,
+program and VAO only when needed. Reused targets avoid redundant
+source binding when already bound. Remove the duplicate private
+draw-FBO bind during detachment; retain framebuffer completeness
+validation and real state queries. On early FBO rejection restore
+only state actually touched. Existing reusable entry remains invalid
+on draw failure instead of immediately exposing the raw fallback.
+No additional production GPU waits or default sRGB allocation.
+
+New GLES state regression exercises separate draw/read FBOs, texture
+units zero and one, sampler, VAO, viewport, mask, enable flags and
+program across allocation, reuse and authoritative hit (1/1).
+Four GLES color regressions and invalid sync-file rejection passed.
+Native pending-fence test with serialized producer diagnostic
+control passed 3/3 extents, 70,017 actual prepass pixels and all
+three controlled 20 ms holds. This is not qualification of the
+previous intermittent concurrent corruption.
+
+Three before and three after debug benchmark runs on RTX 3060 Ti,
+median of run medians, same source/target workload:
+1080p CPU submit 25.8 -> 24.0 us; submit+finish 73.8 -> 71.8 us;
+1440p 25.4 -> 24.7 us; 96.9 -> 95.7 us;
+4K 26.3 -> 24.6 us; 166.2 -> 163.7 us.
+Cache hit 276.9 -> 293.5 ns, 277.8 -> 291.2 ns,
+280.0 -> 285.0 ns respectively; hit branch was unchanged.
+Small sequential benchmark sample, mixed worktree/live GPU,
+not a statistically controlled whole-compositor speedup.
+No public protocol, physical offload, install or restart.

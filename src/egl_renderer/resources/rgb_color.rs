@@ -657,7 +657,10 @@ impl RgbColorStore {
             gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
             let mask = gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK);
             let enabled = DISABLED.map(|cap| gl.is_enabled(cap));
-            gl.active_texture(glow::TEXTURE0);
+            let active_changed = old_active != glow::TEXTURE0;
+            if active_changed {
+                gl.active_texture(glow::TEXTURE0);
+            }
             let old_tex = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D);
             let old_sampler = gl.get_parameter_sampler(glow::SAMPLER_BINDING);
             let texture = match reusable {
@@ -665,11 +668,23 @@ impl RgbColorStore {
                 None => match gl.create_texture() {
                     Ok(t) => t,
                     Err(e) => {
-                        gl.active_texture(old_active);
+                        if active_changed {
+                            gl.active_texture(old_active);
+                        }
                         return Err(io::Error::other(e).into());
                     }
                 },
             };
+            let target_viewport = [0, 0, width, height];
+            let viewport_changed = viewport != target_viewport;
+            let mask_changed = mask != [true; 4];
+            let program_changed = old_program != Some(self.program);
+            let vao_changed = old_vao != Some(self.vao);
+            let sampler_changed = old_sampler.is_some();
+            // Allocation binds the new texture even if the prior binding
+            // already names the source. Restore that binding on every exit.
+            let texture_changed = reusable.is_none() || old_tex != Some(source);
+            let mut draw_state_applied = false;
             let result = (|| -> RendererResult<()> {
                 if reusable.is_none() {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -691,7 +706,9 @@ impl RgbColorStore {
                         gl.tex_parameter_i32(glow::TEXTURE_2D, p, v as i32);
                     }
                 }
-                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
+                if old_fbo != Some(self.fbo) {
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
+                }
                 gl.framebuffer_texture_2d(
                     glow::DRAW_FRAMEBUFFER,
                     glow::COLOR_ATTACHMENT0,
@@ -703,15 +720,30 @@ impl RgbColorStore {
                 {
                     return Err(io::Error::other("RGB conversion framebuffer incomplete").into());
                 }
-                for cap in DISABLED {
-                    gl.disable(cap);
+                draw_state_applied = true;
+                for (cap, was_enabled) in DISABLED.into_iter().zip(enabled) {
+                    if was_enabled {
+                        gl.disable(cap);
+                    }
                 }
-                gl.color_mask(true, true, true, true);
-                gl.viewport(0, 0, width, height);
-                gl.use_program(Some(self.program));
-                gl.bind_vertex_array(Some(self.vao));
-                gl.bind_texture(glow::TEXTURE_2D, Some(source));
-                gl.bind_sampler(0, None);
+                if mask_changed {
+                    gl.color_mask(true, true, true, true);
+                }
+                if viewport_changed {
+                    gl.viewport(0, 0, width, height);
+                }
+                if program_changed {
+                    gl.use_program(Some(self.program));
+                }
+                if vao_changed {
+                    gl.bind_vertex_array(Some(self.vao));
+                }
+                if texture_changed {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(source));
+                }
+                if sampler_changed {
+                    gl.bind_sampler(0, None);
+                }
                 if update_uniforms {
                     let u = &self.uniforms;
                     gl.uniform_1_i32(Some(&u.source), 0);
@@ -732,7 +764,8 @@ impl RgbColorStore {
                 }
                 Ok(())
             })();
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(self.fbo));
+            // The closure always reaches the private draw FBO before
+            // its first fallible check; no second bind is necessary.
             gl.framebuffer_texture_2d(
                 glow::DRAW_FRAMEBUFFER,
                 glow::COLOR_ATTACHMENT0,
@@ -740,28 +773,42 @@ impl RgbColorStore {
                 None,
                 0,
             );
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, old_fbo);
-            gl.use_program(old_program);
-            gl.bind_vertex_array(old_vao);
-            gl.bind_texture(glow::TEXTURE_2D, old_tex);
-            gl.bind_sampler(0, old_sampler);
-            gl.active_texture(old_active);
-            gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
-            gl.color_mask(mask[0], mask[1], mask[2], mask[3]);
-            for (cap, on) in DISABLED.into_iter().zip(enabled) {
-                if on {
-                    gl.enable(cap);
-                } else {
-                    gl.disable(cap);
+            if old_fbo != Some(self.fbo) {
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, old_fbo);
+            }
+            if draw_state_applied {
+                if program_changed {
+                    gl.use_program(old_program);
                 }
+                if vao_changed {
+                    gl.bind_vertex_array(old_vao);
+                }
+                if sampler_changed {
+                    gl.bind_sampler(0, old_sampler);
+                }
+                if viewport_changed {
+                    gl.viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+                }
+                if mask_changed {
+                    gl.color_mask(mask[0], mask[1], mask[2], mask[3]);
+                }
+                for (cap, was_enabled) in DISABLED.into_iter().zip(enabled) {
+                    if was_enabled {
+                        gl.enable(cap);
+                    }
+                }
+            }
+            if texture_changed {
+                gl.bind_texture(glow::TEXTURE_2D, old_tex);
+            }
+            if active_changed {
+                gl.active_texture(old_active);
             }
             if let Err(error) = result {
                 // A partially applied uniform update is not reusable.
                 self.applied = None;
                 if reusable.is_none() {
                     gl.delete_texture(texture);
-                } else {
-                    self.remove(gl, surface.surface_id);
                 }
                 return Err(error);
             }
@@ -1144,19 +1191,12 @@ fn qualify_private_allocation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    #[ignore = "GPU timing diagnostic, not a CI performance assertion"]
-    fn rgb_prepass_cost_benchmark() {
-        use crate::egl_renderer::tests::GlesEffectTestHarness;
+    fn rgb_test_surface() -> RenderableSurface {
         use oblivion_one::{
             compositor::RenderableSurfaceDamage,
             render_backend::buffer::{BufferSize, CommittedSurfaceBuffer},
         };
-        use std::time::Instant;
-        let h = GlesEffectTestHarness::new(2, 2);
-        let gl = &h.gl;
-        let mut store = RgbColorStore::new(gl).unwrap();
-        let mut surface = RenderableSurface {
+        let surface = RenderableSurface {
             alpha_multiplier: u32::MAX,
             surface_id: 7,
             x: 0,
@@ -1185,6 +1225,133 @@ mod tests {
             opaque_region: oblivion_one::compositor::SurfaceOpaqueRegion::None,
             damage: RenderableSurfaceDamage::Full,
         };
+        surface
+    }
+
+    #[test]
+    fn rgb_prepass_restores_actual_gl_state_on_miss_and_hit() {
+        use crate::egl_renderer::tests::GlesEffectTestHarness;
+        let h = GlesEffectTestHarness::new(2, 2);
+        let gl = &h.gl;
+        let mut store = RgbColorStore::new(gl).unwrap();
+        let mut surface = rgb_test_surface();
+        assert!(surface.buffer.set_rgb_transfer(SurfaceRgbTransfer::Linear));
+        unsafe {
+            let source = gl.create_texture().unwrap();
+            let other = gl.create_texture().unwrap();
+            let sampler = gl.create_sampler().unwrap();
+            let vao = gl.create_vertex_array().unwrap();
+            let draw = gl.create_framebuffer().unwrap();
+            let read = gl.create_framebuffer().unwrap();
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(source));
+            gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, 2, 2);
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                2,
+                2,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&[64; 16])),
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.bind_sampler(0, Some(sampler));
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(other));
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(draw));
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(read));
+            gl.viewport(3, 5, 7, 9);
+            gl.color_mask(false, true, false, true);
+            for (index, cap) in DISABLED.into_iter().enumerate() {
+                if index % 2 == 0 {
+                    gl.enable(cap);
+                } else {
+                    gl.disable(cap);
+                }
+            }
+            let old_program = gl.get_parameter_program(glow::CURRENT_PROGRAM);
+            for journal in [None, Some(17), Some(17)] {
+                store.prepare(gl, &surface, source, journal).unwrap();
+                assert!(store.texture(surface.surface_id).is_some());
+                assert_eq!(
+                    gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING),
+                    Some(draw)
+                );
+                assert_eq!(
+                    gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING),
+                    Some(read)
+                );
+                assert_eq!(
+                    gl.get_parameter_vertex_array(glow::VERTEX_ARRAY_BINDING),
+                    Some(vao)
+                );
+                assert_eq!(gl.get_parameter_program(glow::CURRENT_PROGRAM), old_program);
+                assert_eq!(
+                    gl.get_parameter_i32(glow::ACTIVE_TEXTURE),
+                    glow::TEXTURE1 as i32
+                );
+                assert_eq!(
+                    gl.get_parameter_texture(glow::TEXTURE_BINDING_2D),
+                    Some(other)
+                );
+                gl.active_texture(glow::TEXTURE0);
+                assert_eq!(
+                    gl.get_parameter_texture(glow::TEXTURE_BINDING_2D),
+                    Some(source)
+                );
+                assert_eq!(
+                    gl.get_parameter_sampler(glow::SAMPLER_BINDING),
+                    Some(sampler)
+                );
+                gl.active_texture(glow::TEXTURE1);
+                let mut viewport = [0; 4];
+                gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
+                assert_eq!(viewport, [3, 5, 7, 9]);
+                assert_eq!(
+                    gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK),
+                    [false, true, false, true]
+                );
+                for (index, cap) in DISABLED.into_iter().enumerate() {
+                    assert_eq!(gl.is_enabled(cap), index % 2 == 0);
+                }
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.bind_vertex_array(None);
+            gl.bind_sampler(0, None);
+            gl.delete_sampler(sampler);
+            gl.delete_vertex_array(vao);
+            gl.delete_framebuffer(draw);
+            gl.delete_framebuffer(read);
+            gl.delete_texture(source);
+            gl.delete_texture(other);
+        }
+        store.destroy(gl);
+    }
+
+    #[test]
+    #[ignore = "GPU timing diagnostic, not a CI performance assertion"]
+    fn rgb_prepass_cost_benchmark() {
+        use crate::egl_renderer::tests::GlesEffectTestHarness;
+        use oblivion_one::render_backend::buffer::{BufferSize, CommittedSurfaceBuffer};
+        use std::time::Instant;
+        let h = GlesEffectTestHarness::new(2, 2);
+        let gl = &h.gl;
+        let mut store = RgbColorStore::new(gl).unwrap();
+        let mut surface = rgb_test_surface();
         eprintln!("RGB prepass GPU: {}", unsafe {
             gl.get_parameter_string(glow::RENDERER)
         });
