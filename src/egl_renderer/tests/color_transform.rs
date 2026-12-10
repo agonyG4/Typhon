@@ -487,6 +487,214 @@ fn gles_surface_rgb_metadata_realizes_and_draws_normal_composition() {
 }
 
 #[test]
+fn gles_rgb_shm_journal_upload_and_conversion_stay_coherent() {
+    use super::*;
+    use crate::egl_renderer::{
+        geometry::SurfaceConsumerPlan,
+        resources::{ResourceTelemetry, surface::SurfaceResourceInputs},
+    };
+    use oblivion_one::{
+        compositor::{SurfaceCommitCounter, SurfaceDamageRect, SurfaceResourceSyncState},
+        render_backend::buffer::{
+            BufferSize, CommittedSurfaceBuffer, DrmFormat, SurfaceRgbTransfer,
+        },
+    };
+
+    let (w, height) = (64, 48);
+    let mut h = GlesEffectTestHarness::new(w, height);
+    let mut s = test_shm_surface(RenderableSurfaceDamage::Full);
+    s.width = w;
+    s.height = height;
+    let size = BufferSize::new(w, height).unwrap();
+    let id = s.buffer_identity().clone();
+    let mut plan = SurfaceConsumerPlan::default();
+    plan.add_surface(s.surface_id);
+    plan.finish();
+    let fbo = unsafe { h.gl.create_framebuffer().unwrap() };
+
+    let realize = |h: &mut GlesEffectTestHarness,
+                   s: &RenderableSurface,
+                   current: u64,
+                   floor: Option<u64>,
+                   authoritative: bool| {
+        let mut stats = GlesSceneFrameStats::default();
+        h.renderer
+            .resources
+            .reconcile_surface_resource_lifetimes(
+                &h.gl,
+                &h.egl,
+                h.display,
+                std::slice::from_ref(s),
+                &[],
+                None,
+                &mut ResourceTelemetry::new(&mut stats),
+            )
+            .unwrap();
+        h.renderer
+            .resources
+            .realize_surface_resources_for_consumers(
+                &h.gl,
+                &h.egl,
+                h.display,
+                SurfaceResourceInputs {
+                    canonical: std::slice::from_ref(s),
+                    lifecycle: &[],
+                    client_cursor: None,
+                },
+                &plan,
+                || false,
+                &[SurfaceResourceSyncState {
+                    surface_id: s.surface_id,
+                    current_commit: SurfaceCommitCounter(current),
+                    complete_since: floor.map(SurfaceCommitCounter),
+                    authoritative,
+                }],
+                &mut ResourceTelemetry::new(&mut stats),
+            )
+            .unwrap();
+        let texture = h
+            .renderer
+            .resources
+            .texture_view()
+            .texture_for_surface(s.surface_id)
+            .unwrap();
+        let pixels = unsafe {
+            let old =
+                h.gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
+            h.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+            h.gl.framebuffer_texture_2d(
+                glow::READ_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(texture),
+                0,
+            );
+            assert_eq!(
+                h.gl.check_framebuffer_status(glow::READ_FRAMEBUFFER),
+                glow::FRAMEBUFFER_COMPLETE
+            );
+            let pixels = read_effect_test_pixels(&h.gl, w, height);
+            h.gl.framebuffer_texture_2d(
+                glow::READ_FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                None,
+                0,
+            );
+            h.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, old);
+            assert_eq!(h.gl.get_error(), glow::NO_ERROR);
+            pixels
+        };
+        (texture, pixels, stats)
+    };
+
+    for (index, (format, transfer)) in [
+        (DrmFormat::Argb8888, SurfaceRgbTransfer::Linear),
+        (DrmFormat::Xrgb8888, SurfaceRgbTransfer::Gamma22),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = 1 + index as u64 * 10;
+        let mut cpu = vec![0xff20_3040; (w * height) as usize];
+        let publish = |s: &mut RenderableSurface, cpu: &[u32], damage| {
+            s.generation += 1;
+            s.commit_sequence.0 += 1;
+            s.buffer = CommittedSurfaceBuffer::shm_snapshot_with_format(
+                id.clone(),
+                size,
+                cpu.to_vec(),
+                format,
+            );
+            assert!(s.buffer.set_rgb_transfer(transfer));
+            s.damage = damage;
+        };
+        publish(&mut s, &cpu, RenderableSurfaceDamage::Full);
+        let (texture, before, _) = realize(&mut h, &s, base, None, true);
+
+        let rects = [
+            SurfaceDamageRect {
+                x: 1,
+                y: 2,
+                width: 2,
+                height: 3,
+            },
+            SurfaceDamageRect {
+                x: w - 3,
+                y: height - 4,
+                width: 2,
+                height: 3,
+            },
+        ];
+        for r in rects {
+            for y in r.y..r.y + r.height {
+                for x in r.x..r.x + r.width {
+                    cpu[(y * w + x) as usize] = if format == DrmFormat::Argb8888 {
+                        0x8040_2010
+                    } else {
+                        0xff80_4020
+                    };
+                }
+            }
+        }
+        publish(
+            &mut s,
+            &cpu,
+            RenderableSurfaceDamage::Partial(rects.to_vec()),
+        );
+        let (reused, after, stats) = realize(&mut h, &s, base + 1, Some(base), true);
+        assert_eq!(reused, texture);
+        assert_eq!(stats.shm_upload_bytes, 48);
+        assert_eq!(stats.shm_full_resyncs, 0);
+        for y in 0..height {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let changed = rects.iter().any(|r| {
+                    (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y)
+                });
+                if changed {
+                    assert_ne!(&before[i..i + 4], &after[i..i + 4]);
+                    assert_eq!(
+                        after[i + 3],
+                        if format == DrmFormat::Argb8888 {
+                            128
+                        } else {
+                            255
+                        }
+                    );
+                } else {
+                    assert_eq!(&before[i..i + 4], &after[i..i + 4]);
+                }
+            }
+        }
+
+        publish(&mut s, &cpu, RenderableSurfaceDamage::Empty);
+        let (reused, empty, stats) = realize(&mut h, &s, base + 2, Some(base + 1), true);
+        assert_eq!(reused, texture);
+        assert_eq!(empty, after);
+        assert_eq!(stats.shm_upload_bytes, 0);
+        assert_eq!(stats.shm_full_resyncs, 0);
+
+        publish(&mut s, &cpu, RenderableSurfaceDamage::HistoryLost);
+        let (_, full, stats) = realize(&mut h, &s, base + 3, None, true);
+        assert_eq!(full, after);
+        assert_eq!(stats.shm_upload_bytes, (w * height * 4) as usize);
+        assert_eq!(stats.shm_full_resyncs, 1);
+
+        // History loss must also refresh pixels outside all earlier damage.
+        cpu[(w * height / 2) as usize] = 0xffa0_5020;
+        publish(&mut s, &cpu, RenderableSurfaceDamage::HistoryLost);
+        let (_, recovered, stats) = realize(&mut h, &s, base + 4, None, true);
+        assert_ne!(recovered, full);
+        assert_eq!(stats.shm_full_resyncs, 1);
+        assert_eq!(stats.shm_upload_bytes, (w * height * 4) as usize);
+    }
+    unsafe {
+        h.gl.delete_framebuffer(fbo);
+    }
+}
+
+#[test]
 fn gles_rgb_special_consumers_cannot_bypass_conversion() {
     use super::*;
     use crate::egl_renderer::{

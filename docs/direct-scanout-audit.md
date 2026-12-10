@@ -2144,3 +2144,24 @@ full conversion on this shape; no separate old-binary benchmark.
 No actual SHM upload in timed region, GPU-only timestamps,
 whole-frame or release-build speedup claim. DMA-BUF policy unchanged.
 No protocol activation, physical offload, installation or restart.
+
+### P15.7 — integrated SHM journal and RGB resource regression
+
+Exercise the actual renderer resource realization and lifetime
+reconciliation rather than a manually uploaded source. For each of
+ARGB8888 Linear and XRGB8888 Gamma22, use a 64x48 canonical SHM
+snapshot, two distant 2x3 damaged regions, an empty commit and
+history-loss recovery. Verify exact preservation of unchanged
+pixels, updated alpha, target reuse, and byte-for-byte equivalence
+to the subsequent full resync. Verify that later history loss
+refreshes content outside the earlier damaged regions.
+The sparse upload transfers 48 bytes instead of 12,288 bytes;
+empty damage transfers zero and history loss forces 12,288 bytes.
+These are source-upload counters for this fixture, not GPU traffic
+or measured frame-time savings.
+
+Mixed-worktree debug validation: integrated regression 1/1,
+RGB filter 32 passed (3 ignored), SHM resource update 7/7,
+normal RGB composition 1/1 (overlapping filters). No production
+change, benchmark rerun, physical offload, install or restart.
+The earlier native DMA-BUF corruption remains unqualified.
