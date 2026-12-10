@@ -754,6 +754,7 @@ pub(crate) fn qualify_native_rgb_source(
     let vao = unsafe { gl.create_vertex_array().map_err(std::io::Error::other)? };
     let output = unsafe { gl.create_texture().map_err(std::io::Error::other)? };
     let fbo = unsafe { gl.create_framebuffer().map_err(std::io::Error::other)? };
+    let serialized = std::env::var_os("TYPHON_TEST_RGB_SERIALIZED_CONTROL").is_some();
     let result = std::thread::scope(|scope| -> RendererResult<()> {
         let (commands_tx, commands_rx) = std::sync::mpsc::channel::<usize>();
         let (submitted_tx, submitted_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -862,6 +863,7 @@ pub(crate) fn qualify_native_rgb_source(
                 let producer =
                     NativeRenderFence::export_submission_fd(&egl, display, &producer_gl, functions)?;
                 import(&producer, 2)?; // DMA_BUF_SYNC_WRITE
+                if serialized {producer_gl.finish();} // diagnostic control only
 
                             }
                             Ok(())
@@ -964,10 +966,13 @@ pub(crate) fn qualify_native_rgb_source(
                     let consumer =
                         NativeRenderFence::export_submission_fd(egl, display, gl, functions)?;
                     import(&consumer, 1)?;
-                    if iteration == 0 {
+                    if iteration == 0 && !serialized {
                         commands_tx.send(1).map_err(std::io::Error::other)?;
                     }
                     let pixels = read_effect_test_pixels(gl, w, h);
+                    if iteration == 0 && serialized {
+                        commands_tx.send(1).map_err(std::io::Error::other)?;
+                    }
                     let mut count = 0;
                     let mut first = None;
                     let mut max_delta = 0u8;
@@ -1168,6 +1173,79 @@ pub(crate) fn qualify_native_rgb_source(
                     "{} actual packed resource pixels matched; unqualified, aliased and retired sources rejected",
                     w * h
                 );
+                if preserve_alpha {
+                    // The independent producer has stopped writing. Its
+                    // known CPU reference is independent of the consumer.
+                    let mut expected = Vec::with_capacity((w * h * 4) as usize);
+                    for y in 0..h {
+                        for x in 0..w {
+                            expected.extend_from_slice(&expected_pixel(x, y, 1));
+                        }
+                    }
+                    let mut wrong = expected.clone();
+                    wrong[3] ^= 255;
+                    assert!(
+                        renderer
+                            .resources
+                            .qualify_external_rgb_snapshot(
+                                gl,
+                                egl,
+                                display,
+                                &surface,
+                                &wrong,
+                                &mut ResourceTelemetry::new(&mut stats)
+                            )
+                            .is_err()
+                    );
+                    assert!(
+                        realize(renderer, &surface, &mut stats).is_err(),
+                        "mismatched reference admitted"
+                    );
+                    renderer.resources.qualify_external_rgb_snapshot(
+                        gl,
+                        egl,
+                        display,
+                        &surface,
+                        &expected,
+                        &mut ResourceTelemetry::new(&mut stats),
+                    )?;
+                    realize(renderer, &surface, &mut stats)?;
+                    let mut next = surface.clone();
+                    next.commit_sequence.0 += 1;
+                    renderer.resources.reconcile_surface_resource_lifetimes(
+                        gl,
+                        egl,
+                        display,
+                        std::slice::from_ref(&next),
+                        &[],
+                        None,
+                        &mut ResourceTelemetry::new(&mut stats),
+                    )?;
+                    assert!(
+                        renderer
+                            .resources
+                            .texture_view()
+                            .texture_for_surface(surface.surface_id)
+                            .is_none(),
+                        "stale conversion visible"
+                    );
+                    assert!(
+                        realize(renderer, &next, &mut stats).is_err(),
+                        "new commit inherited external proof"
+                    );
+                    renderer.resources.reconcile_surface_resource_lifetimes(
+                        gl,
+                        egl,
+                        display,
+                        &[],
+                        &[],
+                        None,
+                        &mut ResourceTelemetry::new(&mut stats),
+                    )?;
+                    eprintln!(
+                        "{w}x{h} read-only reference qualification passed; mismatch and new commit rejected"
+                    );
+                }
             }
             Ok(())
         })();

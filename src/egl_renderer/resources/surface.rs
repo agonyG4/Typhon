@@ -583,16 +583,20 @@ impl RendererResourceState {
             }
             if !surface.buffer.rgb_transfer().is_identity() {
                 let admitted = match surface.dmabuf_handle() {
-                    Some(handle) => self.rgb_color.as_ref().is_some_and(|store|store.admits_dmabuf(egl,egl_display,handle)),
+                    Some(_) => self.rgb_color.as_ref().is_some_and(|store|store.admits_dmabuf(egl,egl_display,surface,None)),
                     None => surface.buffer.supports_rgb_transfer(surface.buffer.rgb_transfer()),
                 };
                 if !admitted
                     || inputs.client_cursor.is_some_and(|cursor| cursor.surface_id == surface.surface_id)
                 {
-                    return Err(std::io::Error::other("RGB color resource outside opaque surface contract").into());
+                    if let Some(store)=self.rgb_color.as_mut(){store.invalidate(surface.surface_id);}
+                    return Err(std::io::Error::other("RGB color resource outside admitted surface contract").into());
                 }
             }
-            self.realize_surface_resource(gl, egl, egl_display, surface, sync_state, telemetry)?;
+            if let Err(error)=self.realize_surface_resource(gl, egl, egl_display, surface, sync_state, telemetry){
+                if let Some(store)=self.rgb_color.as_mut(){store.invalidate(surface.surface_id);}
+                return Err(error);
+            }
             if !surface.buffer.rgb_transfer().is_identity() {
                 let source = match self.surfaces.resources.get(&surface.surface_id) {
                     Some(EglSurfaceResource::Uploaded { image, .. }) if surface.cpu_pixels().is_some() => Some(image.texture),
@@ -600,15 +604,19 @@ impl RendererResourceState {
                         .is_some_and(|h| *key == DmabufImageKey::from_handle(surface.buffer_id(), h)) =>
                         self.dmabuf.texture_for_key(key),
                     _ => None,
-                }.ok_or_else(|| std::io::Error::other("missing exact RGB source texture"))?;
+                };
+                let Some(source)=source else {
+                    if let Some(store)=self.rgb_color.as_mut(){store.invalidate(surface.surface_id);}
+                    return Err(std::io::Error::other("missing exact RGB source texture").into());
+                };
                 if self.rgb_color.is_none() {
                     self.rgb_color = Some(Box::new(super::rgb_color::RgbColorStore::new(gl)?));
                 }
                 let store = self.rgb_color.as_mut().unwrap();
                 if let Some(handle) = surface.dmabuf_handle() {
-                    store.prepare_dmabuf(gl, egl, egl_display, surface, source, handle, sync_state.authoritative)?;
+                    store.prepare_dmabuf(gl, egl, egl_display, surface, source, handle, sync_state.authoritative.then_some(sync_state.current_commit.0))?;
                 } else {
-                    store.prepare(gl, surface, source, sync_state.authoritative)?;
+                    store.prepare(gl, surface, source, sync_state.authoritative.then_some(sync_state.current_commit.0))?;
                 }
             } else if let Some(store) = self.rgb_color.as_mut() {
                 store.remove(gl, surface.surface_id);
@@ -616,6 +624,26 @@ impl RendererResourceState {
         }
         self.publish_current_dmabuf_owner_metrics(telemetry);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::egl_renderer) fn qualify_external_rgb_snapshot(
+        &mut self,gl:&glow::Context,egl:&EglInstance,display:egl::Display,
+        surface:&RenderableSurface,expected:&[u8],telemetry:&mut ResourceTelemetry<'_>,
+    )->RendererResult<()>{
+        let handle=surface.dmabuf_handle().ok_or_else(||std::io::Error::other("external RGB buffer missing"))?;
+        if !handle.rgb_transfer_candidate() || surface.buffer.rgb_transfer().is_identity(){
+            return Err(std::io::Error::other("external RGB candidate rejected").into());
+        }
+        self.realize_surface_resource(gl,egl,display,surface,SurfaceResourceSyncState{
+            surface_id:surface.surface_id,complete_since:None,current_commit:SurfaceCommitCounter::default(),authoritative:false,
+        },telemetry)?;
+        let key=DmabufImageKey::from_handle(surface.buffer_id(),handle);
+        let source=self.dmabuf.texture_for_key(&key).ok_or_else(||std::io::Error::other("external RGB import unavailable"))?;
+        if self.rgb_color.is_none(){
+            self.rgb_color=Some(Box::new(super::rgb_color::RgbColorStore::new(gl)?));
+        }
+        self.rgb_color.as_mut().unwrap().qualify_external_snapshot(gl,egl,display,surface,source,expected)
     }
 
     fn realize_surface_resource(

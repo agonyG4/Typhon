@@ -40,6 +40,7 @@ const DISABLED: [u32; 7] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
+    surface_id: u32,
     id: BufferId,
     generation: u64,
     commit: u64,
@@ -52,6 +53,7 @@ impl Key {
     fn new(surface: &RenderableSurface, source: glow::Texture) -> Self {
         let size = surface.buffer_size();
         Self {
+            surface_id: surface.surface_id,
             id: surface.buffer_id(),
             generation: surface.generation,
             commit: surface.commit_sequence.0,
@@ -63,6 +65,9 @@ impl Key {
                     .dmabuf_handle()
                     .is_some_and(|h| h.format() == DrmFormat::Argb8888),
         }
+    }
+    fn matches_surface(self, surface: &RenderableSurface) -> bool {
+        self == Self::new(surface, self.source)
     }
 }
 
@@ -117,6 +122,7 @@ pub(super) struct QualifiedRgbSource {
     handle: DmabufBufferHandle,
     context: egl::Context,
     display: egl::Display,
+    snapshot: Option<Key>,
 }
 impl QualifiedRgbSource {
     fn matches(
@@ -175,6 +181,8 @@ struct Entry {
     key: Key,
     texture: glow::Texture,
     bytes: u64,
+    journal_commit: Option<u64>,
+    valid: bool,
 }
 pub(super) struct RgbColorStore {
     program: glow::Program,
@@ -245,7 +253,17 @@ impl RgbColorStore {
         }
     }
     pub(super) fn texture(&self, id: u32) -> Option<glow::Texture> {
-        self.entries.get(&id).map(|e| e.texture)
+        self.entries.get(&id).filter(|e| e.valid).map(|e| e.texture)
+    }
+    /// Some(None) means a conversion is known but invalid: do not silently
+    /// substitute the unconverted source after a failed refresh.
+    pub(super) fn lookup(&self, id: u32) -> Option<Option<glow::Texture>> {
+        self.entries.get(&id).map(|e| e.valid.then_some(e.texture))
+    }
+    pub(super) fn invalidate(&mut self, id: u32) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.valid = false;
+        }
     }
     pub(super) fn remove(&mut self, gl: &glow::Context, id: u32) {
         if let Some(e) = self.entries.remove(&id) {
@@ -275,12 +293,20 @@ impl RgbColorStore {
         for id in stale {
             self.remove(gl, id);
         }
+        for entry in self.entries.values_mut() {
+            if !surfaces.clone().any(|s| entry.key.matches_surface(s)) {
+                entry.valid = false;
+            }
+        }
         self.qualified_sources.retain(|proof| {
             surfaces.clone().any(|surface| {
                 !surface.buffer.rgb_transfer().is_identity()
                     && surface
                         .dmabuf_handle()
                         .is_some_and(|handle| proof.handle.same_owned_layout(handle))
+                    && proof
+                        .snapshot
+                        .is_none_or(|key| key.matches_surface(surface))
             })
         });
     }
@@ -316,7 +342,7 @@ impl RgbColorStore {
         if self
             .qualified_sources
             .iter()
-            .any(|proof| proof.matches(egl, display, handle))
+            .any(|proof| proof.snapshot.is_none() && proof.matches(egl, display, handle))
         {
             return Ok(());
         }
@@ -327,6 +353,7 @@ impl RgbColorStore {
             handle: handle.clone(),
             context,
             display,
+            snapshot: None,
         });
         Ok(())
     }
@@ -335,13 +362,20 @@ impl RgbColorStore {
         &self,
         egl: &EglInstance,
         display: egl::Display,
-        handle: &DmabufBufferHandle,
+        surface: &RenderableSurface,
+        source: Option<glow::Texture>,
     ) -> bool {
+        let Some(handle) = surface.dmabuf_handle() else {
+            return false;
+        };
         handle.rgb_transfer_candidate()
-            && self
-                .qualified_sources
-                .iter()
-                .any(|proof| proof.matches(egl, display, handle))
+            && self.qualified_sources.iter().any(|proof| {
+                proof.matches(egl, display, handle)
+                    && proof.snapshot.is_none_or(|key| {
+                        key.matches_surface(surface)
+                            && source.is_none_or(|texture| key.source == texture)
+                    })
+            })
     }
 
     /// The transaction scheduler has already admitted explicit Wayland
@@ -356,20 +390,37 @@ impl RgbColorStore {
         surface: &RenderableSurface,
         source: glow::Texture,
         handle: &DmabufBufferHandle,
-        authoritative: bool,
+        journal_commit: Option<u64>,
     ) -> RendererResult<()> {
-        if !self.admits_dmabuf(egl, display, handle) || surface.buffer.rgb_transfer().is_identity()
+        if !self.admits_dmabuf(egl, display, surface, Some(source))
+            || surface.buffer.rgb_transfer().is_identity()
         {
+            self.invalidate(surface.surface_id);
             return Err(io::Error::other("RGB DMA-BUF layout not admitted").into());
         }
-        if authoritative
-            && self
-                .entries
-                .get(&surface.surface_id)
-                .is_some_and(|entry| entry.key == Key::new(surface, source))
+        if journal_commit.is_some()
+            && self.entries.get(&surface.surface_id).is_some_and(|entry| {
+                entry.valid
+                    && entry.key == Key::new(surface, source)
+                    && entry.journal_commit == journal_commit
+            })
         {
             return Ok(());
         }
+        self.convert_dmabuf(gl, egl, display, surface, source, handle, journal_commit)
+    }
+
+    fn convert_dmabuf(
+        &mut self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        display: egl::Display,
+        surface: &RenderableSurface,
+        source: glow::Texture,
+        handle: &DmabufBufferHandle,
+        journal_commit: Option<u64>,
+    ) -> RendererResult<()> {
+        self.invalidate(surface.surface_id);
         let functions = match self.fences {
             Some(f) => f,
             None => {
@@ -380,7 +431,7 @@ impl RgbColorStore {
         };
         let fd = handle.planes()[0].fd();
         wait_native_acquire(egl, display, export_reader_acquire(fd)?)?;
-        let draw = self.prepare(gl, surface, source, false);
+        let draw = self.prepare(gl, surface, source, journal_commit);
         // A draw failure can occur after GL has enqueued the source read.
         // Always settle it, even when no converted texture is published.
         let completion = NativeRenderFence::export_submission_fd(egl, display, gl, functions)
@@ -400,12 +451,135 @@ impl RgbColorStore {
         draw
     }
 
+    /// Explicit reference-based, non-destructive qualification. The
+    /// reference must come from a trusted producer independently of EGL.
+    /// The caller owns the buffer read interval (no concurrent writes).
+    /// Not a general-purpose way to qualify arbitrary Wayland buffers.
+    #[cfg(test)]
+    pub(super) fn qualify_external_snapshot(
+        &mut self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        display: egl::Display,
+        surface: &RenderableSurface,
+        source: glow::Texture,
+        expected: &[u8],
+    ) -> RendererResult<()> {
+        let handle = surface
+            .dmabuf_handle()
+            .ok_or_else(|| io::Error::other("RGB external source missing"))?;
+        let size = handle.size();
+        if !handle.rgb_transfer_candidate()
+            || handle.format() != DrmFormat::Argb8888
+            || surface.buffer.rgb_transfer().is_identity()
+            || size.width > 512
+            || size.height > 512
+            || expected.len() != size.width as usize * size.height as usize * 4
+            || egl.get_current_display() != Some(display)
+        {
+            return Err(io::Error::other("external RGB reference outside contract").into());
+        }
+        let context = egl
+            .get_current_context()
+            .ok_or_else(|| io::Error::other("external RGB context missing"))?;
+        let key = Key::new(surface, source);
+        self.qualified_sources
+            .retain(|proof| proof.snapshot != Some(key));
+        if self.qualified_sources.len() >= MAX_SURFACES {
+            return Err(io::Error::other("RGB proof capacity exceeded").into());
+        }
+        let result = (|| -> RendererResult<()> {
+            self.convert_dmabuf(gl, egl, display, surface, source, handle, None)?;
+            let texture = self
+                .texture(surface.surface_id)
+                .ok_or_else(|| io::Error::other("external RGB texture missing"))?;
+            let mut pixels = vec![0; expected.len()];
+            unsafe {
+                let old_read = gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
+                let pack = gl.get_parameter_buffer(glow::PIXEL_PACK_BUFFER_BINDING);
+                let params = [
+                    glow::PACK_ALIGNMENT,
+                    glow::PACK_ROW_LENGTH,
+                    glow::PACK_SKIP_ROWS,
+                    glow::PACK_SKIP_PIXELS,
+                ];
+                let previous = params.map(|p| gl.get_parameter_i32(p));
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.fbo));
+                gl.framebuffer_texture_2d(
+                    glow::READ_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    Some(texture),
+                    0,
+                );
+                let result = if gl.check_framebuffer_status(glow::READ_FRAMEBUFFER)
+                    == glow::FRAMEBUFFER_COMPLETE
+                {
+                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                    for (param, value) in params.into_iter().zip([1, 0, 0, 0]) {
+                        gl.pixel_store_i32(param, value);
+                    }
+                    gl.read_pixels(
+                        0,
+                        0,
+                        size.width as i32,
+                        size.height as i32,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(Some(&mut pixels)),
+                    );
+                    if gl.get_error() == glow::NO_ERROR {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("external RGB readback error"))
+                    }
+                } else {
+                    Err(io::Error::other(
+                        "external RGB readback framebuffer incomplete",
+                    ))
+                };
+                gl.framebuffer_texture_2d(
+                    glow::READ_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    None,
+                    0,
+                );
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, old_read);
+                gl.bind_buffer(glow::PIXEL_PACK_BUFFER, pack);
+                for (param, value) in params.into_iter().zip(previous) {
+                    gl.pixel_store_i32(param, value);
+                }
+                result?;
+            }
+            if pixels
+                .chunks_exact(4)
+                .zip(expected.chunks_exact(4))
+                .any(|(p, w)| p[3] != w[3] || (0..3).any(|c| p[c].abs_diff(w[c]) > 1))
+            {
+                return Err(io::Error::other("external RGB reference mismatch").into());
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.remove(gl, surface.surface_id);
+            return result;
+        }
+        self.qualified_sources.push(QualifiedRgbSource {
+            handle: handle.clone(),
+            context,
+            display,
+            snapshot: Some(key),
+        });
+        Ok(())
+    }
+
     pub(super) fn prepare(
         &mut self,
         gl: &glow::Context,
         surface: &RenderableSurface,
         source: glow::Texture,
-        authoritative: bool,
+        journal_commit: Option<u64>,
     ) -> RendererResult<()> {
         let transfer = surface.buffer.rgb_transfer();
         if transfer.is_identity() {
@@ -414,14 +588,15 @@ impl RgbColorStore {
         }
         let size = surface.buffer_size();
         let key = Key::new(surface, source);
-        if authoritative
+        if journal_commit.is_some()
             && self
                 .entries
                 .get(&surface.surface_id)
-                .is_some_and(|e| e.key == key)
+                .is_some_and(|e| e.valid && e.key == key && e.journal_commit == journal_commit)
         {
             return Ok(());
         }
+        self.invalidate(surface.surface_id);
         let bytes = u64::from(size.width)
             .checked_mul(u64::from(size.height))
             .and_then(|v| v.checked_mul(4))
@@ -576,6 +751,8 @@ impl RgbColorStore {
                     key,
                     texture,
                     bytes,
+                    journal_commit,
+                    valid: true,
                 },
             );
         }
@@ -825,7 +1002,7 @@ fn qualify_private_allocation(
                     if !surface.buffer.set_rgb_transfer_candidate(transfer) {
                         return Err(io::Error::other("private RGB tag rejected").into());
                     }
-                    store.prepare(gl, &surface, reader.texture(), false)?;
+                    store.prepare(gl, &surface, reader.texture(), None)?;
                     let completion =
                         NativeRenderFence::export_submission_fd(egl, display, gl, functions)?;
                     import_reader_completion(handle.planes()[0].fd(), completion.as_fd())?;
@@ -1024,9 +1201,9 @@ mod tests {
                 );
                 t
             };
-            store.prepare(gl, &surface, source, true).unwrap();
+            store.prepare(gl, &surface, source, Some(0)).unwrap();
             for _ in 0..8 {
-                store.prepare(gl, &surface, source, false).unwrap();
+                store.prepare(gl, &surface, source, None).unwrap();
             }
             unsafe {
                 gl.finish();
@@ -1035,7 +1212,7 @@ mod tests {
             for _ in 0..12 {
                 let start = Instant::now();
                 for _ in 0..10000 {
-                    store.prepare(gl, &surface, source, true).unwrap();
+                    store.prepare(gl, &surface, source, Some(0)).unwrap();
                 }
                 hit.push(start.elapsed().as_nanos() as f64 / 10000.);
             }
@@ -1043,7 +1220,7 @@ mod tests {
             let mut submit = Vec::new();
             for _ in 0..20 {
                 let start = Instant::now();
-                store.prepare(gl, &surface, source, false).unwrap();
+                store.prepare(gl, &surface, source, None).unwrap();
                 submit.push(start.elapsed().as_secs_f64() * 1000.);
                 unsafe {
                     gl.finish();

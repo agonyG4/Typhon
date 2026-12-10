@@ -1725,3 +1725,42 @@ It is a production-code private evidence producer, not activation of
 nonidentity client descriptions. No default activation, no physical
 KMS offload, and no installation or restart. Existing known small
 layout failures and intermittent ARGB layout remain unqualified.
+
+### P15.6 — read-only external snapshot evidence and cache validity
+
+Distinguish private allocation evidence from exact snapshot evidence.
+The latter binds the owned DMA-BUF, current EGL domain, imported
+texture, surface identity, buffer identity, generation, commit
+sequence, size and transfer. Retire snapshot evidence on commit
+replacement. An independently known reference can qualify an
+ARGB8888 external snapshot through the real resource importer and
+the fenced GLES prepass, without attaching the source to a write
+framebuffer or modifying client pixels. Compare every converted
+pixel to the independent reference, exact alpha and at most one
+RGB code error. The diagnostic requires exclusive producer/consumer
+ordering and a trusted reference; it is bounded to 512x512, and
+remains test-only. There is no trustworthy reference provider for
+arbitrary Wayland client content. Do not grant persistent permission
+or infer compatibility from a successful import or arbitrary readback.
+
+Cache hits require matching authoritative damage-journal commit
+counter in addition to snapshot key. Invalidate old entries before
+fallible conversion or rejected admission/import; retain allocation
+for reuse but hide invalid output. Texture lookup does not substitute
+raw source when an invalid conversion entry remains. A frame error
+is still required for unsupported nonidentity surfaces.
+
+RTX 3060 Ti: the initial concurrent diagnostic passed 88/96 prior
+cases, including 29 ARGB read-only reference qualifications. Eight
+additional failures occurred in the separate shader test before
+the new reference path; near-zero/zero output, no GL error. A
+serialized control (producer glFinish and second write after
+readback, diagnostic only) passed 96/96 and 32/32 ARGB reference
+qualifications; a concurrent repeat also passed 96/96 and 32/32.
+Reject incorrect independent references and attempts to reuse
+external evidence on a later commit; verify stale texture hidden.
+The concurrent instability is unresolved; no claim of a driver or
+synchronization root cause. Three GLES regressions and invalid
+fence rejection passed. Production client evidence and public
+color-management remain blocked. No KMS offload, installation
+or restart.

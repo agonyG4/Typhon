@@ -161,8 +161,8 @@ impl ResourceTextureView<'_> {
         {
             return Some(texture);
         }
-        if let Some(texture) = self.rgb_color.and_then(|store| store.texture(surface_id)) {
-            return Some(texture);
+        if let Some(texture) = self.rgb_color.and_then(|store| store.lookup(surface_id)) {
+            return texture;
         }
         match self.surfaces.get(&surface_id)? {
             EglSurfaceResource::Uploaded { image, .. } => Some(image.texture),
