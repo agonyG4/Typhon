@@ -2380,3 +2380,29 @@ Results isolate coverage, not full eligibility or end-to-end latency.
 No release, topology-churn, physical or full-compositor A/B benchmark.
 P16 software increment complete for the bounded scope; external
 DMA-BUF color admission restrictions unchanged. No installation/restart.
+
+## P17.1 — Predictive promotion: bounded speculative residency
+
+P11's opt-in pending allocation preparation already moves registration
+before publication when the scheduler is idle. Its cache admission reserves
+one free slot but allows abandoned predictions to occupy almost every other
+slot over time. Bound unconsumed speculative registrations to one exact
+image key per output cache. A subsequent prediction cannot displace a live
+or externally pinned speculative allocation; a dead unpinned cold entry
+can be reclaimed by the ordinary identity lifetime rule. Normal lookup
+consumes the budget only for the exact key, and normal reclaim, session
+rebind and disarmed clear release it. Failed registration consumes no budget.
+Existing validation, production eviction rules and allocation stability
+remain authoritative. The tracked key owns no buffer or presentation lease.
+
+Fake-DRM regression: 64 distinct predictions after one cold registration
+produce no additional imports; the exact normal lookup reuses the original
+framebuffer and frees the budget. A dead but pinned cold entry cannot be
+reclaimed; dropping the pin permits one replacement. Rebind, failed AddFB2
+and disarmed clear release the budget. Existing cache tests: 17 passed;
+native direct_scanout filter: 50 passed. Formatting and diff check passed.
+No physical latency measurement; a live unused speculative entry may
+intentionally suppress further speculation until consumed or normally
+evicted. Pending preparation stays opt-in; no new timer, acquire bypass,
+speculative atomic commit, install or restart. Next: eligibility prediction
+and stale reservation handling before expanding scheduler preparation.

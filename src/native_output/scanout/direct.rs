@@ -420,6 +420,9 @@ struct DirectFramebufferCacheEntry {
 
 pub(crate) struct DirectFramebufferCache {
     entries: HashMap<DmabufImageKey, DirectFramebufferCacheEntry>,
+    // At most one unconsumed speculative import per output cache.
+    // A key, not a framebuffer owner; ordinary admission remains authoritative.
+    speculative_key: Option<DmabufImageKey>,
     capacity: usize,
     drm_session_generation: DrmSessionGeneration,
     io: Arc<dyn DirectFramebufferIo>,
@@ -448,6 +451,7 @@ impl DirectFramebufferCache {
     ) -> Self {
         Self {
             entries: HashMap::new(),
+            speculative_key: None,
             capacity: 64,
             drm_session_generation,
             io,
@@ -478,9 +482,24 @@ impl DirectFramebufferCache {
         buffer: &DmabufBufferHandle,
     ) -> io::Result<Option<std::sync::Weak<ImportedDirectFramebuffer>>> {
         let key = DmabufImageKey::from_handle(identity.id(), buffer);
-        if self.entries.contains_key(&key)
-            || self.entries.len().saturating_add(1) >= self.capacity
-        {
+        if self.entries.contains_key(&key) {
+            return Ok(None);
+        }
+        if let Some(previous) = self.speculative_key.as_ref() {
+            if let Some(entry) = self.entries.get(previous) {
+                // Never displace a live allocation merely because a new
+                // prediction arrived. A dead, unpinned cold entry is safe
+                // to retire using the same lifetime rule as normal cleanup.
+                if entry.identity.is_alive() || Arc::strong_count(&entry.framebuffer) != 1 {
+                    return Ok(None);
+                }
+                self.entries.remove(previous);
+                self.dead_identity_evictions_total =
+                    self.dead_identity_evictions_total.saturating_add(1);
+            }
+            self.speculative_key = None;
+        }
+        if self.entries.len().saturating_add(1) >= self.capacity {
             return Ok(None);
         }
         let framebuffer = Arc::new(ImportedDirectFramebuffer::import(
@@ -493,11 +512,15 @@ impl DirectFramebufferCache {
         self.imports_total = self.imports_total.saturating_add(1);
         // A speculative entry is colder than every normally used entry.
         // The ordinary cache lookup promotes it only when actually needed.
-        self.entries.insert(key, DirectFramebufferCacheEntry {
-            framebuffer,
-            identity: identity.downgrade(),
-            last_used: 0,
-        });
+        self.speculative_key = Some(key.clone());
+        self.entries.insert(
+            key,
+            DirectFramebufferCacheEntry {
+                framebuffer,
+                identity: identity.downgrade(),
+                last_used: 0,
+            },
+        );
         Ok(Some(prepared))
     }
 
@@ -521,22 +544,38 @@ impl DirectFramebufferCache {
     }
 
     pub(crate) fn get_or_import_cursor(
-        &mut self, identity: &BufferIdentity, buffer: &DmabufBufferHandle,
+        &mut self,
+        identity: &BufferIdentity,
+        buffer: &DmabufBufferHandle,
     ) -> io::Result<(Arc<ImportedDirectFramebuffer>, bool)> {
         use oblivion_one::render_backend::buffer::DrmFormat;
-        let [plane] = buffer.planes() else { return Err(io::Error::other("cursor requires one plane")); };
+        let [plane] = buffer.planes() else {
+            return Err(io::Error::other("cursor requires one plane"));
+        };
         let descriptor = plane.descriptor();
         let size = buffer.size();
-        if buffer.format() != DrmFormat::Argb8888 || descriptor.modifier != DrmModifier::LINEAR
-            || descriptor.plane_index != 0 || descriptor.offset % 4 != 0 || descriptor.stride % 4 != 0
-            || size.width == 0 || size.height == 0
-            || size.width.checked_mul(4).is_none_or(|minimum| descriptor.stride < minimum)
-        { return Err(io::Error::other("invalid linear ARGB cursor layout")); }
+        if buffer.format() != DrmFormat::Argb8888
+            || descriptor.modifier != DrmModifier::LINEAR
+            || descriptor.plane_index != 0
+            || descriptor.offset % 4 != 0
+            || descriptor.stride % 4 != 0
+            || size.width == 0
+            || size.height == 0
+            || size
+                .width
+                .checked_mul(4)
+                .is_none_or(|minimum| descriptor.stride < minimum)
+        {
+            return Err(io::Error::other("invalid linear ARGB cursor layout"));
+        }
         self.get_or_import_validated(identity, buffer, None)
     }
 
     fn get_or_import_validated(
-        &mut self, identity: &BufferIdentity, buffer: &DmabufBufferHandle, fourcc: Option<u32>,
+        &mut self,
+        identity: &BufferIdentity,
+        buffer: &DmabufBufferHandle,
+        fourcc: Option<u32>,
     ) -> io::Result<(Arc<ImportedDirectFramebuffer>, bool)> {
         let mut key = DmabufImageKey::from_handle(identity.id(), buffer);
         if let Some(fourcc) = fourcc {
@@ -544,6 +583,9 @@ impl DirectFramebufferCache {
         }
         self.use_counter = self.use_counter.wrapping_add(1);
         if let Some(entry) = self.entries.get_mut(&key) {
+            if self.speculative_key.as_ref() == Some(&key) {
+                self.speculative_key = None;
+            }
             entry.last_used = self.use_counter;
             self.hits_total = self.hits_total.saturating_add(1);
             return Ok((Arc::clone(&entry.framebuffer), true));
@@ -597,6 +639,14 @@ impl DirectFramebufferCache {
             }
             keep
         });
+        // Normal reclaim can retire the cold entry without consuming it.
+        if self
+            .speculative_key
+            .as_ref()
+            .is_some_and(|key| !self.entries.contains_key(key))
+        {
+            self.speculative_key = None;
+        }
         while self.entries.len() >= self.capacity {
             let Some(key) = self
                 .entries
@@ -608,6 +658,9 @@ impl DirectFramebufferCache {
                 return false;
             };
             self.entries.remove(&key);
+            if self.speculative_key.as_ref() == Some(&key) {
+                self.speculative_key = None;
+            }
             self.capacity_evictions_total = self.capacity_evictions_total.saturating_add(1);
         }
         true
@@ -620,6 +673,7 @@ impl DirectFramebufferCache {
         if self.drm_session_generation == drm_session_generation {
             return;
         }
+        self.speculative_key = None;
         let mut entries = self
             .entries
             .drain()
@@ -643,6 +697,7 @@ impl DirectFramebufferCache {
 
     pub(crate) fn clear_disarmed(&mut self) {
         self.disarm_drm_cleanup();
+        self.speculative_key = None;
         self.entries.clear();
     }
 
@@ -1030,7 +1085,8 @@ mod tests {
     fn speculative_import_is_cold_deduplicated_and_cannot_displace_production() {
         let mut ids = oblivion_one::render_backend::buffer::BufferIdAllocator::default();
         let mut cache = DirectFramebufferCache::with_io(
-            Arc::new(FakeIo::default()), DrmSessionGeneration::new(1).unwrap(),
+            Arc::new(FakeIo::default()),
+            DrmSessionGeneration::new(1).unwrap(),
         );
         cache.capacity = 3;
         let first = ids.allocate().unwrap();
@@ -1042,10 +1098,23 @@ mod tests {
         let next_buffer = test_buffer(&next);
         let last_buffer = test_buffer(&last);
         let (resident, _) = cache.get_or_import(&first, &first_buffer).unwrap();
-        let weak = cache.prepare_if_spare(&pending, &pending_buffer).unwrap().unwrap();
+        let weak = cache
+            .prepare_if_spare(&pending, &pending_buffer)
+            .unwrap()
+            .unwrap();
         assert_eq!(weak.strong_count(), 1);
-        assert!(cache.prepare_if_spare(&pending, &pending_buffer).unwrap().is_none());
-        assert!(cache.prepare_if_spare(&next, &next_buffer).unwrap().is_none());
+        assert!(
+            cache
+                .prepare_if_spare(&pending, &pending_buffer)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cache
+                .prepare_if_spare(&next, &next_buffer)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(cache.diagnostics().capacity_evictions_total, 0);
         assert_eq!(cache.diagnostics().hits_total, 0);
         // A normal frame may use the spare slot. The next normal import
@@ -1053,14 +1122,18 @@ mod tests {
         cache.get_or_import(&next, &next_buffer).unwrap();
         cache.get_or_import(&last, &last_buffer).unwrap();
         assert!(weak.upgrade().is_none());
-        assert!(Arc::ptr_eq(&resident, &cache.get_or_import(&first, &first_buffer).unwrap().0));
+        assert!(Arc::ptr_eq(
+            &resident,
+            &cache.get_or_import(&first, &first_buffer).unwrap().0
+        ));
     }
 
     #[test]
     fn speculative_registration_promotes_the_exact_cached_framebuffer() {
         let mut ids = oblivion_one::render_backend::buffer::BufferIdAllocator::default();
         let mut cache = DirectFramebufferCache::with_io(
-            Arc::new(FakeIo::default()), DrmSessionGeneration::new(1).unwrap(),
+            Arc::new(FakeIo::default()),
+            DrmSessionGeneration::new(1).unwrap(),
         );
         let identity = ids.allocate().unwrap();
         let buffer = test_buffer(&identity);
@@ -1070,6 +1143,102 @@ mod tests {
         assert!(weak.ptr_eq(&Arc::downgrade(&framebuffer)));
         assert_eq!(cache.diagnostics().imports_total, 1);
         assert_eq!(cache.diagnostics().hits_total, 1);
+    }
+
+    #[test]
+    fn predictive_preparation_is_bounded_until_consumed_or_retired() {
+        let mut ids = oblivion_one::render_backend::buffer::BufferIdAllocator::default();
+        let io = Arc::new(FakeIo::default());
+        let mut cache =
+            DirectFramebufferCache::with_io(io.clone(), DrmSessionGeneration::new(1).unwrap());
+        let first = ids.allocate().unwrap();
+        let first_buffer = test_buffer(&first);
+        let weak = cache
+            .prepare_if_spare(&first, &first_buffer)
+            .unwrap()
+            .unwrap();
+        let candidates = (0..64).map(|_| ids.allocate().unwrap()).collect::<Vec<_>>();
+        for identity in &candidates {
+            assert!(
+                cache
+                    .prepare_if_spare(identity, &test_buffer(identity))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.diagnostics().imports_total, 1);
+        assert_eq!(cache.diagnostics().capacity_evictions_total, 0);
+        let (resident, hit) = cache.get_or_import(&first, &first_buffer).unwrap();
+        assert!(hit);
+        assert!(weak.ptr_eq(&Arc::downgrade(&resident)));
+        let second = ids.allocate().unwrap();
+        let second_buffer = test_buffer(&second);
+        let cold = cache
+            .prepare_if_spare(&second, &second_buffer)
+            .unwrap()
+            .unwrap();
+        let pin = cold.upgrade().unwrap();
+        drop(second);
+        drop(second_buffer);
+        let third = &candidates[0];
+        assert!(
+            cache
+                .prepare_if_spare(third, &test_buffer(third))
+                .unwrap()
+                .is_none()
+        );
+        drop(pin);
+        assert!(
+            cache
+                .prepare_if_spare(third, &test_buffer(third))
+                .unwrap()
+                .is_some()
+        );
+        assert!(cold.upgrade().is_none());
+        assert_eq!(cache.diagnostics().dead_identity_evictions_total, 1);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.diagnostics().imports_total, 3);
+        assert!(Arc::ptr_eq(
+            &resident,
+            &cache.get_or_import(&first, &first_buffer).unwrap().0
+        ));
+        cache.rebind_session_generation(DrmSessionGeneration::new(2).unwrap());
+        assert!(cache.speculative_key.is_none());
+        assert!(
+            cache
+                .prepare_if_spare(&candidates[1], &test_buffer(&candidates[1]))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn predictive_preparation_failed_import_does_not_consume_budget() {
+        let mut ids = oblivion_one::render_backend::buffer::BufferIdAllocator::default();
+        let io = Arc::new(FakeIo::default());
+        let mut cache =
+            DirectFramebufferCache::with_io(io.clone(), DrmSessionGeneration::new(1).unwrap());
+        let first = ids.allocate().unwrap();
+        let next = ids.allocate().unwrap();
+        *io.fail_add.lock().unwrap() = true;
+        assert!(
+            cache
+                .prepare_if_spare(&first, &test_buffer(&first))
+                .is_err()
+        );
+        assert!(cache.speculative_key.is_none());
+        assert_eq!(cache.len(), 0);
+        *io.fail_add.lock().unwrap() = false;
+        assert!(
+            cache
+                .prepare_if_spare(&next, &test_buffer(&next))
+                .unwrap()
+                .is_some()
+        );
+        cache.clear_disarmed();
+        assert!(cache.speculative_key.is_none());
+        assert_eq!(cache.len(), 0);
     }
 
     #[test]
