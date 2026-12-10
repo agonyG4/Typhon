@@ -1920,7 +1920,7 @@ fn hidden_client_cursor_is_overridden_during_resize() {
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
     let snapshots =
-        create_client_cursor_then_window_interaction(&socket_path, &commands, true, true).unwrap();
+        create_client_cursor_then_window_interaction(&socket_path, &commands, true, true, true).unwrap();
     let _server = stop_controllable_test_server(commands, server_thread);
 
     assert_eq!(snapshots.before_cursor, None);
@@ -1979,7 +1979,7 @@ fn hidden_client_cursor_is_overridden_during_move() {
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
     let snapshots =
-        create_client_cursor_then_window_interaction(&socket_path, &commands, true, false).unwrap();
+        create_client_cursor_then_window_interaction(&socket_path, &commands, true, false, false).unwrap();
     let _server = stop_controllable_test_server(commands, server_thread);
 
     assert_eq!(snapshots.before_cursor, None);
@@ -2015,7 +2015,7 @@ fn custom_client_cursor_is_restored_after_resize() {
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
     let snapshots =
-        create_client_cursor_then_window_interaction(&socket_path, &commands, false, true).unwrap();
+        create_client_cursor_then_window_interaction(&socket_path, &commands, false, true, true).unwrap();
     let _server = stop_controllable_test_server(commands, server_thread);
 
     let before = snapshots
@@ -2050,7 +2050,7 @@ fn hidden_client_cursor_state_is_restored_after_resize() {
     let (commands, server_thread) = spawn_controllable_test_server(server);
 
     let snapshots =
-        create_client_cursor_then_window_interaction(&socket_path, &commands, true, true).unwrap();
+        create_client_cursor_then_window_interaction(&socket_path, &commands, true, true, true).unwrap();
     let _server = stop_controllable_test_server(commands, server_thread);
 
     assert_eq!(snapshots.before_cursor, None);
@@ -2058,6 +2058,31 @@ fn hidden_client_cursor_state_is_restored_after_resize() {
     assert_eq!(snapshots.after_cursor, None);
     assert!(!snapshots.after_state.override_active);
     assert!(!snapshots.after_state.visible);
+}
+
+#[test]
+fn resize_release_over_uncommitted_preview_does_not_restore_client_cursor() {
+    for hidden in [false, true] {
+        let socket_name = unique_socket_name();
+        let server = OwnCompositorServer::bind_with_input_capabilities(
+            &socket_name,
+            InputProtocolCapabilities {
+                relative_pointer: true,
+                ..InputProtocolCapabilities::desktop_baseline()
+            },
+        ).unwrap();
+        let socket_path = runtime_socket_path(&socket_name);
+        let (commands, server_thread) = spawn_controllable_test_server(server);
+        let snapshots = create_client_cursor_then_window_interaction(
+            &socket_path, &commands, hidden, true, false,
+        ).unwrap();
+        let _server = stop_controllable_test_server(commands, server_thread);
+        assert_eq!(snapshots.before_cursor.is_some(), !hidden);
+        assert!(snapshots.during_state.override_active);
+        assert!(!snapshots.after_state.override_active);
+        assert!(snapshots.after_state.visible, "uncommitted area must not retain a client hide claim");
+        assert!(snapshots.after_cursor.is_none());
+    }
 }
 
 #[test]

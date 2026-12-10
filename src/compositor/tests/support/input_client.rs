@@ -1483,6 +1483,7 @@ pub(in crate::compositor::tests) fn create_client_cursor_then_window_interaction
     commands: &Sender<ServerCommand>,
     hidden: bool,
     resize: bool,
+    commit_resize_content: bool,
 ) -> Result<WindowInteractionCursorSnapshots, Box<dyn std::error::Error>> {
     let stream = UnixStream::connect(socket_path)?;
     let connection = Connection::from_socket(stream)?;
@@ -1592,6 +1593,19 @@ pub(in crate::compositor::tests) fn create_client_cursor_then_window_interaction
         .into_iter()
         .find(|surface| surface.parent_surface_id.is_none())
         .map(|surface| (surface.origin_x, surface.origin_y));
+
+    if resize && commit_resize_content {
+        // A preview does not stretch the old buffer into its newly exposed
+        // area. To test cursor restoration over real client content, respond
+        // to the resize configure before ending the interaction.
+        let width = usize::try_from(state.toplevel_width)?;
+        let height = usize::try_from(state.toplevel_height)?;
+        assert!(width > 300 && height > 250, "resize configure must cover the pointer");
+        commit_test_buffered_surface(&surface, &shm, &qh, width, height)?;
+        connection.flush()?;
+        queue.roundtrip(&mut state)?;
+        wait_for_server_commands(commands);
+    }
 
     commands.send(ServerCommand::EndInteraction)?;
     wait_for_server_commands(commands);

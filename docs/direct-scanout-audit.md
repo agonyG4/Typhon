@@ -1990,3 +1990,28 @@ admission, arbitrary external DMA-BUF restrictions and unsupported
 cursor conversion cannot satisfy a general nonidentity advertisement.
 Keep qualified_native.color_management false; no new public flag,
 KMS offload, installation or restart.
+
+### P15.6 — cursor restoration regression fixture audit
+
+The three resize cursor failures reproduced with pointer logging:
+the cursor claim survives the interaction override, but terminal
+focus refresh reports no target. The fixture expands 160x120 client
+content to a visual preview while leaving the original buffer attached
+and moving the pointer beyond that content. Current natural-scale
+resize rendering deliberately does not stretch the old client buffer
+to fill newly exposed space. A hit-test miss there is not evidence of
+a color-admission regression. Do not fabricate client focus or restore
+its hide claim over an uncommitted region.
+
+Correct the restoration fixtures to publish the acknowledged resized
+buffer before ending the interaction. Preserve the original scenario
+as a separate regression test for both custom and hidden cursors:
+release over an uncommitted preview clears the interaction override
+and returns to the visible theme cursor without a client overlay.
+No production changes to cursor selection, geometry or color.
+
+Mixed-worktree library tests: output_keyboard_cursor 72/72,
+cursor filter 249/249 (overlapping suites). Previously failing three
+cases now pass with actual resized content; the old scenario remains
+covered with the appropriate expectation. No isolated baseline build,
+physical offload, protocol activation, installation or restart.
