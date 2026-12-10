@@ -332,6 +332,15 @@ pub(crate) struct DirectAllocationStability {
 impl DirectAllocationStability {
     const REQUIRED: u8 = 4;
 
+    /// A prediction cannot count as a qualified publication. During mixed
+    /// pool recovery, only prepare when the next distinct qualified
+    /// publication could actually leave recovery.
+    pub(crate) fn may_prepare(&self, owner: (u32, u64)) -> bool {
+        self.owner != Some(owner)
+            || !self.recovering
+            || self.qualified_streak >= Self::REQUIRED - 1
+    }
+
     pub(crate) fn allow(
         &mut self,
         surface_id: u32,
@@ -369,6 +378,78 @@ impl DirectAllocationStability {
     }
 }
 
+/// Allocation-only prediction. No queue ownership, extra wakeup, or
+/// relaxation of the real presentation gates. Learn from measured import
+/// time and actual reuse, not from repeated scheduler observations.
+#[derive(Debug, Default)]
+pub(crate) struct DirectPreparationPredictor {
+    last_attempt: Option<oblivion_one::compositor::PendingDirectReservation>,
+    estimated_ns: u64,
+    misses: u8,
+    backoff_until: Option<std::time::Instant>,
+}
+
+impl DirectPreparationPredictor {
+    const INITIAL_NS: u64 = 500_000;
+    const GUARD_NS: u64 = 250_000;
+
+    pub(crate) fn budget(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(
+            self.estimated_ns
+                .max(Self::INITIAL_NS)
+                .saturating_add(Self::GUARD_NS),
+        )
+    }
+
+    pub(crate) fn permit(
+        &mut self,
+        reservation: oblivion_one::compositor::PendingDirectReservation,
+        now: std::time::Instant,
+        deadline: Option<std::time::Instant>,
+    ) -> bool {
+        if self.last_attempt == Some(reservation)
+            || !self.has_budget(now, reservation.remaining(now), deadline)
+        {
+            return false;
+        }
+        self.last_attempt = Some(reservation);
+        true
+    }
+
+    fn has_budget(
+        &self,
+        now: std::time::Instant,
+        remaining: std::time::Duration,
+        deadline: Option<std::time::Instant>,
+    ) -> bool {
+        if self.backoff_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        let available = deadline.map_or(remaining, |at| {
+            remaining.min(at.saturating_duration_since(now))
+        });
+        available >= self.budget()
+    }
+
+    pub(crate) fn observe_import(&mut self, cost: std::time::Duration) {
+        let sample = u64::try_from(cost.as_nanos()).unwrap_or(u64::MAX);
+        // Fast increase, slow decay. No speculative measurement can
+        // shorten the actual presentation reservation or guarantee an ioctl bound.
+        self.estimated_ns = sample.max(self.estimated_ns.saturating_sub(self.estimated_ns / 8));
+    }
+
+    pub(crate) fn observe_outcome(&mut self, reused: bool, now: std::time::Instant) {
+        if reused {
+            self.misses = 0;
+            self.backoff_until = None;
+        } else {
+            self.misses = self.misses.saturating_add(1).min(5);
+            self.backoff_until =
+                now.checked_add(std::time::Duration::from_millis(2 << self.misses));
+        }
+    }
+}
+
 /// The record owns neither client pixels nor a physical presentation slot.
 pub(crate) struct PendingDirectPreparationRecord {
     pub(crate) reservation: oblivion_one::compositor::PendingDirectReservation,
@@ -394,6 +475,7 @@ pub(crate) struct DirectScanoutControl {
     pub(crate) ownership: DirectPrimaryOwnership,
     pub(crate) framebuffer_cache: DirectFramebufferCache,
     pub(crate) pending_preparation: Option<PendingDirectPreparationRecord>,
+    pub(crate) preparation_predictor: DirectPreparationPredictor,
     pub(crate) inhibit_until_composited_present: bool,
     pub(crate) counters: DirectScanoutCounters,
     pub(crate) drm_session_generation: DrmSessionGeneration,
@@ -920,6 +1002,7 @@ impl DirectScanoutControl {
             ownership: DirectPrimaryOwnership::default(),
             framebuffer_cache: DirectFramebufferCache::new(drm, drm_session_generation),
             pending_preparation: None,
+            preparation_predictor: DirectPreparationPredictor::default(),
             inhibit_until_composited_present: true,
             counters: DirectScanoutCounters::default(),
             drm_session_generation,
@@ -1047,6 +1130,7 @@ impl DirectScanoutControl {
     pub(crate) fn invalidate_direct_validation_cache(&mut self) {
         self.validation_cache.invalidate_all();
         self.pending_preparation = None;
+        self.preparation_predictor = DirectPreparationPredictor::default();
         self.overlay_client_probe.invalidate();
         self.overlay_learning.clear();
     }
@@ -1066,6 +1150,7 @@ impl DirectScanoutControl {
 
     pub(crate) fn disarm_drm_cleanup(&mut self) {
         self.pending_preparation = None;
+        self.preparation_predictor = DirectPreparationPredictor::default();
         self.framebuffer_cache.clear_disarmed();
         self.overlay_learning.clear();
         self.ownership.disarm_drm_cleanup();

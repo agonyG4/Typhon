@@ -1380,6 +1380,106 @@ fn mixed_allocation_pool_stays_composited_until_four_distinct_qualified_publicat
 }
 
 #[test]
+fn predictive_preparation_respects_earliest_deadline_and_measured_import_cost() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut p = DirectPreparationPredictor::default();
+    let ms = Duration::from_millis;
+    let us = Duration::from_micros;
+    assert_eq!(p.budget(), us(750));
+    assert!(!p.has_budget(now, us(749), None));
+    assert!(p.has_budget(now, us(750), None));
+    assert!(!p.has_budget(now, ms(16), Some(now + us(749))));
+    assert!(p.has_budget(now, ms(16), Some(now + us(750))));
+    assert!(!p.has_budget(now, ms(16), Some(now)));
+    assert!(!p.has_budget(now, Duration::ZERO, None));
+    p.observe_import(ms(3));
+    assert_eq!(p.budget(), us(3250));
+    assert!(!p.has_budget(now, ms(16), Some(now + ms(3))));
+    p.observe_import(us(100));
+    assert_eq!(p.budget(), us(2875));
+    for _ in 0..100 {
+        p.observe_import(us(100));
+    }
+    assert_eq!(p.budget(), us(750));
+}
+
+#[test]
+fn predictive_preparation_backoff_is_bounded_and_reuse_resets_it() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut p = DirectPreparationPredictor::default();
+    let ms = Duration::from_millis;
+    let mut now = start;
+    for delay in [4, 8, 16, 32, 64, 64, 64] {
+        p.observe_outcome(false, now);
+        assert_eq!(p.backoff_until, Some(now + ms(delay)));
+        assert!(!p.has_budget(now + ms(delay - 1), ms(16), None));
+        now += ms(delay);
+        assert!(p.has_budget(now, ms(16), None));
+    }
+    p.observe_outcome(true, now);
+    assert_eq!(p.misses, 0);
+    assert!(p.backoff_until.is_none());
+    assert!(p.has_budget(now, ms(16), None));
+    p.observe_outcome(false, now);
+    assert_eq!(p.backoff_until, Some(now + ms(4)));
+}
+
+#[test]
+fn predictive_preparation_does_not_advance_mixed_pool_recovery() {
+    let mut stability = DirectAllocationStability::default();
+    let owner = (7, 1);
+    assert!(stability.may_prepare(owner));
+    assert!(!stability.allow(7, 1, 10, 1, false));
+    for _ in 0..100 {
+        assert!(!stability.may_prepare(owner));
+    }
+    assert!(!stability.allow(7, 1, 11, 2, true));
+    assert!(!stability.may_prepare(owner));
+    assert!(!stability.allow(7, 1, 12, 3, true));
+    assert!(!stability.may_prepare(owner));
+    assert!(!stability.allow(7, 1, 13, 4, true));
+    assert!(stability.may_prepare(owner));
+    for _ in 0..100 {
+        assert!(stability.may_prepare(owner));
+    }
+    assert!(!stability.allow(7, 1, 13, 4, true));
+    assert!(stability.allow(7, 1, 11, 5, true));
+    assert!(stability.may_prepare(owner));
+    assert!(!stability.allow(7, 1, 20, 6, false));
+    assert!(!stability.may_prepare(owner));
+    assert!(stability.may_prepare((7, 2)));
+    assert!(stability.may_prepare((8, 1)));
+}
+
+#[test]
+#[ignore = "CPU preparation-policy microbenchmark"]
+fn predictive_preparation_budget_microbenchmark() {
+    use std::{hint::black_box, time::{Duration, Instant}};
+    let now = Instant::now();
+    let mut predictor = DirectPreparationPredictor::default();
+    predictor.observe_import(Duration::from_millis(1));
+    let deadlines = [now + Duration::from_micros(500),
+        now + Duration::from_millis(2), now + Duration::from_millis(10)];
+    let mut times = Vec::new();
+    for _ in 0..8 {
+        let start = Instant::now();
+        let mut admitted = 0;
+        for i in 0..120_000 {
+            admitted += usize::from(black_box(&predictor).has_budget(
+                black_box(now), black_box(Duration::from_millis(16)),
+                Some(black_box(deadlines[i%3])),
+            ));
+        }
+        times.push(start.elapsed().as_nanos() as f64 / 120_000.);
+        assert_eq!(admitted, 80_000);
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!("predictive preparation budget: {:.1} ns/decision; 80000/120000 synthetic opportunities admitted per round",times[4]);
+}
+
+#[test]
 fn unchanged_variable_direct_transaction_does_not_claim_a_physical_presentation() {
     use crate::native_output::presentation::ledger::OutputTransactionLedger;
     use crate::native_output::presentation::transaction::{OutputReleasePlan, OutputTransaction};

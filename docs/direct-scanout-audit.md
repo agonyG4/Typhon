@@ -2406,3 +2406,42 @@ intentionally suppress further speculation until consumed or normally
 evicted. Pending preparation stays opt-in; no new timer, acquire bypass,
 speculative atomic commit, install or restart. Next: eligibility prediction
 and stale reservation handling before expanding scheduler preparation.
+
+## P17.2–P17.6 — deadline-aware adaptive preparation
+
+Keep pending direct registration opt-in (TYPHON_DIRECT_PENDING_PREPARE=1).
+The predictor cannot publish an attachment, wait on an acquire fence,
+obtain a queue permit, override a KMS verdict or change normal promotion.
+Restrict new speculation to idle/refresh/buffer-wait scheduler decisions,
+compatible cursor, uninhibited output, no recovery/render/busy primary lane,
+and the existing exact pending-work candidate and metadata checks.
+For a known mixed allocation pool, allow preparation only after three
+distinct qualified publications; the real four-publication gate remains
+unchanged. Unknown/new owner may explore, but all admission rules apply.
+
+The record is retained only for a live exact pending reservation or the
+matching published candidate. Otherwise discard the weak record; unused
+actual preparations count as missed predictions, not rejected KMS jobs.
+Exact last-attempt identity deduplicates registration; cache capacity
+and lifetime protections from P17.1 remain. Normal exact cache lookup
+counts a reuse only if the same framebuffer instance was prepared.
+Epoch/validation invalidation and DRM disarm reset prediction state.
+
+At import admission compare remaining reservation time with the earliest
+known scheduler/render-start deadline, converted from a fresh monotonic
+sample. Unknown clock fails closed. Initial estimated import cost 500 us,
+250 us guard; subsequent measurements raise the estimate immediately and
+decay it by at most one eighth per measured import. No actual ioctl bound
+is implied. Failures and unused preparations back off 4/8/16/32/64 ms,
+capped at 64 ms; exact reuse resets backoff. This is a bounded heuristic,
+not a guarantee of available GPU/DRM service time. No additional wakeups.
+
+Validation: native predictive_preparation 5 passed (including P17.1),
+native direct_scanout 50 passed, library pending_direct_reservation
+2 passed, library direct_scanout 70 passed. CPU debug microbenchmark
+8 rounds of 120,000 decisions, learned 1 ms cost, synthetic deadlines
+0.5/2/10 ms: 80,000/120,000 admitted per round, median 56.8 ns per
+budget check. Excludes scene inspection, actual import and KMS work.
+Six pre-existing compiler warnings. Physical A/B preparation hit rate,
+ioctl tail latency and end-to-end promotion latency remain unmeasured;
+no default activation, installation, restart or external DMA-BUF offload.

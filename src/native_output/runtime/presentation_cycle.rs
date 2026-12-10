@@ -1351,15 +1351,33 @@ impl NativeRuntime {
             let root = (worker_mode && kms_commit_worker.is_some()
                 && direct_scanout_preference.enabled()
                 && direct_fallback_tracker.is_none()
+                && !scanout.direct_scanout_inhibited()
                 && !pending_interactive_visual_work
                 && direct_inspection.cursor_direct_compatible
                 && !direct_inspection.atomic_primary_commit_pending
                 && !scanout.ready_frame_queued()
                 && !scanout.output_render_in_progress()
                 && direct_inspection.scene_blocker == Some("pending_or_unpublished_work")
-                && !matches!(scheduler_decision, SchedulerDecision::Render | SchedulerDecision::RenderAhead))
+                && matches!(scheduler_decision, SchedulerDecision::Idle | SchedulerDecision::WaitForRefresh | SchedulerDecision::WaitForBuffer))
                 .then_some(direct_inspection.candidate_surface_id).flatten();
-            scanout.prepare_pending_direct(server, root, target.width, target.height);
+            // Use a fresh monotonic clock sample, not the earlier scheduler
+            // observation. No new timer is armed by this advisory deadline.
+            let deadline = if root.is_some() {
+                let next = frame_scheduler.next_deadline_ns();
+                let target_deadline = scheduled_presentation_target.or(*render_latch_target)
+                    .map(|target| target.render_start_deadline().get());
+                let earliest = next.into_iter().chain(target_deadline).min();
+                let now = std::time::Instant::now();
+                match monotonic_now_ns() {
+                    Ok(ns) => earliest.map(|at| {
+                        now.checked_add(Duration::from_nanos(at.saturating_sub(ns)))
+                            .unwrap_or(now)
+                    }),
+                    Err(_) => Some(now), // no trustworthy clock: no speculation
+                }
+            } else { None };
+            scanout.prepare_pending_direct(server, root, target.width, target.height,
+                direct_inspection.inspected_candidate.as_ref(), deadline);
         }
         if scaled_probe_enabled && direct_inspection.buffer_size_mismatch_rejection {
             scaled_primary_probe.record_buffer_size_mismatch_rejection();

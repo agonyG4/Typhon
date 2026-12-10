@@ -111,6 +111,14 @@ pub struct PendingDirectReservation {
 }
 
 impl PendingDirectReservation {
+    pub fn owner(&self) -> (u32, u64) {
+        (self.surface_id, self.surface_generation)
+    }
+
+    pub fn remaining(&self, now: std::time::Instant) -> std::time::Duration {
+        self.expires_at.saturating_duration_since(now)
+    }
+
     pub fn matches_published(&self, candidate: &DirectScanoutSceneCandidate) -> bool {
         candidate.surface_id == self.surface_id
             && candidate.root_surface_id == self.surface_id

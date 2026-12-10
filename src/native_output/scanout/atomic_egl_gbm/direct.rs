@@ -1400,16 +1400,27 @@ impl AtomicEglGbmScanout {
         root: Option<u32>,
         width: u32,
         height: u32,
+        published: Option<&oblivion_one::compositor::DirectScanoutSceneCandidate>,
+        deadline: Option<std::time::Instant>,
     ) {
         let now = std::time::Instant::now();
-        if self.direct.pending_preparation.as_ref().is_some_and(|record| record.reservation.expired(now)) {
-            self.direct.pending_preparation = None;
+        let prep = root.and_then(|root| server.pending_direct_preparation(root, now));
+        // A matching ready publication may consume the record in normal
+        // admission later this cycle. Otherwise cancel stale evidence.
+        let keep = self.direct.pending_preparation.as_ref().is_some_and(|record| {
+            !record.reservation.expired(now) && (
+                prep.as_ref().is_some_and(|p| p.reservation == record.reservation)
+                || published.is_some_and(|p| record.reservation.matches_published(p))
+            )
+        });
+        if keep { return; }
+        if let Some(old) = self.direct.pending_preparation.take() {
+            if old.framebuffer.is_some() {
+                self.direct.preparation_predictor.observe_outcome(false, now);
+            }
         }
-        let Some(root) = root else { return; };
-        let Some(prep) = server.pending_direct_preparation(root, now) else {
-            return;
-        };
-        if self.direct.pending_preparation.as_ref().is_some_and(|record| record.reservation == prep.reservation) {
+        let (Some(root), Some(prep)) = (root, prep) else { return; };
+        if !self.direct.allocation_stability.may_prepare(prep.reservation.owner()) {
             return;
         }
         let mut record = super::super::atomic_direct::PendingDirectPreparationRecord {
@@ -1424,13 +1435,20 @@ impl AtomicEglGbmScanout {
                     prep.buffer.format().as_fourcc(), plane.descriptor().modifier.0)
             })
         {
+            let started = std::time::Instant::now();
+            if !self.direct.preparation_predictor.permit(prep.reservation, started, deadline) {
+                return;
+            }
             match self.direct.framebuffer_cache.prepare_if_spare(prep.identity, prep.buffer) {
                 Ok(Some(framebuffer)) => {
+                    self.direct.preparation_predictor.observe_import(started.elapsed());
                     self.direct.counters.pending_prepare_imports = self.direct.counters.pending_prepare_imports.saturating_add(1);
                     record.framebuffer = Some(framebuffer);
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    self.direct.preparation_predictor.observe_import(started.elapsed());
+                    self.direct.preparation_predictor.observe_outcome(false, std::time::Instant::now());
                     self.direct.counters.pending_prepare_failures = self.direct.counters.pending_prepare_failures.saturating_add(1);
                     direct_scanout_debug(format_args!("pending direct preparation skipped: {error}"));
                 }
@@ -1900,8 +1918,11 @@ impl AtomicEglGbmScanout {
         let primary_only = self.direct.overlay_ownership.is_empty()
             && !self.direct.overlay_planes_may_need_retirement()
             && validation_key.synchronization_key & 1 == 0;
-        let prepared_framebuffer = self.direct.pending_preparation.take()
+        let pending_record = self.direct.pending_preparation.take();
+        let had_preparation = pending_record.as_ref().is_some_and(|r| r.framebuffer.is_some());
+        let prepared_framebuffer = pending_record
             .and_then(|record| record.take_for_published(&candidate, std::time::Instant::now()));
+        let mut prediction_reused = false;
         let pending_prepare_reuses = &mut self.direct.counters.pending_prepare_reuses;
         let import_attempts = &mut self.direct.counters.import_attempts;
         let import_failures = &mut self.direct.counters.import_failures;
@@ -1923,6 +1944,7 @@ impl AtomicEglGbmScanout {
                                 prepared.as_ptr() == std::sync::Arc::as_ptr(&framebuffer)
                             }) {
                                 *pending_prepare_reuses = pending_prepare_reuses.saturating_add(1);
+                                prediction_reused = true;
                             }
                         }
                         direct_scanout_debug(if cache_hit {
@@ -1963,6 +1985,9 @@ impl AtomicEglGbmScanout {
                 Some(policy)
             },
         );
+        if had_preparation {
+            self.direct.preparation_predictor.observe_outcome(prediction_reused, std::time::Instant::now());
+        }
         let (framebuffer, qualified_state, qualified_state_disposition, test_only) = match qualification {
             Ok((DirectPresentationQualification::DeferUntilPageflip, _)) => {
                 return Ok(DirectScanoutAttempt::TimingDeferred);
