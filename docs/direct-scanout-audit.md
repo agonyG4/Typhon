@@ -1823,3 +1823,33 @@ producer wrote valid pixels. The added consumer capture also
 changes the GPU command stream. Three GLES regressions passed.
 Keep production admission closed. No additional production waits,
 layout allowlist, protocol activation, KMS changes or installation.
+
+### P15.6 — deferred producer capture and targeted XB24 stress
+
+Add TYPHON_TEST_RGB_TRACE_ASYNC_PRODUCER. Queue readback to two
+separate private pixel-pack buffers (one per producer submission)
+before exporting the write fence; map only after the consumer
+closes the command channel. Compare the producer's framebuffer
+codes with the original input and preserve evidence from both
+iterations, including on consumer failure. Do not introduce an
+explicit CPU wait, map or glFinish before consumer submission.
+A GPU pixel-pack read is itself a new operation and may change
+driver scheduling or visibility. It is mutually exclusive with
+the synchronous producer readback control. Retain both error
+reports if producer and consumer fail.
+
+Add TYPHON_TEST_RGB_XB24_REPEAT: 32 fresh 64x64 allocations for
+each of the previously failing XB24 modifiers 0x0300000000606011
+and 0x0300000000606012. RTX 3060 Ti: deferred producer plus
+consumer raw/fence tracing passed 64/64 targeted and 96/96
+previously accepted full-matrix cases. All captured producer
+pixels were exact, including known small-extent failures at the
+consumer. Three GLES regressions passed. Three targeted controls
+without producer PBO capture passed 61/64, 62/64 and 64/64
+(187/192): five all-black first-iteration failures, all on
+0x0300000000606011. No simultaneous producer capture of those
+intermittent failures exists. The added pixel-pack operation
+appears to perturb reproduction; it is not a proven fix.
+Next isolate consumer import timing and producer visibility
+without adding a producer read operation. No production changes,
+CPU waits, public protocol, KMS activation, installation or restart.

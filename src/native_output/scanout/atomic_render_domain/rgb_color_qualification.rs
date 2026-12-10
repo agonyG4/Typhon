@@ -46,9 +46,11 @@ fn native_gbm_rgb_color_qualification() {
     let extents = [(64, 64), (128, 256), (257, 129)];
     let controlled = std::env::var_os("TYPHON_TEST_RGB_PENDING_GATE").is_some();
     let suspect = std::env::var_os("TYPHON_TEST_RGB_SUSPECT_REPEAT").is_some();
-    if controlled && suspect {
-        panic!("select one diagnostic mode");
-    }
+    let xb24_repeat = std::env::var_os("TYPHON_TEST_RGB_XB24_REPEAT").is_some();
+    assert!(
+        usize::from(controlled) + usize::from(suspect) + usize::from(xb24_repeat) <= 1,
+        "select one diagnostic mode"
+    );
 
     // Test LINEAR even if not advertised; never treat its successful BO
     // allocation alone as an import qualification.
@@ -73,8 +75,16 @@ fn native_gbm_rgb_color_qualification() {
                 continue;
             }
 
+            if xb24_repeat
+                && (format != DrmFormat::Xbgr8888
+                    || ![0x0300000000606011, 0x0300000000606012].contains(&modifier))
+            {
+                continue;
+            }
             let mut passed = 0;
-            let sizes = if suspect {
+            let sizes = if xb24_repeat {
+                vec![(64, 64); 32]
+            } else if suspect {
                 vec![(257, 129); 12]
             } else {
                 extents.to_vec()
@@ -174,7 +184,7 @@ fn native_gbm_rgb_color_qualification() {
         assert_eq!(results.len(), 1, "controlled fence qualification failed");
         return;
     }
-    if suspect {
+    if suspect || xb24_repeat {
         eprintln!("suspect repeat is diagnostic; any failed iteration excludes the pair");
         return;
     }

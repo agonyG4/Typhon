@@ -758,6 +758,11 @@ pub(crate) fn qualify_native_rgb_source(
     // serializing; consumer capture adds a GPU draw but no CPU wait
     // before the read fence is published.
     let trace_producer = std::env::var_os("TYPHON_TEST_RGB_TRACE_PRODUCER").is_some();
+    let trace_async_producer = std::env::var_os("TYPHON_TEST_RGB_TRACE_ASYNC_PRODUCER").is_some();
+    assert!(
+        !(trace_producer && trace_async_producer),
+        "choose one producer capture mode"
+    );
     let trace_source = std::env::var_os("TYPHON_TEST_RGB_TRACE_SOURCE").is_some();
     let trace_fences = std::env::var_os("TYPHON_TEST_RGB_TRACE_FENCES").is_some();
     let raw_output = if trace_source {
@@ -856,6 +861,22 @@ pub(crate) fn qualify_native_rgb_source(
         "#version 300 es\nprecision highp float;uniform highp sampler2D u_source;out vec4 result;void main(){result=texelFetch(u_source,ivec2(gl_FragCoord.xy),0);}",
     )?;
 
+                // Keep one PBO per submission: iteration one cannot
+                // overwrite the evidence from iteration zero. Mapping is
+                // deferred until the consumer closes the command channel.
+                let mut captures=Vec::new();
+                let capture_bytes=i32::try_from(u64::from(w)*u64::from(h)*4)?;
+                if trace_async_producer {
+                    unsafe{
+                        for _ in 0..2 {
+                            let pbo=producer_gl.create_buffer().map_err(std::io::Error::other)?;
+                            producer_gl.bind_buffer(glow::PIXEL_PACK_BUFFER,Some(pbo));
+                            producer_gl.buffer_data_size(glow::PIXEL_PACK_BUFFER,capture_bytes,glow::STREAM_READ);
+                            captures.push((pbo,false));
+                        }
+                        producer_gl.bind_buffer(glow::PIXEL_PACK_BUFFER,None);
+                    }
+                }
                 let worker_result=(||->RendererResult<()>{
                     while let Ok((iteration,previous_read))=commands_rx.recv(){
                         let result=(||->RendererResult<OwnedFd>{
@@ -919,6 +940,20 @@ pub(crate) fn qualify_native_rgb_source(
                     }
                     eprintln!("RGB producer local iteration {iteration}: {} raw pixels exact",w*h);
                 }
+                if trace_async_producer {
+                    let (pbo,queued)=&mut captures[iteration];
+                    producer_gl.bind_buffer(glow::PIXEL_PACK_BUFFER,Some(*pbo));
+                    producer_gl.pixel_store_i32(glow::PACK_ALIGNMENT,1);
+                    producer_gl.pixel_store_i32(glow::PACK_ROW_LENGTH,0);
+                    producer_gl.pixel_store_i32(glow::PACK_SKIP_ROWS,0);
+                    producer_gl.pixel_store_i32(glow::PACK_SKIP_PIXELS,0);
+                    producer_gl.read_pixels(0,0,wi,hi,glow::RGBA,glow::UNSIGNED_BYTE,glow::PixelPackData::BufferOffset(0));
+                    producer_gl.bind_buffer(glow::PIXEL_PACK_BUFFER,None);
+                    if producer_gl.get_error()!=glow::NO_ERROR{
+                        return Err(std::io::Error::other("producer PBO capture failed").into());
+                    }
+                    *queued=true;
+                }
                 let producer =
                     NativeRenderFence::export_submission_fd(&egl, display, &producer_gl, functions)?;
                 import(&producer, 2)?; // DMA_BUF_SYNC_WRITE
@@ -931,7 +966,37 @@ pub(crate) fn qualify_native_rgb_source(
                     }
                     Ok(())
                 })();
+    // No mapping, polling or glFinish before the consumer submissions
+    // in this mode. A PBO read can still change driver scheduling.
+    let mut capture_error=None;
     unsafe {
+        for (iteration,(pbo,queued)) in captures.into_iter().enumerate(){
+            if queued{
+                producer_gl.bind_buffer(glow::PIXEL_PACK_BUFFER,Some(pbo));
+                let ptr=producer_gl.map_buffer_range(glow::PIXEL_PACK_BUFFER,0,capture_bytes,glow::MAP_READ_BIT);
+                if ptr.is_null(){
+                    capture_error=Some(std::io::Error::other("producer PBO map failed"));
+                }else{
+                    let raw=std::slice::from_raw_parts(ptr,capture_bytes as usize);
+                    let mut count=0;let mut first=None;
+                    for (index,p) in raw.chunks_exact(4).enumerate(){
+                        let (x,y)=(index as u32%w,index as u32/w);
+                        let want=input(x,y,iteration);
+                        if p!=want{count+=1;first.get_or_insert((x,y,want,[p[0],p[1],p[2],p[3]]));}
+                    }
+                    producer_gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
+                    eprintln!("RGB producer deferred iteration {iteration}: {count}/{} mismatches; first {first:?}",w*h);
+                    if count!=0{
+                        capture_error=Some(std::io::Error::other(format!("producer deferred capture iteration {iteration}: {count}/{} mismatches",w*h)));
+                    }
+                }
+                producer_gl.bind_buffer(glow::PIXEL_PACK_BUFFER,None);
+            }
+            producer_gl.delete_buffer(pbo);
+        }
+        if producer_gl.get_error()!=glow::NO_ERROR && trace_async_producer {
+            capture_error=Some(std::io::Error::other("producer deferred capture GL error"));
+        }
         producer_gl.use_program(None);
         producer_gl.bind_vertex_array(None);
         producer_gl.delete_program(producer_program);
@@ -940,7 +1005,9 @@ pub(crate) fn qualify_native_rgb_source(
     }
     producer_target.destroy(&producer_gl, &egl, display);
 
-                worker_result
+                worker_result?;
+                if let Some(error)=capture_error{return Err(error.into());}
+                Ok(())
             };
             let result=run().map_err(|e|e.to_string());
             result
@@ -1412,9 +1479,15 @@ pub(crate) fn qualify_native_rgb_source(
             .join()
             .map_err(|_| std::io::Error::other("RGB producer panicked"))?
             .map_err(std::io::Error::other);
-        result?;
-        producer_result?;
-        Ok(())
+        match (result, producer_result) {
+            (Err(consumer), Err(producer)) => Err(std::io::Error::other(format!(
+                "consumer: {consumer}; producer: {producer}"
+            ))
+            .into()),
+            (Err(error), _) => Err(error),
+            (_, Err(error)) => Err(error.into()),
+            _ => Ok(()),
+        }
     });
     egl.make_current(display, None, None, Some(consumer_context))?;
     unsafe {
