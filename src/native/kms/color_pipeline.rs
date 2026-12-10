@@ -225,6 +225,44 @@ impl PlaneColorPipelines {
         device: &std::path::Path,
         plane: PlaneId,
     ) -> Result<Self, AtomicKmsError> {
+        Self::with_live_device_probe(live, device, plane, |probe| {
+            Self::discover_on_enabled_fd(probe.as_fd(), plane)
+        })
+    }
+
+    /// Same isolated descriptor check as discovery, with an inherited
+    /// identity TEST_ONLY. The result is diagnostic; never authorizes
+    /// activating the production FD.
+    pub fn qualify_for_live_device(
+        live: &std::fs::File,
+        device: &std::path::Path,
+        plane: PlaneId,
+        connector: super::ConnectorId,
+        crtc: super::CrtcId,
+        format: u32,
+        output: crate::core::OutputId,
+    ) -> Result<(), AtomicKmsError> {
+        Self::with_live_device_probe(live, device, plane, |probe| {
+            let lifecycle = super::color_lifecycle::ModernColorLifecycle::discover(
+                probe.into(),
+                connector,
+                crtc,
+                format,
+                output,
+            )?;
+            if lifecycle.discover_pipeline()?.plane != plane {
+                return Err(malformed("isolated qualification selected another primary"));
+            }
+            lifecycle.qualify_inherited_identity()
+        })
+    }
+
+    fn with_live_device_probe<T>(
+        live: &std::fs::File,
+        device: &std::path::Path,
+        plane: PlaneId,
+        operation: impl FnOnce(std::fs::File) -> Result<T, AtomicKmsError>,
+    ) -> Result<T, AtomicKmsError> {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let metadata = |file: &std::fs::File| {
             file.metadata().map_err(|e| {
@@ -260,7 +298,7 @@ impl PlaneColorPipelines {
             ));
         }
         Self::enable_probe_caps(probe.as_fd())?;
-        let result = Self::discover_on_enabled_fd(probe.as_fd(), plane);
+        let result = operation(probe);
         // Check visibility, not mutable property values: another authorized
         // presentation may legitimately change FB_ID during a probe.
         let live_after =
@@ -658,6 +696,40 @@ mod tests {
             PlaneColorPipelines::probe_for_live_device(&file, std::path::Path::new(&path), plane)
                 .unwrap();
         assert!(!result.pipelines.is_empty());
+        if std::env::var_os("TYPHON_TEST_COLOR_QUALIFY").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            let connector = super::super::ConnectorId::new(
+                std::env::var("TYPHON_TEST_COLOR_CONNECTOR")
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            )
+            .unwrap();
+            let crtc = super::super::CrtcId::new(
+                std::env::var("TYPHON_TEST_COLOR_CRTC")
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            )
+            .unwrap();
+            match PlaneColorPipelines::qualify_for_live_device(
+                &file,
+                std::path::Path::new(&path),
+                plane,
+                connector,
+                crtc,
+                u32::from_le_bytes(*b"XR24"),
+                crate::core::OutputId::from_raw(1).unwrap(),
+            ) {
+                Ok(()) => eprintln!("isolated startup identity TEST_ONLY accepted; no real commit"),
+                Err(error) if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+                    eprintln!("isolated startup identity TEST_ONLY denied by DRM master: {error}")
+                }
+                Err(error) => panic!("unexpected qualification error: {error}"),
+            }
+        }
+
         assert!(
             property(
                 &super::super::object_properties(

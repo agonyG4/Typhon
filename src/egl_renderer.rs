@@ -45,6 +45,7 @@ pub(crate) mod gl_dedup;
 mod lifecycle;
 pub(crate) mod native_fence;
 mod program;
+mod color_transform;
 mod repaint_feedback;
 mod resources;
 mod scene;

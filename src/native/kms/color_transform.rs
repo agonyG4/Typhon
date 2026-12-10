@@ -171,6 +171,13 @@ impl RgbTransform {
             linear,
         })
     }
+    pub fn source_encoding(&self) -> RgbEncoding {
+        self.source
+    }
+    pub fn destination_encoding(&self) -> RgbEncoding {
+        self.destination
+    }
+
     pub fn linear_matrix(&self) -> [[f64; 3]; 3] {
         self.linear
     }

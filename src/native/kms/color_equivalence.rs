@@ -116,6 +116,8 @@ pub enum ComparisonCoverage {
     ExhaustiveSeparable,
     /// Bounded 33^3 grid, not an exhaustive or continuous error bound.
     SampledRgbCube,
+    /// Caller-provided readback samples, no claim of exhaustive coverage.
+    RendererReadbackSamples,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct NumericalColorComparison {
@@ -182,6 +184,43 @@ pub fn compare_rgb_program(
                     visit([code(r), code(g), code(b)])?;
                 }
             }
+        }
+    }
+    Ok(result)
+}
+
+/// Compare actual renderer readback against the encoded DRM model.
+/// The caller supplies the exact normalized opaque RGB samples that
+/// were sent to the shader. This is diagnostic evidence only.
+pub fn compare_renderer_samples(
+    inventory: &PlaneColorPipelines,
+    program: &ColorProgram,
+    samples: &[([f32; 3], [f32; 3])],
+    output_bits: u8,
+) -> Result<NumericalColorComparison, AtomicKmsError> {
+    if !matches!(output_bits, 8 | 10) || samples.is_empty() || samples.len() > 65536 {
+        return Err(invalid("unsupported renderer comparison domain"));
+    }
+    let model = program.model(inventory)?;
+    let output = f64::from((1u32 << output_bits) - 1);
+    let mut result = NumericalColorComparison {
+        coverage: ComparisonCoverage::RendererReadbackSamples,
+        samples: 0,
+        max_normalized_error: 0.,
+        max_output_code_delta: 0,
+        differing_channel_samples: 0,
+    };
+    for &(input, actual) in samples {
+        if input.iter().chain(&actual).any(|v| !(0. ..=1.).contains(v)) {
+            return Err(invalid("renderer sample outside normalized domain"));
+        }
+        let expected = model.evaluate(input.map(f64::from))?;
+        result.samples += 1;
+        for (a, b) in actual.map(f64::from).into_iter().zip(expected) {
+            result.max_normalized_error = result.max_normalized_error.max((a - b).abs());
+            let delta = ((a * output).round() as u32).abs_diff((b * output).round() as u32);
+            result.max_output_code_delta = result.max_output_code_delta.max(delta);
+            result.differing_channel_samples += u32::from(delta != 0);
         }
     }
     Ok(result)

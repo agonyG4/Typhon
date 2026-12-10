@@ -1312,3 +1312,42 @@ native DRM/KMS tests). Current equivalence tests and final binary
 check are not yet confirmed; concurrent builds contended for the
 artifact directory and memory. Renderer implementation and physical
 pixel qualification remain pending.
+
+### P15.5.14b/c — opaque GLES shader and readback comparison
+
+Add a dedicated opaque normalized SDR RGB GLSL transform with highp
+decode/matrix/encode, identity shortcut, and explicit rejection of
+PQ and out-of-range gamut mappings. Coefficients come from the same
+reference transform; the shader is not yet connected to normal surface
+draws. Compare actual float readback (bit-preserving RGBA32UI attachment)
+with the model of the encoded DRM program. Samples are explicitly
+labelled renderer readback, not exhaustive color-space coverage.
+No alpha, blending, filtering, output framebuffer quantization or
+physical display precision is certified.
+
+The GLES test ran on NVIDIA GeForce RTX 3060 Ti/PCIe/SSE2. Four
+transforms (identity, linear gamut matrix, sRGB to BT.2020/Gamma 2.2,
+Gamma 2.2 to sRGB), 1024 samples for each of 8 and 10 bits, 8192
+total pixel comparisons: zero rounded output code differences,
+maximum normalized error 2.11852763665199e-7. The test passed.
+The preceding encoded-program suite passed 4 tests including real
+primary 65 LUT inventory/model comparison (zero differing codes);
+180 native DRM/KMS tests and executable/test cargo check passed.
+The first GLES compilation encountered a temporary uniform name
+lifetime error; fixed and regression test passed.
+
+### P15.6 preparation — isolated startup qualification
+
+Add TYPHON_KMS_COLOR_PIPELINE=qualify for a diagnostic inherited
+identity TEST_ONLY on a separate same-device modern file description.
+Reuse the existing live-device identity and legacy capability visibility
+checks. Do not acquire master or submit real display state; report
+success or rejection and keep active=legacy. This cannot grant
+activation authority. The actual production descriptor ownership,
+surface color state and final draw integration, candidate planner and
+fallback equivalence, and master-authorized physical qualification
+remain outstanding. The worker's nonidentity Apply gate remains
+closed. Do not claim production activation from shader readback.
+Final repeated GLES and hardware qualification regression builds
+were still in progress at the time of this commit. No installation,
+session restart or physical real commit.

@@ -1226,6 +1226,15 @@ impl NativeRuntime {
                             Err(error)=>eprintln!("native color pipeline probe unavailable: {error}; active=legacy"),
                         }
                     }
+                    if std::env::var_os("TYPHON_KMS_COLOR_PIPELINE").as_deref()==Some(std::ffi::OsStr::new("qualify")) {
+                        use oblivion_one::native::kms::color_pipeline::PlaneColorPipelines;
+                        let format=discovery.plane_scanout_formats.iter().find(|format|format.fourcc==u32::from_le_bytes(*b"XR24"))
+                            .map_or(u32::from_le_bytes(*b"AR24"),|format|format.fourcc);
+                        match PlaneColorPipelines::qualify_for_live_device(kms.file(),kms_device,discovery.pipeline.plane,connector_id,crtc_id,format,output_id){
+                            Ok(())=>eprintln!("native color identity TEST_ONLY accepted on isolated FD; active=legacy"),
+                            Err(error)=>eprintln!("native color identity qualification blocked: {error}; active=legacy"),
+                        }
+                    }
                     if !discovery.optional.in_fence_fd {
                         return Err(io::Error::other(
                             "explicit Atomic EGL/GBM requires primary-plane IN_FENCE_FD",
