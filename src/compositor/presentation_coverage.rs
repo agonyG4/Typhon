@@ -86,6 +86,72 @@ pub(crate) fn analyze_presentation_coverage(
     is_layer_group: impl Fn(u32) -> bool,
     surface_opacity: impl Fn(&RenderableSurface, SurfaceTargetRect) -> PresentationCoverageOpacity,
 ) -> PresentationCoverageAnalysis {
+    // A single non-popup application surface with no decorations has
+    // exactly one visual group. Avoid topology memo lookup, group
+    // materialization and above-source scans; recompute all live metadata.
+    if let ([surface], [target], []) = (surfaces, render_targets, decorations) {
+        let output_rect = SurfaceTargetRect::new(0, 0, output_size.width, output_size.height);
+        if popup_surface_ids.contains(&surface.surface_id)
+            || !is_application_group(surface.surface_id)
+            || target.intersection(output_rect) != Some(output_rect)
+        {
+            return PresentationCoverageAnalysis::default();
+        }
+        let detail = coverage_surface(surface, *target, &surface_opacity);
+        return PresentationCoverageAnalysis {
+            opacity: detail.opacity,
+            covering_application_group: Some(PresentationCoverageApplicationGroup {
+                root_surface_id: surface.surface_id,
+                surface_ids: vec![surface.surface_id],
+                surface_details: vec![detail.clone()],
+                covering_surface: Some(detail),
+                visible_surface_ids_above_covering: Vec::new(),
+            }),
+            visible_content_above: Vec::new(),
+        };
+    }
+    analyze_grouped_presentation_coverage(
+        surfaces,
+        decorations,
+        render_targets,
+        popup_surface_ids,
+        output_size,
+        is_application_group,
+        is_layer_group,
+        surface_opacity,
+    )
+}
+
+fn coverage_surface(
+    surface: &RenderableSurface,
+    target: SurfaceTargetRect,
+    surface_opacity: &impl Fn(&RenderableSurface, SurfaceTargetRect) -> PresentationCoverageOpacity,
+) -> PresentationCoverageSurface {
+    let buffer = surface.dmabuf_handle();
+    PresentationCoverageSurface {
+        surface_id: surface.surface_id,
+        target,
+        opacity: surface_opacity(surface, target),
+        backend: surface.render_backend,
+        buffer_source: surface.buffer_source(),
+        format: buffer.map(|buffer| buffer.format()),
+        modifier: buffer
+            .and_then(|buffer| buffer.planes().first())
+            .map(|plane| plane.descriptor().modifier),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_grouped_presentation_coverage(
+    surfaces: &[RenderableSurface],
+    decorations: &[DecorationRenderInstance],
+    render_targets: &[SurfaceTargetRect],
+    popup_surface_ids: &[u32],
+    output_size: BufferSize,
+    is_application_group: impl Fn(u32) -> bool,
+    is_layer_group: impl Fn(u32) -> bool,
+    surface_opacity: impl Fn(&RenderableSurface, SurfaceTargetRect) -> PresentationCoverageOpacity,
+) -> PresentationCoverageAnalysis {
     let output_rect = SurfaceTargetRect::new(0, 0, output_size.width, output_size.height);
     let groups =
         WindowVisualGroup::stack_order_with_popups(surfaces, decorations, popup_surface_ids);
@@ -111,18 +177,7 @@ pub(crate) fn analyze_presentation_coverage(
         .filter_map(|index| {
             let surface = surfaces.get(*index)?;
             let target = render_targets.get(*index).copied()?;
-            Some(PresentationCoverageSurface {
-                surface_id: surface.surface_id,
-                target,
-                opacity: surface_opacity(surface, target),
-                backend: surface.render_backend,
-                buffer_source: surface.buffer_source(),
-                format: surface.dmabuf_handle().map(|buffer| buffer.format()),
-                modifier: surface
-                    .dmabuf_handle()
-                    .and_then(|buffer| buffer.planes().first())
-                    .map(|plane| plane.descriptor().modifier),
-            })
+            Some(coverage_surface(surface, target, &surface_opacity))
         })
         .collect::<Vec<_>>();
     let covering_order =
@@ -544,5 +599,119 @@ mod tests {
                 kind: PresentationCoverageContentKind::ServerSideDecoration,
             }]
         );
+    }
+    #[test]
+    fn singleton_fast_path_matches_grouped_reference() {
+        let size = BufferSize::new(1280, 800).unwrap();
+        let mut surface = test_surface(10, 0, 0, 1, 1);
+        let targets = [
+            SurfaceTargetRect::new(0, 0, 1280, 800),
+            SurfaceTargetRect::new(-20, -20, 1320, 840),
+            SurfaceTargetRect::new(0, 0, 1279, 800),
+            SurfaceTargetRect::new(2000, 0, 20, 20),
+            SurfaceTargetRect::new(0, 0, 0, 800),
+        ];
+        for parent in [None, Some(10), Some(999)] {
+            surface.placement.parent_surface_id = parent;
+            for target in targets {
+                for app in [false, true] {
+                    for layer in [false, true] {
+                        for popup in [false, true] {
+                            for opacity in [
+                                PresentationCoverageOpacity::Unknown,
+                                PresentationCoverageOpacity::OpaqueRgb8888,
+                            ] {
+                                let popup_ids = if popup { &[10][..] } else { &[][..] };
+                                let surfaces = std::slice::from_ref(&surface);
+                                let actual = analyze_presentation_coverage(
+                                    surfaces,
+                                    &[],
+                                    &[target],
+                                    popup_ids,
+                                    size,
+                                    |_| app,
+                                    |_| layer,
+                                    |_, _| opacity,
+                                );
+                                let expected = analyze_grouped_presentation_coverage(
+                                    surfaces,
+                                    &[],
+                                    &[target],
+                                    popup_ids,
+                                    size,
+                                    |_| app,
+                                    |_| layer,
+                                    |_, _| opacity,
+                                );
+                                assert_eq!(
+                                    actual, expected,
+                                    "parent={parent:?}, target={target:?}, app={app}, layer={layer}, popup={popup}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU coverage microbenchmark"]
+    fn singleton_coverage_microbenchmark() {
+        use std::{hint::black_box, time::Instant};
+        let surface = [test_surface(10, 0, 0, 1, 1)];
+        let size = BufferSize::new(1280, 800).unwrap();
+        for (name, target) in [
+            ("covering", SurfaceTargetRect::new(0, 0, 1280, 800)),
+            ("uncovered", SurfaceTargetRect::new(0, 0, 100, 100)),
+        ] {
+            let targets = [target];
+            let mut baseline = Vec::new();
+            let mut fast = Vec::new();
+            for round in 0..8 {
+                for optimized in [round % 2 == 0, round % 2 != 0] {
+                    let start = Instant::now();
+                    for _ in 0..20_000 {
+                        let surfaces = black_box(&surface);
+                        let result = if optimized {
+                            analyze_presentation_coverage(
+                                surfaces,
+                                &[],
+                                black_box(&targets),
+                                &[],
+                                size,
+                                |_| true,
+                                |_| false,
+                                |_, _| PresentationCoverageOpacity::OpaqueRgb8888,
+                            )
+                        } else {
+                            analyze_grouped_presentation_coverage(
+                                surfaces,
+                                &[],
+                                black_box(&targets),
+                                &[],
+                                size,
+                                |_| true,
+                                |_| false,
+                                |_, _| PresentationCoverageOpacity::OpaqueRgb8888,
+                            )
+                        };
+                        black_box(result);
+                    }
+                    let ns = start.elapsed().as_nanos() as f64 / 20_000.;
+                    if optimized {
+                        fast.push(ns);
+                    } else {
+                        baseline.push(ns);
+                    }
+                }
+            }
+            baseline.sort_by(f64::total_cmp);
+            fast.sort_by(f64::total_cmp);
+            eprintln!(
+                "singleton coverage {name}: grouped {:.1} ns, fast {:.1} ns",
+                baseline[4], fast[4]
+            );
+        }
     }
 }

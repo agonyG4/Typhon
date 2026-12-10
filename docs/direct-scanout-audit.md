@@ -2313,3 +2313,32 @@ reproducible differential; retain the external DMA-BUF gate
 and advance independently verifiable work.
 Five GLES color regressions passed, debug test binary built.
 No production changes, installation, restart or offload.
+
+## P16.1 — Incremental eligibility: single-surface coverage fast path
+
+The existing optional exact-input coverage memo is separate from
+per-publication admission. Add a direct structural path for exactly
+one surface, exactly one render target and no decorations. Check
+application membership, popup exclusion, and full output intersection;
+rebuild current opacity, backend and DMA-BUF metadata on every call.
+All other scenes retain the grouped analyzer. No cached buffer lease,
+candidate, effect result, synchronization or physical-state decision
+is reused. The optional coverage memo policy is unchanged.
+
+Compare the fast path against the unchanged grouped algorithm across
+three parent-link states, five target geometries, both application
+and layer classifications, popup membership and two opacity states
+(240 combinations). Existing coverage tests: eight passed, one
+benchmark ignored. Library direct scanout filter: 70 passed; native
+direct scanout filter: 50 passed. Mixed worktree validation.
+
+Debug CPU microbenchmark, 8 interleaved rounds x 20,000 calls per
+variant, upper median, single synthetic SHM surface, warm topology:
+covering 2366.2 ns grouped vs 304.1 ns fast (-87.1%);
+uncovered 1410.4 ns vs 176.9 ns (-87.5%).
+This measures the isolated coverage routine, not full scene admission;
+the outer coverage prefilter can already skip uncovered scenes, and
+multi-surface scenes use the existing path. No release benchmark,
+physical qualification, installation or restart. Continue with exact
+multi-surface structural proofs and differential invalidation tests
+without weakening admission guards.
