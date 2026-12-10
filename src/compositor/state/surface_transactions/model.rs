@@ -111,6 +111,7 @@ pub(in crate::compositor) enum SurfacePublicationDecision {
     OwnerGone,
     TerminalClient,
     StaleSurfaceGeneration,
+    ColorContract,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +215,7 @@ impl SurfacePublicationDecision {
             Self::SurfaceGone => Some(SurfacePipelineRejectionReason::SurfaceGone),
             Self::OwnerGone => Some(SurfacePipelineRejectionReason::OwnerGone),
             Self::TerminalClient => Some(SurfacePipelineRejectionReason::TerminalClient),
+            Self::ColorContract => Some(SurfacePipelineRejectionReason::ColorContract),
             Self::StaleSurfaceGeneration => {
                 Some(SurfacePipelineRejectionReason::StaleSurfaceGeneration)
             }

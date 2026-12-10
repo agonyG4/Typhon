@@ -79,7 +79,8 @@ impl ExplicitSyncCommitMetrics {
             | (_, super::SurfacePublicationDecision::SurfaceGone)
             | (_, super::SurfacePublicationDecision::OwnerGone)
             | (_, super::SurfacePublicationDecision::TerminalClient)
-            | (_, super::SurfacePublicationDecision::StaleSurfaceGeneration) => {}
+            | (_, super::SurfacePublicationDecision::StaleSurfaceGeneration)
+            | (_, super::SurfacePublicationDecision::ColorContract) => {}
         }
     }
 }
@@ -413,6 +414,7 @@ impl super::CompositorState {
                     super::SurfacePublicationDecision::SurfaceGone => "surface_gone",
                     super::SurfacePublicationDecision::OwnerGone => "owner_gone",
                     super::SurfacePublicationDecision::TerminalClient => "terminal_client",
+                    super::SurfacePublicationDecision::ColorContract => "color_contract",
                     super::SurfacePublicationDecision::StaleSurfaceGeneration => {
                         "stale_surface_generation"
                     }

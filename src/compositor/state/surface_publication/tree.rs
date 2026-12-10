@@ -9,7 +9,8 @@ impl CompositorState {
             // Synthetic transactions are used only by legacy unit tests that do not
             // model Wayland surface resources. Production admissions always capture
             // one lifetime record for every transaction node.
-            return None;
+            return self.surface_tree_rgb_publication_rejection(&transaction.nodes)
+                .map(|(id,_,_)|(id,SurfacePublicationDecision::ColorContract));
         };
         if lifetimes.len() != transaction.nodes.len() {
             return Some((
@@ -41,9 +42,50 @@ impl CompositorState {
                 ));
             }
         }
+        self.surface_tree_rgb_publication_rejection(&transaction.nodes)
+            .map(|(id,_,_)|(id,SurfacePublicationDecision::ColorContract))
+    }
+
+    /// Validate the effective committed color/buffer pair in publication
+    /// order, before mutating any node. The renderer has no authority for
+    /// arbitrary external nonidentity DMA-BUFs, even LINEAR opaque ones.
+    /// Ordinary sRGB transactions avoid a projection allocation entirely.
+    pub(in crate::compositor) fn surface_tree_rgb_publication_rejection(
+        &self,nodes:&[(u32,CachedSubsurfaceCommit)],
+    )->Option<(u32,SurfaceCommitSequence,Option<BufferId>)>{
+        use crate::render_backend::buffer::SurfaceRgbTransfer;
+        if !nodes.iter().any(|(id,c)|
+            c.rgb_transfer.is_some_and(|t|!t.is_identity()) ||
+            self.current_surface_buffers.get(id).is_some_and(|b|!b.rgb_transfer().is_identity())){
+            return None;
+        }
+        // Only nonidentity transactions reach this branch. Project the
+        // attachment and metadata independently, preserving bufferless
+        // changes and resetting description on an untagged attachment.
+        for (index,(id,commit)) in nodes.iter().enumerate(){
+            let current=self.current_surface_buffers.get(id);
+            let mut prior=nodes[..=index].iter().rev().filter(|(other,_)|other==id);
+            let transfer=prior.clone().find_map(|(_,c)|c.rgb_transfer.or_else(||
+                c.attachment.as_ref().map(|_|SurfaceRgbTransfer::Srgb)))
+                .or_else(||current.map(|b|b.rgb_transfer())).unwrap_or_default();
+            if transfer.is_identity(){continue;}
+            let attachment=prior.clone().find_map(|(_,c)|c.attachment.as_ref());
+            let conversion=prior.find_map(|(_,c)|c.color_conversion.or_else(||
+                c.attachment.as_ref().map(|_|None))).unwrap_or_else(||current.and_then(|b|b.color_conversion()));
+            let (supported,buffer_id)=match attachment{
+                Some(PendingSurfaceAttachment::Buffer(b))=>
+                    (b.data.is_shm() && b.data.supports_rgb_transfer(transfer),Some(b.data.buffer_id())),
+                Some(PendingSurfaceAttachment::RemoveContent)=>(true,None),
+                None=>(current.is_none_or(|b|b.is_shm() && b.supports_rgb_transfer(transfer)),current.map(|b|b.buffer_id())),
+            };
+            if !supported || conversion.is_some() || self.is_cursor_surface(*id){
+                return Some((*id,commit.commit_sequence,buffer_id));
+            }
+        }
         None
     }
-    pub(in crate::compositor) fn apply_cached_subsurface_commit(
+
+    fn apply_cached_subsurface_commit(
         &mut self,
         surface_id: u32,
         commit: CachedSubsurfaceCommit,
@@ -59,22 +101,6 @@ impl CompositorState {
             return;
         }
         debug_assert!(commit.explicit_sync.is_none());
-        // Internal nonidentity admission is intentionally narrower than
-        // the eventual Wayland protocol. Never publish an unsupported
-        // interpretation or let a cursor silently use the legacy path.
-        if let Some(transfer) = commit.rgb_transfer
-            && !transfer.is_identity()
-            && (self.is_cursor_surface(surface_id)
-                || match &commit.attachment {
-                    Some(PendingSurfaceAttachment::Buffer(buffer)) => !buffer.data.supports_rgb_transfer(transfer),
-                    Some(PendingSurfaceAttachment::RemoveContent) => false,
-                    None => self.current_surface_buffers.get(&surface_id).is_some_and(|b| !b.supports_rgb_transfer(transfer)),
-                })
-        {
-            self.release_unpublished_surface_tree_nodes(vec![(surface_id, commit)]);
-            return;
-        }
-
         let CachedSubsurfaceCommit {
             commit_id,
             commit_sequence,
@@ -583,6 +609,14 @@ impl CompositorState {
         root_id: u32,
         commits: Vec<(u32, CachedSubsurfaceCommit)>,
     ) {
+        // Defensive guard for direct/internal callers as well as the
+        // normal queued transaction path. No node can partially publish.
+        if let Some((id,sequence,buffer))=self.surface_tree_rgb_publication_rejection(&commits){
+            self.record_surface_publication_rejection(id,sequence,buffer,
+                SurfacePublicationSource::SurfaceTree,SurfacePublicationDecision::ColorContract);
+            self.release_unpublished_surface_tree_nodes(commits);
+            return;
+        }
         let changed_nodes = commits.len();
         let maximum_wait_ms = commits
             .iter()

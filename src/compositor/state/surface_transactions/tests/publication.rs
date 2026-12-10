@@ -646,3 +646,69 @@ fn unprepared_tree_node_fails_closed_without_sync_readmission() {
     );
     assert_eq!(state.compliance_metrics.protocol_errors_total, 0);
 }
+
+#[test]
+fn rgb_tree_rejection_preserves_all_nodes_and_cancels_dependents() {
+    use crate::render_backend::buffer::SurfaceRgbTransfer;
+    for queued in [false,true] {
+        let mut state=CompositorState::default();
+        let (display,client,root)=test_surface_and_client(&mut state);
+        let child=compositor_surface_id(&state.test_create_unmapped_surface_resource_at_version(&client,&display.handle(),1));
+        state.surface_presentation_generations.insert(child,1);
+        let original=test_pending_shm_buffer(&mut state,&client,&display.handle(),2,16,16);
+        let original_id=original.data.buffer_id();
+        state.current_surface_buffers.insert(root,CurrentSurfaceBuffer::Unmaterialized(original));
+        let mut a=test_mergeable_commit(1);
+        a.attachment=Some(PendingSurfaceAttachment::RemoveContent);
+        let mut b=test_mergeable_commit(2);
+        b.rgb_transfer=Some(SurfaceRgbTransfer::Linear);
+        // Even the structurally admissible opaque LINEAR layout has
+        // no production renderer proof.
+        b.attachment=Some(PendingSurfaceAttachment::Buffer(test_pending_dmabuf_buffer_with_format(&mut state,&client,&display.handle(),3,16,16,DrmFormat::Xrgb8888)));
+        let nodes=vec![(root,a),(child,b)];
+        assert_eq!(state.surface_tree_rgb_publication_rejection(&nodes).map(|r|r.0),Some(child));
+        let published=state.surface_transactions.metrics.tree_transactions_published;
+        if queued {
+            state.surface_transactions.push_pending_tree(PendingSurfaceTreeTransaction{
+                id:SurfaceTreeTransactionId::new(1),root_surface_id:root,nodes,
+                publication_lifetimes:SurfaceTreeNodeLifetimes::Synthetic,
+                dependencies:vec![],external_content_update_dependencies:vec![],
+                commit_timing_readiness:None,received_at:Instant::now(),
+            });
+            state.surface_transactions.push_pending_tree(PendingSurfaceTreeTransaction{
+                id:SurfaceTreeTransactionId::new(2),root_surface_id:root,
+                nodes:vec![(root,test_mergeable_commit(3))],
+                publication_lifetimes:SurfaceTreeNodeLifetimes::Synthetic,
+                dependencies:vec![],external_content_update_dependencies:vec![],
+                commit_timing_readiness:None,received_at:Instant::now(),
+            });
+            state.commit_ready_surface_tree_transactions();
+            assert!(!state.surface_transactions.has_pending_trees());
+        } else {
+            state.publish_surface_tree(root,nodes);
+        }
+        assert_eq!(state.current_surface_buffers.get(&root).map(|b|b.buffer_id()),Some(original_id));
+        assert!(!state.current_surface_buffers.contains_key(&child));
+        assert_eq!(state.surface_transactions.metrics.tree_transactions_published,published);
+    }
+}
+
+#[test]
+fn rgb_tree_projection_uses_preceding_attachment_and_description_reset() {
+    use crate::render_backend::buffer::SurfaceRgbTransfer;
+    let mut state=CompositorState::default();
+    let (display,client,id)=test_surface_and_client(&mut state);
+    let mut attach=test_mergeable_commit(1);
+    attach.attachment=Some(PendingSurfaceAttachment::Buffer(test_pending_shm_buffer(&mut state,&client,&display.handle(),2,16,16)));
+    let mut tag=test_mergeable_commit(2);
+    tag.rgb_transfer=Some(SurfaceRgbTransfer::Gamma22);
+    let mut nodes=vec![(id,attach),(id,tag)];
+    assert!(state.surface_tree_rgb_publication_rejection(&nodes).is_none());
+    state.cursor_surface_ids.insert(id);
+    assert_eq!(state.surface_tree_rgb_publication_rejection(&nodes).map(|r|r.1),Some(SurfaceCommitSequence(2)));
+    state.cursor_surface_ids.remove(&id);
+    nodes[0].1.attachment=Some(PendingSurfaceAttachment::Buffer(test_pending_dmabuf_buffer_with_format(&mut state,&client,&display.handle(),3,16,16,DrmFormat::Xrgb8888)));
+    assert_eq!(state.surface_tree_rgb_publication_rejection(&nodes).map(|r|r.1),Some(SurfaceCommitSequence(2)));
+    nodes[1].1.rgb_transfer=Some(SurfaceRgbTransfer::Srgb);
+    assert!(state.surface_tree_rgb_publication_rejection(&nodes).is_none());
+}

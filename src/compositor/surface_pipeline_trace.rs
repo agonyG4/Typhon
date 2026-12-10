@@ -207,6 +207,7 @@ pub(crate) enum SurfacePipelineRejectionReason {
     OwnerGone,
     TerminalClient,
     StaleSurfaceGeneration,
+    ColorContract,
     AlreadyPublished,
     SupersededByNewerAttachment,
 }
@@ -218,6 +219,7 @@ impl SurfacePipelineRejectionReason {
             Self::OwnerGone => "owner_gone",
             Self::TerminalClient => "terminal_client",
             Self::StaleSurfaceGeneration => "stale_surface_generation",
+            Self::ColorContract => "color_contract",
             Self::AlreadyPublished => "already_published",
             Self::SupersededByNewerAttachment => "superseded_by_newer_attachment",
         }

@@ -1935,3 +1935,28 @@ selected nonidentity surfaces; no new GPU allocation or synchronous
 wait for default sRGB. No performance delta measured. Public protocol,
 external arbitrary client admission and physical KMS offload remain
 gated. No install or restart.
+
+### P15.6 — atomic tree color publication admission
+
+Move nonidentity RGB validation out of per-node publication into
+whole-tree preflight, including ready queued transactions and the
+direct internal publication entry. Project earlier attachments and
+metadata in publication order for repeated surface IDs. Untagged
+attachment resets transfer; bufferless changes inherit current or
+preceding content. Reject nonidentity DMA-BUF (including structurally
+valid opaque LINEAR), cursor, unsupported SHM and mixed RGB/YUV.
+Ordinary identity transactions need no projection allocation.
+ColorContract rejection participates in existing transaction
+settlement and queued dependent cancellation; trace reason
+color_contract also blocks pending direct preparation. Existing
+generic rejection metrics still group these with stale rejections.
+No protocol error or client-facing nonidentity feature is added.
+
+Mixed worktree library tests: 2/2 new focused tests, 82/82
+surface_tree filter (includes both new tests), 68/68 color filter.
+Reject a whole tree with invalid child while retaining original
+root content and canceling a queued successor; validate projected
+SHM versus DMA-BUF attachment, cursor and identity reset.
+This does not prove admission of arbitrary client descriptions,
+post-publication cursor role changes, GPU availability or physical
+KMS offload. Public protocol remains gated. No installation/restart.
