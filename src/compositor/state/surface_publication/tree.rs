@@ -59,6 +59,22 @@ impl CompositorState {
             return;
         }
         debug_assert!(commit.explicit_sync.is_none());
+        // Internal nonidentity admission is intentionally narrower than
+        // the eventual Wayland protocol. Never publish an unsupported
+        // interpretation or let a cursor silently use the legacy path.
+        if let Some(transfer) = commit.rgb_transfer
+            && !transfer.is_identity()
+            && (self.is_cursor_surface(surface_id)
+                || match &commit.attachment {
+                    Some(PendingSurfaceAttachment::Buffer(buffer)) => !buffer.data.supports_rgb_transfer(transfer),
+                    Some(PendingSurfaceAttachment::RemoveContent) => false,
+                    None => self.current_surface_buffers.get(&surface_id).is_some_and(|b| !b.supports_rgb_transfer(transfer)),
+                })
+        {
+            self.release_unpublished_surface_tree_nodes(vec![(surface_id, commit)]);
+            return;
+        }
+
         let CachedSubsurfaceCommit {
             commit_id,
             commit_sequence,
@@ -75,6 +91,7 @@ impl CompositorState {
             opaque_region,
             alpha_multiplier,
             color_conversion,
+            rgb_transfer,
             input_region,
             background_effect,
             background_effect_coverage,
@@ -190,6 +207,28 @@ impl CompositorState {
                 if color_changed { surface.damage = RenderableSurfaceDamage::Full; }
             }
         }
+        let rgb_changed = rgb_transfer.is_some_and(|transfer| {
+            self.current_surface_buffers.get(&surface_id)
+                .is_some_and(|current| current.rgb_transfer() != transfer)
+        });
+        if let Some(transfer) = rgb_transfer && attachment.is_none() {
+            if let Some(current) = self.current_surface_buffers.get_mut(&surface_id) {
+                current.set_rgb_transfer(transfer);
+            }
+            if let Some(cursor) = self.client_cursor_surfaces.get_mut(&surface_id) {
+                let accepted = cursor.buffer.set_rgb_transfer(transfer);
+                debug_assert!(accepted);
+            }
+            if let Some(root) = self.minimized_root_surface_id_for_surface(surface_id)
+                .and_then(|root| self.window_id_for_surface(root))
+                && let Some(surface) = self.window_mut(root)
+                    .and_then(|window| window.state.minimized_surface_mut(surface_id)) {
+                let accepted = surface.buffer.set_rgb_transfer(transfer);
+                debug_assert!(accepted);
+                if rgb_changed { surface.damage = RenderableSurfaceDamage::Full; }
+            }
+        }
+        if rgb_changed { self.invalidate_frame_visibility(); }
         let renderable_index = self.renderable_surface_index(surface_id);
         let (opaque_width, opaque_height) = retained_mapping
             .map(|mapping| (mapping.surface_size.width, mapping.surface_size.height))
@@ -207,6 +246,10 @@ impl CompositorState {
         {
             renderable.set_opaque_region(opaque_region.clone());
             renderable.alpha_multiplier = alpha_multiplier;
+            if let Some(transfer) = rgb_transfer && attachment.is_none() {
+                let accepted = renderable.buffer.set_rgb_transfer(transfer);
+                debug_assert!(accepted);
+            }
             if let Some(conversion) = color_conversion && attachment.is_none() { renderable.buffer.set_yuv_conversion(conversion); }
         }
         let input_region_changed = data.apply_input_region_change(input_region);
@@ -226,7 +269,7 @@ impl CompositorState {
         let damage = damage.or(window_geometry
             .is_some()
             .then_some(RenderableSurfaceDamage::Full));
-        let damage = if alpha_changed || color_changed { Some(RenderableSurfaceDamage::Full) } else { damage.or(opaque_region_changed.then_some(RenderableSurfaceDamage::Full)) };
+        let damage = if alpha_changed || color_changed || rgb_changed { Some(RenderableSurfaceDamage::Full) } else { damage.or(opaque_region_changed.then_some(RenderableSurfaceDamage::Full)) };
         let pointer_hit_generation_before_publication = self.pointer_hit_generation;
         let render_generation_before_publication = self.render_generation;
         let inactive_subsurface = self.subsurface_content_is_inactive(surface_id);
@@ -236,6 +279,7 @@ impl CompositorState {
                 pending.opaque_region = opaque_region;
                 pending.alpha_multiplier = alpha_multiplier;
                 pending.color_conversion = color_conversion.flatten();
+                pending.rgb_transfer = rgb_transfer.unwrap_or_default();
                 if let Some((x, y)) = offset {
                     pending.x = x;
                     pending.y = y;

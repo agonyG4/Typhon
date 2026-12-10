@@ -406,6 +406,7 @@ pub(super) struct CachedSubsurfaceCommit {
     pub(super) opaque_region: Option<SurfaceInputRegion>,
     pub(super) alpha_multiplier: Option<u32>,
     pub(super) color_conversion: Option<Option<crate::render_backend::yuv::Yuv420Conversion>>,
+    pub(super) rgb_transfer: Option<crate::render_backend::buffer::SurfaceRgbTransfer>,
     pub(super) input_region: Option<SurfaceInputRegion>,
     pub(super) background_effect: Option<BackgroundEffectRegion>,
     /// Outer `None` is no mutation; `Some(None)` queues a coverage clear.
@@ -481,6 +482,7 @@ impl CachedSubsurfaceCommit {
             opaque_region,
             alpha_multiplier,
             color_conversion,
+            rgb_transfer,
             input_region,
             background_effect,
             background_effect_coverage,
@@ -540,6 +542,11 @@ impl CachedSubsurfaceCommit {
             self.buffer_transform = buffer_transform;
         }
         if alpha_multiplier.is_some() { self.alpha_multiplier = alpha_multiplier; }
+        // Image description is persistent surface state, unlike the
+        // representation of a specific buffer. Only explicit deltas replace it.
+        if rgb_transfer.is_some() {
+            self.rgb_transfer = rgb_transfer;
+        }
         // A replacement attachment supersedes old buffer metadata even
         // when the new RGB buffer carries no color delta.
         if color_conversion.is_some() {
@@ -1103,6 +1110,7 @@ mod window_geometry_tests {
             opaque_region: None,
             alpha_multiplier: None,
             color_conversion: None,
+            rgb_transfer: None,
             input_region: None,
             background_effect: None,
             background_effect_coverage: None,
@@ -1273,6 +1281,23 @@ mod window_geometry_tests {
         cached.merge(newer);
 
         assert_eq!(cached.background_effect, Some(second));
+    }
+
+    #[test]
+    fn cached_rgb_transfer_persists_until_explicit_reset() {
+        use crate::render_backend::buffer::SurfaceRgbTransfer as T;
+        let mut older = cached_commit_with_window_geometry(1, XdgWindowGeometry::new(0, 0, 64, 64));
+        older.rgb_transfer = Some(T::Linear);
+        older.merge(cached_commit_with_window_geometry(2, XdgWindowGeometry::new(0, 0, 64, 64)));
+        assert_eq!(older.rgb_transfer, Some(T::Linear));
+        let mut detach = cached_commit_with_window_geometry(3, XdgWindowGeometry::new(0, 0, 64, 64));
+        detach.attachment = Some(PendingSurfaceAttachment::RemoveContent);
+        older.merge(detach);
+        assert_eq!(older.rgb_transfer, Some(T::Linear));
+        let mut clear = cached_commit_with_window_geometry(4, XdgWindowGeometry::new(0, 0, 64, 64));
+        clear.rgb_transfer = Some(T::Srgb);
+        older.merge(clear);
+        assert_eq!(older.rgb_transfer, Some(T::Srgb));
     }
 
     #[test]

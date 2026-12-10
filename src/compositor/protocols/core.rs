@@ -299,6 +299,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompositorState {
                     opaque_region: opaque_region_change,
                     alpha_multiplier: data.take_pending_alpha_multiplier(),
                     color_conversion: None,
+                    rgb_transfer: None,
                     input_region: input_region_change,
                     background_effect: background_effect_change,
                     background_effect_coverage: background_effect_coverage_change,
@@ -324,6 +325,7 @@ impl Dispatch<wl_surface::WlSurface, SurfaceData> for CompositorState {
                     return;
                     }
                 }
+                commit.rgb_transfer = super::super::color::capture_surface_color(data, commit.attachment.as_ref());
                 state.commit_surface_tree_request(surface_id, commit);
                 // This root commit applied the acked configure and consumed
                 // the child commits held for it.

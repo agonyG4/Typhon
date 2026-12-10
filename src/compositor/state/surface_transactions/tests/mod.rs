@@ -89,6 +89,7 @@ fn test_pending_shm_buffer(
     PendingSurfaceBuffer {
         alpha_multiplier: u32::MAX,
         color_conversion: None,
+        rgb_transfer: Default::default(),
         resource,
         data: PendingBufferData::Shm(buffer_data),
         x: 0,
@@ -160,6 +161,7 @@ fn test_pending_dmabuf_buffer_with_format(
     PendingSurfaceBuffer {
         alpha_multiplier: u32::MAX,
         color_conversion: None,
+        rgb_transfer: Default::default(),
         resource,
         data: PendingBufferData::Dmabuf(buffer_data),
         x: 0,

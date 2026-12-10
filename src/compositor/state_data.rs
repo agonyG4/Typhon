@@ -455,6 +455,7 @@ pub(super) struct SurfaceData {
     pub(super) color_representation:
         std::sync::OnceLock<Mutex<super::color_representation::ColorRepresentationState>>,
     pub(super) submitted_color_format: std::sync::atomic::AtomicU8,
+    pub(super) image_color: std::sync::OnceLock<Mutex<super::color::SurfaceColorState>>,
     background_effect: Mutex<BackgroundEffectState>,
     background_effect_coverage: Mutex<BackgroundEffectCoverageState>,
 }
@@ -537,6 +538,7 @@ impl SurfaceData {
                     Some(PendingSurfaceAttachment::Buffer(PendingSurfaceBuffer {
                         alpha_multiplier: u32::MAX,
                         color_conversion: None,
+                        rgb_transfer: Default::default(),
                         resource,
                         data: PendingBufferData::Shm(data),
                         x,
@@ -558,6 +560,7 @@ impl SurfaceData {
                         PendingSurfaceAttachment::Buffer(PendingSurfaceBuffer {
                             alpha_multiplier: u32::MAX,
                             color_conversion: None,
+                        rgb_transfer: Default::default(),
                             resource,
                             data: PendingBufferData::Dmabuf(data),
                             x,
@@ -1855,6 +1858,7 @@ pub(super) enum PendingSurfaceAttachment {
 pub(super) struct PendingSurfaceBuffer {
     pub(super) alpha_multiplier: u32,
     pub(super) color_conversion: Option<crate::render_backend::yuv::Yuv420Conversion>,
+    pub(super) rgb_transfer: crate::render_backend::buffer::SurfaceRgbTransfer,
     pub(super) resource: wl_buffer::WlBuffer,
     pub(super) data: PendingBufferData,
     pub(super) x: i32,
@@ -1903,6 +1907,31 @@ impl CurrentSurfaceBuffer {
         match self {
             Self::Unmaterialized(buffer) => buffer.alpha_multiplier = factor,
             Self::Materialized(buffer) => buffer.alpha_multiplier = factor,
+        }
+    }
+
+    pub(super) fn rgb_transfer(&self) -> crate::render_backend::buffer::SurfaceRgbTransfer {
+        match self {
+            Self::Unmaterialized(b) => b.rgb_transfer,
+            Self::Materialized(b) => b.data.rgb_transfer(),
+        }
+    }
+
+    pub(super) fn supports_rgb_transfer(&self, value: crate::render_backend::buffer::SurfaceRgbTransfer) -> bool {
+        match self {
+            Self::Unmaterialized(b) => b.data.supports_rgb_transfer(value),
+            Self::Materialized(b) => value.is_identity() || b.data.shm_format().is_some_and(DrmFormat::is_opaque_rgb8888),
+        }
+    }
+
+    pub(super) fn set_rgb_transfer(&mut self, value: crate::render_backend::buffer::SurfaceRgbTransfer) {
+        debug_assert!(self.supports_rgb_transfer(value));
+        match self {
+            Self::Unmaterialized(b) => b.rgb_transfer = value,
+            Self::Materialized(b) => {
+                let accepted = b.data.set_rgb_transfer(value);
+                debug_assert!(accepted);
+            }
         }
     }
 
@@ -2186,6 +2215,9 @@ impl PendingSurfaceBuffer {
             ),
         };
         data.set_yuv_conversion(self.color_conversion);
+        if !data.set_rgb_transfer(self.rgb_transfer){
+            return Err(io::Error::other("surface RGB description outside admitted buffer contract"));
+        }
         Ok((
             MaterializedSurfaceBuffer {
                 alpha_multiplier: self.alpha_multiplier,
@@ -2281,6 +2313,10 @@ pub(super) enum PendingBufferData {
 }
 
 impl PendingBufferData {
+    pub(super) fn supports_rgb_transfer(&self, transfer: crate::render_backend::buffer::SurfaceRgbTransfer) -> bool {
+        transfer.is_identity() || matches!(self, Self::Shm(shm) if shm_drm_format(shm.format).is_opaque_rgb8888())
+    }
+
     pub(super) const fn buffer_id(&self) -> BufferId {
         match self {
             Self::Shm(data) => data.identity.id(),

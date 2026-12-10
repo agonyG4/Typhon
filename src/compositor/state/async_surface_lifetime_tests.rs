@@ -133,6 +133,7 @@ fn terminal_buffer_surface_tree_transaction_releases_owned_buffer_once() {
     node.attachment = Some(PendingSurfaceAttachment::Buffer(PendingSurfaceBuffer {
         alpha_multiplier: u32::MAX,
         color_conversion: None,
+        rgb_transfer: Default::default(),
         resource: buffer.clone(),
         data: PendingBufferData::Shm(buffer_data),
         x: 0,

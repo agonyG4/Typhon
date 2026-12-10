@@ -1421,3 +1421,35 @@ cargo check passed after adding structural feedback rejection and
 the non-authoritative SHM refresh rule. No physical KMS activation,
 installation or restart. Final repeated GLES and feedback tests
 are separate from this initial successful regression.
+
+### P15.6 — image-description commit publication and wire admission
+
+Replace the stub color-management protocol handlers with immutable
+description data, version-specific sRGB transfer names (v1 legacy
+name; v2+ compound_power_2_4), complete/duplicate parameter validation,
+one color object per surface, copy semantics, double-buffered set/unset
+and destroy reset, inert surface handling and output-global identity.
+Do not advertise gamma22 as an alias for the piecewise sRGB encoding.
+Reject unadvertised creator features and invalid or unready descriptions;
+creator descriptions do not allow get_information. Preferred/output
+information reports the nominal SDR encoding, not measured calibration.
+
+Capture persistent RGB transfer state with wl_surface.commit, carry
+it through synchronized subsurface merges and publication, update
+retained snapshots and require full visual damage on actual changes.
+Propagate the captured tag into materialized SHM snapshots. Internal
+nonidentity publication rejects unsupported buffer formats and cursor
+surfaces before mutating published state. Only sRGB descriptions can
+currently become ready through the protocol. A ready description must
+be usable on every supported surface; do not expose linear/gamma22
+to clients before DMA-BUF, alpha, software and special consumer
+contracts exist. The default global remains disabled.
+
+Tests: 5 color-state/representation tests, 13 subsurface merge tests,
+3 real Wayland alpha/color protocol tests, plus the default registry
+gate test passed. The new wire test explicitly enables the global
+only in a test server, exercises v1 and v3 descriptions and copy/reset,
+then verifies rejection of duplicate surface color objects. This is
+not production protocol or KMS offload activation. No install or
+restart. Previous repeated GLES logs disappeared after the intervening
+machine restart; no new GLES qualification is claimed here.

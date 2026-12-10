@@ -265,3 +265,128 @@ fn color_representation_real_wayland_nv12_commit_metadata() {
     let server = stop_controllable_test_server(commands, thread);
     assert_eq!(server.state.compliance_metrics.protocol_errors_total, 0);
 }
+
+// The color-management global is exposed here only by the explicit test
+// capability. Normal CPU/GLES registry policy remains unchanged.
+mod image_color_wire {
+    use super::*;
+    use wayland_protocols::wp::color_management::v1::client::{
+        wp_color_management_surface_v1 as surface_color, wp_color_manager_v1 as manager,
+        wp_image_description_creator_params_v1 as params, wp_image_description_v1 as desc,
+    };
+    silent!(
+        surface_color::WpColorManagementSurfaceV1,
+        surface_color::Event
+    );
+    silent!(params::WpImageDescriptionCreatorParamsV1, params::Event);
+    #[derive(Default)]
+    struct Caps {
+        tfs: Mutex<Vec<u32>>,
+        done: AtomicBool,
+    }
+    impl Dispatch<manager::WpColorManagerV1, Arc<Caps>> for RegistryTestState {
+        fn event(
+            _: &mut Self,
+            _: &manager::WpColorManagerV1,
+            event: manager::Event,
+            caps: &Arc<Caps>,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                manager::Event::SupportedTfNamed { tf } => caps.tfs.lock().unwrap().push(tf.into()),
+                manager::Event::Done => caps.done.store(true, Ordering::Relaxed),
+                _ => {}
+            }
+        }
+    }
+    #[derive(Default)]
+    struct DescriptionEvents {
+        ready: Mutex<Vec<u64>>,
+        failed: AtomicBool,
+    }
+    impl Dispatch<desc::WpImageDescriptionV1, Arc<DescriptionEvents>> for RegistryTestState {
+        fn event(
+            _: &mut Self,
+            _: &desc::WpImageDescriptionV1,
+            event: desc::Event,
+            data: &Arc<DescriptionEvents>,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                desc::Event::Ready { identity } => {
+                    data.ready.lock().unwrap().push(u64::from(identity))
+                }
+                desc::Event::Ready2 {
+                    identity_hi,
+                    identity_lo,
+                } => data
+                    .ready
+                    .lock()
+                    .unwrap()
+                    .push((u64::from(identity_hi) << 32) | u64::from(identity_lo)),
+                desc::Event::Failed { .. } => data.failed.store(true, Ordering::Relaxed),
+                _ => {}
+            }
+        }
+    }
+    #[test]
+    fn image_color_wire_valid_description_copy_reset_and_duplicate_owner() {
+        for version in [1, 3] {
+            let socket_name = unique_socket_name();
+            let server = OwnCompositorServer::bind_with_capabilities(
+                &socket_name,
+                false,
+                InputProtocolCapabilities::desktop_baseline(),
+                SelectionProtocolCapabilities::safe_baseline(),
+                RendererProtocolCapabilities {
+                    color_management: true,
+                    background_effect: false,
+                },
+            )
+            .unwrap();
+            let (commands, thread) = spawn_controllable_test_server(server);
+            let connection = Connection::from_socket(
+                UnixStream::connect(runtime_socket_path(&socket_name)).unwrap(),
+            )
+            .unwrap();
+            let (globals, mut queue) =
+                registry_queue_init::<RegistryTestState>(&connection).unwrap();
+            let qh = queue.handle();
+            let caps = Arc::new(Caps::default());
+            let manager: manager::WpColorManagerV1 =
+                globals.bind(&qh, version..=version, caps.clone()).unwrap();
+            let compositor: client_wl_compositor::WlCompositor =
+                globals.bind(&qh, 1..=6, ()).unwrap();
+            let mut state = RegistryTestState::default();
+            queue.roundtrip(&mut state).unwrap();
+            let tf = if version == 1 { 9 } else { 14 };
+            assert!(caps.done.load(Ordering::Relaxed));
+            assert_eq!(*caps.tfs.lock().unwrap(), vec![tf]);
+            let creator = manager.create_parametric_creator(&qh, ());
+            creator.set_tf_named(manager::TransferFunction::try_from(tf).unwrap());
+            creator.set_primaries_named(manager::Primaries::Srgb);
+            let events = Arc::new(DescriptionEvents::default());
+            let description = creator.create(&qh, events.clone());
+            queue.roundtrip(&mut state).unwrap();
+            assert_eq!(*events.ready.lock().unwrap(), vec![1]);
+            assert!(!events.failed.load(Ordering::Relaxed));
+            let surface = compositor.create_surface(&qh, ());
+            let color = manager.get_surface(&surface, &qh, ());
+            color.set_image_description(&description, manager::RenderIntent::Perceptual);
+            description.destroy(); // Copy semantics before surface commit.
+            surface.commit();
+            queue.roundtrip(&mut state).unwrap();
+            color.destroy();
+            surface.commit();
+            queue.roundtrip(&mut state).unwrap();
+            let _new = manager.get_surface(&surface, &qh, ());
+            queue.roundtrip(&mut state).unwrap();
+            let _duplicate = manager.get_surface(&surface, &qh, ());
+            assert!(queue.roundtrip(&mut state).is_err());
+            let server = stop_controllable_test_server(commands, thread);
+            assert!(server.state.compliance_metrics.protocol_errors_total >= 1);
+        }
+    }
+}
