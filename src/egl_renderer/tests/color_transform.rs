@@ -618,6 +618,10 @@ fn gles_premultiplied_shm_preserves_all_alpha_codes_and_composites() {
     }
 }
 
+#[cfg(feature = "vulkan-yuv")]
+#[path = "rgb_pending_gate.rs"]
+mod rgb_pending_gate;
+
 /// Exercise the production conversion shader with a real imported texture.
 /// For layouts not yet admitted by the internal surface contract, this
 /// remains a diagnostic and does not publish a converted surface.
@@ -1052,6 +1056,48 @@ pub(crate) fn qualify_native_rgb_source(
                 renderer
                     .resources
                     .record_qualified_rgb_source(gl, egl, display, handle)?;
+                #[cfg(feature = "vulkan-yuv")]
+                if std::env::var_os("TYPHON_TEST_RGB_PENDING_GATE").is_some() {
+                    use std::os::fd::AsFd;
+                    let (gate, pending) = rgb_pending_gate::PendingGate::new()?;
+                    let wait_ready = |fd: &OwnedFd, timeout: i32| -> std::io::Result<bool> {
+                        let mut p = libc::pollfd {
+                            fd: fd.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let status = unsafe { libc::poll(&mut p, 1, timeout) };
+                        if status < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                            return Err(std::io::Error::other("controlled fence poll failed"));
+                        }
+                        Ok(status > 0 && p.revents & libc::POLLIN != 0)
+                    };
+                    let merged = oblivion_one::native::sync_file::merge_sync_files(
+                        export(1)?.as_fd(),
+                        pending.as_fd(),
+                    )?;
+                    import(&merged, 2)?;
+                    gate.with_watchdog(|| {
+                        assert!(!wait_ready(&export(1)?, 0)?, "writer fence was not pending");
+                        realize(renderer, &surface, &mut stats)?;
+                        let completion =
+                            NativeRenderFence::export_submission_fd(egl, display, gl, functions)?;
+                        assert!(
+                            !wait_ready(&completion, 20)?,
+                            "consumer completed before gate opened"
+                        );
+                        eprintln!(
+                            "controlled pending DMA-BUF writer held GLES completion for 20 ms"
+                        );
+                        Ok(())
+                    })?;
+                } else {
+                    realize(renderer, &surface, &mut stats)?;
+                }
+                #[cfg(not(feature = "vulkan-yuv"))]
                 realize(renderer, &surface, &mut stats)?;
                 let converted = renderer
                     .resources

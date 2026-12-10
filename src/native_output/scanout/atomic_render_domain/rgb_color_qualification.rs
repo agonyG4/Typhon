@@ -44,6 +44,12 @@ fn native_gbm_rgb_color_qualification() {
     });
     let mut results = Vec::new();
     let extents = [(64, 64), (128, 256), (257, 129)];
+    let controlled = std::env::var_os("TYPHON_TEST_RGB_PENDING_GATE").is_some();
+    let suspect = std::env::var_os("TYPHON_TEST_RGB_SUSPECT_REPEAT").is_some();
+    if controlled && suspect {
+        panic!("select one diagnostic mode");
+    }
+
     // Test LINEAR even if not advertised; never treat its successful BO
     // allocation alone as an import qualification.
     for format in [
@@ -60,8 +66,20 @@ fn native_gbm_rgb_color_qualification() {
         modifiers.sort_unstable();
         modifiers.dedup();
         for modifier in modifiers.into_iter().take(32) {
+            if controlled && (format != DrmFormat::Argb8888 || modifier != 0x0300000000606010) {
+                continue;
+            }
+            if suspect && (format != DrmFormat::Argb8888 || modifier != 0x0300000000606015) {
+                continue;
+            }
+
             let mut passed = 0;
-            for (width, height) in extents {
+            let sizes = if suspect {
+                vec![(257, 129); 12]
+            } else {
+                extents.to_vec()
+            };
+            for (width, height) in sizes.iter().copied() {
                 let gbm_format = gbm::Format::try_from(format.as_fourcc()).unwrap();
                 let Some(bo) = [
                     gbm::BufferObjectFlags::RENDERING,
@@ -142,16 +160,24 @@ fn native_gbm_rgb_color_qualification() {
                     }
                 }
             }
-            if passed == extents.len() {
+            if passed == sizes.len() {
                 results.push((format, modifier));
             }
             eprintln!(
                 "{format:?} {modifier:#x}: {passed}/{} extents passed",
-                extents.len()
+                sizes.len()
             );
         }
     }
     eprintln!("native GBM RGB qualified pairs across all extents: {results:x?}");
+    if controlled {
+        assert_eq!(results.len(), 1, "controlled fence qualification failed");
+        return;
+    }
+    if suspect {
+        eprintln!("suspect repeat is diagnostic; any failed iteration excludes the pair");
+        return;
+    }
     assert!(
         results.iter().any(|(format, _)| format.is_opaque_rgb8888()),
         "no opaque RGB pair qualified"

@@ -1668,3 +1668,33 @@ The test exercises actual concurrent threads, but does not guarantee
 an externally held unsignaled fence or prove arbitrary producer
 behavior; production evidence generation and master-authorized
 physical offload remain gated. No installation or restart.
+
+### P15.6 — controlled unsignaled reservation-fence qualification
+
+Add a diagnostic-only Vulkan timeline gate, selecting the physical
+device by the exact DRM render-node major/minor. Export a pending
+binary sync-file from a queue submission held on a host-controlled
+timeline. Merge that fence with the existing DMA-BUF writer
+dependency and import the merged fence into the reservation object.
+Exercise the actual scoped GLES resource prepass, require the writer
+to be pending before realization and the GLES completion to remain
+pending for a 20 ms poll interval, then release the host gate and
+compare the converted resource pixels. The host signal releases only
+the private diagnostic timeline, never the client release timeline.
+A 250 ms watchdog and destructor release the private gate on errors
+before queue teardown. This does not require DRM master.
+
+RTX 3060 Ti / NVIDIA 620.85.02: ARGB8888 modifier
+0x0300000000606010 passed controlled pending-fence tests at 64x64,
+128x256 and 257x129, including 70,017 actual resource pixels with
+exact alpha and maximum one RGB code error. The separate previously
+intermittent ARGB8888 0x0300000000606015 at 257x129 passed twelve
+fresh allocations (397,836 resource pixels); the earlier failure
+was not reproduced and its root cause remains unresolved. Do not
+promote that layout based on the repeat alone. Three GLES regression
+tests and invalid-fence rejection passed. Controlled qualification
+is limited to the tested allocation/modifier/extents and Vulkan-enabled
+diagnostic; it is not a general production proof or permission to
+write test patterns into client-owned buffers. Production evidence
+creation, public protocol and physical KMS offload remain disabled.
+No installation, restart or physical display changes.
