@@ -811,13 +811,17 @@ pub(crate) fn qualify_native_rgb_source(
         std::env::var("TYPHON_TEST_RGB_IMPORT_TIMING").unwrap_or_else(|_| "early".into());
     assert!(matches!(
         import_timing.as_str(),
-        "early" | "submitted" | "completed"
+        "early" | "producer-first" | "submitted" | "completed"
     ));
     assert_eq!(early_target.is_some(), import_timing == "early");
+    let initial_clear = std::env::var_os("TYPHON_TEST_RGB_INITIAL_CLEAR").is_some();
+    let producer_first = import_timing == "producer-first";
     let mut late_target = None;
     let result = std::thread::scope(|scope| -> RendererResult<()> {
         let (commands_tx, commands_rx) = std::sync::mpsc::channel::<(usize, Option<OwnedFd>)>();
         let (submitted_tx, submitted_rx) = std::sync::mpsc::channel::<Result<OwnedFd, String>>();
+        let (imported_tx, imported_rx) = std::sync::mpsc::channel::<()>();
+
         // EGL display/config handles are valid throughout the scope;
         // each context and its GL objects are used on their own thread.
         let producer=scope.spawn(move || -> Result<(),String>{
@@ -853,6 +857,9 @@ pub(crate) fn qualify_native_rgb_source(
             .ok_or_else(|| std::io::Error::other("producer image import unavailable"))?,
         handle,
     )?;
+    if producer_first {
+        imported_tx.send(()).map_err(std::io::Error::other)?;
+    }
     let producer_pattern = unsafe {
         producer_gl
             .create_texture()
@@ -899,6 +906,13 @@ pub(crate) fn qualify_native_rgb_source(
                 producer_gl.disable(glow::BLEND);
                 producer_gl.color_mask(true, true, true, true);
                 producer_gl.disable(glow::SCISSOR_TEST);
+                // Private diagnostic allocation only: initialize before
+                // the first pattern draw, in the same command stream.
+                // No CPU wait or new fence is introduced.
+                if iteration==0 && initial_clear {
+                    producer_gl.clear_color(0.125,0.25,0.5,1.0);
+                    producer_gl.clear(glow::COLOR_BUFFER_BIT);
+                }
                 let pattern: Vec<u8> = (0..h)
                     .flat_map(|y| (0..w).flat_map(move |x| input(x, y, iteration)))
                     .collect();
@@ -1020,6 +1034,24 @@ pub(crate) fn qualify_native_rgb_source(
             let result=run().map_err(|e|e.to_string());
             result
         });
+        if producer_first {
+            imported_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|e| {
+                    std::io::Error::other(format!("producer import acknowledgement: {e}"))
+                })?;
+            late_target = Some(
+                crate::egl_renderer::screencopy_blit::DmabufRenderTarget::import(
+                    egl,
+                    display,
+                    gl,
+                    crate::egl_renderer::load_egl_image_target_texture_2d(egl).ok_or_else(
+                        || std::io::Error::other("producer-first consumer import unavailable"),
+                    )?,
+                    handle,
+                )?,
+            );
+        }
         // Queue the first producer before beginning consumer work.
         commands_tx.send((0, None)).map_err(std::io::Error::other)?;
         let result = (|| -> RendererResult<()> {
@@ -1082,7 +1114,7 @@ pub(crate) fn qualify_native_rgb_source(
                     }
                     // This control changes only the first consumer import.
                     // Keep the producer and reservation path identical.
-                    if iteration == 0 && early_target.is_none() {
+                    if iteration == 0 && early_target.is_none() && late_target.is_none() {
                         if import_timing == "completed" {
                             let mut p = libc::pollfd {
                                 fd: producer_fence.as_raw_fd(),

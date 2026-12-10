@@ -47,7 +47,10 @@ fn native_gbm_rgb_color_qualification() {
     let import_timing =
         std::env::var("TYPHON_TEST_RGB_IMPORT_TIMING").unwrap_or_else(|_| "early".into());
     assert!(
-        matches!(import_timing.as_str(), "early" | "submitted" | "completed"),
+        matches!(
+            import_timing.as_str(),
+            "early" | "producer-first" | "submitted" | "completed"
+        ),
         "invalid import timing"
     );
     eprintln!("RGB consumer import timing: {import_timing}");

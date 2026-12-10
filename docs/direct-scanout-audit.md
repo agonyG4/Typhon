@@ -1880,3 +1880,28 @@ producer/consumer import-order controls and explicit initialization
 of previously unwritten private allocations, if further isolation
 is needed. No production change, new layout admission, public
 protocol, KMS activation, installation or restart.
+
+### P15.6 — producer-first import and private allocation initialization
+
+Extend the initial import timing control with producer-first:
+the producer acknowledges its import before the consumer imports,
+and the first write command is sent only after both imports.
+TYPHON_TEST_RGB_INITIAL_CLEAR=1 adds a nonzero full-buffer clear
+before the first pattern draw on the producer queue. It does not
+introduce a host wait or extra fence. Both switches affect private
+diagnostic allocations only; they must not initialize client memory.
+
+RTX 3060 Ti targeted XB24 64x64 stress: three interleaved rounds,
+64 fresh allocations per mode per round. Consumer-first without
+clear 192/192, producer-first without clear 192/192, consumer-first
+with clear 192/192, producer-first with clear 192/192. All 768
+cases passed, with raw source and fence tracing enabled and no
+producer PBO. Three GLES regressions passed. The baseline did not
+reproduce the earlier intermittent corruption; neither ordering nor
+initialization can be claimed to fix it. Retain these controls for
+future driver investigations. Do not keep expanding a diagnostic
+matrix indefinitely without a reproducible differential. Keep
+unqualified external DMA-BUF conversion and physical offload gated;
+prioritize independently verifiable renderer correctness and
+bounded production admission next. No production change,
+installation or restart.
