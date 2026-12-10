@@ -23,14 +23,14 @@ fn native_gbm_rgb_color_qualification() {
         .renderable_dmabuf_formats()
         .iter()
         .copied()
-        .filter(|f| f.format.is_opaque_rgb8888())
+        .filter(|f| f.format.supports_shm_rgb_transfer())
         .collect();
     formats.sort_unstable_by_key(|f| (f.format.as_fourcc(), f.modifier.0));
     formats.dedup();
-    eprintln!("native GBM advertised opaque RGB formats: {formats:x?}");
+    eprintln!("native GBM advertised packed RGB formats: {formats:x?}");
     let first = formats
         .first()
-        .expect("no native opaque RGB import formats");
+        .expect("no native packed RGB import formats");
     let pair = DrmFormatModifierPair {
         fourcc: first.format.as_fourcc(),
         modifier: first.modifier.0,
@@ -46,7 +46,11 @@ fn native_gbm_rgb_color_qualification() {
     let extents = [(64, 64), (128, 256), (257, 129)];
     // Test LINEAR even if not advertised; never treat its successful BO
     // allocation alone as an import qualification.
-    for format in [DrmFormat::Xrgb8888, DrmFormat::Xbgr8888] {
+    for format in [
+        DrmFormat::Xrgb8888,
+        DrmFormat::Xbgr8888,
+        DrmFormat::Argb8888,
+    ] {
         let mut modifiers: Vec<_> = formats
             .iter()
             .filter(|f| f.format == format)
@@ -148,5 +152,14 @@ fn native_gbm_rgb_color_qualification() {
         }
     }
     eprintln!("native GBM RGB qualified pairs across all extents: {results:x?}");
-    assert!(!results.is_empty(), "no native RGB pair qualified");
+    assert!(
+        results.iter().any(|(format, _)| format.is_opaque_rgb8888()),
+        "no opaque RGB pair qualified"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|(format, _)| *format == DrmFormat::Argb8888),
+        "no ARGB pair qualified"
+    );
 }

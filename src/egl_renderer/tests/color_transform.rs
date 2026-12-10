@@ -644,6 +644,27 @@ pub(crate) fn qualify_native_rgb_source(
     let size = handle.size();
     let (w, h) = (size.width, size.height);
     let (wi, hi) = (i32::try_from(w)?, i32::try_from(h)?);
+    let preserve_alpha =
+        handle.format() == oblivion_one::render_backend::buffer::DrmFormat::Argb8888;
+    // Integer premultiplied codes: alpha ramp spans every code on large
+    // extents. Include transparent, low-alpha and fully opaque samples.
+    let input = |x: u32, y: u32, iteration: usize| -> [u8; 4] {
+        let quadrant = usize::from(x >= w / 2) + 2 * usize::from(y >= h / 2);
+        let index = (quadrant + iteration) % 4;
+        let rgb = [[64u8, 128, 192], [192, 32, 96], [17, 231, 53], [251, 89, 7]][index];
+        let alpha = if preserve_alpha {
+            ((x + 17 * y + iteration as u32 * 53) % 256) as u8
+        } else {
+            255
+        };
+        [
+            ((u16::from(rgb[0]) * u16::from(alpha) + 127) / 255) as u8,
+            ((u16::from(rgb[1]) * u16::from(alpha) + 127) / 255) as u8,
+            ((u16::from(rgb[2]) * u16::from(alpha) + 127) / 255) as u8,
+            alpha,
+        ]
+    };
+
     let import = |fence: &OwnedFd, flags: u32| -> std::io::Result<()> {
         let mut data = SyncFile {
             flags,
@@ -738,6 +759,21 @@ pub(crate) fn qualify_native_rgb_source(
             .ok_or_else(|| std::io::Error::other("producer image import unavailable"))?,
         handle,
     )?;
+    let producer_pattern = unsafe {
+        producer_gl
+            .create_texture()
+            .map_err(std::io::Error::other)?
+    };
+    let producer_vao = unsafe {
+        producer_gl
+            .create_vertex_array()
+            .map_err(std::io::Error::other)?
+    };
+    let producer_program = crate::egl_renderer::program::create_program_from_sources(
+        &producer_gl,
+        "#version 300 es\nvoid main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}",
+        "#version 300 es\nprecision highp float;uniform highp sampler2D u_source;out vec4 result;void main(){result=texelFetch(u_source,ivec2(gl_FragCoord.xy),0);}",
+    )?;
     // A separate GL object namespace imports the same DMA-BUF; the
     // contexts do not share textures, programs or framebuffer objects.
     egl.make_current(display, None, None, Some(consumer_context))?;
@@ -746,10 +782,30 @@ pub(crate) fn qualify_native_rgb_source(
         enc(Gamut::Srgb, Transfer::Srgb),
     )
     .unwrap();
+    let expected_pixel = |x, y, iteration| {
+        let p = input(x, y, iteration);
+        let a = p[3];
+        if a == 0 {
+            return [0; 4];
+        }
+        let rgb = reference
+            .evaluate([
+                f64::from(p[0]) / f64::from(a),
+                f64::from(p[1]) / f64::from(a),
+                f64::from(p[2]) / f64::from(a),
+            ])
+            .unwrap();
+        [
+            (rgb[0] * f64::from(a)).round() as u8,
+            (rgb[1] * f64::from(a)).round() as u8,
+            (rgb[2] * f64::from(a)).round() as u8,
+            a,
+        ]
+    };
     let state = GlesRgbTransform::new(&reference).unwrap();
     let vertex = "#version 300 es\nvoid main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
     let fragment = format!(
-        "#version 300 es\nprecision highp float;precision highp int;uniform highp sampler2D u_source;out vec4 result;\n{OPAQUE_RGB_GLSL}\nvoid main(){{result=vec4(typhon_opaque_rgb_transform(texelFetch(u_source,ivec2(gl_FragCoord.xy),0).rgb),1.0);}}"
+        "#version 300 es\nprecision highp float;precision highp int;uniform highp sampler2D u_source;uniform highp int u_preserve_alpha;out vec4 result;\n{OPAQUE_RGB_GLSL}\nvoid main(){{vec4 src=texelFetch(u_source,ivec2(gl_FragCoord.xy),0);result=u_preserve_alpha!=0?typhon_premultiplied_rgb_transform(src):vec4(typhon_opaque_rgb_transform(src.rgb),1.0);}}"
     );
     let program = crate::egl_renderer::program::create_program_from_sources(gl, vertex, &fragment)?;
     let vao = unsafe { gl.create_vertex_array().map_err(std::io::Error::other)? };
@@ -784,26 +840,45 @@ pub(crate) fn qualify_native_rgb_source(
                 producer_gl.disable(glow::DITHER);
                 producer_gl.disable(glow::BLEND);
                 producer_gl.color_mask(true, true, true, true);
-                let colors = [[64u8, 128, 192], [192, 32, 96], [17, 231, 53], [251, 89, 7]];
-                let regions = [
-                    (0, 0, wi / 2, hi / 2),
-                    (wi / 2, 0, wi - wi / 2, hi / 2),
-                    (0, hi / 2, wi / 2, hi - hi / 2),
-                    (wi / 2, hi / 2, wi - wi / 2, hi - hi / 2),
-                ];
-                producer_gl.enable(glow::SCISSOR_TEST);
-                for (index, (x, y, width, height)) in regions.into_iter().enumerate() {
-                    let rgb = colors[(index + iteration) % 4];
-                    producer_gl.scissor(x, y, width, height);
-                    producer_gl.clear_color(
-                        rgb[0] as f32 / 255.,
-                        rgb[1] as f32 / 255.,
-                        rgb[2] as f32 / 255.,
-                        1.,
-                    );
-                    producer_gl.clear(glow::COLOR_BUFFER_BIT);
-                }
                 producer_gl.disable(glow::SCISSOR_TEST);
+                let pattern: Vec<u8> = (0..h)
+                    .flat_map(|y| (0..w).flat_map(move |x| input(x, y, iteration)))
+                    .collect();
+                producer_gl.active_texture(glow::TEXTURE0);
+                producer_gl.bind_texture(glow::TEXTURE_2D, Some(producer_pattern));
+                producer_gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::NEAREST as i32,
+                );
+                producer_gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAG_FILTER,
+                    glow::NEAREST as i32,
+                );
+                producer_gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    wi,
+                    hi,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&pattern)),
+                );
+                producer_gl.use_program(Some(producer_program));
+                producer_gl.bind_vertex_array(Some(producer_vao));
+                producer_gl.uniform_1_i32(
+                    producer_gl
+                        .get_uniform_location(producer_program, "u_source")
+                        .as_ref(),
+                    0,
+                );
+                producer_gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                if producer_gl.get_error() != glow::NO_ERROR {
+                    return Err(std::io::Error::other("producer pattern draw failed").into());
+                }
                 let producer =
                     NativeRenderFence::export_submission_fd(egl, display, &producer_gl, functions)?;
                 import(&producer, 2)?; // DMA_BUF_SYNC_WRITE
@@ -828,6 +903,7 @@ pub(crate) fn qualify_native_rgb_source(
                 );
                 let loc = |n: &str| gl.get_uniform_location(program, n);
                 gl.uniform_1_i32(loc("u_source").as_ref(), 0);
+                gl.uniform_1_i32(loc("u_preserve_alpha").as_ref(), i32::from(preserve_alpha));
                 gl.uniform_1_i32(loc("u_decode").as_ref(), state.decode);
                 gl.uniform_1_i32(loc("u_encode").as_ref(), state.encode);
                 gl.uniform_1_i32(loc("u_identity").as_ref(), i32::from(state.identity));
@@ -839,22 +915,15 @@ pub(crate) fn qualify_native_rgb_source(
                     NativeRenderFence::export_submission_fd(egl, display, gl, functions)?;
                 import(&consumer, 1)?;
                 let pixels = read_effect_test_pixels(gl, w, h);
-                let expected = colors.map(|rgb| {
-                    reference
-                        .evaluate(rgb.map(|v| f64::from(v) / 255.))
-                        .unwrap()
-                        .map(|v| (v * 255.).round() as u8)
-                });
                 let mut count = 0;
                 let mut first = None;
                 let mut max_delta = 0u8;
                 for (index, pixel) in pixels.chunks_exact(4).enumerate() {
                     let (x, y) = ((index as u32) % w, (index as u32) / w);
-                    let quadrant = usize::from(x >= w / 2) + 2 * usize::from(y >= h / 2);
-                    let want = expected[(quadrant + iteration) % 4];
+                    let want = expected_pixel(x, y, iteration);
                     let delta = (0..3).map(|c| pixel[c].abs_diff(want[c])).max().unwrap();
                     max_delta = max_delta.max(delta);
-                    if delta > 1 || pixel[3] != 255 {
+                    if delta > 1 || pixel[3] != want[3] {
                         count += 1;
                         first.get_or_insert((x, y, want, [pixel[0], pixel[1], pixel[2], pixel[3]]));
                     }
@@ -871,7 +940,7 @@ pub(crate) fn qualify_native_rgb_source(
         }
         // Admit the exact allocation that passed readback, in this
         // renderer domain only. Then exercise the real resource path.
-        if handle.opaque_rgb_transfer_candidate() {
+        if handle.rgb_transfer_candidate() {
             use crate::egl_renderer::{
                 geometry::SurfaceConsumerPlan,
                 resources::{ResourceTelemetry, surface::SurfaceResourceInputs},
@@ -948,18 +1017,10 @@ pub(crate) fn qualify_native_rgb_source(
                 gl.uniform_1_i32(gl.get_uniform_location(program, "u_identity").as_ref(), 1);
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 let pixels = read_effect_test_pixels(gl, w, h);
-                let colors = [[64u8, 128, 192], [192, 32, 96], [17, 231, 53], [251, 89, 7]];
-                let expected = colors.map(|rgb| {
-                    reference
-                        .evaluate(rgb.map(|v| f64::from(v) / 255.))
-                        .unwrap()
-                        .map(|v| (v * 255.).round() as u8)
-                });
                 for (index, pixel) in pixels.chunks_exact(4).enumerate() {
                     let (x, y) = ((index as u32) % w, (index as u32) / w);
-                    let quadrant = usize::from(x >= w / 2) + 2 * usize::from(y >= h / 2);
-                    let want = expected[(quadrant + 1) % 4];
-                    if (0..3).any(|c| pixel[c].abs_diff(want[c]) > 1) || pixel[3] != 255 {
+                    let want = expected_pixel(x, y, 1);
+                    if (0..3).any(|c| pixel[c].abs_diff(want[c]) > 1) || pixel[3] != want[3] {
                         return Err(std::io::Error::other(format!("resource conversion mismatch at {x},{y}: expected {want:?}, actual {pixel:?}")).into());
                     }
                 }
@@ -1004,7 +1065,7 @@ pub(crate) fn qualify_native_rgb_source(
                 "retired proof reused"
             );
             eprintln!(
-                "{} actual RGB10_A2 resource pixels matched; unqualified, aliased and retired sources rejected",
+                "{} actual packed resource pixels matched; unqualified, aliased and retired sources rejected",
                 w * h
             );
         }
@@ -1022,6 +1083,13 @@ pub(crate) fn qualify_native_rgb_source(
         gl.delete_program(program);
     }
     egl.make_current(display, None, None, Some(producer_context))?;
+    unsafe {
+        producer_gl.use_program(None);
+        producer_gl.bind_vertex_array(None);
+        producer_gl.delete_program(producer_program);
+        producer_gl.delete_vertex_array(producer_vao);
+        producer_gl.delete_texture(producer_pattern);
+    }
     producer_target.destroy(&producer_gl, egl, display);
     egl.make_current(display, None, None, Some(consumer_context))?;
     if result.is_ok() {

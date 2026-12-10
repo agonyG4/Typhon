@@ -1,5 +1,5 @@
 //! Explicit nonidentity surface conversion before ordinary sampling,
-//! effects and composition. Internal packed SHM / qualified opaque DMA-BUF.
+//! effects and composition. Internal packed SHM / qualified packed DMA-BUF.
 //! Default sRGB never allocates a converter or intermediate texture.
 use crate::egl_renderer::{
     EglInstance,
@@ -58,7 +58,10 @@ impl Key {
             transfer: surface.buffer.rgb_transfer(),
             source,
             size: (size.width, size.height),
-            preserve_alpha: surface.buffer.shm_format() == Some(DrmFormat::Argb8888),
+            preserve_alpha: surface.buffer.shm_format() == Some(DrmFormat::Argb8888)
+                || surface
+                    .dmabuf_handle()
+                    .is_some_and(|h| h.format() == DrmFormat::Argb8888),
         }
     }
 }
@@ -246,7 +249,7 @@ impl RgbColorStore {
         display: egl::Display,
         handle: &DmabufBufferHandle,
     ) -> RendererResult<()> {
-        if !handle.opaque_rgb_transfer_candidate() || egl.get_current_display() != Some(display) {
+        if !handle.rgb_transfer_candidate() || egl.get_current_display() != Some(display) {
             return Err(io::Error::other("invalid scoped RGB qualification").into());
         }
         let context = egl
@@ -276,7 +279,7 @@ impl RgbColorStore {
         display: egl::Display,
         handle: &DmabufBufferHandle,
     ) -> bool {
-        handle.opaque_rgb_transfer_candidate()
+        handle.rgb_transfer_candidate()
             && self
                 .qualified_sources
                 .iter()

@@ -1586,3 +1586,26 @@ not proof of a deliberately unsignaled concurrent producer or
 cross-device interop. No alpha DMA-BUF qualification, public protocol,
 KMS activation, installation or restart. Previous exact ownership
 unit regression also passed.
+
+### P15.6 — scoped premultiplied ARGB DMA-BUF qualification
+
+Allow packed single-plane explicit ARGB8888 as an internal candidate
+without widening ordinary DMA-BUF publication. The renderer requires
+evidence bound to exact owned allocation and current EGL context/display.
+Select RGBA8 for alpha-bearing DMA-BUF, sharing the premultiplied SHM
+shader and storage contract. Preserve alpha in cache identity and
+allocation reuse. No unqualified ARGB, public protocol or KMS offload.
+
+Native GBM diagnosis now exercises asymmetric premultiplied integer RGB
+and a spatial alpha ramp covering all 256 alpha codes. Independent
+non-shared EGL contexts import the allocation separately. Compare
+shader and real resource prepass with the CPU reference, requiring
+exact alpha and at most one RGB code error. Reject missing, independent
+alias and retired proofs. RTX 3060 Ti: 32 ARGB and 64 opaque cases passed
+(96/108 tiled cases); 24 pairs pass all three extents. 4,942,920 shader
+and 2,471,460 resource pixel comparisons in passing cases. LINEAR and
+64x64 variants ending 14/15 remain unqualified. Three GLES regression
+tests and one invalid fence test passed. Same-thread independent context
+switching is not concurrent deliberately unsignaled producer proof.
+Evidence creation remains test-only. No installation, restart or
+physical display changes.

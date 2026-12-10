@@ -236,7 +236,13 @@ impl DmabufBufferHandle {
     /// Structural eligibility is not proof of import or pixel correctness.
     /// Tiled layouts require separate renderer-domain admission.
     pub fn opaque_rgb_transfer_candidate(&self) -> bool {
-        if !self.format.is_opaque_rgb8888() {
+        self.format.is_opaque_rgb8888() && self.rgb_transfer_candidate()
+    }
+
+    /// Internal qualification candidates may include premultiplied ARGB.
+    /// The public/ordinary DMA-BUF admission remains opaque LINEAR only.
+    pub fn rgb_transfer_candidate(&self) -> bool {
+        if !self.format.supports_shm_rgb_transfer() {
             return false;
         }
         let [plane] = self.planes() else {
@@ -657,7 +663,7 @@ impl CommittedSurfaceBuffer {
         } = self
             && !transfer.is_identity()
         {
-            if !handle.opaque_rgb_transfer_candidate() {
+            if !handle.rgb_transfer_candidate() {
                 return false;
             }
             *rgb_transfer = transfer;
