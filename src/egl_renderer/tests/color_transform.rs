@@ -1164,6 +1164,12 @@ pub(crate) fn qualify_native_rgb_source(
         || std::env::var_os("TYPHON_TEST_RGB_DEFER_NEXT_WRITE").is_some();
     let finish_producer =
         serialized || std::env::var_os("TYPHON_TEST_RGB_FINISH_PRODUCER").is_some();
+    let producer_submit =
+        std::env::var("TYPHON_TEST_RGB_PRODUCER_SUBMIT").unwrap_or_else(|_| "baseline".into());
+    assert!(matches!(
+        producer_submit.as_str(),
+        "baseline" | "flush" | "unbind"
+    ));
 
     // Reservation-only is the baseline. Direct controls keep the exact
     // exported producer/consumer sync-files in addition to the reservation
@@ -1400,6 +1406,13 @@ pub(crate) fn qualify_native_rgb_source(
                         return Err(std::io::Error::other("producer PBO capture failed").into());
                     }
                     *queued=true;
+                }
+                // Diagnostic only: distinguish an extra nonblocking
+                // submission from ending the draw-FBO binding before the fence.
+                match producer_submit.as_str() {
+                    "flush" => producer_gl.flush(),
+                    "unbind" => producer_gl.bind_framebuffer(glow::FRAMEBUFFER,None),
+                    _ => {}
                 }
                 let producer =
                     NativeRenderFence::export_submission_fd(&egl, display, &producer_gl, functions)?;
@@ -2157,4 +2170,74 @@ pub(crate) fn qualify_native_rgb_source(
         eprintln!("concurrent non-shared EGL producer/consumer reservation roundtrip passed");
     }
     result
+}
+
+/// Bounded independent GPU pressure; no DMA-BUF or display ownership.
+/// Run in a separate test process and record actual GPU utilization.
+#[test]
+#[ignore = "bounded GPU load for native RGB diagnostics"]
+fn rgb_independent_gpu_pressure() {
+    let h = GlesEffectTestHarness::new(2, 2);
+    let gl = &h.gl;
+    let seconds = std::env::var("TYPHON_TEST_RGB_PRESSURE_SECONDS")
+        .map(|s| s.parse::<u64>().expect("invalid pressure duration"))
+        .unwrap_or(15);
+    assert!((1..=30).contains(&seconds));
+    unsafe {
+        let program = crate::egl_renderer::program::create_program_from_sources(
+            gl,
+            "#version 300 es\nvoid main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}",
+            "#version 300 es\nprecision highp float;uniform float u_phase;out vec4 result;void main(){vec3 v=vec3(gl_FragCoord.xy*0.001,u_phase);for(int i=0;i<24;i++){v=sin(v.yzx*2.17+v*1.31+0.07);}result=vec4(v*0.5+0.5,1.0);}",
+        ).unwrap();
+        let texture = gl.create_texture().unwrap();
+        let fbo = gl.create_framebuffer().unwrap();
+        let vao = gl.create_vertex_array().unwrap();
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, 1024, 1024);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+        gl.framebuffer_texture_2d(
+            glow::FRAMEBUFFER,
+            glow::COLOR_ATTACHMENT0,
+            glow::TEXTURE_2D,
+            Some(texture),
+            0,
+        );
+        assert_eq!(
+            gl.check_framebuffer_status(glow::FRAMEBUFFER),
+            glow::FRAMEBUFFER_COMPLETE
+        );
+        gl.viewport(0, 0, 1024, 1024);
+        gl.disable(glow::SCISSOR_TEST);
+        gl.disable(glow::BLEND);
+        gl.use_program(Some(program));
+        gl.bind_vertex_array(Some(vao));
+        let phase = gl.get_uniform_location(program, "u_phase");
+        eprintln!(
+            "RGB pressure GPU: {}",
+            gl.get_parameter_string(glow::RENDERER)
+        );
+        let start = std::time::Instant::now();
+        let mut batches = 0u32;
+        while start.elapsed() < std::time::Duration::from_secs(seconds) {
+            for i in 0..4 {
+                gl.uniform_1_f32(phase.as_ref(), ((batches % 1000) * 4 + i) as f32 * 0.001);
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            }
+            gl.finish();
+            batches += 1;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(gl.get_error(), glow::NO_ERROR);
+        eprintln!(
+            "RGB pressure completed {batches} batches in {:?}",
+            start.elapsed()
+        );
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.bind_vertex_array(None);
+        gl.use_program(None);
+        gl.delete_framebuffer(fbo);
+        gl.delete_vertex_array(vao);
+        gl.delete_texture(texture);
+        gl.delete_program(program);
+    }
 }

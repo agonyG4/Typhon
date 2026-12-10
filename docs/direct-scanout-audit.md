@@ -2285,3 +2285,31 @@ consumer finish is a proven mitigation or a measured recovery
 interval. Five GLES color regressions passed, debug binary built.
 Keep external admission closed; no production waits, retries,
 installation, restart, or offload activation.
+
+### P15.7 — independent GPU pressure and producer submission controls
+
+Add ignored rgb_independent_gpu_pressure: independent GLES context,
+private 1024x1024 RGBA8 attachment, four draws per batch with an
+explicit finish and 1 ms pause, bounded to 1–30 seconds. No shared
+DMA-BUF or physical display ownership. Add diagnostic producer
+submission modes baseline, extra glFlush before fence creation,
+and draw/read framebuffer unbind before fence creation. None
+changes production GL or synchronization.
+
+RTX 3060 Ti / NVIDIA 620.85.02, AR24 modifier
+0x0300000000606010: without the independent workload 48/48;
+with workload baseline 48/48, extra producer flush 48/48,
+producer framebuffer unbind 48/48 (192/192 aggregate).
+Independent workload confirmed NVIDIA renderer and completed
+22,046 four-draw batches in 30 seconds. NVIDIA utilization
+samples during workload were 22–46%, peak temperature 54.59 C.
+This is moderate independent graphics pressure, not a controlled
+saturation test or an isolated memory-bandwidth stress. No
+failures occurred, including the loaded baseline, so none of
+the extra operations is demonstrated to fix the intermittent
+issue and the earlier source-FBO recovery probe remains
+unexercised. Avoid indefinite diagnostic matrices without a
+reproducible differential; retain the external DMA-BUF gate
+and advance independently verifiable work.
+Five GLES color regressions passed, debug test binary built.
+No production changes, installation, restart or offload.
