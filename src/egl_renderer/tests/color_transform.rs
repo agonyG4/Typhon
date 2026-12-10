@@ -755,9 +755,35 @@ pub(crate) fn qualify_native_rgb_source(
     let output = unsafe { gl.create_texture().map_err(std::io::Error::other)? };
     let fbo = unsafe { gl.create_framebuffer().map_err(std::io::Error::other)? };
     let serialized = std::env::var_os("TYPHON_TEST_RGB_SERIALIZED_CONTROL").is_some();
+    // Reservation-only is the baseline. Direct controls keep the exact
+    // exported producer/consumer sync-files in addition to the reservation
+    // dependencies, not a substitute for external ownership ordering.
+    let direct = std::env::var_os("TYPHON_TEST_RGB_DIRECT_FENCES").is_some();
+    let host_wait = std::env::var_os("TYPHON_TEST_RGB_HOST_FENCES").is_some();
+    assert!(!(serialized && (direct || host_wait)) && !(direct && host_wait));
+    let wait_exact =
+        |egl: &crate::egl_renderer::EglInstance, display, fence: OwnedFd| -> RendererResult<()> {
+            if host_wait {
+                let mut poll = libc::pollfd {
+                    fd: fence.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut poll, 1, 2000) };
+                if ready <= 0
+                    || poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                    || poll.revents & libc::POLLIN == 0
+                {
+                    return Err(std::io::Error::other("exact fence host wait failed").into());
+                }
+                Ok(())
+            } else {
+                wait_native_acquire(egl, display, fence)
+            }
+        };
     let result = std::thread::scope(|scope| -> RendererResult<()> {
-        let (commands_tx, commands_rx) = std::sync::mpsc::channel::<usize>();
-        let (submitted_tx, submitted_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (commands_tx, commands_rx) = std::sync::mpsc::channel::<(usize, Option<OwnedFd>)>();
+        let (submitted_tx, submitted_rx) = std::sync::mpsc::channel::<Result<OwnedFd, String>>();
         // EGL display/config handles are valid throughout the scope;
         // each context and its GL objects are used on their own thread.
         let producer=scope.spawn(move || -> Result<(),String>{
@@ -810,11 +836,12 @@ pub(crate) fn qualify_native_rgb_source(
     )?;
 
                 let worker_result=(||->RendererResult<()>{
-                    while let Ok(iteration)=commands_rx.recv(){
-                        let result=(||->RendererResult<()>{
+                    while let Ok((iteration,previous_read))=commands_rx.recv(){
+                        let result=(||->RendererResult<OwnedFd>{
                             unsafe{
                 // A new write must also wait for any previous readers.
                 wait_native_acquire(&egl, display, export(3)?)?;
+                if let Some(fence)=previous_read{wait_exact(&egl,display,fence)?;}
                 producer_gl
                     .bind_framebuffer(glow::FRAMEBUFFER, Some(producer_target.framebuffer()));
                 producer_gl.viewport(0, 0, wi, hi);
@@ -864,9 +891,8 @@ pub(crate) fn qualify_native_rgb_source(
                     NativeRenderFence::export_submission_fd(&egl, display, &producer_gl, functions)?;
                 import(&producer, 2)?; // DMA_BUF_SYNC_WRITE
                 if serialized {producer_gl.finish();} // diagnostic control only
-
+                Ok(producer)
                             }
-                            Ok(())
                         })();
                         let failed=result.is_err();
                         if submitted_tx.send(result.map_err(|e|e.to_string())).is_err()||failed{break;}
@@ -888,7 +914,7 @@ pub(crate) fn qualify_native_rgb_source(
             result
         });
         // Queue the first producer before beginning consumer work.
-        commands_tx.send(0).map_err(std::io::Error::other)?;
+        commands_tx.send((0, None)).map_err(std::io::Error::other)?;
         let result = (|| -> RendererResult<()> {
             unsafe {
                 gl.bind_texture(glow::TEXTURE_2D, Some(output));
@@ -909,7 +935,7 @@ pub(crate) fn qualify_native_rgb_source(
                 gl.disable(glow::DITHER);
                 gl.color_mask(true, true, true, true);
                 for iteration in 0..2 {
-                    submitted_rx
+                    let producer_fence = submitted_rx
                         .recv_timeout(std::time::Duration::from_secs(5))
                         .map_err(|e| {
                             std::io::Error::other(format!("producer acknowledgement: {e}"))
@@ -933,6 +959,9 @@ pub(crate) fn qualify_native_rgb_source(
                         );
                     }
                     wait_native_acquire(egl, display, acquire)?;
+                    if direct || host_wait {
+                        wait_exact(egl, display, producer_fence)?;
+                    }
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
                     // Viewport is per-context, not shared with the producer.
                     gl.viewport(0, 0, wi, hi);
@@ -967,11 +996,13 @@ pub(crate) fn qualify_native_rgb_source(
                         NativeRenderFence::export_submission_fd(egl, display, gl, functions)?;
                     import(&consumer, 1)?;
                     if iteration == 0 && !serialized {
-                        commands_tx.send(1).map_err(std::io::Error::other)?;
+                        commands_tx
+                            .send((1, (direct || host_wait).then_some(consumer)))
+                            .map_err(std::io::Error::other)?;
                     }
                     let pixels = read_effect_test_pixels(gl, w, h);
                     if iteration == 0 && serialized {
-                        commands_tx.send(1).map_err(std::io::Error::other)?;
+                        commands_tx.send((1, None)).map_err(std::io::Error::other)?;
                     }
                     let mut count = 0;
                     let mut first = None;
@@ -993,7 +1024,7 @@ pub(crate) fn qualify_native_rgb_source(
                     }
                     let error = gl.get_error();
                     if error != glow::NO_ERROR || count != 0 {
-                        return Err(std::io::Error::other(format!("RGB mismatch {count}/{} pixels; max code delta {max_delta}; first {first:?}; GL {error:#x}",w*h)).into());
+                        return Err(std::io::Error::other(format!("RGB iteration {iteration} mismatch {count}/{} pixels; max code delta {max_delta}; first {first:?}; GL {error:#x}",w*h)).into());
                     }
                     eprintln!(
                         "{} pixels matched four-quadrant pattern {iteration}; max code delta {max_delta}",

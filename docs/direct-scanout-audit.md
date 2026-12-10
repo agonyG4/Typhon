@@ -1764,3 +1764,29 @@ synchronization root cause. Three GLES regressions and invalid
 fence rejection passed. Production client evidence and public
 color-management remain blocked. No KMS offload, installation
 or restart.
+
+### P15.6 — isolate reservation versus exact-fence ordering
+
+Add opt-in diagnostic controls TYPHON_TEST_RGB_DIRECT_FENCES and
+TYPHON_TEST_RGB_HOST_FENCES. Transfer the actual producer write
+sync-file to the consumer acknowledgement, and the actual consumer
+read sync-file with the next producer command. Preserve reservation
+import/export and waits in both controls. The direct mode adds an
+EGL GPU wait for the exact fences; the host mode adds a checked
+poll with a two-second timeout. The controls are mutually exclusive
+with each other and with the serialized control. Log the iteration
+of each pixel mismatch, preserving the existing default test path.
+
+RTX 3060 Ti: one reservation-only run, two direct GPU runs, two
+host-wait runs each passed all 96 previously accepted tiled layout
+and extent cases (480/480 aggregate). Each also passed all 32
+read-only ARGB snapshot checks (160 total). Four reservation
+fences were observed pending across the five runs. Known small
+layout failures and LINEAR exclusions remain. Controlled pending
+fence regression (three extents) and three GLES regressions passed.
+The previous intermittent corruption did not reproduce in any
+mode, including baseline, so these runs cannot identify its root
+cause or demonstrate that an added wait fixes it. No production
+CPU wait, new layout allowlist, protocol activation or KMS changes.
+No install/restart. Further work requires a reproducible failure
+with per-iteration fence and producer/source readback evidence.
