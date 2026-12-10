@@ -2015,3 +2015,36 @@ cursor filter 249/249 (overlapping suites). Previously failing three
 cases now pass with actual resized content; the old scenario remains
 covered with the appropriate expectation. No isolated baseline build,
 physical offload, protocol activation, installation or restart.
+
+### P15.7 — linear RGB projection and bounded cache reconciliation
+
+Replace repeated reverse-prefix searches with scalar projected state
+per surface ID, in expected linear time. Single-node transactions
+avoid hash allocation. All-identity attachment/reset transactions
+skip prior-buffer lookup in the early predicate. SHM Linear and
+Gamma22 share the same currently supported layout set. Attachments
+reset transfer and YUV state; retained commits update only explicit
+metadata. Nonidentity DMA-BUF and cursor gates remain unchanged.
+RGB entry reconciliation records liveness and exact matches in one
+scene walk, with inline capacity for eight cache entries. Proof
+retirement remains a separate bounded scan; invalid entries cannot
+become valid merely by reconciliation. Warm the authoritative cache
+before measuring cache hits.
+
+Mixed-worktree tests: RGB projection 3/3 (including 132 interleaved
+commits), surface_tree 84/84, GLES color 4/4. RTX 3060 Ti debug
+microbenchmark (preuploaded source, reused target):
+1080p 308.1 ns cache hit, 27.9 us submit, 73.6 us submit+finish;
+1440p 291.2 ns, 25.7 us, 90.1 us;
+4K 278.5 ns, 25.5 us, 151.0 us.
+No controlled before/after or whole-frame CPU measurement; these
+are not speedup claims. Pending-fence native test failed in two
+runs, each passing two of three extents: 64x64 failed first run,
+257x129 failed traced repeat, both AR24 0x0300000000606010.
+Traced repeat showed 33023/33153 raw mismatches before the RGB
+resource conversion or pending gate, with original/reservation
+fences readable after readback. All four extents reaching the
+controlled gate passed the 20 ms pending observation. Earlier
+intermittent corruption remains unresolved and not qualified.
+No public protocol, new modifier allowlist, physical offload,
+installation or restart.

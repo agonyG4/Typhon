@@ -54,33 +54,72 @@ impl CompositorState {
         &self,nodes:&[(u32,CachedSubsurfaceCommit)],
     )->Option<(u32,SurfaceCommitSequence,Option<BufferId>)>{
         use crate::render_backend::buffer::SurfaceRgbTransfer;
-        if !nodes.iter().any(|(id,c)|
-            c.rgb_transfer.is_some_and(|t|!t.is_identity()) ||
-            self.current_surface_buffers.get(id).is_some_and(|b|!b.rgb_transfer().is_identity())){
+        if !nodes.iter().any(|(id, c)| match c.rgb_transfer {
+            Some(transfer) => !transfer.is_identity(),
+            None if c.attachment.is_some() => false,
+            None => self.current_surface_buffers.get(id)
+                .is_some_and(|b| !b.rgb_transfer().is_identity()),
+        }) {
             return None;
         }
-        // Only nonidentity transactions reach this branch. Project the
-        // attachment and metadata independently, preserving bufferless
-        // changes and resetting description on an untagged attachment.
-        for (index,(id,commit)) in nodes.iter().enumerate(){
-            let current=self.current_surface_buffers.get(id);
-            let mut prior=nodes[..=index].iter().rev().filter(|(other,_)|other==id);
-            let transfer=prior.clone().find_map(|(_,c)|c.rgb_transfer.or_else(||
-                c.attachment.as_ref().map(|_|SurfaceRgbTransfer::Srgb)))
-                .or_else(||current.map(|b|b.rgb_transfer())).unwrap_or_default();
-            if transfer.is_identity(){continue;}
-            let attachment=prior.clone().find_map(|(_,c)|c.attachment.as_ref());
-            let conversion=prior.find_map(|(_,c)|c.color_conversion.or_else(||
-                c.attachment.as_ref().map(|_|None))).unwrap_or_else(||current.and_then(|b|b.color_conversion()));
-            let (supported,buffer_id)=match attachment{
-                Some(PendingSurfaceAttachment::Buffer(b))=>
-                    (b.data.is_shm() && b.data.supports_rgb_transfer(transfer),Some(b.data.buffer_id())),
-                Some(PendingSurfaceAttachment::RemoveContent)=>(true,None),
-                None=>(current.is_none_or(|b|b.is_shm() && b.supports_rgb_transfer(transfer)),current.map(|b|b.buffer_id())),
+        // Each projected value contains only scalar metadata. Do not
+        // clone attachments or walk the preceding transaction prefix.
+        #[derive(Clone, Copy)]
+        struct Projected {
+            transfer: SurfaceRgbTransfer,
+            supports_conversion: bool,
+            buffer_id: Option<BufferId>,
+            yuv: bool,
+        }
+        let initial = |id: u32| {
+            let current = self.current_surface_buffers.get(&id);
+            Projected {
+                transfer: current.map(|b| b.rgb_transfer()).unwrap_or_default(),
+                supports_conversion: current.is_none_or(|b| {
+                    b.is_shm() && b.supports_rgb_transfer(SurfaceRgbTransfer::Linear)
+                }),
+                buffer_id: current.map(|b| b.buffer_id()),
+                yuv: current.is_some_and(|b| b.color_conversion().is_some()),
+            }
+        };
+        // Inline the common single-node transaction; larger transactions
+        // use expected O(n) projection, including repeated surface IDs.
+        let mut single = None;
+        let mut projected = rustc_hash::FxHashMap::<u32, Projected>::default();
+        for (id, commit) in nodes {
+            let state = if nodes.len() == 1 {
+                single.get_or_insert_with(|| initial(*id))
+            } else {
+                projected.entry(*id).or_insert_with(|| initial(*id))
             };
-            if !supported || conversion.is_some() || self.is_cursor_surface(*id)
-                || self.permanent_surface_role(*id)==Some(PermanentSurfaceRole::Cursor){
-                return Some((*id,commit.commit_sequence,buffer_id));
+            match &commit.attachment {
+                Some(PendingSurfaceAttachment::Buffer(buffer)) => {
+                    state.supports_conversion = buffer.data.is_shm()
+                        && buffer.data.supports_rgb_transfer(SurfaceRgbTransfer::Linear);
+                    state.buffer_id = Some(buffer.data.buffer_id());
+                }
+                Some(PendingSurfaceAttachment::RemoveContent) => {
+                    state.supports_conversion = true;
+                    state.buffer_id = None;
+                }
+                None => {}
+            }
+            if commit.attachment.is_some() {
+                state.transfer = commit.rgb_transfer.unwrap_or_default();
+                state.yuv = commit.color_conversion.flatten().is_some();
+            } else {
+                if let Some(transfer) = commit.rgb_transfer {
+                    state.transfer = transfer;
+                }
+                if let Some(conversion) = commit.color_conversion {
+                    state.yuv = conversion.is_some();
+                }
+            }
+            if !state.transfer.is_identity()
+                && (!state.supports_conversion || state.yuv || self.is_cursor_surface(*id)
+                    || self.permanent_surface_role(*id) == Some(PermanentSurfaceRole::Cursor))
+            {
+                return Some((*id, commit.commit_sequence, state.buffer_id));
             }
         }
         None

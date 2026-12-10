@@ -745,3 +745,39 @@ fn rgb_cursor_role_rejection_preserves_precommitted_content_and_role() {
     assert!(!state.client_cursor_surfaces.contains_key(&id));
     assert_eq!(state.current_surface_buffers.get(&id).unwrap().buffer_id(), buffer_id);
 }
+
+#[test]
+fn rgb_tree_projection_scales_across_interleaved_surface_ids() {
+    use crate::render_backend::buffer::SurfaceRgbTransfer as Tf;
+    let mut state = CompositorState::default();
+    let (display, client, id) = test_surface_and_client(&mut state);
+    let mut nodes = Vec::new();
+    // Many independent snapshots and a repeated real surface ID.
+    // No surface resources are needed for the synthetic no-content nodes.
+    for i in 0..128u32 {
+        let mut commit = test_mergeable_commit(u64::from(i) + 1);
+        commit.rgb_transfer = Some(Tf::Linear);
+        nodes.push((id + i + 1, commit));
+    }
+    let mut attach = test_mergeable_commit(129);
+    attach.attachment = Some(PendingSurfaceAttachment::Buffer(
+        test_pending_dmabuf_buffer_with_format(&mut state, &client, &display.handle(), 3, 16, 16, DrmFormat::Xrgb8888),
+    ));
+    nodes.push((id, attach));
+    let mut tag = test_mergeable_commit(130);
+    tag.rgb_transfer = Some(Tf::Gamma22);
+    nodes.push((id, tag));
+    assert_eq!(state.surface_tree_rgb_publication_rejection(&nodes).map(|r|r.1), Some(SurfaceCommitSequence(130)));
+    nodes.last_mut().unwrap().1.rgb_transfer = Some(Tf::Srgb);
+    assert!(state.surface_tree_rgb_publication_rejection(&nodes).is_none());
+    // Replacement must reset metadata and the prior unsupported layout.
+    let mut replace = test_mergeable_commit(131);
+    replace.attachment = Some(PendingSurfaceAttachment::Buffer(
+        test_pending_shm_buffer(&mut state, &client, &display.handle(), 4, 16, 16),
+    ));
+    nodes.push((id, replace));
+    let mut tag = test_mergeable_commit(132);
+    tag.rgb_transfer = Some(Tf::Linear);
+    nodes.push((id, tag));
+    assert!(state.surface_tree_rgb_publication_rejection(&nodes).is_none());
+}

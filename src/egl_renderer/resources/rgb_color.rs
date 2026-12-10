@@ -296,22 +296,32 @@ impl RgbColorStore {
         gl: &glow::Context,
         surfaces: impl Iterator<Item = &'a RenderableSurface> + Clone,
     ) {
-        let stale: smallvec::SmallVec<[u32; 8]> = self
-            .entries
-            .keys()
-            .copied()
-            .filter(|id| {
-                !surfaces
-                    .clone()
-                    .any(|s| s.surface_id == *id && !s.buffer.rgb_transfer().is_identity())
-            })
-            .collect();
-        for id in stale {
-            self.remove(gl, id);
-        }
-        for entry in self.entries.values_mut() {
-            if !surfaces.clone().any(|s| entry.key.matches_surface(s)) {
-                entry.valid = false;
+        // At most MAX_SURFACES entries. In one scene walk record both
+        // liveness and exact snapshot matches; do not scan the scene
+        // twice for every cache entry. Invalid entries stay invalid
+        // until a successful conversion.
+        let mut live: smallvec::SmallVec<[(u32, bool); MAX_SURFACES]> =
+            self.entries.keys().map(|id| (*id, false)).collect();
+        let mut present = 0u16;
+        if !live.is_empty() {
+            for surface in surfaces
+                .clone()
+                .filter(|s| !s.buffer.rgb_transfer().is_identity())
+            {
+                if let Some(index) = live.iter().position(|(id, _)| *id == surface.surface_id) {
+                    present |= 1u16 << index;
+                    live[index].1 |= self
+                        .entries
+                        .get(&surface.surface_id)
+                        .is_some_and(|entry| entry.key.matches_surface(surface));
+                }
+            }
+            for (index, (id, exact)) in live.into_iter().enumerate() {
+                if present & (1u16 << index) == 0 {
+                    self.remove(gl, id);
+                } else if !exact {
+                    self.invalidate(id);
+                }
             }
         }
         self.qualified_sources.retain(|proof| {
@@ -1224,6 +1234,7 @@ mod tests {
             unsafe {
                 gl.finish();
             }
+            store.prepare(gl, &surface, source, Some(0)).unwrap();
             let mut hit = Vec::new();
             for _ in 0..12 {
                 let start = Instant::now();
