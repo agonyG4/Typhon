@@ -1348,8 +1348,13 @@ impl NativeRuntime {
         // Experimental P11 preparation is allocation-only and opportunistic.
         // In particular it must not add work on a ready render or busy KMS lane.
         if pending_direct_preparation_enabled() {
-            let root = (worker_mode && kms_commit_worker.is_some()
-                && direct_scanout_preference.enabled()
+            // Eligibility and permission to start work are independent.
+            // Temporary lane contention must not invalidate a live prediction.
+            let root = (direct_scanout_preference.enabled()
+                && direct_inspection.scene_blocker == Some("pending_or_unpublished_work"))
+                .then_some(direct_inspection.candidate_surface_id).flatten();
+            let allow_new_preparation = root.is_some()
+                && worker_mode && kms_commit_worker.is_some()
                 && direct_fallback_tracker.is_none()
                 && !scanout.direct_scanout_inhibited()
                 && !pending_interactive_visual_work
@@ -1357,12 +1362,10 @@ impl NativeRuntime {
                 && !direct_inspection.atomic_primary_commit_pending
                 && !scanout.ready_frame_queued()
                 && !scanout.output_render_in_progress()
-                && direct_inspection.scene_blocker == Some("pending_or_unpublished_work")
-                && matches!(scheduler_decision, SchedulerDecision::Idle | SchedulerDecision::WaitForRefresh | SchedulerDecision::WaitForBuffer))
-                .then_some(direct_inspection.candidate_surface_id).flatten();
+                && matches!(scheduler_decision, SchedulerDecision::Idle | SchedulerDecision::WaitForRefresh | SchedulerDecision::WaitForBuffer);
             // Use a fresh monotonic clock sample, not the earlier scheduler
             // observation. No new timer is armed by this advisory deadline.
-            let deadline = if root.is_some() {
+            let deadline = if allow_new_preparation {
                 let next = frame_scheduler.next_deadline_ns();
                 let target_deadline = scheduled_presentation_target.or(*render_latch_target)
                     .map(|target| target.render_start_deadline().get());
@@ -1377,7 +1380,7 @@ impl NativeRuntime {
                 }
             } else { None };
             scanout.prepare_pending_direct(server, root, target.width, target.height,
-                direct_inspection.inspected_candidate.as_ref(), deadline);
+                direct_inspection.inspected_candidate.as_ref(), allow_new_preparation, deadline);
         }
         if scaled_probe_enabled && direct_inspection.buffer_size_mismatch_rejection {
             scaled_primary_probe.record_buffer_size_mismatch_rejection();

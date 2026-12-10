@@ -1401,23 +1401,27 @@ impl AtomicEglGbmScanout {
         width: u32,
         height: u32,
         published: Option<&oblivion_one::compositor::DirectScanoutSceneCandidate>,
+        allow_new_preparation: bool,
         deadline: Option<std::time::Instant>,
     ) {
+        if !allow_new_preparation && self.direct.pending_preparation.is_none() {
+            return;
+        }
         let now = std::time::Instant::now();
         let prep = root.and_then(|root| server.pending_direct_preparation(root, now));
         // A matching ready publication may consume the record in normal
         // admission later this cycle. Otherwise cancel stale evidence.
         let keep = self.direct.pending_preparation.as_ref().is_some_and(|record| {
-            !record.reservation.expired(now) && (
-                prep.as_ref().is_some_and(|p| p.reservation == record.reservation)
-                || published.is_some_and(|p| record.reservation.matches_published(p))
-            )
+            record.reservation.is_current(now, prep.as_ref().map(|p| p.reservation), published)
         });
         if keep { return; }
         if let Some(old) = self.direct.pending_preparation.take() {
             if old.framebuffer.is_some() {
                 self.direct.preparation_predictor.observe_outcome(false, now);
             }
+        }
+        if !allow_new_preparation {
+            return;
         }
         let (Some(root), Some(prep)) = (root, prep) else { return; };
         if !self.direct.allocation_stability.may_prepare(prep.reservation.owner()) {

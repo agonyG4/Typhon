@@ -129,6 +129,19 @@ fn pending_direct_reservation_expires_and_never_publishes_unready_buffer() {
     assert!(state.mark_acquire_commit_eventfd_backed(acquire_id));
     let reservation = state.pending_direct_preparation(surface_id, received_at).expect("eligible metadata").reservation;
     assert_eq!(state.pending_direct_preparation(surface_id, received_at).unwrap().reservation, reservation);
+    // Reservation validity is independent of scheduler permission to start
+    // more work. Exact observation keeps it live until the original expiry.
+    let ms = std::time::Duration::from_millis;
+    assert!(reservation.is_current(received_at, Some(reservation), None));
+    assert!(reservation.is_current(received_at + ms(15), Some(reservation), None));
+    assert!(!reservation.is_current(received_at + ms(16), Some(reservation), None));
+    assert!(!reservation.is_current(received_at, None, None));
+    let mut changed = reservation;
+    changed.acquire_id += 1;
+    assert!(!reservation.is_current(received_at, Some(changed), None));
+    changed = reservation;
+    changed.surface_generation += 1;
+    assert!(!reservation.is_current(received_at, Some(changed), None));
     assert!(state.pending_direct_preparation(surface_id, received_at + std::time::Duration::from_millis(16)).is_none());
     assert!(state.current_surface_buffers.get(&surface_id).is_none());
     assert!(state.mark_acquire_commit_ready(acquire_id, surface_id, &acquire));

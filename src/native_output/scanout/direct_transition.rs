@@ -9,10 +9,11 @@ impl NativeScanoutBackend {
         width: u32,
         height: u32,
         published: Option<&oblivion_one::compositor::DirectScanoutSceneCandidate>,
+        allow_new_preparation: bool,
         deadline: Option<std::time::Instant>,
     ) {
         if let Self::AtomicEglGbm(scanout) = self {
-            scanout.prepare_pending_direct(server, root, width, height, published, deadline);
+            scanout.prepare_pending_direct(server, root, width, height, published, allow_new_preparation, deadline);
         }
     }
 

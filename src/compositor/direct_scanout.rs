@@ -119,6 +119,19 @@ impl PendingDirectReservation {
         self.expires_at.saturating_duration_since(now)
     }
 
+    /// An exact reservation can survive temporary scheduler contention.
+    /// This is metadata validity only, independent of permission to import.
+    pub fn is_current(
+        &self,
+        now: std::time::Instant,
+        pending: Option<Self>,
+        published: Option<&DirectScanoutSceneCandidate>,
+    ) -> bool {
+        !self.expired(now)
+            && (pending.as_ref() == Some(self)
+                || published.is_some_and(|candidate| self.matches_published(candidate)))
+    }
+
     pub fn matches_published(&self, candidate: &DirectScanoutSceneCandidate) -> bool {
         candidate.surface_id == self.surface_id
             && candidate.root_surface_id == self.surface_id

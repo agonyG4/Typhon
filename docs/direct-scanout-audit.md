@@ -2445,3 +2445,47 @@ budget check. Excludes scene inspection, actual import and KMS work.
 Six pre-existing compiler warnings. Physical A/B preparation hit rate,
 ioctl tail latency and end-to-end promotion latency remain unmeasured;
 no default activation, installation, restart or external DMA-BUF offload.
+
+## P1–P17 integrated software review
+
+Reviewed phase history, scene decision and coverage, direct import and
+validation policy, worker qualification and ownership, fallback and
+reservation gates, overlay assignment, RGB admission, and preparation
+prediction. Run unique relevant test names in each existing debug test
+binary, serially, without executing ignored hardware diagnostics:
+native 739 passed, 7 ignored (one additional pressure test explicitly
+skipped); library 556 passed, 2 ignored. No failures. These are separate
+binary counts, not a claim of 1295 distinct source-level behaviors.
+Logs: /tmp/typhon-p1-p17-review.h86ODB/{native,lib}.log.
+The baseline is the existing mixed worktree with 221 unrelated changes.
+
+Correct one prediction-liveness issue: a busy scheduler lane previously
+erased the root argument used for both import permission and reservation
+validity. Separate the candidate root from permission to initiate new
+speculative imports. Retain exact live metadata on contention, while
+continuing to invalidate expiry, replacement, and incompatible scenes.
+When new work is disallowed and no record exists, return before querying
+pending trees. The same original expiry applies; no timer, lease,
+publication, or real admission rule changes. The existing early
+pageflip-deferral guard already precedes consumption of the record.
+Extend the reservation test with original-deadline, missing observation,
+changed acquire ID and changed lifetime checks. Rebuild and rerun:
+library pending reservation 2 passed; native predictive preparation
+5 passed, one benchmark ignored; native direct_scanout 50 passed.
+
+Outstanding qualification: P11 unpublished acquire-ready semantics remain
+conservative; no unsignaled real KMS submission. P12 transformed primary
+and overlay geometry remains opt-in. P14 optimizes compatible overlays,
+not a global primary/cursor migration solver or measured bandwidth model.
+P15 external nonidentity RGB DMA-BUF remains unqualified after intermittent
+first-sample corruption; physical modern color TEST_ONLY is still pending
+under authorized master and public color-management remains gated.
+P16 bounded proof reuse does not cache eligibility itself; release and
+topology-churn benchmarks are missing. P17 retains synchronous DRM import
+as opt-in reactor work, estimates rather than bounds ioctl latency, and
+can suppress further predictions while a live cold entry occupies its
+one-entry budget. The positive direct validation key still fingerprints
+plane layout with a u64 hash rather than comparing every descriptor;
+the normal production import and real commit remain authoritative.
+Physical A/B and production deployment are separate P18 requirements.
+No activation, installation, restart or physical presentation changes.
