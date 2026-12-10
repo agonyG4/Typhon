@@ -2315,7 +2315,7 @@ pub(super) enum PendingBufferData {
 impl PendingBufferData {
     pub(super) fn supports_rgb_transfer(&self, transfer: crate::render_backend::buffer::SurfaceRgbTransfer) -> bool {
         transfer.is_identity() || match self {
-            Self::Shm(shm) => shm_drm_format(shm.format).is_opaque_rgb8888(),
+            Self::Shm(shm) => shm_drm_format(shm.format).supports_shm_rgb_transfer(),
             Self::Dmabuf(buffer) => buffer.handle.supports_opaque_rgb_transfer(),
         }
     }

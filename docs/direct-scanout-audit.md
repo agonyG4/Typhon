@@ -1549,3 +1549,40 @@ by this native test. No global modifier allowlist, independent
 producer-context proof, alpha admission, actual KMS offload or
 installation/restart. This is integration of the gated prepass, not
 public Wayland or hardware activation.
+
+### P15.6 — premultiplied SHM and independent producer qualification
+
+Extend the internal SHM transfer contract to premultiplied ARGB8888.
+The GLES prepass unpremultiplies encoded color, transforms straight
+RGB and premultiplies in the destination encoding. Zero-alpha pixels
+return transparent black; malformed out-of-range straight components
+are clamped. Preserve every 8-bit alpha code using RGBA8 storage rather
+than RGB10_A2 (only four alpha levels). Include alpha storage semantics
+in the conversion cache key and allocation-reuse predicate. Both
+storage formats cost four bytes per pixel. Ordinary sRGB skips the
+prepass; DMA-BUF remains restricted to qualified opaque sources.
+Composition remains in the existing destination-encoded blending
+space; this does not certify linear-light blending or HDR.
+
+The real GLES test on RTX 3060 Ti exercised all 256 alpha codes,
+Linear/Gamma22 transfers, transparent/opaque backgrounds and a
+malformed zero-alpha pixel. Alpha was exact, maximum RGB output
+code difference one, 1024 composed pixel comparisons. All three
+GLES color regressions passed.
+
+The native GBM diagnostic now uses an independent non-shared EGL
+producer context on the same display. Producer and consumer separately
+import the exact DMA-BUF; queue GPU reservation waits before writes
+and reads and export/import write/read fences. No explicit glFinish
+or CPU fence wait between each producer write and consumer read.
+The first diagnostic attempt incorrectly retained the consumer's
+64x64 viewport after switching contexts; explicitly set the consumer
+viewport and rerun. All 64 previously accepted layout/extent cases
+passed, with 16 pairs passing all three extents. Existing LINEAR
+import and small-extent 14/15 failures remain excluded. The actual
+resource prepass still passes readback and scoped admission checks.
+This is same-thread context switching with readback between iterations,
+not proof of a deliberately unsignaled concurrent producer or
+cross-device interop. No alpha DMA-BUF qualification, public protocol,
+KMS activation, installation or restart. Previous exact ownership
+unit regression also passed.

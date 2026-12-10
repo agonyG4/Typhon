@@ -1,5 +1,5 @@
 //! Explicit nonidentity surface conversion before ordinary sampling,
-//! effects and composition. Internal opaque SHM / linear DMA-BUF only.
+//! effects and composition. Internal packed SHM / qualified opaque DMA-BUF.
 //! Default sRGB never allocates a converter or intermediate texture.
 use crate::egl_renderer::{
     EglInstance,
@@ -18,7 +18,7 @@ use khronos_egl as egl;
 use oblivion_one::{
     compositor::RenderableSurface,
     native::kms::color_transform::{Gamut, RgbEncoding, RgbTransform, Transfer},
-    render_backend::buffer::{BufferId, DmabufBufferHandle, SurfaceRgbTransfer},
+    render_backend::buffer::{BufferId, DmabufBufferHandle, DrmFormat, SurfaceRgbTransfer},
 };
 use std::{
     collections::HashMap,
@@ -46,6 +46,7 @@ struct Key {
     transfer: SurfaceRgbTransfer,
     source: glow::Texture,
     size: (u32, u32),
+    preserve_alpha: bool,
 }
 impl Key {
     fn new(surface: &RenderableSurface, source: glow::Texture) -> Self {
@@ -57,6 +58,7 @@ impl Key {
             transfer: surface.buffer.rgb_transfer(),
             source,
             size: (size.width, size.height),
+            preserve_alpha: surface.buffer.shm_format() == Some(DrmFormat::Argb8888),
         }
     }
 }
@@ -145,7 +147,7 @@ impl RgbColorStore {
     pub(super) fn new(gl: &glow::Context) -> RendererResult<Self> {
         let vertex = "#version 300 es\nvoid main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
         let fragment = format!(
-            "#version 300 es\nprecision highp float;precision highp int;uniform highp sampler2D u_source;out vec4 result;\n{OPAQUE_RGB_GLSL}\nvoid main(){{vec3 src=texelFetch(u_source,ivec2(gl_FragCoord.xy),0).rgb;result=vec4(typhon_opaque_rgb_transform(src),1.0);}}"
+            "#version 300 es\nprecision highp float;precision highp int;uniform highp sampler2D u_source;uniform highp int u_preserve_alpha;out vec4 result;\n{OPAQUE_RGB_GLSL}\nvoid main(){{vec4 src=texelFetch(u_source,ivec2(gl_FragCoord.xy),0);result=u_preserve_alpha!=0?typhon_premultiplied_rgb_transform(src):vec4(typhon_opaque_rgb_transform(src.rgb),1.0);}}"
         );
         let program =
             crate::egl_renderer::program::create_program_from_sources(gl, vertex, &fragment)?;
@@ -367,7 +369,7 @@ impl RgbColorStore {
         let reusable = self
             .entries
             .get(&surface.surface_id)
-            .filter(|e| e.key.size == key.size)
+            .filter(|e| e.key.size == key.size && e.key.preserve_alpha == key.preserve_alpha)
             .map(|e| e.texture);
         if reusable.is_none() {
             self.remove(gl, surface.surface_id);
@@ -417,7 +419,15 @@ impl RgbColorStore {
             let result = (|| -> RendererResult<()> {
                 if reusable.is_none() {
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                    gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGB10_A2, width, height);
+                    // RGB10_A2 would reduce 256 alpha codes to four.
+                    // RGBA8 preserves the source alpha exactly, without
+                    // increasing backing bytes or requiring float FBOs.
+                    let format = if key.preserve_alpha {
+                        glow::RGBA8
+                    } else {
+                        glow::RGB10_A2
+                    };
+                    gl.tex_storage_2d(glow::TEXTURE_2D, 1, format, width, height);
                     for (p, v) in [
                         (glow::TEXTURE_MIN_FILTER, glow::NEAREST),
                         (glow::TEXTURE_MAG_FILTER, glow::NEAREST),
@@ -449,6 +459,10 @@ impl RgbColorStore {
                 gl.bind_texture(glow::TEXTURE_2D, Some(source));
                 let loc = |n: &str| gl.get_uniform_location(self.program, n);
                 gl.uniform_1_i32(loc("u_source").as_ref(), 0);
+                gl.uniform_1_i32(
+                    loc("u_preserve_alpha").as_ref(),
+                    i32::from(key.preserve_alpha),
+                );
                 gl.uniform_1_i32(loc("u_decode").as_ref(), state.decode);
                 gl.uniform_1_i32(loc("u_encode").as_ref(), state.encode);
                 gl.uniform_1_i32(loc("u_identity").as_ref(), i32::from(state.identity));

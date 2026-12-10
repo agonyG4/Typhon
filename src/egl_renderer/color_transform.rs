@@ -1,5 +1,5 @@
-//! Opaque normalized SDR RGB transform for the internal surface prepass.
-//! No implicit alpha, gamut clipping or PQ support. Client color protocol
+//! Normalized SDR RGB transform for the internal surface prepass.
+//! Explicit premultiplied alpha, no implicit gamut mapping or PQ. Client color protocol
 //! admission is deliberately not enabled.
 use oblivion_one::native::kms::color_transform::{RgbTransform, Transfer};
 
@@ -59,4 +59,13 @@ highp vec3 typhon_opaque_rgb_transform(highp vec3 rgb) {
     highp vec3 dst = clamp(vec3(dot(u_row0,linear), dot(u_row1,linear), dot(u_row2,linear)),0.0,1.0);
     return clamp(vec3(color_encode(dst.r),color_encode(dst.g),color_encode(dst.b)),0.0,1.0);
 }
+// Wayland ARGB stores premultiplied encoded color. Transform straight
+// components, then restore premultiplication in the destination encoding.
+highp vec4 typhon_premultiplied_rgb_transform(highp vec4 rgba) {
+    if (rgba.a <= 0.0) return vec4(0.0);
+    if (u_identity != 0) return rgba;
+    highp vec3 straight_rgb = clamp(rgba.rgb / rgba.a, 0.0, 1.0);
+    return vec4(typhon_opaque_rgb_transform(straight_rgb) * rgba.a, rgba.a);
+}
+
 "#;

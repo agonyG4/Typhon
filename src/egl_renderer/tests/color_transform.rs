@@ -385,7 +385,7 @@ fn gles_surface_rgb_metadata_realizes_and_draws_normal_composition() {
     };
     let mut h = GlesEffectTestHarness::new(2, 2);
     let mut surface = test_shm_surface(RenderableSurfaceDamage::Full);
-    assert!(!surface.buffer.set_rgb_transfer(SurfaceRgbTransfer::Linear)); // ARGB rejected
+    assert!(surface.buffer.set_rgb_transfer(SurfaceRgbTransfer::Linear)); // premultiplied SHM
     surface.buffer = CommittedSurfaceBuffer::shm_snapshot_with_format(
         surface.buffer_identity().clone(),
         surface.buffer_size(),
@@ -486,6 +486,138 @@ fn gles_surface_rgb_metadata_realizes_and_draws_normal_composition() {
     assert_eq!(original, realize(&mut h, &surface, &mut stats));
 }
 
+#[test]
+fn gles_premultiplied_shm_preserves_all_alpha_codes_and_composites() {
+    use super::*;
+    use crate::egl_renderer::{
+        geometry::SurfaceConsumerPlan,
+        resources::{ResourceTelemetry, surface::SurfaceResourceInputs},
+    };
+    use oblivion_one::render_backend::buffer::{
+        BufferSize, CommittedSurfaceBuffer, DrmFormat, SurfaceRgbTransfer,
+    };
+    let mut h = GlesEffectTestHarness::new(256, 1);
+    let mut surface = test_shm_surface(RenderableSurfaceDamage::Full);
+    surface.width = 256;
+    surface.height = 1;
+    let pixels: Vec<u32> = (0..=255u32)
+        .map(|a| {
+            if a == 0 {
+                return 0x00ffffff;
+            } // malformed hidden RGB must not leak.
+            (a << 24) | (a << 16) | ((a / 2) << 8) | (a / 4)
+        })
+        .collect();
+    surface.buffer = CommittedSurfaceBuffer::shm_snapshot_with_format(
+        surface.buffer_identity().clone(),
+        BufferSize::new(256, 1).unwrap(),
+        pixels,
+        DrmFormat::Argb8888,
+    );
+    let mut plan = SurfaceConsumerPlan::default();
+    plan.add_surface(surface.surface_id);
+    plan.finish();
+    let mut stats = Default::default();
+    for (transfer, tf) in [
+        (SurfaceRgbTransfer::Linear, Transfer::Linear),
+        (SurfaceRgbTransfer::Gamma22, Transfer::Gamma22),
+    ] {
+        assert!(surface.buffer.set_rgb_transfer(transfer));
+        h.renderer
+            .resources
+            .reconcile_surface_resource_lifetimes(
+                &h.gl,
+                &h.egl,
+                h.display,
+                std::slice::from_ref(&surface),
+                &[],
+                None,
+                &mut ResourceTelemetry::new(&mut stats),
+            )
+            .unwrap();
+        h.renderer
+            .resources
+            .realize_surface_resources_for_consumers(
+                &h.gl,
+                &h.egl,
+                h.display,
+                SurfaceResourceInputs {
+                    canonical: std::slice::from_ref(&surface),
+                    lifecycle: &[],
+                    client_cursor: None,
+                },
+                &plan,
+                || false,
+                &[],
+                &mut ResourceTelemetry::new(&mut stats),
+            )
+            .unwrap();
+        let scene = &mut h.renderer.scene_state;
+        scene.vertices.clear();
+        scene.commands.clear();
+        push_draw_command(
+            &mut scene.vertices,
+            &mut scene.commands,
+            EglDrawLayer::Surface(surface.surface_id),
+            EglRect::new(0., 0., 256., 1.),
+            256,
+            1,
+            OutputFramebufferOrigin::BottomLeft,
+        );
+        scene.presentation_opacities = vec![1.];
+        scene
+            .scene_region_plan
+            .build(&scene.commands, &[OutputRect::new(0, 0, 256, 1)]);
+        let reference =
+            RgbTransform::new(enc(Gamut::Srgb, tf), enc(Gamut::Srgb, Transfer::Srgb)).unwrap();
+        for background in [[0u8, 0, 0, 0], [17, 83, 197, 255]] {
+            unsafe {
+                h.gl.disable(glow::SCISSOR_TEST);
+                h.gl.disable(glow::DITHER);
+                h.gl.clear_color(
+                    background[0] as f32 / 255.,
+                    background[1] as f32 / 255.,
+                    background[2] as f32 / 255.,
+                    background[3] as f32 / 255.,
+                );
+                h.gl.clear(glow::COLOR_BUFFER_BIT);
+            }
+            h.renderer
+                .effect_execution_context()
+                .draw_scene_region_plan()
+                .unwrap();
+            let actual = read_effect_test_pixels(&h.gl, 256, 1);
+            let mut max_error = 0u8;
+            for (a, p) in actual.chunks_exact(4).enumerate() {
+                let alpha = a as f64 / 255.;
+                let straight = if a == 0 {
+                    [0.; 3]
+                } else {
+                    [1., (a / 2) as f64 / a as f64, (a / 4) as f64 / a as f64]
+                };
+                let converted = reference.evaluate(straight).unwrap();
+                for c in 0..3 {
+                    let stored = (converted[c] * a as f64).round();
+                    let expected = (stored + f64::from(background[c]) * (1. - alpha)).round() as u8;
+                    max_error = max_error.max(p[c].abs_diff(expected));
+                    assert!(
+                        p[c].abs_diff(expected) <= 1,
+                        "{transfer:?} alpha {a}, channel {c}, got {p:?}, expected {expected}"
+                    );
+                }
+                assert_eq!(
+                    p[3],
+                    if background[3] == 0 { a as u8 } else { 255 },
+                    "alpha code {a}"
+                );
+            }
+            eprintln!(
+                "{transfer:?}: 256 alpha codes, background {background:?}, max RGB code error {max_error}"
+            );
+        }
+    }
+}
+
 /// Exercise the production conversion shader with a real imported texture.
 /// For layouts not yet admitted by the internal surface contract, this
 /// remains a diagnostic and does not publish a converted surface.
@@ -529,8 +661,8 @@ pub(crate) fn qualify_native_rgb_source(
         }
         Ok(())
     };
-    let export = || -> std::io::Result<OwnedFd> {
-        let mut data = SyncFile { flags: 1, fd: -1 };
+    let export = |flags: u32| -> std::io::Result<OwnedFd> {
+        let mut data = SyncFile { flags, fd: -1 };
         if unsafe {
             libc::ioctl(
                 source_fd.as_raw_fd(),
@@ -546,6 +678,69 @@ pub(crate) fn qualify_native_rgb_source(
         }
         Ok(unsafe { OwnedFd::from_raw_fd(data.fd) })
     };
+    // Non-shared producer on the same EGLDisplay. Keep it alive until
+    // the consumer has completed the readback. Context switching is
+    // explicit; no glFinish or CPU fence wait between write and read.
+    let consumer_context = egl
+        .get_current_context()
+        .ok_or_else(|| std::io::Error::other("missing consumer context"))?;
+    let config_id = egl.query_context(display, consumer_context, khronos_egl::CONFIG_ID)?;
+    let mut configs = Vec::with_capacity(1);
+    egl.choose_config(
+        display,
+        &[khronos_egl::CONFIG_ID, config_id, khronos_egl::NONE],
+        &mut configs,
+    )?;
+    let producer_context = egl.create_context(
+        display,
+        *configs
+            .first()
+            .ok_or_else(|| std::io::Error::other("missing producer config"))?,
+        None,
+        &[khronos_egl::CONTEXT_CLIENT_VERSION, 3, khronos_egl::NONE],
+    )?;
+    struct ProducerContext<'a> {
+        egl: &'a crate::egl_renderer::EglInstance,
+        display: khronos_egl::Display,
+        producer: khronos_egl::Context,
+        consumer: khronos_egl::Context,
+    }
+    impl Drop for ProducerContext<'_> {
+        fn drop(&mut self) {
+            self.egl
+                .make_current(self.display, None, None, Some(self.consumer))
+                .expect("restore consumer context");
+            self.egl
+                .destroy_context(self.display, self.producer)
+                .expect("destroy independent producer");
+        }
+    }
+    let _producer_owner = ProducerContext {
+        egl,
+        display,
+        producer: producer_context,
+        consumer: consumer_context,
+    };
+    assert_ne!(producer_context, consumer_context);
+    egl.make_current(display, None, None, Some(producer_context))?;
+    let producer_gl = unsafe {
+        glow::Context::from_loader_function(|name| {
+            egl.get_proc_address(name)
+                .map(|p| p as *const std::ffi::c_void)
+                .unwrap_or(std::ptr::null())
+        })
+    };
+    let producer_target = crate::egl_renderer::screencopy_blit::DmabufRenderTarget::import(
+        egl,
+        display,
+        &producer_gl,
+        crate::egl_renderer::load_egl_image_target_texture_2d(egl)
+            .ok_or_else(|| std::io::Error::other("producer image import unavailable"))?,
+        handle,
+    )?;
+    // A separate GL object namespace imports the same DMA-BUF; the
+    // contexts do not share textures, programs or framebuffer objects.
+    egl.make_current(display, None, None, Some(consumer_context))?;
     let reference = RgbTransform::new(
         enc(Gamut::Srgb, Transfer::Linear),
         enc(Gamut::Srgb, Transfer::Srgb),
@@ -580,8 +775,15 @@ pub(crate) fn qualify_native_rgb_source(
             gl.disable(glow::DITHER);
             gl.color_mask(true, true, true, true);
             for iteration in 0..2 {
-                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.framebuffer()));
-                gl.viewport(0, 0, wi, hi);
+                egl.make_current(display, None, None, Some(producer_context))?;
+                // A new write must also wait for any previous readers.
+                wait_native_acquire(egl, display, export(3)?)?;
+                producer_gl
+                    .bind_framebuffer(glow::FRAMEBUFFER, Some(producer_target.framebuffer()));
+                producer_gl.viewport(0, 0, wi, hi);
+                producer_gl.disable(glow::DITHER);
+                producer_gl.disable(glow::BLEND);
+                producer_gl.color_mask(true, true, true, true);
                 let colors = [[64u8, 128, 192], [192, 32, 96], [17, 231, 53], [251, 89, 7]];
                 let regions = [
                     (0, 0, wi / 2, hi / 2),
@@ -589,24 +791,27 @@ pub(crate) fn qualify_native_rgb_source(
                     (0, hi / 2, wi / 2, hi - hi / 2),
                     (wi / 2, hi / 2, wi - wi / 2, hi - hi / 2),
                 ];
-                gl.enable(glow::SCISSOR_TEST);
+                producer_gl.enable(glow::SCISSOR_TEST);
                 for (index, (x, y, width, height)) in regions.into_iter().enumerate() {
                     let rgb = colors[(index + iteration) % 4];
-                    gl.scissor(x, y, width, height);
-                    gl.clear_color(
+                    producer_gl.scissor(x, y, width, height);
+                    producer_gl.clear_color(
                         rgb[0] as f32 / 255.,
                         rgb[1] as f32 / 255.,
                         rgb[2] as f32 / 255.,
                         1.,
                     );
-                    gl.clear(glow::COLOR_BUFFER_BIT);
+                    producer_gl.clear(glow::COLOR_BUFFER_BIT);
                 }
-                gl.disable(glow::SCISSOR_TEST);
+                producer_gl.disable(glow::SCISSOR_TEST);
                 let producer =
-                    NativeRenderFence::export_submission_fd(egl, display, gl, functions)?;
+                    NativeRenderFence::export_submission_fd(egl, display, &producer_gl, functions)?;
                 import(&producer, 2)?; // DMA_BUF_SYNC_WRITE
-                wait_native_acquire(egl, display, export()?)?;
+                egl.make_current(display, None, None, Some(consumer_context))?;
+                wait_native_acquire(egl, display, export(1)?)?;
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                // Viewport is per-context, not shared with the producer.
+                gl.viewport(0, 0, wi, hi);
                 gl.use_program(Some(program));
                 gl.bind_vertex_array(Some(vao));
                 gl.active_texture(glow::TEXTURE0);
@@ -805,6 +1010,7 @@ pub(crate) fn qualify_native_rgb_source(
         }
         Ok(())
     })();
+    egl.make_current(display, None, None, Some(consumer_context))?;
     unsafe {
         gl.finish();
         gl.use_program(None);
@@ -814,6 +1020,12 @@ pub(crate) fn qualify_native_rgb_source(
         gl.delete_texture(output);
         gl.delete_vertex_array(vao);
         gl.delete_program(program);
+    }
+    egl.make_current(display, None, None, Some(producer_context))?;
+    producer_target.destroy(&producer_gl, egl, display);
+    egl.make_current(display, None, None, Some(consumer_context))?;
+    if result.is_ok() {
+        eprintln!("independent non-shared EGL producer/consumer reservation roundtrip passed");
     }
     result
 }

@@ -136,6 +136,12 @@ impl DrmFormat {
         }
     }
 
+    /// The internal SHM prepass supports the Wayland premultiplied
+    /// ARGB representation in addition to opaque packed RGB.
+    pub const fn supports_shm_rgb_transfer(self) -> bool {
+        matches!(self, Self::Argb8888 | Self::Xrgb8888 | Self::Xbgr8888)
+    }
+
     pub const fn is_opaque_rgb8888(self) -> bool {
         matches!(self, Self::Xrgb8888 | Self::Xbgr8888)
     }
@@ -620,7 +626,7 @@ impl CommittedSurfaceBuffer {
     pub fn supports_rgb_transfer(&self, transfer: SurfaceRgbTransfer) -> bool {
         transfer.is_identity()
             || match self {
-                Self::ShmSnapshot { format, .. } => format.is_opaque_rgb8888(),
+                Self::ShmSnapshot { format, .. } => format.supports_shm_rgb_transfer(),
                 Self::DmabufHandle { handle, .. } => handle.supports_opaque_rgb_transfer(),
             }
     }
