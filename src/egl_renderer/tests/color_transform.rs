@@ -883,7 +883,24 @@ pub(crate) fn qualify_native_rgb_source(
                     NativeRenderFence::export_submission_fd(egl, display, &producer_gl, functions)?;
                 import(&producer, 2)?; // DMA_BUF_SYNC_WRITE
                 egl.make_current(display, None, None, Some(consumer_context))?;
-                wait_native_acquire(egl, display, export(1)?)?;
+                let acquire = export(1)?;
+                let mut poll = libc::pollfd {
+                    fd: acquire.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let status = libc::poll(&mut poll, 1, 0);
+                if status < 0
+                    || poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                {
+                    return Err(std::io::Error::other("producer fence poll failed").into());
+                }
+                if status == 0 {
+                    eprintln!(
+                        "RGB producer reservation fence observed pending before EGL GPU wait"
+                    );
+                }
+                wait_native_acquire(egl, display, acquire)?;
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
                 // Viewport is per-context, not shared with the producer.
                 gl.viewport(0, 0, wi, hi);

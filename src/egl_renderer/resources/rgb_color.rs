@@ -132,6 +132,45 @@ impl QualifiedRgbSource {
     }
 }
 
+/// Locations and the two supported transforms are immutable for the
+/// lifetime of this private GL program. Never query uniform names on
+/// the conversion path or reconstruct a gamut matrix per frame.
+struct RgbUniforms {
+    source: glow::UniformLocation,
+    preserve_alpha: glow::UniformLocation,
+    decode: glow::UniformLocation,
+    encode: glow::UniformLocation,
+    identity: glow::UniformLocation,
+    rows: [glow::UniformLocation; 3],
+}
+impl RgbUniforms {
+    fn discover(gl: &glow::Context, program: glow::Program) -> RendererResult<Self> {
+        let loc = |name| {
+            unsafe { gl.get_uniform_location(program, name) }
+                .ok_or_else(|| io::Error::other(format!("missing RGB uniform {name}")))
+        };
+        Ok(Self {
+            source: loc("u_source")?,
+            preserve_alpha: loc("u_preserve_alpha")?,
+            decode: loc("u_decode")?,
+            encode: loc("u_encode")?,
+            identity: loc("u_identity")?,
+            rows: [loc("u_row0")?, loc("u_row1")?, loc("u_row2")?],
+        })
+    }
+}
+fn precomputed_transform(transfer: Transfer) -> RendererResult<GlesRgbTransform> {
+    let encode = |transfer| RgbEncoding {
+        gamut: Gamut::Srgb,
+        transfer,
+        peak_nits: 100.,
+    };
+    let reference = RgbTransform::new(encode(transfer), encode(Transfer::Srgb))
+        .map_err(|_| io::Error::other("RGB transform unavailable"))?;
+    GlesRgbTransform::new(&reference)
+        .ok_or_else(|| io::Error::other("RGB shader transform unavailable").into())
+}
+
 struct Entry {
     key: Key,
     texture: glow::Texture,
@@ -139,6 +178,9 @@ struct Entry {
 }
 pub(super) struct RgbColorStore {
     program: glow::Program,
+    uniforms: RgbUniforms,
+    transforms: [GlesRgbTransform; 2],
+    applied: Option<(SurfaceRgbTransfer, bool)>,
     vao: glow::VertexArray,
     fbo: glow::Framebuffer,
     entries: HashMap<u32, Entry>,
@@ -152,8 +194,22 @@ impl RgbColorStore {
         let fragment = format!(
             "#version 300 es\nprecision highp float;precision highp int;uniform highp sampler2D u_source;uniform highp int u_preserve_alpha;out vec4 result;\n{OPAQUE_RGB_GLSL}\nvoid main(){{vec4 src=texelFetch(u_source,ivec2(gl_FragCoord.xy),0);result=u_preserve_alpha!=0?typhon_premultiplied_rgb_transform(src):vec4(typhon_opaque_rgb_transform(src.rgb),1.0);}}"
         );
+        let transforms = [
+            precomputed_transform(Transfer::Linear)?,
+            precomputed_transform(Transfer::Gamma22)?,
+        ];
         let program =
             crate::egl_renderer::program::create_program_from_sources(gl, vertex, &fragment)?;
+        let uniforms = match RgbUniforms::discover(gl, program) {
+            Ok(uniforms) => uniforms,
+            Err(error) => {
+                unsafe {
+                    gl.delete_program(program);
+                }
+                retire(Class::ShaderProgram, None);
+                return Err(error);
+            }
+        };
         unsafe {
             let vao = match gl.create_vertex_array() {
                 Ok(v) => v,
@@ -176,6 +232,9 @@ impl RgbColorStore {
             alloc(Class::FramebufferObject, None);
             Ok(Self {
                 program,
+                uniforms,
+                transforms,
+                applied: None,
                 vao,
                 fbo,
                 entries: HashMap::new(),
@@ -380,22 +439,13 @@ impl RgbColorStore {
                 return Err(io::Error::other("RGB conversion cache capacity exceeded").into());
             }
         }
-        let encode = |transfer| RgbEncoding {
-            gamut: Gamut::Srgb,
-            transfer,
-            peak_nits: 100.,
-        };
-        let reference = RgbTransform::new(
-            encode(match transfer {
-                SurfaceRgbTransfer::Linear => Transfer::Linear,
-                SurfaceRgbTransfer::Gamma22 => Transfer::Gamma22,
-                SurfaceRgbTransfer::Srgb => Transfer::Srgb,
-            }),
-            encode(Transfer::Srgb),
-        )
-        .map_err(|_| io::Error::other("RGB transform unavailable"))?;
-        let state = GlesRgbTransform::new(&reference)
-            .ok_or_else(|| io::Error::other("RGB shader transform unavailable"))?;
+        let state = self.transforms[match transfer {
+            SurfaceRgbTransfer::Linear => 0,
+            SurfaceRgbTransfer::Gamma22 => 1,
+            SurfaceRgbTransfer::Srgb => unreachable!("identity handled before conversion"),
+        }];
+        let uniform_key = (transfer, key.preserve_alpha);
+        let update_uniforms = self.applied != Some(uniform_key);
         let width = i32::try_from(size.width)?;
         let height = i32::try_from(size.height)?;
         unsafe {
@@ -460,17 +510,16 @@ impl RgbColorStore {
                 gl.use_program(Some(self.program));
                 gl.bind_vertex_array(Some(self.vao));
                 gl.bind_texture(glow::TEXTURE_2D, Some(source));
-                let loc = |n: &str| gl.get_uniform_location(self.program, n);
-                gl.uniform_1_i32(loc("u_source").as_ref(), 0);
-                gl.uniform_1_i32(
-                    loc("u_preserve_alpha").as_ref(),
-                    i32::from(key.preserve_alpha),
-                );
-                gl.uniform_1_i32(loc("u_decode").as_ref(), state.decode);
-                gl.uniform_1_i32(loc("u_encode").as_ref(), state.encode);
-                gl.uniform_1_i32(loc("u_identity").as_ref(), i32::from(state.identity));
-                for (i, row) in state.rows.iter().enumerate() {
-                    gl.uniform_3_f32_slice(loc(["u_row0", "u_row1", "u_row2"][i]).as_ref(), row);
+                if update_uniforms {
+                    let u = &self.uniforms;
+                    gl.uniform_1_i32(Some(&u.source), 0);
+                    gl.uniform_1_i32(Some(&u.preserve_alpha), i32::from(key.preserve_alpha));
+                    gl.uniform_1_i32(Some(&u.decode), state.decode);
+                    gl.uniform_1_i32(Some(&u.encode), state.encode);
+                    gl.uniform_1_i32(Some(&u.identity), i32::from(state.identity));
+                    for (loc, row) in u.rows.iter().zip(&state.rows) {
+                        gl.uniform_3_f32_slice(Some(loc), row);
+                    }
                 }
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 let error = gl.get_error();
@@ -504,6 +553,8 @@ impl RgbColorStore {
                 }
             }
             if let Err(error) = result {
+                // A partially applied uniform update is not reusable.
+                self.applied = None;
                 if reusable.is_none() {
                     gl.delete_texture(texture);
                 } else {
@@ -511,6 +562,7 @@ impl RgbColorStore {
                 }
                 return Err(error);
             }
+            self.applied = Some(uniform_key);
             if reusable.is_none() {
                 self.bytes += bytes;
                 alloc(Class::EffectTextureBacking, Some(bytes));
@@ -532,6 +584,134 @@ impl RgbColorStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "GPU timing diagnostic, not a CI performance assertion"]
+    fn rgb_prepass_cost_benchmark() {
+        use crate::egl_renderer::tests::GlesEffectTestHarness;
+        use oblivion_one::{
+            compositor::RenderableSurfaceDamage,
+            render_backend::buffer::{BufferSize, CommittedSurfaceBuffer},
+        };
+        use std::time::Instant;
+        let h = GlesEffectTestHarness::new(2, 2);
+        let gl = &h.gl;
+        let mut store = RgbColorStore::new(gl).unwrap();
+        let mut surface = RenderableSurface {
+            alpha_multiplier: u32::MAX,
+            surface_id: 7,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            placement: oblivion_one::compositor::SurfacePlacement::root(),
+            render_backend: oblivion_one::compositor::SurfaceRenderBackend::NativeWayland,
+            render_placement: None,
+            visual_clip: None,
+            render_target_size: None,
+            content_uv_extent: None,
+            generation: 2,
+            commit_sequence: oblivion_one::compositor::SurfaceCommitSequence::initial(),
+            buffer: CommittedSurfaceBuffer::shm_snapshot(
+                oblivion_one::render_backend::buffer::BufferIdAllocator::default()
+                    .allocate()
+                    .unwrap(),
+                BufferSize::new(2, 2).unwrap(),
+                vec![0xff000000; 4],
+            ),
+            viewport_source: None,
+            viewport_destination: None,
+            buffer_scale: 1,
+            buffer_transform: wayland_server::protocol::wl_output::Transform::Normal,
+            opaque_region: oblivion_one::compositor::SurfaceOpaqueRegion::None,
+            damage: RenderableSurfaceDamage::Full,
+        };
+        eprintln!("RGB prepass GPU: {}", unsafe {
+            gl.get_parameter_string(glow::RENDERER)
+        });
+        for (w, height) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+            let size = BufferSize::new(w, height).unwrap();
+            surface.width = w;
+            surface.height = height;
+            surface.buffer = CommittedSurfaceBuffer::shm_snapshot_with_format(
+                surface.buffer_identity().clone(),
+                size,
+                vec![0xff4080c0; (w * height) as usize],
+                DrmFormat::Xrgb8888,
+            );
+            assert!(surface.buffer.set_rgb_transfer(SurfaceRgbTransfer::Linear));
+            let source = unsafe {
+                let t = gl.create_texture().unwrap();
+                gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, w as i32, height as i32);
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MIN_FILTER,
+                    glow::NEAREST as i32,
+                );
+                gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_MAG_FILTER,
+                    glow::NEAREST as i32,
+                );
+                let bytes = vec![128u8; (w * height * 4) as usize];
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    w as i32,
+                    height as i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&bytes)),
+                );
+                t
+            };
+            store.prepare(gl, &surface, source, true).unwrap();
+            for _ in 0..8 {
+                store.prepare(gl, &surface, source, false).unwrap();
+            }
+            unsafe {
+                gl.finish();
+            }
+            let mut hit = Vec::new();
+            for _ in 0..12 {
+                let start = Instant::now();
+                for _ in 0..10000 {
+                    store.prepare(gl, &surface, source, true).unwrap();
+                }
+                hit.push(start.elapsed().as_nanos() as f64 / 10000.);
+            }
+            let mut miss = Vec::new();
+            let mut submit = Vec::new();
+            for _ in 0..20 {
+                let start = Instant::now();
+                store.prepare(gl, &surface, source, false).unwrap();
+                submit.push(start.elapsed().as_secs_f64() * 1000.);
+                unsafe {
+                    gl.finish();
+                }
+                miss.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+            let median = |v: &mut Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            eprintln!(
+                "RGB prepass {w}x{height}: cache median {:.1} ns; full CPU submit median {:.4} ms; full submit+finish median {:.4} ms; backing {} bytes",
+                median(&mut hit),
+                median(&mut submit),
+                median(&mut miss),
+                store.bytes
+            );
+            store.remove(gl, surface.surface_id);
+            unsafe {
+                gl.delete_texture(source);
+            }
+        }
+        store.destroy(gl);
+    }
+
     #[test]
     fn rgb_dmabuf_sync_rejects_non_dmabuf_descriptor() {
         let f = std::fs::File::open("/dev/null").unwrap();

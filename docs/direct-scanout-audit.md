@@ -1609,3 +1609,34 @@ tests and one invalid fence test passed. Same-thread independent context
 switching is not concurrent deliberately unsignaled producer proof.
 Evidence creation remains test-only. No installation, restart or
 physical display changes.
+
+### P15.7 — cached RGB program state and initial cost benchmark
+
+Precompute the two admitted SDR transforms and cache eight uniform
+locations at private program creation. Skip uniform uploads on
+unchanged transfer/alpha state, invalidate cached state on GL error.
+No new allocations or work on the normal sRGB path. No change to
+source admission, lifetime, synchronization or KMS ownership.
+
+Opt-in prepass microbenchmark on RTX 3060 Ti, debug test binary,
+preuploaded opaque source, reused target, 20 forced conversions
+after warmup; median CPU submit and submit+glFinish wall time.
+Cache hits measured in 12 batches of 10,000 calls. This is not a
+GPU-only timer or a before/after or compositor-wide benchmark.
+
+| Extent | Cache hit ns | CPU submit ms | Submit+finish ms | Backing bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 1920x1080 | 275.3 | 0.0246 | 0.0726 | 8294400 |
+| 2560x1440 | 274.3 | 0.0240 | 0.0953 | 14745600 |
+| 3840x2160 | 281.9 | 0.0242 | 0.1644 | 33177600 |
+
+Native GBM regression passed 96 approved layout/extent cases;
+three GLES regression tests passed. Record nonblocking producer
+reservation-fence poll immediately before EGL wait: 172
+observations of an actually pending fence. This is an observation,
+not controlled deliberately unsignaled cross-thread qualification.
+Independent producer contexts still use same-thread switching.
+Production evidence creation, public protocol, and physical
+master-authorized offload remain gated. No installation or restart.
+No KDE/Gamescope comparative performance claim without equivalent
+workloads and actual measurements.
