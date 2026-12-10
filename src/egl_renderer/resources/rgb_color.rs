@@ -1,6 +1,10 @@
 //! Explicit nonidentity surface conversion before ordinary sampling,
-//! effects and composition. Internal opaque SHM experiment only.
+//! effects and composition. Internal opaque SHM / linear DMA-BUF only.
 //! Default sRGB never allocates a converter or intermediate texture.
+use crate::egl_renderer::{
+    EglInstance,
+    native_fence::{NativeFenceFunctions, NativeRenderFence, wait_native_acquire},
+};
 use crate::egl_renderer::{
     RendererResult,
     color_transform::{GlesRgbTransform, OPAQUE_RGB_GLSL},
@@ -10,12 +14,17 @@ use crate::gpu_residency::{
     record_gpu_resource_retirement as retire,
 };
 use glow::HasContext;
+use khronos_egl as egl;
 use oblivion_one::{
     compositor::RenderableSurface,
     native::kms::color_transform::{Gamut, RgbEncoding, RgbTransform, Transfer},
-    render_backend::buffer::{BufferId, SurfaceRgbTransfer},
+    render_backend::buffer::{BufferId, DmabufBufferHandle, SurfaceRgbTransfer},
 };
-use std::{collections::HashMap, io};
+use std::{
+    collections::HashMap,
+    io,
+    os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+};
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SURFACES: usize = 8;
@@ -38,6 +47,65 @@ struct Key {
     source: glow::Texture,
     size: (u32, u32),
 }
+impl Key {
+    fn new(surface: &RenderableSurface, source: glow::Texture) -> Self {
+        let size = surface.buffer_size();
+        Self {
+            id: surface.buffer_id(),
+            generation: surface.generation,
+            commit: surface.commit_sequence.0,
+            transfer: surface.buffer.rgb_transfer(),
+            source,
+            size: (size.width, size.height),
+        }
+    }
+}
+
+// Linux DMA_BUF_IOCTL_{EXPORT,IMPORT}_SYNC_FILE; only a single
+// validated plane is admitted here. Do not assume a descriptor is a
+// DMA-BUF just because the layout passes structural validation.
+#[repr(C)]
+struct DmabufSyncFile {
+    flags: u32,
+    fd: i32,
+}
+const EXPORT_READ: libc::c_ulong = (3 << 30) | (8 << 16) | (98 << 8) | 2;
+const IMPORT_READ: libc::c_ulong = (1 << 30) | (8 << 16) | (98 << 8) | 3;
+
+fn export_reader_acquire(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    let mut arg = DmabufSyncFile { flags: 1, fd: -1 };
+    if unsafe { libc::ioctl(fd.as_raw_fd(), EXPORT_READ, &mut arg) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if arg.fd < 0 {
+        return Err(io::Error::other("invalid RGB acquire fence"));
+    }
+    let fence = unsafe { OwnedFd::from_raw_fd(arg.fd) };
+    let mut poll = libc::pollfd {
+        fd: fence.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let status = unsafe { libc::poll(&mut poll, 1, 0) };
+    if status < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        return Err(io::Error::other("RGB producer acquire fence failed"));
+    }
+    Ok(fence)
+}
+fn import_reader_completion(fd: BorrowedFd<'_>, fence: BorrowedFd<'_>) -> io::Result<()> {
+    let mut arg = DmabufSyncFile {
+        flags: 1,
+        fd: fence.as_raw_fd(),
+    };
+    if unsafe { libc::ioctl(fd.as_raw_fd(), IMPORT_READ, &mut arg) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 struct Entry {
     key: Key,
     texture: glow::Texture,
@@ -49,6 +117,7 @@ pub(super) struct RgbColorStore {
     fbo: glow::Framebuffer,
     entries: HashMap<u32, Entry>,
     bytes: u64,
+    fences: Option<NativeFenceFunctions>,
 }
 impl RgbColorStore {
     pub(super) fn new(gl: &glow::Context) -> RendererResult<Self> {
@@ -84,6 +153,7 @@ impl RgbColorStore {
                 fbo,
                 entries: HashMap::new(),
                 bytes: 0,
+                fences: None,
             })
         }
     }
@@ -133,6 +203,61 @@ impl RgbColorStore {
         retire(Class::VertexArrayObject, None);
     }
 
+    /// The transaction scheduler has already admitted explicit Wayland
+    /// acquire points. Bridge implicit reservation fences on every actual
+    /// new read, and publish completion before returning the converted
+    /// texture. Cache hits perform neither synchronization ioctl.
+    pub(super) fn prepare_dmabuf(
+        &mut self,
+        gl: &glow::Context,
+        egl: &EglInstance,
+        display: egl::Display,
+        surface: &RenderableSurface,
+        source: glow::Texture,
+        handle: &DmabufBufferHandle,
+        authoritative: bool,
+    ) -> RendererResult<()> {
+        if !handle.supports_opaque_rgb_transfer() || surface.buffer.rgb_transfer().is_identity() {
+            return Err(io::Error::other("RGB DMA-BUF layout not admitted").into());
+        }
+        if authoritative
+            && self
+                .entries
+                .get(&surface.surface_id)
+                .is_some_and(|entry| entry.key == Key::new(surface, source))
+        {
+            return Ok(());
+        }
+        let functions = match self.fences {
+            Some(f) => f,
+            None => {
+                let f = NativeFenceFunctions::load(egl, display)?;
+                self.fences = Some(f);
+                f
+            }
+        };
+        let fd = handle.planes()[0].fd();
+        wait_native_acquire(egl, display, export_reader_acquire(fd)?)?;
+        let draw = self.prepare(gl, surface, source, false);
+        // A draw failure can occur after GL has enqueued the source read.
+        // Always settle it, even when no converted texture is published.
+        let completion = NativeRenderFence::export_submission_fd(egl, display, gl, functions)
+            .and_then(|fence| import_reader_completion(fd, fence.as_fd()).map_err(Into::into));
+        if completion.is_err() {
+            // Exceptional recovery only. Ordinary composition release
+            // ownership still remains with the calling frame.
+            unsafe {
+                gl.finish();
+            }
+            self.remove(gl, surface.surface_id);
+            completion?;
+        }
+        if draw.is_err() {
+            self.remove(gl, surface.surface_id);
+        }
+        draw
+    }
+
     pub(super) fn prepare(
         &mut self,
         gl: &glow::Context,
@@ -146,14 +271,7 @@ impl RgbColorStore {
             return Ok(());
         }
         let size = surface.buffer_size();
-        let key = Key {
-            id: surface.buffer_id(),
-            generation: surface.generation,
-            commit: surface.commit_sequence.0,
-            transfer,
-            source,
-            size: (size.width, size.height),
-        };
+        let key = Key::new(surface, source);
         if authoritative
             && self
                 .entries
@@ -312,5 +430,16 @@ impl RgbColorStore {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rgb_dmabuf_sync_rejects_non_dmabuf_descriptor() {
+        let f = std::fs::File::open("/dev/null").unwrap();
+        assert!(export_reader_acquire(f.as_fd()).is_err());
+        assert!(import_reader_completion(f.as_fd(), f.as_fd()).is_err());
     }
 }

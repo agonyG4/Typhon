@@ -1920,7 +1920,7 @@ impl CurrentSurfaceBuffer {
     pub(super) fn supports_rgb_transfer(&self, value: crate::render_backend::buffer::SurfaceRgbTransfer) -> bool {
         match self {
             Self::Unmaterialized(b) => b.data.supports_rgb_transfer(value),
-            Self::Materialized(b) => value.is_identity() || b.data.shm_format().is_some_and(DrmFormat::is_opaque_rgb8888),
+            Self::Materialized(b) => b.data.supports_rgb_transfer(value),
         }
     }
 
@@ -2314,7 +2314,10 @@ pub(super) enum PendingBufferData {
 
 impl PendingBufferData {
     pub(super) fn supports_rgb_transfer(&self, transfer: crate::render_backend::buffer::SurfaceRgbTransfer) -> bool {
-        transfer.is_identity() || matches!(self, Self::Shm(shm) if shm_drm_format(shm.format).is_opaque_rgb8888())
+        transfer.is_identity() || match self {
+            Self::Shm(shm) => shm_drm_format(shm.format).is_opaque_rgb8888(),
+            Self::Dmabuf(buffer) => buffer.handle.supports_opaque_rgb_transfer(),
+        }
     }
 
     pub(super) const fn buffer_id(&self) -> BufferId {

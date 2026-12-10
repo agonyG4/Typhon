@@ -220,6 +220,27 @@ impl DmabufBufferHandle {
         self.format
     }
 
+    /// Narrow internal RGB conversion contract. Explicit LINEAR only;
+    /// no auxiliary planes, implicit modifiers, YUV or alpha.
+    pub fn supports_opaque_rgb_transfer(&self) -> bool {
+        if !self.format.is_opaque_rgb8888() {
+            return false;
+        }
+        let [plane] = self.planes() else {
+            return false;
+        };
+        let d = plane.descriptor();
+        d.plane_index == 0
+            && d.modifier == DrmModifier::LINEAR
+            && self
+                .size
+                .width
+                .checked_mul(4)
+                .is_some_and(|row| d.stride >= row)
+            && d.offset % 4 == 0
+            && d.stride % 4 == 0
+    }
+
     pub fn planes(&self) -> &[DmabufPlane] {
         &self.planes
     }
@@ -580,14 +601,18 @@ impl CommittedSurfaceBuffer {
         }
     }
 
-    /// Internal opaque SHM admission only; never reinterpret an alpha-capable or
-    /// non-RGB format. The caller must publish full visual damage when
-    /// changing this metadata on an already committed surface.
+    pub fn supports_rgb_transfer(&self, transfer: SurfaceRgbTransfer) -> bool {
+        transfer.is_identity()
+            || match self {
+                Self::ShmSnapshot { format, .. } => format.is_opaque_rgb8888(),
+                Self::DmabufHandle { handle, .. } => handle.supports_opaque_rgb_transfer(),
+            }
+    }
+
+    /// Internal admission only. Changing a committed tag requires full
+    /// visual damage. Protocol advertisement remains separately gated.
     pub fn set_rgb_transfer(&mut self, transfer: SurfaceRgbTransfer) -> bool {
-        if !transfer.is_identity()
-            && !(self.source() == SurfaceBufferSource::Shm
-                && self.shm_format().is_some_and(DrmFormat::is_opaque_rgb8888))
-        {
+        if !self.supports_rgb_transfer(transfer) {
             return false;
         }
         match self {
@@ -788,6 +813,72 @@ mod identity_tests {
             other.alpha_capability(),
             crate::blur_policy::SurfaceAlphaCapability::Unknown
         );
+    }
+
+    #[test]
+    fn opaque_rgb_dmabuf_admission_requires_explicit_single_linear_plane() {
+        let size = BufferSize::new(8, 4).unwrap();
+        let make = |format, modifier, stride, offset| {
+            DmabufBufferHandle::new(
+                size,
+                format,
+                vec![DmabufPlane::new(
+                    std::fs::File::open("/dev/null").unwrap().into(),
+                    DmabufPlaneDescriptor {
+                        plane_index: 0,
+                        modifier,
+                        stride,
+                        offset,
+                    },
+                )],
+            )
+            .unwrap()
+        };
+        for format in [DrmFormat::Xrgb8888, DrmFormat::Xbgr8888] {
+            let handle = make(format, DrmModifier::LINEAR, 32, 4);
+            assert!(handle.supports_opaque_rgb_transfer());
+            let mut buffer = CommittedSurfaceBuffer::dmabuf_handle(
+                BufferIdAllocator::default().allocate().unwrap(),
+                handle,
+            );
+            assert!(buffer.set_rgb_transfer(SurfaceRgbTransfer::Linear));
+            assert!(buffer.set_rgb_transfer(SurfaceRgbTransfer::Srgb));
+        }
+        for (format, modifier, stride, offset) in [
+            (DrmFormat::Argb8888, DrmModifier::LINEAR, 32, 0),
+            (DrmFormat::Xrgb8888, DrmModifier::INVALID, 32, 0),
+            (DrmFormat::Xrgb8888, DrmModifier(123), 32, 0),
+            (DrmFormat::Xrgb8888, DrmModifier::LINEAR, 16, 0),
+            (DrmFormat::Xrgb8888, DrmModifier::LINEAR, 33, 0),
+        ] {
+            let handle = make(format, modifier, stride, offset);
+            assert!(!handle.supports_opaque_rgb_transfer());
+            let mut buffer = CommittedSurfaceBuffer::dmabuf_handle(
+                BufferIdAllocator::default().allocate().unwrap(),
+                handle,
+            );
+            assert!(!buffer.set_rgb_transfer(SurfaceRgbTransfer::Gamma22));
+            assert_eq!(buffer.rgb_transfer(), SurfaceRgbTransfer::Srgb);
+        }
+        let handle = DmabufBufferHandle::new(
+            size,
+            DrmFormat::Xrgb8888,
+            (0..2)
+                .map(|plane_index| {
+                    DmabufPlane::new(
+                        std::fs::File::open("/dev/null").unwrap().into(),
+                        DmabufPlaneDescriptor {
+                            plane_index,
+                            modifier: DrmModifier::LINEAR,
+                            stride: 32,
+                            offset: 0,
+                        },
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+        assert!(!handle.supports_opaque_rgb_transfer());
     }
 
     #[test]

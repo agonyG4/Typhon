@@ -485,3 +485,235 @@ fn gles_surface_rgb_metadata_realizes_and_draws_normal_composition() {
     assert!(surface.buffer.set_rgb_transfer(SurfaceRgbTransfer::Srgb));
     assert_eq!(original, realize(&mut h, &surface, &mut stats));
 }
+
+/// Real render-node DMA-BUF, EGL import and reservation-fence roundtrip.
+/// No DRM master, scanout or output modeset required.
+#[test]
+#[ignore = "requires a real GBM/EGL DMA-BUF device"]
+fn gles_rgb_dmabuf_real_import_conversion_and_recommit() {
+    use super::*;
+    use crate::egl_renderer::{
+        geometry::SurfaceConsumerPlan,
+        resources::{RendererResourceState, ResourceTelemetry, surface::SurfaceResourceInputs},
+    };
+    use oblivion_one::{
+        compositor::{SurfaceCommitCounter, SurfaceResourceSyncState},
+        render_backend::buffer::{
+            BufferSize, CommittedSurfaceBuffer, DmabufBufferHandle, DmabufPlane,
+            DmabufPlaneDescriptor, DrmFormat, DrmModifier, SurfaceRgbTransfer,
+        },
+    };
+    use std::os::fd::OwnedFd;
+    let path = std::env::var("TYPHON_TEST_COLOR_RENDER_NODE")
+        .unwrap_or_else(|_| "/dev/dri/renderD128".into());
+    let fd: OwnedFd = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap()
+        .into();
+    let device = gbm::Device::new(fd).unwrap();
+    let mut h = GlesEffectTestHarness::new(2, 2);
+    eprintln!("RGB DMA-BUF qualification GPU: {}", unsafe {
+        h.gl.get_parameter_string(glow::RENDERER)
+    });
+    h.renderer.resources = RendererResourceState::new(
+        crate::egl_renderer::load_egl_image_target_texture_2d(&h.egl),
+    );
+    let mut surface = test_shm_surface(RenderableSurfaceDamage::Full);
+    let mut plan = SurfaceConsumerPlan::default();
+    plan.add_surface(surface.surface_id);
+    plan.finish();
+    let mut stats = Default::default();
+    let realize =
+        |h: &mut GlesEffectTestHarness, s: &RenderableSurface, stats: &mut GlesSceneFrameStats| {
+            h.renderer
+                .resources
+                .reconcile_surface_resource_lifetimes(
+                    &h.gl,
+                    &h.egl,
+                    h.display,
+                    std::slice::from_ref(s),
+                    &[],
+                    None,
+                    &mut ResourceTelemetry::new(stats),
+                )
+                .unwrap();
+            h.renderer
+                .resources
+                .realize_surface_resources_for_consumers(
+                    &h.gl,
+                    &h.egl,
+                    h.display,
+                    SurfaceResourceInputs {
+                        canonical: std::slice::from_ref(s),
+                        lifecycle: &[],
+                        client_cursor: None,
+                    },
+                    &plan,
+                    || false,
+                    &[SurfaceResourceSyncState {
+                        surface_id: s.surface_id,
+                        complete_since: None,
+                        current_commit: SurfaceCommitCounter(s.commit_sequence.0),
+                        authoritative: true,
+                    }],
+                    &mut ResourceTelemetry::new(stats),
+                )
+                .unwrap();
+            h.renderer
+                .resources
+                .texture_view()
+                .texture_for_surface(s.surface_id)
+                .unwrap()
+        };
+    let reference = RgbTransform::new(
+        enc(Gamut::Srgb, Transfer::Linear),
+        enc(Gamut::Srgb, Transfer::Srgb),
+    )
+    .unwrap();
+    let mut identities = BufferIdAllocator::default();
+    for (format, gbm_format) in [
+        (DrmFormat::Xrgb8888, gbm::Format::Xrgb8888),
+        (DrmFormat::Xbgr8888, gbm::Format::Xbgr8888),
+    ] {
+        // The driver can impose minimum allocation extents and reject
+        // RENDERING on an explicitly linear BO. Try only linear layouts;
+        // actual EGL renderability is checked independently below.
+        let extent = 64;
+        let bo = [
+            gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::RENDERING,
+            gbm::BufferObjectFlags::SCANOUT,
+            gbm::BufferObjectFlags::RENDERING,
+        ]
+        .into_iter()
+        .find_map(|flags| {
+            device
+                .create_buffer_object_with_modifiers2::<()>(
+                    extent,
+                    extent,
+                    gbm_format,
+                    std::iter::once(gbm::Modifier::from(0u64)),
+                    flags,
+                )
+                .map_err(|error| {
+                    eprintln!("GBM {format:?} LINEAR {flags:?}: {error}");
+                })
+                .ok()
+        })
+        .or_else(|| {
+            device
+                .create_buffer_object::<()>(
+                    extent,
+                    extent,
+                    gbm_format,
+                    gbm::BufferObjectFlags::LINEAR | gbm::BufferObjectFlags::RENDERING,
+                )
+                .ok()
+        })
+        .expect("no explicit linear GBM allocation");
+        assert_eq!(bo.plane_count(), 1);
+        let handle = DmabufBufferHandle::new(
+            BufferSize::new(extent, extent).unwrap(),
+            format,
+            vec![DmabufPlane::new(
+                bo.fd_for_plane(0).unwrap(),
+                DmabufPlaneDescriptor {
+                    plane_index: 0,
+                    offset: bo.offset(0),
+                    stride: bo.stride_for_plane(0),
+                    modifier: DrmModifier(u64::from(bo.modifier())),
+                },
+            )],
+        )
+        .unwrap();
+        assert!(handle.supports_opaque_rgb_transfer());
+        surface.buffer =
+            CommittedSurfaceBuffer::dmabuf_handle(identities.allocate().unwrap(), handle);
+        surface.generation += 1;
+        surface.commit_sequence.0 += 1;
+        let raw = realize(&mut h, &surface, &mut stats);
+        let fbo = unsafe { h.gl.create_framebuffer().unwrap() };
+        let fill = |h: &mut GlesEffectTestHarness, rgb: [u8; 3]| unsafe {
+            h.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            h.gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(raw),
+                0,
+            );
+            assert_eq!(
+                h.gl.check_framebuffer_status(glow::FRAMEBUFFER),
+                glow::FRAMEBUFFER_COMPLETE
+            );
+            h.gl.disable(glow::SCISSOR_TEST);
+            h.gl.disable(glow::DITHER);
+            h.gl.color_mask(true, true, true, true);
+            h.gl.clear_color(
+                rgb[0] as f32 / 255.,
+                rgb[1] as f32 / 255.,
+                rgb[2] as f32 / 255.,
+                1.,
+            );
+            h.gl.clear(glow::COLOR_BUFFER_BIT);
+            h.gl.finish(); // test producer; production uses the reservation writer fence.
+            h.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        };
+        let mut previous = None;
+        for rgb in [[64, 128, 192], [192, 32, 96]] {
+            fill(&mut h, rgb);
+            surface.generation += 1;
+            surface.commit_sequence.0 += 1;
+            assert!(surface.buffer.set_rgb_transfer(SurfaceRgbTransfer::Linear));
+            let converted = realize(&mut h, &surface, &mut stats);
+            assert_ne!(converted, raw);
+            if let Some(previous) = previous {
+                assert_eq!(converted, previous);
+            }
+            previous = Some(converted);
+            assert_eq!(converted, realize(&mut h, &surface, &mut stats));
+            let scene = &mut h.renderer.scene_state;
+            scene.vertices.clear();
+            scene.commands.clear();
+            push_draw_command(
+                &mut scene.vertices,
+                &mut scene.commands,
+                EglDrawLayer::Surface(surface.surface_id),
+                EglRect::new(0., 0., 2., 2.),
+                2,
+                2,
+                OutputFramebufferOrigin::BottomLeft,
+            );
+            scene.presentation_opacities = vec![1.];
+            scene
+                .scene_region_plan
+                .build(&scene.commands, &[OutputRect::new(0, 0, 2, 2)]);
+            h.renderer
+                .effect_execution_context()
+                .draw_scene_region_plan()
+                .unwrap();
+            let pixels = read_effect_test_pixels(&h.gl, 2, 2);
+            let expected = reference
+                .evaluate(rgb.map(|v| f64::from(v) / 255.))
+                .unwrap()
+                .map(|v| (v * 255.).round() as u8);
+            eprintln!(
+                "{format:?} {rgb:?} => expected {expected:?}, actual {:?}",
+                &pixels[..4]
+            );
+            for pixel in pixels.chunks_exact(4) {
+                for c in 0..3 {
+                    assert!(pixel[c].abs_diff(expected[c]) <= 1);
+                }
+                assert_eq!(pixel[3], 255);
+            }
+        }
+        assert!(surface.buffer.set_rgb_transfer(SurfaceRgbTransfer::Srgb));
+        assert_eq!(raw, realize(&mut h, &surface, &mut stats));
+        unsafe {
+            h.gl.delete_framebuffer(fbo);
+        }
+        drop(bo);
+    }
+}

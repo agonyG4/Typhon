@@ -583,20 +583,27 @@ impl RendererResourceState {
             }
             self.realize_surface_resource(gl, egl, egl_display, surface, sync_state, telemetry)?;
             if !surface.buffer.rgb_transfer().is_identity() {
-                // First integration is opaque SHM only. DMA-BUF read
-                // completion and import colorspace need their own proof.
-                if surface.cpu_pixels().is_none()
-                    || !surface.buffer.shm_format().is_some_and(oblivion_one::render_backend::buffer::DrmFormat::is_opaque_rgb8888)
+                if !surface.buffer.supports_rgb_transfer(surface.buffer.rgb_transfer())
+                    || inputs.client_cursor.is_some_and(|cursor| cursor.surface_id == surface.surface_id)
                 {
-                    return Err(std::io::Error::other("RGB color resource outside opaque SHM contract").into());
+                    return Err(std::io::Error::other("RGB color resource outside opaque surface contract").into());
                 }
-                let Some(EglSurfaceResource::Uploaded { image, .. }) = self.surfaces.resources.get(&surface.surface_id) else {
-                    return Err(std::io::Error::other("missing RGB source texture").into());
-                };
+                let source = match self.surfaces.resources.get(&surface.surface_id) {
+                    Some(EglSurfaceResource::Uploaded { image, .. }) if surface.cpu_pixels().is_some() => Some(image.texture),
+                    Some(EglSurfaceResource::Dmabuf { key }) if surface.dmabuf_handle()
+                        .is_some_and(|h| *key == DmabufImageKey::from_handle(surface.buffer_id(), h)) =>
+                        self.dmabuf.texture_for_key(key),
+                    _ => None,
+                }.ok_or_else(|| std::io::Error::other("missing exact RGB source texture"))?;
                 if self.rgb_color.is_none() {
                     self.rgb_color = Some(Box::new(super::rgb_color::RgbColorStore::new(gl)?));
                 }
-                self.rgb_color.as_mut().unwrap().prepare(gl, surface, image.texture, sync_state.authoritative)?;
+                let store = self.rgb_color.as_mut().unwrap();
+                if let Some(handle) = surface.dmabuf_handle() {
+                    store.prepare_dmabuf(gl, egl, egl_display, surface, source, handle, sync_state.authoritative)?;
+                } else {
+                    store.prepare(gl, surface, source, sync_state.authoritative)?;
+                }
             } else if let Some(store) = self.rgb_color.as_mut() {
                 store.remove(gl, surface.surface_id);
             }

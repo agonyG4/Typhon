@@ -1453,3 +1453,36 @@ then verifies rejection of duplicate surface color objects. This is
 not production protocol or KMS offload activation. No install or
 restart. Previous repeated GLES logs disappeared after the intervening
 machine restart; no new GLES qualification is claimed here.
+
+### P15.6 — internal opaque DMA-BUF RGB composition
+
+Extend the internal transfer tag and publication contract to explicit
+single-plane LINEAR XR24/XB24 with sufficient aligned stride and offset.
+Reject alpha, YUV, implicit/other modifiers and auxiliary planes.
+Resolve the exact committed DMA-BUF image registry key, not a previous
+surface texture. Keep the existing primary/overlay color composition
+blocker and reject nonidentity client cursors. Public image description
+admission remains sRGB-only and the global remains disabled.
+
+On a conversion cache miss, export the reservation writer dependency,
+reject failed fences, queue a GPU-side EGL wait and run the RGB prepass.
+Export a read-completion sync-file and import it into the source
+reservation object even after a failed draw. Ordinary frame release
+ownership remains unchanged. Exceptional fence-publication failure
+synchronously drains GL before returning a frame error; this is not a
+new device-loss recovery proof. Exact authoritative cache hits skip
+the prepass and these extra ioctls. The default sRGB path is unchanged.
+No claim about tiled or implicit-modifier imports or unsignaled
+cross-context producer qualification.
+
+Validation: cargo check passed with 0 errors; 13 buffer tests, two
+existing real GLES color regressions and one non-DMA-BUF fence
+rejection test passed. The opt-in real GBM/EGL test on RTX 3060 Ti
+did not qualify the new path: 2x2 explicit linear RENDERING allocation
+returned EINVAL; the subsequent 64x64 SCANOUT allocation succeeded
+after SCANOUT|RENDERING was rejected, but the imported EGLImage was
+rejected by glEGLImageTargetTexture2DOES (GL_INVALID_OPERATION).
+This test uses a surfaceless context; repeat with the native GBM
+render domain and a supported renderable layout before claiming
+physical DMA-BUF conversion or enabling nonidentity protocol
+descriptions. No installation, restart, modeset or offload activation.
