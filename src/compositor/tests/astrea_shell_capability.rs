@@ -32,3 +32,32 @@ fn astrea_shell_capability_is_bounded_protected_redacted_and_rotates() {
     assert!(!path.exists());
     std::fs::remove_dir(&directory).unwrap();
 }
+
+#[test]
+fn astrea_shell_capability_restores_a_removed_or_replaced_file() {
+    let directory = std::env::temp_dir().join(format!(
+        "oblivion-one-capability-restore-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("capability");
+    let capability = AstreaShellCapability::create_for_path(&path).unwrap();
+    let value = std::fs::read_to_string(&path).unwrap();
+    assert!(!capability.restore().unwrap(), "an intact file is left alone");
+
+    std::fs::remove_file(&path).unwrap();
+    assert!(capability.restore().unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), value);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    std::fs::write(&path, "0".repeat(64) + "\n").unwrap();
+    assert!(capability.restore().unwrap());
+    assert!(capability.verifier().matches(std::fs::read_to_string(&path).unwrap().trim()));
+
+    drop(capability);
+    assert!(!path.exists());
+    std::fs::remove_dir(&directory).unwrap();
+}

@@ -859,6 +859,7 @@ impl NativeRuntime {
                 "accepted {accepted} client(s); total {}",
                 server.accepted_clients()
             );
+            server.restore_astrea_shell_capability();
         }
         let final_settlement_timing_enabled = timing_enabled
             && input_epoch.constraint_settlement_allowed()

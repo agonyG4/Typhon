@@ -1546,6 +1546,19 @@ impl OwnCompositorServer {
         self.state.accepted_clients
     }
 
+    /// Puts the shell capability file back if something removed or replaced
+    /// it, so a respawned shell can authenticate again. Called when clients
+    /// connect, which a shell retrying authentication does every few seconds.
+    pub fn restore_astrea_shell_capability(&self) {
+        if let Some(capability) = &self.astrea_shell_capability {
+            match capability.restore() {
+                Ok(true) => eprintln!("astrea shell capability file was missing; restored"),
+                Ok(false) => {}
+                Err(error) => eprintln!("astrea shell capability restore failed: {error}"),
+            }
+        }
+    }
+
     pub fn xdg_toplevels(&self) -> usize {
         self.state.xdg_toplevels
     }

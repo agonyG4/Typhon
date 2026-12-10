@@ -83,33 +83,40 @@ impl AstreaShellCapability {
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
 
         let value = random_capability()?;
-        let temporary_path = parent.join(format!(
-            ".capability.{}.{}.tmp",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let result: io::Result<()> = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary_path)?;
-            file.write_all(&value)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            fs::set_permissions(&temporary_path, fs::Permissions::from_mode(0o600))?;
-            fs::rename(&temporary_path, &path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary_path);
-        }
-        result?;
-
+        write_value(&path, &value)?;
         Ok(Self { value, path })
+    }
+
+    /// Writes the file again when it is missing or holds something else, so
+    /// a restarted shell can still authenticate after the file was removed
+    /// behind the compositor's back. True when the file was rewritten.
+    pub(crate) fn restore(&self) -> io::Result<bool> {
+        if self.file_matches() {
+            return Ok(false);
+        }
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+        write_value(&self.path, &self.value)?;
+        Ok(true)
+    }
+
+    fn file_matches(&self) -> bool {
+        let Ok(file) = File::open(&self.path) else {
+            return false;
+        };
+        let mut contents = Vec::with_capacity(CAPABILITY_HEX_BYTES + 1);
+        if file
+            .take((CAPABILITY_HEX_BYTES + 2) as u64)
+            .read_to_end(&mut contents)
+            .is_err()
+        {
+            return false;
+        }
+        contents.len() == CAPABILITY_HEX_BYTES + 1
+            && contents[..CAPABILITY_HEX_BYTES] == self.value
+            && contents[CAPABILITY_HEX_BYTES] == b'\n'
     }
 
     pub(crate) fn verifier(&self) -> AstreaShellCapabilityVerifier {
@@ -153,6 +160,38 @@ impl AstreaShellCapabilityVerifier {
         }
         difference == 0
     }
+}
+
+/// Atomically replaces `path` with `value` and a newline, mode 0600.
+fn write_value(path: &Path, value: &[u8; CAPABILITY_HEX_BYTES]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "Astrea shell capability path has no parent")
+    })?;
+    let temporary_path = parent.join(format!(
+        ".capability.{}.{}.tmp",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let result: io::Result<()> = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary_path)?;
+        file.write_all(value)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        fs::set_permissions(&temporary_path, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&temporary_path, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary_path);
+    }
+    result
 }
 
 fn random_capability() -> io::Result<[u8; CAPABILITY_HEX_BYTES]> {
