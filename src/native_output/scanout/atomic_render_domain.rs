@@ -1,6 +1,8 @@
 use std::{ffi::c_void, io, os::fd::OwnedFd, ptr};
 
 mod virtual_output;
+#[cfg(test)]
+mod rgb_color_qualification;
 #[cfg(all(test, feature = "vulkan-cursor-qualification"))]
 mod cursor_vulkan_qualification;
 pub(crate) use virtual_output::VirtualOutputRenderer;

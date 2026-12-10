@@ -1486,3 +1486,35 @@ This test uses a surfaceless context; repeat with the native GBM
 render domain and a supported renderable layout before claiming
 physical DMA-BUF conversion or enabling nonidentity protocol
 descriptions. No installation, restart, modeset or offload activation.
+
+### P15.6 — native GBM RGB modifier qualification
+
+Add an opt-in test in the real AtomicRenderDomainBootstrap EGL/GBM
+context, on the render node, without DRM master. Enumerate advertised
+explicit opaque RGB format/modifier pairs, test LINEAR as a control,
+allocate exact single-plane GBM layouts, import them as render targets,
+and exercise the shared conversion shader with producer write fence
+export/import, reservation acquire export and GPU wait, and consumer
+read-completion fence import. Compare every RGBA8 pixel against the
+reference. Two successive four-quadrant patterns per extent exercise
+asymmetric channels and address boundaries. Producer and consumer use
+the same context in this diagnostic; this does not qualify independent
+producer contexts or all offsets/strides.
+
+RTX 3060 Ti: LINEAR XR24/XB24 allocation can succeed but
+glEGLImageTargetTexture2DOES fails with GL_INVALID_OPERATION even on
+the native GBM display. For both formats, modifiers 0x0300000000606010
+through 0x0300000000606013 and 0x0300000000e08010 through
+0x0300000000e08013 pass at 64x64, 128x256 and 257x129. The four
+corresponding 14/15 variants per format fail at 64x64 despite EGL
+accepting the image, but pass both larger extents. In the failed
+64x64 cases 3072/4096 pixels mismatch, with no GL error; the test
+records first mismatch coordinate and maximum code delta. This is
+extent-dependent qualification evidence, not a proven driver root
+cause. The isolated native test passed, finding 16 pairs across all
+three tested extents. No production modifier allowlist is broadened;
+the actual surface planner's nonidentity DMA-BUF contract remains
+LINEAR-only. No Wayland global, offload, installation, restart or
+physical display state changes. Next: qualify actual resource prepass
+for tiled allocations with scoped runtime layout evidence and separate
+producer context, then premultiplied alpha.

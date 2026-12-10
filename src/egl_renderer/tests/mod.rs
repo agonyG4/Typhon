@@ -390,7 +390,7 @@ mod egl_resources;
 mod lifecycle_integration;
 mod retained_outputs;
 mod rgba16f_store;
-mod color_transform;
+pub(crate) mod color_transform;
 mod scene_rendering;
 mod screencopy_blit;
 
