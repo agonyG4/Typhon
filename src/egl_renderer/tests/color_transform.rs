@@ -632,7 +632,7 @@ pub(crate) fn qualify_native_rgb_source(
     display: khronos_egl::Display,
     functions: crate::egl_renderer::native_fence::NativeFenceFunctions,
     handle: &oblivion_one::render_backend::buffer::DmabufBufferHandle,
-    target: &crate::egl_renderer::screencopy_blit::DmabufRenderTarget,
+    early_target: Option<&crate::egl_renderer::screencopy_blit::DmabufRenderTarget>,
 ) -> crate::egl_renderer::RendererResult<()> {
     use super::*;
     use crate::egl_renderer::native_fence::{NativeRenderFence, wait_native_acquire};
@@ -807,6 +807,14 @@ pub(crate) fn qualify_native_rgb_source(
                 wait_native_acquire(egl, display, fence)
             }
         };
+    let import_timing =
+        std::env::var("TYPHON_TEST_RGB_IMPORT_TIMING").unwrap_or_else(|_| "early".into());
+    assert!(matches!(
+        import_timing.as_str(),
+        "early" | "submitted" | "completed"
+    ));
+    assert_eq!(early_target.is_some(), import_timing == "early");
+    let mut late_target = None;
     let result = std::thread::scope(|scope| -> RendererResult<()> {
         let (commands_tx, commands_rx) = std::sync::mpsc::channel::<(usize, Option<OwnedFd>)>();
         let (submitted_tx, submitted_rx) = std::sync::mpsc::channel::<Result<OwnedFd, String>>();
@@ -1072,6 +1080,43 @@ pub(crate) fn qualify_native_rgb_source(
                             "RGB producer reservation fence observed pending before EGL GPU wait"
                         );
                     }
+                    // This control changes only the first consumer import.
+                    // Keep the producer and reservation path identical.
+                    if iteration == 0 && early_target.is_none() {
+                        if import_timing == "completed" {
+                            let mut p = libc::pollfd {
+                                fd: producer_fence.as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            let ready = libc::poll(&mut p, 1, 2000);
+                            if ready <= 0
+                                || p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                                || p.revents & libc::POLLIN == 0
+                            {
+                                return Err(std::io::Error::other(
+                                    "late import producer wait failed",
+                                )
+                                .into());
+                            }
+                        }
+                        late_target = Some(
+                            crate::egl_renderer::screencopy_blit::DmabufRenderTarget::import(
+                                egl,
+                                display,
+                                gl,
+                                crate::egl_renderer::load_egl_image_target_texture_2d(egl)
+                                    .ok_or_else(|| {
+                                        std::io::Error::other("late RGB import unavailable")
+                                    })?,
+                                handle,
+                            )?,
+                        );
+                        eprintln!(
+                            "RGB consumer import timing {import_timing}: producer [{}]",
+                            fence_state(&producer_fence)
+                        );
+                    }
                     wait_native_acquire(egl, display, acquire)?;
                     if direct || host_wait {
                         wait_exact(egl, display, producer_fence)?;
@@ -1082,6 +1127,9 @@ pub(crate) fn qualify_native_rgb_source(
                     gl.use_program(Some(program));
                     gl.bind_vertex_array(Some(vao));
                     gl.active_texture(glow::TEXTURE0);
+                    let target = early_target
+                        .or(late_target.as_ref())
+                        .ok_or_else(|| std::io::Error::other("consumer import missing"))?;
                     gl.bind_texture(glow::TEXTURE_2D, Some(target.texture()));
                     gl.tex_parameter_i32(
                         glow::TEXTURE_2D,
@@ -1334,6 +1382,9 @@ pub(crate) fn qualify_native_rgb_source(
                     .texture_view()
                     .texture_for_surface(surface.surface_id)
                     .ok_or_else(|| std::io::Error::other("qualified conversion missing"))?;
+                let target = early_target
+                    .or(late_target.as_ref())
+                    .ok_or_else(|| std::io::Error::other("consumer import missing"))?;
                 assert_ne!(converted, target.texture());
                 // Copy the actual RGB10_A2 resource to the RGBA8 diagnostic
                 // framebuffer without transforming it a second time.
@@ -1502,6 +1553,9 @@ pub(crate) fn qualify_native_rgb_source(
         }
         gl.delete_vertex_array(vao);
         gl.delete_program(program);
+    }
+    if let Some(target) = late_target.take() {
+        target.destroy(gl, egl, display);
     }
     if result.is_ok() {
         eprintln!("concurrent non-shared EGL producer/consumer reservation roundtrip passed");

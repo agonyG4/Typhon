@@ -1853,3 +1853,30 @@ appears to perturb reproduction; it is not a proven fix.
 Next isolate consumer import timing and producer visibility
 without adding a producer read operation. No production changes,
 CPU waits, public protocol, KMS activation, installation or restart.
+
+### P15.6 — consumer import timing isolation
+
+Add TYPHON_TEST_RGB_IMPORT_TIMING=early|submitted|completed.
+Early retains the existing pre-producer consumer import. Submitted
+omits that initial import and creates the consumer EGLImage/texture
+after receiving the first producer submission acknowledgement,
+before queuing the reservation GPU wait. Completed additionally
+polls the original producer fence with a checked two-second timeout
+before the first consumer import. Both late modes retain the same
+import for the second iteration and release their private import
+after settling consumer work. These are diagnostic controls, not
+a change to the production import or synchronization policy.
+
+RTX 3060 Ti: interleave three targeted XB24 stress rounds per mode,
+32 fresh 64x64 allocations for each of modifiers
+0x0300000000606011 and 0x0300000000606012 per round, with source
+and fence tracing but no producer PBO. Early 192/192, submitted
+192/192, completed 192/192 (576/576 aggregate). Three GLES
+regressions passed. The intermittent failure did not reproduce
+even in the early control; no evidence that late import is a fix.
+The completed control adds a host wait and must not be promoted
+to production based on these results. Continue with independent
+producer/consumer import-order controls and explicit initialization
+of previously unwritten private allocations, if further isolation
+is needed. No production change, new layout admission, public
+protocol, KMS activation, installation or restart.

@@ -44,6 +44,13 @@ fn native_gbm_rgb_color_qualification() {
     });
     let mut results = Vec::new();
     let extents = [(64, 64), (128, 256), (257, 129)];
+    let import_timing =
+        std::env::var("TYPHON_TEST_RGB_IMPORT_TIMING").unwrap_or_else(|_| "early".into());
+    assert!(
+        matches!(import_timing.as_str(), "early" | "submitted" | "completed"),
+        "invalid import timing"
+    );
+    eprintln!("RGB consumer import timing: {import_timing}");
     let controlled = std::env::var_os("TYPHON_TEST_RGB_PENDING_GATE").is_some();
     let suspect = std::env::var_os("TYPHON_TEST_RGB_SUSPECT_REPEAT").is_some();
     let xb24_repeat = std::env::var_os("TYPHON_TEST_RGB_XB24_REPEAT").is_some();
@@ -130,18 +137,22 @@ fn native_gbm_rgb_color_qualification() {
                     )],
                 )
                 .unwrap();
-                let target = match DmabufRenderTarget::import(
-                    &display.egl,
-                    display.display,
-                    gl,
-                    domain.image_target,
-                    &handle,
-                ) {
-                    Ok(t) => t,
-                    Err(error) => {
-                        eprintln!("{format:?} {modifier:#x} {width}x{height}: {error}");
-                        continue;
+                let target = if import_timing == "early" {
+                    match DmabufRenderTarget::import(
+                        &display.egl,
+                        display.display,
+                        gl,
+                        domain.image_target,
+                        &handle,
+                    ) {
+                        Ok(t) => Some(t),
+                        Err(error) => {
+                            eprintln!("{format:?} {modifier:#x} {width}x{height}: {error}");
+                            continue;
+                        }
                     }
+                } else {
+                    None
                 };
                 let outcome = qualify_native_rgb_source(
                     domain.scene.as_mut().unwrap(),
@@ -150,12 +161,14 @@ fn native_gbm_rgb_color_qualification() {
                     display.display,
                     domain.native_fence_functions,
                     &handle,
-                    &target,
+                    target.as_ref(),
                 );
                 unsafe {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, None);
                 }
-                target.destroy(gl, &display.egl, display.display);
+                if let Some(target) = target {
+                    target.destroy(gl, &display.egl, display.display);
+                }
                 match outcome {
                     Ok(()) => {
                         eprintln!(
