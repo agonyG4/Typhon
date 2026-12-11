@@ -326,6 +326,25 @@ pub(super) fn settle_atomic_rendered_outcome(
         cursor,
         repaint_stats.buffer_age,
     )?;
+    // Same READY owner and stats for synchronous and worker paths.
+    // No retrospective target is treated as an admission-time deadline.
+    if repaint_stats.effect_cost_eligible_passes != 0
+        && let Some(target) = physical_identity.fixed_target()
+        && let Ok(swapchain) = context.explicit.swapchain()
+        && let Some(window) = swapchain.ready_submit_window()
+        && let Some((started_at, _)) = swapchain.ready_render_timestamps()
+    {
+        super::effect_deadline::observe_atomic_render(
+            frame_id,
+            transaction_id.get(),
+            target,
+            window,
+            outer.frame_target_at_admission,
+            started_at.get(),
+            outer.render_ahead,
+            &repaint_stats,
+        );
+    }
     context.render_telemetry.record_rendered(
         render_us,
         repaint_stats,

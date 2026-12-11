@@ -176,6 +176,7 @@ mod presentation_protocol;
 mod presentation_ready;
 mod presentation_transactions;
 mod presentation_worker;
+mod effect_deadline;
 mod render_worker;
 mod cursor_gpu_schedule;
 mod resource_efficiency;

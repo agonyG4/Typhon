@@ -114,6 +114,7 @@ pub(super) struct AtomicRenderOuterContinuation {
     pub(super) render_ahead: bool,
     pub(super) pacing_mode: NativeOutputPacingMode,
     pub(super) can_queue_worker_next: bool,
+    pub(super) frame_target_at_admission: Option<PresentationTarget>,
     pub(super) frame_target_sequence: Option<u64>,
     pub(super) frame_target_presentation_ns: Option<u64>,
     pub(super) render_observed_at_ns: u64,
@@ -2822,6 +2823,7 @@ impl NativeRuntime {
                             render_ahead,
                             pacing_mode,
                             can_queue_worker_next,
+                            frame_target_at_admission: fixed_frame_target,
                             frame_target_sequence: fixed_frame_target
                                 .map(|frame_target| frame_target.sequence),
                             frame_target_presentation_ns: fixed_frame_target
