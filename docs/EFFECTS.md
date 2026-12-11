@@ -624,7 +624,15 @@ than silently dropping the stricter residency guard. The old unguarded
 ranking remains available only inside controlled internal test fixtures.
 Runtime capability, per-graph proof and complete cost-evidence checks still
 apply; a valid startup configuration does not certify GPU performance.
-Defaults remain unchanged.
+Native startup now defaults to the qualified profile: P11–P17, P21,
+P22 and P24. Set `TYPHON_EFFECT_PROFILE=off` for a rollback to the
+previous experimental defaults, or set an individual flag to `0`.
+Explicit individual overrides always win, subject to dependency and
+runtime proof gates. Existing test fixtures default to the reference
+profile and the qualified-profile fixture exercises the actual resolver.
+This promotion is based on headless debug GLES A/B and isolated CPU
+measurements, not native DRM release qualification. GPU timing/cost
+model, regional demand, P18–P20, P23 and P25–P30 remain opt-in.
 
 
 Effect behavior is controlled by environment variables read at startup. The
@@ -646,20 +654,20 @@ when the variable is unset.
 | `TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION` | `1` | unset | Guards P26 with P25 and P24; requires no increase in conservative memory pressure proxies and a predicted benefit margin. |
 | `TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST` | `1` | unset | Requires P25, P24 and explicitly enabled P27 pressure guard; experimental complete target capture plus blur cost ranking; not qualified for promotion. |
 | `TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST` | `1` | unset | Requires P7 timing/cost and P16/P17; ranks selective sharing groups by predicted ordinary blur time per retained byte when all predictions are available. |
-| `TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION` | `1` | unset | Requires P16/P17/P22; exact transactional prefix-sum envelope for selective group admission. |
+| `TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION` | `0`, `1` | `1` | Requires P16/P17/P22; exact transactional prefix-sum envelope for selective group admission. |
 | `TYPHON_EFFECT_INCREMENTAL_SHARING_PLAN` | `1` | unset | Requires P22 and shared capture; memoizes static P13-P15 sharing topology, not content or admission. |
-| `TYPHON_EFFECT_PHYSICAL_PLAN_MEMO` | `1` | unset | Experimental context-local reuse of immutable resource layout, lifetime indexes and eligible format proofs. |
-| `TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS` | `1` | unset | Experimental proof-based scalar FP16 storage for compatible transient intermediates; requires renderable R16F and canonical semantics. |
+| `TYPHON_EFFECT_PHYSICAL_PLAN_MEMO` | `0`, `1` | `1` | Experimental context-local reuse of immutable resource layout, lifetime indexes and eligible format proofs. |
+| `TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS` | `0`, `1` | `1` | Experimental proof-based scalar FP16 storage for compatible transient intermediates; requires renderable R16F and canonical semantics. |
 | `TYPHON_EFFECT_GPU_AWARE_RESIDENCY` | `1` | unset | Requires GPU timing; experimental exact-key checkout preference using observed graph completion and residency telemetry. |
 | `TYPHON_EFFECT_COST_AWARE_EVICTION` | `1` | unset | Requires P18 forecast; ranks idle pressure victims by estimated recreation value per freed byte and compares sufficient single victims. |
 | `TYPHON_EFFECT_GRAPH_EVICTION_FORECAST` | `1` | unset | Experimental frame-local next-request ordering of idle scratch pressure victims. Independent of sharing flags. |
-| `TYPHON_EFFECT_SELECTIVE_RESOURCE_ADMISSION` | `1` | unset | Requires P16 and shared capture policy; bounded component-level transient admission when the full sharing envelope does not fit. |
-| `TYPHON_EFFECT_ADAPTIVE_GRAPH_RESOURCES` | `1` | unset | Experimental lifetime-aware admission of shared graph resources; preserves the existing hard pool budget and independent fallback. |
-| `TYPHON_EFFECT_WHOLE_CHAIN_DEDUP` | `1` | unset | Requires P13/P14; retains only the final intermediate for eligible pairs of closed target-content blur chains. |
-| `TYPHON_EFFECT_SHARED_BLUR_DEDUP` | `1` | unset | Requires shared capture dedup; experimental exact frame-local Kawase subgraph sharing. |
-| `TYPHON_EFFECT_SHARED_CAPTURE_DEDUP` | `1` | unset | Experimental frame-local sharing of fully materialized, equivalent Replay capture textures. |
-| `TYPHON_EFFECT_ADAPTIVE_CAPTURE_COST` | `1` | unset | Requires regional Replay capture. Selects certified partial vs full replay by area/fragmentation; GPU timing enables optional learned cost history. |
-| `TYPHON_EFFECT_REGIONAL_REPLAY_CAPTURE` | `1` | unset | Experimental bounded repair of dependency-free persistent Replay captures; unchanged-source zero-copy and full refresh remain available. |
+| `TYPHON_EFFECT_SELECTIVE_RESOURCE_ADMISSION` | `0`, `1` | `1` | Requires P16 and shared capture policy; bounded component-level transient admission when the full sharing envelope does not fit. |
+| `TYPHON_EFFECT_ADAPTIVE_GRAPH_RESOURCES` | `0`, `1` | `1` | Experimental lifetime-aware admission of shared graph resources; preserves the existing hard pool budget and independent fallback. |
+| `TYPHON_EFFECT_WHOLE_CHAIN_DEDUP` | `0`, `1` | `1` | Requires P13/P14; retains only the final intermediate for eligible pairs of closed target-content blur chains. |
+| `TYPHON_EFFECT_SHARED_BLUR_DEDUP` | `0`, `1` | `1` | Requires shared capture dedup; experimental exact frame-local Kawase subgraph sharing. |
+| `TYPHON_EFFECT_SHARED_CAPTURE_DEDUP` | `0`, `1` | `1` | Experimental frame-local sharing of fully materialized, equivalent Replay capture textures. |
+| `TYPHON_EFFECT_ADAPTIVE_CAPTURE_COST` | `0`, `1` | `1` | Requires regional Replay capture. Selects certified partial vs full replay by area/fragmentation; GPU timing enables optional learned cost history. |
+| `TYPHON_EFFECT_REGIONAL_REPLAY_CAPTURE` | `0`, `1` | `1` | Experimental bounded repair of dependency-free persistent Replay captures; unchanged-source zero-copy and full refresh remain available. |
 | `TYPHON_EFFECT_REGIONAL_RETAINED_DAMAGE` | `1` | unset | Experimental: propagates proven bounded changes between retained backdrop effects; unknown composition changes invalidate dependent caches. Full checkpoint reuse keeps its stricter proof. |
 | `TYPHON_EFFECT_RETAINED_TRACE` | `1` | unset | Logs retained blur output hits every 300 executed graphs. A blur whose backdrop is causally unchanged composites from its last pre-composite texture and skips capture and Kawase passes. Unchanged means no command below it changed, or only surface pixels changed with unchanged geometry and the frame's scene damage misses the blur's sampled region (a window scrolling next to the shell bar or dock); `astreactl effects retained [on\|off]` toggles the cache and reports cumulative hits/candidates, plus pass counters: executed passes by kind for blurs on their own versus the shared shell backdrop, shared backdrop builds/hits, scene captures per instance id, retained outcomes and stability miss reasons, and a sampled snapshot of the last effect scene with any shell blur demoted off the shared backdrop and the command that caused it. Diff two snapshots over a known number of frames to get passes per frame. |
 | `material.json` | `astreactl effects passes [1..6\|default]` (or `overrides.blurPasses` in `material.json`) | 3 | Maximum Kawase depth of the builtin background material, persisted as a material override. The blur slider spans a log scale from a light two-level blur to the full size this depth reaches (≈0.71·2^depth·4 px sigma); light settings use fewer levels. Capture domains snap to the `2^passes` output lattice so the blur grid never moves with the region. |

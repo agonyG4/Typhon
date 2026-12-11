@@ -4033,6 +4033,16 @@ fn admission_residency_benchmark(modes: &[u8]) {
 #[test]
 #[ignore = "manual combined render graph profile qualification"]
 fn render_graph_audit_combined_profile() {
+    run_render_graph_audit_profile(false);
+}
+
+#[test]
+#[ignore = "manual qualified render graph profile A/B"]
+fn render_graph_audit_qualified_profile() {
+    run_render_graph_audit_profile(true);
+}
+
+fn run_render_graph_audit_profile(qualified_only: bool) {
     use oblivion_one::effects::{
         EffectDemandPlannerPolicy, plan_effect_execution_demand_with_policy_and_diagnostics,
     };
@@ -4076,10 +4086,13 @@ fn render_graph_audit_combined_profile() {
             rt.residency_aware_admission = enabled;
             rt.incremental_residency_forecast = enabled;
             rt.lazy_residency_forecast = enabled;
+            if qualified_only && enabled {
+                rt.apply_qualified_profile_for_test();
+            }
             if scalar {
                 adaptive_texture_format_pattern(&harness, fixture, 7);
             }
-            let policy = if enabled {
+            let policy = if enabled && !qualified_only {
                 EffectDemandPlannerPolicy::Regional
             } else {
                 EffectDemandPlannerPolicy::Legacy

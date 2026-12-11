@@ -165,9 +165,44 @@ impl EffectStartupPolicies {
         }
     }
 
+    // Conservative profile chosen from repeated headless GLES and CPU A/B.
+    // This is not permission to bypass a per-frame proof or hard budget.
+    fn qualified_default(name: &str) -> bool {
+        matches!(
+            name,
+            "TYPHON_EFFECT_REGIONAL_REPLAY_CAPTURE"
+                | "TYPHON_EFFECT_ADAPTIVE_CAPTURE_COST"
+                | "TYPHON_EFFECT_SHARED_CAPTURE_DEDUP"
+                | "TYPHON_EFFECT_SHARED_BLUR_DEDUP"
+                | "TYPHON_EFFECT_WHOLE_CHAIN_DEDUP"
+                | "TYPHON_EFFECT_ADAPTIVE_GRAPH_RESOURCES"
+                | "TYPHON_EFFECT_SELECTIVE_RESOURCE_ADMISSION"
+                | "TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS"
+                | "TYPHON_EFFECT_PHYSICAL_PLAN_MEMO"
+                | "TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION"
+        )
+    }
+
+    fn profile_requested(qualified: bool, name: &str, value: Option<&std::ffi::OsStr>) -> bool {
+        value.map_or(qualified && Self::qualified_default(name), |v| v == "1")
+    }
+
     fn from_environment() -> Self {
+        let profile = std::env::var_os("TYPHON_EFFECT_PROFILE");
+        // Existing headless fixtures explicitly exercise baseline policies.
+        // Native builds use the qualified profile; tests can opt in through
+        // the same resolver or TYPHON_EFFECT_PROFILE=qualified.
+        let qualified = match profile.as_deref() {
+            None => !cfg!(test),
+            Some(v) if v == "qualified" => true,
+            Some(v) if v == "off" => false,
+            Some(_) => {
+                eprintln!("typhon effect: event=effect_policy_disabled flag=TYPHON_EFFECT_PROFILE missing=valid-profile");
+                false
+            }
+        };
         Self::resolve(
-            |name| std::env::var_os(name).is_some_and(|v| v == "1"),
+            |name| Self::profile_requested(qualified, name, std::env::var_os(name).as_deref()),
             |name, reason| {
                 eprintln!(
                     "typhon effect: event=effect_policy_disabled flag={name} missing={reason}"
@@ -372,6 +407,35 @@ impl EffectRuntime {
             #[cfg(test)]
             fail_next_dependency_free_replay_capture: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(in crate::egl_renderer) fn apply_qualified_profile_for_test(&mut self) {
+        let startup = EffectStartupPolicies::resolve(
+            EffectStartupPolicies::qualified_default,
+            |name, reason| panic!("invalid qualified profile: {name}: {reason}"),
+        );
+        self.regional_retained_damage = startup.regional_retained_damage;
+        self.regional_replay_capture = startup.regional_replay_capture;
+        self.adaptive_capture_cost = startup.adaptive_capture_cost;
+        self.shared_capture_dedup = startup.shared_capture_dedup;
+        self.shared_blur_dedup = startup.shared_blur_dedup;
+        self.whole_chain_dedup = startup.whole_chain_dedup;
+        self.adaptive_graph_resources = startup.adaptive_graph_resources;
+        self.selective_resource_admission = startup.selective_resource_admission;
+        self.graph_eviction_forecast = startup.graph_eviction_forecast;
+        self.cost_aware_eviction = startup.cost_aware_eviction;
+        self.gpu_aware_residency = startup.gpu_aware_residency;
+        self.adaptive_texture_formats = startup.adaptive_texture_formats;
+        self.physical_plan_memo = startup.physical_plan_memo;
+        self.incremental_sharing_plan = startup.incremental_sharing_plan;
+        self.incremental_resource_admission = startup.incremental_resource_admission;
+        self.adaptive_admission_cost = startup.adaptive_admission_cost;
+        self.capture_aware_admission_cost = startup.capture_aware_admission_cost;
+        self.pressure_aware_admission = startup.pressure_aware_admission;
+        self.residency_aware_admission = startup.residency_aware_admission;
+        self.incremental_residency_forecast = startup.incremental_residency_forecast;
+        self.lazy_residency_forecast = startup.lazy_residency_forecast;
     }
 
     pub(in crate::egl_renderer) fn capture_uniform_location(
@@ -597,6 +661,51 @@ mod startup_policy_tests {
         assert!(policies.residency_aware_admission);
         assert!(policies.incremental_residency_forecast);
         assert!(policies.lazy_residency_forecast);
+    }
+
+    #[test]
+    fn effect_startup_qualified_profile_is_closed_and_respects_explicit_opt_out() {
+        use std::ffi::OsStr;
+        let policy = EffectStartupPolicies::resolve(
+            EffectStartupPolicies::qualified_default, |_, _| panic!("missing qualified dependency"),
+        );
+        assert_eq!(policy.regional_retained_damage, false, "regional_retained_damage");
+        assert_eq!(policy.regional_replay_capture, true, "regional_replay_capture");
+        assert_eq!(policy.adaptive_capture_cost, true, "adaptive_capture_cost");
+        assert_eq!(policy.shared_capture_dedup, true, "shared_capture_dedup");
+        assert_eq!(policy.shared_blur_dedup, true, "shared_blur_dedup");
+        assert_eq!(policy.whole_chain_dedup, true, "whole_chain_dedup");
+        assert_eq!(policy.adaptive_graph_resources, true, "adaptive_graph_resources");
+        assert_eq!(policy.selective_resource_admission, true, "selective_resource_admission");
+        assert_eq!(policy.graph_eviction_forecast, false, "graph_eviction_forecast");
+        assert_eq!(policy.cost_aware_eviction, false, "cost_aware_eviction");
+        assert_eq!(policy.gpu_aware_residency, false, "gpu_aware_residency");
+        assert_eq!(policy.adaptive_texture_formats, true, "adaptive_texture_formats");
+        assert_eq!(policy.physical_plan_memo, true, "physical_plan_memo");
+        assert_eq!(policy.incremental_sharing_plan, false, "incremental_sharing_plan");
+        assert_eq!(policy.incremental_resource_admission, true, "incremental_resource_admission");
+        assert_eq!(policy.adaptive_admission_cost, false, "adaptive_admission_cost");
+        assert_eq!(policy.capture_aware_admission_cost, false, "capture_aware_admission_cost");
+        assert_eq!(policy.pressure_aware_admission, false, "pressure_aware_admission");
+        assert_eq!(policy.residency_aware_admission, false, "residency_aware_admission");
+        assert_eq!(policy.incremental_residency_forecast, false, "incremental_residency_forecast");
+        assert_eq!(policy.lazy_residency_forecast, false, "lazy_residency_forecast");
+
+        let disabled = EffectStartupPolicies::resolve(
+            |name| EffectStartupPolicies::profile_requested(true, name,
+                (name == "TYPHON_EFFECT_SHARED_CAPTURE_DEDUP").then_some(OsStr::new("0"))),
+            |_, _| {},
+        );
+        assert!(!disabled.shared_capture_dedup);
+        assert!(!disabled.shared_blur_dedup);
+        assert!(!disabled.whole_chain_dedup);
+        assert!(!disabled.adaptive_graph_resources);
+        assert!(!disabled.selective_resource_admission);
+        assert!(!disabled.incremental_resource_admission);
+        assert!(disabled.physical_plan_memo);
+        assert!(disabled.adaptive_texture_formats);
+        assert!(!EffectStartupPolicies::profile_requested(false, "TYPHON_EFFECT_PHYSICAL_PLAN_MEMO", None));
+        assert!(EffectStartupPolicies::profile_requested(false, "TYPHON_EFFECT_PHYSICAL_PLAN_MEMO", Some(OsStr::new("1"))));
     }
 
     #[test]

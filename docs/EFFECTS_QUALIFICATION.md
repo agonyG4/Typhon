@@ -923,6 +923,49 @@ still need native integration qualification.
   or cover all combinations of runtime state. No defaults, launch
   environment, installed binary or running session were modified.
 
+## Qualified startup profile (2026-12-11)
+
+Re-ran the 17 existing headless GLES A/B benchmarks, three CPU
+microbenchmarks and both P31 combined-profile correctness tests in the
+existing debug binary on the RTX 3060 Ti. All passed. Other compilation
+was active, so timings are descriptive and not a native release result.
+All reported GPU records matched the measured frame IDs without dropped
+or disjoint spans.
+
+| Candidate | Baseline | Enabled | Decision |
+| --- | ---: | ---: | --- |
+| P12 fragmented capture host median (us) | 138.62 | 122.44 | promote with P11 |
+| P13 target capture GPU median (us) | 13.31 | 7.17 | promote |
+| P14 graph GPU median (us) | 78.85 | 45.06 | promote |
+| P15 held owner bytes | 73920 | 35840 | promote with P16/P17 |
+| P16 90 kB graph GPU median (us) | 89.09 | 49.15 | promote |
+| P17 90 kB graph GPU median (us) | 3848.70 | 1971.71 | promote |
+| P21 scalar pool peak bytes | 65520 | 29820 | promote narrow proof |
+| P22 32-window mean plan ns | 1136755 | 207858 | promote |
+| P24 128-window mean selection ns | 8735806 | 398669 | promote |
+| P18 90 kB graph GPU median (us) | 1823.23 | 2007.04 | keep opt-in |
+| P23 host p95 (us) | 2137.01 | 2570.78 | keep opt-in |
+| P26 graph GPU median (us) | 2082.30 | 2533.89 | keep guarded opt-in |
+
+P15 reduced owner residency, with a 3.7% host median cost and unchanged
+GPU p95. P21 reduces estimated pool storage (not measured VRAM), with
+a 4% host median cost and improved host p95 in this repeat. P11 has
+certified 36-pixel repair instead of 19200 full pixels in the P31 test.
+P25 and P20 improved in this repeat but require GPU instrumentation
+and have not established a robust net advantage across prior runs;
+P20 also depends on the pressure-eviction family in its benchmark.
+P29/P30 are useful conditional optimizations of unpromoted policies,
+not independent production wins. P7 and P21 are mutually excluded
+where the cost model is enabled. Keep the diagnostic query path off
+by default.
+
+The qualified defaults do not change proof, budget or fallback rules.
+They can be rolled back using `TYPHON_EFFECT_PROFILE=off` or explicit
+per-feature overrides. Reproduce the selected-profile correctness gate
+with the dedicated `render_graph_audit_qualified_profile` ignored test.
+Native DRM, release pacing and visual lifecycle qualification remain
+outstanding. No running compositor is restarted by this change.
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with
