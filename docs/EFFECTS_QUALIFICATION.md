@@ -1420,6 +1420,92 @@ Reproduce:
 TYPHON_EFFECT_PROFILE=off TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1 cargo test --locked --bin oblivion-one benchmark_policy_residency_forecast_headless -- --ignored --nocapture --test-threads=1
 ```
 
+## P39 release requalification (2026-12-11)
+
+Requalify P34-P38 and the revised P26 in the same ThinLTO release
+test executable, `target/release/deps/oblivion_one-b1243c99795b4e66`.
+SHA-256 d7118c8a50efe1a7a4cfc0a7396b856340af55dc9048090bf6d56a8b8f046acc.
+RTX 3060 Ti / i5-10400F. Build finished successfully; concurrent
+worktree changes were preserved. The manifest records the worktree
+at test time, not a claim that it was an isolated clean checkout.
+Compile-time memory pressure was high; tests ran sequentially after
+build completion. No active compositor changes.
+
+All 15 invocations passed (including the two positive real GLES
+residency cases and qualified-profile correctness). 6656 logged
+benchmark frames, plus 96 qualified-profile correctness frames.
+The benchmark log parser checked every expected frame ID and
+observed timestamp, with no dropped/disjoint spans. 96 measured
+frames per compared policy/workload (post-warmup), except P34 GPU
+percentiles are computed only over sampled frames.
+
+| Policy / workload | Host p50/p95 before (us) | Host p50/p95 after (us) | GPU p50 before/after (us) |
+| --- | --- | --- | --- |
+| P34 interval 1 -> 4, compact | 362.918/575.537 | 339.826/428.624 | 95.232/95.232 |
+| P20 off -> on, 90 kB | 873.279/1443.343 | 938.386/1449.624 | 837.120/855.552 |
+| P35 P20 -> opportunity, 90 kB | 833.325/1414.272 | 916.692/1379.117 | 806.912/800.256 |
+| P35 P20 -> opportunity, ample | 338.370/416.163 | 333.683/392.326 | 86.016/86.016 |
+| P23 P22 -> P22+P23 | 338.156/476.016 | 336.443/408.340 | 86.016/86.016 |
+| P36 P22 -> P22+P36 | 345.091/440.550 | 339.589/430.201 | 86.016/86.016 |
+| P26 P25 -> capture-aware | 1221.859/1620.369 | 1206.256/1684.234 | 965.632/962.560 |
+| P37 P30 -> opportunity gate | 1217.620/1675.476 | 1212.696/1573.517 | 963.584/959.488 |
+| P38 LRU -> policy-aware | 850.962/1557.478 | 844.740/1272.384 | 760.832/757.248 |
+
+P34 reduced measured scopes after warmup from 96 to 24, host
+median 6.36% and p95 25.53%, with 100% eligible-pass prediction
+coverage and unchanged compact pool peak (29680 bytes). Sampled
+GPU percentiles are not a full-frame causal comparison. Recommend
+physical formats and interval 4 for explicitly requested standalone
+P7 diagnostics, not enabling P7 or timestamp collection by default.
+P35 avoided 1056 and 960 classifications at tight and ample
+budgets, respectively, but made zero preferred selection changes;
+CPU median regressed 10.0% under pressure. P23/P36 median gains
+are only 0.5% and 1.6%, insufficient to promote. P26 selected the
+24576-byte group in all 96 measured frames in both policies: the
+earlier ranking regression did not recur, but neither did a material
+gain (p95 host worsened). P37 bypassed calibration zero times.
+P38 predicted chosen allocation/eviction counts exactly 96/96
+each, vs LRU 0/96 each (absolute errors 308/337 -> 0/0).
+P38 p95 improved in this run, but median gains were marginal and
+different adaptive histories selected different owner sets (29/67
+vs 23/73 small/large). This establishes improved accuracy, not
+a reliable net latency improvement.
+
+Combined matrices (2048 frames each) used the original P32
+four-mode order, with P7 enabled in both and revised P34-P38
+switches requested through the startup resolver for the second.
+Compare the full experimental mode 3 (CPU/GPU p50 in us):
+
+| Workload | Reference CPU/GPU | Revised CPU/GPU | Peak reference/revised bytes |
+| --- | --- | --- | --- |
+| 60 kB | 1492.073/1406.464 | 1497.362/1414.144 | 59328/59328 |
+| 90 kB | 859.130/762.880 | 852.066/806.912 | 89344/89344 |
+| 128 MiB | 356.072/86.016 | 358.478/86.016 | 109504/109504 |
+| Scalar 128 MiB | 340.450/88.064 | 343.299/87.040 | 64960/29680 |
+
+The revised scalar case preserves ten compact bindings with P7
+enabled. P34 sampling is suppressed by dependent policies and
+P38 refuses active P20 scope when needed, so the combined profile
+does not demonstrate all optimizations executing simultaneously.
+The separate qualified P33 profile passed 96 frames, with 24 -> 19
+passes at 90 kB, 24 -> 14 at 128 MiB, and scalar peak 64960 -> 29680
+bytes; exact pixels and budget/lease invariants held.
+
+Decision: retain P33 defaults; P34-P38 and P7/P20/P23/P25-P30
+remain opt-in. P34 is useful when P7 is explicitly requested, and
+P38 is a better experimental predictor than LRU with P18/P19.
+No blanket promotion from narrow headless timings. Native DRM,
+multi-output, dynamic scene and deadline qualification remain
+outstanding.
+
+Reproduce in the existing target tree:
+```bash
+CARGO_BUILD_JOBS=2 cargo test --locked --release --bin oblivion-one --no-run
+# Use the exact executable printed by Cargo and a new log directory.
+python3 tools/perf/qualify-render-graph-revisions.py <test-binary> --log-dir /tmp/typhon-p39-release-new
+python3 tools/perf/report-render-graph-revisions.py /tmp/typhon-p39-release-new
+```
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with
