@@ -236,6 +236,7 @@ impl GraphGapTiming {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct GpuTimingRecord {
+    pub(super) cost_report: Option<CostReport>,
     pub(super) frame_id: Option<u64>,
     pub(super) scope_id: u64,
     pub(super) scope_role: TimingScopeRole,

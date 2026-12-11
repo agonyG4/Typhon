@@ -1040,7 +1040,9 @@ impl FramePipeline<'_> {
                         checkpoint_dependency_pruning: self
                             .effects
                             .checkpoint_dependency_pruning_policy
-                            == super::super::effects::CheckpointDependencyPruningPolicy::On,
+                            == super::super::effects::CheckpointDependencyPruningPolicy::On
+                            && debug_config.kawase_mode()
+                                != super::super::effects::EffectDebugKawaseMode::Full,
                         shell_backdrop_static,
                     },
                 )

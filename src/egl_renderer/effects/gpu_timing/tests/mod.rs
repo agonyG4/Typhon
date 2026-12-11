@@ -1,4 +1,3 @@
-
 use std::collections::HashSet;
 use std::sync::{
     Mutex, MutexGuard,
@@ -130,6 +129,7 @@ fn capture_metadata(mode: CaptureTimingMode, checkpoint_count: usize) -> Capture
 
 fn replay_detail(seed: usize) -> ReplayCaptureExecutionDetail {
     ReplayCaptureExecutionDetail {
+        capture_cost_key: None,
         execution_pixels: seed as u64,
         materialization_rects: seed,
         execution_regions: seed.saturating_add(1),

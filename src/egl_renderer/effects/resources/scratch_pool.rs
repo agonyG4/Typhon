@@ -24,11 +24,14 @@ impl EffectResourcePool {
     ) -> Result<PooledEffectTexture, EffectResourceError> {
         let bytes = key.estimated_bytes()?;
         self.clock = self.clock.saturating_add(1);
-        if let Some(texture) = self
-            .textures
-            .get_mut(&key)
-            .and_then(|textures| textures.iter_mut().find(|texture| !texture.checked_out))
-        {
+        if let Some(texture) = self.textures.get_mut(&key).and_then(|textures| {
+            if let Some(residency) = self.gpu_residency.as_mut().filter(|r| r.scope() != 0) {
+                let index = residency.choose(textures)?;
+                textures.get_mut(index)
+            } else {
+                textures.iter_mut().find(|texture| !texture.checked_out)
+            }
+        }) {
             texture.checked_out = true;
             texture.last_used = self.clock;
             let previous_epoch = texture.scratch_epoch;
@@ -93,6 +96,7 @@ impl EffectResourcePool {
             key,
             bytes,
             last_used: self.clock,
+            last_graph_scope: 0,
             checked_out: true,
             purpose,
             scratch_epoch: 0,
@@ -205,6 +209,7 @@ impl EffectResourcePool {
         let (was_scratch, returned_epoch) = {
             let was_scratch = cached.purpose == EffectTexturePurpose::Scratch;
             cached.checked_out = false;
+            cached.last_graph_scope = self.gpu_residency.as_ref().map_or(0, |r| r.scope());
             cached.last_used = self.clock;
             cached.purpose = EffectTexturePurpose::Scratch;
             if !was_scratch {

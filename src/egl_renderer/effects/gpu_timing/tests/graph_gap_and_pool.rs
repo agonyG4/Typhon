@@ -1091,3 +1091,82 @@ fn gpu_and_host_slowest_pass_attribution_stays_on_its_own_span() {
     assert!(line.contains("max_host_effect_pass_kind=fragment"));
     assert!(line.contains("max_host_effect_pass_gpu_ns=300000"));
 }
+
+#[test]
+fn gpu_residency_completion_history_uses_only_resolved_graph_ends() {
+    let mut state = TimingState::active_for_test(3);
+    state.residency_completions = Some(Box::default());
+    let scope = state.begin_scope(Some(1)).unwrap();
+    let pass = state
+        .begin_pass(scope, pass_metadata(7, RenderPassKind::Composite, 64, None))
+        .unwrap();
+    assert!(state.finish(pass));
+    assert!(matches!(
+        state.poll_front(true, Some((110, 120))),
+        PollOutcome::Ready { .. }
+    ));
+    assert!(
+        !state
+            .residency_completions
+            .as_ref()
+            .unwrap()
+            .contains(scope.scope_id)
+    );
+    assert!(state.finish(scope.total));
+    assert_eq!(state.poll_front(false, None), PollOutcome::NotReady);
+    assert!(
+        !state
+            .residency_completions
+            .as_ref()
+            .unwrap()
+            .contains(scope.scope_id)
+    );
+    assert!(matches!(
+        state.poll_front(true, Some((100, 130))),
+        PollOutcome::Ready { .. }
+    ));
+    assert!(
+        state
+            .residency_completions
+            .as_ref()
+            .unwrap()
+            .contains(scope.scope_id)
+    );
+    let invalid = state.begin_scope(Some(2)).unwrap();
+    assert!(state.finish(invalid.total));
+    assert_eq!(
+        state.poll_front(true, Some((200, 100))),
+        PollOutcome::Invalid
+    );
+    assert!(
+        !state
+            .residency_completions
+            .as_ref()
+            .unwrap()
+            .contains(invalid.scope_id)
+    );
+    let precomputed = state
+        .begin_scope_with_role(Some(3), TimingScopeRole::PrecomputedBuild)
+        .unwrap();
+    assert!(state.finish(precomputed.total));
+    assert!(matches!(
+        state.poll_front(true, Some((200, 300))),
+        PollOutcome::Ready { .. }
+    ));
+    assert!(
+        !state
+            .residency_completions
+            .as_ref()
+            .unwrap()
+            .contains(precomputed.scope_id)
+    );
+    state.invalidate_pending();
+    assert_eq!(state.residency_completions.as_ref().unwrap().latest(), 0);
+    assert!(
+        !state
+            .residency_completions
+            .as_ref()
+            .unwrap()
+            .contains(scope.scope_id)
+    );
+}

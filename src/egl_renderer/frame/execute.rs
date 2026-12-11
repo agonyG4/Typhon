@@ -247,6 +247,14 @@ impl FramePipeline<'_> {
                         self.scene.frame_stats.effect_instances_executed =
                             execution_stats.instances;
                         self.scene.frame_stats.effect_passes_executed = execution_stats.passes;
+                        self.scene.frame_stats.effect_cost_scope_identity =
+                            execution_stats.cost_scope_identity;
+                        self.scene.frame_stats.effect_cost_eligible_passes =
+                            execution_stats.cost_eligible_passes;
+                        self.scene.frame_stats.effect_cost_predicted_passes =
+                            execution_stats.cost_predicted_passes;
+                        self.scene.frame_stats.effect_cost_predicted_ns =
+                            execution_stats.cost_predicted_ns;
                         self.scene.frame_stats.scene_replay_work_overflow_fallbacks =
                             execution_stats.scene_replay_work_overflow_fallbacks;
                         self.scene.frame_stats.blur_downsample_passes =

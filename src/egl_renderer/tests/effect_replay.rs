@@ -7273,3 +7273,136 @@ fn layer_blur_over_layer_blur_samples_the_lower_layer_content() {
         }
     }
 }
+
+// Run alone with TYPHON_EFFECT_GPU_TIMING=1 and
+// TYPHON_EFFECT_GPU_COST_MODEL=1. No DRM ownership or live session changes.
+#[test]
+#[ignore = "manual headless GPU cost calibration; requires real GLES timer queries"]
+fn qualify_gpu_cost_model_headless() {
+    use oblivion_one::effects::{
+        EffectDemandPlannerPolicy, plan_effect_execution_demand_with_policy_and_diagnostics,
+    };
+    use std::time::Instant;
+    let size = (1920u32, 1080u32);
+    let bounds = EffectRect::new(0, 0, size.0, size.1).unwrap();
+    let mut harness = GlesEffectTestHarness::new(size.0, size.1);
+    let renderer_name = unsafe { harness.gl.get_parameter_string(glow::RENDERER) };
+    println!("qualification GL_RENDERER={renderer_name}");
+    assert!(
+        harness
+            .renderer
+            .effect_runtime
+            .effect_gpu_profiler
+            .cost_model_enabled(),
+        "qualification requires supported timer queries and both GPU timing/cost flags"
+    );
+    let background = vec![127u8; (size.0 * size.1 * 4) as usize];
+    harness
+        .renderer
+        .resources
+        .test_create_surface_texture(&harness.gl, 7, size.0, size.1, Some(&background))
+        .unwrap();
+    harness.renderer.scene_state.vertices.clear();
+    harness.renderer.scene_state.commands.clear();
+    push_draw_command(
+        &mut harness.renderer.scene_state.vertices,
+        &mut harness.renderer.scene_state.commands,
+        EglDrawLayer::Surface(7),
+        EglRect::new(0.0, 0.0, size.0 as f32, size.1 as f32),
+        size.0,
+        size.1,
+        OutputFramebufferOrigin::BottomLeft,
+    );
+    harness.renderer.scene_state.scene_geometry_dirty = true;
+    let config = effects::EffectDebugConfig::new(
+        effects::EffectDebugCaptureMode::Replay,
+        effects::EffectDebugKawaseMode::Partial,
+    );
+    let mut frame = 0u64;
+    for (label, rect) in [
+        ("panel", EffectRect::new(100, 100, 600, 150).unwrap()),
+        ("window", EffectRect::new(100, 100, 1400, 820).unwrap()),
+    ] {
+        let (scene, registry) = moving_blur_scene_with_spec(rect, 4.0, 3, 1.0);
+        harness.renderer.set_effect_registry(registry.clone());
+        let oblivion_one::effects::FrameExecutionPlan::EffectGraph(graph) =
+            oblivion_one::effects::compile_frame_execution_plan(
+                &scene,
+                &EffectRegion::empty(),
+                bounds,
+                &registry,
+            )
+            .unwrap()
+        else {
+            panic!("qualification graph missing");
+        };
+        for (name, policy) in [
+            ("legacy", EffectDemandPlannerPolicy::Legacy),
+            ("regional", EffectDemandPlannerPolicy::Regional),
+            ("regional", EffectDemandPlannerPolicy::Regional),
+            ("legacy", EffectDemandPlannerPolicy::Legacy),
+        ] {
+            for index in 0..24 {
+                frame += 1;
+                let trace = effects::EffectExecutionTrace::disabled_for_test().with_frame_context(
+                    Some(frame),
+                    None,
+                    None,
+                    None,
+                );
+                harness.renderer.effect_runtime.effect_trace = trace;
+                let repair = if index % 2 == 0 {
+                    rect
+                } else {
+                    EffectRect::new(rect.x + 20, rect.y + 20, 80, 64).unwrap()
+                };
+                let region = EffectRegion::from_rect(repair);
+                let plan = diagnostic_repaint_plan_for_repairs_in_size(
+                    &[OutputRect::new(
+                        repair.x,
+                        repair.y,
+                        repair.width,
+                        repair.height,
+                    )],
+                    false,
+                    size,
+                );
+                let (demand, diagnostics) =
+                    plan_effect_execution_demand_with_policy_and_diagnostics(
+                        &graph, &region, false, false, policy,
+                    );
+                let selection = effects::select_effect_execution(&graph, &demand);
+                let start = Instant::now();
+                let stats = effects::execute_effect_graph_with_debug_config(
+                    &mut harness.renderer,
+                    &graph,
+                    OutputFramebufferOrigin::BottomLeft,
+                    &plan,
+                    &demand,
+                    &selection,
+                    config,
+                )
+                .unwrap();
+                let submit_ns = start.elapsed().as_nanos();
+                // Test only: drain the work before reading timestamps. Do not
+                // use this as a frame-pacing or async-fence benchmark.
+                unsafe {
+                    harness.gl.finish();
+                }
+                harness
+                    .renderer
+                    .effect_runtime
+                    .effect_gpu_profiler
+                    .collect(&harness.gl, &trace);
+                println!(
+                    "qualification case={label} policy={name} frame={frame} warmup={} host_submit_ns={submit_ns} passes={} eligible={} predicted={} prediction_ns={} diagnostics={diagnostics:?}",
+                    index < 8,
+                    stats.passes,
+                    stats.cost_eligible_passes,
+                    stats.cost_predicted_passes,
+                    stats.cost_predicted_ns
+                );
+            }
+        }
+    }
+}

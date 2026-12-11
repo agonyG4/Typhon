@@ -362,6 +362,49 @@ pub(super) fn checkpoint_causal_stability_plan_for_owners(
                 && pass_composition_boundary_unchanged
                 && pass_owner_unchanged
                 && pass_dependencies_unchanged;
+            // Replay bypasses some presentation attenuation/clipping. Do not
+            // use ordinary opaque-overwrite proofs or geometry transitions to
+            // repair its persistent texture. Require unchanged command
+            // drawing and a complete per-surface damage proof.
+            if runtime.regional_replay_capture
+                && supported_topology
+                && !pass_source_unchanged
+                && pass.checkpoint_dependencies.is_empty()
+                && pass_dependency_history_matches
+                && pass_composition_boundary_unchanged
+                && pass_owner_unchanged
+                && let (Some(baseline), Some(current), Some(surface_damage)) = (
+                    cache_baseline,
+                    current_scene,
+                    scene.current_surface_damage.as_ref(),
+                )
+                && baseline
+                    .scene
+                    .only_surface_content_changed_before(current, draw_end)
+                // The projected surface damage describes ordinary visible
+                // content. Restrict changed draws to exact unscaled sampling
+                // and exclude presentation clipping/owner bypass.
+                && baseline.scene.commands[..draw_end].iter().zip(&current.commands[..draw_end])
+                    .all(|(old, new)| old.pixel_source == new.pixel_source
+                        || (new.sampling == crate::egl_renderer::geometry::SurfaceSampling::ExactNearest
+                            && new.presentation_clip.is_none()
+                            && new.presentation_owner_root.is_none()))
+                && let Some(damage) =
+                    baseline
+                        .scene
+                        .prefix_change_damage(current, draw_end, surface_damage, false)
+                && let Some(texture) = pass
+                    .output
+                    .and_then(|id| graph.textures.iter().find(|texture| texture.id == id))
+                && texture.width == texture.domain.width
+                && texture.height == texture.domain.height
+            {
+                // Include a conservative one-pixel rasterization halo;
+                // the full snapped capture domain, not consumer demand, is
+                // the validity contract of this cache.
+                let damage = damage.expand_clamped_xy(1, 1, texture.domain);
+                plan.replay_capture_damage.insert(pass.id, damage);
+            }
             let unproven_reason = if pass_source_unchanged {
                 None
             } else if cache_baseline.is_none() || current_scene.is_none() {

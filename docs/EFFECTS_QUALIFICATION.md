@@ -9,6 +9,518 @@ This document records the reproducible procedure for the Typhon effects engine.
 It does not convert unit tests, shader-source inspection, or the dry-run matrix
 into hardware qualification.
 
+## P0–P9 render graph review (2026-12-11)
+
+The optimized compiler, topology memo, demand planner, fusion rules, transient
+release schedule and GPU cost diagnostics were reviewed together. A failing
+native-faithful headless GLES Dock fixture exposed an existing mismatch in
+Legacy Full-Kawase debug mode: the causal instance envelope used the logical
+capture region while the full Kawase passes demanded the snapped physical
+capture domain. The diagnostic now includes that domain in causal propagation
+and scene restoration. Checkpoint sample-support pruning is suppressed in Full
+Kawase debug mode; its proof is for normal sampled support. Normal partial
+Kawase demand is unchanged. The failing fixture passes with both planners,
+including Legacy with incremental compilation disabled.
+
+The incremental memo trace now counts the current damage-only refresh before
+reporting a miss. GPU cost records exclude invalid timestamp samples from
+error totals and report their count. Cost and deadline-shadow records can be
+joined by process/run, context_id, scope_id and frame_id; failed resource
+release invalidates the corresponding cost scope.
+
+Validation on Kaiser (RTX 3060 Ti, NVIDIA 620.85.02; surfaceless EGL reports
+NVIDIA GLES renderer), using existing Cargo build artifacts:
+
+| Gate | Passed | Ignored |
+| --- | ---: | ---: |
+| effects library | 274 | 4 |
+| EGL renderer (includes real GLES fixtures) | 1023 | 14 |
+| adaptive buffering library | 89 | 0 |
+| presentation deadline library | 41 | 0 |
+| scheduler library | 57 | 0 |
+| runtime presentation O1 | 5 | 0 |
+| deadline shadow | 3 | 0 |
+
+All above filtered suites completed without failures after correction. Targeted
+Legacy/Regional checkpoint pixel-equivalence, terminal Kawase exact-equivalence,
+and both-planner partial-source tests passed. Binary cargo check and scoped
+whitespace checks passed; existing unrelated compiler warnings remain.
+
+This is source-level and headless GLES qualification, not installed-session
+qualification. The existing compositor was not replaced or restarted. The
+experimental profile marker was absent and no Effects-related overrides were
+present in the inspected running process environment. Regional demand and the
+GPU cost model remain opt-in; P8 remains observation-only. A same-release-binary
+native A/B on the active DRM output, with actual fence/presentation percentiles,
+GPU cost prediction coverage/error and mode/VRR transitions, is still required
+before enabling a new presentation policy or claiming native performance gains.
+The remote shell does not own a controlling TTY; do not launch a competing
+compositor against the live DRM output.
+
+## P10 optimized-profile and headless GPU measurements (2026-12-11)
+
+Run in the existing Cargo target directory (no extra build tree):
+
+```bash
+cargo test --locked --release --lib benchmark_ -- --ignored --nocapture --test-threads=1
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 \
+  cargo test --locked --bin oblivion-one qualify_gpu_cost_model_headless \
+  -- --ignored --nocapture --test-threads=1
+```
+
+The four optimized library benchmarks passed with ThinLTO. Relative times
+are against each benchmark's own reference, not multiplicative improvements
+of whole-frame rendering:
+
+| Component | 1 window | 15 windows | 32 windows |
+| --- | ---: | ---: | ---: |
+| Prepared topology (cold/hot) | 907/71 ns | 12194/576 ns | 24750/1714 ns |
+| Damage-only refresh (full/incremental) | 3.5/1.7 us | 186.4/41.2 us | 549.3/92.7 us |
+| Regional prepared solver (local, before/after) | 1.7/1.6 us | 2.7/2.0 us | 3.0/2.7 us |
+| Fusion optimizer (before/after) | 0.29/0.28 us | 46.23/6.84 us | 161.24/16.69 us |
+
+The 128-window fusion fixture (1152 passes) measured 3450.95/76.98 us.
+The topology benchmark measures cold preparation versus hot exact structural
+lookup. Incremental timings exclude external memo lookup/storage. P4 compares
+old/new regional traversal, not Legacy versus Regional. Other build jobs
+were active during measurement; these are diagnostic timings, not isolated
+hardware throughput claims. The P6/P7 executable benchmarks were not rebuilt
+in release for this pass.
+
+The ignored headless calibration fixture runs a synthetic 1080p GLES pbuffer
+with panel and window blur, alternating large and small repairs and Legacy,
+Regional, Regional, Legacy phases. Each phase runs 24 frames, discarding its
+first eight for reporting. It uses GL finish only in the test to drain timer
+queries, not as a production synchronization strategy. This run used the
+existing debug profile and identified the RTX 3060 Ti via GL_RENDERER. All
+192 frames produced timing and cost records with no dropped spans or disjoint
+invalidations. Across 128 post-warmup frames, 878 valid measured eligible
+passes all had predictions; 18 invalid measurements were excluded. Weighted
+absolute percentage error (sum absolute pass error / sum matched observed
+pass time) was 6.72%. Capture accounted for 95.57% of accumulated graph time;
+matched predicted work accounted for only 3.76%. Thus high prediction coverage
+by eligible pass count does NOT establish whole-frame cost coverage. The
+observational deadline policy must remain non-authoritative.
+
+| Headless fixture | GPU p50 | GPU p95 | Pass prediction WAPE |
+| --- | ---: | ---: | ---: |
+| Panel Legacy | 1209 us | 3139 us | 15.57% |
+| Panel Regional | 1175 us | 7876 us | 7.84% |
+| Window Legacy | 1315 us | 6871 us | 4.44% |
+| Window Regional | 1310 us | 5735 us | 3.84% |
+
+32 post-warmup frames per row; concurrent compilation/live compositor work
+make tail comparisons unsuitable for a promotion decision. No actual
+presentation/fence timings are generated by this pbuffer fixture. The live
+installed DRM compositor was queried read-only: 1920x1080 at 164.999 Hz,
+cumulative host render p50/p95/p99 1/2/5 ms. This is not a workload-matched
+before/after measurement. PID 1030 remained unchanged, no new executable
+was installed, and no runtime policy was changed. A native same-binary A/B
+still requires intentional live-session qualification.
+
+## P12 adaptive capture cost qualification (2026-12-11)
+
+The optional P12 policy chooses between two correct capture materializations.
+It leaves zero-copy authority with the P11 causal proof. The GPU timing
+history is separate from the shader model and only trains from successful,
+complete, non-disjoint graph scopes. Missing history falls back to the
+geometry heuristic. No forced exploration or new timer queries.
+
+Reproduce the cold-policy headless benchmark with the existing debug build:
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_ADAPTIVE_CAPTURE_COST=0 TYPHON_EFFECT_GPU_COST_MODEL=0 cargo test --locked --bin oblivion-one benchmark_adaptive_capture_cost_headless -- --ignored --nocapture --test-threads=1
+```
+
+The fixture toggles P12 geometry selection internally, with learned overrides
+disabled for controlled A/B. The RTX 3060 Ti ran 256 frames per round, in ABBA
+phases of 32 frames, discarding eight per phase (48 measured per case/policy).
+The first round exposed a repeatable 1420.8 us full-capture GPU median when
+calling glInvalidateFramebuffer immediately before full clear. The hint was
+removed (clear already defines the attachment); the next round measured
+6.144 us for that case. A final repeat without concurrent compilation:
+
+| Workload | P11 pixels | P12 pixels | P11 GPU p50/p95 (us) | P12 GPU p50/p95 (us) | P11 host p50 (us) | P12 host p50 (us) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Small repair | 36 | 36 | 6.144/7.168 | 6.144/6.144 | 68.543 | 69.264 |
+| Dense fragmented repair | 17920 | 19200 | 6.144/7.168 | 6.144/7.168 | 87.826 | 73.894 |
+
+All 256 final root timing records were present, with no dropped spans or
+disjoint invalidations. This is a tiny synthetic GLES target (160x120),
+with test-only GL finish to drain timestamps. No native frame pacing or
+production latency improvement is established. The history confidence and
+scope failure handling have synthetic timestamp coverage; measured selection
+in the active DRM session remains unqualified. P11/P12 remain opt-in. The
+installed compositor was not modified or restarted.
+
+## P13 shared capture qualification (2026-12-11)
+
+Reproduce the same-binary GLES headless A/B on existing debug artifacts:
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=0 TYPHON_EFFECT_SHARED_CAPTURE_DEDUP=0 cargo test --locked --bin oblivion-one benchmark_shared_capture_dedup_headless -- --ignored --nocapture --test-threads=1
+```
+
+The test toggles the policy internally in ABBA phases (32 frames per phase,
+first eight discarded). RTX 3060 Ti, 160x120 fixture; 256 frames and 384
+physical capture timestamps, no dropped or disjoint spans. Target content
+uses two distinct effect instances; the backdrop fixture uses two Source
+nodes in one effect program and invalidates checkpoint contents between frames.
+GL finish is test-only for query drainage. Timings are per-frame sum of
+capture spans, host capture time and enclosing graph test call (not DRM pacing).
+
+| Workload | Pixels before/after | GPU p50 before/after (us) | Capture host p50 before/after (us) | Test call host p50 before/after (us) |
+| --- | ---: | ---: | ---: | ---: |
+| Target content | 8960/4480 | 13.312/7.168 | 129.780/65.983 | 582.389/523.151 |
+| Scene backdrop | 38400/19200 | 11.264/6.144 | 123.811/65.594 | 448.825/399.784 |
+
+48 measured frames per case and policy. Target-content acquisitions 4 to 3;
+backdrop acquisitions remain 1 because the existing persistent cache already
+owned the shared storage. Dedicated GLES regressions cover same-source
+sharing, different-source rejection, full output equivalence, one persistent
+owner, and conservative budget fallback with no leaked transient lease.
+No active compositor installation/restart or policy changes. This small
+headless debug benchmark does not establish native session performance;
+P13 remains opt-in, with full materialization and strict source eligibility.
+
+## P14 shared blur qualification (2026-12-11)
+
+Same-binary headless debug A/B with P13 enabled throughout and P14 toggled
+internally (ABBA, 64 frames per phase, first 16 discarded):
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=0 TYPHON_EFFECT_SHARED_BLUR_DEDUP=0 cargo test --locked --bin oblivion-one benchmark_shared_blur_dedup_headless -- --ignored --nocapture --test-threads=1
+```
+
+RTX 3060 Ti, two effects reading the same target content, two Kawase levels,
+160x120 output and 80x56 capture. 256 complete graph timing records; 96
+post-warmup frames per policy; no dropped spans or disjoint invalidations.
+
+| Metric | P13 | P14 |
+| --- | ---: | ---: |
+| Kawase stages executed | 8 | 4 |
+| Physical graph passes | 11 | 7 |
+| Resource acquisitions | 9 | 5 |
+| Kawase texels processed | 14000 | 7000 |
+| Sum of Kawase GPU spans p50 / p95 (us) | 52.224 / 54.272 | 26.624 / 27.648 |
+| Graph GPU scope p50 / p95 (us) | 76.800 / 76.800 | 44.032 / 45.056 |
+| Enclosing host test call p50 / p95 (us) | 927.800 / 979.990 | 718.585 / 763.345 |
+
+The pool retained 64960 to 73920 bytes in P13 phases and 73920 bytes in P14
+phases. These are pool residency observations, not isolated peak VRAM savings.
+Exact pixel comparison passed for identical chains, different radius, scale,
+source, canonical final upsample variant, partial regional demand, and
+budget fallback. No production GL finish was introduced; the test drains
+queries explicitly. Native DRM performance remains unqualified; P14 stays
+opt-in. No active compositor replacement or restart.
+
+## P15 whole-chain qualification (2026-12-11)
+
+Reproduce the headless same-binary debug benchmark, P13/P14 on, P15 toggled
+internally in ABBA order, fresh GL resource pool per phase:
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=0 TYPHON_EFFECT_WHOLE_CHAIN_DEDUP=0 cargo test --locked --bin oblivion-one benchmark_whole_chain_dedup_headless -- --ignored --nocapture --test-threads=1
+```
+
+RTX 3060 Ti, 160x120 output; 256 frames, 96 measured per policy after warmup,
+256 complete graph timing records, zero dropped/disjoint spans. The cold
+pool results and final timings are:
+
+| Metric | P14 | P15 |
+| --- | ---: | ---: |
+| Extended owner bytes (planned) | 73920 | 35840 |
+| Effect pool allocation peak (bytes) | 73920 | 64960 |
+| Physical passes / acquisitions | 7 / 5 | 7 / 5 |
+| Kawase GPU p50 / p95 (us) | 26.624 / 27.648 | 26.624 / 27.648 |
+| Graph GPU p50 / p95 (us) | 44.032 / 45.056 | 44.032 / 44.032 |
+| Enclosing host test call p50 / p95 (us) | 732.048 / 746.913 | 718.027 / 756.586 |
+
+Initial timings during concurrent compilation regressed and were not treated
+as qualification. The final measurement does not establish consistent CPU
+latency improvement (p95 slightly worse). The robust measured benefit is
+51.5% less planned owner storage and 12.1% lower fixture pool peak, without
+increased physical GPU work. Pixel-exact GLES regressions cover equivalent
+chains, incompatible radius, low budget, final shader variant and partial
+regional outputs. The new proof indexes unique consumers and last-use
+positions and uses inline bounded chain lists. This is not total VRAM or
+native session qualification; policy remains opt-in and no active compositor
+installation or restart was performed.
+
+## P16 adaptive resource scheduling qualification (2026-12-11)
+
+Reproduce the same-binary debug GLES headless A/B, with P13-P15 on and P16
+switched inside the test. Fresh pools per ABBA phase, warm independent graph
+before sharing; 64 frames per phase, 16 discarded:
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=0 TYPHON_EFFECT_ADAPTIVE_GRAPH_RESOURCES=0 cargo test --locked --bin oblivion-one benchmark_adaptive_graph_resources_headless -- --ignored --nocapture --test-threads=1
+```
+
+RTX 3060 Ti, 160x120 fixture. 512 frames and 512 GPU timing records, 96
+post-warmup frames per policy/budget; zero dropped or disjoint spans. Final
+measurement after adding the cheap sufficient-bound fast path:
+
+| Pool budget | Metric | P15 | P16 |
+| --- | --- | ---: | ---: |
+| 90000 bytes | Passes / acquisitions | 12 / 10 | 7 / 5 |
+| 90000 bytes | Graph GPU p50 / p95 (us) | 82.944 / 83.968 | 44.032 / 45.056 |
+| 90000 bytes | Host test call p50 / p95 (us) | 1107.149 / 1135.495 | 783.636 / 830.190 |
+| 128 MiB | Passes / acquisitions | 7 / 5 | 7 / 5 |
+| 128 MiB | Graph GPU p50 / p95 (us) | 44.032 / 45.056 | 44.032 / 45.056 |
+| 128 MiB | Host test call p50 / p95 (us) | 726.874 / 760.896 | 738.183 / 810.327 |
+
+Pool peak 64960 bytes and zero evictions in all measured phases. The detailed
+fallback envelope was 80640 bytes at the tight budget and was not needed at
+128 MiB. The initial unconditional detailed estimator increased abundant-budget
+host p50 by about 5.4%; the fast path reduced that difference to about 1.6%
+in the final run, but p95 remained higher (6.5%). No consistent latency gain
+is established at the abundant budget. Dedicated tests cover interval-reference
+agreement, malformed metadata, sparse pass IDs and inclusive endpoints, exact
+80640-byte admission, warm 90000/100000-byte pools, and rejection with an
+unrelated non-evictable 32768-byte lease. Pixel-exact comparison and lease
+cleanup passed. This is not total VRAM or native DRM qualification. P16
+remains opt-in; no installed binary or active compositor session changes.
+
+## P17 selective resource admission qualification (2026-12-11)
+
+Reproduce the headless same-binary debug GLES benchmark (P13-P16 on; P17
+switched internally; fresh pools in ABBA phases; 64 frames per phase, first
+16 excluded from timings):
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=0 TYPHON_EFFECT_SELECTIVE_RESOURCE_ADMISSION=0 cargo test --locked --bin oblivion-one benchmark_selective_resource_admission_headless -- --ignored --nocapture --test-threads=1
+```
+
+RTX 3060 Ti, 160x120 output, four target-content effects in two interleaved
+whole-chain groups (80x56 and 64x48). Final repeat without concurrent Cargo
+compilation: 512 frames, 512 graph GPU records, 96 measured frames per policy
+and budget; zero dropped or disjoint spans.
+
+| Budget | Metric | P16 | P17 |
+| --- | --- | ---: | ---: |
+| 90000 bytes | Executed physical passes / acquisitions | 24 / 20 | 19 / 15 |
+| 90000 bytes | Host test call p50 / p95 (us) | 4056.555 / 5275.642 | 2875.671 / 3679.330 |
+| 90000 bytes | Graph GPU p50 / p95 (us) | 3447.296 / 4525.056 | 1766.400 / 2362.368 |
+| 90000 bytes | Cumulative evictions per 64-frame phase | 1034 | 527 |
+| 90000 bytes | Pool allocation peak (bytes) | 89536 | 89536 |
+| 128 MiB | Executed physical passes / acquisitions | 14 / 10 | 14 / 10 |
+| 128 MiB | Host test call p50 / p95 (us) | 1378.514 / 1580.345 | 1406.612 / 1540.531 |
+| 128 MiB | Graph GPU p50 / p95 (us) | 86.016 / 92.160 | 86.016 / 92.160 |
+
+At 90/100 kB the full fallback envelope is 105216 bytes; P17 admits the
+smaller group (24576 bytes of extended owner storage) with a 69376-byte
+fallback envelope. At 60 kB neither fits; at 110/130 kB both fit and selective
+trials are bypassed. Dedicated tests cover pixel-exact output, lease cleanup,
+rejection rollback, transitive component grouping, deterministic ranking,
+invalid trial estimates and bounded trial counts. The tight budget induces
+allocation churn; the reduction in GPU and host timing includes avoiding
+that churn and is not a claim about isolated Kawase shader throughput. At
+128 MiB the GPU work is unchanged; CPU median is about 2.0% higher and p95
+about 2.5% lower, not a demonstrated consistent latency gain. No total VRAM
+or native DRM qualification. P17 remains opt-in; active binary/session
+unchanged.
+
+## P18 graph-aware pressure eviction qualification (2026-12-11)
+
+Reproduce the same-binary headless debug GLES benchmark, with P13-P17 enabled
+and the forecast toggled internally in ABBA phases (64 frames per phase, first
+16 excluded from timing; fresh pool per phase):
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=0 TYPHON_EFFECT_GRAPH_EVICTION_FORECAST=0 cargo test --locked --bin oblivion-one benchmark_graph_eviction_forecast_headless -- --ignored --nocapture --test-threads=1
+```
+
+RTX 3060 Ti, same 160x120 interleaved sharing fixture as P17. Final repeat
+without observed concurrent Cargo compilation: 512 frames, 512 GPU timing
+records, 96 post-warmup frames per policy and budget; zero dropped/disjoint
+spans. Allocation counters are cumulative per 64-frame phase, including the
+initial independent graph warmup.
+
+| Budget | Metric | P17 | P18 |
+| --- | --- | ---: | ---: |
+| 90000 bytes | Physical passes | 19 | 19 |
+| 90000 bytes | Evictions | 527 | 330 |
+| 90000 bytes | Allocations | 532 | 335 |
+| 90000 bytes | Reuse hits | 448 | 645 |
+| 90000 bytes | Pool peak (bytes) | 89536 | 89536 |
+| 90000 bytes | Host test call p50/p95 (us) | 2708.780/3105.409 | 2382.092/2866.544 |
+| 90000 bytes | Graph GPU p50/p95 (us) | 1706.496/2093.056 | 1854.464/2307.072 |
+| 128 MiB | Evictions / allocations | 0 / 8 | 0 / 8 |
+| 128 MiB | Graph GPU p50/p95 (us) | 86.016/87.040 | 86.016/93.184 |
+| 128 MiB | Host test call p50/p95 (us) | 1367.877/1412.487 | 1362.095/1429.543 |
+
+The tight-budget forecast reduces evictions by 37.4%, allocations by 37.0%,
+and host median by 12.1%, but GPU scope median rises by 8.7% and p95 by 10.2%.
+The initial round also showed higher GPU timing despite lower churn. The
+final capture median rises from 1576.960 to 1681.408 us, while downsample and
+upsample medians decrease from 47.104/45.056 to 41.984/41.984 us. This locates
+the regression predominantly in capture timing; its underlying driver or
+allocation mechanism is not established. CPU/GPU scopes can include command
+submission gaps and allocation effects, not just shader throughput. At 128
+MiB forecast construction was bypassed. Pixel equivalence, budget compliance,
+active-lease protection and normal scope cleanup passed dedicated tests.
+No native DRM or release timing qualification; P18 remains opt-in. Installed
+compositor and live session are unchanged.
+
+## P19 cost-aware eviction qualification (2026-12-11)
+
+Same-binary three-policy headless debug GLES comparison, P13-P17 on;
+P17 LRU, P18 forecast, P19 cost-aware forecast in 0/1/2/2/1/0 order.
+Fresh pools per phase, 64 frames per phase, 16 discarded for timing:
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=0 TYPHON_EFFECT_COST_AWARE_EVICTION=0 cargo test --locked --bin oblivion-one benchmark_cost_aware_eviction_headless -- --ignored --nocapture --test-threads=1
+```
+
+RTX 3060 Ti, P17 160x120 fixture, 90 kB and 128 MiB budgets. Final repeat:
+768 frames and 768 GPU timing records, 96 post-warmup frames per policy
+and budget, no dropped/disjoint spans. Counts include independent warmup
+and all 64 frames in a phase. Test-only allocation format counters count
+successful GL object realization, not allocation residency on the driver.
+
+| Budget | Metric | P17 | P18 | P19 |
+| --- | --- | ---: | ---: | ---: |
+| 90000 bytes | Evictions | 527 | 330 | 266 |
+| 90000 bytes | Allocations | 532 | 335 | 272 |
+| 90000 bytes | RGBA8 allocations | 133 | 131 | 72 |
+| 90000 bytes | RGBA16F allocations | 399 | 204 | 200 |
+| 90000 bytes | Reuse hits | 448 | 645 | 708 |
+| 90000 bytes | Estimated evicted bytes | 7202688 | 6027904 | 5342336 |
+| 90000 bytes | Host p50/p95 (us) | 2686.693/3077.236 | 2357.688/2832.282 | 2277.108/2695.687 |
+| 90000 bytes | Graph GPU p50/p95 (us) | 1683.968/2083.840 | 1826.816/2277.376 | 1788.928/2083.840 |
+| 90000 bytes | Capture GPU p50/p95 (us) | 1557.504/1647.616 | 1685.504/1737.728 | 1666.560/1715.200 |
+| 128 MiB | Evictions / allocations | 0 / 8 | 0 / 8 | 0 / 8 |
+| 128 MiB | Host p50/p95 (us) | 1368.068/1391.155 | 1378.005/1453.346 | 1373.957/1407.776 |
+| 128 MiB | Graph GPU p50/p95 (us) | 86.016/86.016 | 86.016/86.016 | 86.016/86.016 |
+
+Tight-budget physical passes and allocation peak were identical (19 and
+89536 bytes). The first round reproduced the same allocation counts, with
+GPU medians 1668.096/1815.552/1786.880 us. P18 primarily avoided RGBA16F
+allocations, whereas P19 also reduces RGBA8 churn. Reduced churn alone does
+not explain the capture GPU regression; the driver mechanism remains
+unestablished. P19 recovers the P17 GPU p95 in the final repeat, but median
+remains 6.2% higher. P19 improves CPU median and allocation counts versus
+both baselines. No added GPU synchronization, no native DRM or optimized
+profile qualification. P19 remains opt-in; do not promote solely on these
+results. Installed compositor and session unchanged.
+
+## P20 GPU completion-aware residency qualification (2026-12-11)
+
+Run the real-GL preference regression and the same-binary headless debug
+ABBA benchmark with P13-P19 enabled internally and P20 toggled:
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=0 TYPHON_EFFECT_GPU_AWARE_RESIDENCY=0 cargo test --locked --bin oblivion-one gpu_residency -- --ignored --nocapture --test-threads=1
+```
+
+RTX 3060 Ti, 160x120 interleaved fixture, fresh pools per phase, 64 frames
+per phase, first 16 excluded. Test-only GL finish drains the already-issued
+timestamps. Final benchmark after removal of the pressure-victim penalty:
+512 frames, 512 graph timing records, 96 measured frames per policy and
+budget, zero dropped or disjoint spans.
+
+| Budget | Metric | P19 | P20 |
+| --- | --- | ---: | ---: |
+| 90000 bytes | Host p50/p95 (us) | 3110.267/4568.162 | 3187.130/4875.803 |
+| 90000 bytes | Graph GPU p50/p95 (us) | 2295.296/4494.336 | 2351.104/3971.072 |
+| 90000 bytes | Capture GPU p50/p95 (us) | 1893.376/3304.448 | 2104.832/3432.448 |
+| 90000 bytes | Evictions, two phases | 270/276 | 271/266 |
+| 90000 bytes | Allocations, two phases | 276/282 | 277/272 |
+| 128 MiB | Host p50/p95 (us) | 1814.248/2684.425 | 1899.938/3064.186 |
+| 128 MiB | Graph GPU p50/p95 (us) | 86.016/93.184 | 87.040/94.208 |
+| 128 MiB | Evictions / allocations | 0 / 8 | 0 / 8 |
+
+P20 telemetry on measured frames: at 90 kB 475 ready reuses, 576 unobserved,
+0 unknown, 0 preferred changes and 288 unobserved evictions; at 128 MiB
+768 ready, 192 unobserved and zero other counters. No actual alternative
+idle candidate was selected in this graph fixture; the separate real GLES
+regression demonstrates selection of a second, known-completed exact-key
+allocation over the first unobserved idle allocation, with two allocations
+and zero outstanding leases. Synthetic tests reject missing, invalid,
+precomputed and disjoint completion evidence and exercise bounded expiry,
+unknown state and normal reuse fallback. Pixel comparisons and pool budget
+checks passed in the benchmark. Two earlier A/B rounds using an experimental
+25 percent cost penalty for recently unobserved pressure victims showed
+inconsistent timing and increased churn; that penalty was removed. The final
+results likewise establish no consistent CPU/GPU latency improvement.
+Allocation variation is compatible with P19's learned host-cost ranking;
+no victim ranking change remains. The fixture's inter-frame finish and
+small number of duplicate idle keys do not qualify pipelined native DRM
+behavior. P20 remains opt-in; active compositor/session unchanged.
+
+## P21 adaptive scalar texture format qualification (2026-12-11)
+
+Same-binary headless debug ABBA comparison, fresh pools per phase. The
+160x120 fixture has an 80x56 target-content capture, a scalar-producing
+ColorMatrix, and a three-level ordinary Kawase chain with translucent
+nonuniform source pixels. P21 toggled internally; 64 frames per phase,
+first 16 excluded. Reproduce:
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=0 TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS=0 cargo test --locked --bin oblivion-one benchmark_adaptive_texture_format_headless -- --ignored --nocapture --test-threads=1
+```
+
+RTX 3060 Ti, 256 graph timing records, 96 post-warmup frames per policy,
+zero dropped/disjoint spans. Final repeat without observed concurrent
+compilation at launch:
+
+| Metric | RGBA16F | P21 R16F for proven scalar data |
+| --- | ---: | ---: |
+| Graph GPU p50/p95 (us) | 69.632/70.656 | 63.488/69.632 |
+| Kawase GPU p50/p95 (us) | 39.936/44.032 | 38.400/43.008 |
+| Host test call p50/p95 (us) | 945.101/1557.983 | 1020.317/1821.201 |
+| Physical passes / allocations | 9 / 5 | 9 / 5 |
+| Pool estimated allocation peak (bytes) | 65520 | 29820 |
+| Compact bindings / nominal saved bytes per execution | 0 / 0 | 7 / 70980 |
+
+Dedicated GLES regressions compare full output bytes with independently
+allocated pools: standalone scalar matrix peak 53760 -> 26880 bytes;
+2-level chain 64960 -> 29680; 3-level chain 65520 -> 29820; ordinary
+non-scalar matrix/blur 64960 -> 64960. They also cover different matrix
+rows, legacy exclusion, and two scalar effects in the same graph with
+P13-P19 policies enabled. No checked-out leases remain. These results
+establish reduced nominal storage for the narrow scalar workload, not
+physical driver VRAM savings or general blur bandwidth savings. The final
+GPU median improves 8.8%, but host median increases 8.0% and p95 increases
+16.9%; the earlier run had concurrent compilation and likewise did not
+establish a host speedup. No native DRM/release qualification or automatic
+promotion. Ordinary colored blur remains RGBA16F. Installed compositor
+and active session unchanged.
+
+## P22 physical resource plan memoization qualification (2026-12-11)
+
+The debug CPU microbenchmark constructs a nominal peak and release schedule,
+then performs four lifetime-extension envelope trials per iteration. The
+uncached path rebuilds and validates the lifetime index each time; the
+memoized path verifies the structural key and reuses its immutable index.
+256 iterations per phase in ABBA order. Run:
+
+```bash
+cargo test --locked --bin oblivion-one benchmark_physical_plan_memo -- --ignored --nocapture --test-threads=1
+```
+
+Kaiser, i5-10400F, existing debug test binary. Means of the two phase means:
+
+| Synthetic windows | Uncached (us) | Memoized (us) | Ratio |
+| ---: | ---: | ---: | ---: |
+| 3 | 157.233 | 24.907 | 6.31x |
+| 15 | 657.133 | 113.035 | 5.81x |
+| 32 | 1420.573 | 242.225 | 5.86x |
+| 128 | 6852.915 | 1208.608 | 5.67x |
+
+Concurrent compilation was observed during this qualification interval.
+These are debug microbenchmark figures, not release or native frame times;
+the workload deliberately exercises four envelope trials and is not the
+all-fit fast path. Three dedicated tests passed: damage-only reuse, layout/
+semantic invalidation and LRU eviction, exact release order, equal fallback
+envelopes and invalid metadata rejection; GLES selective admission at 90 kB
+and 128 MiB; scalar-format proof invalidation after matrix changes. The
+five existing adaptive-resource tests also passed. Image bytes and lease
+cleanup remained equivalent. The memo reuses immutable planning metadata,
+not sharing decisions, live leases or current budget admission. Policy is
+opt-in; no installed binary or live session changes.
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with
@@ -43,9 +555,11 @@ required to establish performance.
 ## Terminal Kawase Composite Fusion (Milestone 2A)
 
 The same-binary control is
-`TYPHON_EFFECT_TERMINAL_BLUR_FUSION=off|on`. Unset, `off`, and unknown values
-select `off`; values are trimmed and case-insensitive. Unknown values warn
-once per process. The default remains `off` during qualification.
+`TYPHON_EFFECT_TERMINAL_BLUR_FUSION=off|on`. The current source defaults to
+`on`; explicit `off` and unknown values select `off`. Values are trimmed and
+case-insensitive. Unknown values warn once per process. Set both alternatives
+explicitly during qualification; the historical native qualification status
+below does not establish a performance result for the current source.
 
 This is an exact causal physical-rendering optimization. It keeps each
 window's existing scene capture and checkpoint dependencies, and does not
@@ -60,8 +574,8 @@ blending, framebuffer orientation, and damage scissors.
 existing full-Kawase diagnostic continues to show the unfused stages. The
 legacy terminal shader remains experimental as Composite variant 1. The exact
 canonical terminal shader is prewarmed as Composite variant 2. Both are
-prewarmed during runtime initialization; terminal fusion remains Off by
-default.
+prewarmed during runtime initialization. The current source defaults to On;
+Full-Kawase diagnostics still suppress fusion.
 
 `TYPHON_EFFECT_CANONICAL_BLUR_SEMANTICS=canonical` together with
 `TYPHON_EFFECT_TERMINAL_BLUR_FUSION=on` is an exact-rendering combination.
@@ -95,10 +609,10 @@ comparable A/B evidence.
 ## Canonical blur semantics (Milestone C)
 
 `TYPHON_EFFECT_CANONICAL_BLUR_SEMANTICS=legacy|canonical` selects the
-coordinate and offscreen-write semantics for effect rendering. Unset and
-unknown values select `legacy`; values are trimmed and matched without regard
-to case. Unknown and non-UTF8 values warn once per process. The default remains
-`legacy`.
+coordinate and offscreen-write semantics for effect rendering. The current
+source defaults to `canonical`; unknown and non-UTF8 values select `legacy`
+and warn once per process. Values are trimmed and matched without regard to
+case. Pin the value explicitly for A/B measurements.
 
 `canonical` uses pixel-center coordinates for the final Dual Kawase upsample
 and effect-local pixel-center coordinates for built-in procedural Noise. It

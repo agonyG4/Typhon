@@ -4,7 +4,27 @@ use super::*;
 pub(crate) struct EffectExecutionStats {
     pub instances: usize,
     pub passes: usize,
+    pub cost_scope_identity: Option<(u64, u64)>,
+    pub cost_eligible_passes: usize,
+    pub cost_predicted_passes: usize,
+    pub cost_predicted_ns: u64,
     pub scene_captures: usize,
+    pub shared_capture_reuses: usize,
+    pub shared_blur_reuses: usize,
+    pub whole_chain_reuses: usize,
+    pub whole_chain_elided_passes: usize,
+    pub shared_owner_bytes: u64,
+    pub shared_fallback_peak_bytes: Option<u64>,
+    pub graph_eviction_forecast_active: bool,
+    pub physical_plan_memo_hit: bool,
+    pub compact_texture_bindings: usize,
+    pub compact_nominal_bytes_saved: u64,
+    pub gpu_residency: super::super::resources::GpuResidencyStats,
+    pub shared_admission_groups: usize,
+    pub shared_admitted_groups: usize,
+    pub shared_admitted_owner_bytes: u64,
+    pub shared_blur_saved_pixels: u64,
+    pub shared_capture_saved_pixels: u64,
     /// Physical target-texture pixels covered by executed capture regions.
     /// This is execution work, not the allocated texture area.
     pub capture_execution_pixels: u64,
@@ -451,6 +471,7 @@ pub(super) fn ensure_pass_textures(
     pass: &CompiledRenderPass,
     textures: &mut rustc_hash::FxHashMap<GraphTextureId, GraphTextureBinding>,
     stats: &mut EffectExecutionStats,
+    compact: &rustc_hash::FxHashSet<GraphTextureId>,
 ) -> RendererResult<()> {
     for texture_id in pass.inputs.iter().copied().chain(pass.output) {
         let plan = graph_texture(graph, texture_id)?;
@@ -464,10 +485,24 @@ pub(super) fn ensure_pass_textures(
         if plan.source == GraphTextureSource::Output || textures.contains_key(&texture_id) {
             continue;
         }
-        let realized = renderer
-            .runtime
-            .effect_resources
-            .acquire_plan(renderer.gl, plan)?;
+        let realized = if compact.contains(&texture_id) {
+            let texture = renderer
+                .runtime
+                .effect_resources
+                .acquire_compact_plan(renderer.gl, plan)?;
+            stats.compact_texture_bindings = stats.compact_texture_bindings.saturating_add(1);
+            stats.compact_nominal_bytes_saved = stats.compact_nominal_bytes_saved.saturating_add(
+                u64::from(plan.width)
+                    .saturating_mul(u64::from(plan.height))
+                    .saturating_mul(6),
+            );
+            texture
+        } else {
+            renderer
+                .runtime
+                .effect_resources
+                .acquire_plan(renderer.gl, plan)?
+        };
         textures.insert(texture_id, GraphTextureBinding::transient(realized));
         stats.resource_acquisitions = stats.resource_acquisitions.saturating_add(1);
     }

@@ -15,6 +15,11 @@ use oblivion_one::effects::{
 use super::super::CheckpointCausalState;
 use super::super::checkpoint::EglCheckpointCommandCausalSnapshot;
 
+mod gpu_completion;
+pub(crate) use gpu_completion::GpuResidencyStats;
+mod graph_eviction;
+mod physical_plan;
+pub(crate) use physical_plan::PhysicalResourcePlan;
 mod scratch_gl;
 mod scratch_pool;
 mod scratch_residency;
@@ -96,6 +101,8 @@ fn parse_budget_override(name: &str) -> Result<Option<u64>, ()> {
 pub enum EffectTextureFormat {
     Rgba8,
     Rgba16Float,
+    /// Scalar FP16 storage, sampled with RRRR texture swizzle.
+    R16FloatReplicated,
 }
 
 impl EffectTextureFormat {
@@ -103,6 +110,7 @@ impl EffectTextureFormat {
         match self {
             Self::Rgba8 => 4,
             Self::Rgba16Float => 8,
+            Self::R16FloatReplicated => 2,
         }
     }
 }
@@ -350,6 +358,7 @@ pub struct PooledEffectTexture {
     pub key: EffectTextureKey,
     pub bytes: u64,
     last_used: u64,
+    last_graph_scope: u64,
     checked_out: bool,
     purpose: EffectTexturePurpose,
     scratch_epoch: u64,
@@ -372,6 +381,8 @@ pub(crate) enum GraphTextureBindingOwnership {
     FrameTransient,
     CheckpointCache,
     PrecomputedBackdropAlias,
+    /// Borrowed from a frame-local capture owner; never releases the lease.
+    SharedCaptureAlias,
     /// Owned by the retained effect output cache; never returned to the pool
     /// by graph texture release.
     RetainedOutput,
@@ -395,6 +406,13 @@ impl GraphTextureBinding {
         Self {
             texture,
             ownership: GraphTextureBindingOwnership::CheckpointCache,
+        }
+    }
+
+    pub(crate) fn shared_capture_alias(texture: PooledEffectTexture) -> Self {
+        Self {
+            texture,
+            ownership: GraphTextureBindingOwnership::SharedCaptureAlias,
         }
     }
 
@@ -610,6 +628,11 @@ pub struct EffectResourcePool {
     retirement_count: usize,
     event_counters: crate::gpu_residency::GenerationEventCounters,
     scratch_residency: scratch_residency::ScratchResidencyState,
+    graph_eviction_forecast: Option<graph_eviction::GraphEvictionForecast>,
+    recreation_history: Option<Box<graph_eviction::RecreationHistory>>,
+    gpu_residency: Option<Box<gpu_completion::GpuResidency>>,
+    #[cfg(test)]
+    graph_allocation_formats: [u64; 2],
 }
 
 impl EffectResourcePool {
@@ -642,6 +665,11 @@ impl EffectResourcePool {
             retirement_count: 0,
             event_counters: crate::gpu_residency::GenerationEventCounters::new(generation),
             scratch_residency: scratch_residency::ScratchResidencyState::default(),
+            graph_eviction_forecast: None,
+            recreation_history: None,
+            gpu_residency: None,
+            #[cfg(test)]
+            graph_allocation_formats: [0; 2],
         })
     }
 
@@ -733,68 +761,147 @@ impl EffectResourcePool {
     }
 
     fn evict_until_fits(&mut self, requested_bytes: u64) {
-        while self.current_bytes.saturating_add(requested_bytes) > self.budget_bytes {
-            let candidate = self
-                .textures
-                .values()
-                .flatten()
-                .filter(|texture| !texture.checked_out)
-                .map(|texture| {
-                    let protected_scratch = texture.purpose == EffectTexturePurpose::Scratch
-                        && self.scratch_residency.protects_epoch(texture.scratch_epoch);
-                    let tier = match (texture.purpose, protected_scratch) {
-                        (EffectTexturePurpose::Scratch, false) => 0_u8,
-                        (EffectTexturePurpose::Scratch, true) => 2,
-                        _ => 1,
-                    };
-                    (
-                        tier,
-                        texture.last_used,
-                        texture.id,
-                        texture.bytes,
+        if self.current_bytes.saturating_add(requested_bytes) <= self.budget_bytes {
+            return;
+        }
+        // Rank idle candidates once, using the existing pressure policy.
+        // Never select checked-out textures, including retained/cache owners.
+        let mut candidates = smallvec::SmallVec::<
+            [(std::cmp::Reverse<usize>, u8, u64, u64, u64, bool, u64, bool); 8],
+        >::new();
+        let cost_forecast = self
+            .graph_eviction_forecast
+            .as_ref()
+            .filter(|f| f.cost_aware);
+        for texture in self
+            .textures
+            .values()
+            .flatten()
+            .filter(|texture| !texture.checked_out)
+        {
+            let protected_scratch = texture.purpose == EffectTexturePurpose::Scratch
+                && self.scratch_residency.protects_epoch(texture.scratch_epoch);
+            let tier = match (texture.purpose, protected_scratch) {
+                (EffectTexturePurpose::Scratch, false) => 0,
+                (EffectTexturePurpose::Scratch, true) => 2,
+                _ => 1,
+            };
+            let next_use = self
+                .graph_eviction_forecast
+                .as_ref()
+                .map_or(0, |forecast| forecast.next_use(texture.key));
+            let unobserved = self
+                .gpu_residency
+                .as_ref()
+                .is_some_and(|r| r.classify(texture) == gpu_completion::Completion::Unobserved);
+            candidates.push((
+                std::cmp::Reverse(next_use),
+                tier,
+                texture.last_used,
+                texture.id,
+                texture.bytes,
+                protected_scratch,
+                cost_forecast.map_or(0, |f| {
+                    f.loss(
+                        texture,
+                        self.recreation_history.as_deref(),
+                        self.clock,
                         protected_scratch,
                     )
-                })
-                .min();
-            let Some((_, _, id, bytes, protected_scratch)) = candidate else {
-                break;
-            };
-            if self.remove_texture(id) {
-                self.pending_evicted_ids.push_back(id);
-                self.eviction_count = self.eviction_count.saturating_add(1);
-                self.pressure_evicted_estimated_bytes =
-                    self.pressure_evicted_estimated_bytes.saturating_add(bytes);
-                if protected_scratch {
-                    self.protected_pressure_eviction_count =
-                        self.protected_pressure_eviction_count.saturating_add(1);
-                    self.protected_pressure_evicted_estimated_bytes = self
-                        .protected_pressure_evicted_estimated_bytes
-                        .saturating_add(bytes);
-                }
-            } else {
+                }),
+                unobserved,
+            ));
+        }
+        if cost_forecast.is_some() {
+            // Greedy lost recreation value per byte freed. Exact integer
+            // ratios avoid floating point and preserve a stable tie-break.
+            candidates.sort_unstable_by(|a, b| {
+                (u128::from(a.6) * u128::from(b.4))
+                    .cmp(&(u128::from(b.6) * u128::from(a.4)))
+                    .then_with(|| a.cmp(b))
+            });
+        } else {
+            candidates.sort_unstable();
+        }
+        let mut projected = self.current_bytes;
+        let mut count = 0;
+        for &(_, _, _, _, bytes, _, _, _) in &candidates {
+            if projected.saturating_add(requested_bytes) <= self.budget_bytes {
                 break;
             }
+            projected = projected
+                .checked_sub(bytes)
+                .expect("idle bytes are included in pool accounting");
+            count += 1;
         }
-    }
-
-    fn remove_texture(&mut self, id: u64) -> bool {
-        let mut removed = false;
+        if cost_forecast.is_some() && count > 1 {
+            let needed = self
+                .current_bytes
+                .saturating_add(requested_bytes)
+                .saturating_sub(self.budget_bytes);
+            let prefix_loss = candidates[..count]
+                .iter()
+                .map(|c| u128::from(c.6))
+                .sum::<u128>();
+            // A single sufficient victim can avoid the fixed recreation
+            // cost and overshoot of a greedy multi-texture batch.
+            if let Some((i, _)) = candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.4 >= needed && u128::from(c.6) < prefix_loss)
+                .min_by_key(|(_, c)| (c.6, c.4, c.0, c.1, c.2, c.3))
+            {
+                candidates.swap(0, i);
+                count = 1;
+                projected = self.current_bytes - candidates[0].4;
+            }
+        }
+        let selected = &candidates[..count];
+        if selected.is_empty() {
+            return;
+        }
+        // Small retirement batches avoid hash allocation; large batches
+        // compact the pool in one traversal with constant-time membership.
+        let indexed = (selected.len() > 8).then(|| {
+            selected
+                .iter()
+                .map(|entry| entry.3)
+                .collect::<rustc_hash::FxHashSet<_>>()
+        });
         self.textures.retain(|_, textures| {
-            let before = textures.len();
-            textures.retain(|texture| texture.id != id);
-            removed |= before != textures.len();
+            textures.retain(|texture| {
+                let remove = indexed.as_ref().map_or_else(
+                    || selected.iter().any(|entry| entry.3 == texture.id),
+                    |ids| ids.contains(&texture.id),
+                );
+                debug_assert!(!remove || !texture.checked_out);
+                !remove
+            });
             !textures.is_empty()
         });
-        if removed {
-            self.retirement_count = self.retirement_count.saturating_add(1);
+        self.current_bytes = projected;
+        for &(_, _, _, id, bytes, protected_scratch, _, unobserved) in selected {
+            if let Some(r) = self.gpu_residency.as_mut() {
+                r.record_eviction(unobserved);
+            }
             self.event_counters
                 .record_retirement(crate::gpu_residency::GpuResourceIdentity::new(
                     self.event_counters.generation(),
                     id,
                 ));
-            self.recalculate_current_bytes();
+            self.retirement_count = self.retirement_count.saturating_add(1);
+            self.pending_evicted_ids.push_back(id);
+            self.eviction_count = self.eviction_count.saturating_add(1);
+            self.pressure_evicted_estimated_bytes =
+                self.pressure_evicted_estimated_bytes.saturating_add(bytes);
+            if protected_scratch {
+                self.protected_pressure_eviction_count =
+                    self.protected_pressure_eviction_count.saturating_add(1);
+                self.protected_pressure_evicted_estimated_bytes = self
+                    .protected_pressure_evicted_estimated_bytes
+                    .saturating_add(bytes);
+            }
         }
-        removed
     }
 
     fn recalculate_current_bytes(&mut self) {
@@ -816,6 +923,7 @@ impl Default for EffectResourcePool {
 #[allow(dead_code)]
 pub(crate) struct EffectGlResourceCache {
     pool: EffectResourcePool,
+    physical_plan_memo: Option<Box<physical_plan::PhysicalResourceMemo>>,
     checkpoint_cache_budget_bytes: u64,
     gl_textures: HashMap<u64, glow::Texture>,
     gl_texture_bytes: HashMap<u64, u64>,
@@ -847,6 +955,7 @@ impl EffectGlResourceCache {
         debug_assert!(config.checkpoint_cache_budget_bytes <= config.hard_budget_bytes);
         Ok(Self {
             pool: EffectResourcePool::with_budget(config.hard_budget_bytes)?,
+            physical_plan_memo: None,
             checkpoint_cache_budget_bytes: config.checkpoint_cache_budget_bytes,
             gl_textures: HashMap::default(),
             gl_texture_bytes: HashMap::default(),
@@ -908,6 +1017,13 @@ impl EffectGlResourceCache {
         }
         let texture = checkout?;
         if let Entry::Vacant(entry) = self.gl_textures.entry(texture.id) {
+            let started = self
+                .pool
+                .graph_eviction_forecast
+                .as_ref()
+                .is_some_and(|f| f.cost_aware)
+                .then(std::time::Instant::now);
+
             let gl_texture = match unsafe { gl.create_texture() } {
                 Ok(texture) => texture,
                 Err(error) => {
@@ -943,24 +1059,27 @@ impl EffectGlResourceCache {
                     glow::TEXTURE_WRAP_T,
                     glow::CLAMP_TO_EDGE as i32,
                 );
-                let (internal_format, format, data_type) = match key.format {
-                    EffectTextureFormat::Rgba8 => {
-                        (glow::RGBA8 as i32, glow::RGBA, glow::UNSIGNED_BYTE)
-                    }
-                    EffectTextureFormat::Rgba16Float => {
-                        (glow::RGBA16F as i32, glow::RGBA, glow::HALF_FLOAT)
-                    }
+                let internal_format = match key.format {
+                    EffectTextureFormat::Rgba8 => glow::RGBA8,
+                    EffectTextureFormat::Rgba16Float => glow::RGBA16F,
+                    EffectTextureFormat::R16FloatReplicated => glow::R16F,
                 };
-                gl.tex_image_2d(
+                if key.format == EffectTextureFormat::R16FloatReplicated {
+                    for channel in [
+                        glow::TEXTURE_SWIZZLE_R,
+                        glow::TEXTURE_SWIZZLE_G,
+                        glow::TEXTURE_SWIZZLE_B,
+                        glow::TEXTURE_SWIZZLE_A,
+                    ] {
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, channel, glow::RED as i32);
+                    }
+                }
+                gl.tex_storage_2d(
                     glow::TEXTURE_2D,
-                    0,
+                    1,
                     internal_format,
                     key.width as i32,
                     key.height as i32,
-                    0,
-                    format,
-                    data_type,
-                    glow::PixelUnpackData::Slice(None),
                 );
             }
             crate::gpu_residency::record_gpu_resource_allocation(
@@ -973,6 +1092,20 @@ impl EffectGlResourceCache {
             );
             self.gl_texture_bytes.insert(texture.id, texture.bytes);
             entry.insert(gl_texture);
+            #[cfg(test)]
+            {
+                if key.format != EffectTextureFormat::R16FloatReplicated {
+                    let i = usize::from(key.format == EffectTextureFormat::Rgba16Float);
+                    self.pool.graph_allocation_formats[i] += 1;
+                }
+            }
+            if let Some(start) = started {
+                let ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                self.pool
+                    .recreation_history
+                    .get_or_insert_with(Default::default)
+                    .observe(key, ns, self.pool.clock);
+            }
         }
         Ok(texture)
     }
@@ -1041,23 +1174,139 @@ impl EffectGlResourceCache {
         );
     }
 
+    pub(crate) fn physical_resource_plan(
+        &mut self,
+        graph: &CompiledFrameGraph,
+        enabled: bool,
+    ) -> (Option<std::sync::Arc<PhysicalResourcePlan>>, bool) {
+        if !enabled {
+            return (None, false);
+        }
+        self.physical_plan_memo
+            .get_or_insert_with(Default::default)
+            .get(graph)
+    }
+
     pub(crate) fn prepare_graph(
         &mut self,
         gl: &glow::Context,
         graph: &CompiledFrameGraph,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut live = HashMap::default();
-        for pass in &graph.passes {
-            for texture_id in pass.inputs.iter().copied().chain(pass.output) {
-                if graph_texture_is_output(graph, texture_id) || live.contains_key(&texture_id) {
-                    continue;
+        let releases = GraphTextureReleaseSchedule::new(graph);
+        let result = (|| {
+            for pass in &graph.passes {
+                for texture_id in pass.inputs.iter().copied().chain(pass.output) {
+                    let plan = graph_texture_plan(graph, texture_id)?;
+                    if matches!(
+                        plan.source,
+                        GraphTextureSource::Output | GraphTextureSource::PrecomputedBackdrop
+                    ) || live.contains_key(&texture_id)
+                    {
+                        continue;
+                    }
+                    let texture = self.acquire_plan(gl, plan)?;
+                    live.insert(texture_id, GraphTextureBinding::transient(texture));
                 }
-                let texture = self.acquire_plan(gl, graph_texture_plan(graph, texture_id)?)?;
-                live.insert(texture_id, GraphTextureBinding::transient(texture));
+                releases.release(self, pass.id, &mut live)?;
             }
-            release_dead_graph_textures(self, graph, pass.id, &mut live)?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })();
+        // Always return graph-owned leases, even when preflight fails midway.
+        // The exact fallback must not inherit checked-out scratch resources.
+        let cleanup = self.release_graph(live);
+        result.and(cleanup)
+    }
+
+    pub(crate) fn begin_gpu_residency(
+        &mut self,
+        scope: u64,
+        history: super::gpu_timing::GraphCompletionHistory,
+    ) {
+        self.pool
+            .gpu_residency
+            .get_or_insert_with(Default::default)
+            .begin(scope, history);
+    }
+
+    pub(crate) fn end_gpu_residency(&mut self) -> GpuResidencyStats {
+        self.pool
+            .gpu_residency
+            .as_mut()
+            .map_or_else(Default::default, |r| r.end())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gpu_residency_active(&self) -> bool {
+        self.pool
+            .gpu_residency
+            .as_ref()
+            .is_some_and(|r| r.scope() != 0)
+    }
+
+    pub(crate) fn begin_graph_eviction_forecast(
+        &mut self,
+        graph: &CompiledFrameGraph,
+        selected: &[oblivion_one::effects::GraphPassId],
+        bound: &HashMap<GraphTextureId, GraphTextureBinding>,
+        cost_aware: bool,
+        compact: &rustc_hash::FxHashSet<GraphTextureId>,
+    ) -> bool {
+        debug_assert!(self.pool.graph_eviction_forecast.is_none());
+        self.pool.graph_eviction_forecast = graph_eviction::GraphEvictionForecast::prepare(
+            graph,
+            selected,
+            bound,
+            self.pool.current_bytes,
+            self.pool.budget_bytes,
+            cost_aware,
+            compact,
+        );
+        self.pool.graph_eviction_forecast.is_some()
+    }
+
+    pub(crate) fn advance_graph_eviction_forecast(&mut self, position: usize) {
+        if let Some(forecast) = self.pool.graph_eviction_forecast.as_mut() {
+            forecast.advance(position);
         }
-        self.release_graph(live)
+    }
+
+    pub(crate) fn end_graph_eviction_forecast(&mut self) {
+        self.pool.graph_eviction_forecast = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn graph_allocation_formats(&self) -> [u64; 2] {
+        self.pool.graph_allocation_formats
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_graph_eviction_forecast(&self) -> bool {
+        self.pool.graph_eviction_forecast.is_some()
+    }
+
+    pub(crate) fn graph_resident_budget(&self) -> (u64, u64) {
+        (self.pool.current_bytes(), self.pool.budget_bytes())
+    }
+
+    /// Only checked-out leases are non-evictable under hard budget pressure.
+    pub(crate) fn graph_admission_budget(&self) -> (u64, u64) {
+        (self.pool.checked_out_bytes(), self.pool.budget_bytes())
+    }
+
+    pub(crate) fn supports_scalar_fp16(gl: &glow::Context) -> bool {
+        // Conservative GLES capability gate. Core GLES3 provides swizzles
+        // and half-float sampling; this extension adds R16F rendering.
+        gl.supported_extensions()
+            .contains("GL_EXT_color_buffer_float")
+    }
+
+    pub(crate) fn acquire_compact_plan(
+        &mut self,
+        gl: &glow::Context,
+        plan: &GraphTexturePlan,
+    ) -> Result<PooledEffectTexture, Box<dyn std::error::Error>> {
+        self.acquire(gl, scalar_texture_key(plan))
     }
 
     pub(crate) fn acquire_plan(
@@ -1414,6 +1663,16 @@ impl EffectGlResourceCache {
                 .and_then(|serial| serial.checked_add(1))
                 == Some(frame_serial)
         })
+    }
+
+    pub(crate) fn checkpoint_capture_populated_in_frame(
+        &self,
+        key: &CheckpointCaptureCacheKey,
+        serial: u64,
+    ) -> bool {
+        self.checkpoint_captures
+            .get(key)
+            .is_some_and(|entry| entry.last_populated_frame_serial == Some(serial))
     }
 
     pub(crate) fn mark_checkpoint_capture_populated(
@@ -1925,50 +2184,251 @@ fn texture_key(texture: &GraphTexturePlan) -> EffectTextureKey {
     )
 }
 
+fn scalar_texture_key(texture: &GraphTexturePlan) -> EffectTextureKey {
+    let mut key = texture_key(texture);
+    key.format = EffectTextureFormat::R16FloatReplicated;
+    key
+}
+
+/// Dense compiler IDs keep slots stable after fusion; diagnostic graphs
+/// may use sparse/reordered IDs, so retain a checked lookup fallback.
+pub(crate) fn find_graph_texture(
+    graph: &CompiledFrameGraph,
+    id: GraphTextureId,
+) -> Option<&GraphTexturePlan> {
+    let index = usize::from(id.get() - 1);
+    if let Some(plan) = graph.textures.get(index).filter(|plan| plan.id == id) {
+        Some(plan)
+    } else {
+        graph.textures.iter().find(|plan| plan.id == id)
+    }
+}
+
 fn graph_texture_plan(
     graph: &CompiledFrameGraph,
     id: GraphTextureId,
 ) -> Result<&GraphTexturePlan, Box<dyn std::error::Error>> {
-    graph
-        .textures
-        .iter()
-        .find(|texture| texture.id == id)
+    find_graph_texture(graph, id)
         .ok_or_else(|| io::Error::other("effect graph references an unknown texture").into())
 }
 
-fn graph_texture_is_output(graph: &CompiledFrameGraph, id: GraphTextureId) -> bool {
-    graph
-        .textures
-        .iter()
-        .find(|texture| texture.id == id)
-        .is_some_and(|texture| {
-            matches!(
-                texture.source,
-                GraphTextureSource::Output | GraphTextureSource::PrecomputedBackdrop
-            )
-        })
+/// Frame-local retirement schedule. Preserve texture order within each pass,
+/// including cache aliases (removed logically but never returned by them).
+/// Tiny graphs avoid building an index; sparse IDs use the same scan path.
+pub(crate) enum GraphTextureReleaseSchedule<'a> {
+    Direct(&'a CompiledFrameGraph),
+    Indexed {
+        offsets: Vec<usize>,
+        ids: Vec<GraphTextureId>,
+    },
+    Memoized {
+        offsets: std::sync::Arc<[usize]>,
+        ids: std::sync::Arc<[GraphTextureId]>,
+    },
 }
 
-pub(crate) fn release_dead_graph_textures(
-    cache: &mut EffectGlResourceCache,
-    graph: &CompiledFrameGraph,
-    pass: oblivion_one::effects::GraphPassId,
-    live: &mut HashMap<GraphTextureId, GraphTextureBinding>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let dead = graph
-        .textures
-        .iter()
-        .filter(|texture| texture.last_use == Some(pass))
-        .map(|texture| texture.id)
-        .collect::<Vec<_>>();
-    for id in dead {
-        if let Some(texture) = live.remove(&id) {
-            if let Some(texture) = texture.into_transient() {
-                cache.release(texture)?;
+impl<'a> GraphTextureReleaseSchedule<'a> {
+    pub(crate) fn new(graph: &'a CompiledFrameGraph) -> Self {
+        if graph.textures.len() <= 16 {
+            return Self::Direct(graph);
+        }
+        let max_id = graph
+            .textures
+            .iter()
+            .filter_map(|texture| texture.last_use)
+            .map(|id| usize::from(id.get()))
+            .max()
+            .unwrap_or(0);
+        if max_id > graph.passes.len().saturating_mul(4).saturating_add(16) {
+            return Self::Direct(graph);
+        }
+        let mut offsets = vec![0usize; max_id + 2];
+        for last in graph.textures.iter().filter_map(|texture| texture.last_use) {
+            offsets[usize::from(last.get()) + 1] += 1;
+        }
+        for index in 1..offsets.len() {
+            offsets[index] += offsets[index - 1];
+        }
+        let total = offsets.last().copied().unwrap_or(0);
+        let mut ids = vec![graph.textures[0].id; total];
+        let mut cursor = offsets.clone();
+        for texture in &graph.textures {
+            if let Some(last) = texture.last_use {
+                let position = &mut cursor[usize::from(last.get())];
+                ids[*position] = texture.id;
+                *position += 1;
             }
         }
+        Self::Indexed { offsets, ids }
     }
-    Ok(())
+
+    fn for_each_dead<E>(
+        &self,
+        pass: oblivion_one::effects::GraphPassId,
+        mut visit: impl FnMut(GraphTextureId) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match self {
+            Self::Direct(graph) => {
+                for texture in &graph.textures {
+                    if texture.last_use == Some(pass) {
+                        visit(texture.id)?;
+                    }
+                }
+            }
+            Self::Indexed { offsets, ids } => {
+                let index = usize::from(pass.get());
+                if let Some(range) = offsets.get(index..index + 2) {
+                    for &id in &ids[range[0]..range[1]] {
+                        visit(id)?;
+                    }
+                }
+            }
+            Self::Memoized { offsets, ids } => {
+                let index = usize::from(pass.get());
+                if let Some(range) = offsets.get(index..index + 2) {
+                    for &id in &ids[range[0]..range[1]] {
+                        visit(id)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release(
+        &self,
+        cache: &mut EffectGlResourceCache,
+        pass: oblivion_one::effects::GraphPassId,
+        live: &mut HashMap<GraphTextureId, GraphTextureBinding>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.release_unheld(cache, pass, live, |_| false)
+    }
+
+    pub(crate) fn release_unheld(
+        &self,
+        cache: &mut EffectGlResourceCache,
+        pass: oblivion_one::effects::GraphPassId,
+        live: &mut HashMap<GraphTextureId, GraphTextureBinding>,
+        held: impl Fn(GraphTextureId) -> bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.for_each_dead(pass, |id| {
+            if held(id) {
+                return Ok(());
+            }
+            if let Some(texture) = live
+                .remove(&id)
+                .and_then(GraphTextureBinding::into_transient)
+            {
+                cache.release(texture)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Validated original inclusive lifetimes. Only frame-specific extensions
+/// and the sweep are recomputed for each admission trial.
+struct PreparedFallbackLifetimes {
+    positions: HashMap<oblivion_one::effects::GraphPassId, usize>,
+    intervals: Vec<Option<(usize, usize, i128)>>,
+}
+impl PreparedFallbackLifetimes {
+    fn new(graph: &CompiledFrameGraph) -> Result<Self, EffectResourceError> {
+        let invalid = EffectResourceError::InvalidGraphLifetime;
+        let mut positions = HashMap::default();
+        for (i, p) in graph.passes.iter().enumerate() {
+            if positions.insert(p.id, i).is_some() {
+                return Err(invalid);
+            }
+        }
+        let mut ids = HashMap::default();
+        let mut intervals = Vec::with_capacity(graph.textures.len());
+        for (i, t) in graph.textures.iter().enumerate() {
+            let interval = match (t.first_use, t.last_use) {
+                (Some(first), Some(last)) => {
+                    let start = *positions.get(&first).ok_or(invalid)?;
+                    let end = *positions.get(&last).ok_or(invalid)?;
+                    if start > end {
+                        return Err(invalid);
+                    }
+                    let bytes = if t.source == GraphTextureSource::Output {
+                        0
+                    } else {
+                        i128::from(texture_key(t).estimated_bytes()?)
+                    };
+                    Some((start, end, bytes))
+                }
+                (None, None) => None,
+                _ => return Err(invalid),
+            };
+            if ids.insert(t.id, i).is_some() {
+                return Err(invalid);
+            }
+            intervals.push(interval);
+        }
+        for (i, p) in graph.passes.iter().enumerate() {
+            for id in p.inputs.iter().copied().chain(p.output) {
+                let index = *ids.get(&id).ok_or(invalid)?;
+                if graph.textures[index].source != GraphTextureSource::Output
+                    && !intervals[index].is_some_and(|(a, b, _)| a <= i && i <= b)
+                {
+                    return Err(invalid);
+                }
+            }
+        }
+        Ok(Self {
+            positions,
+            intervals,
+        })
+    }
+    fn estimate(
+        &self,
+        graph: &CompiledFrameGraph,
+        mut release_at: impl FnMut(
+            &GraphTexturePlan,
+            oblivion_one::effects::GraphPassId,
+        ) -> oblivion_one::effects::GraphPassId,
+    ) -> Result<u64, EffectResourceError> {
+        let invalid = EffectResourceError::InvalidGraphLifetime;
+        let overflow = EffectResourceError::SizeOverflow;
+        let mut delta = vec![0i128; graph.passes.len() + 1];
+        for (texture, interval) in graph.textures.iter().zip(&self.intervals) {
+            if let Some((start, end, bytes)) = *interval {
+                let last = texture.last_use.ok_or(invalid)?;
+                let extended = *self
+                    .positions
+                    .get(&release_at(texture, last))
+                    .ok_or(invalid)?;
+                if extended < end {
+                    return Err(invalid);
+                }
+                delta[start] = delta[start].checked_add(bytes).ok_or(overflow)?;
+                delta[extended + 1] = delta[extended + 1].checked_sub(bytes).ok_or(overflow)?;
+            }
+        }
+        let (mut live, mut peak) = (0i128, 0i128);
+        for change in delta.into_iter().take(graph.passes.len()) {
+            live = live.checked_add(change).ok_or(overflow)?;
+            if live < 0 {
+                return Err(invalid);
+            }
+            peak = peak.max(live);
+        }
+        u64::try_from(peak).map_err(|_| overflow)
+    }
+}
+/// Conservative upper envelope, including all independent fallback allocations.
+pub(crate) fn estimate_graph_fallback_peak(
+    graph: &CompiledFrameGraph,
+    release_at: impl FnMut(
+        &GraphTexturePlan,
+        oblivion_one::effects::GraphPassId,
+    ) -> oblivion_one::effects::GraphPassId,
+) -> Result<u64, EffectResourceError> {
+    if graph.passes.is_empty() {
+        return Ok(0);
+    }
+    PreparedFallbackLifetimes::new(graph)?.estimate(graph, release_at)
 }
 
 pub(crate) fn estimate_graph_peak_bytes(
@@ -4467,6 +4927,552 @@ mod tests {
             instances: Vec::new(),
             final_damage: EffectRegion::empty(),
             stats: Default::default(),
+        }
+    }
+
+    fn repeated_lifetime_graph(windows: usize) -> CompiledFrameGraph {
+        let mut graph = fullscreen_blur_graph(80, 60);
+        let base = graph.clone();
+        for window in 1..windows {
+            let offset = u16::try_from(window * 6).unwrap();
+            let texture_id = |id: GraphTextureId| GraphTextureId::new(id.get() + offset).unwrap();
+            let pass_id = |id: oblivion_one::effects::GraphPassId| {
+                oblivion_one::effects::GraphPassId::new(id.get() + offset).unwrap()
+            };
+            graph
+                .textures
+                .extend(base.textures.iter().cloned().map(|mut texture| {
+                    texture.id = texture_id(texture.id);
+                    texture.first_use = texture.first_use.map(pass_id);
+                    texture.last_use = texture.last_use.map(pass_id);
+                    texture
+                }));
+            graph
+                .passes
+                .extend(base.passes.iter().cloned().map(|mut pass| {
+                    pass.id = pass_id(pass.id);
+                    pass.inputs.iter_mut().for_each(|id| *id = texture_id(*id));
+                    pass.output = pass.output.map(texture_id);
+                    pass
+                }));
+        }
+        graph
+    }
+
+    #[test]
+    fn physical_plan_memo_reuses_only_matching_semantics_and_layout() {
+        let graph = repeated_lifetime_graph(15);
+        let mut cache = EffectGlResourceCache::with_budget(128 * 1024 * 1024).unwrap();
+        let (a, hit) = cache.physical_resource_plan(&graph, true);
+        assert!(!hit);
+        let a = a.unwrap();
+        let mut damage = graph.clone();
+        damage.passes[0].damage = oblivion_one::effects::EffectRegion::empty();
+        let (b, hit) = cache.physical_resource_plan(&damage, true);
+        assert!(hit && std::sync::Arc::ptr_eq(&a, &b.unwrap()));
+        assert_eq!(a.peak(), estimate_graph_peak_bytes(&graph));
+        let end = graph.passes.last().unwrap().id;
+        for stride in [2, 3, 7] {
+            let extend =
+                |t: &GraphTexturePlan, last| if t.id.get() % stride == 0 { end } else { last };
+            assert_eq!(
+                a.fallback_peak(&graph, extend),
+                estimate_graph_fallback_peak(&graph, extend)
+            );
+        }
+        for pass in &graph.passes {
+            let mut expected = Vec::new();
+            let mut actual = Vec::new();
+            GraphTextureReleaseSchedule::new(&graph)
+                .for_each_dead(pass.id, |id| {
+                    expected.push(id);
+                    Ok::<(), ()>(())
+                })
+                .unwrap();
+            a.releases(&graph)
+                .for_each_dead(pass.id, |id| {
+                    actual.push(id);
+                    Ok::<(), ()>(())
+                })
+                .unwrap();
+            assert_eq!(expected, actual);
+        }
+        let mut geometry = graph.clone();
+        geometry.textures[0].width += 1;
+        assert!(!cache.physical_resource_plan(&geometry, true).1);
+        let mut invalid = graph.clone();
+        invalid.passes[0]
+            .inputs
+            .push(GraphTextureId::new(u16::MAX).unwrap());
+        let (bad, hit) = cache.physical_resource_plan(&invalid, true);
+        assert!(!hit);
+        assert!(
+            bad.unwrap()
+                .fallback_peak(&invalid, |_, last| last)
+                .is_err()
+        );
+        let mut semantic = graph.clone();
+        semantic.passes[0].color_conversion =
+            oblivion_one::effects::EffectColorConversion::EncodeLinearToSrgb;
+        assert!(!cache.physical_resource_plan(&semantic, true).1);
+        assert!(
+            !cache.physical_resource_plan(&graph, true).1,
+            "LRU evicts fourth layout"
+        );
+        assert!(cache.physical_resource_plan(&graph, false).0.is_none());
+    }
+
+    #[test]
+    #[ignore = "manual physical resource planning benchmark"]
+    fn benchmark_physical_plan_memo() {
+        use std::hint::black_box;
+        for windows in [3, 15, 32, 128] {
+            let graph = repeated_lifetime_graph(windows);
+            let end = graph.passes.last().unwrap().id;
+            let mut cache = EffectGlResourceCache::with_budget(128 * 1024 * 1024).unwrap();
+            let iterations = 256;
+            for enabled in [false, true, true, false] {
+                let start = std::time::Instant::now();
+                for _ in 0..iterations {
+                    let (p, _) = cache.physical_resource_plan(black_box(&graph), enabled);
+                    let peak = p
+                        .as_ref()
+                        .map_or_else(|| estimate_graph_peak_bytes(&graph), |p| p.peak())
+                        .unwrap();
+                    black_box(peak);
+                    black_box(p.as_ref().map_or_else(
+                        || GraphTextureReleaseSchedule::new(&graph),
+                        |p| p.releases(&graph),
+                    ));
+                    for stride in [2, 3, 7, 11] {
+                        let extend = |t: &GraphTexturePlan, last| {
+                            if t.id.get() % stride == 0 { end } else { last }
+                        };
+                        black_box(
+                            p.as_ref()
+                                .map_or_else(
+                                    || estimate_graph_fallback_peak(&graph, extend),
+                                    |p| p.fallback_peak(&graph, extend),
+                                )
+                                .unwrap(),
+                        );
+                    }
+                }
+                println!(
+                    "physical_memo windows={windows} enabled={enabled} ns_per_plan={}",
+                    start.elapsed().as_nanos() / iterations
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_graph_resources_fallback_peak_matches_interval_reference() {
+        for windows in [1, 3, 15, 128] {
+            let graph = repeated_lifetime_graph(windows);
+            let end = graph.passes.last().unwrap().id;
+            for stride in [2, 3, 7, usize::MAX] {
+                let extend = |t: &GraphTexturePlan, last| {
+                    if usize::from(t.id.get()) % stride == 0 {
+                        end
+                    } else {
+                        last
+                    }
+                };
+                let intervals: Vec<_> = graph
+                    .textures
+                    .iter()
+                    .filter(|t| t.source != GraphTextureSource::Output)
+                    .filter_map(|t| {
+                        let first = graph
+                            .passes
+                            .iter()
+                            .position(|p| Some(p.id) == t.first_use)?;
+                        let last_id = extend(t, t.last_use?);
+                        let last = graph.passes.iter().position(|p| p.id == last_id)?;
+                        Some((first, last, texture_key(t).estimated_bytes().unwrap()))
+                    })
+                    .collect();
+                let expected = (0..graph.passes.len())
+                    .map(|i| {
+                        intervals
+                            .iter()
+                            .filter(|(first, last, _)| *first <= i && i <= *last)
+                            .map(|(_, _, bytes)| *bytes)
+                            .sum::<u64>()
+                    })
+                    .max()
+                    .unwrap();
+                assert_eq!(
+                    estimate_graph_fallback_peak(&graph, extend).unwrap(),
+                    expected
+                );
+                assert!(expected >= estimate_graph_peak_bytes(&graph).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_graph_resources_fallback_peak_rejects_inconsistent_lifetimes() {
+        let graph = fullscreen_blur_graph(80, 60);
+        let identity = |_: &GraphTexturePlan, last| last;
+        assert_eq!(
+            estimate_graph_fallback_peak(&graph, identity).unwrap(),
+            estimate_graph_peak_bytes(&graph).unwrap()
+        );
+        for case in 0..5 {
+            let mut broken = graph.clone();
+            match case {
+                0 => broken.textures[0].last_use = None,
+                1 => broken.passes[1].id = broken.passes[0].id,
+                2 => broken.textures[1].id = broken.textures[0].id,
+                3 => broken.textures[0].last_use = broken.textures[0].first_use,
+                4 => broken.passes[0].output = Some(GraphTextureId::new(u16::MAX).unwrap()),
+                _ => unreachable!(),
+            }
+            assert!(
+                estimate_graph_fallback_peak(&broken, identity).is_err(),
+                "case={case}"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_graph_resources_fallback_peak_uses_execution_order_and_inclusive_ends() {
+        let mut graph = fullscreen_blur_graph(80, 60);
+        let original = estimate_graph_peak_bytes(&graph).unwrap();
+        let old = graph.passes[0].id;
+        let new = oblivion_one::effects::GraphPassId::new(u16::MAX).unwrap();
+        graph.passes[0].id = new;
+        for t in &mut graph.textures {
+            if t.first_use == Some(old) {
+                t.first_use = Some(new);
+            }
+            if t.last_use == Some(old) {
+                t.last_use = Some(new);
+            }
+        }
+        graph.textures.reverse();
+        assert_eq!(
+            estimate_graph_fallback_peak(&graph, |_, last| last).unwrap(),
+            original
+        );
+        assert!(estimate_graph_fallback_peak(&graph, |_, _| new).is_err());
+        let end = graph.passes.last().unwrap().id;
+        let all = graph
+            .textures
+            .iter()
+            .filter(|t| t.source != GraphTextureSource::Output)
+            .map(|t| texture_key(t).estimated_bytes().unwrap())
+            .sum::<u64>();
+        assert_eq!(
+            estimate_graph_fallback_peak(&graph, |_, _| end).unwrap(),
+            all
+        );
+    }
+
+    #[test]
+    fn p6_release_schedule_matches_reference_with_gaps_and_unused_textures() {
+        for windows in [1, 3, 15, 128] {
+            let mut graph = repeated_lifetime_graph(windows);
+            graph.textures[1].last_use = None;
+            graph.textures[3].last_use = graph.textures[2].last_use;
+            graph.textures.reverse();
+            for sparse in [false, true] {
+                if sparse {
+                    graph.passes[0].id = oblivion_one::effects::GraphPassId::new(u16::MAX).unwrap();
+                    graph.textures[0].last_use = Some(graph.passes[0].id);
+                }
+                let schedule = GraphTextureReleaseSchedule::new(&graph);
+                for pass in &graph.passes {
+                    let expected: Vec<_> = graph
+                        .textures
+                        .iter()
+                        .filter(|texture| texture.last_use == Some(pass.id))
+                        .map(|texture| texture.id)
+                        .collect();
+                    let mut actual = Vec::new();
+                    schedule
+                        .for_each_dead(pass.id, |id| {
+                            actual.push(id);
+                            Ok::<(), ()>(())
+                        })
+                        .unwrap();
+                    assert_eq!(actual, expected);
+                }
+                for texture in &graph.textures {
+                    assert_eq!(find_graph_texture(&graph, texture.id), Some(texture));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p6_release_schedule_preserves_cache_ownership_and_aliasing() {
+        let graph = repeated_lifetime_graph(3);
+        let schedule = GraphTextureReleaseSchedule::new(&graph);
+        let mut cache = EffectGlResourceCache::with_budget(1024 * 1024).unwrap();
+        let last = graph.textures[0].last_use.unwrap();
+        let transient = cache.pool.checkout(key(16, 16)).unwrap();
+        let retained = cache.pool.checkout(key(16, 16)).unwrap();
+        let mut graph = graph.clone();
+        graph.textures[1].last_use = Some(last);
+        let schedule2 = GraphTextureReleaseSchedule::new(&graph);
+        let mut live = HashMap::default();
+        live.insert(
+            graph.textures[0].id,
+            GraphTextureBinding::transient(transient.clone()),
+        );
+        live.insert(
+            graph.textures[1].id,
+            GraphTextureBinding::precomputed_backdrop_alias(retained.clone()),
+        );
+        schedule2.release(&mut cache, last, &mut live).unwrap();
+        assert!(!cache.pool.is_checked_out(transient.id));
+        assert!(cache.pool.is_checked_out(retained.id));
+        assert!(live.is_empty());
+        let reused = cache.pool.checkout(key(16, 16)).unwrap();
+        assert_eq!(reused.id, transient.id);
+        cache.release(reused).unwrap();
+        cache.release(retained).unwrap();
+        drop(schedule);
+    }
+
+    #[test]
+    fn p6_failed_preflight_releases_all_graph_owned_leases() {
+        let gl = test_gl_context();
+        for missing in [false, true] {
+            let mut graph = fullscreen_blur_graph(16, 16);
+            let first_key = texture_key(&graph.textures[0]);
+            let budget = first_key.estimated_bytes().unwrap();
+            let mut cache = EffectGlResourceCache::with_budget(budget).unwrap();
+            let first = cache.pool.checkout(first_key).unwrap();
+            cache.gl_textures.insert(
+                first.id,
+                glow::NativeTexture(std::num::NonZeroU32::new(1).unwrap()),
+            );
+            cache.release(first.clone()).unwrap();
+            if missing {
+                graph.passes[1].output = Some(GraphTextureId::new(60000).unwrap());
+            }
+            assert!(cache.prepare_graph(&gl, &graph).is_err());
+            assert_eq!(cache.pool.metrics().checked_out_texture_count, 0);
+            let reused = cache.pool.checkout(first_key).unwrap();
+            assert_eq!(first.id, reused.id);
+            cache.release(reused).unwrap();
+        }
+    }
+
+    // Exact prior eviction ranking and repeated removal, retained as a
+    // test-only oracle for policy equivalence and CPU cost.
+    fn p6_reference_evict(pool: &mut EffectResourcePool, request: u64) {
+        while pool.current_bytes.saturating_add(request) > pool.budget_bytes {
+            let candidate = pool
+                .textures
+                .values()
+                .flatten()
+                .filter(|texture| !texture.checked_out)
+                .map(|texture| {
+                    let protected = texture.purpose == EffectTexturePurpose::Scratch
+                        && pool.scratch_residency.protects_epoch(texture.scratch_epoch);
+                    let tier = match (texture.purpose, protected) {
+                        (EffectTexturePurpose::Scratch, false) => 0u8,
+                        (EffectTexturePurpose::Scratch, true) => 2,
+                        _ => 1,
+                    };
+                    (
+                        tier,
+                        texture.last_used,
+                        texture.id,
+                        texture.bytes,
+                        protected,
+                    )
+                })
+                .min();
+            let Some((_, _, id, bytes, protected)) = candidate else {
+                break;
+            };
+            pool.textures.retain(|_, textures| {
+                textures.retain(|texture| texture.id != id);
+                !textures.is_empty()
+            });
+            pool.recalculate_current_bytes();
+            pool.event_counters
+                .record_retirement(crate::gpu_residency::GpuResourceIdentity::new(
+                    pool.event_counters.generation(),
+                    id,
+                ));
+            pool.retirement_count += 1;
+            pool.pending_evicted_ids.push_back(id);
+            pool.eviction_count += 1;
+            pool.pressure_evicted_estimated_bytes += bytes;
+            if protected {
+                pool.protected_pressure_eviction_count += 1;
+                pool.protected_pressure_evicted_estimated_bytes += bytes;
+            }
+        }
+    }
+
+    fn p6_pressure_fixture(count: usize) -> EffectResourcePool {
+        let mut pool = EffectResourcePool::with_budget(1024 * 1024).unwrap();
+        let now = std::time::Instant::now();
+        let mut leases = Vec::new();
+        for index in 0..count {
+            leases.push(
+                pool.checkout_with_purpose_at(
+                    key(8 + (index % 4) as u32, 8),
+                    EffectTexturePurpose::Scratch,
+                    Some(now),
+                )
+                .unwrap(),
+            );
+        }
+        for (index, lease) in leases.into_iter().enumerate() {
+            if index % 11 != 0 {
+                pool.return_texture_at(lease, now).unwrap();
+            }
+        }
+        // Populate all eviction tiers and deterministic last-used ties.
+        for texture in pool.textures.values_mut().flatten() {
+            if !texture.checked_out {
+                match texture.id % 3 {
+                    0 => texture.scratch_epoch = 0,
+                    1 => texture.purpose = EffectTexturePurpose::Checkpoint,
+                    _ => {}
+                }
+            }
+        }
+        pool.budget_bytes = pool.current_bytes;
+        pool
+    }
+
+    #[test]
+    fn p6_batched_eviction_preserves_order_accounting_and_live_owners() {
+        for count in [1, 8, 32, 128] {
+            for request in [0, 1, 512, 8192, u64::MAX] {
+                let mut old = p6_pressure_fixture(count);
+                let mut new = p6_pressure_fixture(count);
+                p6_reference_evict(&mut old, request);
+                new.evict_until_fits(request);
+                assert_eq!(old.evicted_texture_ids(), new.evicted_texture_ids());
+                assert_eq!(old.current_bytes, new.current_bytes);
+                assert_eq!(old.eviction_count, new.eviction_count);
+                assert_eq!(old.retirement_count, new.retirement_count);
+                assert_eq!(
+                    old.pressure_evicted_estimated_bytes,
+                    new.pressure_evicted_estimated_bytes
+                );
+                assert_eq!(
+                    old.protected_pressure_eviction_count,
+                    new.protected_pressure_eviction_count
+                );
+                assert_eq!(
+                    old.protected_pressure_evicted_estimated_bytes,
+                    new.protected_pressure_evicted_estimated_bytes
+                );
+                assert_eq!(old.checked_out_bytes(), new.checked_out_bytes());
+                assert_eq!(
+                    new.current_bytes,
+                    new.textures
+                        .values()
+                        .flatten()
+                        .map(|texture| texture.bytes)
+                        .sum::<u64>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual CPU transient-resource benchmark"]
+    fn benchmark_p6_transient_resources() {
+        use std::{hint::black_box, time::Instant};
+        for windows in [1, 3, 15, 32, 128] {
+            let graph = repeated_lifetime_graph(windows);
+            let run = |old: bool| {
+                let start = Instant::now();
+                for _ in 0..200 {
+                    if old {
+                        for pass in &graph.passes {
+                            black_box(
+                                graph
+                                    .textures
+                                    .iter()
+                                    .filter(|texture| texture.last_use == Some(pass.id))
+                                    .map(|texture| texture.id)
+                                    .collect::<Vec<_>>(),
+                            );
+                        }
+                    } else {
+                        let schedule = GraphTextureReleaseSchedule::new(black_box(&graph));
+                        for pass in &graph.passes {
+                            schedule
+                                .for_each_dead(pass.id, |id| {
+                                    black_box(id);
+                                    Ok::<(), ()>(())
+                                })
+                                .unwrap();
+                        }
+                    }
+                }
+                start.elapsed().as_nanos() as f64 / 200.0
+            };
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for round in 0..5 {
+                if round % 2 == 0 {
+                    a.push(run(true));
+                    b.push(run(false));
+                } else {
+                    b.push(run(false));
+                    a.push(run(true));
+                }
+            }
+            a.sort_by(f64::total_cmp);
+            b.sort_by(f64::total_cmp);
+            println!(
+                "release {windows} windows: old {:.2} us new {:.2} us {:.2}x",
+                a[2] / 1000.,
+                b[2] / 1000.,
+                a[2] / b[2]
+            );
+        }
+        for count in [8, 64, 256, 1024] {
+            let run = |old: bool| {
+                let mut elapsed = std::time::Duration::ZERO;
+                for _ in 0..30 {
+                    let mut pool = p6_pressure_fixture(count);
+                    let request = pool.current_bytes / 2;
+                    let start = Instant::now();
+                    if old {
+                        p6_reference_evict(&mut pool, request);
+                    } else {
+                        pool.evict_until_fits(request);
+                    }
+                    elapsed += start.elapsed();
+                    black_box(pool);
+                }
+                elapsed.as_nanos() as f64 / 30.0
+            };
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for round in 0..5 {
+                if round % 2 == 0 {
+                    a.push(run(true));
+                    b.push(run(false));
+                } else {
+                    b.push(run(false));
+                    a.push(run(true));
+                }
+            }
+            a.sort_by(f64::total_cmp);
+            b.sort_by(f64::total_cmp);
+            println!(
+                "pressure {count} textures: old {:.2} us new {:.2} us {:.2}x",
+                a[2] / 1000.,
+                b[2] / 1000.,
+                a[2] / b[2]
+            );
         }
     }
 

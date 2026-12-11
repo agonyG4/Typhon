@@ -15,6 +15,9 @@ pub(super) struct PendingSpan {
 
 #[derive(Debug)]
 pub(super) struct TimingState {
+    pub(super) cost_model: Option<Box<GpuCostModel>>,
+    pub(super) capture_cost_model: Option<Box<CaptureCostModel>>,
+    pub(super) residency_completions: Option<Box<GraphCompletionHistory>>,
     pub(super) enabled: bool,
     slots: Vec<SlotState>,
     free_slots: Vec<usize>,
@@ -35,6 +38,9 @@ impl TimingState {
     #[cfg(test)]
     pub(super) fn disabled() -> Self {
         Self {
+            cost_model: None,
+            capture_cost_model: None,
+            residency_completions: None,
             enabled: false,
             slots: Vec::new(),
             free_slots: Vec::new(),
@@ -60,6 +66,9 @@ impl TimingState {
         let mut free_slots = (0..capacity).collect::<Vec<_>>();
         free_slots.reverse();
         Self {
+            cost_model: None,
+            capture_cost_model: None,
+            residency_completions: None,
             enabled: true,
             slots: vec![
                 SlotState {
@@ -80,6 +89,39 @@ impl TimingState {
             completed_checkpoint_replay_command_events: VecDeque::new(),
             #[cfg(test)]
             read_count: 0,
+        }
+    }
+
+    pub(super) fn with_cost_model(mut self, enabled: bool) -> Self {
+        self.cost_model = enabled.then(|| Box::new(GpuCostModel::default()));
+        self
+    }
+
+    pub(super) fn with_capture_cost_model(mut self, enabled: bool) -> Self {
+        self.capture_cost_model = enabled.then(|| Box::new(CaptureCostModel::default()));
+        self
+    }
+
+    pub(super) fn capture_cost_choice(
+        &self,
+        key: CaptureCostKey,
+        pixels: u64,
+        rects: usize,
+    ) -> CaptureCostChoice {
+        self.capture_cost_model.as_ref().map_or_else(
+            || geometric_capture_choice(key, pixels, rects),
+            |model| model.choose(key, pixels, rects, self.next_scope_id),
+        )
+    }
+
+    pub(super) fn invalidate_cost_scope(&mut self, scope_id: u64) {
+        if let Some(aggregate) = self
+            .aggregates
+            .iter_mut()
+            .find(|aggregate| aggregate.scope_id == scope_id)
+        {
+            aggregate.cost_samples = None;
+            aggregate.capture_cost_samples = None;
         }
     }
 
@@ -115,6 +157,11 @@ impl TimingState {
         });
         let token = token?;
         self.aggregates.push(GraphAggregate {
+            capture_cost_samples: (self.capture_cost_model.is_some()
+                && scope_role == TimingScopeRole::EffectGraph)
+                .then(Vec::new),
+            cost_samples: (self.cost_model.is_some() && scope_role == TimingScopeRole::EffectGraph)
+                .then(Vec::new),
             scope_id,
             frame_id,
             scope_role,
@@ -166,11 +213,15 @@ impl TimingState {
     pub(super) fn begin_pass(
         &mut self,
         scope: GraphTimingScope,
-        metadata: TimingSpanMetadata,
+        mut metadata: TimingSpanMetadata,
     ) -> Option<SpanToken> {
         if !self.enabled || !self.has_scope(scope.scope_id) {
             return None;
         }
+        metadata.work.cost_prediction_ns = metadata
+            .work
+            .cost
+            .and_then(|work| self.cost_model.as_ref()?.estimate(work, scope.scope_id));
         let token = self.allocate_span(TimingSpanMetadata {
             scope_id: scope.scope_id,
             ..metadata
@@ -190,6 +241,19 @@ impl TimingState {
         } else {
             None
         }
+    }
+
+    /// Prediction captured at query submission, before timestamps resolve.
+    pub(super) fn pass_cost_prediction(&self, token: SpanToken) -> Option<u64> {
+        let slot = self.slots.get(token.slot)?;
+        if slot.generation != token.generation || slot.phase != SlotPhase::Open {
+            return None;
+        }
+        let metadata = slot.metadata?;
+        if metadata.purpose != TimingSpanPurpose::Pass {
+            return None;
+        }
+        metadata.work.cost_prediction_ns
     }
 
     pub(super) fn begin_composite_scene_replay(
@@ -979,6 +1043,13 @@ impl TimingState {
                 aggregate.graph_gap_timeline_valid = false;
             }
         }
+        if let (Some(samples), Some(work)) = (&mut aggregate.cost_samples, metadata.work.cost) {
+            samples.push(CostSample {
+                work,
+                predicted_ns: metadata.work.cost_prediction_ns,
+                observed_ns: duration_ns,
+            });
+        }
         let category = TimingCategory::from_render_pass_kind(kind);
         let index = category.index();
         aggregate.durations_ns[index] = aggregate.durations_ns[index].saturating_add(duration_ns);
@@ -1043,6 +1114,22 @@ impl TimingState {
         let Some(capture) = metadata.capture.filter(|_| is_capture) else {
             return;
         };
+        if kind == RenderPassKind::SceneCapture
+            && capture.mode == CaptureTimingMode::Replay
+            && capture.checkpoint_count == 0
+            && let Some(samples) = &mut aggregate.capture_cost_samples
+            && let Some(detail) = metadata.replay_execution
+            && let Some(key) = detail.capture_cost_key
+            && !detail.disjoint_overflowed
+        {
+            samples.push(CaptureCostSample {
+                key,
+                pixels: detail.execution_pixels,
+                rects: detail.execution_regions,
+                gpu_ns: duration_ns,
+                host_ns: detail.host_cpu_ns,
+            });
+        }
         self.capture_gpu_timing_events.push(CaptureGpuTimingEvent {
             frame_id: metadata.frame_id,
             pass_id: metadata.pass_id,
@@ -1160,6 +1247,14 @@ impl TimingState {
             .iter()
             .position(|aggregate| aggregate.scope_id == metadata.scope_id)?;
         let aggregate = self.aggregates.remove(index);
+        // poll_front has validated the timestamp pair. Availability of the
+        // graph end proves command completion, not correctness of its pixels.
+        if aggregate.scope_role == TimingScopeRole::EffectGraph
+            && let Some(history) = self.residency_completions.as_mut()
+        {
+            history.observe(aggregate.scope_id);
+        }
+
         let (graph_gap_attribution_available, max_graph_gap) =
             aggregate.graph_gap_attribution(total_start_ns, total_end_ns);
         let composite_scene_replay =
@@ -1222,7 +1317,33 @@ impl TimingState {
                     .push_back(events);
             }
         }
+        // Only complete, non-overlapping, successful graph scopes train.
+        let cost_report = if aggregate.dropped_passes == 0 && graph_gap_attribution_available {
+            aggregate
+                .cost_samples
+                .as_ref()
+                .filter(|samples| !samples.is_empty())
+                .and_then(|samples| {
+                    self.cost_model
+                        .as_mut()
+                        .map(|model| model.complete_scope(aggregate.scope_id, samples))
+                })
+        } else {
+            None
+        };
+        if aggregate.dropped_passes == 0
+            && graph_gap_attribution_available
+            && let (Some(model), Some(samples)) = (
+                &mut self.capture_cost_model,
+                &aggregate.capture_cost_samples,
+            )
+        {
+            for &sample in samples {
+                model.observe(aggregate.scope_id, sample);
+            }
+        }
         Some(GpuTimingRecord {
+            cost_report,
             frame_id: aggregate.frame_id,
             scope_id: aggregate.scope_id,
             scope_role: aggregate.scope_role,
@@ -1490,6 +1611,15 @@ impl TimingState {
             }
         }
         self.aggregates.clear();
+        if let Some(history) = self.residency_completions.as_mut() {
+            **history = GraphCompletionHistory::default();
+        }
+        if let Some(model) = self.cost_model.as_mut() {
+            model.reset();
+        }
+        if let Some(model) = self.capture_cost_model.as_mut() {
+            model.reset();
+        }
         self.completed_checkpoint_replay_command_events.clear();
         self.disjoint_invalidated_spans = self.disjoint_invalidated_spans.saturating_add(count);
         count

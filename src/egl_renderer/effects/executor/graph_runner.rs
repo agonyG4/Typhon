@@ -448,11 +448,21 @@ pub(super) fn execute_graph_passes_inner(
     scene_replay_work_mode_override: Option<SceneReplayWorkMode>,
     graph_scope: Option<super::super::gpu_timing::GraphTimingScope>,
     fusion_plan: &CaptureDownsampleFusionPlan,
+    shared_captures: &mut super::shared_capture::SharedCapturePlan,
     ordinary_overlay_rects: &mut Vec<OutputRect>,
     skip_final_scene_replay: bool,
     #[cfg(test)] mut terminal_replay: Option<&mut TerminalBoundaryReplayExecution>,
 ) -> RendererResult<EffectExecutionStats> {
+    let (physical, hit) = renderer
+        .runtime
+        .effect_resources
+        .physical_resource_plan(graph, renderer.runtime.physical_plan_memo);
+    let releases = physical.as_ref().map_or_else(
+        || GraphTextureReleaseSchedule::new(graph),
+        |p| p.releases(graph),
+    );
     let mut stats = EffectExecutionStats::default();
+    stats.physical_plan_memo_hit = hit;
     stats.capture_downsample_fusion_candidates = fusion_plan.candidates;
     stats.capture_downsample_fusion_ineligible = fusion_plan.ineligible;
     let checkpoint_causal_stability =
@@ -490,6 +500,57 @@ pub(super) fn execute_graph_passes_inner(
             );
         }
     }
+    #[cfg(test)]
+    let format_diagnostic = terminal_replay.is_some();
+    #[cfg(not(test))]
+    let format_diagnostic = false;
+    let mut fresh_formats = Default::default();
+    let compact_formats = if renderer.runtime.adaptive_texture_formats
+        && renderer.runtime.canonical_blur_semantics_policy
+            == CanonicalBlurSemanticsPolicy::Canonical
+        && !renderer.runtime.capture_in_progress
+        && repaint_plan.is_some()
+        && !format_diagnostic
+        && !renderer.runtime.effect_gpu_profiler.cost_model_enabled()
+        && super::super::resources::EffectGlResourceCache::supports_scalar_fp16(renderer.gl)
+    {
+        let full = selection.executed_passes.len() == graph.passes.len()
+            && selection
+                .executed_passes
+                .iter()
+                .zip(&graph.passes)
+                .all(|(id, p)| *id == p.id);
+        let no_bound_intermediates = graph
+            .textures
+            .iter()
+            .filter(|t| t.source == GraphTextureSource::Intermediate)
+            .all(|t| !textures.contains_key(&t.id));
+        if let Some(plan) = physical.as_ref().filter(|_| {
+            full && no_bound_intermediates
+                && retained_plan
+                    .as_ref()
+                    .is_none_or(|p| p.candidates.is_empty())
+        }) {
+            plan.scalar_formats(|| {
+                super::texture_formats::compact_texture_formats(
+                    graph,
+                    &selection.executed_passes,
+                    textures,
+                    retained_plan.as_ref(),
+                )
+            })
+        } else {
+            fresh_formats = super::texture_formats::compact_texture_formats(
+                graph,
+                &selection.executed_passes,
+                textures,
+                retained_plan.as_ref(),
+            );
+            &fresh_formats
+        }
+    } else {
+        &fresh_formats
+    };
     let framebuffer_capture = scene_baseline_authority == SceneBaselineAuthority::ReplayRequired
         && repaint_plan.is_some()
         && debug_config.capture_mode() == EffectDebugCaptureMode::Framebuffer;
@@ -550,12 +611,49 @@ pub(super) fn execute_graph_passes_inner(
         } else {
             None
         };
+    shared_captures.qualify_transient_budget(
+        &renderer.runtime.effect_resources,
+        graph,
+        selection,
+        retained_plan.as_ref(),
+        physical.as_deref(),
+    );
+    stats.shared_fallback_peak_bytes = shared_captures.fallback_peak_bytes();
+    stats.shared_owner_bytes = shared_captures.held_bytes();
+    (stats.shared_admission_groups, stats.shared_admitted_groups) =
+        shared_captures.selective_admission_counts();
+    if stats.shared_admission_groups != 0 {
+        stats.shared_admitted_owner_bytes = shared_captures.admitted_owner_bytes();
+        if renderer.runtime.effect_trace.enabled() {
+            eprintln!(
+                "typhon effect: event=shared_resource_admission groups={} admitted={} owner_bytes={} admitted_bytes={} fallback_peak={:?}",
+                stats.shared_admission_groups,
+                stats.shared_admitted_groups,
+                stats.shared_owner_bytes,
+                stats.shared_admitted_owner_bytes,
+                stats.shared_fallback_peak_bytes
+            );
+        }
+    }
+
     stage_probe(
         renderer,
         targets.composition_draw.framebuffer,
         framebuffer_origin,
         || "start".into(),
     );
+    let eviction_forecast = renderer.runtime.graph_eviction_forecast
+        && renderer
+            .runtime
+            .effect_resources
+            .begin_graph_eviction_forecast(
+                graph,
+                &selection.executed_passes,
+                textures,
+                renderer.runtime.cost_aware_eviction,
+                compact_formats,
+            );
+    stats.graph_eviction_forecast_active = eviction_forecast;
     let execution_result = (|| -> RendererResult<EffectExecutionStats> {
         if reconstruct_internal_scene_work {
             renderer.clear_effect_scene_work(
@@ -584,8 +682,61 @@ pub(super) fn execute_graph_passes_inner(
         };
         super::pass_counters::record_graph_execution();
         let shared_backdrop_instances = super::pass_counters::shared_backdrop_instances(graph);
-        for pass in &graph.passes {
+        let mut skip_chain_passes = 0usize;
+        let whole_chain_enabled = shared_captures.has_whole_chains();
+        for (position, pass) in graph.passes.iter().enumerate() {
+            if skip_chain_passes != 0 {
+                skip_chain_passes -= 1;
+                continue;
+            }
             if !selection.executed_passes.contains(&pass.id) {
+                continue;
+            }
+            if eviction_forecast {
+                renderer
+                    .runtime
+                    .effect_resources
+                    .advance_graph_eviction_forecast(position);
+            }
+            #[cfg(test)]
+            let whole_chain_diagnostic = terminal_replay.is_some();
+            #[cfg(not(test))]
+            let whole_chain_diagnostic = false;
+            if whole_chain_enabled
+                && pass.kind == RenderPassKind::SurfaceCapture
+                && !whole_chain_diagnostic
+                && let Some(reuse) = shared_captures.try_whole_chain(renderer, pass, textures)
+            {
+                skip_chain_passes = reuse.passes - 1;
+                stats.whole_chain_reuses = stats.whole_chain_reuses.saturating_add(1);
+                stats.whole_chain_elided_passes =
+                    stats.whole_chain_elided_passes.saturating_add(reuse.passes);
+                stats.shared_capture_reuses = stats.shared_capture_reuses.saturating_add(1);
+                stats.shared_blur_reuses =
+                    stats.shared_blur_reuses.saturating_add(reuse.passes - 1);
+                stats.shared_capture_saved_pixels = stats
+                    .shared_capture_saved_pixels
+                    .saturating_add(reuse.capture_pixels);
+                stats.shared_blur_saved_pixels = stats
+                    .shared_blur_saved_pixels
+                    .saturating_add(reuse.blur_pixels);
+                #[cfg(any(debug_assertions, test))]
+                valid_regions.insert(
+                    reuse.output,
+                    EffectRegion::from_rect(graph_texture(graph, reuse.output)?.domain),
+                );
+                if renderer.runtime.effect_trace.enabled() {
+                    eprintln!(
+                        "typhon effect: event=whole_chain_reuse root={} output={} passes={} capture_pixels={} blur_pixels={}",
+                        pass.id.get(),
+                        reuse.output.get(),
+                        reuse.passes,
+                        reuse.capture_pixels,
+                        reuse.blur_pixels
+                    );
+                }
+                // Closed-chain proof ensures skipped inputs/outputs have no
+                // escaping leases except the newly bound final output.
                 continue;
             }
             #[cfg(test)]
@@ -730,8 +881,65 @@ pub(super) fn execute_graph_passes_inner(
                     ),
                 );
             }
-            let resource_result =
-                ensure_pass_textures(renderer, graph, physical_pass, textures, &mut stats);
+            #[cfg(test)]
+            let diagnostic = terminal_replay.is_some();
+            #[cfg(not(test))]
+            let diagnostic = false;
+            if shared_captures.is_active()
+                && !diagnostic
+                && !fusion_plan.by_capture.contains_key(&pass.id)
+                && !fusion_plan.by_consumer.contains_key(&pass.id)
+                && let Some(reuse) = shared_captures.try_alias(renderer, pass, textures)
+            {
+                let pixels = reuse.pixels;
+                if reuse.blur {
+                    stats.shared_blur_reuses = stats.shared_blur_reuses.saturating_add(1);
+                    stats.shared_blur_saved_pixels =
+                        stats.shared_blur_saved_pixels.saturating_add(pixels);
+                } else {
+                    stats.shared_capture_reuses = stats.shared_capture_reuses.saturating_add(1);
+                    stats.shared_capture_saved_pixels =
+                        stats.shared_capture_saved_pixels.saturating_add(pixels);
+                }
+                #[cfg(any(debug_assertions, test))]
+                {
+                    let id = pass.output.expect("shared capture output");
+                    let plan = graph_texture(graph, id)?;
+                    valid_regions.insert(id, EffectRegion::from_rect(plan.domain));
+                }
+                if renderer.runtime.effect_trace.enabled() {
+                    eprintln!(
+                        "typhon effect: event={} pass={} instance={} pixels={pixels}",
+                        if reuse.blur {
+                            "shared_blur_reuse"
+                        } else {
+                            "shared_capture_reuse"
+                        },
+                        pass.id.get(),
+                        pass.instance.get()
+                    );
+                }
+                releases.release_unheld(
+                    &mut renderer.runtime.effect_resources,
+                    pass.id,
+                    textures,
+                    |id| shared_captures.holds(id),
+                )?;
+                shared_captures.release_ended(
+                    pass.id,
+                    &mut renderer.runtime.effect_resources,
+                    textures,
+                )?;
+                continue;
+            }
+            let resource_result = ensure_pass_textures(
+                renderer,
+                graph,
+                physical_pass,
+                textures,
+                &mut stats,
+                compact_formats,
+            );
             if renderer.runtime.effect_trace.enabled() {
                 renderer.runtime.effect_trace.pass_boundary(
                     "resources_end",
@@ -1194,7 +1402,34 @@ pub(super) fn execute_graph_passes_inner(
                     execution_damage.region.bounding_rect().map_or(0, |rect| {
                         u64::from(rect.width).saturating_mul(u64::from(rect.height))
                     });
+                let cost = if renderer.runtime.effect_gpu_profiler.cost_model_enabled()
+                    && !fusion_plan.by_consumer.contains_key(&pass.id)
+                    && !fusion_plan.by_capture.contains_key(&pass.id)
+                {
+                    #[cfg(test)]
+                    let diagnostic = terminal_replay.is_some();
+                    #[cfg(not(test))]
+                    let diagnostic = false;
+                    if diagnostic {
+                        None
+                    } else {
+                        super::super::gpu_timing::CostWork::from_pass(
+                            graph,
+                            physical_pass,
+                            &execution_damage.region,
+                            renderer.runtime.canonical_blur_semantics_policy
+                                == super::super::CanonicalBlurSemanticsPolicy::Canonical,
+                        )
+                    }
+                } else {
+                    None
+                };
+                if cost.is_some() {
+                    stats.cost_eligible_passes = stats.cost_eligible_passes.saturating_add(1);
+                }
                 let work = PassTimingWork {
+                    cost,
+                    cost_prediction_ns: None,
                     effect_pixels: effect_region_pixels(&execution_damage.region),
                     damage_rect_count: execution_damage.region.rects().len(),
                     damage_bbox_pixels,
@@ -1212,6 +1447,10 @@ pub(super) fn execute_graph_passes_inner(
                     capture_metadata,
                 )
             });
+            if let Some(predicted_ns) = pass_timing.and_then(|span| span.cost_prediction_ns) {
+                stats.cost_predicted_passes = stats.cost_predicted_passes.saturating_add(1);
+                stats.cost_predicted_ns = stats.cost_predicted_ns.saturating_add(predicted_ns);
+            }
             super::pass_counters::record_pass(
                 pass.kind,
                 pass.instance,
@@ -1518,6 +1757,19 @@ pub(super) fn execute_graph_passes_inner(
                     renderer.runtime.effect_trace.invariant_failure(invariant);
                 }
                 return Err(error);
+            }
+            if shared_captures.is_active()
+                && !diagnostic
+                && !fusion_plan.by_consumer.contains_key(&pass.id)
+            {
+                shared_captures.mark_ready(
+                    renderer,
+                    graph,
+                    pass,
+                    textures,
+                    replay_execution,
+                    &execution_damage.region,
+                );
             }
             #[cfg(test)]
             if let Some(replay) = terminal_replay.as_deref_mut() {
@@ -1858,12 +2110,21 @@ pub(super) fn execute_graph_passes_inner(
                     retain_composite_input(renderer, candidate, textures, &mut retained_produced)?;
                 }
             }
-            release_dead_graph_textures(
-                &mut renderer.runtime.effect_resources,
-                graph,
-                pass.id,
-                textures,
-            )?;
+            if shared_captures.is_active() {
+                releases.release_unheld(
+                    &mut renderer.runtime.effect_resources,
+                    pass.id,
+                    textures,
+                    |id| shared_captures.holds(id),
+                )?;
+                shared_captures.release_ended(
+                    pass.id,
+                    &mut renderer.runtime.effect_resources,
+                    textures,
+                )?;
+            } else {
+                releases.release(&mut renderer.runtime.effect_resources, pass.id, textures)?;
+            }
             stats.passes = stats.passes.saturating_add(1);
         }
         if scene_work_state.pending_checkpoint_requirements() != 0 {
@@ -1938,6 +2199,12 @@ pub(super) fn execute_graph_passes_inner(
             scene_work_state.normalization_overflow_fallbacks;
         Ok(stats)
     })();
+    if eviction_forecast {
+        renderer
+            .runtime
+            .effect_resources
+            .end_graph_eviction_forecast();
+    }
     let cleanup_result = if let Some(preservation) = scene_work_preservation.take() {
         let restore_result = restore_scene_work_preservation_context(renderer, &preservation);
         let release_result = renderer

@@ -144,6 +144,12 @@ pub(crate) struct GlesSceneFrameStats {
     pub effect_instances_failed: usize,
     pub render_graph_passes: usize,
     pub effect_passes_executed: usize,
+    /// Submission-time forecast of a subset of physical effect passes.
+    /// Never a whole-frame estimate, nor a render-fence measurement.
+    pub effect_cost_scope_identity: Option<(u64, u64)>,
+    pub effect_cost_eligible_passes: usize,
+    pub effect_cost_predicted_passes: usize,
+    pub effect_cost_predicted_ns: u64,
     pub render_graph_peak_live_textures: usize,
     pub effect_graph_peak_live_bytes: u64,
     pub effect_capture_pixels: u64,

@@ -43,8 +43,8 @@ use super::{
     resources::{
         CheckpointCacheAdmissionStats, CheckpointCacheCompatibility, CheckpointCapturePreparation,
         EffectTextureFilter, EffectTextureFormat, EffectTextureKey, GraphTextureBinding,
-        PooledEffectTexture, PreparedCheckpointCaptures, checkpoint_capture_cache_key,
-        estimate_graph_peak_bytes, release_dead_graph_textures,
+        GraphTextureReleaseSchedule, PooledEffectTexture, PreparedCheckpointCaptures,
+        checkpoint_capture_cache_key, estimate_graph_peak_bytes,
     },
     shader_cache::{ShaderProgramCache, ShaderProgramKey},
 };
@@ -93,6 +93,7 @@ mod validation;
 pub(crate) use validation::EffectExecutionInvariantError;
 use validation::*;
 mod telemetry;
+pub(super) mod texture_formats;
 pub(crate) use telemetry::EffectExecutionStats;
 #[cfg(test)]
 pub(in crate::egl_renderer) use telemetry::composition_range;
@@ -104,6 +105,7 @@ pub(crate) use pass_exec::with_test_offscreen_dither_policy;
 use pass_exec::*;
 pub(crate) use pass_exec::{EffectPassBlendMode, establish_effect_pass_blend_state};
 mod capture_exec;
+mod shared_capture;
 #[cfg(test)]
 use capture_exec::SceneWorkPreservation;
 use capture_exec::*;

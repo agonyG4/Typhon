@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn formatting_is_stable_unique_and_distinguishes_checkpoint_passes() {
     let record = GpuTimingRecord {
+        cost_report: None,
         frame_id: Some(120),
         scope_id: 31,
         scope_role: TimingScopeRole::EffectGraph,

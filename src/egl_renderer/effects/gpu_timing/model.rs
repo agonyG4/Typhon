@@ -29,6 +29,36 @@ pub(crate) struct GraphTimingScope {
     pub(super) host_start: Option<Instant>,
 }
 
+/// Exact, bounded completion evidence from existing graph end timestamps.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GraphCompletionHistory {
+    scopes: [u64; 32],
+    cursor: usize,
+    latest: u64,
+}
+impl GraphCompletionHistory {
+    pub(crate) fn contains(&self, scope: u64) -> bool {
+        scope != 0 && self.scopes.contains(&scope)
+    }
+    pub(crate) fn latest(&self) -> u64 {
+        self.latest
+    }
+    pub(crate) fn observe(&mut self, scope: u64) {
+        if scope == 0 || self.contains(scope) {
+            return;
+        }
+        self.scopes[self.cursor] = scope;
+        self.cursor = (self.cursor + 1) % self.scopes.len();
+        self.latest = self.latest.max(scope);
+    }
+}
+
+impl GraphTimingScope {
+    pub(crate) fn residency_scope_id(self) -> u64 {
+        self.scope_id
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum TimingScopeRole {
     EffectGraph,
@@ -324,6 +354,7 @@ pub(super) struct CaptureGpuTimingEvent {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ReplayCaptureExecutionDetail {
+    pub(crate) capture_cost_key: Option<CaptureCostKey>,
     pub(crate) execution_pixels: u64,
     pub(crate) materialization_rects: usize,
     pub(crate) execution_regions: usize,
@@ -402,6 +433,8 @@ pub(crate) struct CaptureExecutionTimingSummary {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PassTimingWork {
+    pub(crate) cost: Option<CostWork>,
+    pub(crate) cost_prediction_ns: Option<u64>,
     pub(crate) effect_pixels: u64,
     pub(crate) damage_rect_count: usize,
     pub(crate) damage_bbox_pixels: u64,

@@ -79,9 +79,24 @@ pub(super) fn execute_capture(
         return Ok(None);
     }
     let causal_capture = causal_stability.captures.get(&pass.id);
+    let mut replay_repair = (dependency_free_replay_cache
+        && !checkpoint_full_refresh
+        && debug_config.kawase_mode() == EffectDebugKawaseMode::Partial)
+        .then(|| causal_stability.replay_capture_damage.get(&pass.id))
+        .flatten()
+        .map(|damage| {
+            checkpoint_update_materialization_plan(
+                damage,
+                target_plan.domain,
+                renderer.scene.current_size,
+            )
+        });
     let causal_zero_copy = checkpoint_cache_key.is_some()
         && !checkpoint_full_refresh
-        && causal_capture.is_some_and(|stability| stability.source_unchanged);
+        && (causal_capture.is_some_and(|stability| stability.source_unchanged)
+            || replay_repair
+                .as_ref()
+                .is_some_and(|repair| repair.region.is_empty()));
     if checkpoint_cache_key.is_some()
         && !checkpoint_full_refresh
         && renderer
@@ -106,6 +121,70 @@ pub(super) fn execute_capture(
                 }
                 _ => {}
             }
+        }
+    }
+    use super::super::gpu_timing::{CaptureCostChoice, CaptureCostKey};
+    // Only choose between already-certified partial repair and full replay.
+    // The zero-copy decision above is independent of this model.
+    let adaptive = renderer.runtime.adaptive_capture_cost
+        && renderer.runtime.regional_replay_capture
+        && dependency_free_replay_cache
+        && checkpoint_cache_key.is_some()
+        && target_plan.width == target_plan.domain.width
+        && target_plan.height == target_plan.domain.height
+        && !causal_zero_copy
+        && debug_config.kawase_mode() == EffectDebugKawaseMode::Partial;
+    let train = adaptive
+        && host_timing_enabled
+        && renderer
+            .runtime
+            .effect_gpu_profiler
+            .capture_cost_history_enabled();
+    let (prepared_indices, early_selection_ns) = if adaptive && (replay_repair.is_some() || train) {
+        debug_assert_eq!(
+            renderer.scene.capture_metadata_generation,
+            renderer.scene.scene_command_topology_generation
+        );
+        let start = replay_host_timing_enabled.then(Instant::now);
+        let indices = capture::indices_for_capture(
+            &renderer.scene.capture_layers,
+            &renderer.scene.capture_visual_groups,
+            pass.anchor,
+            pass.kind == RenderPassKind::SurfaceCapture,
+            pass.visual_group,
+            pass.anchor_scope,
+        );
+        (Some(indices), monotonic_elapsed_ns(start))
+    } else {
+        (None, 0)
+    };
+    let cost_key = prepared_indices.as_ref().map(|indices| CaptureCostKey {
+        instance: pass.instance.get(),
+        domain: (
+            target_plan.domain.x,
+            target_plan.domain.y,
+            target_plan.width,
+            target_plan.height,
+        ),
+        commands: indices.len(),
+        canonical: renderer.runtime.canonical_blur_semantics_policy
+            == super::super::CanonicalBlurSemanticsPolicy::Canonical,
+    });
+    if let (Some(key), Some(repair)) = (cost_key, replay_repair.as_ref()) {
+        let pixels = output_rect_pixels(&repair.output_rects);
+        let rects = repair.output_rects.len();
+        let choice = renderer
+            .runtime
+            .effect_gpu_profiler
+            .capture_cost_choice(key, pixels, rects);
+        if renderer.runtime.effect_trace.enabled() {
+            eprintln!(
+                "typhon effect: event=adaptive_capture_cost instance={} pixels={pixels} rects={rects} commands={} choice={choice:?}",
+                key.instance, key.commands
+            );
+        }
+        if choice != CaptureCostChoice::Regional {
+            replay_repair = None;
         }
     }
     let materialization = if direct_capture {
@@ -135,6 +214,8 @@ pub(super) fn execute_capture(
                 region: EffectRegion::empty(),
                 output_rects: Vec::new(),
             }
+        } else if let Some(repair) = replay_repair {
+            repair
         } else {
             capture_materialization_plan(
                 &EffectRegion::from_rect(target_plan.domain),
@@ -149,6 +230,23 @@ pub(super) fn execute_capture(
             renderer.scene.current_size,
         ))
     };
+    let materialization = materialization.map(|plan| {
+        if direct_capture || plan.output_rects.len() <= 1 {
+            return plan;
+        }
+        let layout = replay_capture_region_layout(&plan.output_rects);
+        if layout.disjoint_overflowed {
+            // Replay's bounding fallback must clear exactly the area it
+            // redraws, otherwise preserved pixels receive a second blend.
+            checkpoint_update_materialization_plan(
+                &layout.execution_region,
+                target_plan.domain,
+                renderer.scene.current_size,
+            )
+        } else {
+            plan
+        }
+    });
     let capture_rects = if direct_capture && checkpoint_cache_key.is_none() {
         vec![full_output_rect((target_plan.width, target_plan.height))]
     } else {
@@ -313,6 +411,9 @@ pub(super) fn execute_capture(
             .viewport(0, 0, target_plan.width as i32, target_plan.height as i32);
         renderer.gl.disable(glow::SCISSOR_TEST);
         renderer.gl.disable(glow::BLEND);
+        // Clear already defines every updated texel. Do not discard the
+        // attachment before a full clear: on the measured NVIDIA path that
+        // hint causes a costly full-capture stall, and adds no correctness.
         renderer.gl.clear_color(0.0, 0.0, 0.0, 0.0);
         for rect in &capture_texture_rects {
             renderer.gl.enable(glow::SCISSOR_TEST);
@@ -359,15 +460,17 @@ pub(super) fn execute_capture(
         renderer.scene.scene_command_topology_generation,
         "capture metadata must follow scene command rebuilds"
     );
-    let indices = capture::indices_for_capture(
-        &renderer.scene.capture_layers,
-        &renderer.scene.capture_visual_groups,
-        pass.anchor,
-        pass.kind == RenderPassKind::SurfaceCapture,
-        pass.visual_group,
-        pass.anchor_scope,
-    );
-    let selection_cpu_ns = monotonic_elapsed_ns(selection_start);
+    let indices = prepared_indices.unwrap_or_else(|| {
+        capture::indices_for_capture(
+            &renderer.scene.capture_layers,
+            &renderer.scene.capture_visual_groups,
+            pass.anchor,
+            pass.kind == RenderPassKind::SurfaceCapture,
+            pass.visual_group,
+            pass.anchor_scope,
+        )
+    });
+    let selection_cpu_ns = early_selection_ns.saturating_add(monotonic_elapsed_ns(selection_start));
     stats.record_capture_execution(pass, false, physical_pixels, indices.len());
     let scissors = materialization
         .as_ref()
@@ -402,6 +505,7 @@ pub(super) fn execute_capture(
     let mut detail = draw_result?;
     renderer.establish_effect_composition_state(targets.composition_draw);
     establish_effect_pass_blend_state(renderer.gl, EffectPassBlendMode::Replace);
+    detail.capture_cost_key = if train { cost_key } else { None };
     detail.execution_pixels = physical_pixels;
     detail.selection_cpu_ns = selection_cpu_ns;
     detail.host_cpu_ns = monotonic_elapsed_ns(host_start);

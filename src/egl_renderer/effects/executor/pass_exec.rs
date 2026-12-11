@@ -318,6 +318,30 @@ pub(super) enum KawasePassBoundary<'a> {
     SharedChain(&'a mut KawaseChainState),
 }
 
+/// Exact ordinary downsample shader identity, shared by execution and P14.
+pub(super) fn ordinary_downsample_variant(
+    graph: &CompiledFrameGraph,
+    pass: &CompiledRenderPass,
+) -> u8 {
+    let first_downsample = pass.kind == RenderPassKind::DualKawaseDownsample
+        && graph
+            .passes
+            .iter()
+            .find(|candidate| {
+                candidate.kind == RenderPassKind::DualKawaseDownsample
+                    && candidate.instance == pass.instance
+            })
+            .is_some_and(|candidate| candidate.id == pass.id);
+    let input_is_linear = pass
+        .inputs
+        .first()
+        .and_then(|input| graph.textures.iter().find(|texture| texture.id == *input))
+        .is_some_and(|texture| {
+            texture.working_space == oblivion_one::effects::EffectWorkingSpace::LinearSrgb
+        });
+    u8::from(!first_downsample || input_is_linear)
+}
+
 /// Shared fullscreen Kawase draw primitive. Ordinary graph passes translate
 /// their plans into this texture-only input; frame-shared builds provide the
 /// same texture metadata without a graph pass or an effect instance owner.
@@ -575,27 +599,12 @@ pub(super) fn execute_pass(
                 fusion.consumer_pass == pass.id
                     && pass.inputs.as_slice() == [fusion.capture_texture]
             });
-            let first_downsample = pass.kind == RenderPassKind::DualKawaseDownsample
-                && graph
-                    .passes
-                    .iter()
-                    .find(|candidate| {
-                        candidate.kind == RenderPassKind::DualKawaseDownsample
-                            && candidate.instance == pass.instance
-                    })
-                    .is_some_and(|candidate| candidate.id == pass.id);
-            let input_is_linear = pass
-                .inputs
-                .first()
-                .and_then(|input| graph.textures.iter().find(|texture| texture.id == *input))
-                .is_some_and(|texture| {
-                    texture.working_space == oblivion_one::effects::EffectWorkingSpace::LinearSrgb
-                });
+            let downsample_variant = ordinary_downsample_variant(graph, pass);
             let fragment = match pass.kind {
                 RenderPassKind::DualKawaseDownsample if fused_downsample.is_some() => {
                     blur::DUAL_KAWASE_DOWNSAMPLE_FUSED_CAPTURE_SHADER
                 }
-                RenderPassKind::DualKawaseDownsample if first_downsample && !input_is_linear => {
+                RenderPassKind::DualKawaseDownsample if downsample_variant == 0 => {
                     blur::DUAL_KAWASE_DOWNSAMPLE_SHADER
                 }
                 RenderPassKind::DualKawaseDownsample => blur::DUAL_KAWASE_DOWNSAMPLE_LINEAR_SHADER,

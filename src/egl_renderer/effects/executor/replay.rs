@@ -6,10 +6,7 @@ pub(super) fn graph_texture(
     graph: &CompiledFrameGraph,
     id: GraphTextureId,
 ) -> RendererResult<&oblivion_one::effects::GraphTexturePlan> {
-    graph
-        .textures
-        .iter()
-        .find(|texture| texture.id == id)
+    super::super::resources::find_graph_texture(graph, id)
         .ok_or_else(|| io::Error::other("effect graph references an unknown texture").into())
 }
 
@@ -688,6 +685,8 @@ pub(crate) struct EffectInstanceCausalStability {
 pub(crate) struct CheckpointCausalStabilityPlan {
     pub(crate) captures: rustc_hash::FxHashMap<GraphPassId, CheckpointCaptureCausalStability>,
     pub(crate) instances: rustc_hash::FxHashMap<EffectInstanceId, EffectInstanceCausalStability>,
+    /// Certified source damage for dependency-free Replay cache repair. Missing means unknown.
+    pub(crate) replay_capture_damage: rustc_hash::FxHashMap<GraphPassId, EffectRegion>,
     /// Instances whose backdrop changed only in surface content below them,
     /// and everything else proven unchanged: the processed texture pixels
     /// that may now be stale, as the surfaces' damage widened by the

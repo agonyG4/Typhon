@@ -10,6 +10,12 @@ mod record;
 use record::*;
 mod memory;
 use memory::*;
+mod capture_cost;
+pub(crate) use capture_cost::{CaptureCostChoice, CaptureCostKey, geometric_capture_choice};
+use capture_cost::{CaptureCostModel, CaptureCostSample};
+mod cost;
+pub(crate) use cost::CostWork;
+use cost::{CostReport, CostSample, GpuCostModel};
 mod model;
 use model::*;
 pub(crate) use model::{
@@ -41,6 +47,7 @@ use crate::egl_renderer::resources::{
     SurfaceBufferSourceDiagnostic, SurfaceRenderBackendDiagnostic,
 };
 
+const GPU_COST_MODEL_ENV: &str = "TYPHON_EFFECT_GPU_COST_MODEL";
 const GPU_TIMING_ENV: &str = "TYPHON_EFFECT_GPU_TIMING";
 const GPU_STALL_DIAGNOSTICS_ENV: &str = "TYPHON_EFFECT_GPU_STALL_DIAGNOSTICS";
 const GPU_MEMORY_INFO_EXTENSION: &str = "GL_NVX_gpu_memory_info";
@@ -179,6 +186,7 @@ fn observe_disjoint(timing: &mut TimingState, disjoint: bool) -> bool {
 }
 
 struct ActiveProfiler {
+    cost_context_id: Option<u64>,
     path: TimestampPath,
     queries: Vec<QueryPair>,
     timing: TimingState,
@@ -190,6 +198,7 @@ struct ActiveProfiler {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PassTimingSpan {
     token: SpanToken,
+    pub(crate) cost_prediction_ns: Option<u64>,
     host_start: Option<Instant>,
     begin_query_submit_host_ns: u64,
 }
@@ -334,6 +343,8 @@ impl RepaintGpuTimer {
     }
 }
 
+pub(crate) use model::GraphCompletionHistory;
+
 pub(crate) struct EffectGpuProfiler {
     state: ProfilerState,
 }
@@ -383,11 +394,22 @@ impl EffectGpuProfiler {
                 };
             }
         };
+        let cost_enabled = gpu_timing_requested(std::env::var_os(GPU_COST_MODEL_ENV).as_deref());
+        let capture_cost_enabled = std::env::var_os("TYPHON_EFFECT_REGIONAL_REPLAY_CAPTURE")
+            .is_some_and(|v| v == "1")
+            && std::env::var_os("TYPHON_EFFECT_ADAPTIVE_CAPTURE_COST").is_some_and(|v| v == "1");
+        static NEXT_COST_CONTEXT: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let cost_context_id = cost_enabled
+            .then(|| NEXT_COST_CONTEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         Self {
             state: ProfilerState::Active(ActiveProfiler {
+                cost_context_id,
                 path,
                 queries,
-                timing: TimingState::active(span_capacity),
+                timing: TimingState::active(span_capacity)
+                    .with_cost_model(cost_enabled)
+                    .with_capture_cost_model(capture_cost_enabled),
                 stall_diagnostics_enabled: config.stall_diagnostics_enabled,
                 gpu_memory_info_available,
                 gpu_memory_info: GpuMemoryInfoTracker::default(),
@@ -411,12 +433,68 @@ impl EffectGpuProfiler {
         }
     }
 
+    pub(crate) fn cost_model_enabled(&self) -> bool {
+        matches!(&self.state, ProfilerState::Active(active) if active.timing.cost_model.is_some())
+    }
+
+    pub(crate) fn capture_cost_choice(
+        &self,
+        key: CaptureCostKey,
+        pixels: u64,
+        rects: usize,
+    ) -> CaptureCostChoice {
+        if let ProfilerState::Active(active) = &self.state {
+            return active.timing.capture_cost_choice(key, pixels, rects);
+        }
+        geometric_capture_choice(key, pixels, rects)
+    }
+
+    pub(crate) fn capture_cost_history_enabled(&self) -> bool {
+        matches!(&self.state, ProfilerState::Active(active) if active.timing.capture_cost_model.is_some())
+    }
+
+    pub(crate) fn cost_scope_identity(
+        &self,
+        scope: Option<GraphTimingScope>,
+    ) -> Option<(u64, u64)> {
+        let ProfilerState::Active(active) = &self.state else {
+            return None;
+        };
+        Some((active.cost_context_id?, scope?.scope_id))
+    }
+
+    pub(crate) fn invalidate_cost_scope(&mut self, scope: Option<GraphTimingScope>) {
+        if let (ProfilerState::Active(active), Some(scope)) = (&mut self.state, scope) {
+            active.timing.invalidate_cost_scope(scope.scope_id);
+        }
+    }
+
+    pub(crate) fn residency_completion_history(&mut self) -> Option<GraphCompletionHistory> {
+        let ProfilerState::Active(active) = &mut self.state else {
+            return None;
+        };
+        Some(
+            **active
+                .timing
+                .residency_completions
+                .get_or_insert_with(Default::default),
+        )
+    }
+
     pub(crate) fn collect(&mut self, gl: &glow::Context, trace: &EffectExecutionTrace) {
         let ProfilerState::Active(active) = &mut self.state else {
             return;
         };
         let queries = &active.queries;
         let uses_disjoint = active.path.uses_disjoint();
+        let cost_enabled = active.timing.cost_model.is_some()
+            || active.timing.capture_cost_model.is_some()
+            || active.timing.residency_completions.is_some();
+        if cost_enabled && uses_disjoint && gpu_disjoint(gl) {
+            observe_disjoint(&mut active.timing, true);
+            return;
+        }
+        let mut cost_reports = Vec::new();
         let (_, stopped_for_disjoint) = active.timing.collect_ready_with(
             active.timing.query_slots(),
             |pending| {
@@ -433,13 +511,39 @@ impl EffectGpuProfiler {
                 let start_ns =
                     unsafe { gl.get_query_parameter_u64(pair.start, glow::QUERY_RESULT) };
                 let end_ns = unsafe { gl.get_query_parameter_u64(pair.end, glow::QUERY_RESULT) };
+                if cost_enabled && uses_disjoint && gpu_disjoint(gl) {
+                    return QueryResolution::Disjoint;
+                }
                 QueryResolution::Ready((start_ns, end_ns))
             },
-            |record| eprintln!("typhon effect: {}", format_gpu_timing_line(record)),
+            |record| {
+                eprintln!("typhon effect: {}", format_gpu_timing_line(record));
+                if let Some(report) = record.cost_report {
+                    cost_reports.push((record.frame_id, record.scope_id, report));
+                }
+            },
         );
-        if stopped_for_disjoint {
+        if stopped_for_disjoint || (cost_enabled && uses_disjoint && gpu_disjoint(gl)) {
             observe_disjoint(&mut active.timing, true);
             return;
+        }
+        for (frame, scope, report) in cost_reports {
+            eprintln!(
+                "typhon effect: event=effect_gpu_cost context_id={} frame_id={} scope_id={scope} eligible_passes={} invalid_samples={} predicted_passes={} observed_ns={} matched_observed_ns={} predicted_ns={} absolute_error_ns={} physical_pixels={} sample_bytes_proxy={} write_bytes_proxy={} buckets={}",
+                active.cost_context_id.unwrap_or(0),
+                frame.unwrap_or(0),
+                report.eligible_passes,
+                report.invalid_samples,
+                report.predicted_passes,
+                report.observed_ns,
+                report.matched_observed_ns,
+                report.predicted_ns,
+                report.absolute_error_ns,
+                report.physical_pixels,
+                report.sample_bytes,
+                report.write_bytes,
+                report.trained_buckets
+            );
         }
         for event in active.timing.drain_capture_gpu_timing_events() {
             trace.capture_gpu_timing(
@@ -584,6 +688,7 @@ impl EffectGpuProfiler {
         unsafe { gl.query_counter(query, glow::TIMESTAMP) };
         Some(PassTimingSpan {
             token,
+            cost_prediction_ns: active.timing.pass_cost_prediction(token),
             host_start,
             begin_query_submit_host_ns: elapsed_ns(host_start),
         })
@@ -908,6 +1013,7 @@ impl EffectGpuProfiler {
     fn active_for_test(capacity: usize) -> Self {
         Self {
             state: ProfilerState::Active(ActiveProfiler {
+                cost_context_id: None,
                 path: TimestampPath::DesktopCore(QueryTargetFunction {
                     function: test_queryiv,
                     target: glow::TIMESTAMP,

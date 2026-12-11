@@ -17,6 +17,7 @@ pub(in crate::egl_renderer) struct PreparedEffectGraphExecution<'a> {
     textures: HashMap<GraphTextureId, GraphTextureBinding>,
     checkpoint_cache_admission: CheckpointCacheAdmissionStats,
     checkpoint_preparations: HashMap<GraphTextureId, CheckpointCapturePreparation>,
+    shared_captures: super::shared_capture::SharedCapturePlan,
     graph_scope: Option<super::super::gpu_timing::GraphTimingScope>,
     promote_checkpoint_cache: bool,
     lifecycle_trace_summary: Option<FrameTraceSummary>,
@@ -50,6 +51,8 @@ pub(super) fn prepare_checkpoint_cache_bindings(
     active_output_texture_available: bool,
     debug_config: EffectDebugConfig,
     selection: &EffectExecutionSelection,
+    shared: &super::shared_capture::SharedCapturePlan,
+    memo_enabled: bool,
 ) -> PreparedCheckpointCaptures {
     let mut candidates = if super::super::checkpoint_cache_enabled() {
         checkpoint_capture_cache_candidates(graph, &debug_config, active_output_texture_available)
@@ -59,13 +62,20 @@ pub(super) fn prepare_checkpoint_cache_bindings(
     // Keep compatible resident entries for causal reuse, but don't allocate a
     // missing checkpoint just to hold it through frames that never use it.
     candidates.retain(|(key, plan)| {
+        if shared.suppress_checkpoint_candidate(plan.id) {
+            return false;
+        }
         effect_resources.checkpoint_capture_texture(key).is_some()
             || graph.passes.iter().any(|pass| {
                 selection.executed_passes.contains(&pass.id)
                     && (pass.output == Some(plan.id) || pass.inputs.contains(&plan.id))
             })
     });
-    let graph_peak_bytes = estimate_graph_peak_bytes(graph).ok();
+    let (physical, _) = effect_resources.physical_resource_plan(graph, memo_enabled);
+    let graph_peak_bytes = physical
+        .as_ref()
+        .map_or_else(|| estimate_graph_peak_bytes(graph), |p| p.peak())
+        .ok();
     effect_resources.prepare_checkpoint_captures(gl, compatibility, graph_peak_bytes, &candidates)
 }
 
@@ -307,6 +317,8 @@ pub(crate) fn execute_precomputed_backdrop_build(
             };
             let pixels = u64::from(width).saturating_mul(u64::from(height));
             let work = PassTimingWork {
+                cost: None,
+                cost_prediction_ns: None,
                 effect_pixels: pixels,
                 damage_rect_count: 1,
                 damage_bbox_pixels: pixels,
@@ -457,6 +469,13 @@ pub(crate) fn prepare_effect_graph_execution_with_external_bindings<'a>(
         framebuffer_origin_top_left: framebuffer_origin == OutputFramebufferOrigin::TopLeftScanout,
         effect_registry_generation: context.runtime.effect_registry_generation,
     };
+    let shared_captures = super::shared_capture::SharedCapturePlan::prepare(
+        context,
+        graph,
+        demand,
+        selection,
+        debug_config,
+    );
     let cached = prepare_checkpoint_cache_bindings(
         context.gl,
         &mut context.runtime.effect_resources,
@@ -465,6 +484,8 @@ pub(crate) fn prepare_effect_graph_execution_with_external_bindings<'a>(
         context.scene.active_output_texture.is_some(),
         debug_config,
         selection,
+        &shared_captures,
+        context.runtime.physical_plan_memo,
     );
     let trace_summary = effect_trace_summary(context, graph, Some(repaint_plan), selection);
     context
@@ -493,6 +514,7 @@ pub(crate) fn prepare_effect_graph_execution_with_external_bindings<'a>(
         textures,
         checkpoint_cache_admission: cached.admission,
         checkpoint_preparations: cached.preparations,
+        shared_captures,
         graph_scope: None,
         promote_checkpoint_cache: true,
         lifecycle_trace_summary: None,
@@ -542,6 +564,7 @@ pub(crate) fn prepare_lifecycle_effect_graph_execution<'a>(
         textures: HashMap::default(),
         checkpoint_cache_admission: CheckpointCacheAdmissionStats::default(),
         checkpoint_preparations: HashMap::default(),
+        shared_captures: Default::default(),
         graph_scope: None,
         promote_checkpoint_cache: false,
         lifecycle_trace_summary: Some(trace_summary),
@@ -610,6 +633,18 @@ fn execute_prepared_effect_graph_core_impl(
                 .begin_graph(context.gl, context.runtime.effect_trace.frame_id())
         })
         .flatten();
+    if context.runtime.gpu_aware_residency
+        && let Some(scope) = graph_scope
+        && let Some(history) = context
+            .runtime
+            .effect_gpu_profiler
+            .residency_completion_history()
+    {
+        context
+            .runtime
+            .effect_resources
+            .begin_gpu_residency(scope.residency_scope_id(), history);
+    }
     prepared.graph_scope = graph_scope;
     let mut result = execute_graph_passes_inner(
         context,
@@ -626,6 +661,7 @@ fn execute_prepared_effect_graph_core_impl(
         prepared.scene_replay_work_mode_override,
         graph_scope,
         &fusion_plan,
+        &mut prepared.shared_captures,
         &mut prepared.overlay_rects,
         prepared.skip_final_scene_replay,
         #[cfg(test)]
@@ -642,11 +678,21 @@ pub(crate) fn finish_prepared_effect_graph_execution(
     mut prepared: PreparedEffectGraphExecution<'_>,
     mut execution_result: RendererResult<EffectExecutionStats>,
 ) -> RendererResult<EffectExecutionStats> {
+    if execution_result.is_err() {
+        context
+            .runtime
+            .effect_gpu_profiler
+            .invalidate_cost_scope(prepared.graph_scope);
+    }
     let graph_timing_finished = context
         .runtime
         .effect_gpu_profiler
         .end_graph(context.gl, prepared.graph_scope);
     if graph_timing_finished && let Ok(stats) = &mut execution_result {
+        stats.cost_scope_identity = context
+            .runtime
+            .effect_gpu_profiler
+            .cost_scope_identity(prepared.graph_scope);
         let (entries, bytes) = context.runtime.effect_resources.checkpoint_cache_stats();
         stats.checkpoint_cache_entries = entries;
         stats.checkpoint_cache_bytes = bytes;
@@ -692,12 +738,34 @@ pub(crate) fn finish_prepared_effect_graph_execution(
         .runtime
         .effect_trace
         .frame_boundary("effect_graph_release", "end", trace_summary);
+    if context.runtime.gpu_aware_residency {
+        let residency = context.runtime.effect_resources.end_gpu_residency();
+        if let Ok(stats) = &mut execution_result {
+            stats.gpu_residency = residency;
+        }
+        if context.runtime.effect_trace.enabled() {
+            eprintln!(
+                "typhon effect: event=gpu_aware_residency ready_reuses={} unobserved_reuses={} unknown_reuses={} preferred_reuses={} unobserved_evictions={}",
+                residency.ready_reuses,
+                residency.unobserved_reuses,
+                residency.unknown_reuses,
+                residency.preferred_reuses,
+                residency.unobserved_evictions
+            );
+        }
+    }
     if let Some((graph_metrics, before)) = prepared.graph_pool_residency_before {
         let after = context.runtime.effect_resources.metrics();
         context
             .runtime
             .effect_trace
             .graph_pool_residency(graph_metrics, before, after);
+    }
+    if release_result.is_err() {
+        context
+            .runtime
+            .effect_gpu_profiler
+            .invalidate_cost_scope(prepared.graph_scope);
     }
     match (execution_result, release_result) {
         (Ok(stats), Ok(())) => Ok(stats),

@@ -61,10 +61,22 @@ The graph also lowers these built-in stages:
 
 `ColorMatrix`, `Tint`, `Noise`, `Mask`, and `Blend`.
 
-Adjacent single-input local stages are fused only in the proven canonical
-`ColorMatrix -> Tint -> Noise` order. The unfused graph remains the semantic
-reference. Trusted custom fragment stages use a precompiled compositor-owned
-program and are never compiled on the frame-critical path.
+Adjacent single-input local stages are fused in pairs in the canonical
+`ColorMatrix -> Tint -> Noise` order. Fusion requires matching layout, damage,
+anchor and parameter metadata, a single input consumer, and no checkpoint
+reference to an elided pass. The optimizer retains the existing shader
+boundary: it does not merge a third local stage, because doing so can remove
+an additional RGBA16F quantization and sanitization boundary. The existing
+terminal Kawase rewrite uses the same indexed fan-out and checkpoint proof.
+Both rewrites use direct consumer checks for small graphs (up to 16 passes
+and textures), lazily index larger graphs, preserve surviving pass IDs and compact
+removed passes in one traversal; lifetime rebuilding uses checked direct
+texture indices with a sparse-ID fallback. No new shader or native GPU
+performance claim is introduced by this change. The test-only P4 optimizer
+reference and CPU benchmark can be exercised with
+`cargo test --lib benchmark_adaptive_fusion_optimizer -- --ignored --nocapture`.
+Trusted custom fragment stages use a precompiled compositor-owned program and
+are never compiled on the frame-critical path.
 
 `BeforeSurface`, `ReplaceSurface`, `AfterSurface`, and `OutputPostProcess`
 anchors are composed at their scene insertion points. Target-content capture is
@@ -82,12 +94,305 @@ entries while remaining on the Replay execution path. A new, stale, invalid,
 or identity-changed entry receives a full-domain Replay capture. A consecutive
 entry is reused without capture framebuffer work, clearing, command selection,
 or Replay draws only when the existing causal model proves its source unchanged.
-Changed or unproven sources receive a full-domain Replay refresh; these source
-caches are never partially updated. Their validity serial and causal baseline
+Changed or unproven sources receive a full-domain Replay refresh by default.
+The opt-in regional Replay capture policy allows a consecutive, valid cache
+to repair certified per-surface content damage. The proof requires the same
+composition boundary, owner, dependency-free topology, command geometry,
+and exact-nearest sampling for changed draws without presentation clips or
+owners. It does not subtract opaque coverage; damage includes a one-pixel
+halo, is clipped to the full snapped capture domain and disjointified before
+clearing and replay. Unknown evidence, scaled changed draws, new or stale
+cache identities, and Full Kawase diagnostics fall back to existing behavior.
+A partial update invalidates the cache before drawing and publishes its serial
+only after success. The cache validity contract covers all changed source
+pixels, not just this frame's downstream repair.
+
+With `TYPHON_EFFECT_ADAPTIVE_CAPTURE_COST=1`, certified nonempty repair
+competes with full replay. Cold selection uses the disjoint repair area
+plus a per-extra-region pixel-equivalent overhead (256 + 64 per candidate
+command). These constants are heuristics, not measured hardware throughput.
+The existing GPU timing path optionally learns host submission and GPU
+durations from successful complete graph scopes. A bounded context-local
+128-bucket history separates instance, domain, candidate count, canonical
+mode, physical area bands and fragmentation bands. Four distinct recent
+scopes for both choices are needed; expired (120 scope IDs), missing,
+invalid or disjoint measurements cannot authorize a learned choice.
+A learned override needs a 20% margin in the dominant host/GPU duration;
+otherwise cold selection applies. No exploratory draws, new queries or
+GPU waits. Zero-copy remains a causal proof, not a performance decision.
+The model is opt-in and does not drive whole-frame scheduling.
+
+Their validity serial and causal baseline
 belong to the persistent Effects resource cache and follow the immediately
 previous rendered cache state, including unpresented renders. Existing
 dependency-bearing framebuffer checkpoint candidates retain admission priority
 under the checkpoint soft budget.
+
+### Frame-local shared captures
+
+The optional shared-capture plan preserves logical graph IDs and checkpoint
+edges. Selected dependency-free SceneCapture and SurfaceCapture passes can
+share a physical RGBA8 capture only when their ordered source command indices,
+visual group, anchor scope, source kind, output-encoded working space, domain
+and full-resolution layout match. The normal repair must cover the full
+capture domain. Special/dynamic commands, lifecycle graphs, framebuffer
+captures, full-Kawase diagnostics, and direct final-composite inputs are
+excluded. No partial validity is inferred. The plan checks the current scene
+command generation again before publishing or borrowing a capture.
+
+One owner is selected in graph order. Duplicate checkpoint admission is
+suppressed for eligible destinations; missing cache admission or an unavailable
+source falls back to independent capture. A persistent owner must have been
+populated in the current frame; a transient owner must have successfully
+materialized the full domain. Alias bindings never release the owner's lease.
+The owner survives until the latest logical consumer's last use, or normal
+graph cleanup on failure. Transient extension requires conservative headroom
+for the original graph peak plus the held sources, evaluated after scene-work
+preservation. The candidate scan is capped at 64 captures and 4096 source
+commands per identity, with at most 4 MiB of grouped owner textures. No new
+GPU sync or copy. Trace event `shared_capture_reuse` reports elided capture
+pixels. This is not cross-frame deduplication or partial-region merging.
+
+### Frame-local shared blur subgraphs
+
+With both shared capture and shared blur enabled, the plan propagates source
+identities through ordinary one-input Kawase stages. It matches the actual
+shader variant (including first-downsample decode and canonical final Up2),
+exact radius bits, logical domain, and input/output dimensions. Only fully
+materialized outputs are eligible. At execution, a second stage borrows an
+owner only if its input was actually aliased to the same logical producer;
+physical pool ID reuse is not proof of content equivalence. Failed aliases
+therefore cannot authorize downstream sharing. Retained-output candidates,
+fused capture consumers, diagnostics, non-Kawase stages and partial writes
+are excluded. One owner lease lasts through the final logical consumer, with
+cleanup on failure. The 4 MiB owner cap is shared with P13; the additional
+scan is limited to 256 reachable Kawase candidates. No new GPU queries, waits
+or copies. `shared_blur_reuse` traces each elided physical stage and texels.
+Keeping intermediate owners alive may increase the live working set, so
+conservative graph-peak headroom remains required. This is not cross-frame
+blur reuse, partial-region sharing or whole-chain dead-work elimination.
+
+### Whole-chain dead work elimination
+
+With the P13/P14 policies and `TYPHON_EFFECT_WHOLE_CHAIN_DEDUP=1`, a pair
+of equivalent, contiguous, closed SurfaceCapture + ordinary Kawase chains
+can share only their final intermediate. The proof checks every logical
+consumer and lifetime expiry (including unselected passes), checkpoint
+references, retained-output candidates, and exact P14 shader identities.
+It requires a single consumer at each step and a single alias per owner
+stage; branches, additional aliases, backdrop capture and partial outputs
+keep the previous path. The chain is bounded to sixteen passes. No material
+or Composite is removed.
+
+Only the final owner extends its lease. Runtime certificates are propagated
+through successful full-domain transient writes of the original chain. The
+second chain can be skipped before individual pass preparation only when
+the final owner is certified and still resident, the scene generation
+matches, all destination bindings are absent and conservative budget
+headroom is available. Otherwise the duplicate chain executes independently.
+No skipped intermediate can have a side consumer or unrelated lease expiry.
+The trace event `whole_chain_reuse` reports skipped passes and pixels;
+`shared_owner_bytes` is the sum of planned extended owners, not the actual
+allocation peak. No new GPU query, wait, copy, or presentation change.
+
+### Adaptive shared-graph resource admission
+
+`TYPHON_EFFECT_ADAPTIVE_GRAPH_RESOURCES=1` refines transient sharing
+admission without changing the hard pool budget or GL ownership. The ordinary
+all-pass path first retains the original conservative admission bound when
+there are no retained promotions or extended owner retirement events inside
+potentially elided chains. When that bound rejects sharing, or the schedule
+has these complications, the detailed path constructs an inclusive lifetime
+envelope using graph execution positions, not numerical pass IDs. It charges
+all original textures (including possible independent fallback allocations),
+extends shared owners only through their planned last consumer, and charges
+unselected retirement events, retained promotions, and owner retirement
+inside potentially elided chains through graph cleanup. The closed-chain
+proof allows its private intermediates to use ordinary lifetimes: they are
+absent on success, normally retired on failure. Malformed or inconsistent
+referenced texture lifetimes reject detailed admission. This is an upper
+bound, not an optimistic estimate assuming every alias will succeed.
+
+Only checked-out leases consume non-evictable base budget in the detailed
+path; idle scratch remains available to the existing reuse/pressure eviction
+policy. Already-bound graph resources may be counted twice conservatively.
+No cache is forcibly evicted by the planner; existing pool checkout enforces
+the hard budget and may retire idle textures. `shared_fallback_peak_bytes`
+is present when the detailed estimate succeeds, absent on the fast path or
+invalid estimates. The earlier sharing flags are still required for each
+corresponding optimization. This does not alter GPU execution order or
+physical synchronization, predict allocator/driver VRAM overhead, or guarantee
+that optional sharing is always cheaper than independent rendering.
+
+### Selective shared-resource admission
+
+With `TYPHON_EFFECT_SELECTIVE_RESOURCE_ADMISSION=1` and P16 enabled, the
+admission path considers independent sharing components when the full
+fallback envelope exceeds available budget. The component graph joins effect
+instances connected by capture aliases, blur aliases or whole-chain reuse;
+all transient owners of a connected component are admitted together. This
+conservatively preserves the dependency closure rather than maximizing
+individual stage reuse. Already-resident, current-frame-valid checkpoint
+captures keep the existing P13 reuse path: their leases are included in the
+non-evictable base and need no additional transient reservation.
+
+The selector ranks components by estimated saved texel/tap work per retained
+owner byte, with a fixed per-pass work proxy and graph order as deterministic
+tie-breaker. This is a heuristic, not observed GPU time or a globally optimal
+packing algorithm. It certifies each tentative union using the P16 inclusive
+fallback envelope, rolls back rejected groups, and continues to later groups.
+At most 32 trials are allowed, further limited by an approximate 65536-item
+scan budget (at least one trial). Untried or rejected transient groups execute
+independently. Invalid estimates cannot admit a group. No additional trial
+work is done when all sharing fits or only one connected group exists.
+Checkpoint admission happens before this selection; rejected duplicate
+captures with suppressed cache admission may use the independent transient
+fallback. This does not alter pass order, cache budgets or GL synchronization.
+
+The `shared_resource_admission` trace reports candidate and admitted group
+counts, planned and admitted owner bytes, and the certified fallback peak
+when a subset fits. If no subset fits, the peak remains the rejected full
+estimate. Group counters are emitted only for selective trials, not the
+ordinary all-fit path. The actual runtime validity checks remain authoritative.
+
+### Graph-aware scratch pressure eviction
+
+`TYPHON_EFFECT_GRAPH_EVICTION_FORECAST=1` adds a bounded frame-local
+forecast of upcoming scratch allocation keys to the existing pressure
+policy. The forecast uses graph execution positions (not numeric pass IDs),
+the first selected reference to each unbound logical texture, and the exact
+allocation key including dimensions, format, filtering and working space.
+Output and externally bound precomputed textures are excluded. A sufficient
+resident-plus-all-logical-texture byte bound bypasses forecast construction
+when ordinary graph allocations cannot cause pressure. Forecast metadata is
+capped at 8192 graph/reference items; oversized or invalid forecasts use the
+existing policy. No forecast is carried across graph executions.
+
+Under allocation pressure, idle keys with no upcoming request retire first,
+then those with the farthest upcoming request. Existing residency tier, LRU
+and texture ID remain deterministic tie-breakers. Exact-key idle checkout
+still precedes eviction; checked-out leases remain absolutely ineligible,
+and the hard budget and retirement accounting are unchanged. The forecast
+is cleared on both normal completion and ordinary error return, before
+session cleanup. Warm/cold maintenance, persistent-cache retirement and
+preflight allocation policy are unchanged. The forecast is advisory: skipped
+aliases/fused passes can make an anticipated request unnecessary, same-pass
+requests are approximated, and multiplicity of identical idle allocations
+and future frames are not predicted. There are no new GPU waits or queries.
+
+This policy can reduce allocation churn but is not qualified for default use:
+the P18 small headless fixture improved CPU time and allocation counts while
+showing increased measured capture/GPU scope time under tight pressure.
+
+### Cost-aware graph eviction
+
+With `TYPHON_EFFECT_COST_AWARE_EVICTION=1` and P18 enabled, pressure
+victims are ranked by estimated lost recreation value per byte freed.
+A cold prior of 4000 + bytes/16 is refined by a context-local bounded
+64-key EWMA of host allocation submission durations, measured around
+GL object creation, parameter setup and storage allocation. Four samples
+are required; zero, over-100ms and stale samples (4096 pool checkout clock
+ticks) are excluded, and learned costs are clamped to a range around the
+prior. The model does not measure GPU allocation stalls or physical VRAM.
+Near requests carry higher weight; idle warm keys with no predicted request
+retain some value. A sufficient single victim can replace a greedy batch
+when its estimated total lost value is smaller. This is a bounded heuristic,
+not globally optimal packing. The hard budget, idle-only eligibility,
+retirement accounting, exact-key checkout and forecast lifetime are unchanged.
+Timing is enabled only for real GL creation within an active P19 forecast.
+No new queries, waits or content-validity authority. When P19 is disabled,
+P18 (or ordinary LRU) retains its previous victim ordering. The policy is
+experimental: repeat headless results reduced churn and CPU latency, but
+the P17 GPU median has not yet been recovered.
+
+### GPU completion-aware scratch residency
+
+`TYPHON_EFFECT_GPU_AWARE_RESIDENCY=1` requires the existing GPU timestamp
+profiler (`TYPHON_EFFECT_GPU_TIMING=1`). A bounded context-local history
+records up to 32 resolved effect-graph end scopes. Only valid timestamp
+pairs publish completion; missing, invalid and disjoint timing evidence
+never certifies an allocation. The pool stamps successful returns made
+within a timed graph; returns outside a tracked scope clear the stamp.
+At the next graph the pool receives a snapshot of the completion history.
+Scope completion is advisory command-stream evidence, not pixel validity
+or explicit synchronization for external users of a texture.
+
+When an exact-key checkout has multiple idle candidates, a candidate whose
+prior graph completed is preferred. Otherwise the normal first-idle
+checkout is preserved; no extra allocation is made to avoid an unobserved
+completion. Unknown and unobserved candidates remain usable by GLES command
+ordering. Checked-out leases and hard budgets are unchanged. The scope ends
+at graph cleanup, including ordinary execution errors. The trace event
+`gpu_aware_residency` reports ready, unobserved, unknown, preferred reuses
+and unobserved evictions. No additional timing queries or waits; the existing
+EXT disjoint validation also covers the completion history. Missing profiler
+support falls back to normal pool behavior. The pressure victim ranking is
+unchanged: an experimental unobserved-work penalty was removed after A/B
+showed inconsistent latency and more churn. Scope observations cannot prove
+whether a particular allocation is still being used at a specific instant.
+This remains an opt-in preference/diagnostic, not a GPU stall fix.
+
+### Adaptive scalar FP16 intermediate storage
+
+`TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS=1` is an opt-in physical format
+selection for transient, ordinary effect graphs. It preserves RGBA16F for
+general colored data. A standalone built-in ColorMatrix with four
+bit-identical finite output rows and biases (GL column-major uniforms)
+proves equality of its output channels. The proof can propagate through
+ordinary linear-space, single-input Kawase down/up stages, without an
+output encoding conversion. Eligible consumers must be ordinary built-in
+shader sampling passes (Kawase or final Composite/OutputPostProcess).
+Unsupported consumers, custom shaders, fused stages, checkpoint-dependent
+and precomputed graphs, retained output candidates, already-bound outputs,
+and legacy/diagnostic execution are excluded. Ordinary graphs without a
+scalar-producing matrix bypass the indexed analysis. Analysis is bounded
+by 8192 graph/reference items; missing or inconsistent producer information
+fails closed. The capability gate requires GL_EXT_color_buffer_float on the
+existing GLES3 context.
+
+The physical allocation uses R16F (2 estimated bytes per texel) and a fixed
+RRRR sampling swizzle, preserving the scalar channel's FP16 precision.
+RGBA16F uses 8 estimated bytes per texel. No shader rewrite, quantization
+change, reduced alpha precision, or transfer-function approximation is
+introduced. Texture format is part of the exact allocation key; the
+pressure forecast uses the corresponding physical key. Existing logical
+lifetime/admission estimates remain conservative RGBA16F estimates. The P7
+GPU shader cost model currently assumes logical storage size, so its enabled
+path excludes compact format selection. Capture, retained/precomputed and
+lifecycle storage remain unchanged. The optional format's framebuffer is
+validated by the normal render-target path. No new per-pass GPU sync.
+
+`compact_texture_bindings` counts compact acquisitions, and
+`compact_nominal_bytes_saved` sums the six-byte-per-texel difference for
+those acquisitions (not peak memory or measured memory traffic). Pool
+estimated residency uses actual chosen format keys. The RTX 3060 Ti GLES
+fixture was pixel-exact, but this does not establish precision equivalence
+on every driver or qualify HDR/native DRM execution. The policy is not a
+lossy general-purpose blur optimization and does not save memory for
+ordinary colored background blur. Remains experimental.
+
+### Physical resource plan memoization
+
+`TYPHON_EFFECT_PHYSICAL_PLAN_MEMO=1` enables a context-local three-entry
+LRU of immutable physical metadata. Keys compare the ordered logical texture
+plans, pass IDs, ordered inputs/outputs, pass kind, and exact predicates
+read by the scalar-format proof. Damage, irrelevant shader parameter
+changes, and frame serials are not part of this key. No hash or graph pointer
+alone establishes equality. Oversized graphs (more than 8192 texture/pass/
+input items) use the existing uncached path.
+
+Entries contain the nominal graph peak and shared indexed release tables
+(tiny/sparse graphs retain the direct scan). Validated original inclusive
+lifetimes and scalar-format candidates are built lazily. P16/P17 still
+compute each trial's extended retirement points and sweep using current
+selection, promotions, sharing candidates and budget; admission, GL leases,
+checkpoint contents and pixel validity are never cached. P21 reuses the
+scalar proof only for a fully selected graph without bound intermediates
+or retained candidates; its other capability/diagnostic guards still apply.
+Partial selections and dynamic exclusions are analyzed afresh. The
+`physical_plan_memo_hit` execution statistic describes the runner lookup;
+it can also hit the same frame's checkpoint preparation, not only a prior
+frame. This is an opt-in CPU planning optimization, not a new GPU policy.
 
 ## Runtime policy switches
 
@@ -101,7 +406,21 @@ when the variable is unset.
 | `TYPHON_EFFECT_CANONICAL_BLUR_SEMANTICS` | `canonical`, `legacy` | `canonical` | Unrecognized values fall back to `legacy`. |
 | `TYPHON_EFFECT_TERMINAL_BLUR_FUSION` | `on`, `off` | `on` | Fuses the terminal Kawase passes. Unrecognized values fall back to `off`. Disabled while `TYPHON_EFFECT_DEBUG_KAWASE_MODE=full`. |
 | `TYPHON_EFFECT_CHECKPOINT_DEPENDENCY_PRUNING` | `on`, `off` | `off` | Newer path, off by default. Unrecognized values fall back to `off`. |
+| `TYPHON_INCREMENTAL_GRAPH_COMPILE` | `0` disables | enabled | Damage-only graph refresh; exact-key lookup and full lowering remain available. |
+| `TYPHON_EFFECT_GPU_COST_MODEL` | `1` | off | Requires GPU timing; observational only. |
 | `TYPHON_EFFECT_DEMAND_PLANNER` | `legacy`, `regional` | `legacy` | Unrecognized values fall back to `legacy`. `astreactl effects planner legacy\|regional` switches it at runtime. |
+| `TYPHON_EFFECT_PHYSICAL_PLAN_MEMO` | `1` | unset | Experimental context-local reuse of immutable resource layout, lifetime indexes and eligible format proofs. |
+| `TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS` | `1` | unset | Experimental proof-based scalar FP16 storage for compatible transient intermediates; requires renderable R16F and canonical semantics. |
+| `TYPHON_EFFECT_GPU_AWARE_RESIDENCY` | `1` | unset | Requires GPU timing; experimental exact-key checkout preference using observed graph completion and residency telemetry. |
+| `TYPHON_EFFECT_COST_AWARE_EVICTION` | `1` | unset | Requires P18 forecast; ranks idle pressure victims by estimated recreation value per freed byte and compares sufficient single victims. |
+| `TYPHON_EFFECT_GRAPH_EVICTION_FORECAST` | `1` | unset | Experimental frame-local next-request ordering of idle scratch pressure victims. Independent of sharing flags. |
+| `TYPHON_EFFECT_SELECTIVE_RESOURCE_ADMISSION` | `1` | unset | Requires P16 and shared capture policy; bounded component-level transient admission when the full sharing envelope does not fit. |
+| `TYPHON_EFFECT_ADAPTIVE_GRAPH_RESOURCES` | `1` | unset | Experimental lifetime-aware admission of shared graph resources; preserves the existing hard pool budget and independent fallback. |
+| `TYPHON_EFFECT_WHOLE_CHAIN_DEDUP` | `1` | unset | Requires P13/P14; retains only the final intermediate for eligible pairs of closed target-content blur chains. |
+| `TYPHON_EFFECT_SHARED_BLUR_DEDUP` | `1` | unset | Requires shared capture dedup; experimental exact frame-local Kawase subgraph sharing. |
+| `TYPHON_EFFECT_SHARED_CAPTURE_DEDUP` | `1` | unset | Experimental frame-local sharing of fully materialized, equivalent Replay capture textures. |
+| `TYPHON_EFFECT_ADAPTIVE_CAPTURE_COST` | `1` | unset | Requires regional Replay capture. Selects certified partial vs full replay by area/fragmentation; GPU timing enables optional learned cost history. |
+| `TYPHON_EFFECT_REGIONAL_REPLAY_CAPTURE` | `1` | unset | Experimental bounded repair of dependency-free persistent Replay captures; unchanged-source zero-copy and full refresh remain available. |
 | `TYPHON_EFFECT_REGIONAL_RETAINED_DAMAGE` | `1` | unset | Experimental: propagates proven bounded changes between retained backdrop effects; unknown composition changes invalidate dependent caches. Full checkpoint reuse keeps its stricter proof. |
 | `TYPHON_EFFECT_RETAINED_TRACE` | `1` | unset | Logs retained blur output hits every 300 executed graphs. A blur whose backdrop is causally unchanged composites from its last pre-composite texture and skips capture and Kawase passes. Unchanged means no command below it changed, or only surface pixels changed with unchanged geometry and the frame's scene damage misses the blur's sampled region (a window scrolling next to the shell bar or dock); `astreactl effects retained [on\|off]` toggles the cache and reports cumulative hits/candidates, plus pass counters: executed passes by kind for blurs on their own versus the shared shell backdrop, shared backdrop builds/hits, scene captures per instance id, retained outcomes and stability miss reasons, and a sampled snapshot of the last effect scene with any shell blur demoted off the shared backdrop and the command that caused it. Diff two snapshots over a known number of frames to get passes per frame. |
 | `material.json` | `astreactl effects passes [1..6\|default]` (or `overrides.blurPasses` in `material.json`) | 3 | Maximum Kawase depth of the builtin background material, persisted as a material override. The blur slider spans a log scale from a light two-level blur to the full size this depth reaches (≈0.71·2^depth·4 px sigma); light settings use fewer levels. Capture domains snap to the `2^passes` output lattice so the blur grid never moves with the region. |
@@ -249,6 +568,52 @@ retained. Simple regions use the original path. Disable with
 `blurDependencyCacheHits`, `blurDependencyCacheMisses`,
 `blurDependencyCacheBypasses`, and `blurDependencyCacheAdmissions`. Counters
 measure actual graph compilation work, not whole-graph memo hits.
+Demand planning additionally retains a three-entry, thread-local structural
+topology LRU independently of the whole-graph compile memo. Ordered instance
+and pass identities, texture source kinds, and every dependency edge must
+match exactly before reuse. The index, producer map, structural validation
+result and final-pass positions are initialized once per topology (with
+policy-specific work initialized lazily). No frame damage, region mapping,
+sampling parameters, GPU resources or runtime fallback result is retained.
+Graphs beyond the compiler node limits or 65,536 combined structural edges
+are planned normally but not cached. This does not bypass graph compilation
+when source damage changes. The manual CPU microbenchmark is
+`cargo test --lib benchmark_prepared_topology_reuse -- --ignored --nocapture`;
+native frame timing remains a separate qualification.
+On a whole-graph memo miss caused only by changed source damage, incremental
+compilation reuses the previous optimized exact and precomputed variants.
+It requires exact equality of scene inputs, registry, output bounds and
+compile options (the generation-only fields excluded by the existing memo
+remain excluded). The immutable texture layouts, pass identities, sampling
+parameters, lifetimes, fusion results and static checkpoint pruning proof
+are retained. Output damage, final damage and visible clip fallback counts
+are recomputed using the same bounded region operation as full lowering.
+Capture geometry stays unchanged. Shell-consumer damage retains the existing
+static-backdrop versus rebuild distinction. NormalizeInput is refreshed only
+if the consuming stage radius is unambiguous; heterogeneous candidate
+footprints fall back to full lowering. Scene, geometry, registry or options
+changes still require a complete compile. The existing three-entry memo
+bounds retention; no additional graph cache or GPU resources are introduced.
+Disable this path with `TYPHON_INCREMENTAL_GRAPH_COMPILE=0`. The compile
+memo trace (`TYPHON_COMPILE_MEMO_TRACE=1`) reports `incremental_hits` as a
+subset of exact-cache misses. Reproduce the isolated CPU benchmark using
+`cargo test --lib benchmark_incremental_graph_compile -- --ignored --nocapture`.
+The default test profile is unoptimized; release and native frame timing
+require separate qualification.
+The regional demand planner also prepares an ordered dense dependency program
+when structural topology is first validated. Per-pass output positions and
+contiguous edge ranges reference texture producers or causal checkpoints
+directly. External backdrop/static inputs are excluded and duplicate producer
+edges retain the original first-input ordering. The reverse solve no longer
+resolves graph IDs, repeats structural validation or allocates per-pass edge
+deduplication scratch. Pass statistics are accumulated while emitting selected
+regions. Geometry, damage, sampling parameters, bounded-region fallback and
+propagation order remain unchanged. The prepared program shares the bounded
+topology LRU; malformed graphs continue to use the original legacy fallback.
+The test-only P3 traversal oracle checks region and diagnostic equality;
+`cargo test --lib benchmark_regional_prepared_solver -- --ignored --nocapture`
+compares the warmed regional solvers in the same build. Regional remains
+opt-in until native visual and timing qualification.
 Sustained geometry changes bypass dependency lookup after three consecutive
 changed admission hints; stable effects retain their entries. A repeated hint
 resumes exact lookup immediately. Region expansion preserves insertion order
@@ -332,6 +697,49 @@ damage instead of being discarded; a frame whose window slice avoids them still
 composites from the cache, and a miss re-renders only what its composite needs
 into the same texture. `retainedBackdropDamage` counts those partial
 invalidations.
+
+### Observational GPU cost model
+
+With `TYPHON_EFFECT_GPU_TIMING=1` and `TYPHON_EFFECT_GPU_COST_MODEL=1`,
+the existing asynchronous pass timestamps calibrate a bounded, context-local
+cost model. It classifies known built-in shader variants by physical texel
+coverage, nominal sampling/write bytes, canonical mode, material stages,
+conversion, coverage shape, blur-radius band and rectangle fragmentation.
+Nominal bytes are work proxies, not measured VRAM bandwidth or cache misses.
+The model uses a fixed rectangle overhead heuristic and an exponentially
+weighted rate per class/size band. Predictions require four positive samples
+from at least three completed scopes and expire after 120 scope IDs. At most
+128 classes are retained. Prediction is taken at submission, before resolving
+its timestamps; failed, incomplete, overlapping or disjoint scopes cannot
+train. Disjoint resets learned rates. No new timer queries or GPU waits are
+introduced; disabled mode does not build features or allocate model history.
+
+The separate `event=effect_gpu_cost` diagnostic reports eligible versus
+predicted passes, invalid measurements excluded from both calibration and error totals, measured duration, matched observed/predicted duration,
+absolute prediction error, nominal work bytes, physical pixels and trained
+bucket count. Replay captures, capture/downsample fusion, custom shaders,
+precomputed build scopes and diagnostic replay are deliberately excluded.
+The output is a subset of timed effect work, not a whole-frame GPU deadline
+prediction. No render policy depends on the model yet. Reproduce synthetic
+bookkeeping timings with
+`cargo test --bin oblivion-one benchmark_gpu_cost_model_bookkeeping -- --ignored --nocapture`.
+Native calibration and release overhead qualification remain separate.
+
+The deadline-shadow path carries submission-time predictions and coverage
+counts in the rendered frame statistics through the common synchronous and
+asynchronous Atomic settlement. For fixed targets known at admission, it
+matches the physical claim, clock generation and presentation timestamp with
+the READY owner and KMS window. It compares the predicted subset against
+the time from composite start to commit completion and the conservative
+serial budget that reserves KMS dispatch. Its hypothetical start is never
+later than the original planned start. It does not add effect cost to the
+end-to-end render-fence prediction (which already includes effects), infer
+whole-frame readiness, modify target ownership, change buffering credits or
+drop passes. Late-bound targets and VRR are not evaluated as fixed deadlines.
+The opt-in cost-model diagnostic emits `event=effect_deadline_shadow`;
+unknown passes and insufficient evidence are explicit. Match GPU and shadow
+records by process/run, context_id, scope_id and frame_id, not scope_id alone. This is a retrospective
+shadow qualification step, not an active deadline policy.
 
 When GPU timing is active, `event=effect_gpu_timing` reports
 `replay_capture_cache_hits`, `replay_capture_cache_full_refreshes`,
@@ -588,6 +996,17 @@ soft budget. Graph transient work reserves hard-budget headroom first; the
 optional checkpoint cache can be bypassed when either limit would be exceeded.
 Idle reusable textures can still be evicted deterministically to make room for
 new allocations, and idle size history is dropped on output resize.
+
+Transient release uses a frame-local last-use schedule for larger dense-ID
+graphs, preserving texture order within each pass. Small and sparse graphs
+use direct traversal without constructing a temporary dead-texture list.
+Checked direct texture lookup preserves the sparse-ID diagnostic fallback.
+Pressure eviction ranks idle candidates once, retires the selected prefix
+in a single pool traversal and preserves the existing tier/LRU/ID order,
+budget and retirement notifications. Failed optimized preflight returns all
+graph-owned leases before exact fallback. Cache aliases retain their owners.
+Reproduce the isolated CPU tests with
+`cargo test --bin oblivion-one benchmark_p6_transient_resources -- --ignored --nocapture`.
 
 Set `TYPHON_EFFECT_RESOURCE_BUDGET_MIB` to override the hard budget and
 `TYPHON_EFFECT_CHECKPOINT_CACHE_BUDGET_MIB` to override the checkpoint soft

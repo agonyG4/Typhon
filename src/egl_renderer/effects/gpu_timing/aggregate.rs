@@ -2,6 +2,8 @@ use super::*;
 
 #[derive(Debug)]
 pub(super) struct GraphAggregate {
+    pub(super) cost_samples: Option<Vec<CostSample>>,
+    pub(super) capture_cost_samples: Option<Vec<CaptureCostSample>>,
     pub(super) scope_id: u64,
     pub(super) frame_id: Option<u64>,
     pub(super) scope_role: TimingScopeRole,

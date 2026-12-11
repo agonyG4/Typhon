@@ -35,6 +35,18 @@ pub(in crate::egl_renderer) struct EffectRuntime {
         CheckpointDependencyPruningPolicy,
     pub(in crate::egl_renderer) canonical_blur_semantics_policy: CanonicalBlurSemanticsPolicy,
     pub(in crate::egl_renderer) regional_retained_damage: bool,
+    pub(in crate::egl_renderer) regional_replay_capture: bool,
+    pub(in crate::egl_renderer) adaptive_capture_cost: bool,
+    pub(in crate::egl_renderer) shared_capture_dedup: bool,
+    pub(in crate::egl_renderer) shared_blur_dedup: bool,
+    pub(in crate::egl_renderer) whole_chain_dedup: bool,
+    pub(in crate::egl_renderer) adaptive_graph_resources: bool,
+    pub(in crate::egl_renderer) selective_resource_admission: bool,
+    pub(in crate::egl_renderer) graph_eviction_forecast: bool,
+    pub(in crate::egl_renderer) cost_aware_eviction: bool,
+    pub(in crate::egl_renderer) gpu_aware_residency: bool,
+    pub(in crate::egl_renderer) adaptive_texture_formats: bool,
+    pub(in crate::egl_renderer) physical_plan_memo: bool,
     effect_clock_start: Instant,
     pub(in crate::egl_renderer) effect_time_seconds: f32,
     pub(in crate::egl_renderer) effect_delta_seconds: f32,
@@ -156,6 +168,32 @@ impl EffectRuntime {
             terminal_blur_fusion_policy,
             checkpoint_dependency_pruning_policy,
             canonical_blur_semantics_policy,
+            physical_plan_memo: std::env::var_os("TYPHON_EFFECT_PHYSICAL_PLAN_MEMO")
+                .is_some_and(|v| v == "1"),
+            adaptive_texture_formats: std::env::var_os("TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS")
+                .is_some_and(|v| v == "1"),
+            gpu_aware_residency: std::env::var_os("TYPHON_EFFECT_GPU_AWARE_RESIDENCY")
+                .is_some_and(|v| v == "1"),
+            cost_aware_eviction: std::env::var_os("TYPHON_EFFECT_COST_AWARE_EVICTION")
+                .is_some_and(|v| v == "1"),
+            graph_eviction_forecast: std::env::var_os("TYPHON_EFFECT_GRAPH_EVICTION_FORECAST")
+                .is_some_and(|v| v == "1"),
+            selective_resource_admission: std::env::var_os(
+                "TYPHON_EFFECT_SELECTIVE_RESOURCE_ADMISSION",
+            )
+            .is_some_and(|v| v == "1"),
+            adaptive_graph_resources: std::env::var_os("TYPHON_EFFECT_ADAPTIVE_GRAPH_RESOURCES")
+                .is_some_and(|v| v == "1"),
+            whole_chain_dedup: std::env::var_os("TYPHON_EFFECT_WHOLE_CHAIN_DEDUP")
+                .is_some_and(|v| v == "1"),
+            shared_blur_dedup: std::env::var_os("TYPHON_EFFECT_SHARED_BLUR_DEDUP")
+                .is_some_and(|v| v == "1"),
+            shared_capture_dedup: std::env::var_os("TYPHON_EFFECT_SHARED_CAPTURE_DEDUP")
+                .is_some_and(|v| v == "1"),
+            adaptive_capture_cost: std::env::var_os("TYPHON_EFFECT_ADAPTIVE_CAPTURE_COST")
+                .is_some_and(|v| v == "1"),
+            regional_replay_capture: std::env::var_os("TYPHON_EFFECT_REGIONAL_REPLAY_CAPTURE")
+                .is_some_and(|value| value == "1"),
             regional_retained_damage: std::env::var_os("TYPHON_EFFECT_REGIONAL_RETAINED_DAMAGE")
                 .is_some_and(|value| value == "1"),
             effect_clock_start: Instant::now(),
