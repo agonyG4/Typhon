@@ -97,6 +97,19 @@ For each Typhon run, capture the final quiescent worker metrics and run:
 
     bin/qualify-kms-worker path/to/session.log
 
+Use the original stdout log from one continuous worker on one output,
+without concatenating sessions or mixing heads. The checker reads complete
+`perf native.scheduler` records, rejects missing/duplicate fields, counter
+resets, historical safety failures and suppressed records, and requires
+the final physical ACK sum (primary + cursor-only + overlay-only) to match
+successful submissions. Enable `OBLIVION_ONE_PERF_LOG=1` and filter to
+`OBLIVION_ONE_PERF_LOG_EVENTS=native.scheduler` for this capture. Do not
+run past the logger record limit. The existing records lack a unique worker
+instance identity: monotonic counters alone cannot prove a capture contains
+only one worker. Until identity-tagged qualification is available, the
+single-worker capture constraint is mandatory. No PASS establishes physical
+latency or covers events after the final recorded snapshot.
+
 A missing counter, no traffic, unresolved ownership or a safety failure
 must not pass qualification. Do not treat a successful unit-test run or this
 log checker as evidence that Typhon outperforms KWin. The latter needs

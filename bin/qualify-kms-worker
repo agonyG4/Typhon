@@ -1,97 +1,98 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
-if [[ $# -ne 1 ]]; then
-    echo "usage: $0 <log-path>" >&2
+if [[ $# -ne 1 || ! -r "${1:-}" ]]; then
+    echo "usage: $0 <readable-log-path>" >&2
     exit 2
 fi
+exec python3 - "$1" <<'PYTHON'
+import re
+import shlex
+import sys
 
-log_path=$1
-if [[ ! -r "$log_path" ]]; then
-    echo "qualify-kms-worker: log is not readable: $log_path" >&2
-    exit 2
-fi
+COUNTERS = (
+    "worker_jobs_enqueued", "worker_jobs_submitted", "worker_queue_full",
+    "worker_busy_deferrals", "worker_busy_exhausted", "worker_result_mismatches",
+    "worker_pageflip_timeouts", "worker_fatal_events", "worker_shutdown_inflight_abandons",
+    "worker_runtime_queue_depth_max", "worker_primary_pageflip_acks",
+    "worker_cursor_pageflip_acks", "worker_overlay_pageflip_acks",
+    "worker_eventfd_notification_failures", "worker_scheduler_cancel_mismatches",
+    "worker_duplicate_pageflip_acks", "perf_records_suppressed",
+)
+ZERO = (
+    "worker_busy_exhausted", "worker_result_mismatches", "worker_pageflip_timeouts",
+    "worker_fatal_events", "worker_shutdown_inflight_abandons",
+    "worker_eventfd_notification_failures", "worker_scheduler_cancel_mismatches",
+    "worker_duplicate_pageflip_acks", "perf_records_suppressed",
+)
+GAUGES = ("worker_queue_depth", "worker_runtime_queue_depth", "worker_kernel_inflight")
+FLAGS = ("worker_active", "worker_inflight")
+REQUIRED = set(COUNTERS + GAUGES + FLAGS)
 
-extract_last() {
-    local key=$1
-    awk -v key="$key" '
-        {
-            for (i = 1; i <= NF; ++i) {
-                field = $i
-                sub(/^[{,]/, "", field)
-                if (index(field, key "=") == 1) {
-                    value = substr(field, length(key) + 2)
-                    sub(/[,}].*/, "", value)
-                }
-            }
-        }
-        END { print value }
-    ' "$log_path"
-}
+def fail(line, reason):
+    print(f"kms-worker qualification: FAIL line={line} {reason}", file=sys.stderr)
+    raise SystemExit(1)
 
-jobs_enqueued=$(extract_last worker_jobs_enqueued)
-jobs_submitted=$(extract_last worker_jobs_submitted)
-queue_full=$(extract_last worker_queue_full)
-busy_deferrals=$(extract_last worker_busy_deferrals)
-busy_exhausted=$(extract_last worker_busy_exhausted)
-mismatches=$(extract_last worker_result_mismatches)
-timeouts=$(extract_last worker_pageflip_timeouts)
-fatal=$(extract_last worker_fatal_events)
-active=$(extract_last worker_active)
-queue_depth=$(extract_last worker_queue_depth)
-inflight=$(extract_last worker_inflight)
-runtime_queue_depth=$(extract_last worker_runtime_queue_depth)
-runtime_queue_depth_max=$(extract_last worker_runtime_queue_depth_max)
-kernel_inflight=$(extract_last worker_kernel_inflight)
-shutdown_abandons=$(extract_last worker_shutdown_inflight_abandons)
-core_capacity=1
-max_input_drain=$(extract_last max_input_drain_us)
-max_submit=$(extract_last worker_submit_duration_ns_max)
+previous = None
+records = 0
+# Only actual scheduler records can qualify. Never assemble an apparent
+# snapshot from unrelated lines, embedded strings or different runs.
+with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
+    for number, line in enumerate(log, 1):
+        if not line.startswith("perf native.scheduler "):
+            continue
+        if not line.endswith("\n"):
+            fail(number, "truncated scheduler record")
+        try:
+            tokens = shlex.split(line)
+        except ValueError as error:
+            fail(number, f"malformed scheduler record: {error}")
+        fields = {}
+        for token in tokens[2:]:
+            key, sep, value = token.partition("=")
+            if not sep or key in fields:
+                fail(number, "malformed or duplicate scheduler field")
+            fields[key] = value
+        if fields.get("kms_commit_transport") != "worker":
+            fail(number, "capture must contain a single continuous worker transport")
+        missing = REQUIRED - fields.keys()
+        if missing:
+            fail(number, "missing " + ",".join(sorted(missing)))
+        current = {}
+        for key in COUNTERS + GAUGES:
+            value = fields[key]
+            if not re.fullmatch(r"(0|[1-9][0-9]*)", value):
+                fail(number, f"invalid {key}={value}")
+            current[key] = int(value)
+        for key in FLAGS:
+            if fields[key] not in ("0", "1", "true", "false"):
+                fail(number, f"invalid {key}={fields[key]}")
+            current[key] = fields[key] in ("1", "true")
+        if previous is not None:
+            for key in COUNTERS:
+                if current[key] < previous[key]:
+                    fail(number, f"counter reset or mixed worker: {key}")
+        for key in ZERO:
+            if current[key]:
+                fail(number, f"nonzero safety counter: {key}={current[key]}")
+        for key in GAUGES + ("worker_runtime_queue_depth_max",):
+            if current[key] > 1:
+                fail(number, f"capacity violation: {key}={current[key]}")
+        previous = current
+        records += 1
 
-printf 'kms-worker core_capacity=%s jobs=%s/%s queue_full=%s busy=%s/%s mismatches=%s timeouts=%s fatal=%s shutdown_abandons=%s active=%s queue_depth=%s runtime_queue_depth=%s runtime_queue_depth_max=%s inflight=%s kernel_inflight=%s max_input_drain_us=%s max_submit_ns=%s\n' \
-    "$core_capacity" \
-    "$jobs_enqueued" "$jobs_submitted" "$queue_full" "$busy_deferrals" "$busy_exhausted" \
-    "$mismatches" "$timeouts" "$fatal" "$shutdown_abandons" "$active" "$queue_depth" "$runtime_queue_depth" \
-    "$runtime_queue_depth_max" "$inflight" "$kernel_inflight" \
-    "$max_input_drain" "$max_submit"
-
-failed=0
-# An empty or truncated log is not a successful qualification. Require
-# actual completed worker traffic and every safety/ownership counter.
-for key in jobs_enqueued jobs_submitted queue_full busy_deferrals busy_exhausted mismatches timeouts fatal shutdown_abandons queue_depth runtime_queue_depth runtime_queue_depth_max kernel_inflight; do
-    value=${!key}
-    if [[ ! "$value" =~ ^(0|[1-9][0-9]*)$ ]]; then
-        printf 'kms-worker qualification: missing/invalid %s=%s
-' "$key" "$value" >&2
-        failed=1
-    fi
-done
-for key in active inflight; do
-    value=${!key}
-    case "$value" in
-        false|0) ;;
-        true|1) failed=1 ;;
-        *) printf 'kms-worker qualification: missing/invalid %s=%s
-' "$key" "$value" >&2; failed=1 ;;
-    esac
-done
-
-if [[ "$jobs_enqueued" == 0 || "$jobs_submitted" == 0 ]]; then
-    echo 'kms-worker qualification: no completed worker traffic' >&2
-    failed=1
-fi
-for value in "$mismatches" "$timeouts" "$fatal" "$queue_depth" "$runtime_queue_depth"     "$kernel_inflight" "$shutdown_abandons" "$busy_exhausted"; do
-    if [[ "$value" != 0 ]]; then
-        failed=1
-    fi
-done
-if [[ "$runtime_queue_depth_max" =~ ^(0|[1-9][0-9]*)$ ]] && (( runtime_queue_depth_max > core_capacity )); then
-    failed=1
-fi
-
-if (( failed != 0 )); then
-    echo 'kms-worker qualification: FAIL'
-    exit 1
-fi
-
-echo 'kms-worker qualification: PASS'
+if previous is None:
+    fail(0, "no complete worker scheduler records")
+if any(previous[key] for key in GAUGES + FLAGS):
+    fail(number, "final worker snapshot is not settled")
+submitted = previous["worker_jobs_submitted"]
+enqueued = previous["worker_jobs_enqueued"]
+acks = sum(previous[key] for key in (
+    "worker_primary_pageflip_acks", "worker_cursor_pageflip_acks", "worker_overlay_pageflip_acks"))
+if not 0 < submitted <= enqueued or acks != submitted:
+    fail(number, f"incomplete physical ownership accounting: enqueued={enqueued} submitted={submitted} acks={acks}")
+print(f"kms-worker core_capacity=1 snapshots={records} jobs={enqueued}/{submitted} "
+      f"acks={acks} queue_full={previous['worker_queue_full']} "
+      f"busy_deferrals={previous['worker_busy_deferrals']} "
+      f"runtime_queue_depth_max={previous['worker_runtime_queue_depth_max']}")
+print("kms-worker qualification: PASS (single-worker log safety only)")
+PYTHON
