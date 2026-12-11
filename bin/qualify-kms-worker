@@ -26,13 +26,15 @@ ZERO = (
 )
 GAUGES = ("worker_queue_depth", "worker_runtime_queue_depth", "worker_kernel_inflight")
 FLAGS = ("worker_active", "worker_inflight")
-REQUIRED = set(COUNTERS + GAUGES + FLAGS)
+IDENTITY = ("worker_process_id", "worker_instance_born_ns", "worker_instance_serial")
+DOMAIN = ("worker_output_id", "worker_output_epoch", "worker_crtc_id")
+REQUIRED = set(COUNTERS + GAUGES + FLAGS + IDENTITY + DOMAIN)
 
 def fail(line, reason):
     print(f"kms-worker qualification: FAIL line={line} {reason}", file=sys.stderr)
     raise SystemExit(1)
 
-previous = None
+workers = {}
 records = 0
 # Only actual scheduler records can qualify. Never assemble an apparent
 # snapshot from unrelated lines, embedded strings or different runs.
@@ -58,7 +60,7 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
         if missing:
             fail(number, "missing " + ",".join(sorted(missing)))
         current = {}
-        for key in COUNTERS + GAUGES:
+        for key in COUNTERS + GAUGES + IDENTITY + DOMAIN:
             value = fields[key]
             if not re.fullmatch(r"(0|[1-9][0-9]*)", value):
                 fail(number, f"invalid {key}={value}")
@@ -67,7 +69,15 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
             if fields[key] not in ("0", "1", "true", "false"):
                 fail(number, f"invalid {key}={fields[key]}")
             current[key] = fields[key] in ("1", "true")
+        identity = tuple(current[key] for key in IDENTITY)
+        if not all(identity) or not current["worker_output_epoch"] or not current["worker_crtc_id"]:
+            fail(number, "invalid worker instance or output domain")
+        previous = workers.get(identity)
         if previous is not None:
+            if any(current[key] != previous[key] for key in ("worker_output_id", "worker_crtc_id")):
+                fail(number, "worker changed physical output/CRTC")
+            if current["worker_output_epoch"] < previous["worker_output_epoch"]:
+                fail(number, "output generation regressed")
             for key in COUNTERS:
                 if current[key] < previous[key]:
                     fail(number, f"counter reset or mixed worker: {key}")
@@ -77,22 +87,23 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as log:
         for key in GAUGES + ("worker_runtime_queue_depth_max",):
             if current[key] > 1:
                 fail(number, f"capacity violation: {key}={current[key]}")
-        previous = current
+        workers[identity] = current
         records += 1
 
-if previous is None:
+if not workers:
     fail(0, "no complete worker scheduler records")
-if any(previous[key] for key in GAUGES + FLAGS):
-    fail(number, "final worker snapshot is not settled")
-submitted = previous["worker_jobs_submitted"]
-enqueued = previous["worker_jobs_enqueued"]
-acks = sum(previous[key] for key in (
-    "worker_primary_pageflip_acks", "worker_cursor_pageflip_acks", "worker_overlay_pageflip_acks"))
-if not 0 < submitted <= enqueued or acks != submitted:
-    fail(number, f"incomplete physical ownership accounting: enqueued={enqueued} submitted={submitted} acks={acks}")
-print(f"kms-worker core_capacity=1 snapshots={records} jobs={enqueued}/{submitted} "
-      f"acks={acks} queue_full={previous['worker_queue_full']} "
-      f"busy_deferrals={previous['worker_busy_deferrals']} "
-      f"runtime_queue_depth_max={previous['worker_runtime_queue_depth_max']}")
-print("kms-worker qualification: PASS (single-worker log safety only)")
+for identity, previous in sorted(workers.items()):
+    if any(previous[key] for key in GAUGES + FLAGS):
+        fail(number, f"final worker snapshot is not settled: {identity}")
+    submitted = previous["worker_jobs_submitted"]
+    enqueued = previous["worker_jobs_enqueued"]
+    acks = sum(previous[key] for key in (
+        "worker_primary_pageflip_acks", "worker_cursor_pageflip_acks", "worker_overlay_pageflip_acks"))
+    if not 0 < submitted <= enqueued or acks != submitted:
+        fail(number, f"incomplete physical ownership accounting: {identity} enqueued={enqueued} submitted={submitted} acks={acks}")
+    print(f"kms-worker instance={identity} output={previous['worker_output_id']} core_capacity=1 "
+          f"jobs={enqueued}/{submitted} acks={acks} queue_full={previous['worker_queue_full']} "
+          f"busy_deferrals={previous['worker_busy_deferrals']} "
+          f"runtime_queue_depth_max={previous['worker_runtime_queue_depth_max']}")
+print(f"kms-worker qualification: PASS (log safety only, {len(workers)} instances, {records} snapshots)")
 PYTHON

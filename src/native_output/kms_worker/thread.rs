@@ -727,6 +727,11 @@ impl KmsCommitWorkerHandle {
         std::mem::take(&mut *self.shared.overlay_hints.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
+    pub(crate) fn instance_identity(&self) -> (u32, u64, u64) {
+        let identity = self.shared.instance;
+        (identity.process_id, identity.born_ns, identity.serial)
+    }
+
     pub(crate) fn metrics_snapshot(&self) -> WorkerMetricsSnapshot {
         self.shared.metrics.snapshot()
     }
@@ -3041,6 +3046,22 @@ mod scaled_primary_probe_tests {
             assert!(matches!(event, KmsWorkerEvent::BusyDeferred { retry, .. } if usize::from(retry) == index));
         }
         assert!(shared.metrics.snapshot().result_queue_growths > 0);
+    }
+
+    #[test]
+    fn worker_instance_identity_is_unique_and_stable() {
+        let first = WorkerShared::new(create_eventfd().unwrap());
+        let second = WorkerShared::new(create_eventfd().unwrap());
+        assert_ne!(first.instance, second.instance);
+        assert_eq!(first.instance.process_id, std::process::id());
+        assert_ne!(first.instance.serial, second.instance.serial);
+        let handle = KmsCommitWorkerHandle {
+            shared: Arc::new(first),
+            join: Mutex::new(None),
+        };
+        let id = handle.instance_identity();
+        assert_eq!(id, handle.instance_identity());
+        assert_ne!(id.2, second.instance.serial);
     }
 
     #[test]

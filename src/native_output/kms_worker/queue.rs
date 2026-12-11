@@ -414,8 +414,31 @@ pub(crate) struct KmsWorkerForcedShutdown {
     pub(crate) disposition: KmsWorkerForcedShutdownDisposition,
 }
 
+// Identity is assigned once, at construction, not on the frame path.
+// PID + realtime birth + serial distinguishes concurrent heads and restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WorkerInstance {
+    pub(super) process_id: u32,
+    pub(super) born_ns: u64,
+    pub(super) serial: u64,
+}
+
+impl WorkerInstance {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            process_id: std::process::id(),
+            born_ns: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).ok()
+                .and_then(|time| u64::try_from(time.as_nanos()).ok()).unwrap_or(0),
+            serial: NEXT.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct WorkerShared {
+    pub(super) instance: WorkerInstance,
     pub(crate) state: Mutex<WorkerState>,
     // Serializes shutdown admission with the complete submit ownership
     // transition: successful ioctl return through WorkerInFlight publication.
@@ -793,6 +816,7 @@ impl WorkerShared {
     }
     pub(crate) fn with_property_deltas(result_fd: OwnedFd, enabled: bool) -> Self {
         Self {
+            instance: WorkerInstance::new(),
             state: Mutex::new(WorkerState {
                 lifecycle: KmsWorkerLifecycle::Running,
                 queued: VecDeque::with_capacity(QUEUED_JOB_CAPACITY),

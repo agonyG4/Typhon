@@ -1265,7 +1265,14 @@ impl NativeRuntime {
             ));
             if let Some(worker) = self.head.kms_commit_worker.as_ref() {
                 let metrics = worker.metrics_snapshot();
+                let (process_id, born_ns, serial) = worker.instance_identity();
                 fields.extend([
+                    NativePerfField::u64("worker_process_id", u64::from(process_id)),
+                    NativePerfField::u64("worker_instance_born_ns", born_ns),
+                    NativePerfField::u64("worker_instance_serial", serial),
+                    NativePerfField::u64("worker_output_id", u64::from(self.head.output_id.get())),
+                    NativePerfField::u64("worker_output_epoch", self.head.output_epoch.get()),
+                    NativePerfField::u64("worker_crtc_id", u64::from(self.head.target.crtc_id)),
                     NativePerfField::u64("worker_jobs_enqueued", metrics.jobs_enqueued),
                     NativePerfField::u64("worker_jobs_submitted", metrics.jobs_submitted),
                     NativePerfField::u64("worker_jobs_rejected", metrics.jobs_rejected),

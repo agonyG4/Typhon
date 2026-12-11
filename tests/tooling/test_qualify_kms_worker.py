@@ -7,6 +7,12 @@ import unittest
 SCRIPT = pathlib.Path(__file__).resolve().parents[2] / "bin" / "qualify-kms-worker"
 BASE = {
     "kms_commit_transport": "worker",
+    "worker_process_id": "1000",
+    "worker_instance_born_ns": "1800000000000000000",
+    "worker_instance_serial": "1",
+    "worker_output_id": "1",
+    "worker_output_epoch": "1",
+    "worker_crtc_id": "42",
     "worker_primary_pageflip_acks": "90",
     "worker_cursor_pageflip_acks": "9",
     "worker_overlay_pageflip_acks": "1",
@@ -104,6 +110,22 @@ class QualificationTests(unittest.TestCase):
         duplicate = self.record(BASE).rstrip() + " worker_inflight=false" + chr(10)
         self.assertNotEqual(self.qualify(BASE, duplicate).returncode, 0)
         self.assertNotEqual(self.qualify(BASE, 'perf native.scheduler decision="unterminated' + chr(10)).returncode, 0)
+
+    def test_independent_instances_and_output_generations(self):
+        second = {**BASE, "worker_instance_serial": "2", "worker_output_id": "2", "worker_crtc_id": "43",
+                  "worker_jobs_enqueued": "10", "worker_jobs_submitted": "10",
+                  "worker_primary_pageflip_acks": "10", "worker_cursor_pageflip_acks": "0",
+                  "worker_overlay_pageflip_acks": "0"}
+        result = self.qualify(second, self.record(BASE))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2 instances", result.stdout)
+        self.assertNotEqual(self.qualify(second, self.record({**BASE, "worker_inflight": "true"})).returncode, 0)
+        self.assertNotEqual(self.qualify(BASE, self.record({**BASE, "worker_output_epoch": "2"})).returncode, 0)
+        self.assertEqual(self.qualify({**BASE, "worker_output_epoch": "2"}, self.record(BASE)).returncode, 0)
+
+    def test_same_instance_cannot_move_output(self):
+        for key in ("worker_output_id", "worker_crtc_id"):
+            self.assertNotEqual(self.qualify({**BASE, key: "99"}, self.record(BASE)).returncode, 0)
 
     def test_unrelated_log_fields_do_not_qualify(self):
         bare = " ".join(f"{key}={value}" for key, value in BASE.items())
