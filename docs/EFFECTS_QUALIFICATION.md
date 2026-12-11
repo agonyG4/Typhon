@@ -923,6 +923,146 @@ still need native integration qualification.
   or cover all combinations of runtime state. No defaults, launch
   environment, installed binary or running session were modified.
 
+## P32 release profile qualification (2026-12-11)
+
+The ignored `qualify_render_graph_release_profiles` test compares four
+grouped profiles in the same executable:
+
+| Mode | Demand planner | Enabled additional policies |
+| --- | --- | --- |
+| 0 | Legacy | None (structural P0-P6 changes remain compiled in) |
+| 1 | Regional | P11-P17, P22-P24 |
+| 2 | Regional | Mode 1 plus P18-P19 |
+| 3 | Regional | Mode 2 plus P20-P21, P25-P30 |
+
+GPU timestamps are enabled for every profile. Repeat the entire matrix
+with P7 enabled and disabled; it is a common measurement setting within
+each matrix, not a between-profile variable. P21 is excluded when P7
+is active. P8 remains observational and is not exercised by headless
+execution. P12/P26 history is available when configured; no special
+training draws are added. The fixed full-damage fixtures do not measure
+P11's regional repair benefit. P31 separately tests regional repair.
+
+Four workloads (interleaved four ordinary blur effects at 60 kB,
+90 kB and 128 MiB, plus two scalar effects at 128 MiB), each with a
+0/1/2/3/3/2/1/0 phase order, fresh context/pool per phase, 64 frames
+with first 16 excluded: 2048 total, 96 measured frames per workload
+and profile in each matrix. CPU timing includes demand, selection,
+causal snapshot and graph execution, not graph compilation, query
+collection or test-side GL finish. Output bytes are checked on first
+and final frame of each phase against the reference. Every frame
+checks hard-budget, lease, eviction-forecast and residency scope
+invariants. Compare pass counts, pool allocation/eviction counters,
+estimated peak bytes and compact bindings as well as time percentiles.
+
+```bash
+CARGO_BUILD_JOBS=2 cargo test --locked --release --bin oblivion-one --no-run
+# Use the exact executable path printed by Cargo, in the existing target tree.
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1 <test-binary> qualify_render_graph_release_profiles --ignored --nocapture --test-threads=1
+# Repeat with TYPHON_EFFECT_GPU_COST_MODEL=0.
+```
+
+### P32 measured release results
+
+Release binary `target/release/deps/oblivion_one-b1243c99795b4e66`,
+built with ThinLTO in the existing tree. It contains the grouped
+benchmark and dependency resolver, but predates the parallel qualified
+default promotion commit 0012cd31. Every tested profile explicitly
+sets the relevant runtime policies. No production binary installed.
+RTX 3060 Ti / i5-10400F. Three complete matrices (P7 off/on/off):
+6144 GPU records, no dropped or disjoint spans, exact pixel and
+resource-invariant checks passed. Concurrent compilation and desktop
+activity were present; these are narrow headless workload results.
+
+First P7-off run (CPU/GPU medians in microseconds, GPU p95 in
+parentheses; measured allocation count across 96 frames):
+
+| Workload | Mode | CPU p50 | GPU p50 (p95) | Allocations | Passes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 60 kB | 0 | 2686.200 | 2659.840 (5646.336) | 1536 | 24 |
+| 60 kB | 1 | 2519.863 | 2468.864 (5683.200) | 1536 | 24 |
+| 60 kB | 2 | 1729.365 | 1586.176 (3435.520) | 784 | 24 |
+| 60 kB | 3 | 1910.680 | 1755.648 (3558.400) | 864 | 24 |
+| 90 kB | 0 | 2406.008 | 2216.448 (5053.440) | 1536 | 24 |
+| 90 kB | 1 | 1402.403 | 1059.328 (3207.168) | 768 | 19 |
+| 90 kB | 2 | 1132.002 | 892.416 (2390.016) | 384 | 19 |
+| 90 kB | 3 | 1077.806 | 962.048 (3214.336) | 384 | 19 |
+| 128 MiB | 0 | 614.020 | 251.904 (403.456) | 0 | 24 |
+| 128 MiB | 1 | 356.537 | 79.872 (87.040) | 0 | 14 |
+| 128 MiB | 2 | 360.801 | 80.384 (88.064) | 0 | 14 |
+| 128 MiB | 3 | 371.428 | 80.896 (88.064) | 0 | 14 |
+
+P7-on 90 kB GPU medians (modes 0/1/2/3):
+2738.688/1230.336/953.856/975.360 us. P7-off repeat:
+2465.280/1107.968/878.592/872.448 us; corresponding GPU p95
+5658.624/3483.648/3138.560/2908.160 us. The mode-2 allocation
+count again fell 1536 -> 384. Ample-budget repeat GPU median
+260.096 -> 86.016 us, passes 24 -> 14. The full profile does not
+consistently beat mode 2. Scalar fixture peak 64960 -> 29680 bytes
+with P7 off (10 compact bindings); P7 on suppresses compact bindings.
+
+Isolated release tests (all completed; P12 initially rejected an
+incorrect test environment, then passed with history disabled):
+
+| Policy | Representative result | Interpretation |
+| --- | --- | --- |
+| P3 | 32-window full 605.4 -> 103.5 us | keep on; earlier release library |
+| P4 | 40 oracle comparisons; 1-window local 1.6 -> 2.6 us; larger local/full mostly faster | qualify regional in native trial; not universal |
+| P7 | prediction qualification passes | diagnostic, not direct acceleration |
+| P11 | 19200 -> 36 capture pixels | keep guarded repair; not timing proof |
+| P12 | dense host median 58.69 -> 43.19 us, p95 115.06 -> 83.30; sparse p95 86.36 -> 613.11 | median gain, variable tails |
+| P13 | target capture GPU median 13.31 -> 7.17 us | enable |
+| P14 | graph GPU median 76.80 -> 44.03 us | enable |
+| P15 | owner bytes 73920 -> 35840; GPU median 44.03 us unchanged | enable |
+| P16 | 90 kB GPU median 83.46 -> 44.03 us | enable |
+| P17 | 90 kB GPU median 2094.08 -> 1001.98 us | enable |
+| P18 | first 90 kB GPU median 1006.59 -> 851.97 us | pressure candidate |
+| P19 | first P18 -> P19 851.97 -> 970.24 us, repeat 1001.472 -> 850.944 us | churn benefit, variable incremental timing |
+| P20 | 90 kB GPU 919.04 -> 841.22 us; ample host 380.73 -> 463.69 us | keep experimental |
+| P21 | scalar peak 65520 -> 29820 bytes | enable with exact proof and P7 off |
+| P22 | 128-window mean 207.670 -> 48.778 us | enable |
+| P23 | host median 362.91 -> 357.94 us, p95 602.55 -> 609.70 | insufficient incremental gain |
+| P24 | 128-window 287.799 -> 18.780 us; 3-window .393 -> .612 us | enable; consider small-graph bypass |
+| P25 | GPU 996.35 -> 993.79 us | insufficient net evidence |
+| P26 | GPU 996.35 -> 1243.65 us | do not enable unguarded |
+| P27 | GPU 1281.02 -> 990.21 us vs P26; P25 1000.96 us | guard, not independent win |
+| P28 | host 1305.56 -> 1388.28 us | experimental |
+| P29 | 12-window CPU shadow 36.998 -> 10.888 us; headless host 1334.89 -> 1607.36 us | conditional optimization only |
+| P30 | headless host 1297.84 -> 1335.19 us | useful bypass if forecasting is enabled |
+
+P3/P4 were rerun in the earlier release library executable
+`oblivion_one-ddbe820a036368e0`, not the new GLES executable.
+P7 qualification establishes model validity in its fixture, not
+lower frame time. P12 isolated run uses geometry only; P11 is a
+correctness/physical-work test. All 16 isolated timed GLES suites
+(P12-P21, P23, P25-P30, P18/P19 combined) passed; the three CPU
+microbenchmarks P22/P24/P29 and P11/P7 tests also passed. First isolated
+P18/P19 run evictions per last phase 527/330/302; repeat 527/330/267.
+Both full profile and isolated tests show pressure-dependent benefit
+from the eviction family. Native pacing must still be measured;
+the P19 marginal gain is not consistent. Recommend a native trial
+of P18 plus P19, with P18-alone comparison and explicit rollback.
+P7/P20/P23/P25-P30 remain opt-in. Preserve the parallel qualified
+startup defaults rather than silently change them in this benchmark
+commit. No flags changed in the running compositor.
+
+### Architecture comparison (not a performance ranking)
+
+KWin's current upstream blur implementation maintains per-window/per-view
+render targets, reallocates on size/format/iteration change, updates the
+background using dirty rectangles and uses sequential dual-Kawase passes.
+See https://github.com/KDE/kwin/blob/master/src/plugins/blur/blur.cpp .
+Gamescope is a game-focused micro-compositor using asynchronous Vulkan
+compute when composition is required, rather than Typhon's GLES effect
+graph execution. See https://github.com/ValveSoftware/gamescope .
+Typhon explicitly represents effect dependencies, resource lifetimes and
+eligible cross-effect reuse; these facilities offer more general
+optimization opportunities in the inspected effects subsystem, not a
+proof of lower latency or driver memory usage than either upstream.
+A matched cross-compositor benchmark and native DRM qualification
+remain separate gates. Do not launch a competing compositor on the
+active DRM output.
+
 ## Qualified startup profile (2026-12-11)
 
 Re-ran the 17 existing headless GLES A/B benchmarks, three CPU

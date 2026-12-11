@@ -4196,3 +4196,142 @@ fn run_render_graph_audit_profile(qualified_only: bool) {
         }
     }
 }
+
+/// Qualification of grouped policies in one executable. The only waits are
+/// test-side drains of asynchronous timer queries, outside host timing.
+#[test]
+#[ignore = "manual release profile qualification; enable GPU timing"]
+fn qualify_render_graph_release_profiles() {
+    use oblivion_one::effects::{
+        EffectDemandPlannerPolicy, plan_effect_execution_demand_with_policy_and_diagnostics,
+    };
+    let fixture = native_three_checkpoint_fixture();
+    let full = EffectRegion::from_rect(fixture.output_bounds);
+    let sig = signatures(fixture.scene, None);
+    let mut frame = 0u64;
+    for (scalar, budget) in [
+        (false, 60_000),
+        (false, 90_000),
+        (false, 128 * 1024 * 1024),
+        (true, 128 * 1024 * 1024),
+    ] {
+        let (graph, registry) = if scalar {
+            adaptive_texture_format_graph_with_instances(fixture, true, 2, 2)
+        } else {
+            selective_admission_graph(fixture)
+        };
+        let mut reference: Option<Vec<u8>> = None;
+        for mode in [0, 1, 2, 3, 3, 2, 1, 0] {
+            let mut harness = new_regional_replay_harness(fixture);
+            harness.renderer.set_effect_registry(registry.clone());
+            let rt = &mut harness.renderer.effect_runtime;
+            rt.effect_resources = EffectGlResourceCache::with_budget(budget).unwrap();
+            rt.regional_replay_capture = mode >= 1;
+            rt.adaptive_capture_cost = mode >= 1;
+            rt.shared_capture_dedup = mode >= 1;
+            rt.shared_blur_dedup = mode >= 1;
+            rt.whole_chain_dedup = mode >= 1;
+            rt.adaptive_graph_resources = mode >= 1;
+            rt.selective_resource_admission = mode >= 1;
+            rt.physical_plan_memo = mode >= 1;
+            rt.incremental_sharing_plan = mode >= 1;
+            rt.incremental_resource_admission = mode >= 1;
+            rt.graph_eviction_forecast = mode >= 2;
+            rt.cost_aware_eviction = mode >= 2;
+            rt.gpu_aware_residency = mode >= 3;
+            rt.adaptive_texture_formats = mode >= 3;
+            rt.adaptive_admission_cost = mode >= 3;
+            rt.capture_aware_admission_cost = mode >= 3;
+            rt.pressure_aware_admission = mode >= 3;
+            rt.residency_aware_admission = mode >= 3;
+            rt.incremental_residency_forecast = mode >= 3;
+            rt.lazy_residency_forecast = mode >= 3;
+            let cost = rt.effect_gpu_profiler.cost_model_enabled();
+            if scalar {
+                adaptive_texture_format_pattern(&harness, fixture, 7);
+            }
+            let policy = if mode == 0 {
+                EffectDemandPlannerPolicy::Legacy
+            } else {
+                EffectDemandPlannerPolicy::Regional
+            };
+            println!(
+                "release_profile_phase scalar={scalar} budget={budget} mode={mode} cost={cost} renderer={}",
+                unsafe { harness.gl.get_parameter_string(glow::RENDERER) }
+            );
+            for i in 0..64 {
+                frame += 1;
+                let trace = effects::EffectExecutionTrace::disabled_for_test().with_frame_context(
+                    Some(frame),
+                    None,
+                    None,
+                    None,
+                );
+                harness.renderer.effect_runtime.effect_trace = trace;
+                let before = harness.renderer.effect_runtime.effect_resources.metrics();
+                let start = std::time::Instant::now();
+                let (demand, _) = plan_effect_execution_demand_with_policy_and_diagnostics(
+                    &graph, &full, true, false, policy,
+                );
+                let selection = effects::select_effect_execution(&graph, &demand);
+                set_current_snapshot(&mut harness.renderer, &sig);
+                harness
+                    .renderer
+                    .effect_runtime
+                    .effect_resources
+                    .begin_checkpoint_frame();
+                let stats = effects::execute_effect_graph_with_debug_config(
+                    &mut harness.renderer,
+                    &graph,
+                    OutputFramebufferOrigin::TopLeftScanout,
+                    &diagnostic_repaint_plan_for_repairs_in_size(
+                        &[fixture.repair],
+                        true,
+                        fixture.output_size,
+                    ),
+                    &demand,
+                    &selection,
+                    replay_config(),
+                )
+                .unwrap();
+                let host = start.elapsed().as_nanos();
+                unsafe {
+                    harness.gl.finish();
+                }
+                harness
+                    .renderer
+                    .effect_runtime
+                    .effect_gpu_profiler
+                    .collect(&harness.gl, &trace);
+                let cache = &harness.renderer.effect_runtime.effect_resources;
+                let m = cache.metrics();
+                assert_eq!(m.checked_out_texture_count, 0);
+                assert!(m.peak_bytes <= budget);
+                assert!(!cache.gpu_residency_active());
+                assert!(!cache.has_graph_eviction_forecast());
+                if i == 0 || i == 63 {
+                    let pixels = read_diagnostic_pixels(&harness);
+                    if let Some(expected) = reference.as_ref() {
+                        assert_pixel_buffers_match(expected, &pixels);
+                    } else {
+                        reference = Some(pixels);
+                    }
+                }
+                println!(
+                    "release_profile frame={frame} scalar={scalar} budget={budget} mode={mode} cost={cost} warmup={} host_ns={host} passes={} acquisitions={} allocations={} evictions={} peak={} compact={} chains={} calibrated={} pressure_checked={} bypassed={}",
+                    i < 16,
+                    stats.passes,
+                    stats.resource_acquisitions,
+                    m.allocation_count - before.allocation_count,
+                    m.eviction_count - before.eviction_count,
+                    m.peak_bytes,
+                    stats.compact_texture_bindings,
+                    stats.whole_chain_reuses,
+                    stats.adaptive_admission_cost_used,
+                    stats.pressure_admission_checked,
+                    stats.residency_forecast_bypassed
+                );
+            }
+        }
+    }
+}
