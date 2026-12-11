@@ -217,6 +217,25 @@ impl EffectStartupPolicies {
         value.map_or(qualified && Self::qualified_default(name), |v| v == "1")
     }
 
+    fn profile_request_with_subsystems(
+        qualified: bool,
+        name: &str,
+        lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> bool {
+        let explicit = lookup(name);
+        if name == "TYPHON_EFFECT_POLICY_RESIDENCY_FORECAST" && explicit.is_none() {
+            let requested =
+                |flag: &str| Self::profile_requested(qualified, flag, lookup(flag).as_deref());
+            // Never implicitly enable a parent or replace the LRU path
+            // when completion-aware reuse is requested.
+            return qualified
+                && requested("TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION")
+                && requested("TYPHON_EFFECT_GRAPH_EVICTION_FORECAST")
+                && !requested("TYPHON_EFFECT_GPU_AWARE_RESIDENCY");
+        }
+        Self::profile_requested(qualified, name, explicit.as_deref())
+    }
+
     fn from_environment() -> Self {
         let profile = std::env::var_os("TYPHON_EFFECT_PROFILE");
         // Existing headless fixtures explicitly exercise baseline policies.
@@ -234,7 +253,11 @@ impl EffectStartupPolicies {
             }
         };
         Self::resolve(
-            |name| Self::profile_requested(qualified, name, std::env::var_os(name).as_deref()),
+            |name| {
+                Self::profile_request_with_subsystems(qualified, name, |flag| {
+                    std::env::var_os(flag)
+                })
+            },
             |name, reason| {
                 eprintln!(
                     "typhon effect: event=effect_policy_disabled flag={name} missing={reason}"
@@ -817,6 +840,55 @@ mod startup_policy_tests {
             "TYPHON_EFFECT_PHYSICAL_PLAN_MEMO",
             Some(OsStr::new("1"))
         ));
+    }
+
+    #[test]
+    fn effect_startup_policy_forecast_conditional_default_and_rollback() {
+        use std::ffi::OsString;
+        const P38: &str = "TYPHON_EFFECT_POLICY_RESIDENCY_FORECAST";
+        const P28: &str = "TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION";
+        const P18: &str = "TYPHON_EFFECT_GRAPH_EVICTION_FORECAST";
+        const P20: &str = "TYPHON_EFFECT_GPU_AWARE_RESIDENCY";
+        let parents = [
+            (P28, "1"),
+            ("TYPHON_EFFECT_GPU_TIMING", "1"),
+            ("TYPHON_EFFECT_GPU_COST_MODEL", "1"),
+            ("TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST", "1"),
+            ("TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST", "1"),
+            ("TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION", "1"),
+        ];
+        for (qualified, override_flag, expected) in [
+            (true, None, true),
+            (false, None, false),
+            (true, Some((P38, "0")), false),
+            (true, Some((P18, "0")), false),
+            (true, Some((P20, "1")), false),
+            (true, Some((P28, "0")), false),
+        ] {
+            let policies = EffectStartupPolicies::resolve(
+                |name| {
+                    EffectStartupPolicies::profile_request_with_subsystems(
+                        qualified,
+                        name,
+                        |flag| {
+                            override_flag
+                                .filter(|(key, _)| *key == flag)
+                                .or_else(|| parents.iter().copied().find(|(key, _)| *key == flag))
+                                .map(|(_, v)| OsString::from(v))
+                        },
+                    )
+                },
+                |_, _| {},
+            );
+            assert_eq!(policies.policy_residency_forecast, expected);
+        }
+        let normal = EffectStartupPolicies::resolve(
+            |name| EffectStartupPolicies::profile_request_with_subsystems(true, name, |_| None),
+            |_, _| {},
+        );
+        assert!(!normal.policy_residency_forecast);
+        assert!(!normal.residency_aware_admission);
+        assert!(!normal.gpu_aware_residency);
     }
 
     #[test]

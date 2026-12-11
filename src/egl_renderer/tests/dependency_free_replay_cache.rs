@@ -4463,9 +4463,9 @@ fn qualify_physical_gpu_cost_sampling_headless() {
     let mut reference: Option<Vec<u8>> = None;
     let mut sampled = 0;
     let interval = std::env::var("TYPHON_EFFECT_GPU_SAMPLE_INTERVAL")
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(4);
     for frame in 1..=64u64 {
         let trace = effects::EffectExecutionTrace::disabled_for_test().with_frame_context(
             Some(frame),

@@ -1506,6 +1506,36 @@ python3 tools/perf/qualify-render-graph-revisions.py <test-binary> --log-dir /tm
 python3 tools/perf/report-render-graph-revisions.py /tmp/typhon-p39-release-new
 ```
 
+## P40 conditional default promotion and closeout (2026-12-11)
+
+Promote P34 and P38 inside their explicitly requested parent
+subsystems, not the standalone experimental parents. The qualified
+profile uses physical storage features and a sampling interval of
+4 for P7. The existing continuous-measurement guards still override
+sampling for dependent policies. P38 defaults on only when P28 and
+P18 are requested and P20 is not requested; the original dependency
+resolver still certifies the entire parent chain. Explicit 0 (or
+interval 1) overrides these preferences, and profile off restores
+the previous opt-in defaults. P7 and P28 themselves remain off by
+default. P35-P37 and the remaining unqualified policies stay opt-in.
+
+The release P39 measurements justify this conditional promotion:
+P34 host p50 -6.4%, p95 -25.5%, same scalar compact pool peak;
+P38 exact allocation and eviction counts on 96/96 measured frames
+with P18/P19, and lower observed p95. This does not establish a
+general frame-latency gain from enabling their parent subsystems.
+
+Startup and cost-default unit tests passed, including absent parents,
+explicit overrides, off profile and P20 exclusion. The debug GLES
+P34 fixture with qualified profile and both P34 variables unset
+observed exactly 22/64 scopes, preserved ten compact bindings,
+pixel equality and zero outstanding leases. Explicit interval 1
+observed 64/64. The qualified P33 profile without P7 passed its
+96-frame correctness test. No release binary was installed or live
+compositor restarted. Native DRM validation remains a separate
+outstanding integration task. Render graph optimization work closes
+here; no further experimental features are promoted.
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

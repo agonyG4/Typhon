@@ -615,19 +615,21 @@ eligibility restrictions. Opt-in pending release/native qualification.
 
 ### Sampled GPU cost observation and physical storage keys
 
-P34 adds two independent opt-in diagnostic controls. With
+P34 provides two independent diagnostic controls, preferred by the
+qualified profile only when P7 is explicitly enabled. With
 `TYPHON_EFFECT_COST_PHYSICAL_FORMATS=1` and active P7, cost features
 read the actual bound pool storage bytes per texel for every input and
 output. Compact R16F and ordinary RGBA16F therefore use different
 cost buckets. A pass with unbound/external storage is excluded rather
 than assuming its physical format. Existing nominal P7 behavior is
-unchanged without this switch. P21 may coexist with the physical cost
+available via an explicit 0 or the off profile. P21 may coexist with the physical cost
 model, but the counterfactual P25/P26 admission predictor remains
 disabled when the compact-format set is nonempty: it cannot yet predict
 the actual binding format of an unexecuted alternative.
 
 `TYPHON_EFFECT_GPU_SAMPLE_INTERVAL` accepts integers 1 through 16
-(default 1, invalid values fall back to 1). When the P7 model alone
+(qualified P7 default 4; off profile and invalid values fall back to 1).
+When the P7 model alone
 is observing, measure the first eight eligible graph attempts then
 one per interval. Unmeasured graphs issue no graph/pass timestamp
 queries; their scope-age clock still advances. Precomputed timing
@@ -638,8 +640,8 @@ a deterministic diagnostic sampling policy, not an adaptive control
 of rendering or a new scheduler authority. It can undersample
 periodic workloads; full timing remains the reference for qualification.
 The existing query pool and collection path remain allocated/available.
-Neither switch enables GPU timing or cost modeling by itself. No
-default rendering or instrumentation policy changes.
+Neither switch enables GPU timing or cost modeling by itself.
+Without P7 the qualified production rendering path is unchanged.
 
 ### Opportunity-only GPU residency
 
@@ -707,6 +709,10 @@ any other dependency implicitly. Qualified defaults are unchanged.
 
 P38 adds `TYPHON_EFFECT_POLICY_RESIDENCY_FORECAST=1` (requires
 P28 and P18; respects the P19 cost-aware eviction switch).
+The qualified profile selects it automatically when P28 and P18
+are requested and P20 is not requested. Explicit 0 or the off
+profile retains the LRU predictor. The dependency resolver still
+requires the complete P28 prerequisite chain.
 The bounded metadata shadow uses the same idle-victim batch
 selection as the live pool, including next-use ordering, scratch
 epoch protection and recurrence, lost recreation value per byte,
@@ -725,8 +731,9 @@ the policy forecast to refuse rather than substitute LRU. Other
 P28 restrictions (bounded graph/resident counts, ordinary full
 selection, no external intermediate/compact bindings) remain.
 Actual allocation failures, fallback execution, hidden driver
-residency and elapsed-time maintenance are not simulated. No
-qualified default changes.
+residency and elapsed-time maintenance are not simulated. P28 and
+P20 remain disabled in the qualified profile; no additional production
+work is introduced by the conditional default.
 
 ## Runtime policy switches
 
@@ -772,11 +779,11 @@ when the variable is unset.
 | `TYPHON_INCREMENTAL_GRAPH_COMPILE` | `0` disables | enabled | Damage-only graph refresh; exact-key lookup and full lowering remain available. |
 | `TYPHON_EFFECT_GPU_COST_MODEL` | `1` | off | Requires GPU timing; observational only. |
 | `TYPHON_EFFECT_DEMAND_PLANNER` | `legacy`, `regional` | `regional` (qualified profile) | Profile off defaults to legacy. Explicit choices win; unrecognized values fall back to `legacy`. `astreactl effects planner legacy\|regional` switches it at runtime. |
-| `TYPHON_EFFECT_COST_PHYSICAL_FORMATS` | `1` | unset | Requires P7; train using actual pool bindings and allow P21, excluding unknown external storage. |
-| `TYPHON_EFFECT_GPU_SAMPLE_INTERVAL` | `1`–`16` | `1` | Opt-in stride after eight graph attempts for standalone P7 diagnostics; dependent policies retain continuous timing. |
+| `TYPHON_EFFECT_COST_PHYSICAL_FORMATS` | `0`, `1` | `1` with qualified P7 | Requires P7; train using actual pool bindings and allow P21, excluding unknown external storage. |
+| `TYPHON_EFFECT_GPU_SAMPLE_INTERVAL` | `1`–`16` | `4` with qualified P7; otherwise `1` | Stride after eight graph attempts for standalone P7 diagnostics; dependent policies retain continuous timing. |
 | `TYPHON_EFFECT_LAZY_RESIDENCY_FORECAST` | `1` | unset | Requires P27/P28; bypasses forecasts that cannot influence the admission decision. |
 | `TYPHON_EFFECT_INCREMENTAL_RESIDENCY_FORECAST` | `1` | unset | Requires P22/P28; memoized indexed allocation schedule and shared-prefix simulation with P28 fallback. |
-| `TYPHON_EFFECT_POLICY_RESIDENCY_FORECAST` | `1` | unset | Requires P28 and P18; uses live eviction ranking and frozen recreation history instead of LRU. |
+| `TYPHON_EFFECT_POLICY_RESIDENCY_FORECAST` | `0`, `1` | conditional (P28/P18 without P20) | Requires P28 and P18; uses live eviction ranking and frozen recreation history instead of LRU. |
 | `TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION` | `1` | unset | Extends P27 with a bounded metadata-only LRU churn forecast and additional non-regression guard. |
 | `TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION` | `1` | unset | Guards P26 with P25 and P24; requires no increase in conservative memory pressure proxies and a predicted benefit margin. |
 | `TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST` | `1` | unset | Requires P25, P24 and explicitly enabled P27 pressure guard; experimental complete target capture plus blur cost ranking; not qualified for promotion. |

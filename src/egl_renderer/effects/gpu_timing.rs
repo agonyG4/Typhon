@@ -209,6 +209,27 @@ impl GraphScopeSampler {
     }
 }
 
+/// Conditional P34 defaults only affect an explicitly enabled cost model.
+fn revised_cost_defaults(
+    cost_enabled: bool,
+    qualified: bool,
+    physical: Option<&std::ffi::OsStr>,
+    interval: Option<&str>,
+) -> (bool, u64) {
+    let preferred = cost_enabled && qualified;
+    let physical = cost_enabled && physical.map_or(preferred, |v| v == "1");
+    let interval = match interval {
+        None if preferred => 4,
+        None => 1,
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=16).contains(n))
+            .unwrap_or(1),
+    };
+    (physical, interval)
+}
+
 struct ActiveProfiler {
     physical_cost_formats: bool,
     sampler: GraphScopeSampler,
@@ -430,18 +451,24 @@ impl EffectGpuProfiler {
             std::sync::atomic::AtomicU64::new(1);
         let cost_context_id = cost_enabled
             .then(|| NEXT_COST_CONTEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let profile = std::env::var_os("TYPHON_EFFECT_PROFILE");
+        let qualified = match profile.as_deref() {
+            None => !cfg!(test),
+            Some(v) => v == "qualified",
+        };
+        let (physical_cost_formats, sample_interval) = revised_cost_defaults(
+            cost_enabled,
+            qualified,
+            std::env::var_os("TYPHON_EFFECT_COST_PHYSICAL_FORMATS").as_deref(),
+            std::env::var("TYPHON_EFFECT_GPU_SAMPLE_INTERVAL")
+                .ok()
+                .as_deref(),
+        );
         Self {
             state: ProfilerState::Active(ActiveProfiler {
                 cost_context_id,
-                physical_cost_formats: cost_enabled
-                    && std::env::var_os("TYPHON_EFFECT_COST_PHYSICAL_FORMATS")
-                        .is_some_and(|v| v == "1"),
-                sampler: GraphScopeSampler::from_interval(
-                    std::env::var("TYPHON_EFFECT_GPU_SAMPLE_INTERVAL")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(1),
-                ),
+                physical_cost_formats,
+                sampler: GraphScopeSampler::from_interval(sample_interval),
                 path,
                 queries,
                 timing: TimingState::active(span_capacity)

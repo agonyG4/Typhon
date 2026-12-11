@@ -437,3 +437,31 @@ fn gpu_scope_sampling_warmup_stride_and_age_are_bounded() {
     assert_eq!(next.scope_id, first.scope_id + 3);
     assert_eq!(state.aggregates.len(), 2);
 }
+
+#[test]
+fn gpu_cost_revision_defaults_are_conditional_and_explicitly_reversible() {
+    use std::ffi::OsStr;
+    assert_eq!(revised_cost_defaults(false, true, None, None), (false, 1));
+    assert_eq!(revised_cost_defaults(true, true, None, None), (true, 4));
+    assert_eq!(revised_cost_defaults(true, false, None, None), (false, 1));
+    assert_eq!(
+        revised_cost_defaults(true, true, Some(OsStr::new("0")), Some("1")),
+        (false, 1)
+    );
+    assert_eq!(
+        revised_cost_defaults(true, false, Some(OsStr::new("1")), Some("4")),
+        (true, 4)
+    );
+    assert_eq!(
+        revised_cost_defaults(true, true, None, Some("17")),
+        (true, 1)
+    );
+    assert_eq!(
+        revised_cost_defaults(true, true, None, Some("invalid")),
+        (true, 1)
+    );
+    assert_eq!(
+        revised_cost_defaults(false, true, Some(OsStr::new("1")), None),
+        (false, 1)
+    );
+}
