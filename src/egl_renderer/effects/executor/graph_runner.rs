@@ -697,6 +697,7 @@ pub(super) fn execute_graph_passes_inner(
         stats.residency_admission_forecasts,
         stats.residency_admission_rejected,
     ) = shared_captures.residency_guard_status();
+    stats.residency_shared_prefix = shared_captures.residency_shared_prefix();
     if renderer.runtime.effect_trace.enabled()
         && let Some((base, alternative)) = stats.residency_admission_forecasts
     {

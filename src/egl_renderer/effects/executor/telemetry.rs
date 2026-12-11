@@ -33,6 +33,7 @@ pub(crate) struct EffectExecutionStats {
         super::super::resources::AdmissionChurn,
     )>,
     pub residency_admission_rejected: bool,
+    pub residency_shared_prefix: Option<usize>,
     pub shared_admitted_owner_bytes: u64,
     pub shared_blur_saved_pixels: u64,
     pub shared_capture_saved_pixels: u64,

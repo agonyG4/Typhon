@@ -260,6 +260,8 @@ pub(super) struct SharedCapturePlan {
     pressure_guard_checked: bool,
     pressure_guard_rejected: bool,
     residency_guard: bool,
+    incremental_residency: bool,
+    residency_shared_prefix: Option<usize>,
     residency_forecasts: Option<(AdmissionChurn, AdmissionChurn)>,
     residency_guard_rejected: bool,
     admitted_owners: Option<FxHashSet<GraphTextureId>>,
@@ -308,6 +310,7 @@ impl SharedCapturePlan {
             incremental_budget: renderer.runtime.incremental_resource_admission,
             pressure_guard: renderer.runtime.pressure_aware_admission,
             residency_guard: renderer.runtime.residency_aware_admission,
+            incremental_residency: renderer.runtime.incremental_residency_forecast,
             ..Self::default()
         };
         if graph
@@ -1009,6 +1012,10 @@ impl SharedCapturePlan {
         (self.pressure_guard_checked, self.pressure_guard_rejected)
     }
 
+    pub(super) fn residency_shared_prefix(&self) -> Option<usize> {
+        self.residency_shared_prefix
+    }
+
     pub(super) fn residency_guard_status(
         &self,
     ) -> (Option<(AdmissionChurn, AdmissionChurn)>, bool) {
@@ -1239,7 +1246,7 @@ impl SharedCapturePlan {
                                 )
                         })
                     {
-                        let forecast = |owners: &FxHashSet<GraphTextureId>| {
+                        let masks = |owners: &FxHashSet<GraphTextureId>| {
                             let mut skip = FxHashSet::default();
                             let mut aliases = FxHashSet::default();
                             for (i, p) in graph.passes.iter().enumerate() {
@@ -1254,15 +1261,49 @@ impl SharedCapturePlan {
                                     aliases.insert(chain.output);
                                 }
                             }
-                            cache.forecast_admission_churn(graph, &skip, &aliases, |t, last| {
-                                release_at(t, last, owners.contains(&t.id))
-                            })
+                            (skip, aliases)
                         };
-                        self.residency_forecasts = if trial.0 == chosen.0 {
-                            forecast(&chosen.0).map(|base| (base, base))
+                        let base = masks(&chosen.0);
+                        let alt = (trial.0 != chosen.0).then(|| masks(&trial.0));
+                        let fallback = || {
+                            let forecast = |owners: &FxHashSet<GraphTextureId>,
+                                            mask: &(
+                                FxHashSet<GraphPassId>,
+                                FxHashSet<GraphTextureId>,
+                            )| {
+                                cache.forecast_admission_churn(
+                                    graph,
+                                    &mask.0,
+                                    &mask.1,
+                                    |t, last| release_at(t, last, owners.contains(&t.id)),
+                                )
+                            };
+                            let a = forecast(&chosen.0, &base)?;
+                            let b = match &alt {
+                                Some(mask) => forecast(&trial.0, mask)?,
+                                None => a,
+                            };
+                            Some((a, b))
+                        };
+                        if self.incremental_residency
+                            && let Some(p) = physical
+                            && let Some((a, b, prefix)) = cache
+                                .forecast_incremental_admission_churn(
+                                    p,
+                                    graph,
+                                    (&base.0, &base.1),
+                                    alt.as_ref().map(|m| (&m.0, &m.1)),
+                                    |alternative, t, last| {
+                                        let owners = if alternative { &trial.0 } else { &chosen.0 };
+                                        release_at(t, last, owners.contains(&t.id))
+                                    },
+                                )
+                        {
+                            self.residency_shared_prefix = Some(prefix);
+                            self.residency_forecasts = Some((a, b));
                         } else {
-                            forecast(&chosen.0).zip(forecast(&trial.0))
-                        };
+                            self.residency_forecasts = fallback();
+                        }
                     }
                     if trial.0 == chosen.0 {
                         // Identical decision, no new policy authority.

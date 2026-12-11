@@ -1302,6 +1302,29 @@ impl EffectGlResourceCache {
         admission_churn::forecast(&self.pool, graph, skipped, aliases, retire)
     }
 
+    pub(crate) fn forecast_incremental_admission_churn(
+        &self,
+        physical: &PhysicalResourcePlan,
+        graph: &CompiledFrameGraph,
+        base: (
+            &rustc_hash::FxHashSet<oblivion_one::effects::GraphPassId>,
+            &rustc_hash::FxHashSet<GraphTextureId>,
+        ),
+        alternative: Option<(
+            &rustc_hash::FxHashSet<oblivion_one::effects::GraphPassId>,
+            &rustc_hash::FxHashSet<GraphTextureId>,
+        )>,
+        retire: impl FnMut(
+            bool,
+            &GraphTexturePlan,
+            oblivion_one::effects::GraphPassId,
+        ) -> oblivion_one::effects::GraphPassId,
+    ) -> Option<(AdmissionChurn, AdmissionChurn, usize)> {
+        physical
+            .churn_topology(graph)?
+            .pair(&self.pool, graph, base, alternative, retire)
+    }
+
     pub(crate) fn graph_resident_budget(&self) -> (u64, u64) {
         (self.pool.current_bytes(), self.pool.budget_bytes())
     }
@@ -4974,6 +4997,143 @@ mod tests {
                 }));
         }
         graph
+    }
+
+    #[test]
+    fn incremental_residency_forecast_matches_reference_with_sparse_ids_and_changed_pool() {
+        use rustc_hash::FxHashSet;
+        for windows in [2, 3, 8] {
+            let mut graph = repeated_lifetime_graph(windows);
+            graph.textures.reverse();
+            let old = graph.passes[0].id;
+            let sparse = oblivion_one::effects::GraphPassId::new(u16::MAX).unwrap();
+            graph.passes[0].id = sparse;
+            for t in &mut graph.textures {
+                if t.first_use == Some(old) {
+                    t.first_use = Some(sparse);
+                }
+                if t.last_use == Some(old) {
+                    t.last_use = Some(sparse);
+                }
+            }
+            let topology = admission_churn::ChurnTopology::new(&graph).unwrap();
+            let none = FxHashSet::default();
+            let no_alias = FxHashSet::default();
+            let skip = graph.passes[graph.passes.len() - 6..graph.passes.len() - 1]
+                .iter()
+                .map(|p| p.id)
+                .collect::<FxHashSet<_>>();
+            let alias = [graph.passes.last().unwrap().inputs[0]]
+                .into_iter()
+                .collect::<FxHashSet<_>>();
+            let end = graph.passes.last().unwrap().id;
+            for budget in [60_000, 90_000, 160_000, 256_000] {
+                let mut pool = EffectResourcePool::with_budget(budget).unwrap();
+                let external = pool.checkout(key(8, 8)).unwrap();
+                for round in 0..3 {
+                    let t = pool.checkout(key(16 + round, 16)).unwrap();
+                    pool.return_texture(t).unwrap();
+                    let retire = |alternative: bool, t: &GraphTexturePlan, last| {
+                        if alternative && t.id.get() == 5 {
+                            end
+                        } else {
+                            last
+                        }
+                    };
+                    let a =
+                        admission_churn::forecast(&pool, &graph, &none, &no_alias, |t, last| {
+                            retire(false, t, last)
+                        });
+                    let b = admission_churn::forecast(&pool, &graph, &skip, &alias, |t, last| {
+                        retire(true, t, last)
+                    });
+                    let pair = topology.pair(
+                        &pool,
+                        &graph,
+                        (&none, &no_alias),
+                        Some((&skip, &alias)),
+                        retire,
+                    );
+                    assert_eq!(pair.map(|(a, b, _)| (a, b)), a.zip(b));
+                    let identical = topology.pair(&pool, &graph, (&none, &no_alias), None, retire);
+                    assert_eq!(identical.map(|(a, b, _)| (a, b)), a.map(|a| (a, a)));
+                    assert!(pool.is_checked_out(external.id));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual incremental residency forecast CPU A/B"]
+    fn benchmark_incremental_residency_forecast() {
+        use rustc_hash::FxHashSet;
+        use std::hint::black_box;
+        for windows in [2, 4, 8, 12] {
+            let graph = repeated_lifetime_graph(windows);
+            let topology = admission_churn::ChurnTopology::new(&graph).unwrap();
+            let pool = EffectResourcePool::with_budget(90_000).unwrap();
+            let none = FxHashSet::default();
+            let no_alias = FxHashSet::default();
+            let skip = graph.passes[graph.passes.len() - 6..graph.passes.len() - 1]
+                .iter()
+                .map(|p| p.id)
+                .collect::<FxHashSet<_>>();
+            let alias = [graph.passes.last().unwrap().inputs[0]]
+                .into_iter()
+                .collect::<FxHashSet<_>>();
+            let a =
+                admission_churn::forecast(&pool, &graph, &none, &no_alias, |_, last| last).unwrap();
+            let b =
+                admission_churn::forecast(&pool, &graph, &skip, &alias, |_, last| last).unwrap();
+            let pair = topology
+                .pair(
+                    &pool,
+                    &graph,
+                    (&none, &no_alias),
+                    Some((&skip, &alias)),
+                    |_, _, last| last,
+                )
+                .unwrap();
+            assert_eq!((pair.0, pair.1), (a, b));
+            for enabled in [false, true, true, false] {
+                let start = std::time::Instant::now();
+                for _ in 0..1024 {
+                    if enabled {
+                        black_box(
+                            topology
+                                .pair(
+                                    black_box(&pool),
+                                    &graph,
+                                    (&none, &no_alias),
+                                    Some((&skip, &alias)),
+                                    |_, _, last| last,
+                                )
+                                .unwrap(),
+                        );
+                    } else {
+                        black_box(
+                            admission_churn::forecast(
+                                black_box(&pool),
+                                &graph,
+                                &none,
+                                &no_alias,
+                                |_, last| last,
+                            )
+                            .unwrap(),
+                        );
+                        black_box(
+                            admission_churn::forecast(&pool, &graph, &skip, &alias, |_, last| last)
+                                .unwrap(),
+                        );
+                    }
+                }
+                println!(
+                    "incremental_residency windows={windows} enabled={enabled} prefix={} ns_per_pair={}",
+                    pair.2,
+                    start.elapsed().as_nanos() / 1024
+                );
+            }
+        }
     }
 
     #[test]

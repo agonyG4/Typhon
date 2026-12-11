@@ -3830,6 +3830,12 @@ fn benchmark_residency_aware_allocation_cost_headless() {
     admission_residency_benchmark(&[2, 3, 3, 2]);
 }
 
+#[test]
+#[ignore = "manual incremental residency forecast headless A/B"]
+fn benchmark_incremental_residency_forecast_headless() {
+    admission_residency_benchmark(&[3, 4, 4, 3]);
+}
+
 fn admission_residency_benchmark(modes: &[u8]) {
     let fixture = native_three_checkpoint_fixture();
     let (graph, registry) = selective_admission_graph(fixture);
@@ -3894,7 +3900,11 @@ fn admission_residency_benchmark(modes: &[u8]) {
         harness.renderer.effect_runtime.adaptive_admission_cost = true;
         harness.renderer.effect_runtime.capture_aware_admission_cost = enabled;
         harness.renderer.effect_runtime.pressure_aware_admission = mode >= 2;
-        harness.renderer.effect_runtime.residency_aware_admission = mode == 3;
+        harness.renderer.effect_runtime.residency_aware_admission = mode >= 3;
+        harness
+            .renderer
+            .effect_runtime
+            .incremental_residency_forecast = mode == 4;
         let mut forecasts = 0;
         let mut checked = 0;
         let mut rejected = 0;
@@ -3935,13 +3945,14 @@ fn admission_residency_benchmark(modes: &[u8]) {
             }
             if let Some((base, alternative)) = stats.residency_admission_forecasts {
                 forecasts += 1;
+                assert_eq!(stats.residency_shared_prefix.is_some(), mode == 4);
                 let chosen = if stats.capture_aware_admission_cost_used {
                     alternative
                 } else {
                     base
                 };
                 println!(
-                    "residency_forecast frame={frame} warmup={} base_alloc={} alt_alloc={} base_evict={} alt_evict={} base_bytes={} alt_bytes={} base_host_ns={} alt_host_ns={} chosen_alloc={} chosen_evict={} actual_alloc={} actual_evict={} residency_rejected={}",
+                    "residency_forecast frame={frame} warmup={} base_alloc={} alt_alloc={} base_evict={} alt_evict={} base_bytes={} alt_bytes={} base_host_ns={} alt_host_ns={} chosen_alloc={} chosen_evict={} actual_alloc={} actual_evict={} residency_rejected={} prefix={:?}",
                     i < 16,
                     base.allocations,
                     alternative.allocations,
@@ -3955,7 +3966,8 @@ fn admission_residency_benchmark(modes: &[u8]) {
                     chosen.evictions,
                     m.allocation_count - before.allocation_count,
                     m.eviction_count - before.eviction_count,
-                    stats.residency_admission_rejected
+                    stats.residency_admission_rejected,
+                    stats.residency_shared_prefix
                 );
             }
             println!(
@@ -3972,7 +3984,7 @@ fn admission_residency_benchmark(modes: &[u8]) {
                 stats.pressure_admission_rejected
             );
         }
-        if mode == 3 {
+        if mode >= 3 {
             assert!(forecasts > 0, "eligible residency forecast never produced");
         } else {
             assert_eq!(forecasts, 0);

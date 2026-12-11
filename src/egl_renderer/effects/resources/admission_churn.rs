@@ -3,6 +3,9 @@ use super::*;
 use oblivion_one::effects::GraphPassId;
 use rustc_hash::FxHashSet;
 
+mod incremental;
+pub(super) use incremental::ChurnTopology;
+
 const MAX_ITEMS: usize = 256;
 const MAX_RESIDENT: usize = 128;
 

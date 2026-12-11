@@ -563,6 +563,32 @@ The optional `residency_admission_forecasts` statistic and
 predictions, and `residency_admission_rejected` reports an otherwise
 acceptable alternative blocked by this additional guard. Experimental.
 
+### Incremental residency forecast
+
+`TYPHON_EFFECT_INCREMENTAL_RESIDENCY_FORECAST=1` selects an alternative
+implementation of the P28 LRU shadow when P22 metadata is available.
+The three-entry physical plan memo lazily stores dense pass/texture
+reference indexes and exact texture keys. For each candidate, current
+skip/alias masks and retirement boundaries are converted to acquire and
+release events, preserving the input/output ordering and logical release
+order of P28. Identical event prefixes execute once against a fresh
+snapshot of the pool; the indexed shadow is cloned only at divergence.
+Identical schedules require no branch. Idle slots are indexed by exact
+texture key with 128-bit masks, reuses preserve earliest creation ID,
+eviction preserves the same LRU/id ordering, and releases use direct
+slot indices. Cleanup after skipped retirement passes cannot alter
+reported churn metrics. No simulated state or allocation forecast is
+carried across frames; the current pool, cost history, budget and dynamic
+retirement rules remain authoritative inputs.
+
+The same 256-item and 128-resident-slot bounds apply. Failure to build
+or run the indexed forecast falls back to P28. The same conservative
+P27/P28 decision rules and eligibility exclusions apply. The optional
+`residency_shared_prefix` execution statistic is the number of events
+shared by the pair (or all events of a single selection), and is absent
+on the old path. This is a CPU optimization of the existing approximation,
+not a new physical eviction policy or a GPU-stall predictor. Opt-in.
+
 ## Runtime policy switches
 
 Effect behavior is controlled by environment variables read at startup. The
@@ -578,6 +604,7 @@ when the variable is unset.
 | `TYPHON_INCREMENTAL_GRAPH_COMPILE` | `0` disables | enabled | Damage-only graph refresh; exact-key lookup and full lowering remain available. |
 | `TYPHON_EFFECT_GPU_COST_MODEL` | `1` | off | Requires GPU timing; observational only. |
 | `TYPHON_EFFECT_DEMAND_PLANNER` | `legacy`, `regional` | `legacy` | Unrecognized values fall back to `legacy`. `astreactl effects planner legacy\|regional` switches it at runtime. |
+| `TYPHON_EFFECT_INCREMENTAL_RESIDENCY_FORECAST` | `1` | unset | Requires P22/P28; memoized indexed allocation schedule and shared-prefix simulation with P28 fallback. |
 | `TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION` | `1` | unset | Extends P27 with a bounded metadata-only LRU churn forecast and additional non-regression guard. |
 | `TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION` | `1` | unset | Guards P26 with P25 and P24; requires no increase in conservative memory pressure proxies and a predicted benefit margin. |
 | `TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST` | `1` | unset | Requires P25; experimental complete target capture plus blur cost ranking; not qualified for promotion. |

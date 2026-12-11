@@ -763,6 +763,55 @@ of actual eviction policy; P18/P19/P20 differences, compact formats,
 partial selections and runtime chain failures are not modeled.
 Keep off by default. No release/native DRM qualification.
 
+## P29 incremental residency forecast qualification (2026-12-11)
+
+CPU microbenchmark in the existing debug binary, 1024 iterations per
+ABBA phase, comparing two independent P28 forecasts with the memoized
+P29 event schedule and shared-prefix shadow. The P22 topology is warm;
+current pool metadata is read for each pair. Means of phase means:
+
+| Synthetic windows | Common events | P28 (us) | P29 (us) | Ratio |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 10 | 57.230 | 37.475 | 1.53x |
+| 4 | 30 | 184.203 | 74.890 | 2.46x |
+| 8 | 70 | 642.121 | 154.239 | 4.16x |
+| 12 | 110 | 1359.186 | 233.297 | 5.83x |
+
+Same-binary GLES ABBA, P28 vs P29, 12 independent training frames per
+phase, 64 measured-policy frames per phase and 16 warmup excluded.
+RTX 3060 Ti / i5-10400F, 160x120 interleaved four-effect fixture, 90 kB
+pool. 304 GPU records, 96 measured frames per policy; no dropped or
+disjoint spans.
+
+| Metric | P28 | P29 |
+| --- | ---: | ---: |
+| Host p50/p95 (us) | 3104.441/3931.731 | 3025.124/4638.428 |
+| Graph GPU p50/p95 (us) | 1847.808/2403.328 | 1847.808/2624.512 |
+| Small/large group choices (frames) | 93/3 | 89/7 |
+| Exact chosen allocation count | 96/96 | 96/96 |
+| Exact chosen eviction count | 96/96 | 96/96 |
+
+The shared prefix was nine events in 91 measured frames and 30
+events in five. GPU median is unchanged and host median is 2.6%
+lower, but host p95 rose 18%. Independent adaptive histories can
+select different groups; the A/B is not a paired same-state oracle.
+The dedicated CPU equivalence test compares both implementations
+from identical pool metadata, including sparse pass IDs, reversed
+texture ordering, external busy leases, changed pool contents and
+multiple budgets. It passed. Both old P28 unit tests passed as well.
+The CPU microbenchmark proves reduced warm forecast routine cost
+in its fixture, not a release or whole-frame speedup. Heavy swap and
+concurrent compilation occurred during qualification. The shadow
+still models P28's approximate LRU policy and does not establish
+counterfactual GPU stall costs. Keep experimental/off by default.
+
+Reproduce the isolated CPU and headless tests:
+
+```bash
+cargo test --locked --bin oblivion-one egl_renderer::effects::resources::tests::benchmark_incremental_residency_forecast -- --ignored --exact --nocapture --test-threads=1
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1 TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION=0 TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION=0 TYPHON_EFFECT_INCREMENTAL_RESIDENCY_FORECAST=0 cargo test --locked --bin oblivion-one benchmark_incremental_residency_forecast_headless -- --ignored --nocapture --test-threads=1
+```
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

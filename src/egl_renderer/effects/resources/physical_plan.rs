@@ -78,6 +78,7 @@ pub(crate) struct PhysicalResourcePlan {
     release: Option<(Arc<[usize]>, Arc<[GraphTextureId]>)>,
     scalar_formats: OnceLock<FxHashSet<GraphTextureId>>,
     sharing: OnceLock<SharingTopology>,
+    churn: OnceLock<Option<admission_churn::ChurnTopology>>,
 }
 impl PhysicalResourcePlan {
     fn new(graph: &CompiledFrameGraph) -> Self {
@@ -95,6 +96,7 @@ impl PhysicalResourcePlan {
             release,
             scalar_formats: OnceLock::new(),
             sharing: OnceLock::new(),
+            churn: OnceLock::new(),
         }
     }
     fn matches(&self, g: &CompiledFrameGraph) -> bool {
@@ -148,6 +150,15 @@ impl PhysicalResourcePlan {
             self.sharing.get_or_init(|| SharingTopology::new(graph)),
             hit,
         )
+    }
+
+    pub(super) fn churn_topology(
+        &self,
+        graph: &CompiledFrameGraph,
+    ) -> Option<&admission_churn::ChurnTopology> {
+        self.churn
+            .get_or_init(|| admission_churn::ChurnTopology::new(graph))
+            .as_ref()
     }
 
     pub(crate) fn scalar_formats(
