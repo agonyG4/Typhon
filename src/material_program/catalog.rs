@@ -61,6 +61,14 @@ impl MaterialProgramCatalogSnapshot {
 }
 
 pub fn qualifies_registered_effect(effect: &RegisteredEffect) -> bool {
+    // The `system.` namespace belongs to the compositor: manifests cannot use
+    // it, and programs there other than the built-in material (such as the
+    // Launchpad blur strengths) serve their own surfaces, not the material.
+    if effect.name.starts_with("system.")
+        && effect.name != crate::effects::BUILTIN_BACKGROUND_BLUR_NAME
+    {
+        return false;
+    }
     if effect.program.program.frame_demand != EffectFrameDemand::OnDamage
         || effect.default_parameter_block().is_err()
         || effect

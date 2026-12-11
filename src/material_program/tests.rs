@@ -241,6 +241,40 @@ fn catalog_presents_builtin_first_and_qualified_local_programs_in_name_order() {
 }
 
 #[test]
+fn catalog_and_selection_leave_out_compositor_internal_programs() {
+    let mut generation = crate::effects::EffectRegistryGeneration::with_builtin_background_blur();
+    let internal: Vec<_> = generation
+        .effects
+        .keys()
+        .filter(|name| name.as_str() != crate::effects::BUILTIN_BACKGROUND_BLUR_NAME)
+        .cloned()
+        .collect();
+    assert!(
+        !internal.is_empty(),
+        "the built-in generation registers compositor-internal programs"
+    );
+    assert!(internal.iter().all(|name| name.starts_with("system.")));
+
+    let catalog = MaterialProgramCatalogSnapshot::from_registry_generation(&generation, true);
+    assert_eq!(
+        catalog
+            .programs
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        [crate::effects::BUILTIN_BACKGROUND_BLUR_NAME]
+    );
+    for name in &internal {
+        assert!(!qualifies_registered_effect(&generation.effects[name]));
+    }
+    let builtin = generation
+        .effects
+        .remove(crate::effects::BUILTIN_BACKGROUND_BLUR_NAME)
+        .unwrap();
+    assert!(qualifies_registered_effect(&builtin));
+}
+
+#[test]
 fn catalog_wire_entries_expose_only_stable_identity_and_bounded_schema_summary() {
     let generation = registry_generation(
         4,
