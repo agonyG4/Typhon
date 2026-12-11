@@ -2713,6 +2713,16 @@ fn benchmark_cost_aware_eviction_headless() {
 #[test]
 #[ignore = "manual GPU completion residency headless GPU A/B"]
 fn benchmark_gpu_residency_headless() {
+    benchmark_gpu_residency_modes(false);
+}
+
+#[test]
+#[ignore = "manual P35 opportunity-only residency A/B"]
+fn benchmark_opportunity_gpu_residency_headless() {
+    benchmark_gpu_residency_modes(true);
+}
+
+fn benchmark_gpu_residency_modes(opportunity_comparison: bool) {
     let fixture = native_three_checkpoint_fixture();
     let (graph, registry) = selective_admission_graph(fixture);
     let full = EffectRegion::from_rect(fixture.output_bounds);
@@ -2733,7 +2743,9 @@ fn benchmark_gpu_residency_headless() {
             harness.renderer.effect_runtime.selective_resource_admission = true;
             harness.renderer.effect_runtime.graph_eviction_forecast = forecast;
             harness.renderer.effect_runtime.cost_aware_eviction = true;
-            harness.renderer.effect_runtime.gpu_aware_residency = enabled;
+            harness.renderer.effect_runtime.gpu_aware_residency = enabled || opportunity_comparison;
+            harness.renderer.effect_runtime.opportunity_gpu_residency =
+                enabled && opportunity_comparison;
             let reference = read_diagnostic_pixels(&harness);
             println!("residency_bench renderer={}", unsafe {
                 harness.gl.get_parameter_string(glow::RENDERER)
@@ -2773,10 +2785,14 @@ fn benchmark_gpu_residency_headless() {
                     assert_pixel_buffers_match(&reference, &read_diagnostic_pixels(&harness));
                 }
                 if enabled && i > 16 {
-                    assert!(stats.gpu_residency.ready_reuses > 0);
+                    if opportunity_comparison {
+                        assert!(stats.gpu_residency.bypassed_reuses > 0);
+                    } else {
+                        assert!(stats.gpu_residency.ready_reuses > 0);
+                    }
                 }
                 println!(
-                    "residency_bench frame={frame} budget={budget} enabled={enabled} warmup={} host_ns={host} passes={} acquisitions={} chains={} peak_bytes={} evictions={} allocations={} reuse={} active={} formats={:?} evicted_bytes={} ready={} unobserved={} unknown={} preferred={} pending_evictions={}",
+                    "residency_bench frame={frame} budget={budget} enabled={enabled} warmup={} host_ns={host} passes={} acquisitions={} chains={} peak_bytes={} evictions={} allocations={} reuse={} active={} formats={:?} evicted_bytes={} ready={} unobserved={} unknown={} preferred={} pending_evictions={} bypassed={} opportunities={}",
                     i < 16,
                     stats.passes,
                     stats.resource_acquisitions,
@@ -2792,7 +2808,9 @@ fn benchmark_gpu_residency_headless() {
                     stats.gpu_residency.unobserved_reuses,
                     stats.gpu_residency.unknown_reuses,
                     stats.gpu_residency.preferred_reuses,
-                    stats.gpu_residency.unobserved_evictions
+                    stats.gpu_residency.unobserved_evictions,
+                    stats.gpu_residency.bypassed_reuses,
+                    stats.gpu_residency.choice_opportunities
                 );
             }
         }
@@ -2805,6 +2823,14 @@ fn benchmark_gpu_residency_headless() {
 #[test]
 #[ignore = "requires enabled GPU timestamp profiler"]
 fn gpu_residency_real_gl_prefers_completed_texture() {
+    gpu_residency_real_gl_preference(false);
+}
+#[test]
+#[ignore = "requires enabled GPU timestamp profiler"]
+fn opportunity_gpu_residency_real_gl_prefers_completed_texture() {
+    gpu_residency_real_gl_preference(true);
+}
+fn gpu_residency_real_gl_preference(opportunity_only: bool) {
     use glow::HasContext;
     let fixture = native_three_checkpoint_fixture();
     let mut harness = new_regional_replay_harness(fixture);
@@ -2827,9 +2853,11 @@ fn gpu_residency_real_gl_prefers_completed_texture() {
         .effect_gpu_profiler
         .residency_completion_history()
         .unwrap();
-    runtime
-        .effect_resources
-        .begin_gpu_residency(scope.residency_scope_id(), history);
+    runtime.effect_resources.begin_gpu_residency_with_policy(
+        scope.residency_scope_id(),
+        history,
+        opportunity_only,
+    );
     runtime.effect_resources.bind_render_target(gl, &b).unwrap();
     unsafe {
         gl.disable(glow::SCISSOR_TEST);
@@ -2856,9 +2884,11 @@ fn gpu_residency_real_gl_prefers_completed_texture() {
         .effect_gpu_profiler
         .begin_graph(gl, Some(2))
         .unwrap();
-    runtime
-        .effect_resources
-        .begin_gpu_residency(next.residency_scope_id(), history);
+    runtime.effect_resources.begin_gpu_residency_with_policy(
+        next.residency_scope_id(),
+        history,
+        opportunity_only,
+    );
     runtime.effect_resources.bind_render_target(gl, &a).unwrap();
     unsafe {
         gl.clear_color(0., 1., 0., 1.);
@@ -2878,11 +2908,15 @@ fn gpu_residency_real_gl_prefers_completed_texture() {
     assert_eq!(
         (
             stats.ready_reuses,
-            stats.unobserved_reuses,
+            stats.unobserved_reuses + stats.bypassed_reuses,
             stats.preferred_reuses
         ),
         (1, 1, 1)
     );
+    if opportunity_only {
+        assert_eq!(stats.bypassed_reuses, 1);
+        assert_eq!(stats.choice_opportunities, 1);
+    }
     assert_eq!(runtime.effect_resources.metrics().allocation_count, 2);
     assert_eq!(
         runtime.effect_resources.metrics().checked_out_texture_count,

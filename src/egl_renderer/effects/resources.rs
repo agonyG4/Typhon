@@ -801,7 +801,7 @@ impl EffectResourcePool {
             let unobserved = self
                 .gpu_residency
                 .as_ref()
-                .is_some_and(|r| r.classify(texture) == gpu_completion::Completion::Unobserved);
+                .is_some_and(|r| r.is_unobserved(texture));
             candidates.push((
                 std::cmp::Reverse(next_use),
                 tier,
@@ -1228,10 +1228,20 @@ impl EffectGlResourceCache {
 
     /// Only the first active graph owns the advisory pool scope. Nested
     /// lifecycle work may use the same pool but cannot overwrite its owner.
+    #[cfg(test)]
     pub(crate) fn begin_gpu_residency(
         &mut self,
         scope: u64,
         history: super::gpu_timing::GraphCompletionHistory,
+    ) -> bool {
+        self.begin_gpu_residency_with_policy(scope, history, false)
+    }
+
+    pub(crate) fn begin_gpu_residency_with_policy(
+        &mut self,
+        scope: u64,
+        history: super::gpu_timing::GraphCompletionHistory,
+        opportunity_only: bool,
     ) -> bool {
         if scope == 0 {
             return false;
@@ -1240,7 +1250,7 @@ impl EffectGlResourceCache {
         if residency.scope() != 0 {
             return false;
         }
-        residency.begin(scope, history);
+        residency.begin_with_policy(scope, history, opportunity_only);
         true
     }
 

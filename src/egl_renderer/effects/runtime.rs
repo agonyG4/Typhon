@@ -30,6 +30,7 @@ struct EffectStartupPolicies {
     graph_eviction_forecast: bool,
     cost_aware_eviction: bool,
     gpu_aware_residency: bool,
+    opportunity_gpu_residency: bool,
     adaptive_texture_formats: bool,
     physical_plan_memo: bool,
     incremental_sharing_plan: bool,
@@ -92,6 +93,11 @@ impl EffectStartupPolicies {
             gpu_timing,
             "GPU timing",
         );
+        let opportunity_gpu_residency = qualify(
+            "TYPHON_EFFECT_OPPORTUNITY_GPU_RESIDENCY",
+            gpu_aware_residency,
+            "GPU-aware residency",
+        );
         let adaptive_texture_formats = qualify("TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS", true, "");
         let physical_plan_memo = qualify("TYPHON_EFFECT_PHYSICAL_PLAN_MEMO", true, "");
         let incremental_sharing_plan = qualify(
@@ -152,6 +158,7 @@ impl EffectStartupPolicies {
             graph_eviction_forecast,
             cost_aware_eviction,
             gpu_aware_residency,
+            opportunity_gpu_residency,
             adaptive_texture_formats,
             physical_plan_memo,
             incremental_sharing_plan,
@@ -247,6 +254,7 @@ pub(in crate::egl_renderer) struct EffectRuntime {
     pub(in crate::egl_renderer) graph_eviction_forecast: bool,
     pub(in crate::egl_renderer) cost_aware_eviction: bool,
     pub(in crate::egl_renderer) gpu_aware_residency: bool,
+    pub(in crate::egl_renderer) opportunity_gpu_residency: bool,
     pub(in crate::egl_renderer) adaptive_texture_formats: bool,
     pub(in crate::egl_renderer) physical_plan_memo: bool,
     pub(in crate::egl_renderer) incremental_sharing_plan: bool,
@@ -391,6 +399,7 @@ impl EffectRuntime {
             graph_eviction_forecast: startup.graph_eviction_forecast,
             cost_aware_eviction: startup.cost_aware_eviction,
             gpu_aware_residency: startup.gpu_aware_residency,
+            opportunity_gpu_residency: startup.opportunity_gpu_residency,
             adaptive_texture_formats: startup.adaptive_texture_formats,
             physical_plan_memo: startup.physical_plan_memo,
             incremental_sharing_plan: startup.incremental_sharing_plan,
@@ -430,6 +439,7 @@ impl EffectRuntime {
         self.graph_eviction_forecast = startup.graph_eviction_forecast;
         self.cost_aware_eviction = startup.cost_aware_eviction;
         self.gpu_aware_residency = startup.gpu_aware_residency;
+        self.opportunity_gpu_residency = startup.opportunity_gpu_residency;
         self.adaptive_texture_formats = startup.adaptive_texture_formats;
         self.physical_plan_memo = startup.physical_plan_memo;
         self.incremental_sharing_plan = startup.incremental_sharing_plan;

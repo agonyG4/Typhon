@@ -641,6 +641,30 @@ The existing query pool and collection path remain allocated/available.
 Neither switch enables GPU timing or cost modeling by itself. No
 default rendering or instrumentation policy changes.
 
+### Opportunity-only GPU residency
+
+P35 adds `TYPHON_EFFECT_OPPORTUNITY_GPU_RESIDENCY=1`, requiring
+P20 (`TYPHON_EFFECT_GPU_AWARE_RESIDENCY=1`) and GPU timing. It skips
+completion classification when the first idle exact-key texture has
+no later idle alternative with a different graph-scope stamp. Equal
+stamps have identical completion classification, so they cannot change
+the first-idle preference. When distinct evidence exists, the
+original completed-first selection and deterministic ordering remain
+unchanged. No new waits, queries, allocations, lease rules or eviction
+priorities are introduced.
+
+The bypassed selections increment `bypassed_reuses` instead of the
+classified ready/unobserved/unknown reuse counters. `choice_opportunities`
+counts selections with distinct evidence (not necessarily changes);
+`preferred_reuses` still counts actual changes to the first-idle choice.
+Do not interpret bypassed selections as completed GPU work. Eviction
+telemetry uses an equivalent constant-time unobserved-stamp check
+rather than searching the completion history. The original P20 path
+also avoids redundant classification. GPU timing remains necessary
+when P20 is active; P35 only removes decision-irrelevant CPU work.
+The qualified profile keeps P20/P35 disabled pending release/native
+qualification.
+
 ## Runtime policy switches
 
 Startup resolves the experimental policy dependencies before execution. A
@@ -697,6 +721,7 @@ when the variable is unset.
 | `TYPHON_EFFECT_INCREMENTAL_SHARING_PLAN` | `1` | unset | Requires P22 and shared capture; memoizes static P13-P15 sharing topology, not content or admission. |
 | `TYPHON_EFFECT_PHYSICAL_PLAN_MEMO` | `0`, `1` | `1` | Experimental context-local reuse of immutable resource layout, lifetime indexes and eligible format proofs. |
 | `TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS` | `0`, `1` | `1` | Experimental proof-based scalar FP16 storage for compatible transient intermediates; requires renderable R16F and canonical semantics. |
+| `TYPHON_EFFECT_OPPORTUNITY_GPU_RESIDENCY` | `1` | unset | Requires P20; bypasses completion classification when no distinct idle alternative exists. |
 | `TYPHON_EFFECT_GPU_AWARE_RESIDENCY` | `1` | unset | Requires GPU timing; experimental exact-key checkout preference using observed graph completion and residency telemetry. |
 | `TYPHON_EFFECT_COST_AWARE_EVICTION` | `0`, `1` | `1` | Requires P18 forecast; ranks idle pressure victims by estimated recreation value per freed byte and compares sufficient single victims. |
 | `TYPHON_EFFECT_GRAPH_EVICTION_FORECAST` | `0`, `1` | `1` | Frame-local next-request ordering of idle scratch pressure victims. Independent of sharing flags. |

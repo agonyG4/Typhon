@@ -1216,6 +1216,54 @@ TYPHON_EFFECT_PROFILE=off TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODE
 # Repeat with interval 1; continuous observation is the reference.
 ```
 
+## P35 opportunity-only GPU residency qualification (2026-12-11)
+
+P35 retains P20's exact-key first-idle/observed-completed preference,
+but skips completion classification when no later idle texture has a
+different graph-scope stamp. The unchanged reference path also avoids
+classifying the chosen texture twice; both paths use an equivalent
+constant-time unobserved check for eviction telemetry. The opt-in policy
+never changes eviction priority, synchronization, allocation or leases.
+Bypassed reuses are reported separately from classified reuses.
+
+Differential test: 8^3 scope-stamp combinations times 8 busy masks,
+4096 total, including invalid, unknown, observed and recent pending
+stamps. Original and opportunity-only selectors return identical
+indices and preferred-reuse counts; classified plus bypassed reuse
+counts agree for identical input. The unobserved shortcut matches
+the reference classifier. Both real GLES preference tests pass with
+two same-key allocations, one completed and one unobserved, including
+one actual preferred selection and no additional allocation.
+
+Debug same-binary ABBA, P20 vs P35 (both GPU timing enabled, both use
+P18/P19), 64 frames per phase with first 16 excluded, 90 kB and 128 MiB
+budgets, RTX 3060 Ti/i5-10400F. 512 matched GPU records, zero dropped or
+disjoint spans; pixels, budget and scope/lease invariants passed.
+
+| Budget | Policy | Host p50/p95 (us) | GPU p50/p95 (us) | Classified | Bypassed | Preferred |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| 90 kB | P20 | 5335.565/41906.395 | 3614.720/14639.104 | 1050 | 0 | 0 |
+| 90 kB | P35 | 4567.671/132311.611 | 3244.032/125430.784 | 0 | 1051 | 0 |
+| 128 MiB | P20 | 2259.008/4083.732 | 241.664/279.552 | 960 | 0 | 0 |
+| 128 MiB | P35 | 2477.750/3903.285 | 249.856/279.552 | 0 | 960 | 0 |
+
+96 measured frames per budget/policy. Zero distinct-stamp opportunities
+in the measured P35 frames. Passes/acquisitions remain 19/15 and 14/10,
+pool peaks 89536 and 109504 bytes. Independently evolving eviction-cost
+history may yield different allocation/reuse counts at 90 kB (last
+phase evictions 276 vs 271), not evidence of changed selector semantics.
+No causal latency gain is established: extreme tails and concurrent
+compilation/swap pressure invalidate performance attribution. P35
+demonstrates removal of redundant classification, not elimination of
+P20's continuous GPU timestamp cost. Leave both P20 and P35 off in the
+qualified startup profile. No installation or live compositor changes.
+
+Reproduce:
+```bash
+TYPHON_EFFECT_PROFILE=off TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=0 cargo test --locked --bin oblivion-one benchmark_opportunity_gpu_residency_headless -- --ignored --nocapture --test-threads=1
+TYPHON_EFFECT_PROFILE=off TYPHON_EFFECT_GPU_TIMING=1 cargo test --locked --bin oblivion-one gpu_residency_real_gl_prefers_completed_texture -- --ignored --nocapture --test-threads=1
+```
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

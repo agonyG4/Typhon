@@ -658,7 +658,11 @@ fn execute_prepared_effect_graph_core_impl(
         && context
             .runtime
             .effect_resources
-            .begin_gpu_residency(scope.residency_scope_id(), history)
+            .begin_gpu_residency_with_policy(
+                scope.residency_scope_id(),
+                history,
+                context.runtime.opportunity_gpu_residency,
+            )
     {
         prepared.residency_scope = Some(scope.residency_scope_id());
     }
@@ -782,12 +786,14 @@ pub(crate) fn finish_prepared_effect_graph_execution(
         }
         if context.runtime.effect_trace.enabled() {
             eprintln!(
-                "typhon effect: event=gpu_aware_residency ready_reuses={} unobserved_reuses={} unknown_reuses={} preferred_reuses={} unobserved_evictions={}",
+                "typhon effect: event=gpu_aware_residency ready_reuses={} unobserved_reuses={} unknown_reuses={} preferred_reuses={} unobserved_evictions={} bypassed_reuses={} choice_opportunities={}",
                 residency.ready_reuses,
                 residency.unobserved_reuses,
                 residency.unknown_reuses,
                 residency.preferred_reuses,
-                residency.unobserved_evictions
+                residency.unobserved_evictions,
+                residency.bypassed_reuses,
+                residency.choice_opportunities
             );
         }
     }

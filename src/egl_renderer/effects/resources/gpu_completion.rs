@@ -9,6 +9,8 @@ pub(crate) struct GpuResidencyStats {
     pub(crate) unknown_reuses: u64,
     pub(crate) preferred_reuses: u64,
     pub(crate) unobserved_evictions: u64,
+    pub(crate) bypassed_reuses: u64,
+    pub(crate) choice_opportunities: u64,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Completion {
@@ -21,9 +23,20 @@ pub(super) struct GpuResidency {
     scope: u64,
     completed: GraphCompletionHistory,
     stats: GpuResidencyStats,
+    opportunity_only: bool,
 }
 impl GpuResidency {
+    #[cfg(test)]
     pub(super) fn begin(&mut self, scope: u64, completed: GraphCompletionHistory) {
+        self.begin_with_policy(scope, completed, false);
+    }
+    pub(super) fn begin_with_policy(
+        &mut self,
+        scope: u64,
+        completed: GraphCompletionHistory,
+        opportunity_only: bool,
+    ) {
+        self.opportunity_only = opportunity_only;
         self.scope = scope;
         self.completed = completed;
         self.stats = GpuResidencyStats::default();
@@ -54,20 +67,47 @@ impl GpuResidency {
         if self.scope == 0 {
             return Some(first);
         }
-        let preferred = if self.classify(&textures[first]) == Completion::Ready {
+        let tail = &textures[first + 1..];
+        let stamp = textures[first].last_graph_scope;
+        // Equal stamps have identical completion classifications. No
+        // candidate with distinct evidence means the original first idle
+        // choice is already optimal under this policy.
+        let start = if self.opportunity_only {
+            let Some(offset) = tail
+                .iter()
+                .position(|t| !t.checked_out && t.last_graph_scope != stamp)
+            else {
+                self.stats.bypassed_reuses = self.stats.bypassed_reuses.saturating_add(1);
+                return Some(first);
+            };
+            self.stats.choice_opportunities = self.stats.choice_opportunities.saturating_add(1);
+            first + 1 + offset
+        } else {
+            first + 1
+        };
+        let first_completion = self.classify(&textures[first]);
+        let preferred = if first_completion == Completion::Ready {
             first
         } else {
             textures
                 .iter()
                 .enumerate()
-                .skip(first + 1)
-                .find(|(_, t)| !t.checked_out && self.classify(t) == Completion::Ready)
+                .skip(start)
+                .find(|(_, t)| {
+                    !t.checked_out
+                        && (!self.opportunity_only || t.last_graph_scope != stamp)
+                        && self.classify(t) == Completion::Ready
+                })
                 .map_or(first, |(i, _)| i)
         };
         if preferred != first {
             self.stats.preferred_reuses = self.stats.preferred_reuses.saturating_add(1);
         }
-        match self.classify(&textures[preferred]) {
+        match if preferred == first {
+            first_completion
+        } else {
+            Completion::Ready
+        } {
             Completion::Ready => {
                 self.stats.ready_reuses = self.stats.ready_reuses.saturating_add(1)
             }
@@ -79,6 +119,15 @@ impl GpuResidency {
             }
         }
         Some(preferred)
+    }
+    // Equivalent to the Unobserved branch of classify, without searching
+    // the completion ring for older stamps. Eviction uses this for telemetry.
+    pub(super) fn is_unobserved(&self, t: &PooledEffectTexture) -> bool {
+        let stamp = t.last_graph_scope;
+        self.scope != 0
+            && stamp > self.completed.latest()
+            && stamp <= self.scope
+            && self.scope - stamp <= 32
     }
     pub(super) fn record_eviction(&mut self, unobserved: bool) {
         if self.scope != 0 && unobserved {
@@ -134,6 +183,55 @@ mod tests {
         let _ = pool.checkout(key()).unwrap();
         assert_eq!(pool.gpu_residency.as_mut().unwrap().end().unknown_reuses, 1);
     }
+    #[test]
+    fn opportunity_residency_matches_reference_for_busy_slots_and_all_stamp_classes() {
+        let mut pool = EffectResourcePool::with_budget(512).unwrap();
+        let template = pool.checkout(key()).unwrap();
+        let mut completed = GraphCompletionHistory::default();
+        completed.observe(3);
+        completed.observe(8);
+        let stamps = [0, 2, 3, 8, 9, 10, 11, 50];
+        for a in stamps {
+            for b in stamps {
+                for c in stamps {
+                    for busy in 0..8 {
+                        let textures = [a, b, c]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, stamp)| {
+                                let mut t = template.clone();
+                                t.last_graph_scope = stamp;
+                                t.checked_out = busy & (1 << i) != 0;
+                                t
+                            })
+                            .collect::<Vec<_>>();
+                        let mut reference = GpuResidency::default();
+                        let mut optimized = GpuResidency::default();
+                        reference.begin(10, completed);
+                        optimized.begin_with_policy(10, completed, true);
+                        assert_eq!(reference.choose(&textures), optimized.choose(&textures));
+                        for t in &textures {
+                            assert_eq!(
+                                optimized.is_unobserved(t),
+                                optimized.classify(t) == Completion::Unobserved
+                            );
+                        }
+                        let a = reference.end();
+                        let b = optimized.end();
+                        assert_eq!(a.preferred_reuses, b.preferred_reuses);
+                        assert_eq!(
+                            a.ready_reuses + a.unobserved_reuses + a.unknown_reuses,
+                            b.ready_reuses
+                                + b.unobserved_reuses
+                                + b.unknown_reuses
+                                + b.bypassed_reuses
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn render_graph_audit_residency_end_does_not_repeat_previous_scope() {
         let mut pool = EffectResourcePool::with_budget(128).unwrap();
