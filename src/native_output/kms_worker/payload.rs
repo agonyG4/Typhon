@@ -1391,6 +1391,74 @@ mod overlay_update_tests {
         assert_eq!(allocations, 0);
     }
 
+    /// Compare the exact old two-vector validation/left append strategy
+    /// with the current implementation. Inputs are identical and prepared
+    /// outside timing and allocation tracking. Timing is diagnostic only.
+    #[test]
+    fn overlay_fusion_microbenchmark_against_previous_strategy() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        const TRIALS: usize = 7;
+        const PAIRS: usize = 512;
+        fn baseline(left: KmsOverlayUpdate, right: KmsOverlayUpdate) -> KmsOverlayUpdate {
+            let a = left.kms_updates().unwrap();
+            let b = right.kms_updates().unwrap();
+            assert!(!a.iter().any(|a| b.iter().any(|b| a.plane_id() == b.plane_id())));
+            let (KmsOverlayUpdate::Batch(mut left), KmsOverlayUpdate::Batch(mut right)) = (left, right)
+                else { unreachable!() };
+            left.append(&mut right);
+            recycle_overlay_batch(right);
+            KmsOverlayUpdate::Batch(left)
+        }
+        fn trial(old: bool) -> (u128, usize) {
+            OVERLAY_BATCH_POOL.with(|pool| pool.borrow_mut().clear());
+            let inputs: Vec<_> = (0..PAIRS).map(|_| {
+                let mut left = Vec::with_capacity(4);
+                left.extend([8, 9].map(|plane_id| KmsOverlayUpdate::Detach { plane_id }));
+                let mut right = Vec::with_capacity(8);
+                right.extend([10, 11, 12, 13, 14, 15].map(|plane_id| KmsOverlayUpdate::Detach { plane_id }));
+                (KmsOverlayUpdate::Batch(left), KmsOverlayUpdate::Batch(right))
+            }).collect();
+            let mut outputs = Vec::with_capacity(PAIRS);
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) { ALLOCATION_COUNT.set(None); }
+            }
+            ALLOCATION_COUNT.set(Some(0));
+            let _reset = Reset;
+            let start = Instant::now();
+            for (left, right) in inputs {
+                let output = if old { baseline(black_box(left), black_box(right)) }
+                    else { black_box(left).try_fuse_disjoint(black_box(right)).unwrap() };
+                outputs.push(black_box(output));
+            }
+            let elapsed = start.elapsed().as_nanos();
+            let allocations = ALLOCATION_COUNT.replace(None).unwrap();
+            for output in outputs {
+                assert!(output.kms_updates().unwrap().iter().map(|u| u.plane_id().get()).eq(8..16));
+                drop(output.complete(|_, _| std::iter::empty::<OverlayPlaneLease>()));
+            }
+            (elapsed / PAIRS as u128, allocations)
+        }
+        // Warm both paths, alternate order to reduce systematic timing bias.
+        let _ = trial(true);
+        let _ = trial(false);
+        let mut old = [0u128; TRIALS];
+        let mut new = [0u128; TRIALS];
+        let (mut old_alloc, mut new_alloc) = (0, 0);
+        for index in 0..TRIALS {
+            let ((a, ac), (b, bc)) = if index % 2 == 0 { (trial(true), trial(false)) }
+                else { let new = trial(false); (trial(true), new) };
+            old[index] = a; new[index] = b;
+            old_alloc += ac; new_alloc += bc;
+        }
+        old.sort_unstable(); new.sort_unstable();
+        println!("render_queue_bench workload=overlay_fusion pairs_per_trial={PAIRS} trials={TRIALS} baseline_allocations={old_alloc} current_allocations={new_alloc} baseline_median_ns_per_pair={} current_median_ns_per_pair={} baseline_min_ns={} baseline_max_ns={} current_min_ns={} current_max_ns={}",
+            old[TRIALS/2], new[TRIALS/2], old[0], old[TRIALS-1], new[0], new[TRIALS-1]);
+        assert!(old_alloc >= TRIALS * PAIRS);
+        assert_eq!(new_alloc, 0);
+    }
+
     #[test]
     fn fusion_rejects_malformed_batches_without_losing_inputs() {
         let bad = KmsOverlayUpdate::Batch(vec![KmsOverlayUpdate::Detach { plane_id: 8 }]);
