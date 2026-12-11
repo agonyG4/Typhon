@@ -1106,6 +1106,70 @@ with the dedicated `render_graph_audit_qualified_profile` ignored test.
 Native DRM, release pacing and visual lifecycle qualification remain
 outstanding. No running compositor is restarted by this change.
 
+## P33 qualified default promotion and regression review (2026-12-11)
+
+The user requested enabling the measured beneficial policies by default
+and reviewing the unfavorable ones. Extend the qualified defaults from
+0012cd31 with P4 Regional demand and P18/P19 graph-aware pressure eviction.
+P3 remains enabled independently. P11-P17, P21, P22, P24 remain enabled.
+GPU timing, P7, P20, P23 and P25-P30 remain off unless explicitly requested.
+The off profile restores the former demand and runtime policy defaults
+unless an explicit planner/feature override is present; P3 retains its
+independent switch. P18/P19 qualify because both P7-off release matrices
+reduced 90 kB allocation counts 1536 -> 384 and pressure-path GPU
+median ~60-64% compared with baseline, with a consistent improvement
+over Core. P19 alone has variable marginal latency; explicit opt-out
+remains available and native DRM validation is still required.
+
+Regression review:
+* P4 local one-window microbench was slower, but the grouped Regional
+  profile and multi-window work improved. Keep Legacy override and the
+  existing correctness fallback; no universal CPU claim.
+* P12 sparse p95 varied considerably, while dense median and p95 improved.
+  Keep geometric policy and optional history; no unconditional full replay.
+* P20's ample-budget host overhead and lack of robust net improvement
+  do not justify continuous timing instrumentation. Leave off.
+* P23 repeats frame-local provenance checks even with cached indexes.
+  Its isolated release benefit is marginal; leave off rather than
+  expanding the cache's authority.
+* P24 had a 0.22 us construction penalty on the smallest isolated
+  two-trial fixture. Use the existing exact prepared sweep for <=128
+  pass/texture/input items and <=2 effective trials; retain the tree for
+  larger searches or when P27 requires byte-pass exposure. Both paths
+  preserve the same candidate order, budget and fallback semantics.
+* P25 showed no material isolated net gain and depends on timing.
+* P26's measured capture spans can include allocation/eviction stalls.
+  Exclude transient target cost samples for graph scopes where pool
+  allocation or eviction counts change between core start and finish.
+  Use O(1) snapshots and scope-specific exclusion before query completion.
+  Persistent P12 scene-repair samples and all timing reports remain
+  intact. This avoids a source of feedback contamination but cannot
+  isolate prior-frame, external-driver or pre-core stalls. The updated
+  debug ABBA produced 2505.216 -> 2093.056 us GPU median and
+  4609.024 -> 4374.528 us p95, with 90/6 -> 95/1 small/large
+  owner choices, 96 calibrated frames, 304 complete GPU records,
+  zero dropped/disjoint. This is a single uncontrolled debug run,
+  not a release requalification or proof of a causal gain. Keep off.
+* P27 is still required for opt-in P26, not itself a proven speedup.
+  P28 simulates approximate LRU and adds CPU cost. P29 accelerates large
+  synthetic forecasts but can lose in small scenes. P30 removes work
+  only when that experimental family is enabled. Leave all off.
+
+The qualified-profile correctness test (with actual resolved policy
+defaults and Regional demand) passed twice, P7 off/on, 192 frames.
+Four workloads, byte-equivalent output, bounded pool, no outstanding
+leases or active eviction/residency scope. Passes 24 -> 19 at 90 kB,
+24 -> 14 at 128 MiB; scalar peak 64960 -> 29680 with P7 off.
+Startup dependency and rollback tests, small admission equivalence,
+and scope-specific capture training exclusion passed. Earlier broad
+suites for this revision: EGL 1089 passed/39 ignored, effects library
+275 passed/4 ignored, zero failures. Native release check is separate
+from actual DRM presentation testing. The experimental residency
+benchmark must not require stochastic guard rejections when both
+rankings agree; deterministic guard and forecast-equivalence tests
+remain authoritative. No running compositor, installed binary or
+unrelated launcher/worktree changes are modified by this commit.
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

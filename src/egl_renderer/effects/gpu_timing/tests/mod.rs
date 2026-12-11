@@ -399,3 +399,25 @@ mod checkpoint_commands;
 mod format_and_queries;
 mod graph_gap_and_pool;
 mod scene_replay;
+
+#[test]
+fn capture_admission_churn_exclusion_is_scoped_and_does_not_disable_persistent_samples() {
+    let mut state = TimingState::active_for_test(8).with_capture_cost_model(true);
+    let first = state.begin_scope(Some(1)).unwrap();
+    let second = state.begin_scope(Some(2)).unwrap();
+    state.exclude_target_capture_training(first.scope_id);
+    let a = state
+        .aggregates
+        .iter()
+        .find(|a| a.scope_id == first.scope_id)
+        .unwrap();
+    let b = state
+        .aggregates
+        .iter()
+        .find(|a| a.scope_id == second.scope_id)
+        .unwrap();
+    assert!(!a.target_capture_training_allowed);
+    assert!(b.target_capture_training_allowed);
+    assert!(a.capture_cost_samples.is_some());
+    assert!(b.capture_cost_samples.is_some());
+}

@@ -9,6 +9,11 @@ impl super::EffectGlResourceCache {
         self.pool.begin_scratch_activity_frame();
     }
 
+    /// O(1) snapshot, without publishing or traversing resident textures.
+    pub(crate) fn allocation_churn_counts(&self) -> (usize, usize) {
+        (self.pool.allocation_count, self.pool.eviction_count)
+    }
+
     pub(crate) fn metrics(&self) -> EffectResourceMetrics {
         let metrics = self.pool.metrics();
         if let Some(publisher) = &self.scratch_residency_publisher {

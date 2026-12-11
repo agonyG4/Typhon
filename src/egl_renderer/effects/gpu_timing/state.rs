@@ -125,6 +125,14 @@ impl TimingState {
         }
     }
 
+    /// Mark this graph's target capture durations as contaminated by pool
+    /// churn. Keep P12 persistent scene repair evidence and timing reports.
+    pub(super) fn exclude_target_capture_training(&mut self, scope_id: u64) {
+        if let Some(aggregate) = self.aggregates.iter_mut().find(|a| a.scope_id == scope_id) {
+            aggregate.target_capture_training_allowed = false;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn begin_scope(&mut self, frame_id: Option<u64>) -> Option<GraphTimingScope> {
         self.begin_scope_with_role(frame_id, TimingScopeRole::EffectGraph)
@@ -157,6 +165,7 @@ impl TimingState {
         });
         let token = token?;
         self.aggregates.push(GraphAggregate {
+            target_capture_training_allowed: true,
             capture_cost_samples: (self.capture_cost_model.is_some()
                 && scope_role == TimingScopeRole::EffectGraph)
                 .then(Vec::new),
@@ -1342,6 +1351,9 @@ impl TimingState {
             )
         {
             for &sample in samples {
+                if sample.key.transient_target && !aggregate.target_capture_training_allowed {
+                    continue;
+                }
                 model.observe(aggregate.scope_id, sample);
             }
         }

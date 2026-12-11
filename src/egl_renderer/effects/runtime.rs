@@ -177,6 +177,8 @@ impl EffectStartupPolicies {
                 | "TYPHON_EFFECT_WHOLE_CHAIN_DEDUP"
                 | "TYPHON_EFFECT_ADAPTIVE_GRAPH_RESOURCES"
                 | "TYPHON_EFFECT_SELECTIVE_RESOURCE_ADMISSION"
+                | "TYPHON_EFFECT_GRAPH_EVICTION_FORECAST"
+                | "TYPHON_EFFECT_COST_AWARE_EVICTION"
                 | "TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS"
                 | "TYPHON_EFFECT_PHYSICAL_PLAN_MEMO"
                 | "TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION"
@@ -197,7 +199,9 @@ impl EffectStartupPolicies {
             Some(v) if v == "qualified" => true,
             Some(v) if v == "off" => false,
             Some(_) => {
-                eprintln!("typhon effect: event=effect_policy_disabled flag=TYPHON_EFFECT_PROFILE missing=valid-profile");
+                eprintln!(
+                    "typhon effect: event=effect_policy_disabled flag=TYPHON_EFFECT_PROFILE missing=valid-profile"
+                );
                 false
             }
         };
@@ -666,34 +670,79 @@ mod startup_policy_tests {
     #[test]
     fn effect_startup_qualified_profile_is_closed_and_respects_explicit_opt_out() {
         use std::ffi::OsStr;
-        let policy = EffectStartupPolicies::resolve(
-            EffectStartupPolicies::qualified_default, |_, _| panic!("missing qualified dependency"),
+        let policy =
+            EffectStartupPolicies::resolve(EffectStartupPolicies::qualified_default, |_, _| {
+                panic!("missing qualified dependency")
+            });
+        assert_eq!(
+            policy.regional_retained_damage, false,
+            "regional_retained_damage"
         );
-        assert_eq!(policy.regional_retained_damage, false, "regional_retained_damage");
-        assert_eq!(policy.regional_replay_capture, true, "regional_replay_capture");
+        assert_eq!(
+            policy.regional_replay_capture, true,
+            "regional_replay_capture"
+        );
         assert_eq!(policy.adaptive_capture_cost, true, "adaptive_capture_cost");
         assert_eq!(policy.shared_capture_dedup, true, "shared_capture_dedup");
         assert_eq!(policy.shared_blur_dedup, true, "shared_blur_dedup");
         assert_eq!(policy.whole_chain_dedup, true, "whole_chain_dedup");
-        assert_eq!(policy.adaptive_graph_resources, true, "adaptive_graph_resources");
-        assert_eq!(policy.selective_resource_admission, true, "selective_resource_admission");
-        assert_eq!(policy.graph_eviction_forecast, false, "graph_eviction_forecast");
-        assert_eq!(policy.cost_aware_eviction, false, "cost_aware_eviction");
+        assert_eq!(
+            policy.adaptive_graph_resources, true,
+            "adaptive_graph_resources"
+        );
+        assert_eq!(
+            policy.selective_resource_admission, true,
+            "selective_resource_admission"
+        );
+        assert!(policy.graph_eviction_forecast);
+        assert!(policy.cost_aware_eviction);
         assert_eq!(policy.gpu_aware_residency, false, "gpu_aware_residency");
-        assert_eq!(policy.adaptive_texture_formats, true, "adaptive_texture_formats");
+        assert_eq!(
+            policy.adaptive_texture_formats, true,
+            "adaptive_texture_formats"
+        );
         assert_eq!(policy.physical_plan_memo, true, "physical_plan_memo");
-        assert_eq!(policy.incremental_sharing_plan, false, "incremental_sharing_plan");
-        assert_eq!(policy.incremental_resource_admission, true, "incremental_resource_admission");
-        assert_eq!(policy.adaptive_admission_cost, false, "adaptive_admission_cost");
-        assert_eq!(policy.capture_aware_admission_cost, false, "capture_aware_admission_cost");
-        assert_eq!(policy.pressure_aware_admission, false, "pressure_aware_admission");
-        assert_eq!(policy.residency_aware_admission, false, "residency_aware_admission");
-        assert_eq!(policy.incremental_residency_forecast, false, "incremental_residency_forecast");
-        assert_eq!(policy.lazy_residency_forecast, false, "lazy_residency_forecast");
+        assert_eq!(
+            policy.incremental_sharing_plan, false,
+            "incremental_sharing_plan"
+        );
+        assert_eq!(
+            policy.incremental_resource_admission, true,
+            "incremental_resource_admission"
+        );
+        assert_eq!(
+            policy.adaptive_admission_cost, false,
+            "adaptive_admission_cost"
+        );
+        assert_eq!(
+            policy.capture_aware_admission_cost, false,
+            "capture_aware_admission_cost"
+        );
+        assert_eq!(
+            policy.pressure_aware_admission, false,
+            "pressure_aware_admission"
+        );
+        assert_eq!(
+            policy.residency_aware_admission, false,
+            "residency_aware_admission"
+        );
+        assert_eq!(
+            policy.incremental_residency_forecast, false,
+            "incremental_residency_forecast"
+        );
+        assert_eq!(
+            policy.lazy_residency_forecast, false,
+            "lazy_residency_forecast"
+        );
 
         let disabled = EffectStartupPolicies::resolve(
-            |name| EffectStartupPolicies::profile_requested(true, name,
-                (name == "TYPHON_EFFECT_SHARED_CAPTURE_DEDUP").then_some(OsStr::new("0"))),
+            |name| {
+                EffectStartupPolicies::profile_requested(
+                    true,
+                    name,
+                    (name == "TYPHON_EFFECT_SHARED_CAPTURE_DEDUP").then_some(OsStr::new("0")),
+                )
+            },
             |_, _| {},
         );
         assert!(!disabled.shared_capture_dedup);
@@ -704,8 +753,30 @@ mod startup_policy_tests {
         assert!(!disabled.incremental_resource_admission);
         assert!(disabled.physical_plan_memo);
         assert!(disabled.adaptive_texture_formats);
-        assert!(!EffectStartupPolicies::profile_requested(false, "TYPHON_EFFECT_PHYSICAL_PLAN_MEMO", None));
-        assert!(EffectStartupPolicies::profile_requested(false, "TYPHON_EFFECT_PHYSICAL_PLAN_MEMO", Some(OsStr::new("1"))));
+        let no_forecast = EffectStartupPolicies::resolve(
+            |name| {
+                EffectStartupPolicies::profile_requested(
+                    true,
+                    name,
+                    (name == "TYPHON_EFFECT_GRAPH_EVICTION_FORECAST").then_some(OsStr::new("0")),
+                )
+            },
+            |_, _| {},
+        );
+        assert!(!no_forecast.graph_eviction_forecast);
+        assert!(!no_forecast.cost_aware_eviction);
+        assert!(no_forecast.physical_plan_memo);
+
+        assert!(!EffectStartupPolicies::profile_requested(
+            false,
+            "TYPHON_EFFECT_PHYSICAL_PLAN_MEMO",
+            None
+        ));
+        assert!(EffectStartupPolicies::profile_requested(
+            false,
+            "TYPHON_EFFECT_PHYSICAL_PLAN_MEMO",
+            Some(OsStr::new("1"))
+        ));
     }
 
     #[test]

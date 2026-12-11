@@ -175,6 +175,13 @@ fn pressure_safe_choice(base: AdmissionPressure, alternative: AdmissionPressure)
 }
 
 // A forecast cannot change an identical decision or rescue a P27 rejection.
+// Release measurements: for two trials in a small graph the prepared
+// linear sweep is cheaper than constructing the tree. Pressure comparison
+// still requires exact incremental exposure even for small graphs.
+fn incremental_envelope_worthwhile(scan_items: usize, trials: usize, guarded: bool) -> bool {
+    guarded || scan_items > 128 || trials > 2
+}
+
 fn residency_forecast_needed(lazy: bool, identical: bool, pressure_approved: bool) -> bool {
     !lazy || (!identical && pressure_approved)
 }
@@ -1164,8 +1171,14 @@ impl SharedCapturePlan {
                 .saturating_add(graph.textures.len())
                 .saturating_add(graph.passes.iter().map(|p| p.inputs.len()).sum::<usize>());
             let trial_limit = (MAX_ADMISSION_SCAN_ITEMS / scan_items.max(1)).max(1);
+            let use_tree = self.incremental_budget
+                && incremental_envelope_worthwhile(
+                    scan_items,
+                    count.min(trial_limit).min(MAX_ADMISSION_TRIALS),
+                    self.pressure_guard && capture_predictor.is_some(),
+                );
             let make_envelope = || {
-                physical.filter(|_| self.incremental_budget).and_then(|p| {
+                physical.filter(|_| use_tree).and_then(|p| {
                     p.incremental_admission(
                         graph,
                         |texture, last| release_at(texture, last, false),
@@ -1560,6 +1573,14 @@ mod admission_tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn incremental_admission_small_graph_uses_sweep_unless_guard_requires_tree() {
+        assert!(!incremental_envelope_worthwhile(128, 2, false));
+        assert!(incremental_envelope_worthwhile(129, 2, false));
+        assert!(incremental_envelope_worthwhile(128, 3, false));
+        assert!(incremental_envelope_worthwhile(64, 2, true));
+    }
+
     #[test]
     fn lazy_residency_forecast_only_runs_for_decision_relevant_alternatives() {
         for identical in [false, true] {

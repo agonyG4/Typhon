@@ -20,6 +20,7 @@ pub(in crate::egl_renderer) struct PreparedEffectGraphExecution<'a> {
     shared_captures: super::shared_capture::SharedCapturePlan,
     graph_scope: Option<super::super::gpu_timing::GraphTimingScope>,
     residency_scope: Option<u64>,
+    capture_training_churn_before: Option<(usize, usize)>,
     promote_checkpoint_cache: bool,
     lifecycle_trace_summary: Option<FrameTraceSummary>,
     overlay_rects: Vec<OutputRect>,
@@ -522,6 +523,7 @@ pub(crate) fn prepare_effect_graph_execution_with_external_bindings<'a>(
         shared_captures,
         graph_scope: None,
         residency_scope: None,
+        capture_training_churn_before: None,
         promote_checkpoint_cache: true,
         lifecycle_trace_summary: None,
         overlay_rects: Vec::new(),
@@ -573,6 +575,7 @@ pub(crate) fn prepare_lifecycle_effect_graph_execution<'a>(
         shared_captures: Default::default(),
         graph_scope: None,
         residency_scope: None,
+        capture_training_churn_before: None,
         promote_checkpoint_cache: false,
         lifecycle_trace_summary: Some(trace_summary),
         overlay_rects: Vec::new(),
@@ -654,6 +657,17 @@ fn execute_prepared_effect_graph_core_impl(
         prepared.residency_scope = Some(scope.residency_scope_id());
     }
     prepared.graph_scope = graph_scope;
+    if graph_scope.is_some()
+        && context.runtime.capture_aware_admission_cost
+        && context
+            .runtime
+            .effect_gpu_profiler
+            .capture_cost_history_enabled()
+    {
+        prepared.capture_training_churn_before =
+            Some(context.runtime.effect_resources.allocation_churn_counts());
+    }
+
     let mut result = execute_graph_passes_inner(
         context,
         prepared.graph,
@@ -691,6 +705,15 @@ pub(crate) fn finish_prepared_effect_graph_execution(
             .runtime
             .effect_gpu_profiler
             .invalidate_cost_scope(prepared.graph_scope);
+    }
+    if prepared
+        .capture_training_churn_before
+        .is_some_and(|before| before != context.runtime.effect_resources.allocation_churn_counts())
+    {
+        context
+            .runtime
+            .effect_gpu_profiler
+            .exclude_target_capture_training(prepared.graph_scope);
     }
     let graph_timing_finished = context
         .runtime

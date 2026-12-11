@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct GraphAggregate {
     pub(super) cost_samples: Option<Vec<CostSample>>,
     pub(super) capture_cost_samples: Option<Vec<CaptureCostSample>>,
+    pub(super) target_capture_training_allowed: bool,
     pub(super) scope_id: u64,
     pub(super) frame_id: Option<u64>,
     pub(super) scope_role: TimingScopeRole,

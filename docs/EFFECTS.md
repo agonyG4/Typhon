@@ -280,9 +280,12 @@ aliases/fused passes can make an anticipated request unnecessary, same-pass
 requests are approximated, and multiplicity of identical idle allocations
 and future frames are not predicted. There are no new GPU waits or queries.
 
-This policy can reduce allocation churn but is not qualified for default use:
-the P18 small headless fixture improved CPU time and allocation counts while
-showing increased measured capture/GPU scope time under tight pressure.
+P18 and P19 are enabled by the qualified startup profile after repeated
+release headless measurements reduced allocation churn and pressure-path
+latency. The earlier unfavorable isolated timing is retained in the
+qualification record. P19's marginal timing remains variable, and native
+DRM qualification is outstanding. The ample-budget bypass remains active;
+set either flag to 0 to isolate or roll back the eviction policy.
 
 ### Cost-aware graph eviction
 
@@ -624,15 +627,21 @@ than silently dropping the stricter residency guard. The old unguarded
 ranking remains available only inside controlled internal test fixtures.
 Runtime capability, per-graph proof and complete cost-evidence checks still
 apply; a valid startup configuration does not certify GPU performance.
-Native startup now defaults to the qualified profile: P11–P17, P21,
-P22 and P24. Set `TYPHON_EFFECT_PROFILE=off` for a rollback to the
+Native startup now defaults to the qualified profile: Regional demand
+(P4), P11–P19, P21, P22 and P24. P3 remains independently enabled. Set `TYPHON_EFFECT_PROFILE=off` for a rollback to the
 previous experimental defaults, or set an individual flag to `0`.
 Explicit individual overrides always win, subject to dependency and
 runtime proof gates. Existing test fixtures default to the reference
 profile and the qualified-profile fixture exercises the actual resolver.
-This promotion is based on headless debug GLES A/B and isolated CPU
-measurements, not native DRM release qualification. GPU timing/cost
-model, regional demand, P18–P20, P23 and P25–P30 remain opt-in.
+This promotion combines repeated release headless GLES A/B and isolated
+CPU measurements with the P33 correctness gate, not native DRM
+qualification. GPU timing/cost model, P20, P23 and P25–P30 remain
+opt-in. P24 uses the prepared sweep for at most two trials and at most
+128 graph/reference items unless the P27 comparison needs the tree.
+P26 target capture training excludes scopes with pool allocations or
+evictions during graph execution; existing P12 scene-repair training and
+diagnostic timings are unaffected. This exclusion does not establish
+intrinsic GPU cost or a production benefit for P26.
 
 
 Effect behavior is controlled by environment variables read at startup. The
@@ -647,7 +656,7 @@ when the variable is unset.
 | `TYPHON_EFFECT_CHECKPOINT_DEPENDENCY_PRUNING` | `on`, `off` | `off` | Newer path, off by default. Unrecognized values fall back to `off`. |
 | `TYPHON_INCREMENTAL_GRAPH_COMPILE` | `0` disables | enabled | Damage-only graph refresh; exact-key lookup and full lowering remain available. |
 | `TYPHON_EFFECT_GPU_COST_MODEL` | `1` | off | Requires GPU timing; observational only. |
-| `TYPHON_EFFECT_DEMAND_PLANNER` | `legacy`, `regional` | `legacy` | Unrecognized values fall back to `legacy`. `astreactl effects planner legacy\|regional` switches it at runtime. |
+| `TYPHON_EFFECT_DEMAND_PLANNER` | `legacy`, `regional` | `regional` (qualified profile) | Profile off defaults to legacy. Explicit choices win; unrecognized values fall back to `legacy`. `astreactl effects planner legacy\|regional` switches it at runtime. |
 | `TYPHON_EFFECT_LAZY_RESIDENCY_FORECAST` | `1` | unset | Requires P27/P28; bypasses forecasts that cannot influence the admission decision. |
 | `TYPHON_EFFECT_INCREMENTAL_RESIDENCY_FORECAST` | `1` | unset | Requires P22/P28; memoized indexed allocation schedule and shared-prefix simulation with P28 fallback. |
 | `TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION` | `1` | unset | Extends P27 with a bounded metadata-only LRU churn forecast and additional non-regression guard. |
@@ -659,8 +668,8 @@ when the variable is unset.
 | `TYPHON_EFFECT_PHYSICAL_PLAN_MEMO` | `0`, `1` | `1` | Experimental context-local reuse of immutable resource layout, lifetime indexes and eligible format proofs. |
 | `TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS` | `0`, `1` | `1` | Experimental proof-based scalar FP16 storage for compatible transient intermediates; requires renderable R16F and canonical semantics. |
 | `TYPHON_EFFECT_GPU_AWARE_RESIDENCY` | `1` | unset | Requires GPU timing; experimental exact-key checkout preference using observed graph completion and residency telemetry. |
-| `TYPHON_EFFECT_COST_AWARE_EVICTION` | `1` | unset | Requires P18 forecast; ranks idle pressure victims by estimated recreation value per freed byte and compares sufficient single victims. |
-| `TYPHON_EFFECT_GRAPH_EVICTION_FORECAST` | `1` | unset | Experimental frame-local next-request ordering of idle scratch pressure victims. Independent of sharing flags. |
+| `TYPHON_EFFECT_COST_AWARE_EVICTION` | `0`, `1` | `1` | Requires P18 forecast; ranks idle pressure victims by estimated recreation value per freed byte and compares sufficient single victims. |
+| `TYPHON_EFFECT_GRAPH_EVICTION_FORECAST` | `0`, `1` | `1` | Frame-local next-request ordering of idle scratch pressure victims. Independent of sharing flags. |
 | `TYPHON_EFFECT_SELECTIVE_RESOURCE_ADMISSION` | `0`, `1` | `1` | Requires P16 and shared capture policy; bounded component-level transient admission when the full sharing envelope does not fit. |
 | `TYPHON_EFFECT_ADAPTIVE_GRAPH_RESOURCES` | `0`, `1` | `1` | Experimental lifetime-aware admission of shared graph resources; preserves the existing hard pool budget and independent fallback. |
 | `TYPHON_EFFECT_WHOLE_CHAIN_DEDUP` | `0`, `1` | `1` | Requires P13/P14; retains only the final intermediate for eligible pairs of closed target-content blur chains. |

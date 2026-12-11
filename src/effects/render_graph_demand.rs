@@ -70,6 +70,28 @@ pub fn set_effect_demand_planner_policy(policy: EffectDemandPlannerPolicy) {
     PLANNER_OVERRIDE.store(value, Ordering::Relaxed);
 }
 
+/// Explicit planner choices retain priority. The qualified startup profile
+/// defaults to Regional; off and unknown profiles retain Legacy.
+fn startup_demand_planner_policy(
+    value: Option<&str>,
+    profile: Option<&str>,
+    native_default: bool,
+) -> ParsedEffectDemandPlannerPolicy {
+    if value.is_none()
+        && match profile {
+            None => native_default,
+            Some("qualified") => true,
+            _ => false,
+        }
+    {
+        return ParsedEffectDemandPlannerPolicy {
+            policy: EffectDemandPlannerPolicy::Regional,
+            unknown_value: false,
+        };
+    }
+    parse_effect_demand_planner_policy(value)
+}
+
 pub fn configured_effect_demand_planner_policy() -> EffectDemandPlannerPolicy {
     static POLICY: OnceLock<EffectDemandPlannerPolicy> = OnceLock::new();
     static WARNED_UNKNOWN: OnceLock<()> = OnceLock::new();
@@ -81,7 +103,9 @@ pub fn configured_effect_demand_planner_policy() -> EffectDemandPlannerPolicy {
     }
     *POLICY.get_or_init(|| {
         let value = std::env::var(EFFECT_DEMAND_PLANNER_ENV).ok();
-        let parsed = parse_effect_demand_planner_policy(value.as_deref());
+        let profile = std::env::var("TYPHON_EFFECT_PROFILE").ok();
+        let parsed =
+            startup_demand_planner_policy(value.as_deref(), profile.as_deref(), !cfg!(test));
         if parsed.unknown_value {
             WARNED_UNKNOWN.get_or_init(|| {
                 eprintln!(
@@ -579,6 +603,26 @@ mod tests {
             let parsed = parse_effect_demand_planner_policy(input);
             assert_eq!(parsed.policy, expected);
             assert!(!parsed.unknown_value);
+        }
+    }
+
+    #[test]
+    fn planner_qualified_startup_and_rollback_respect_explicit_overrides() {
+        use EffectDemandPlannerPolicy::{Legacy, Regional};
+        for (value, profile, native, expected) in [
+            (None, None, true, Regional),
+            (None, None, false, Legacy),
+            (None, Some("qualified"), false, Regional),
+            (None, Some("off"), true, Legacy),
+            (None, Some("unknown"), true, Legacy),
+            (Some("legacy"), Some("qualified"), true, Legacy),
+            (Some("regional"), Some("off"), true, Regional),
+            (Some("invalid"), Some("qualified"), true, Legacy),
+        ] {
+            assert_eq!(
+                startup_demand_planner_policy(value, profile, native).policy,
+                expected
+            );
         }
     }
 

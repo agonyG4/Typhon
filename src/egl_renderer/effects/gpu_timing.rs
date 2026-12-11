@@ -497,6 +497,14 @@ impl EffectGpuProfiler {
         Some((active.cost_context_id?, scope?.scope_id))
     }
 
+    pub(crate) fn exclude_target_capture_training(&mut self, scope: Option<GraphTimingScope>) {
+        if let (ProfilerState::Active(active), Some(scope)) = (&mut self.state, scope) {
+            active
+                .timing
+                .exclude_target_capture_training(scope.scope_id);
+        }
+    }
+
     pub(crate) fn invalidate_cost_scope(&mut self, scope: Option<GraphTimingScope>) {
         if let (ProfilerState::Active(active), Some(scope)) = (&mut self.state, scope) {
             active.timing.invalidate_cost_scope(scope.scope_id);
