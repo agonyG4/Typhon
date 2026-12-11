@@ -293,22 +293,27 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                 request_out_fence,
                 ..
             } => {
-                self.submitter.submit_primary_geometry_bundle_with_cursor_fence(
-                *framebuffer,
-                job.token,
-                cursor,
-                touch_cursor,
-                input_fence,
-                *request_out_fence,
-                false,
-                presentation_mode,
-                content_type,
-                overlay,
-                confirmed,
-                geometry,
-                job.direct_primary_lease.as_ref().map(|lease| lease.validation_key().color_revision),
-                cursor_fence,
-            ) },
+                use std::sync::atomic::Ordering;
+                let proof = confirmed_cursor.as_ref().filter(|_| {
+                    deltas_enabled && confirmed.is_some() && job.owners.late_motion().is_some()
+                        && job.primary_geometry.is_none() && overlays.is_empty()
+                        && cursor_fence.is_none() && !self.cursor_deltas_rejected.load(Ordering::Relaxed)
+                });
+                let submit = |proof: Option<&oblivion_one::native::kms::AtomicCursorVisualState>| {
+                    self.submitter.submit_primary_geometry_bundle_with_cursor_delta(
+                        *framebuffer, job.token, cursor, touch_cursor, input_fence, *request_out_fence,
+                        false, presentation_mode, content_type, overlay, confirmed, geometry,
+                        job.direct_primary_lease.as_ref().map(|lease| lease.validation_key().color_revision),
+                        cursor_fence, proof)
+                };
+                let result = submit(proof);
+                if proof.is_some() && result.as_ref().err().is_some_and(|error|
+                    matches!(error.raw_os_error(), Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)))
+                {
+                    self.cursor_deltas_rejected.store(true, Ordering::Relaxed);
+                    submit(None)
+                } else { result }
+            },
             KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => {
                 self.submitter.submit_overlay_only(overlay, job.token, false)
             },

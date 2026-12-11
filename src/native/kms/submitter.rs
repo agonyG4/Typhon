@@ -425,6 +425,21 @@ impl AtomicCommitSubmitter {
         geometry: Option<super::AtomicPlaneGeometry>, expected_color_revision: Option<u64>,
         cursor_fence: Option<BorrowedFd<'_>>,
     ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
+        self.submit_primary_geometry_bundle_with_cursor_delta(framebuffer, token, cursor, touch_cursor,
+            in_fence, request_out_fence, test_only, presentation_mode, content_type, overlay,
+            confirmed, geometry, expected_color_revision, cursor_fence, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_primary_geometry_bundle_with_cursor_delta(
+        &self, framebuffer: FramebufferId, token: PageFlipToken,
+        cursor: Option<&AtomicCursorVisualState>, touch_cursor: bool,
+        in_fence: Option<BorrowedFd<'_>>, request_out_fence: bool, test_only: bool,
+        presentation_mode: OutputPresentationMode, content_type: DrmContentType,
+        overlay: &[super::AtomicOverlayUpdate], confirmed: Option<(OutputPresentationMode, DrmContentType)>,
+        geometry: Option<super::AtomicPlaneGeometry>, expected_color_revision: Option<u64>,
+        cursor_fence: Option<BorrowedFd<'_>>, confirmed_cursor: Option<&AtomicCursorVisualState>,
+    ) -> Result<AtomicFlipSubmission, AtomicKmsError> {
         if cursor_fence.is_some() && (!touch_cursor || presentation_mode.is_async()) {
             return Err(AtomicKmsError::new(AtomicKmsErrorKind::Unsupported, "cursor acquire requires synchronous cursor assignment"));
         }
@@ -432,26 +447,16 @@ impl AtomicCommitSubmitter {
         // returns. It never crosses the worker boundary in a payload.
         let mut out_fence_storage = -1i32;
         let out_fence_ptr = request_out_fence.then_some(std::ptr::addr_of_mut!(out_fence_storage));
-        let mut request = if touch_cursor {
-            AtomicRequest::primary_flip_with_cursor_and_out_fence(
-                &self.pipeline,
-                framebuffer,
-                cursor,
-                out_fence_ptr,
-            )?
-        } else {
-            let mut request = AtomicRequest::primary_flip(
-                self.pipeline.plane,
-                self.pipeline.plane_props.fb_id,
-                framebuffer,
-            )?;
-            if let Some(property) = self.pipeline.crtc_props.out_fence_ptr
-                && let Some(pointer) = out_fence_ptr
-            {
-                request.set_crtc(self.pipeline.crtc, property, pointer as u64)?;
-            }
-            request
-        };
+        let mut request = AtomicRequest::primary_flip(
+            self.pipeline.plane, self.pipeline.plane_props.fb_id, framebuffer)?;
+        let cursor_omissions = if touch_cursor {
+            let proof = confirmed_cursor.filter(|_| !test_only && cursor_fence.is_none()
+                && !presentation_mode.is_async() && geometry.is_none() && overlay.is_empty());
+            request.append_cursor_motion_delta(&self.pipeline, cursor, proof)?
+        } else { 0 };
+        if let (Some(property), Some(pointer)) = (self.pipeline.crtc_props.out_fence_ptr, out_fence_ptr) {
+            request.set_crtc(self.pipeline.crtc, property, pointer as u64)?;
+        }
         if let Some(geometry) = geometry {
             if presentation_mode.is_async() {
                 return Err(AtomicKmsError::new(AtomicKmsErrorKind::Unsupported,
@@ -462,10 +467,10 @@ impl AtomicCommitSubmitter {
         if let Some(fence) = cursor_fence {
             request.set_cursor_input_fence(&self.pipeline, cursor, fence.as_raw_fd())?;
         }
-        let omitted_properties = request.set_presentation_state_delta(
+        let omitted_properties = cursor_omissions.saturating_add(request.set_presentation_state_delta(
             &self.pipeline, presentation_mode, content_type,
             if test_only { None } else { confirmed },
-        )?;
+        )?);
         if presentation_mode.is_async() && touch_cursor {
             return Err(AtomicKmsError::new(
                 AtomicKmsErrorKind::Unsupported,

@@ -1130,6 +1130,18 @@ impl AtomicRequest {
         cursor: Option<&AtomicCursorVisualState>,
         confirmed: Option<&AtomicCursorVisualState>,
     ) -> Result<(Self, u8), AtomicKmsError> {
+        let mut request = Self::new();
+        let omitted = request.append_cursor_motion_delta(pipeline, cursor, confirmed)?;
+        Ok((request, omitted))
+    }
+
+    /// Append an independently confirmed cursor delta to a primary request.
+    /// This shares the exact same qualification as the cursor-only path.
+    pub(super) fn append_cursor_motion_delta(
+        &mut self, pipeline: &AtomicPipelineProperties,
+        cursor: Option<&AtomicCursorVisualState>,
+        confirmed: Option<&AtomicCursorVisualState>,
+    ) -> Result<u8, AtomicKmsError> {
         if let (Some(next), Some(old), Some(plane)) = (cursor, confirmed, pipeline.cursor_plane.as_ref()) {
             let mut previous = *old;
             previous.x = next.x;
@@ -1141,17 +1153,17 @@ impl AtomicRequest {
                     cursor_plane_assignment(pipeline, Some(old))?
                 && (crtc_x != old_x || crtc_y != old_y)
             {
-                let mut request = Self::new();
                 let props = &plane.property_ids;
-                request.set_cursor_plane(plane.plane_id(), props.crtc_x, crtc_x)?;
-                request.set_cursor_plane(plane.plane_id(), props.crtc_y, crtc_y)?;
+                self.set_cursor_plane(plane.plane_id(), props.crtc_x, crtc_x)?;
+                self.set_cursor_plane(plane.plane_id(), props.crtc_y, crtc_y)?;
                 let omitted = 8 + u8::from(props.rotation.is_some())
                     + u8::from(plane.alpha_maximum.is_some() && props.alpha.is_some())
                     + u8::from(plane.pixel_blend_mode_premultiplied.is_some() && props.pixel_blend_mode.is_some());
-                return Ok((request, omitted));
+                return Ok(omitted);
             }
         }
-        Self::cursor_only(pipeline, cursor).map(|request| (request, 0))
+        append_cursor_plane_state(self, pipeline, cursor)?;
+        Ok(0)
     }
 
     pub fn primary_flip_with_fences(

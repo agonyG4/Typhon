@@ -2142,6 +2142,26 @@ fn confirmed_cursor_motion_writes_only_position() {
 }
 
 #[test]
+fn confirmed_motion_appends_only_xy_to_existing_primary_request() {
+    let pipeline = pipeline_with_cursor();
+    let old = visible_cursor();
+    let next = AtomicCursorVisualState { x: old.x + 3, y: old.y + 5, ..old };
+    let fb = FramebufferId::new(77).unwrap();
+    let mut request = AtomicRequest::primary_flip(pipeline.plane, pipeline.plane_props.fb_id, fb).unwrap();
+    let omitted = request.append_cursor_motion_delta(&pipeline, Some(&next), Some(&old)).unwrap();
+    assert!(omitted >= 8);
+    let props = &pipeline.cursor_plane.as_ref().unwrap().property_ids;
+    let serialized = request.serialize();
+    assert_eq!(serialized.properties, vec![pipeline.plane_props.fb_id.0.get(), props.crtc_x.0.get(), props.crtc_y.0.get()]);
+    assert_eq!(serialized.values[0], 77);
+    assert!(request.touches_object_kind(DrmObjectKind::PrimaryPlane));
+    assert!(request.touches_object_kind(DrmObjectKind::CursorPlane));
+    let mut full = AtomicRequest::primary_flip(pipeline.plane, pipeline.plane_props.fb_id, fb).unwrap();
+    assert_eq!(full.append_cursor_motion_delta(&pipeline, Some(&next), None).unwrap(), 0);
+    assert!(full.serialize().properties.len() > serialized.properties.len());
+}
+
+#[test]
 fn cursor_only_request_does_not_touch_primary_plane() {
     let pipeline = pipeline_with_cursor();
     let request = AtomicRequest::cursor_only(&pipeline, Some(&visible_cursor())).unwrap();

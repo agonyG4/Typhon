@@ -986,10 +986,15 @@ impl ExecutingDirectCandidateGuard {
         } else {
             Default::default()
         };
-        // Only a cursor-only submission establishes this proof.
-        // Primary/overlay commits conservatively break the chain.
-        state.pending_cursor = if state.property_deltas_enabled
-            && matches!(job.primary, KmsPrimaryUpdate::Unchanged)
+        // The exact submitted cursor state becomes evidence only at ACK.
+        // A qualified combined late-motion commit may also establish it;
+        // unrelated primary/overlay/color writes still break the chain.
+        state.pending_cursor = if state.property_deltas_enabled && !modern_color
+            && !state.color.owns_color() && job.owners.color().is_none()
+            && (matches!(job.primary, KmsPrimaryUpdate::Unchanged)
+                || (job.owners.late_motion().is_some()
+                    && matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. })
+                    && job.primary_geometry.is_none()))
             && updates.is_empty() && !job.presentation_mode().is_async()
         {
             match job.cursor {
