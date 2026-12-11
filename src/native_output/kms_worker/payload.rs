@@ -250,17 +250,29 @@ thread_local! {
         const { std::cell::RefCell::new(smallvec::SmallVec::new_const()) };
 }
 
-fn take_overlay_batch() -> Vec<KmsOverlayUpdate> {
-    OVERLAY_BATCH_POOL.try_with(|pool| pool.borrow_mut().pop()).ok().flatten()
-        .unwrap_or_else(|| Vec::with_capacity(4))
+fn take_overlay_batch(minimum: usize) -> Vec<KmsOverlayUpdate> {
+    let mut batch = OVERLAY_BATCH_POOL.try_with(|pool| {
+        let mut pool = pool.try_borrow_mut().ok()?;
+        let index = pool.iter().enumerate()
+            .filter(|(_, batch)| batch.capacity() >= minimum)
+            .min_by_key(|(_, batch)| batch.capacity()).map(|(i, _)| i)
+            .or_else(|| pool.iter().enumerate().max_by_key(|(_, batch)| batch.capacity()).map(|(i, _)| i))?;
+        Some(pool.swap_remove(index))
+    }).ok().flatten().unwrap_or_else(|| Vec::with_capacity(minimum.max(4)));
+    debug_assert!(batch.is_empty());
+    if batch.capacity() < minimum { batch.reserve(minimum); }
+    batch
 }
 
 fn recycle_overlay_batch(batch: Vec<KmsOverlayUpdate>) {
     debug_assert!(batch.is_empty());
     if !batch.is_empty() || batch.capacity() > OVERLAY_BATCH_MAX_CACHED_CAPACITY { return; }
     let _ = OVERLAY_BATCH_POOL.try_with(|pool| {
-        let mut pool = pool.borrow_mut();
+        let Ok(mut pool) = pool.try_borrow_mut() else { return; };
         if pool.len() < OVERLAY_BATCH_POOL_LIMIT { pool.push(batch); }
+        else if let Some((index, smallest)) = pool.iter().enumerate().min_by_key(|(_, b)| b.capacity()) {
+            if smallest.capacity() < batch.capacity() { pool[index] = batch; }
+        }
     });
 }
 
@@ -281,7 +293,7 @@ impl KmsOverlayUpdate {
             Self::Batch(batch) => batch.push(leaf),
             _ => {
                 let first = std::mem::take(self);
-                let mut batch = take_overlay_batch();
+                let mut batch = take_overlay_batch(2);
                 batch.push(first);
                 batch.push(leaf);
                 *self = Self::Batch(batch);
@@ -293,7 +305,16 @@ impl KmsOverlayUpdate {
     pub(crate) fn from_detach_planes(planes: impl IntoIterator<Item = u32>) -> Result<Self, Self> {
         let mut update = Self::Unchanged;
         for plane_id in planes {
+            // This constructor owns detach intents only. Avoid a second
+            // vector of IDs by testing the already materialized leaves.
+            if update.leaves().iter().any(|leaf| matches!(leaf,
+                Self::Detach { plane_id: id } if *id == plane_id)) { continue; }
             if let Err(leaf) = update.try_push_leaf(Self::Detach { plane_id }) {
+                // Only detach leaves can be present here; no lease to lose.
+                if let Self::Batch(mut batch) = update {
+                    batch.clear();
+                    recycle_overlay_batch(batch);
+                }
                 return Err(leaf);
             }
         }
@@ -325,20 +346,33 @@ impl KmsOverlayUpdate {
     /// proof is supplied by the frame planner. On conflict return both
     /// original payloads, including every client-buffer lease.
     pub(crate) fn try_fuse_disjoint(self, other: Self) -> Result<Self, (Self, Self)> {
-        let Ok(a) = self.kms_updates() else { return Err((self, other)); };
-        let Ok(b) = other.kms_updates() else { return Err((self, other)); };
-        if a.iter().any(|a| b.iter().any(|b| a.plane_id() == b.plane_id())) {
-            return Err((self, other));
+        // Validate exact leaf payloads, including duplicates within either
+        // carrier, using IDs only. No temporary geometry/property vectors.
+        let mut ids = smallvec::SmallVec::<[u32; 8]>::new();
+        for leaf in self.leaves().iter().chain(other.leaves()) {
+            let Some(write) = leaf.kms_update() else { return Err((self, other)); };
+            let id = write.plane_id().get();
+            if ids.contains(&id) { return Err((self, other)); }
+            ids.push(id);
         }
-        if a.is_empty() { return Ok(other); }
-        if b.is_empty() { return Ok(self); }
+        if self.is_unchanged() { return Ok(other); }
+        if other.is_unchanged() { return Ok(self); }
         // Reuse whichever batch already owns storage. Preserve the
         // original write order and recycle a drained second batch.
         Ok(match (self, other) {
             (Self::Batch(mut left), Self::Batch(mut right)) => {
-                left.append(&mut right);
-                recycle_overlay_batch(right);
-                Self::Batch(left)
+                let total = left.len().saturating_add(right.len());
+                if left.capacity() >= total || left.capacity() >= right.capacity() {
+                    left.append(&mut right);
+                    recycle_overlay_batch(right);
+                    Self::Batch(left)
+                } else {
+                    let right_len = right.len();
+                    right.append(&mut left);
+                    right.rotate_left(right_len);
+                    recycle_overlay_batch(left);
+                    Self::Batch(right)
+                }
             }
             (Self::Batch(mut left), right) => {
                 left.push(right);
@@ -349,12 +383,22 @@ impl KmsOverlayUpdate {
                 Self::Batch(right)
             }
             (left, right) => {
-                let mut batch = take_overlay_batch();
+                let mut batch = take_overlay_batch(2);
                 batch.push(left);
                 batch.push(right);
                 Self::Batch(batch)
             }
         })
+    }
+
+    // A malformed zero/one-element or nested batch must remain invalid,
+    // not silently become an empty update.
+    pub(super) fn leaves(&self) -> &[Self] {
+        match self {
+            Self::Unchanged => &[],
+            Self::Batch(leaves) if leaves.len() >= 2 => leaves.as_slice(),
+            leaf => std::slice::from_ref(leaf),
+        }
     }
 
     /// Convert one leaf update. Batch validation happens before any ioctl.
@@ -380,11 +424,7 @@ impl KmsOverlayUpdate {
 
     pub(crate) fn kms_updates(&self) -> Result<smallvec::SmallVec<[oblivion_one::native::kms::AtomicOverlayUpdate; 4]>, oblivion_one::native::kms::AtomicKmsError> {
         use oblivion_one::native::kms::{AtomicKmsError, AtomicKmsErrorKind};
-        let leaves = match self {
-            Self::Unchanged => &[][..],
-            Self::Batch(updates) if updates.len() >= 2 => updates.as_slice(),
-            _ => std::slice::from_ref(self),
-        };
+        let leaves = self.leaves();
         let mut result = smallvec::SmallVec::<[oblivion_one::native::kms::AtomicOverlayUpdate; 4]>::new();
         for leaf in leaves {
             let update = leaf.kms_update().ok_or_else(|| AtomicKmsError::new(
@@ -1289,6 +1329,74 @@ mod overlay_update_tests {
             assert_eq!(pool.borrow().len(),1);
             assert!(pool.borrow().iter().all(Vec::is_empty));
         });
+    }
+
+    // Test-only allocator. The TLS counter is allocation-free and isolated
+    // from other parallel tests, including allocations by their workers.
+    struct CountingTestAllocator;
+    thread_local! {
+        static ALLOCATION_COUNT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+    #[global_allocator]
+    static TEST_ALLOCATOR: CountingTestAllocator = CountingTestAllocator;
+    fn count_allocation() {
+        let _ = ALLOCATION_COUNT.try_with(|count| {
+            if let Some(n) = count.get() { count.set(Some(n.saturating_add(1))); }
+        });
+    }
+    unsafe impl std::alloc::GlobalAlloc for CountingTestAllocator {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count_allocation();
+            unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            count_allocation();
+            unsafe { std::alloc::GlobalAlloc::alloc_zeroed(&std::alloc::System, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+            count_allocation();
+            unsafe { std::alloc::GlobalAlloc::realloc(&std::alloc::System, ptr, layout, size) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, ptr, layout) }
+        }
+    }
+
+    #[test]
+    fn warmed_overlay_fusion_and_retirement_do_not_allocate() {
+        OVERLAY_BATCH_POOL.with(|pool| pool.borrow_mut().clear());
+        recycle_overlay_batch(Vec::with_capacity(4));
+        recycle_overlay_batch(Vec::with_capacity(8));
+        // Positive control: the allocator must actually observe allocations.
+        ALLOCATION_COUNT.with(|count| count.set(Some(0)));
+        let control = std::hint::black_box(Vec::<u8>::with_capacity(128));
+        let control_count = ALLOCATION_COUNT.with(|count| count.replace(None).unwrap());
+        drop(control);
+        assert!(control_count > 0);
+        ALLOCATION_COUNT.with(|count| count.set(Some(0)));
+        for _ in 0..128 {
+            let left = KmsOverlayUpdate::from_detach_planes([8, 9, 8]).unwrap();
+            let right = KmsOverlayUpdate::from_detach_planes([10, 11, 12, 13, 14, 15]).unwrap();
+            let fused = left.try_fuse_disjoint(right).unwrap();
+            let mut next = 8;
+            let retired = fused.complete(|_, plane| {
+                assert_eq!(plane, Some(next));
+                next += 1;
+                std::iter::empty::<OverlayPlaneLease>()
+            });
+            assert_eq!(next, 16);
+            assert!(retired.is_empty());
+        }
+        let allocations = ALLOCATION_COUNT.with(|count| count.replace(None).unwrap());
+        assert_eq!(allocations, 0);
+    }
+
+    #[test]
+    fn fusion_rejects_malformed_batches_without_losing_inputs() {
+        let bad = KmsOverlayUpdate::Batch(vec![KmsOverlayUpdate::Detach { plane_id: 8 }]);
+        let (bad, other) = bad.try_fuse_disjoint(KmsOverlayUpdate::Detach { plane_id: 9 }).unwrap_err();
+        assert!(bad.kms_updates().is_err());
+        assert_eq!(other.kms_updates().unwrap().len(), 1);
     }
 
     #[test]

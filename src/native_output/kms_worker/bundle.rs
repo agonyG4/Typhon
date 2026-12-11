@@ -200,6 +200,10 @@ impl KmsBundleOwners {
             .or_else(|| self.primary.as_ref().and_then(|owner| owner.trace_reveal))
     }
 
+    pub(super) fn swap_cursor_owner(&mut self, cursor: Option<KmsCursorOwner>) -> Option<KmsCursorOwner> {
+        std::mem::replace(&mut self.cursor, cursor)
+    }
+
     pub(crate) fn replace_cursor(&mut self, cursor: KmsCursorOwner) -> Option<KmsCursorOwner> {
         self.cursor.replace(cursor)
     }

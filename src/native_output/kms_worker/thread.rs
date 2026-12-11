@@ -1120,34 +1120,41 @@ fn set_worker_phase_locked(state: &mut super::queue::WorkerState, phase: KmsWork
 /// fence changes hands until TEST_ONLY succeeds.
 struct IndependentFusionFallback {
     sidecar: CursorSidecar,
-    original_owners: super::KmsBundleOwners,
+    original_owner: Option<KmsCursorOwner>,
+    original_cursor: KmsCursorUpdate,
+    original_pin: Option<crate::native_output::output::CursorFramebufferPin>,
     original_delivery: crate::native_output::presentation::plane::PresentedCursorDelivery,
     original_test_policy: super::KmsCommitTestPolicy,
 }
 
 impl IndependentFusionFallback {
-    fn capture(job: &KmsCommitJob, sidecar: &CursorSidecar) -> Option<Self> {
-        (matches!(sidecar.coupling, super::CursorSidecarCoupling::Independent)
-            && matches!(job.cursor, KmsCursorUpdate::Unchanged)
-            && job.cursor_pin.is_none()
-            && job.owners.cursor().is_none()
+    fn reversible(job: &KmsCommitJob, sidecar: &CursorSidecar) -> bool {
+        matches!(sidecar.coupling, super::CursorSidecarCoupling::Independent)
+            && job.owners.cursor().is_none_or(|owner| owner.sidecar_id.is_none()
+                && job.owners.primary_transaction_id() == Some(owner.transaction.id()))
             && matches!(job.primary_cursor_presentation, super::KmsPrimaryCursorPresentation::Preserve)
+    }
+
+    fn capture(job: &mut KmsCommitJob, sidecar: &CursorSidecar) -> Option<Self> {
+        (Self::reversible(job, sidecar)
             && (job.test_policy.primary == KmsTestOnlyPolicy::Required
                 || sidecar.test_policy == KmsTestOnlyPolicy::Required
                 || job.overlay.requires_combined_test()))
         .then(|| Self {
             sidecar: sidecar.clone(),
-            original_owners: job.owners.clone(),
+            original_owner: job.owners.swap_cursor_owner(None),
+            original_cursor: std::mem::replace(&mut job.cursor, KmsCursorUpdate::Unchanged),
+            original_pin: job.cursor_pin.take(),
             original_delivery: job.cursor_delivery,
             original_test_policy: job.test_policy,
         })
     }
 
     fn restore(self, job: &mut KmsCommitJob) -> CursorSidecar {
-        job.cursor = KmsCursorUpdate::Unchanged;
-        job.cursor_pin = None;
+        job.cursor = self.original_cursor;
+        job.cursor_pin = self.original_pin;
         job.cursor_delivery = self.original_delivery;
-        job.owners = self.original_owners;
+        job.owners.swap_cursor_owner(self.original_owner);
         job.test_policy = self.original_test_policy;
         // The fused TEST_ONLY failed, so qualify the original primary again
         // before a real ioctl; never use the old skip proof for this retry.
