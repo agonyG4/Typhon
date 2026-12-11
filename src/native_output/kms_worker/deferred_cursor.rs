@@ -50,6 +50,21 @@ pub(crate) fn deferred_cursor_has_headroom(
     })
 }
 
+/// Final-gate qualification uses only remaining service, never the work
+/// already spent on dequeue, wake and pre-submit. Admission above still
+/// reserves the entire dispatch cost. No speculative early ioctl.
+pub(super) fn final_cursor_latch_fits(
+    timing: crate::native_output::presentation::kms_timing::KmsPresentationTiming,
+    now_ns: u64,
+    remaining_ns: u64,
+) -> bool {
+    timing.fixed_submit_window().is_some_and(|window| {
+        now_ns >= window.earliest_submit_ns()
+            && now_ns.checked_add(remaining_ns)
+                .is_some_and(|completion| completion <= window.commit_complete_deadline_ns())
+    })
+}
+
 impl DeferredCursorAdmission {
     pub(super) fn reserve(
         shared: &Arc<WorkerShared>,
@@ -297,6 +312,11 @@ mod tests {
         assert!(deferred_cursor_has_headroom(timing, 8_500));
         assert!(!deferred_cursor_has_headroom(timing, 8_501));
         assert!(!deferred_cursor_has_headroom(timing, u64::MAX));
+        assert!(!final_cursor_latch_fits(timing, 5_999, 100));
+        assert!(final_cursor_latch_fits(timing, 9_300, 200));
+        assert!(!final_cursor_latch_fits(timing, 9_301, 200));
+        assert!(!final_cursor_latch_fits(timing, 9_300, u64::MAX));
+        assert!(!final_cursor_latch_fits(timing, u64::MAX, 100));
         let impossible =
             KmsPresentationTiming::Fixed(KmsSubmitWindow::late_latch(10_000, 9_000, 1_000, 500));
         assert!(!deferred_cursor_has_headroom(impossible, 0));

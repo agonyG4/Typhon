@@ -184,6 +184,19 @@ impl KmsWorkerDispatchModel {
         self.dispatch_duration_ns.len() >= WARM_PAIRED_SAMPLES
     }
 
+    /// Remaining service at the final ioctl gate, after pre-submit work.
+    /// Cold histories cannot justify reducing the frozen dispatch budget.
+    /// Warm estimates include the last observed tail and the adaptive guard.
+    pub fn remaining_ioctl_budget_ns(&self, frozen_dispatch_ns: u64) -> u64 {
+        let guard = DISPATCH_GUARD_NS.saturating_add(self.adaptive_tail_guard_ns);
+        if self.ioctl_duration_ns.len() < WARM_PAIRED_SAMPLES {
+            return frozen_dispatch_ns.max(guard);
+        }
+        nearest_rank(&self.ioctl_duration_ns, 95)
+            .max(self.ioctl_duration_ns.back().copied().unwrap_or(0))
+            .saturating_add(guard)
+    }
+
     /// Scheduling only needs the dispatch budget, not the diagnostic
     /// percentiles. In the warm path this performs two rank selections
     /// instead of five, preserving the exact prediction.
@@ -641,4 +654,20 @@ mod tests {
             2_000_000 + DISPATCH_GUARD_NS
         );
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn final_ioctl_budget_uses_warm_residual_not_spent_dispatch() {
+    let mut model = KmsWorkerDispatchModel::cursor();
+    assert_eq!(model.remaining_ioctl_budget_ns(900_000), 900_000);
+    for _ in 0..WARM_PAIRED_SAMPLES {
+        model.record_worker_service(500_000, 100_000, 600_000);
+    }
+    assert_eq!(model.remaining_ioctl_budget_ns(900_000), 150_000);
+    model.record_worker_service(500_000, 800_000, 1_300_000);
+    assert_eq!(model.remaining_ioctl_budget_ns(900_000), 850_000);
+    model.reset_cursor_state();
+    assert_eq!(model.remaining_ioctl_budget_ns(900_000), 900_000);
 }

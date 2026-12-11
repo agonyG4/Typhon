@@ -1603,6 +1603,12 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
             scheduling_qos::prepare_kms_commit_rt(rt_worker);
         }
         let pre_submit_completed_at = monotonic_now_ns();
+        // Compute once outside the submission gate. The active dispatch
+        // history is already scoped to service class, output and mode.
+        let final_cursor_budget = if service_class == KmsServiceClass::CursorPlaneDelta {
+            job.fixed_submit_window().map(|window| dispatch_models.model(service_class)
+                .remaining_ioctl_budget_ns(window.dispatch_budget_ns()))
+        } else { None };
         let mut revalidate_cached_retry = false;
         loop {
             let mut speculative_rejection = None;
@@ -1648,8 +1654,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     let submit_started_at = monotonic_now_ns();
                     let overlap = job.reservation.overlap_context();
                     speculative_rejection = if job.owners.deferred_cursor()
-                        && (!super::deferred_cursor_has_headroom(job.presentation_timing, submit_started_at)
-                            || submit_started_at < job.presentation_timing.earliest_submit_ns())
+                        && !final_cursor_budget.is_some_and(|budget|
+                            super::deferred_cursor::final_cursor_latch_fits(job.presentation_timing, submit_started_at, budget))
                     { Some(ValidationBaseInvalidationReason::DeferredCursorExpired) } else { overlap.and_then(|context| {
                         if submit_started_at > context.expires_at.get() {
                             Some(ValidationBaseInvalidationReason::SpeculativeExpired)
@@ -1702,9 +1708,22 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                                     shared.metrics.cursor_motion_proof_blocks.fetch_add(1, Ordering::Relaxed);
                                     None
                                 }
-                                _ if early_motion_enabled && decision.allows_preview() =>
-                                    super::cursor_motion::claim_early_preview(
-                                        &shared.cursor_preview_window, &shared.cursor_preview, &job),
+                                _ if early_motion_enabled && decision.allows_preview() => {
+                                    // Fixed speculative motion must leave a
+                                    // complete residual ioctl budget. The
+                                    // normal authoritative cursor remains
+                                    // best effort, even on a missed deadline.
+                                    if final_cursor_budget.is_some_and(|budget|
+                                        !super::deferred_cursor::final_cursor_latch_fits(
+                                            job.presentation_timing, monotonic_now_ns(), budget))
+                                    {
+                                        shared.metrics.cursor_motion_deadline_blocks.fetch_add(1, Ordering::Relaxed);
+                                        None
+                                    } else {
+                                        super::cursor_motion::claim_early_preview(
+                                            &shared.cursor_preview_window, &shared.cursor_preview, &job)
+                                    }
+                                },
                                 _ => None,
                             };
                             if let Some(proof) = proof {
@@ -1712,7 +1731,16 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                                 job.owners.apply_late_motion(proof);
                             }
                         }
-                        if job.owners.deferred_cursor() && job.owners.late_motion().is_none() {
+                        if job.owners.deferred_cursor() && (job.owners.late_motion().is_none()
+                            || !final_cursor_budget.is_some_and(|budget|
+                                super::deferred_cursor::final_cursor_latch_fits(
+                                    job.presentation_timing, monotonic_now_ns(), budget))) {
+                            // Geometry/authorization checks consumed the last
+                            // of the lease. Return the original exact owner.
+                            if let Some(proof) = job.owners.restore_late_motion() {
+                                job.cursor = KmsCursorUpdate::Set(proof.original_state);
+                                shared.metrics.cursor_motion_deadline_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             speculative_rejection = Some(ValidationBaseInvalidationReason::DeferredCursorExpired);
                             return Err(KmsWorkerSubmitFailure { error: AtomicKmsError::new(
                                 AtomicKmsErrorKind::Busy, "deferred cursor authorization expired") });
