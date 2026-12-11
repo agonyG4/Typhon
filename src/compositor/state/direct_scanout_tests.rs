@@ -493,6 +493,19 @@ fn simple_size_mismatch_is_a_probe_candidate_with_distinct_source_and_output_siz
     let source_size = BufferSize::new(1600, 900).expect("source size");
     install_probe_scanout_surface(&mut state, 302, source_size);
 
+    if crate::compositor::direct_geometry_enabled() {
+        let candidate = state.direct_scanout_scene_candidate().unwrap();
+        let geometry = candidate.primary_geometry.unwrap();
+        assert_eq!(candidate.buffer_size, source_size);
+        assert_eq!(candidate.output_size, output_size);
+        assert_eq!((geometry.src_x, geometry.src_y), (0, 0));
+        assert_eq!((geometry.src_w, geometry.src_h), (1600 << 16, 900 << 16));
+        assert_eq!((geometry.crtc_w, geometry.crtc_h), (u64::from(output_size.width), u64::from(output_size.height)));
+        let analysis = state.direct_scanout_probe_scene_analysis();
+        assert!(analysis.candidate.is_some());
+        assert!(analysis.probe_candidate.is_none());
+        return;
+    }
     assert_eq!(
         state.direct_scanout_scene_candidate().unwrap_err(),
         DirectScanoutSceneRejection::BufferSizeMismatch
@@ -534,14 +547,21 @@ fn probe_rejects_non_unit_scale_non_normal_transform_and_non_identity_viewport()
             .probe_candidate
             .is_none()
     );
-    let scaled_blockers = scaled.direct_scanout_scene_blockers();
-    assert!(
-        scaled_blockers
-            .reasons()
-            .contains(&DirectScanoutSceneRejection::BufferScaleUnsupported),
-        "unexpected blockers: {:?}",
-        scaled_blockers.reasons()
-    );
+    if crate::compositor::direct_geometry_enabled() {
+        let geometry = scaled.direct_scanout_scene_candidate().unwrap().primary_geometry.unwrap();
+        assert_eq!((geometry.src_x, geometry.src_y), (0, 0));
+        assert_eq!((geometry.src_w, geometry.src_h), (1280 << 16, 800 << 16));
+        assert_eq!((geometry.crtc_w, geometry.crtc_h), (1280, 800));
+    } else {
+        let scaled_blockers = scaled.direct_scanout_scene_blockers();
+        assert!(
+            scaled_blockers
+                .reasons()
+                .contains(&DirectScanoutSceneRejection::BufferScaleUnsupported),
+            "unexpected blockers: {:?}",
+            scaled_blockers.reasons()
+        );
+    }
 
     let mut transformed = CompositorState::new(None);
     install_probe_scanout_surface_with_metadata(
@@ -559,12 +579,19 @@ fn probe_rejects_non_unit_scale_non_normal_transform_and_non_identity_viewport()
             .probe_candidate
             .is_none()
     );
-    assert!(
-        transformed
-            .direct_scanout_scene_blockers()
-            .reasons()
-            .contains(&DirectScanoutSceneRejection::BufferTransformUnsupported)
-    );
+    if crate::compositor::direct_geometry_enabled() {
+        let geometry = transformed.direct_scanout_scene_candidate().unwrap().primary_geometry.unwrap();
+        assert_eq!(geometry.rotation, drm_sys::DRM_MODE_ROTATE_270);
+        assert_eq!((geometry.src_w, geometry.src_h), (1280 << 16, 800 << 16));
+        assert_eq!((geometry.crtc_w, geometry.crtc_h), (1280, 800));
+    } else {
+        assert!(
+            transformed
+                .direct_scanout_scene_blockers()
+                .reasons()
+                .contains(&DirectScanoutSceneRejection::BufferTransformUnsupported)
+        );
+    }
 
     let mut cropped = CompositorState::new(None);
     install_probe_scanout_surface_with_metadata(

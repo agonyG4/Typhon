@@ -2597,3 +2597,17 @@ that follows surface feedback and replaces its pool after the offer.
 Keep trace capture limited to a controlled test session/workload, not
 personal applications. No screenshot, content capture, restart or
 new installation during these tests.
+
+### Local deployment — opt-in direct scanout features default on
+
+At the sole user's request, DIRECT_GEOMETRY, DIRECT_COVERAGE_CACHE, and
+DIRECT_PENDING_PREPARE now default to enabled when their TYPHON_ environment
+variable is absent. Explicit 1 enables and 0 disables; other explicit values
+remain disabled. Virtual resolution still disables geometry. Geometry still
+excludes direct asynchronous flips, and exact KMS and synchronization gates
+are unchanged. Coverage memoization may cost more than recomputation in
+some scenes; pending import remains bounded and adaptive. These are local
+deployment choices, not new physical qualification or measured speedups.
+The overlay and RGB/color qualification diagnostics remain opt-in. Previous
+opt-in notes describe historical policy, superseded by this local default.
+A fresh release installation and session restart are required.

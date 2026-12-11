@@ -358,12 +358,14 @@ pub(crate) fn classify_direct_scanout_effect_with_scene_orders(
     }
 }
 
-/// Opt-in until physical qualification covers scale/crop transitions.
+/// Default on for the local deployment; explicit 0 restores identity-only
+/// admission. Physical scale/crop qualification remains pending.
 pub fn direct_geometry_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_DIRECT_GEOMETRY").as_deref()
-        == Some(std::ffi::OsStr::new("1"))
-        && std::env::var_os("TYPHON_VIRTUAL_RESOLUTION").is_none())
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TYPHON_DIRECT_GEOMETRY").is_none_or(|v| v == "1")
+            && std::env::var_os("TYPHON_VIRTUAL_RESOLUTION").is_none()
+    })
 }
 
 pub(crate) fn direct_offload_geometry(

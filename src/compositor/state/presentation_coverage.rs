@@ -42,13 +42,12 @@ thread_local! {
     static COVERAGE_MEMO: std::cell::RefCell<Option<Box<CoverageMemo>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Experimental until the full key-construction and result-clone costs
-/// have been compared against uncached coverage on representative scenes.
+/// Default on for the local deployment; explicit 0 disables the memo.
+/// Net performance still requires representative cache-on/off comparison.
 pub(super) fn coverage_cache_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var_os("TYPHON_DIRECT_COVERAGE_CACHE").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
+        std::env::var_os("TYPHON_DIRECT_COVERAGE_CACHE").is_none_or(|v| v == "1")
     })
 }
 

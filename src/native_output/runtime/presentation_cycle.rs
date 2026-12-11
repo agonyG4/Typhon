@@ -3903,8 +3903,11 @@ fn log_fullscreen_plan_change(server: &OwnCompositorServer) {
     }
 }
 
+// Default on for the local deployment; explicit 0 disables speculation.
+// Deadline, ownership, cache capacity and acquire-fence gates are unchanged.
 fn pending_direct_preparation_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("TYPHON_DIRECT_PENDING_PREPARE").as_deref()
-        == Some(std::ffi::OsStr::new("1")))
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("TYPHON_DIRECT_PENDING_PREPARE").is_none_or(|v| v == "1")
+    })
 }
