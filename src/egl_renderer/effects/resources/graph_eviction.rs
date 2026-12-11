@@ -146,16 +146,30 @@ impl GraphEvictionForecast {
         clock: u64,
         protected: bool,
     ) -> u64 {
-        let bytes = texture.bytes;
+        self.loss_for(
+            texture.key,
+            texture.bytes,
+            texture.scratch_reused_across_frames,
+            history,
+            clock,
+            protected,
+        )
+    }
+
+    pub(super) fn loss_for(
+        &self,
+        key: EffectTextureKey,
+        bytes: u64,
+        recurring: bool,
+        history: Option<&RecreationHistory>,
+        clock: u64,
+        protected: bool,
+    ) -> u64 {
         let prior = 4000u64.saturating_add(bytes / 16);
-        let cost = history.map_or(prior, |h| h.estimate(texture.key, bytes, clock));
-        let next = self.next_use(texture.key);
+        let cost = history.map_or(prior, |h| h.estimate(key, bytes, clock));
+        let next = self.next_use(key);
         let weight = if next == usize::MAX {
-            if protected || texture.scratch_reused_across_frames {
-                2
-            } else {
-                1
-            }
+            if protected || recurring { 2 } else { 1 }
         } else {
             16u64.saturating_sub((next.saturating_sub(self.cursor) as u64).min(12))
         };
@@ -173,6 +187,62 @@ impl GraphEvictionForecast {
             .copied()
             .unwrap_or(usize::MAX)
     }
+}
+
+pub(super) type EvictionCandidate = (std::cmp::Reverse<usize>, u8, u64, u64, u64, bool, u64, bool);
+
+/// Shared live/shadow batch selection. All callers supply idle candidates only.
+pub(super) fn select_victims(
+    candidates: &mut [EvictionCandidate],
+    current_bytes: u64,
+    budget_bytes: u64,
+    requested_bytes: u64,
+    cost_aware: bool,
+) -> (usize, u64) {
+    if cost_aware {
+        // Greedy lost recreation value per byte freed. Exact integer
+        // ratios avoid floating point and preserve a stable tie-break.
+        candidates.sort_unstable_by(|a, b| {
+            (u128::from(a.6) * u128::from(b.4))
+                .cmp(&(u128::from(b.6) * u128::from(a.4)))
+                .then_with(|| a.cmp(b))
+        });
+    } else {
+        candidates.sort_unstable();
+    }
+    let mut projected = current_bytes;
+    let mut count = 0;
+    for &(_, _, _, _, bytes, _, _, _) in candidates.iter() {
+        if projected.saturating_add(requested_bytes) <= budget_bytes {
+            break;
+        }
+        projected = projected
+            .checked_sub(bytes)
+            .expect("idle bytes are included in pool accounting");
+        count += 1;
+    }
+    if cost_aware && count > 1 {
+        let needed = current_bytes
+            .saturating_add(requested_bytes)
+            .saturating_sub(budget_bytes);
+        let prefix_loss = candidates[..count]
+            .iter()
+            .map(|c| u128::from(c.6))
+            .sum::<u128>();
+        // A single sufficient victim can avoid the fixed recreation
+        // cost and overshoot of a greedy multi-texture batch.
+        if let Some((i, _)) = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.4 >= needed && u128::from(c.6) < prefix_loss)
+            .min_by_key(|(_, c)| (c.6, c.4, c.0, c.1, c.2, c.3))
+        {
+            candidates.swap(0, i);
+            count = 1;
+            projected = current_bytes - candidates[0].4;
+        }
+    }
+    (count, projected)
 }
 
 #[cfg(test)]

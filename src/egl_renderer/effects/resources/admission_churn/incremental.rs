@@ -206,6 +206,9 @@ impl<'a> IndexedShadow<'a> {
                 id: t.id,
                 last: t.last_used,
                 busy: t.checked_out,
+                purpose: t.purpose,
+                epoch: t.scratch_epoch,
+                recurring: t.scratch_reused_across_frames,
             }));
             result.occupied |= 1u128 << i;
             if !t.checked_out {
@@ -267,6 +270,9 @@ impl<'a> IndexedShadow<'a> {
             id,
             last: self.clock,
             busy: true,
+            purpose: EffectTexturePurpose::Scratch,
+            epoch: 0,
+            recurring: false,
         });
         if i == self.slots.len() {
             self.slots.push(slot);

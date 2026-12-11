@@ -43,6 +43,7 @@ struct EffectStartupPolicies {
     residency_aware_admission: bool,
     incremental_residency_forecast: bool,
     lazy_residency_forecast: bool,
+    policy_residency_forecast: bool,
 }
 
 impl EffectStartupPolicies {
@@ -158,6 +159,11 @@ impl EffectStartupPolicies {
             residency_aware_admission,
             "residency guard",
         );
+        let policy_residency_forecast = qualify(
+            "TYPHON_EFFECT_POLICY_RESIDENCY_FORECAST",
+            residency_aware_admission && graph_eviction_forecast,
+            "residency admission and graph eviction forecast",
+        );
         Self {
             regional_retained_damage,
             regional_replay_capture,
@@ -183,6 +189,7 @@ impl EffectStartupPolicies {
             residency_aware_admission,
             incremental_residency_forecast,
             lazy_residency_forecast,
+            policy_residency_forecast,
         }
     }
 
@@ -281,6 +288,7 @@ pub(in crate::egl_renderer) struct EffectRuntime {
     pub(in crate::egl_renderer) residency_aware_admission: bool,
     pub(in crate::egl_renderer) incremental_residency_forecast: bool,
     pub(in crate::egl_renderer) lazy_residency_forecast: bool,
+    pub(in crate::egl_renderer) policy_residency_forecast: bool,
     effect_clock_start: Instant,
     pub(in crate::egl_renderer) effect_time_seconds: f32,
     pub(in crate::egl_renderer) effect_delta_seconds: f32,
@@ -428,6 +436,7 @@ impl EffectRuntime {
             residency_aware_admission: startup.residency_aware_admission,
             incremental_residency_forecast: startup.incremental_residency_forecast,
             lazy_residency_forecast: startup.lazy_residency_forecast,
+            policy_residency_forecast: startup.policy_residency_forecast,
             effect_clock_start: Instant::now(),
             effect_time_seconds: 0.0,
             effect_delta_seconds: 0.0,
@@ -470,6 +479,7 @@ impl EffectRuntime {
         self.residency_aware_admission = startup.residency_aware_admission;
         self.incremental_residency_forecast = startup.incremental_residency_forecast;
         self.lazy_residency_forecast = startup.lazy_residency_forecast;
+        self.policy_residency_forecast = startup.policy_residency_forecast;
     }
 
     pub(in crate::egl_renderer) fn capture_uniform_location(

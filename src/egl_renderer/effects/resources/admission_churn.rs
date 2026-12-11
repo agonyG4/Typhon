@@ -32,6 +32,9 @@ struct Slot {
     id: u64,
     last: u64,
     busy: bool,
+    purpose: EffectTexturePurpose,
+    epoch: u64,
+    recurring: bool,
 }
 struct Shadow<'a> {
     slots: Vec<Slot>,
@@ -42,6 +45,10 @@ struct Shadow<'a> {
     history: Option<&'a graph_eviction::RecreationHistory>,
     history_clock: u64,
     stats: AdmissionChurn,
+    policy: Option<graph_eviction::GraphEvictionForecast>,
+    policy_enabled: bool,
+    epoch: u64,
+    advance_epoch: bool,
 }
 impl<'a> Shadow<'a> {
     fn from_pool(pool: &'a EffectResourcePool) -> Option<Self> {
@@ -58,6 +65,9 @@ impl<'a> Shadow<'a> {
                 id: t.id,
                 last: t.last_used,
                 busy: t.checked_out,
+                purpose: t.purpose,
+                epoch: t.scratch_epoch,
+                recurring: t.scratch_reused_across_frames,
             })
             .collect::<Vec<_>>();
         // The real pool's per-key order is creation order.
@@ -71,16 +81,90 @@ impl<'a> Shadow<'a> {
             history: pool.recreation_history.as_deref(),
             history_clock: pool.clock,
             stats: Default::default(),
+            policy: None,
+            policy_enabled: false,
+            epoch: pool.scratch_residency.epoch,
+            advance_epoch: pool.scratch_residency.needs_activity_timestamp(),
         })
     }
     fn acquire(&mut self, key: EffectTextureKey) -> Option<u64> {
         self.clock = self.clock.checked_add(1)?;
+        if self.policy_enabled && self.advance_epoch {
+            self.advance_epoch = false;
+            // Refuse rare wrap case instead of approximating reset semantics.
+            self.epoch = self.epoch.checked_add(1)?;
+        }
+
         if let Some(s) = self.slots.iter_mut().find(|s| s.key == key && !s.busy) {
             s.busy = true;
             s.last = self.clock;
+            if self.policy_enabled {
+                s.recurring = s.purpose == EffectTexturePurpose::Scratch
+                    && s.epoch != 0
+                    && s.epoch <= self.epoch
+                    && (s.recurring || s.epoch < self.epoch);
+                s.purpose = EffectTexturePurpose::Scratch;
+                s.epoch = self.epoch;
+            }
             return Some(s.id);
         }
         let bytes = key.estimated_bytes().ok()?;
+        if self.policy_enabled && self.bytes.checked_add(bytes)? > self.budget {
+            let mut candidates =
+                smallvec::SmallVec::<[graph_eviction::EvictionCandidate; 8]>::new();
+            for s in self.slots.iter().filter(|s| !s.busy) {
+                let protected = s.purpose == EffectTexturePurpose::Scratch
+                    && self.epoch != 0
+                    && s.epoch >= self.epoch.saturating_sub(1).max(1)
+                    && s.epoch <= self.epoch;
+                let tier = match (s.purpose, protected) {
+                    (EffectTexturePurpose::Scratch, false) => 0,
+                    (EffectTexturePurpose::Scratch, true) => 2,
+                    _ => 1,
+                };
+                let next = self.policy.as_ref().map_or(0, |f| f.next_use(s.key));
+                let loss = self
+                    .policy
+                    .as_ref()
+                    .filter(|f| f.cost_aware)
+                    .map_or(0, |f| {
+                        f.loss_for(
+                            s.key,
+                            s.bytes,
+                            s.recurring,
+                            self.history,
+                            self.clock,
+                            protected,
+                        )
+                    });
+                candidates.push((
+                    std::cmp::Reverse(next),
+                    tier,
+                    s.last,
+                    s.id,
+                    s.bytes,
+                    protected,
+                    loss,
+                    false,
+                ));
+            }
+            let (count, projected) = graph_eviction::select_victims(
+                &mut candidates,
+                self.bytes,
+                self.budget,
+                bytes,
+                self.policy.as_ref().is_some_and(|f| f.cost_aware),
+            );
+            for c in &candidates[..count] {
+                self.stats.evictions += 1;
+                self.stats.evicted_bytes = self.stats.evicted_bytes.checked_add(c.4)?;
+                self.slots.retain(|s| s.id != c.3);
+            }
+            self.bytes = projected;
+            if self.bytes.checked_add(bytes)? > self.budget {
+                return None;
+            }
+        }
         while self.bytes.checked_add(bytes)? > self.budget {
             let index = self
                 .slots
@@ -105,6 +189,9 @@ impl<'a> Shadow<'a> {
             id,
             last: self.clock,
             busy: true,
+            purpose: EffectTexturePurpose::Scratch,
+            epoch: self.epoch,
+            recurring: false,
         });
         self.bytes = self.bytes.checked_add(bytes)?;
         self.stats.allocations += 1;
@@ -128,7 +215,36 @@ pub(super) fn forecast(
     graph: &CompiledFrameGraph,
     skipped: &FxHashSet<GraphPassId>,
     aliases: &FxHashSet<GraphTextureId>,
+    retire: impl FnMut(&GraphTexturePlan, GraphPassId) -> GraphPassId,
+) -> Option<AdmissionChurn> {
+    forecast_impl(pool, graph, skipped, aliases, retire, None)
+}
+
+pub(super) fn forecast_policy(
+    pool: &EffectResourcePool,
+    graph: &CompiledFrameGraph,
+    skipped: &FxHashSet<GraphPassId>,
+    aliases: &FxHashSet<GraphTextureId>,
+    cost_aware: bool,
+    retire: impl FnMut(&GraphTexturePlan, GraphPassId) -> GraphPassId,
+) -> Option<AdmissionChurn> {
+    // P20's completed-first reuse is not modeled. Refuse rather than
+    // supply a misleading counterfactual to the admission guard.
+    if pool.gpu_residency.as_ref().is_some_and(|r| r.scope() != 0)
+        || pool.graph_eviction_forecast.is_some()
+    {
+        return None;
+    }
+    forecast_impl(pool, graph, skipped, aliases, retire, Some(cost_aware))
+}
+
+fn forecast_impl(
+    pool: &EffectResourcePool,
+    graph: &CompiledFrameGraph,
+    skipped: &FxHashSet<GraphPassId>,
+    aliases: &FxHashSet<GraphTextureId>,
     mut retire: impl FnMut(&GraphTexturePlan, GraphPassId) -> GraphPassId,
+    policy: Option<bool>,
 ) -> Option<AdmissionChurn> {
     let items = graph.passes.iter().fold(
         graph.passes.len().saturating_add(graph.textures.len()),
@@ -138,6 +254,20 @@ pub(super) fn forecast(
         return None;
     }
     let mut shadow = Shadow::from_pool(pool)?;
+    if let Some(cost_aware) = policy {
+        shadow.policy_enabled = true;
+        let selected = graph.passes.iter().map(|p| p.id).collect::<Vec<_>>();
+        shadow.policy = graph_eviction::GraphEvictionForecast::prepare(
+            graph,
+            &selected,
+            &HashMap::default(),
+            pool.current_bytes,
+            pool.budget_bytes,
+            cost_aware,
+            &FxHashSet::default(),
+        );
+    }
+
     let positions = graph
         .passes
         .iter()
@@ -152,6 +282,9 @@ pub(super) fn forecast(
     for (i, pass) in graph.passes.iter().enumerate() {
         if skipped.contains(&pass.id) {
             continue;
+        }
+        if let Some(f) = shadow.policy.as_mut() {
+            f.advance(i);
         }
         for id in pass.inputs.iter().copied().chain(pass.output) {
             let plan = find_graph_texture(graph, id)?;

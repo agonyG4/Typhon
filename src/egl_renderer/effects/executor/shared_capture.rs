@@ -295,6 +295,7 @@ pub(super) struct SharedCapturePlan {
     residency_guard: bool,
     incremental_residency: bool,
     lazy_residency: bool,
+    policy_residency: Option<bool>,
     residency_forecast_bypassed: bool,
     residency_shared_prefix: Option<usize>,
     residency_forecasts: Option<(AdmissionChurn, AdmissionChurn)>,
@@ -360,6 +361,9 @@ impl SharedCapturePlan {
             residency_guard: renderer.runtime.residency_aware_admission,
             incremental_residency: renderer.runtime.incremental_residency_forecast,
             lazy_residency: renderer.runtime.lazy_residency_forecast,
+            policy_residency: (renderer.runtime.policy_residency_forecast
+                && renderer.runtime.graph_eviction_forecast)
+                .then_some(renderer.runtime.cost_aware_eviction),
             ..initial
         };
         if graph
@@ -1378,12 +1382,22 @@ impl SharedCapturePlan {
                                 FxHashSet<GraphPassId>,
                                 FxHashSet<GraphTextureId>,
                             )| {
-                                cache.forecast_admission_churn(
-                                    graph,
-                                    &mask.0,
-                                    &mask.1,
-                                    |t, last| release_at(t, last, owners.contains(&t.id)),
-                                )
+                                if let Some(cost_aware) = self.policy_residency {
+                                    cache.forecast_policy_admission_churn(
+                                        graph,
+                                        &mask.0,
+                                        &mask.1,
+                                        cost_aware,
+                                        |t, last| release_at(t, last, owners.contains(&t.id)),
+                                    )
+                                } else {
+                                    cache.forecast_admission_churn(
+                                        graph,
+                                        &mask.0,
+                                        &mask.1,
+                                        |t, last| release_at(t, last, owners.contains(&t.id)),
+                                    )
+                                }
                             };
                             let a = forecast(&chosen.0, &base)?;
                             let b = match &alt {
@@ -1392,7 +1406,8 @@ impl SharedCapturePlan {
                             };
                             Some((a, b))
                         };
-                        if self.incremental_residency
+                        if self.policy_residency.is_none()
+                            && self.incremental_residency
                             && let Some(p) = physical
                             && let Some((a, b, prefix)) = cache
                                 .forecast_incremental_admission_churn(

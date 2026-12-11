@@ -703,6 +703,31 @@ per-owner pass lists still exist when P25 is enabled. Telemetry
 calibrated policy, not all-fit graphs. P37 does not activate P25 or
 any other dependency implicitly. Qualified defaults are unchanged.
 
+### Policy-aware residency forecast
+
+P38 adds `TYPHON_EFFECT_POLICY_RESIDENCY_FORECAST=1` (requires
+P28 and P18; respects the P19 cost-aware eviction switch).
+The bounded metadata shadow uses the same idle-victim batch
+selection as the live pool, including next-use ordering, scratch
+epoch protection and recurrence, lost recreation value per byte,
+and single-sufficient-victim selection. It reproduces the live
+forecast's original full selected graph positions, including
+positions subsequently elided by successful chain sharing. The
+existing P28 eligibility restrictions and hard admission guard
+remain in force. P38 takes precedence over the P29 LRU prefix
+simulator; P30/P37 can still bypass decision-irrelevant work.
+
+This is not a GPU completion or allocation oracle. The recreation
+history is frozen at the snapshot: the live driver can provide new
+allocation samples during execution. Epoch wrap, an already active
+eviction forecast or active P20 completion-aware residency cause
+the policy forecast to refuse rather than substitute LRU. Other
+P28 restrictions (bounded graph/resident counts, ordinary full
+selection, no external intermediate/compact bindings) remain.
+Actual allocation failures, fallback execution, hidden driver
+residency and elapsed-time maintenance are not simulated. No
+qualified default changes.
+
 ## Runtime policy switches
 
 Startup resolves the experimental policy dependencies before execution. A
@@ -751,6 +776,7 @@ when the variable is unset.
 | `TYPHON_EFFECT_GPU_SAMPLE_INTERVAL` | `1`–`16` | `1` | Opt-in stride after eight graph attempts for standalone P7 diagnostics; dependent policies retain continuous timing. |
 | `TYPHON_EFFECT_LAZY_RESIDENCY_FORECAST` | `1` | unset | Requires P27/P28; bypasses forecasts that cannot influence the admission decision. |
 | `TYPHON_EFFECT_INCREMENTAL_RESIDENCY_FORECAST` | `1` | unset | Requires P22/P28; memoized indexed allocation schedule and shared-prefix simulation with P28 fallback. |
+| `TYPHON_EFFECT_POLICY_RESIDENCY_FORECAST` | `1` | unset | Requires P28 and P18; uses live eviction ranking and frozen recreation history instead of LRU. |
 | `TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION` | `1` | unset | Extends P27 with a bounded metadata-only LRU churn forecast and additional non-regression guard. |
 | `TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION` | `1` | unset | Guards P26 with P25 and P24; requires no increase in conservative memory pressure proxies and a predicted benefit margin. |
 | `TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST` | `1` | unset | Requires P25, P24 and explicitly enabled P27 pressure guard; experimental complete target capture plus blur cost ranking; not qualified for promotion. |

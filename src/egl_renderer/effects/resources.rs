@@ -820,50 +820,13 @@ impl EffectResourcePool {
                 unobserved,
             ));
         }
-        if cost_forecast.is_some() {
-            // Greedy lost recreation value per byte freed. Exact integer
-            // ratios avoid floating point and preserve a stable tie-break.
-            candidates.sort_unstable_by(|a, b| {
-                (u128::from(a.6) * u128::from(b.4))
-                    .cmp(&(u128::from(b.6) * u128::from(a.4)))
-                    .then_with(|| a.cmp(b))
-            });
-        } else {
-            candidates.sort_unstable();
-        }
-        let mut projected = self.current_bytes;
-        let mut count = 0;
-        for &(_, _, _, _, bytes, _, _, _) in &candidates {
-            if projected.saturating_add(requested_bytes) <= self.budget_bytes {
-                break;
-            }
-            projected = projected
-                .checked_sub(bytes)
-                .expect("idle bytes are included in pool accounting");
-            count += 1;
-        }
-        if cost_forecast.is_some() && count > 1 {
-            let needed = self
-                .current_bytes
-                .saturating_add(requested_bytes)
-                .saturating_sub(self.budget_bytes);
-            let prefix_loss = candidates[..count]
-                .iter()
-                .map(|c| u128::from(c.6))
-                .sum::<u128>();
-            // A single sufficient victim can avoid the fixed recreation
-            // cost and overshoot of a greedy multi-texture batch.
-            if let Some((i, _)) = candidates
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.4 >= needed && u128::from(c.6) < prefix_loss)
-                .min_by_key(|(_, c)| (c.6, c.4, c.0, c.1, c.2, c.3))
-            {
-                candidates.swap(0, i);
-                count = 1;
-                projected = self.current_bytes - candidates[0].4;
-            }
-        }
+        let (count, projected) = graph_eviction::select_victims(
+            &mut candidates,
+            self.current_bytes,
+            self.budget_bytes,
+            requested_bytes,
+            cost_forecast.is_some(),
+        );
         let selected = &candidates[..count];
         if selected.is_empty() {
             return;
@@ -1322,6 +1285,20 @@ impl EffectGlResourceCache {
         ) -> oblivion_one::effects::GraphPassId,
     ) -> Option<AdmissionChurn> {
         admission_churn::forecast(&self.pool, graph, skipped, aliases, retire)
+    }
+
+    pub(crate) fn forecast_policy_admission_churn(
+        &self,
+        graph: &CompiledFrameGraph,
+        skipped: &rustc_hash::FxHashSet<oblivion_one::effects::GraphPassId>,
+        aliases: &rustc_hash::FxHashSet<GraphTextureId>,
+        cost_aware: bool,
+        retire: impl FnMut(
+            &GraphTexturePlan,
+            oblivion_one::effects::GraphPassId,
+        ) -> oblivion_one::effects::GraphPassId,
+    ) -> Option<AdmissionChurn> {
+        admission_churn::forecast_policy(&self.pool, graph, skipped, aliases, cost_aware, retire)
     }
 
     pub(crate) fn forecast_incremental_admission_churn(
@@ -5019,6 +4996,102 @@ mod tests {
                 }));
         }
         graph
+    }
+
+    #[test]
+    fn policy_residency_forecast_matches_live_metadata_pool_with_frozen_history() {
+        use rustc_hash::FxHashSet;
+        for windows in [2, 3, 8] {
+            let mut graph = repeated_lifetime_graph(windows);
+            graph.textures.reverse();
+            let selected = graph.passes.iter().map(|p| p.id).collect::<Vec<_>>();
+            for budget in [60_000, 90_000, 160_000] {
+                for cost_aware in [false, true] {
+                    let mut pool = EffectResourcePool::with_budget(budget).unwrap();
+                    let external = pool.checkout(key(8, 8)).unwrap();
+                    let mut history = graph_eviction::RecreationHistory::default();
+                    for t in &graph.textures {
+                        if t.source != GraphTextureSource::Output {
+                            for _ in 0..4 {
+                                history.observe(
+                                    texture_key(t),
+                                    9000 + u64::from(t.width) * 40,
+                                    pool.clock,
+                                );
+                            }
+                        }
+                    }
+                    pool.recreation_history = Some(Box::new(history));
+                    for round in 0..4 {
+                        pool.scratch_residency.begin_frame();
+                        let extra = pool.checkout(key(12 + round, 16)).unwrap();
+                        pool.return_texture(extra).unwrap();
+                        if round % 2 == 0 {
+                            pool.scratch_residency.begin_frame();
+                        }
+                        let none = FxHashSet::default();
+                        let no_alias = FxHashSet::<GraphTextureId>::default();
+                        let predicted = admission_churn::forecast_policy(
+                            &pool,
+                            &graph,
+                            &none,
+                            &no_alias,
+                            cost_aware,
+                            |_, last| last,
+                        )
+                        .unwrap();
+                        let before = (
+                            pool.allocation_count,
+                            pool.eviction_count,
+                            pool.pressure_evicted_estimated_bytes,
+                        );
+                        pool.graph_eviction_forecast =
+                            graph_eviction::GraphEvictionForecast::prepare(
+                                &graph,
+                                &selected,
+                                &HashMap::default(),
+                                pool.current_bytes,
+                                pool.budget_bytes,
+                                cost_aware,
+                                &no_alias,
+                            );
+                        let mut leases = HashMap::default();
+                        for (i, p) in graph.passes.iter().enumerate() {
+                            if let Some(f) = pool.graph_eviction_forecast.as_mut() {
+                                f.advance(i);
+                            }
+                            for id in p.inputs.iter().copied().chain(p.output) {
+                                let t = find_graph_texture(&graph, id).unwrap();
+                                if t.source != GraphTextureSource::Output
+                                    && !leases.contains_key(&id)
+                                {
+                                    leases.insert(id, pool.checkout(texture_key(t)).unwrap());
+                                }
+                            }
+                            for t in &graph.textures {
+                                if t.last_use == Some(p.id)
+                                    && let Some(l) = leases.remove(&t.id)
+                                {
+                                    pool.return_texture(l).unwrap();
+                                }
+                            }
+                        }
+                        assert!(leases.is_empty());
+                        pool.graph_eviction_forecast = None;
+                        assert_eq!(
+                            predicted.allocations,
+                            (pool.allocation_count - before.0) as u64
+                        );
+                        assert_eq!(predicted.evictions, (pool.eviction_count - before.1) as u64);
+                        assert_eq!(
+                            predicted.evicted_bytes,
+                            pool.pressure_evicted_estimated_bytes - before.2
+                        );
+                        assert!(pool.is_checked_out(external.id));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

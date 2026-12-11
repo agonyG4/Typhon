@@ -1363,6 +1363,63 @@ Reproduce:
 TYPHON_EFFECT_PROFILE=off TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1 cargo test --locked --bin oblivion-one benchmark_opportunity_admission_cost_headless -- --ignored --nocapture --test-threads=1
 ```
 
+## P38 policy-aware residency forecast qualification (2026-12-11)
+
+Extracted the existing live idle-victim batch ranking into a shared
+routine. The opt-in counterfactual shadow uses the same next-use
+ordering, scratch purpose/epoch/recurrence, integer recreation-loss
+ratios and single-sufficient-victim optimization. Uses the original
+full selected graph's P18 positions (even for successful chain
+elisions), snapshot recreation history and simulated pool clock.
+No GL work, no live pool mutation. P38 supersedes the LRU prefix
+simulator when enabled; decision-relevance bypasses still apply.
+Active P20 or nested eviction forecast and epoch wrap refuse;
+P28 eligibility/caps and P27 hard admission proofs are unchanged.
+Future GL allocation timing samples and failures remain unknowable.
+
+Metadata differential test against the real pool, with frozen
+recreation history: 2/3/8 windows, three budgets (60/90/160 kB),
+P18 and P18+P19, four successive frames per combination (72 cases).
+Reverse texture order, external busy lease, additional idle keys,
+alternating scratch epoch advancement. Allocation counts, eviction
+counts and evicted bytes match, external lease preserved. Existing
+P18 and P29 regression tests also passed.
+
+Debug GLES ABBA comparing P28 LRU (mode 7) and P38 (mode 8),
+both with actual P18/P19 enabled and P27 pressure comparison.
+P30/P37 disabled for this experiment so the forecasts actually
+run. 12 training + 64 frames per phase, first 16 excluded,
+RTX 3060 Ti/i5-10400F, 90 kB budget. 304 GPU records including
+training, no dropped/disjoint. Output/budget/lease checks pass.
+
+| Metric (96 measured frames/policy) | LRU | Policy-aware |
+| --- | ---: | ---: |
+| Exact chosen allocation count | 0/96 | 96/96 |
+| Exact chosen eviction count | 0/96 | 94/96 |
+| Allocation sum of absolute errors | 225 | 0 |
+| Eviction sum of absolute errors | 234 | 2 |
+| Predicted/actual total allocations | 609/384 | 385/385 |
+| Predicted/actual total evictions | 618/384 | 385/385 |
+| Host p50/p95 (us) | 3227.840/3989.071 | 3695.640/4717.426 |
+| GPU p50/p95 (us) | 2219.520/2989.056 | 2497.536/3775.488 |
+| Small/large owner choices | 9/87 | 9/87 |
+| Passes/acquisitions | 19/15 | 19/15 |
+
+The policy-aware model substantially improves counter accuracy on
+this fixture; it is not a proof of all future pool behavior. The
+two nonmatching eviction frames show the remaining approximation.
+No net performance benefit: host median +14.5%, GPU median +12.5%
+in this debug run. Independent recreation histories and desktop
+activity prevent causal attribution of GPU differences. The nominal
+and guarded budget paths remain authoritative. Keep P38 opt-in;
+P39 must distinguish prediction accuracy from frame latency and
+qualify only decision-relevant configurations in release.
+
+Reproduce:
+```bash
+TYPHON_EFFECT_PROFILE=off TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1 cargo test --locked --bin oblivion-one benchmark_policy_residency_forecast_headless -- --ignored --nocapture --test-threads=1
+```
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

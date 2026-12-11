@@ -3910,6 +3910,12 @@ fn benchmark_opportunity_admission_cost_headless() {
     admission_residency_benchmark(&[5, 6, 6, 5]);
 }
 
+#[test]
+#[ignore = "manual policy-faithful residency forecast A/B"]
+fn benchmark_policy_residency_forecast_headless() {
+    admission_residency_benchmark(&[7, 8, 8, 7]);
+}
+
 fn admission_residency_benchmark(modes: &[u8]) {
     let fixture = native_three_checkpoint_fixture();
     let (graph, registry) = selective_admission_graph(fixture);
@@ -3978,8 +3984,11 @@ fn admission_residency_benchmark(modes: &[u8]) {
         harness
             .renderer
             .effect_runtime
-            .incremental_residency_forecast = mode >= 4;
-        harness.renderer.effect_runtime.lazy_residency_forecast = mode >= 5;
+            .incremental_residency_forecast = (4..=6).contains(&mode);
+        harness.renderer.effect_runtime.lazy_residency_forecast = (5..=6).contains(&mode);
+        harness.renderer.effect_runtime.graph_eviction_forecast = mode >= 7;
+        harness.renderer.effect_runtime.cost_aware_eviction = mode >= 7;
+        harness.renderer.effect_runtime.policy_residency_forecast = mode == 8;
         harness.renderer.effect_runtime.opportunity_admission_cost = mode == 6;
         let mut cost_bypassed = 0;
         let mut bypassed = 0;
@@ -4045,7 +4054,10 @@ fn admission_residency_benchmark(modes: &[u8]) {
             }
             if let Some((base, alternative)) = stats.residency_admission_forecasts {
                 forecasts += 1;
-                assert_eq!(stats.residency_shared_prefix.is_some(), mode >= 4);
+                assert_eq!(
+                    stats.residency_shared_prefix.is_some(),
+                    (4..=6).contains(&mode)
+                );
                 let chosen = if stats.capture_aware_admission_cost_used {
                     alternative
                 } else {
@@ -4087,7 +4099,7 @@ fn admission_residency_benchmark(modes: &[u8]) {
                 stats.admission_cost_bypassed
             );
         }
-        if mode >= 5 {
+        if (5..=6).contains(&mode) {
             assert!(bypassed + cost_bypassed > 0);
             assert_eq!(forecasts + bypassed, checked);
         } else if mode >= 3 {
