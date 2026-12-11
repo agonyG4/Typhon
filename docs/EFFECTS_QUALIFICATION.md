@@ -848,6 +848,81 @@ or native DRM qualification. Remains opt-in.
 TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1 TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION=0 TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION=0 TYPHON_EFFECT_INCREMENTAL_RESIDENCY_FORECAST=0 TYPHON_EFFECT_LAZY_RESIDENCY_FORECAST=0 cargo test --locked --bin oblivion-one benchmark_lazy_residency_forecast_headless -- --ignored --nocapture --test-threads=1
 ```
 
+## P31 integrated render graph audit (2026-12-11)
+
+Reviewed the P0-P30 compiler/demand memoization contracts, frame-local
+sharing provenance, inclusive resource lifetimes and transactional
+admission, idle-only eviction and completion-scoped advisory reuse,
+cost history eligibility and counterfactual forecast gates. Corrected
+three concrete inconsistencies:
+
+* P20 now drains residency counters on end, never re-reporting a prior
+  graph's stats. A prepared session records its owned residency scope;
+  nested lifecycle work cannot replace or end the outer pool scope.
+  Nested pool operations are attributed to the outer residency scope
+  until its owner finishes. This remains advisory, not a fence.
+* P22 memoized fallback peak returns zero for an empty pass list just
+  like the reference estimator, even if unused texture slots remain.
+
+Three dedicated regression tests passed. Combined real GLES debug
+test compares Legacy/unshared with Regional and P11-P30 runtime flags
+enabled, with GPU timing on, once with P7 cost model on and once off.
+Four scenarios, 12 frames per policy and scenario, 192 total frames.
+Each frame compares output bytes against the independent unoptimized
+reference, checks hard budget, zero outstanding graph leases and
+ended residency scope. The full-stack test is reproducible:
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1 cargo test --locked --bin oblivion-one render_graph_audit_combined_profile -- --ignored --nocapture --test-threads=1
+# Repeat with TYPHON_EFFECT_GPU_COST_MODEL=0.
+```
+
+RTX 3060 Ti, 160x120 fixture, last-frame pass counts and estimated
+pool high-water marks:
+
+| Scenario | Baseline passes | Combined passes | Baseline peak bytes | Combined peak bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Four blur effects, 60 kB | 24 | 24 | 59840 | 59328 |
+| Four blur effects, 90 kB | 24 | 19 | 89536 | 89344 |
+| Four blur effects, 128 MiB | 24 | 14 | 109504 | 109504 |
+| Two scalar effects, 128 MiB, P7 on | 14 | 13 | 64960 | 64960 |
+| Two scalar effects, 128 MiB, P7 off | 14 | 13 | 64960 | 29680 |
+
+The scalar fixture exercised ten compact bindings with P7 off; with
+P7 on the existing physical-format exclusion correctly suppressed P21.
+The all-flag regional repair regression also passed: a certified 4x4
+surface change repaired 36 pixels rather than the original 19200,
+with exact full-capture reference pixels and equality in presentation
+repair. These are narrow, headless correctness tests, not whole-system
+release, actual VRAM or native DRM timing measurements. The full-profile
+test exercises no scene changes except the separate repair regression;
+dynamic lifecycle, animation, multiple outputs and presentation failures
+still need native integration qualification.
+
+### Promotion review
+
+* P0-P6 default structural changes retain their existing behavior; P4
+  regional remains a promotion candidate, subject to release/native A/B.
+* P11-P17 and P22-P24 have conservative validity and budget gates and
+  favorable isolated measurements. Prioritize these for the first
+  release/native profile. P11 still needs native damage-authority
+  qualification across discarded/unpresented frames and mode changes.
+* P18/P19 reduce churn under pressure but timing trade-offs remain;
+  qualify together against the same resource pressure and driver.
+* P20 stays advisory, with uncertain measured performance. P21 is a
+  special-case exact scalar optimization, mutually excluded with P7.
+  P7/P8 are not qualified for authoritative scheduling.
+* P25 is a blur-only estimated benefit, not measured end-to-end
+  counterfactual savings. P26 had repeatable unfavorable ranking and
+  timing; P27 restores conservative selection at added planning cost.
+  P28/P29 model approximate LRU, not exact P18/P19/P20 behavior; P30
+  bypasses irrelevant forecasts but does not establish net gains.
+  Leave P26-P30 off for the initial production profile.
+* Do not enable every flag simultaneously as a production decision:
+  the combined correctness test cannot establish latency improvements
+  or cover all combinations of runtime state. No defaults, launch
+  environment, installed binary or running session were modified.
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

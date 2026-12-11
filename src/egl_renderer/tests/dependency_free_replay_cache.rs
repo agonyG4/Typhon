@@ -2838,7 +2838,9 @@ fn gpu_residency_real_gl_prefers_completed_texture() {
     }
     runtime.effect_resources.release(b.clone()).unwrap();
     assert!(runtime.effect_gpu_profiler.end_graph(gl, Some(scope)));
-    runtime.effect_resources.end_gpu_residency();
+    runtime
+        .effect_resources
+        .end_gpu_residency(scope.residency_scope_id());
     unsafe {
         gl.finish();
     }
@@ -2870,7 +2872,9 @@ fn gpu_residency_real_gl_prefers_completed_texture() {
     runtime.effect_resources.release(ready).unwrap();
     runtime.effect_resources.release(unobserved).unwrap();
     assert!(runtime.effect_gpu_profiler.end_graph(gl, Some(next)));
-    let stats = runtime.effect_resources.end_gpu_residency();
+    let stats = runtime
+        .effect_resources
+        .end_gpu_residency(next.residency_scope_id());
     assert_eq!(
         (
             stats.ready_reuses,
@@ -4020,6 +4024,162 @@ fn admission_residency_benchmark(modes: &[u8]) {
         } else {
             assert_eq!(checked, 0);
             assert_eq!(calibrated, if enabled { 64 } else { 0 });
+        }
+    }
+}
+
+/// Full-stack profile exercise in an isolated context, not the live DRM
+/// session. Timing can be enabled externally to cover P7/P12/P20/P25-P30.
+#[test]
+#[ignore = "manual combined render graph profile qualification"]
+fn render_graph_audit_combined_profile() {
+    use oblivion_one::effects::{
+        EffectDemandPlannerPolicy, plan_effect_execution_demand_with_policy_and_diagnostics,
+    };
+    let fixture = native_three_checkpoint_fixture();
+    let full = EffectRegion::from_rect(fixture.output_bounds);
+    let sig = signatures(fixture.scene, None);
+    for (scalar, budget) in [
+        (false, 60_000),
+        (false, 90_000),
+        (false, 128 * 1024 * 1024),
+        (true, 128 * 1024 * 1024),
+    ] {
+        let (graph, registry) = if scalar {
+            adaptive_texture_format_graph_with_instances(fixture, true, 2, 2)
+        } else {
+            selective_admission_graph(fixture)
+        };
+        let mut reference: Option<Vec<u8>> = None;
+        for enabled in [false, true] {
+            let mut harness = new_regional_replay_harness(fixture);
+            harness.renderer.set_effect_registry(registry.clone());
+            let rt = &mut harness.renderer.effect_runtime;
+            rt.effect_resources = EffectGlResourceCache::with_budget(budget).unwrap();
+            rt.regional_replay_capture = enabled;
+            rt.adaptive_capture_cost = enabled;
+            rt.shared_capture_dedup = enabled;
+            rt.shared_blur_dedup = enabled;
+            rt.whole_chain_dedup = enabled;
+            rt.adaptive_graph_resources = enabled;
+            rt.selective_resource_admission = enabled;
+            rt.graph_eviction_forecast = enabled;
+            rt.cost_aware_eviction = enabled;
+            rt.gpu_aware_residency = enabled;
+            rt.adaptive_texture_formats = enabled;
+            rt.physical_plan_memo = enabled;
+            rt.incremental_sharing_plan = enabled;
+            rt.incremental_resource_admission = enabled;
+            rt.adaptive_admission_cost = enabled;
+            rt.capture_aware_admission_cost = enabled;
+            rt.pressure_aware_admission = enabled;
+            rt.residency_aware_admission = enabled;
+            rt.incremental_residency_forecast = enabled;
+            rt.lazy_residency_forecast = enabled;
+            if scalar {
+                adaptive_texture_format_pattern(&harness, fixture, 7);
+            }
+            let policy = if enabled {
+                EffectDemandPlannerPolicy::Regional
+            } else {
+                EffectDemandPlannerPolicy::Legacy
+            };
+            let (demand, _) = plan_effect_execution_demand_with_policy_and_diagnostics(
+                &graph, &full, true, false, policy,
+            );
+            let selection = effects::select_effect_execution(&graph, &demand);
+            let mut last_stats = None;
+            for frame in 1..=12 {
+                let trace = effects::EffectExecutionTrace::disabled_for_test().with_frame_context(
+                    Some(frame),
+                    None,
+                    None,
+                    None,
+                );
+                harness.renderer.effect_runtime.effect_trace = trace;
+                set_current_snapshot(&mut harness.renderer, &sig);
+                harness
+                    .renderer
+                    .effect_runtime
+                    .effect_resources
+                    .begin_checkpoint_frame();
+                let stats = effects::execute_effect_graph_with_debug_config(
+                    &mut harness.renderer,
+                    &graph,
+                    OutputFramebufferOrigin::TopLeftScanout,
+                    &diagnostic_repaint_plan_for_repairs_in_size(
+                        &[fixture.repair],
+                        true,
+                        fixture.output_size,
+                    ),
+                    &demand,
+                    &selection,
+                    replay_config(),
+                )
+                .unwrap();
+                unsafe {
+                    harness.gl.finish();
+                }
+                harness
+                    .renderer
+                    .effect_runtime
+                    .effect_gpu_profiler
+                    .collect(&harness.gl, &trace);
+                let metrics = harness.renderer.effect_runtime.effect_resources.metrics();
+                assert_eq!(metrics.checked_out_texture_count, 0);
+                assert!(metrics.peak_bytes <= budget);
+                assert!(
+                    !harness
+                        .renderer
+                        .effect_runtime
+                        .effect_resources
+                        .gpu_residency_active()
+                );
+                if enabled && frame > 1 {
+                    assert!(stats.physical_plan_memo_hit);
+                }
+                let pixels = read_diagnostic_pixels(&harness);
+                if let Some(expected) = reference.as_ref() {
+                    assert_pixel_buffers_match(expected, &pixels);
+                } else {
+                    reference = Some(pixels);
+                }
+                last_stats = Some(stats);
+            }
+            let stats = last_stats.unwrap();
+            let cost = harness
+                .renderer
+                .effect_runtime
+                .effect_gpu_profiler
+                .cost_model_enabled();
+            if scalar && enabled && cost {
+                assert_eq!(stats.compact_texture_bindings, 0);
+            }
+            if scalar
+                && enabled
+                && !cost
+                && harness
+                    .gl
+                    .supported_extensions()
+                    .contains("GL_EXT_color_buffer_float")
+            {
+                assert!(stats.compact_texture_bindings > 0);
+            }
+            println!(
+                "combined_profile scalar={scalar} budget={budget} enabled={enabled} cost={cost} passes={} shared_chains={} compact={} peak={} calibrated={} pressure_checked={} bypassed={}",
+                stats.passes,
+                stats.whole_chain_reuses,
+                stats.compact_texture_bindings,
+                harness
+                    .renderer
+                    .effect_runtime
+                    .effect_resources
+                    .metrics()
+                    .peak_bytes,
+                stats.adaptive_admission_cost_used,
+                stats.pressure_admission_checked,
+                stats.residency_forecast_bypassed
+            );
         }
     }
 }

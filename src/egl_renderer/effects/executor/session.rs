@@ -19,6 +19,7 @@ pub(in crate::egl_renderer) struct PreparedEffectGraphExecution<'a> {
     checkpoint_preparations: HashMap<GraphTextureId, CheckpointCapturePreparation>,
     shared_captures: super::shared_capture::SharedCapturePlan,
     graph_scope: Option<super::super::gpu_timing::GraphTimingScope>,
+    residency_scope: Option<u64>,
     promote_checkpoint_cache: bool,
     lifecycle_trace_summary: Option<FrameTraceSummary>,
     overlay_rects: Vec<OutputRect>,
@@ -520,6 +521,7 @@ pub(crate) fn prepare_effect_graph_execution_with_external_bindings<'a>(
         checkpoint_preparations: cached.preparations,
         shared_captures,
         graph_scope: None,
+        residency_scope: None,
         promote_checkpoint_cache: true,
         lifecycle_trace_summary: None,
         overlay_rects: Vec::new(),
@@ -570,6 +572,7 @@ pub(crate) fn prepare_lifecycle_effect_graph_execution<'a>(
         checkpoint_preparations: HashMap::default(),
         shared_captures: Default::default(),
         graph_scope: None,
+        residency_scope: None,
         promote_checkpoint_cache: false,
         lifecycle_trace_summary: Some(trace_summary),
         overlay_rects: Vec::new(),
@@ -643,11 +646,12 @@ fn execute_prepared_effect_graph_core_impl(
             .runtime
             .effect_gpu_profiler
             .residency_completion_history()
-    {
-        context
+        && context
             .runtime
             .effect_resources
-            .begin_gpu_residency(scope.residency_scope_id(), history);
+            .begin_gpu_residency(scope.residency_scope_id(), history)
+    {
+        prepared.residency_scope = Some(scope.residency_scope_id());
     }
     prepared.graph_scope = graph_scope;
     let mut result = execute_graph_passes_inner(
@@ -742,8 +746,8 @@ pub(crate) fn finish_prepared_effect_graph_execution(
         .runtime
         .effect_trace
         .frame_boundary("effect_graph_release", "end", trace_summary);
-    if context.runtime.gpu_aware_residency {
-        let residency = context.runtime.effect_resources.end_gpu_residency();
+    if let Some(scope) = prepared.residency_scope.take() {
+        let residency = context.runtime.effect_resources.end_gpu_residency(scope);
         if let Ok(stats) = &mut execution_result {
             stats.gpu_residency = residency;
         }

@@ -124,6 +124,10 @@ impl PhysicalResourcePlan {
         graph: &CompiledFrameGraph,
         release_at: impl FnMut(&GraphTexturePlan, GraphPassId) -> GraphPassId,
     ) -> Result<u64, EffectResourceError> {
+        // Preserve the reference estimator's empty-execution semantics.
+        if graph.passes.is_empty() {
+            return Ok(0);
+        }
         self.fallback
             .get_or_init(|| PreparedFallbackLifetimes::new(graph))
             .as_ref()

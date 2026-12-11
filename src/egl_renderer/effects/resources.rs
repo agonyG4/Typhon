@@ -1222,21 +1222,29 @@ impl EffectGlResourceCache {
         result.and(cleanup)
     }
 
+    /// Only the first active graph owns the advisory pool scope. Nested
+    /// lifecycle work may use the same pool but cannot overwrite its owner.
     pub(crate) fn begin_gpu_residency(
         &mut self,
         scope: u64,
         history: super::gpu_timing::GraphCompletionHistory,
-    ) {
-        self.pool
-            .gpu_residency
-            .get_or_insert_with(Default::default)
-            .begin(scope, history);
+    ) -> bool {
+        if scope == 0 {
+            return false;
+        }
+        let residency = self.pool.gpu_residency.get_or_insert_with(Default::default);
+        if residency.scope() != 0 {
+            return false;
+        }
+        residency.begin(scope, history);
+        true
     }
 
-    pub(crate) fn end_gpu_residency(&mut self) -> GpuResidencyStats {
+    pub(crate) fn end_gpu_residency(&mut self, scope: u64) -> GpuResidencyStats {
         self.pool
             .gpu_residency
             .as_mut()
+            .filter(|r| scope != 0 && r.scope() == scope)
             .map_or_else(Default::default, |r| r.end())
     }
 
@@ -5134,6 +5142,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn render_graph_audit_nested_residency_scope_cannot_replace_or_end_owner() {
+        use crate::egl_renderer::effects::gpu_timing::GraphCompletionHistory;
+        let mut cache = EffectGlResourceCache::with_budget(128 * 1024 * 1024).unwrap();
+        assert!(!cache.begin_gpu_residency(0, GraphCompletionHistory::default()));
+        assert!(cache.begin_gpu_residency(1, GraphCompletionHistory::default()));
+        assert!(!cache.begin_gpu_residency(2, GraphCompletionHistory::default()));
+        assert_eq!(cache.end_gpu_residency(2), GpuResidencyStats::default());
+        assert!(cache.gpu_residency_active());
+        assert_eq!(cache.end_gpu_residency(0), GpuResidencyStats::default());
+        assert!(cache.gpu_residency_active());
+        cache.end_gpu_residency(1);
+        assert!(!cache.gpu_residency_active());
+        assert!(cache.begin_gpu_residency(3, GraphCompletionHistory::default()));
+        assert_eq!(cache.end_gpu_residency(1), GpuResidencyStats::default());
+        assert!(cache.gpu_residency_active());
+        cache.end_gpu_residency(3);
+        assert!(!cache.gpu_residency_active());
+    }
+
+    #[test]
+    fn render_graph_audit_empty_graph_memo_matches_reference() {
+        let mut graph = repeated_lifetime_graph(2);
+        graph.passes.clear();
+        let mut cache = EffectGlResourceCache::with_budget(128 * 1024 * 1024).unwrap();
+        let (plan, _) = cache.physical_resource_plan(&graph, true);
+        let plan = plan.unwrap();
+        assert_eq!(plan.peak(), Ok(0));
+        assert_eq!(
+            plan.fallback_peak(&graph, |_, last| last),
+            estimate_graph_fallback_peak(&graph, |_, last| last)
+        );
+        assert_eq!(
+            plan.fallback_peak(&graph, |_, _| panic!("empty execution has no releases")),
+            Ok(0)
+        );
     }
 
     #[test]

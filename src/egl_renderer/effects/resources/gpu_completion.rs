@@ -30,7 +30,7 @@ impl GpuResidency {
     }
     pub(super) fn end(&mut self) -> GpuResidencyStats {
         self.scope = 0;
-        self.stats
+        std::mem::take(&mut self.stats)
     }
     pub(super) fn scope(&self) -> u64 {
         self.scope
@@ -134,6 +134,20 @@ mod tests {
         let _ = pool.checkout(key()).unwrap();
         assert_eq!(pool.gpu_residency.as_mut().unwrap().end().unknown_reuses, 1);
     }
+    #[test]
+    fn render_graph_audit_residency_end_does_not_repeat_previous_scope() {
+        let mut pool = EffectResourcePool::with_budget(128).unwrap();
+        let texture = pool.checkout(key()).unwrap();
+        pool.return_texture(texture).unwrap();
+        let mut residency = GpuResidency::default();
+        residency.begin(1, GraphCompletionHistory::default());
+        assert_eq!(residency.choose(&pool.textures[&key()]), Some(0));
+        assert_eq!(residency.end().unknown_reuses, 1);
+        assert_eq!(residency.end(), GpuResidencyStats::default());
+        residency.begin(2, GraphCompletionHistory::default());
+        assert_eq!(residency.end(), GpuResidencyStats::default());
+    }
+
     #[test]
     fn gpu_residency_history_expiry_is_unknown_and_unobserved_is_advisory() {
         let mut pool = EffectResourcePool::with_budget(64).unwrap();
