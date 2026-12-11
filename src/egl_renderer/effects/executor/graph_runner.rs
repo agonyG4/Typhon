@@ -698,6 +698,7 @@ pub(super) fn execute_graph_passes_inner(
         stats.residency_admission_rejected,
     ) = shared_captures.residency_guard_status();
     stats.residency_shared_prefix = shared_captures.residency_shared_prefix();
+    stats.residency_forecast_bypassed = shared_captures.residency_forecast_bypassed();
     if renderer.runtime.effect_trace.enabled()
         && let Some((base, alternative)) = stats.residency_admission_forecasts
     {
@@ -705,6 +706,9 @@ pub(super) fn execute_graph_passes_inner(
             "typhon effect: event=residency_admission_forecast baseline={base:?} alternative={alternative:?} rejected={}",
             stats.residency_admission_rejected
         );
+    }
+    if renderer.runtime.effect_trace.enabled() && stats.residency_forecast_bypassed {
+        eprintln!("typhon effect: event=residency_admission_forecast_bypassed");
     }
     stats.capture_aware_admission_cost_used = shared_captures.capture_cost_ranking_used();
     stats.adaptive_admission_cost_used = shared_captures.adaptive_cost_ranking_used();

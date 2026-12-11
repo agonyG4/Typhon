@@ -812,6 +812,42 @@ cargo test --locked --bin oblivion-one egl_renderer::effects::resources::tests::
 TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1 TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION=0 TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION=0 TYPHON_EFFECT_INCREMENTAL_RESIDENCY_FORECAST=0 cargo test --locked --bin oblivion-one benchmark_incremental_residency_forecast_headless -- --ignored --nocapture --test-threads=1
 ```
 
+## P30 lazy residency forecast qualification (2026-12-11)
+
+Same-binary debug GLES ABBA comparison P29 vs P30, with P25-P29
+enabled in both measured policies and P30 toggled internally. Each
+phase trains 12 ordinary unshared frames at default budget, replaces
+the pool with a 90 kB pool, then executes 64 frames with 16 warmup
+frames excluded. RTX 3060 Ti / i5-10400F, interleaved 160x120
+four-effect fixture. 304 GPU records, 96 measured frames per policy,
+zero dropped/disjoint spans.
+
+| Metric | P29 | P30 |
+| --- | ---: | ---: |
+| Host p50/p95 (us) | 4002.506/5916.886 | 3966.493/5799.781 |
+| Graph GPU p50/p95 (us) | 2249.216/3527.680 | 2421.760/3856.384 |
+| Residency forecast pairs (measured) | 96 | 0 |
+| Bypassed forecasts (measured) | 0 | 96 |
+| P27 rejections | 95 | 92 |
+| Small/large group choices | 95/1 | 91/5 |
+| Passes / acquisitions | 19/15 | 19/15 |
+| Evictions per phase | 511 | 511 |
+
+All pixel, lease, budget and bypass invariants passed. The truth-table
+unit test covers identical, pressure-approved and rejected alternatives
+with both policies. All measured P30 alternatives were rejected or
+identical; a pressure-approved different alternative still uses the
+existing forecast gate, but was not observed in this GLES fixture.
+Forecast work was removed completely in this workload, without
+relaxing selection criteria. Host median was 0.9% lower and GPU
+median was 7.7% higher. Independent adaptive histories and system
+memory pressure prevent a causal frame-latency comparison. No release
+or native DRM qualification. Remains opt-in.
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1 TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION=0 TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION=0 TYPHON_EFFECT_INCREMENTAL_RESIDENCY_FORECAST=0 TYPHON_EFFECT_LAZY_RESIDENCY_FORECAST=0 cargo test --locked --bin oblivion-one benchmark_lazy_residency_forecast_headless -- --ignored --nocapture --test-threads=1
+```
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

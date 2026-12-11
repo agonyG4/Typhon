@@ -34,6 +34,7 @@ pub(crate) struct EffectExecutionStats {
     )>,
     pub residency_admission_rejected: bool,
     pub residency_shared_prefix: Option<usize>,
+    pub residency_forecast_bypassed: bool,
     pub shared_admitted_owner_bytes: u64,
     pub shared_blur_saved_pixels: u64,
     pub shared_capture_saved_pixels: u64,

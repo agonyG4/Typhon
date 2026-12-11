@@ -589,6 +589,27 @@ shared by the pair (or all events of a single selection), and is absent
 on the old path. This is a CPU optimization of the existing approximation,
 not a new physical eviction policy or a GPU-stall predictor. Opt-in.
 
+### Lazy residency forecast
+
+`TYPHON_EFFECT_LAZY_RESIDENCY_FORECAST=1` avoids decision-irrelevant
+P28/P29 counterfactual simulations. With the P27 guard active, the
+alternative owner set is first compared with the baseline and checked
+against the existing pressure/benefit criteria. Identical selections
+and alternatives rejected by P27 do not require any residency
+forecast. A genuinely different pressure-approved alternative still
+requires the full P28/P29 churn check, including its conservative
+fallback and unavailable-forecast behavior. The choice of owner set,
+hard-budget certification, GPU work and leases are unchanged for the
+same graph and evidence. This policy changes only the order and amount
+of CPU planning and optional telemetry.
+
+`residency_forecast_bypassed` records the short-circuit and the
+`residency_admission_forecast_bypassed` trace explains the absence
+of counterfactual counts. Disable the policy for diagnostic runs
+requiring forecasts even for rejected alternatives. The bypass is
+independent of whether the graph would have met the later forecast
+eligibility restrictions. Opt-in pending release/native qualification.
+
 ## Runtime policy switches
 
 Effect behavior is controlled by environment variables read at startup. The
@@ -604,6 +625,7 @@ when the variable is unset.
 | `TYPHON_INCREMENTAL_GRAPH_COMPILE` | `0` disables | enabled | Damage-only graph refresh; exact-key lookup and full lowering remain available. |
 | `TYPHON_EFFECT_GPU_COST_MODEL` | `1` | off | Requires GPU timing; observational only. |
 | `TYPHON_EFFECT_DEMAND_PLANNER` | `legacy`, `regional` | `legacy` | Unrecognized values fall back to `legacy`. `astreactl effects planner legacy\|regional` switches it at runtime. |
+| `TYPHON_EFFECT_LAZY_RESIDENCY_FORECAST` | `1` | unset | Requires P27/P28; bypasses forecasts that cannot influence the admission decision. |
 | `TYPHON_EFFECT_INCREMENTAL_RESIDENCY_FORECAST` | `1` | unset | Requires P22/P28; memoized indexed allocation schedule and shared-prefix simulation with P28 fallback. |
 | `TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION` | `1` | unset | Extends P27 with a bounded metadata-only LRU churn forecast and additional non-regression guard. |
 | `TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION` | `1` | unset | Guards P26 with P25 and P24; requires no increase in conservative memory pressure proxies and a predicted benefit margin. |

@@ -3836,6 +3836,12 @@ fn benchmark_incremental_residency_forecast_headless() {
     admission_residency_benchmark(&[3, 4, 4, 3]);
 }
 
+#[test]
+#[ignore = "manual decision-relevant residency forecast A/B"]
+fn benchmark_lazy_residency_forecast_headless() {
+    admission_residency_benchmark(&[4, 5, 5, 4]);
+}
+
 fn admission_residency_benchmark(modes: &[u8]) {
     let fixture = native_three_checkpoint_fixture();
     let (graph, registry) = selective_admission_graph(fixture);
@@ -3904,7 +3910,9 @@ fn admission_residency_benchmark(modes: &[u8]) {
         harness
             .renderer
             .effect_runtime
-            .incremental_residency_forecast = mode == 4;
+            .incremental_residency_forecast = mode >= 4;
+        harness.renderer.effect_runtime.lazy_residency_forecast = mode == 5;
+        let mut bypassed = 0;
         let mut forecasts = 0;
         let mut checked = 0;
         let mut rejected = 0;
@@ -3943,9 +3951,18 @@ fn admission_residency_benchmark(modes: &[u8]) {
             if i == 63 {
                 assert_pixel_buffers_match(&reference, &read_diagnostic_pixels(&harness));
             }
+            if stats.residency_forecast_bypassed {
+                bypassed += 1;
+                assert_eq!(mode, 5);
+                assert!(stats.pressure_admission_checked);
+                assert!(!stats.capture_aware_admission_cost_used);
+                assert!(!stats.residency_admission_rejected);
+                assert!(stats.residency_admission_forecasts.is_none());
+                assert!(stats.residency_shared_prefix.is_none());
+            }
             if let Some((base, alternative)) = stats.residency_admission_forecasts {
                 forecasts += 1;
-                assert_eq!(stats.residency_shared_prefix.is_some(), mode == 4);
+                assert_eq!(stats.residency_shared_prefix.is_some(), mode >= 4);
                 let chosen = if stats.capture_aware_admission_cost_used {
                     alternative
                 } else {
@@ -3971,7 +3988,7 @@ fn admission_residency_benchmark(modes: &[u8]) {
                 );
             }
             println!(
-                "pressure_admission_bench frame={frame} mode={mode} warmup={} host_ns={host} calibrated={} owner_bytes={} fallback_peak={:?} passes={} acquisitions={} evictions={} predicted_passes={} checked={} rejected={}",
+                "pressure_admission_bench frame={frame} mode={mode} warmup={} host_ns={host} calibrated={} owner_bytes={} fallback_peak={:?} passes={} acquisitions={} evictions={} predicted_passes={} checked={} rejected={} bypassed={} forecast={}",
                 i < 16,
                 stats.capture_aware_admission_cost_used,
                 stats.shared_admitted_owner_bytes,
@@ -3981,10 +3998,15 @@ fn admission_residency_benchmark(modes: &[u8]) {
                 m.eviction_count,
                 stats.cost_predicted_passes,
                 stats.pressure_admission_checked,
-                stats.pressure_admission_rejected
+                stats.pressure_admission_rejected,
+                stats.residency_forecast_bypassed,
+                stats.residency_admission_forecasts.is_some()
             );
         }
-        if mode >= 3 {
+        if mode == 5 {
+            assert!(bypassed > 0);
+            assert_eq!(forecasts + bypassed, checked);
+        } else if mode >= 3 {
             assert!(forecasts > 0, "eligible residency forecast never produced");
         } else {
             assert_eq!(forecasts, 0);

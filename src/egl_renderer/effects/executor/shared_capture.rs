@@ -174,6 +174,11 @@ fn pressure_safe_choice(base: AdmissionPressure, alternative: AdmissionPressure)
         && alternative.benefit.saturating_mul(5) >= base.benefit.saturating_mul(6)
 }
 
+// A forecast cannot change an identical decision or rescue a P27 rejection.
+fn residency_forecast_needed(lazy: bool, identical: bool, pressure_approved: bool) -> bool {
+    !lazy || (!identical && pressure_approved)
+}
+
 fn selection_pressure(
     groups: &[AdmissionGroup],
     selection: &AdmissionSelection,
@@ -261,6 +266,8 @@ pub(super) struct SharedCapturePlan {
     pressure_guard_rejected: bool,
     residency_guard: bool,
     incremental_residency: bool,
+    lazy_residency: bool,
+    residency_forecast_bypassed: bool,
     residency_shared_prefix: Option<usize>,
     residency_forecasts: Option<(AdmissionChurn, AdmissionChurn)>,
     residency_guard_rejected: bool,
@@ -311,6 +318,7 @@ impl SharedCapturePlan {
             pressure_guard: renderer.runtime.pressure_aware_admission,
             residency_guard: renderer.runtime.residency_aware_admission,
             incremental_residency: renderer.runtime.incremental_residency_forecast,
+            lazy_residency: renderer.runtime.lazy_residency_forecast,
             ..Self::default()
         };
         if graph
@@ -1012,6 +1020,10 @@ impl SharedCapturePlan {
         (self.pressure_guard_checked, self.pressure_guard_rejected)
     }
 
+    pub(super) fn residency_forecast_bypassed(&self) -> bool {
+        self.residency_forecast_bypassed
+    }
+
     pub(super) fn residency_shared_prefix(&self) -> Option<usize> {
         self.residency_shared_prefix
     }
@@ -1226,7 +1238,23 @@ impl SharedCapturePlan {
                         trial_limit,
                         |_, group| envelope.try_group(group, available),
                     );
+                    let identical = trial.0 == chosen.0;
+                    let pressure_approved = !identical
+                        && selection_pressure(&alternative, &chosen, base.exposure())
+                            .zip(selection_pressure(
+                                &alternative,
+                                &trial,
+                                envelope.exposure(),
+                            ))
+                            .is_some_and(|(a, b)| pressure_safe_choice(a, b));
+                    let need_forecast = residency_forecast_needed(
+                        self.lazy_residency,
+                        identical,
+                        pressure_approved,
+                    );
+                    self.residency_forecast_bypassed = self.residency_guard && !need_forecast;
                     if self.residency_guard
+                        && need_forecast
                         && forecast_eligible
                         && full_selection
                         && no_promotions
@@ -1305,16 +1333,9 @@ impl SharedCapturePlan {
                             self.residency_forecasts = fallback();
                         }
                     }
-                    if trial.0 == chosen.0 {
+                    if identical {
                         // Identical decision, no new policy authority.
-                    } else if selection_pressure(&alternative, &chosen, base.exposure())
-                        .zip(selection_pressure(
-                            &alternative,
-                            &trial,
-                            envelope.exposure(),
-                        ))
-                        .is_some_and(|(a, b)| pressure_safe_choice(a, b))
-                    {
+                    } else if pressure_approved {
                         if !self.residency_guard
                             || self
                                 .residency_forecasts
@@ -1539,6 +1560,19 @@ mod admission_tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn lazy_residency_forecast_only_runs_for_decision_relevant_alternatives() {
+        for identical in [false, true] {
+            for approved in [false, true] {
+                assert!(residency_forecast_needed(false, identical, approved));
+                assert_eq!(
+                    residency_forecast_needed(true, identical, approved),
+                    !identical && approved
+                );
+            }
+        }
+    }
+
     #[test]
     fn pressure_aware_admission_rejects_higher_memory_pressure_and_weak_benefit() {
         let base = AdmissionPressure {
