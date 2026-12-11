@@ -354,7 +354,8 @@ impl CursorMotionMailbox {
         };
         let freshness = sample.classify(job.output_id.get(), job.output_epoch.get(), owner.revision, original);
         let decision = match freshness {
-            MotionFreshness::Exact => AuthoritativeLatch::Exact,
+            MotionFreshness::Exact if self.authority.available() == Some(permit) => AuthoritativeLatch::Exact,
+            MotionFreshness::Exact => AuthoritativeLatch::Revoked,
             MotionFreshness::NewerPosition if allow_claim => {
                 match LateCursorMotion::for_classified_job(job, sample, owner.revision, *original, freshness) {
                     Some(proof) if self.claim(permit) => AuthoritativeLatch::Latched(proof),
@@ -452,10 +453,20 @@ impl CursorMotionMailbox {
         None
     }
 
+    /// Distinguish a stable absent authority from an interrupted read.
+    /// An interrupted read must not authorize a speculative fallback.
+    pub(super) fn observe_for_latch(&self) -> Result<Option<(CursorMotionPublication, MotionPermit)>, ()> {
+        let Some(permit) = self.authority.available() else {
+            return if self.sequence.load(Ordering::Acquire) & 1 == 0
+                && self.authority.available().is_none() { Ok(None) } else { Err(()) };
+        };
+        let sample = self.read_words().and_then(CursorMotionPublication::decode).ok_or(())?;
+        if self.authority.available() == Some(permit) { Ok(Some((sample, permit))) }
+        else { Err(()) }
+    }
+
     pub(super) fn authorized_sample(&self) -> Option<(CursorMotionPublication, MotionPermit)> {
-        let permit = self.authority.available()?;
-        let sample = CursorMotionPublication::decode(self.read_words()?)?;
-        (self.authority.available() == Some(permit)).then_some((sample, permit))
+        self.observe_for_latch().ok().flatten()
     }
 
     pub(super) fn sample(&self) -> Option<CursorMotionPublication> {
@@ -888,6 +899,27 @@ pub(super) mod tests {
         let decision = mailbox.claim_observed_motion(&job, mailbox.authorized_sample());
         assert_eq!(decision, AuthoritativeLatch::Unqualified);
         assert!(!decision.allows_preview());
+    }
+
+    #[test]
+    fn interrupted_observation_and_revoked_exact_sample_cannot_allow_preview() {
+        let (job, mut latest) = qualified_job();
+        let mailbox = CursorMotionMailbox::default();
+        assert_eq!(mailbox.observe_for_latch(), Ok(None));
+        let super::super::KmsCursorUpdate::Set(original) = job.cursor else { unreachable!() };
+        latest.state = original;
+        latest.desired_epoch = 80;
+        latest.revision = job.owners.cursor().unwrap().revision;
+        mailbox.publish(Some(latest));
+        let exact = mailbox.observe_for_latch().unwrap();
+        assert!(mailbox.select_observed_motion(&job, exact, true).1.allows_preview());
+        mailbox.revoke();
+        assert_eq!(mailbox.select_observed_motion(&job, exact, true).1, AuthoritativeLatch::Revoked);
+        // Simulate a writer preempted between revocation and publication.
+        mailbox.sequence.store(1, Ordering::Release);
+        assert_eq!(mailbox.observe_for_latch(), Err(()));
+        mailbox.sequence.store(2, Ordering::Release);
+        assert_eq!(mailbox.observe_for_latch(), Ok(None));
     }
 
     #[test]

@@ -311,7 +311,10 @@ impl KmsCommitExecutor for AtomicKmsWorkerExecutor {
                     matches!(error.raw_os_error(), Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)))
                 {
                     self.cursor_deltas_rejected.store(true, Ordering::Relaxed);
-                    submit(None)
+                    // The worker owns the frozen fallback for late motion.
+                    // Return the error so it can restore that state and retry
+                    // once, rather than retrying this optional override first.
+                    result
                 } else { result }
             },
             KmsPrimaryUpdate::Unchanged if !overlay.is_empty() => {

@@ -1706,9 +1706,12 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                                     job.presentation_timing, monotonic_now_ns(), budget)));
                         let observed = if job.owners.cursor().is_some()
                             && matches!(&job.cursor, KmsCursorUpdate::Set(state) if state.visible)
-                        { shared.cursor_motion.authorized_sample() } else { None };
-                        let (freshness, decision) = shared.cursor_motion.select_observed_motion(
-                            &job, observed, allow_claim);
+                        { shared.cursor_motion.observe_for_latch() } else { Ok(None) };
+                        let (freshness, decision) = match observed {
+                            Ok(observed) => shared.cursor_motion.select_observed_motion(&job, observed, allow_claim),
+                            Err(()) => (Some(super::cursor_motion::MotionFreshness::Unknown),
+                                super::cursor_motion::AuthoritativeLatch::Revoked),
+                        };
                         motion_freshness = freshness;
                         if allow_claim {
                             use super::cursor_motion::AuthoritativeLatch;
@@ -2925,6 +2928,39 @@ mod scaled_primary_probe_tests {
         ));
         assert_eq!(shared.metrics.snapshot().eventfd_writes, 2);
         assert_eq!(handle.drain_notified_events().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn authoritative_motion_reaches_worker_submission_and_exact_ack() {
+        use super::super::tests::{reserve_for_test, wait_for_fence_event, ScriptedExecutor};
+        let executor = Arc::new(ScriptedExecutor {
+            outcomes: Mutex::new(std::collections::VecDeque::from([Ok(())])),
+            submitted: Mutex::new(Vec::new()),
+        });
+        let handle = KmsCommitWorkerHandle::start(executor.clone()).unwrap();
+        let (job, latest) = super::super::cursor_motion::tests::qualified_job();
+        let identity = job.identity();
+        let tx = job.transaction_id;
+        let descriptor = job.owners.cursor().unwrap().transaction.clone();
+        let pause = handle.pause_after_freeze_for_test();
+        reserve_for_test(&handle, job.kind).enqueue(job).unwrap();
+        pause.wait_until_selected();
+        handle.shared.cursor_motion.publish(Some(latest));
+        pause.release();
+        let events = wait_for_fence_event(&handle, identity.token.get(),
+            |event| matches!(event, KmsWorkerEvent::Submitted { .. }));
+        let ownership = events.iter().find_map(|event| match event {
+            KmsWorkerEvent::Submitted { ownership } => Some(ownership), _ => None,
+        }).unwrap();
+        assert_eq!(ownership.job.identity(), identity);
+        assert_eq!(ownership.job.cursor, KmsCursorUpdate::Set(latest.state));
+        assert!(ownership.job.validate_submitted_against(&descriptor).is_ok());
+        assert_eq!(ownership.job.owners.cursor().unwrap().revision, latest.revision);
+        assert_eq!(handle.metrics_snapshot().cursor_motion_authoritative_latched, 1);
+        handle.ack_pageflip_identity(identity, tx).unwrap();
+        handle.request_quiesce();
+        handle.join().unwrap();
+        assert_eq!(*executor.submitted.lock().unwrap(), vec![identity.token.get()]);
     }
 
     #[test]
