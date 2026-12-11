@@ -1112,7 +1112,12 @@ impl KmsCommitJob {
         // A submitted position-only override is physical evidence, not a
         // replacement of the reactor's immutable logical transaction.
         if let Some(proof) = self.owners.late_motion() {
-            if !submitted || cursor_transaction != transaction || !proof.matches_job(self) {
+            let exact_carrier = if matches!(self.kind, AtomicCommitKind::CompositedPrimary { .. }) {
+                self.owners.primary().is_some_and(|owner| owner.transaction.as_ref() == transaction)
+            } else {
+                cursor_transaction == transaction
+            };
+            if !submitted || !exact_carrier || !proof.matches_job(self) {
                 return Err(KmsCommitPayloadError::CursorAssignmentMismatch);
             }
         } else if !cursor_matches {

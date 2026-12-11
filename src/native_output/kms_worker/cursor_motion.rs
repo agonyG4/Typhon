@@ -38,19 +38,56 @@ impl LateCursorMotion {
             CursorGeometryClass, CursorGeometryInput, normalize_cursor_geometry,
         };
         use crate::native_output::runtime::AtomicCommitKind;
-        let AtomicCommitKind::PlaneDelta { cursor_epoch, .. } = job.kind else {
-            return false;
-        };
         let Some(owner) = job.owners.cursor() else {
             return false;
         };
+        let CursorPlaneAssignment::Atomic { desired_epoch: cursor_epoch, state: Some(planned) } =
+            owner.transaction.planes().cursor() else { return false; };
+        let cursor_epoch = *cursor_epoch;
+        if planned != original { return false; }
+        // Combined latching is strictly limited to an already qualified
+        // complete composited primary, independent hardware cursor and no
+        // other plane writes. No extra test or provisional input authority.
+        match job.kind {
+            AtomicCommitKind::PlaneDelta { cursor_epoch: epoch, .. }
+                if epoch == cursor_epoch && owner.sidecar_id.is_none()
+                    && owner.transaction.id() == job.transaction_id
+                    && job.owners.primary().is_none()
+                    && matches!(job.primary, KmsPrimaryUpdate::Unchanged) => {}
+            AtomicCommitKind::CompositedPrimary { .. }
+                if job.primary_coverage.is_complete()
+                    && job.primary_geometry.is_none()
+                    && job.owners.primary().is_some_and(|primary| {
+                        primary.transaction.id() == job.transaction_id
+                            && if owner.sidecar_id.is_none() {
+                                primary.transaction == owner.transaction
+                            } else {
+                                owner.transaction.id() != primary.transaction.id()
+                                    && matches!(owner.transaction.content(),
+                                        crate::native_output::OutputTransactionContent::PlaneDelta { .. })
+                                    && matches!(owner.transaction.planes().primary(),
+                                        crate::native_output::PrimaryPlaneAssignment::Unchanged)
+                                    && owner.transaction.obligations().frame_batch_id().is_none()
+                                    && owner.transaction.obligations().direct_surface_id().is_none()
+                                    && owner.transaction.presentation_state_key() == primary.transaction.presentation_state_key()
+                            }
+                    })
+                    && matches!(&job.primary, KmsPrimaryUpdate::Framebuffer { framebuffer, .. }
+                        if Some(framebuffer.get()) != original.framebuffer_id)
+                    && !job.owners.deferred_cursor()
+                    && job.fixed_submit_window().is_some()
+                    && job.presentation_mode() == oblivion_one::compositor::OutputPresentationMode::Vsync => {}
+            _ => return false,
+        }
         let Some(key) = owner.capability_key else {
             return false;
         };
-        if owner.sidecar_id.is_some()
-            || job.cursor_pin.as_ref().is_some_and(|pin| pin.acquire_fence().is_some())
-            || owner.trace_reveal.is_some()
-            || owner.transaction.id() != job.transaction_id
+        if job.cursor_pin.as_ref().is_some_and(|pin| pin.acquire_fence().is_some()
+                || pin.client_source_identity().is_some())
+            || job.owners.trace_reveal().is_some()
+            || owner.transaction.output_id() != job.output_id
+            || owner.transaction.output_generation() != job.output_epoch.get()
+            || owner.transaction.reservation() != job.reservation
             || owner.transaction.client_cursor_presentation_key().is_some()
             || owner
                 .transaction
@@ -58,9 +95,8 @@ impl LateCursorMotion {
                 .presentation_feedback_batch_id()
                 .is_some()
             || owner.transaction.surface_damage().is_some()
-            || job.owners.primary().is_some()
             || job.owners.color().is_some()
-            || !matches!(job.primary, KmsPrimaryUpdate::Unchanged)
+            || job.owners.overlay().is_some()
             || !job.overlay.is_unchanged()
             || job.presentation_mode().is_async()
             || !matches!(
@@ -663,6 +699,61 @@ pub(super) mod tests {
             restored.original_revision
         );
         assert_eq!(job.identity(), identity);
+    }
+
+    fn combined_primary_fixture(sidecar: bool) -> (super::super::KmsCommitJob, CursorMotionPublication,
+        Arc<crate::native_output::OutputTransaction>) {
+        use super::super::{KmsBundleOwners, KmsPrimaryUpdate};
+        use crate::native_output::{OutputTransaction, OutputTransactionId, OutputSlotId, CursorPlaneAssignment};
+        use crate::native_output::runtime::AtomicCommitKind;
+        use oblivion_one::native::scheduler::NativeOutputPacingMode;
+        use std::num::NonZeroU64;
+        let (mut job, latest) = qualified_job();
+        let mut cursor_owner = job.owners.cursor().unwrap().clone();
+        let primary_id = OutputTransactionId::new(NonZeroU64::new(900).unwrap());
+        job.transaction_id = primary_id;
+        job.kind = AtomicCommitKind::CompositedPrimary { transaction_id: primary_id, frame_id: 1, framebuffer_id: 43 };
+        let descriptor = Arc::new(OutputTransaction::composited(job.output_id, primary_id,
+            job.output_epoch.get(), job.queued_at, job.fixed_target().unwrap(),
+            NativeOutputPacingMode::ReactiveDouble, 1, 1, 1, OutputSlotId::new(1).unwrap(), 43,
+            (!sidecar).then(|| cursor_owner.transaction.planes().cursor().clone()),
+            oblivion_one::compositor::CompositorFrameBatchId::new(NonZeroU64::new(1).unwrap())).unwrap());
+        job.owners = KmsBundleOwners::for_transaction(job.kind, descriptor.clone(),
+            (!sidecar).then_some(cursor_owner.revision),
+            if sidecar { None } else { cursor_owner.capability_key }).unwrap();
+        if sidecar {
+            cursor_owner.sidecar_id = Some(crate::native_output::presentation::plane::CursorSidecarId::new(NonZeroU64::new(5).unwrap()));
+            job.owners.replace_cursor(cursor_owner);
+        }
+        job.primary = KmsPrimaryUpdate::Framebuffer {
+            framebuffer: oblivion_one::native::kms::FramebufferId::new(43).unwrap(),
+            in_fence: Some(super::super::tests::test_input_fence()), request_out_fence: false,
+        };
+        (job, latest, descriptor)
+    }
+
+    #[test]
+    fn combined_primary_motion_preserves_carrier_and_cursor_owner() {
+        use super::super::{KmsCursorUpdate, KmsTestOnlyPolicy};
+        for sidecar in [false, true] {
+            let (mut job, latest, descriptor) = combined_primary_fixture(sidecar);
+            let identity = job.identity();
+            let original_owner = job.owners.cursor().unwrap().transaction.clone();
+            assert!(job.validate_against(&descriptor).is_ok());
+            let proof = LateCursorMotion::for_job(&job, latest).unwrap();
+            job.cursor = KmsCursorUpdate::Set(proof.latest.state);
+            job.owners.apply_late_motion(proof);
+            assert!(job.validate_against(&descriptor).is_err());
+            assert!(job.validate_submitted_against(&descriptor).is_ok());
+            assert_eq!(job.identity(), identity);
+            assert_eq!(job.owners.cursor().unwrap().transaction, original_owner);
+            assert_eq!(job.owners.cursor().unwrap().revision, latest.revision);
+            let restored = job.owners.restore_late_motion().unwrap();
+            job.cursor = KmsCursorUpdate::Set(restored.original_state);
+            assert!(job.validate_against(&descriptor).is_ok());
+            job.test_policy.primary = KmsTestOnlyPolicy::Required;
+            assert!(LateCursorMotion::for_job(&job, latest).is_none());
+        }
     }
 
     #[test]

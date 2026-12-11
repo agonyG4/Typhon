@@ -1305,6 +1305,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
     let early_motion_enabled = late_motion_enabled
         && std::env::var_os("TYPHON_KMS_CURSOR_EARLY_MOTION").is_none_or(|v| v == "1");
     let mut late_motion_driver_rejected = false;
+    let mut combined_motion_driver_rejected = false;
     let rt_worker = scheduling_qos::current_kms_rt_worker();
     'jobs: loop {
         let Some(work) = take_next_work(&shared) else {
@@ -1605,7 +1606,10 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
         let pre_submit_completed_at = monotonic_now_ns();
         // Compute once outside the submission gate. The active dispatch
         // history is already scoped to service class, output and mode.
-        let final_cursor_budget = if service_class == KmsServiceClass::CursorPlaneDelta {
+        let combined_motion = matches!(job.kind, AtomicCommitKind::CompositedPrimary { .. });
+        let final_cursor_budget = if service_class == KmsServiceClass::CursorPlaneDelta
+            || (combined_motion && job.owners.cursor().is_some()
+                && job.test_policy.effective() == KmsTestOnlyPolicy::Skip) {
             job.fixed_submit_window().map(|window| dispatch_models.model(service_class)
                 .remaining_ioctl_budget_ns(window.dispatch_budget_ns()))
         } else { None };
@@ -1692,8 +1696,14 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                             && matches!(&job.cursor, KmsCursorUpdate::Set(state) if state.visible)
                         { shared.cursor_motion.authorized_sample() } else { None };
                         record_cursor_motion_freshness(&shared, &job, observed.map(|(sample, _)| sample));
-                        if late_motion_enabled && !late_motion_driver_rejected
+                        let motion_driver_rejected = if combined_motion {
+                            combined_motion_driver_rejected
+                        } else { late_motion_driver_rejected };
+                        if late_motion_enabled && !motion_driver_rejected
                             && !cached_overlay_test && updates.is_empty()
+                            && (!combined_motion || final_cursor_budget.is_some_and(|budget|
+                                super::deferred_cursor::final_cursor_latch_fits(
+                                    job.presentation_timing, monotonic_now_ns(), budget)))
                         {
                             use super::cursor_motion::AuthoritativeLatch;
                             use std::sync::atomic::Ordering;
@@ -1708,7 +1718,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                                     shared.metrics.cursor_motion_proof_blocks.fetch_add(1, Ordering::Relaxed);
                                     None
                                 }
-                                _ if early_motion_enabled && decision.allows_preview() => {
+                                _ if early_motion_enabled && !combined_motion && decision.allows_preview() => {
                                     // Fixed speculative motion must leave a
                                     // complete residual ioctl budget. The
                                     // normal authoritative cursor remains
@@ -1730,6 +1740,18 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                                 job.cursor = KmsCursorUpdate::Set(proof.latest.state);
                                 job.owners.apply_late_motion(proof);
                             }
+                        }
+                        // Optional combined motion may not spend the last
+                        // service margin of the mandatory primary. Roll back
+                        // the override, not the primary's frozen ownership.
+                        if combined_motion && job.owners.late_motion().is_some()
+                            && !final_cursor_budget.is_some_and(|budget|
+                                super::deferred_cursor::final_cursor_latch_fits(
+                                    job.presentation_timing, monotonic_now_ns(), budget))
+                        {
+                            let proof = job.owners.restore_late_motion().expect("checked late motion");
+                            job.cursor = KmsCursorUpdate::Set(proof.original_state);
+                            shared.metrics.cursor_motion_deadline_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         if job.owners.deferred_cursor() && (job.owners.late_motion().is_none()
                             || !final_cursor_budget.is_some_and(|budget|
@@ -1754,7 +1776,8 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                             if result.as_ref().err().is_some_and(|failure| matches!(
                                 failure.error.raw_os_error(), Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
                             )) {
-                                late_motion_driver_rejected = true;
+                                if combined_motion { combined_motion_driver_rejected = true; }
+                                else { late_motion_driver_rejected = true; }
                                 shared.metrics.cursor_motion_driver_fallbacks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 if job.owners.deferred_cursor() {
                                     speculative_rejection = Some(ValidationBaseInvalidationReason::DeferredCursorExpired);
@@ -1792,6 +1815,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         if let Some(proof) = job.owners.late_motion() {
                             use std::sync::atomic::Ordering;
                             shared.metrics.cursor_motion_latched.fetch_add(1, Ordering::Relaxed);
+                            if combined_motion {
+                                shared.metrics.cursor_motion_combined_latched.fetch_add(1, Ordering::Relaxed);
+                            }
                             if proof.early {
                                 shared.metrics.cursor_motion_preview_latched.fetch_add(1, Ordering::Relaxed);
                             } else {
