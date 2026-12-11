@@ -729,6 +729,7 @@ impl NativeRuntime {
                 output_render_fence_token: None,
                 kms_commit_worker,
                 kms_commit_worker_reactor_token,
+                kms_worker_event_batch: crate::native_output::kms_worker::new_worker_event_batch(),
                 render_worker_reactor_token,
                 render_worker_admission_stopped: false,
                 cursor_gpu_schedule: Default::default(),

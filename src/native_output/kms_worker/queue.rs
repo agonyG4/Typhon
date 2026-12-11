@@ -57,6 +57,7 @@ pub(crate) struct WorkerMetrics {
     pub(crate) eventfd_notification_failures: AtomicU64,
     pub(crate) eventfd_writes: AtomicU64,
     pub(crate) eventfd_coalesced: AtomicU64,
+    pub(crate) result_queue_growths: AtomicU64,
     pub(crate) unnotified_fatal_health_checks: AtomicU64,
     pub(crate) runtime_queue_depth: AtomicU64,
     pub(crate) runtime_queue_depth_max: AtomicU64,
@@ -137,6 +138,7 @@ pub(crate) struct WorkerMetricsSnapshot {
     pub(crate) eventfd_notification_failures: u64,
     pub(crate) eventfd_writes: u64,
     pub(crate) eventfd_coalesced: u64,
+    pub(crate) result_queue_growths: u64,
     pub(crate) unnotified_fatal_health_checks: u64,
     pub(crate) runtime_queue_depth: u64,
     pub(crate) runtime_queue_depth_max: u64,
@@ -223,6 +225,7 @@ impl WorkerMetrics {
             eventfd_notification_failures: read!(eventfd_notification_failures),
             eventfd_writes: read!(eventfd_writes),
             eventfd_coalesced: read!(eventfd_coalesced),
+            result_queue_growths: read!(result_queue_growths),
             unnotified_fatal_health_checks: read!(unnotified_fatal_health_checks),
             runtime_queue_depth: read!(runtime_queue_depth),
             runtime_queue_depth_max: read!(runtime_queue_depth_max),
@@ -822,7 +825,7 @@ impl WorkerShared {
             work_wakeup: Condvar::new(),
             deadline_wakeup: Condvar::new(),
             deadline_cancel_fd: create_eventfd().ok(),
-            results: Mutex::new(VecDeque::new()),
+            results: Mutex::new(new_worker_event_batch()),
             fatal_jobs: Mutex::new(Vec::new()),
             result_fd,
             metrics: WorkerMetrics::default(),
@@ -1735,4 +1738,12 @@ mod overlay_assignment_delta_tests {
         assert_eq!(next.as_slice(), &[c]);
         assert_eq!(next_overlay_assignments(known.clone(), &[]), known);
     }
+}
+
+
+// Four completions cover the usual submitted/sidecar/retry burst. Both
+// alternating batches reserve before the first frame. Exceptional bursts
+// may grow: ownership must never be dropped to enforce a capacity limit.
+pub(crate) fn new_worker_event_batch() -> VecDeque<KmsWorkerEvent> {
+    VecDeque::with_capacity(4)
 }

@@ -368,9 +368,9 @@ impl NativeSessionIo for NativeRuntime {
             io::Error::other(format!("KMS commit worker join failed: {error:?}"))
         })?;
         unregister_result?;
-        worker.drain_eventfd()?;
-        let mut event_error = None;
-        for event in worker.drain_events() {
+        let mut event_error = worker.drain_eventfd().err().map(|error| error.to_string());
+        let retained = std::mem::take(&mut self.head.kms_worker_event_batch);
+        for event in retained.into_iter().chain(worker.drain_events()) {
             if let Err(error) = self.process_kms_worker_event_after_join_safely(event) {
                 event_error = Some(error.to_string());
             }

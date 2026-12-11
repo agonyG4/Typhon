@@ -484,6 +484,7 @@ impl NativeRuntime {
         if let Some(cursor) = self.head.legacy_cursor.as_mut() {
             cursor.disarm_drm_cleanup();
         }
+        std::mem::forget(std::mem::take(&mut self.head.kms_worker_event_batch));
         std::mem::forget(std::mem::take(&mut self.head.submitted_worker_ownership));
         std::mem::forget(std::mem::take(&mut self.head.worker_quarantine.jobs));
         std::mem::forget(std::mem::take(&mut self.head.worker_quarantine.color_pins));
@@ -536,7 +537,8 @@ impl NativeRuntime {
             .drain_eventfd()
             .err()
             .map(|error| Box::new(error) as Box<dyn std::error::Error>);
-        for event in worker.drain_events() {
+        let retained = std::mem::take(&mut self.head.kms_worker_event_batch);
+        for event in retained.into_iter().chain(worker.drain_events()) {
             let result = match event {
                 KmsWorkerEvent::Submitted { ownership } => {
                     self.quarantine_submitted_worker_ownership_after_join(ownership)

@@ -14,6 +14,7 @@ mod metrics;
 mod payload;
 mod policy;
 mod queue;
+pub(crate) use queue::new_worker_event_batch;
 mod thread;
 mod test_cache;
 mod timing;

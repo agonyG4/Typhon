@@ -577,6 +577,23 @@ impl KmsCommitWorkerHandle {
         Ok(results.drain(..).collect())
     }
 
+    /// Transfer an entire notification batch without copying or allocating.
+    /// The eventfd and queue are still drained under the same mutex.
+    pub(crate) fn drain_notified_events_into(
+        &self,
+        batch: &mut std::collections::VecDeque<KmsWorkerEvent>,
+    ) -> io::Result<()> {
+        if !batch.is_empty() {
+            return Err(io::Error::other("KMS result batch must be empty before draining"));
+        }
+        let mut results = self.shared.results.lock().unwrap_or_else(|p| p.into_inner());
+        drain_eventfd(&self.shared.result_fd)?;
+        if !results.is_empty() {
+            std::mem::swap(&mut *results, batch);
+        }
+        Ok(())
+    }
+
     pub(crate) fn drain_events(&self) -> Vec<KmsWorkerEvent> {
         let mut results = self
             .shared
@@ -2724,7 +2741,11 @@ fn publish_event(shared: &Arc<WorkerShared>, event: KmsWorkerEvent) -> bool {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let needs_notification = results.is_empty();
+    let capacity = results.capacity();
     results.push_back(event);
+    if results.capacity() != capacity {
+        shared.metrics.result_queue_growths.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // Empty-to-nonempty publication and the eventfd write share the
     // consumer's lock. One readable notification covers the entire batch.
     if !needs_notification {
@@ -2961,6 +2982,58 @@ mod scaled_primary_probe_tests {
         handle.request_quiesce();
         handle.join().unwrap();
         assert_eq!(*executor.submitted.lock().unwrap(), vec![identity.token.get()]);
+    }
+
+    #[test]
+    fn reusable_result_batch_preserves_notification_and_capacity() {
+        let shared = Arc::new(WorkerShared::new(create_eventfd().unwrap()));
+        let handle = KmsCommitWorkerHandle {
+            shared: shared.clone(),
+            join: Mutex::new(None),
+        };
+        let mut batch = super::super::queue::new_worker_event_batch();
+        assert_eq!(shared.results.lock().unwrap().capacity(), batch.capacity());
+        for _ in 0..4 {
+            assert!(publish_event(&shared, KmsWorkerEvent::Quiesced {
+                returned_jobs: Vec::new(),
+                returned_sidecar: None,
+            }));
+        }
+        handle.drain_notified_events_into(&mut batch).unwrap();
+        assert_eq!(batch.len(), 4);
+        assert!(handle.drain_notified_events_into(&mut batch).is_err());
+        batch.clear();
+        let capacity = batch.capacity();
+        handle.drain_notified_events_into(&mut batch).unwrap();
+        assert_eq!(batch.capacity(), capacity);
+        assert!(batch.is_empty());
+        for _ in 0..4 {
+            assert!(publish_event(&shared, KmsWorkerEvent::Quiesced {
+                returned_jobs: Vec::new(),
+                returned_sidecar: None,
+            }));
+        }
+        handle.drain_notified_events_into(&mut batch).unwrap();
+        assert_eq!(batch.len(), 4);
+        assert_eq!(shared.metrics.snapshot().eventfd_writes, 2);
+        assert_eq!(shared.metrics.snapshot().eventfd_coalesced, 6);
+        assert_eq!(shared.metrics.snapshot().result_queue_growths, 0);
+        batch.clear();
+        // Bursts exceeding the normal capacity keep every owner in FIFO
+        // order; the exceptional growth is observable instead of silent.
+        for retry in 0..12u8 {
+            let job = crate::native_output::kms_worker::tests::test_job(9000 + u64::from(retry));
+            assert!(publish_event(&shared, KmsWorkerEvent::BusyDeferred {
+                bundle: job.identity(), transaction_id: job.transaction_id,
+                token: job.token, retry, retry_not_before_ns: 0,
+            }));
+        }
+        handle.drain_notified_events_into(&mut batch).unwrap();
+        assert_eq!(batch.len(), 12);
+        for (index, event) in batch.drain(..).enumerate() {
+            assert!(matches!(event, KmsWorkerEvent::BusyDeferred { retry, .. } if usize::from(retry) == index));
+        }
+        assert!(shared.metrics.snapshot().result_queue_growths > 0);
     }
 
     #[test]

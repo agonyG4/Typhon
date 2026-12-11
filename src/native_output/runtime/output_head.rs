@@ -30,6 +30,7 @@ pub(crate) struct OutputHead {
     pub(super) output_render_fence_token: Option<ReactorToken>,
     pub(super) kms_commit_worker: Option<super::super::kms_worker::KmsCommitWorkerHandle>,
     pub(super) kms_commit_worker_reactor_token: Option<ReactorToken>,
+    pub(super) kms_worker_event_batch: std::collections::VecDeque<super::super::kms_worker::KmsWorkerEvent>,
     pub(super) render_worker_reactor_token: Option<ReactorToken>,
     pub(super) render_worker_admission_stopped: bool,
     pub(super) cursor_gpu_schedule: super::cursor_gpu_schedule::CursorGpuSchedule,

@@ -237,6 +237,9 @@ impl NativeRuntime {
             seat.install_pre_disable_quiesce_authority(Some(worker.quiesce_authority()));
         }
         self.head.kms_commit_worker_reactor_token = Some(token);
+        if self.head.kms_worker_event_batch.capacity() < 4 {
+            self.head.kms_worker_event_batch.reserve(4usize.saturating_sub(self.head.kms_worker_event_batch.len()));
+        }
         self.head.kms_commit_worker = Some(worker);
         self.head.kms_commit_worker_startup = KmsCommitWorkerStartup::WorkerStarted;
         Ok(())

@@ -921,8 +921,9 @@ impl NativeRuntime {
         if let Some(worker) = self.head.kms_commit_worker.as_ref() {
             worker.record_unnotified_fatal_health_check();
         }
+        let retained = std::mem::take(&mut self.head.kms_worker_event_batch);
         let mut event_error = None;
-        for event in events {
+        for event in retained.into_iter().chain(events) {
             if let Err(error) = self.process_kms_worker_event(event) {
                 event_error = Some(error.to_string());
             }
@@ -981,6 +982,9 @@ impl NativeRuntime {
                 io::Error::other("KMS commit worker still exists during recovery restart").into(),
             );
         }
+        if self.head.kms_worker_event_batch.capacity() < 4 {
+            self.head.kms_worker_event_batch.reserve(4usize.saturating_sub(self.head.kms_worker_event_batch.len()));
+        }
         if let Some(lifecycle)=self.head.modern_color.as_mut(){
             let executor=lifecycle.executor()?;
             let worker=KmsCommitWorkerHandle::start_modern_color(executor)
@@ -1030,17 +1034,19 @@ impl NativeRuntime {
         let Some(worker) = self.head.kms_commit_worker.as_ref() else {
             return Ok(());
         };
-        let events = drain_worker_eventfd(worker)?;
+        worker.drain_notified_events_into(&mut self.head.kms_worker_event_batch)?;
+        let mut events = std::mem::take(&mut self.head.kms_worker_event_batch);
         let hints = worker.take_overlay_rejection_hints();
         if !hints.is_empty()
             && let NativeScanoutBackend::AtomicEglGbm(explicit) = &mut *self.head.scanout
         {
             for hint in hints { explicit.note_overlay_rejection_hint(hint); }
         }
-        for event in events {
-            self.process_kms_worker_event(event)?;
-        }
-        Ok(())
+        let result = process_result_batch(&mut events, |event| self.process_kms_worker_event(event));
+        // On failure, keep unvisited resource owners for ordered teardown.
+        // On success the empty allocation returns to the producer next drain.
+        self.head.kms_worker_event_batch = events;
+        result
     }
 
     /// A conservative content-only overlay fast path. The old primary stays
@@ -2322,4 +2328,33 @@ impl NativeRuntime {
         }
         Ok(())
     }
+}
+
+fn process_result_batch<T, E>(
+    batch: &mut std::collections::VecDeque<T>,
+    mut process: impl FnMut(T) -> Result<(), E>,
+) -> Result<(), E> {
+    while let Some(event) = batch.pop_front() {
+        process(event)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn result_batch_error_preserves_unvisited_resource_owners_and_fifo() {
+    let mut batch = std::collections::VecDeque::from([Box::new(1), Box::new(2), Box::new(3)]);
+    let mut processed = Vec::new();
+    assert_eq!(process_result_batch(&mut batch, |owner| {
+        processed.push(*owner);
+        if *owner == 1 { Err("terminal") } else { Ok(()) }
+    }), Err("terminal"));
+    assert_eq!(processed, [1]);
+    assert_eq!(batch.iter().map(|owner| **owner).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(process_result_batch(&mut batch, |owner| {
+        processed.push(*owner);
+        Ok::<_, &str>(())
+    }), Ok(()));
+    assert_eq!(processed, [1, 2, 3]);
+    assert!(batch.is_empty());
 }
