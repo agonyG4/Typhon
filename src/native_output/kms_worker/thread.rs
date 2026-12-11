@@ -1280,15 +1280,11 @@ fn publish_terminal_sidecar_return(
     })
 }
 
-fn record_cursor_motion_freshness(shared: &WorkerShared, job: &KmsCommitJob,
-    sample: Option<super::cursor_motion::CursorMotionPublication>) {
+fn record_cursor_motion_freshness(shared: &WorkerShared,
+    freshness: Option<super::cursor_motion::MotionFreshness>) {
     use super::cursor_motion::MotionFreshness;
     use std::sync::atomic::Ordering;
-    let (Some(owner), KmsCursorUpdate::Set(state)) = (job.owners.cursor(), &job.cursor) else { return; };
-    if !state.visible { return; }
-    let freshness = sample.map_or(MotionFreshness::Unknown, |sample| {
-        sample.classify(job.output_id.get(), job.output_epoch.get(), owner.revision, state)
-    });
+    let Some(freshness) = freshness else { return; };
     let counter = match freshness {
         MotionFreshness::Exact => &shared.metrics.cursor_motion_samples_exact,
         MotionFreshness::NewerPosition => &shared.metrics.cursor_motion_samples_newer,
@@ -1678,6 +1674,9 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                     if speculative_rejection.is_some() {
                         None
                     } else {
+                    let mut motion_freshness = None;
+                    let mut motion_decision = None;
+                    let mut motion_deadline_blocked = false;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let updates = prepared_overlays.as_ref().map_err(|error|
                             KmsWorkerSubmitFailure { error: error.clone() })?;
@@ -1695,34 +1694,29 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         } else if cached_overlay_test {
                             shared.metrics.overlay_test_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        // One coherent sample at the last selection point. The
-                        // authorization CAS still wins or loses against revocation.
-                        let observed = if job.owners.cursor().is_some()
-                            && matches!(&job.cursor, KmsCursorUpdate::Set(state) if state.visible)
-                        { shared.cursor_motion.authorized_sample() } else { None };
-                        record_cursor_motion_freshness(&shared, &job, observed.map(|(sample, _)| sample));
+                        // Finish policy/deadline checks before observing the
+                        // mailbox. Classification and claim share one sample.
                         let motion_driver_rejected = if combined_motion {
                             combined_motion_driver_rejected
                         } else { late_motion_driver_rejected };
-                        if late_motion_enabled && !motion_driver_rejected
+                        let allow_claim = late_motion_enabled && !motion_driver_rejected
                             && !cached_overlay_test && updates.is_empty()
                             && (!combined_motion || final_cursor_budget.is_some_and(|budget|
                                 super::deferred_cursor::final_cursor_latch_fits(
-                                    job.presentation_timing, monotonic_now_ns(), budget)))
-                        {
+                                    job.presentation_timing, monotonic_now_ns(), budget)));
+                        let observed = if job.owners.cursor().is_some()
+                            && matches!(&job.cursor, KmsCursorUpdate::Set(state) if state.visible)
+                        { shared.cursor_motion.authorized_sample() } else { None };
+                        let (freshness, decision) = shared.cursor_motion.select_observed_motion(
+                            &job, observed, allow_claim);
+                        motion_freshness = freshness;
+                        if allow_claim {
                             use super::cursor_motion::AuthoritativeLatch;
-                            use std::sync::atomic::Ordering;
-                            let decision = shared.cursor_motion.claim_observed_motion(&job, observed);
+                            motion_decision = Some(decision);
                             let proof = match decision {
                                 AuthoritativeLatch::Latched(proof) => Some(proof),
-                                AuthoritativeLatch::Revoked => {
-                                    shared.metrics.cursor_motion_claim_revoked.fetch_add(1, Ordering::Relaxed);
-                                    None
-                                }
-                                AuthoritativeLatch::Unqualified | AuthoritativeLatch::Incompatible => {
-                                    shared.metrics.cursor_motion_proof_blocks.fetch_add(1, Ordering::Relaxed);
-                                    None
-                                }
+                                AuthoritativeLatch::Revoked | AuthoritativeLatch::Unqualified
+                                    | AuthoritativeLatch::Incompatible => None,
                                 _ if early_motion_enabled && !combined_motion && decision.allows_preview() => {
                                     // Fixed speculative motion must leave a
                                     // complete residual ioctl budget. The
@@ -1732,7 +1726,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                                         !super::deferred_cursor::final_cursor_latch_fits(
                                             job.presentation_timing, monotonic_now_ns(), budget))
                                     {
-                                        shared.metrics.cursor_motion_deadline_blocks.fetch_add(1, Ordering::Relaxed);
+                                        motion_deadline_blocked = true;
                                         None
                                     } else {
                                         super::cursor_motion::claim_early_preview(
@@ -1756,7 +1750,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         {
                             let proof = job.owners.restore_late_motion().expect("checked late motion");
                             job.cursor = KmsCursorUpdate::Set(proof.original_state);
-                            shared.metrics.cursor_motion_deadline_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            motion_deadline_blocked = true;
                         }
                         if job.owners.deferred_cursor() && (job.owners.late_motion().is_none()
                             || !final_cursor_budget.is_some_and(|budget|
@@ -1766,7 +1760,7 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                             // of the lease. Return the original exact owner.
                             if let Some(proof) = job.owners.restore_late_motion() {
                                 job.cursor = KmsCursorUpdate::Set(proof.original_state);
-                                shared.metrics.cursor_motion_deadline_blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                motion_deadline_blocked = true;
                             }
                             speculative_rejection = Some(ValidationBaseInvalidationReason::DeferredCursorExpired);
                             return Err(KmsWorkerSubmitFailure { error: AtomicKmsError::new(
@@ -1795,6 +1789,22 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         result
                     }));
                     let submit_returned_at = monotonic_now_ns();
+                    // Keep diagnostic writes out of the submit critical path.
+                    record_cursor_motion_freshness(&shared, motion_freshness);
+                    use super::cursor_motion::AuthoritativeLatch;
+                    use std::sync::atomic::Ordering;
+                    match motion_decision {
+                        Some(AuthoritativeLatch::Revoked) => {
+                            shared.metrics.cursor_motion_claim_revoked.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Some(AuthoritativeLatch::Unqualified | AuthoritativeLatch::Incompatible) => {
+                            shared.metrics.cursor_motion_proof_blocks.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                    if motion_deadline_blocked {
+                        shared.metrics.cursor_motion_deadline_blocks.fetch_add(1, Ordering::Relaxed);
+                    }
                     if deltas_enabled {
                         match &result {
                             Ok(Ok(submission)) if submission.omitted_properties != 0 => {

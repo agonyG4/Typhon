@@ -30,6 +30,7 @@ impl LateCursorMotion {
         original_revision: CursorRevision,
         original: &AtomicCursorVisualState,
         latest: CursorMotionPublication,
+        freshness: MotionFreshness,
     ) -> bool {
         use super::{KmsPrimaryCursorPresentation, KmsPrimaryUpdate, KmsTestOnlyPolicy};
         use crate::native_output::CursorPlaneAssignment;
@@ -105,12 +106,7 @@ impl LateCursorMotion {
             )
             || job.cursor_delivery != PresentedCursorDelivery::Hardware
             || job.test_policy.effective() != KmsTestOnlyPolicy::Skip
-            || latest.classify(
-                job.output_id.get(),
-                job.output_epoch.get(),
-                original_revision,
-                original,
-            ) != MotionFreshness::NewerPosition
+            || freshness != MotionFreshness::NewerPosition
             || latest.desired_epoch.checked_sub(cursor_epoch)
                 != latest
                     .revision
@@ -118,9 +114,6 @@ impl LateCursorMotion {
                     .get()
                     .checked_sub(original_revision.motion.get())
             || latest.desired_epoch <= cursor_epoch
-            || !matches!(owner.transaction.planes().cursor(), CursorPlaneAssignment::Atomic {
-                desired_epoch, state: Some(planned),
-            } if *desired_epoch == cursor_epoch && planned == original)
             || key.output_id != job.output_id
             || key.output_generation != job.output_epoch.get()
             || key.crtc_id != job.crtc_id
@@ -166,8 +159,18 @@ impl LateCursorMotion {
             return None;
         };
         let original_revision = job.owners.cursor()?.revision;
+        let freshness = latest.classify(job.output_id.get(), job.output_epoch.get(),
+            original_revision, &original_state);
+        Self::for_classified_job(job, latest, original_revision, original_state, freshness)
+    }
+
+    // Only this module can construct a proof using preclassified evidence.
+    // The submitted-payload verifier always classifies again independently.
+    fn for_classified_job(job: &super::KmsCommitJob, latest: CursorMotionPublication,
+        original_revision: CursorRevision, original_state: AtomicCursorVisualState,
+        freshness: MotionFreshness) -> Option<Self> {
         if job.owners.late_motion().is_some()
-            || !Self::eligible(job, original_revision, &original_state, latest)
+            || !Self::eligible(job, original_revision, &original_state, latest, freshness)
         {
             return None;
         }
@@ -197,6 +200,8 @@ impl LateCursorMotion {
                 self.original_revision,
                 &self.original_state,
                 self.latest,
+                self.latest.classify(job.output_id.get(), job.output_epoch.get(),
+                    self.original_revision, &self.original_state),
             )
     }
 }
@@ -334,24 +339,39 @@ impl AuthoritativeLatch {
 }
 
 impl CursorMotionMailbox {
-    /// Use exactly the sample whose freshness is reported by the caller.
-    /// A lost claim is not permission to select an older provisional state.
-    pub(super) fn claim_observed_motion(&self, job: &super::KmsCommitJob,
-        observed: Option<(CursorMotionPublication, MotionPermit)>) -> AuthoritativeLatch {
-        let Some((sample, permit)) = observed else { return AuthoritativeLatch::Absent; };
+    /// Classify once, prepare the proof, then claim the same permit. Keep
+    /// reporting separate from the pre-ioctl path. A lost claim is never
+    /// permission to select an older provisional state.
+    pub(super) fn select_observed_motion(&self, job: &super::KmsCommitJob,
+        observed: Option<(CursorMotionPublication, MotionPermit)>, allow_claim: bool)
+        -> (Option<MotionFreshness>, AuthoritativeLatch)
+    {
         let (Some(owner), super::KmsCursorUpdate::Set(original)) = (job.owners.cursor(), &job.cursor)
-            else { return AuthoritativeLatch::Unqualified; };
-        match sample.classify(job.output_id.get(), job.output_epoch.get(), owner.revision, original) {
+            else { return (None, AuthoritativeLatch::Unqualified); };
+        if !original.visible { return (None, AuthoritativeLatch::Unqualified); }
+        let Some((sample, permit)) = observed else {
+            return (Some(MotionFreshness::Unknown), AuthoritativeLatch::Absent);
+        };
+        let freshness = sample.classify(job.output_id.get(), job.output_epoch.get(), owner.revision, original);
+        let decision = match freshness {
             MotionFreshness::Exact => AuthoritativeLatch::Exact,
-            MotionFreshness::NewerPosition => {
-                let Some(proof) = LateCursorMotion::for_job(job, sample) else {
-                    return AuthoritativeLatch::Unqualified;
-                };
-                if self.claim(permit) { AuthoritativeLatch::Latched(proof) }
-                else { AuthoritativeLatch::Revoked }
+            MotionFreshness::NewerPosition if allow_claim => {
+                match LateCursorMotion::for_classified_job(job, sample, owner.revision, *original, freshness) {
+                    Some(proof) if self.claim(permit) => AuthoritativeLatch::Latched(proof),
+                    Some(_) => AuthoritativeLatch::Revoked,
+                    None => AuthoritativeLatch::Unqualified,
+                }
             }
+            MotionFreshness::NewerPosition => AuthoritativeLatch::Unqualified,
             MotionFreshness::Incompatible | MotionFreshness::Unknown => AuthoritativeLatch::Incompatible,
-        }
+        };
+        (Some(freshness), decision)
+    }
+
+    #[cfg(test)]
+    fn claim_observed_motion(&self, job: &super::KmsCommitJob,
+        observed: Option<(CursorMotionPublication, MotionPermit)>) -> AuthoritativeLatch {
+        self.select_observed_motion(job, observed, true).1
     }
 
     pub(super) fn publish(&self, value: Option<CursorMotionPublication>) {
@@ -868,6 +888,21 @@ pub(super) mod tests {
         let decision = mailbox.claim_observed_motion(&job, mailbox.authorized_sample());
         assert_eq!(decision, AuthoritativeLatch::Unqualified);
         assert!(!decision.allows_preview());
+    }
+
+    #[test]
+    fn observation_only_never_consumes_authoritative_permit() {
+        let (job, latest) = qualified_job();
+        let mailbox = CursorMotionMailbox::default();
+        mailbox.publish(Some(latest));
+        let observed = mailbox.authorized_sample();
+        assert_eq!(mailbox.select_observed_motion(&job, observed, false),
+            (Some(MotionFreshness::NewerPosition), AuthoritativeLatch::Unqualified));
+        assert_eq!(mailbox.authorized_sample(), observed);
+        let (freshness, decision) = mailbox.select_observed_motion(&job, observed, true);
+        assert_eq!(freshness, Some(MotionFreshness::NewerPosition));
+        assert!(matches!(decision, AuthoritativeLatch::Latched(proof) if proof.latest == latest));
+        assert!(mailbox.authorized_sample().is_none());
     }
 
     #[test]
