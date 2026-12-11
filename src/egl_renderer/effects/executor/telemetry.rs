@@ -23,6 +23,7 @@ pub(crate) struct EffectExecutionStats {
     pub gpu_residency: super::super::resources::GpuResidencyStats,
     pub shared_admission_groups: usize,
     pub shared_admitted_groups: usize,
+    pub incremental_admission_used: bool,
     pub shared_admitted_owner_bytes: u64,
     pub shared_blur_saved_pixels: u64,
     pub shared_capture_saved_pixels: u64,

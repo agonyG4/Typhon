@@ -625,6 +625,7 @@ pub(super) fn execute_graph_passes_inner(
     );
     stats.shared_fallback_peak_bytes = shared_captures.fallback_peak_bytes();
     stats.shared_owner_bytes = shared_captures.held_bytes();
+    stats.incremental_admission_used = shared_captures.incremental_admission_used();
     (stats.shared_admission_groups, stats.shared_admitted_groups) =
         shared_captures.selective_admission_counts();
     if stats.shared_admission_groups != 0 {

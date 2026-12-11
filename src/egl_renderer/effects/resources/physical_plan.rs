@@ -128,6 +128,20 @@ impl PhysicalResourcePlan {
             .map_err(|e| *e)?
             .estimate(graph, release_at)
     }
+    pub(crate) fn incremental_admission(
+        &self,
+        graph: &CompiledFrameGraph,
+        base: impl FnMut(&GraphTexturePlan, GraphPassId) -> GraphPassId,
+        extended: impl FnMut(&GraphTexturePlan, GraphPassId) -> Option<GraphPassId>,
+    ) -> Result<IncrementalAdmissionEnvelope, EffectResourceError> {
+        let lifetimes = self
+            .fallback
+            .get_or_init(|| PreparedFallbackLifetimes::new(graph))
+            .as_ref()
+            .map_err(|e| *e)?;
+        IncrementalAdmissionEnvelope::new(lifetimes, graph, base, extended)
+    }
+
     pub(crate) fn sharing_topology(&self, graph: &CompiledFrameGraph) -> (&SharingTopology, bool) {
         let hit = self.sharing.get().is_some();
         (

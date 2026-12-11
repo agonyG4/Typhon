@@ -553,6 +553,41 @@ static proof serves both paths; two prior whole-chain regressions also
 passed in the initial build. No release or native DRM qualification; no
 automatic promotion or live session changes.
 
+## P24 incremental resource admission qualification (2026-12-11)
+
+CPU microbenchmark in the existing debug binary, 256 iterations per ABBA
+phase, comparing the prepared P22 full-envelope sweep against the P24
+transactional prefix tree. Both paths use identical original lifetimes,
+candidate owner sets, budget and group order; construction is included
+in the P24 measurement. This isolates the selective portion of admission,
+not the common full-fit test, entire graph planning or renderer time.
+
+```bash
+cargo test --locked --bin oblivion-one benchmark_incremental_resource_admission -- --ignored --nocapture --test-threads=1
+```
+
+Kaiser i5-10400F, means of the two phase means:
+
+| Synthetic windows | Trials | P23 (us) | P24 (us) | Ratio | Accepted groups (both) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 2 | 14.037 | 12.355 | 1.14x | 1 |
+| 15 | 8 | 256.498 | 54.848 | 4.68x | 4 |
+| 32 | 16 | 1031.366 | 116.440 | 8.86x | 7 |
+| 128 | 32 | 8190.866 | 376.771 | 21.74x | 16 |
+
+Concurrent compilation was observed during this interval. The synthetic
+benchmark explicitly supplies its trial counts, including 32 on the large
+fixture; the production scan-budget cap may permit fewer trials. These
+are not release or native frame-time measurements. Tests compare every
+incremental trial with a full prepared-envelope sweep, including sparse
+pass IDs, reversed texture order, baseline cleanup extensions, rejected
+budget trials, duplicate/unknown owners and rollback after earlier
+commits. GLES integration compares all admission counters, pixels and
+lease/budget invariants at 60/90/100/110 kB and 128 MiB; all-fit paths
+bypass construction. Three new tests and five preexisting P17 tests
+passed. No GPU timing or native DRM performance claim. Policy remains
+opt-in; installed compositor/session unchanged.
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

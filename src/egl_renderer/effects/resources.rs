@@ -18,6 +18,8 @@ use super::super::checkpoint::EglCheckpointCommandCausalSnapshot;
 mod gpu_completion;
 pub(crate) use gpu_completion::GpuResidencyStats;
 mod graph_eviction;
+mod incremental_admission;
+pub(crate) use incremental_admission::IncrementalAdmissionEnvelope;
 mod physical_plan;
 pub(crate) use physical_plan::{ChainStructure, PhysicalResourcePlan, SharingTopology};
 mod scratch_gl;
@@ -5061,6 +5063,180 @@ mod tests {
                 println!(
                     "physical_memo windows={windows} enabled={enabled} ns_per_plan={}",
                     start.elapsed().as_nanos() / iterations
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_resource_admission_matches_full_envelope_and_rolls_back() {
+        for windows in [1, 3, 15, 128] {
+            let mut graph = repeated_lifetime_graph(windows);
+            let old = graph.passes[0].id;
+            let sparse = oblivion_one::effects::GraphPassId::new(u16::MAX).unwrap();
+            graph.passes[0].id = sparse;
+            for t in &mut graph.textures {
+                if t.first_use == Some(old) {
+                    t.first_use = Some(sparse);
+                }
+                if t.last_use == Some(old) {
+                    t.last_use = Some(sparse);
+                }
+            }
+            graph.textures.reverse();
+            let end = graph.passes.last().unwrap().id;
+            let plan = PreparedFallbackLifetimes::new(&graph).unwrap();
+            let base = |t: &GraphTexturePlan, last| if t.id.get() % 11 == 0 { end } else { last };
+            let candidates = graph
+                .textures
+                .iter()
+                .filter(|t| t.source != GraphTextureSource::Output && t.last_use.is_some())
+                .map(|t| t.id)
+                .collect::<Vec<_>>();
+            let base_peak = plan.estimate(&graph, base).unwrap();
+            let full_peak = plan.estimate(&graph, |_, _| end).unwrap();
+            for budget in [
+                base_peak.saturating_sub(1),
+                base_peak,
+                base_peak + (full_peak - base_peak) / 2,
+                full_peak,
+            ] {
+                let mut envelope =
+                    IncrementalAdmissionEnvelope::new(&plan, &graph, base, |_, _| Some(end))
+                        .unwrap();
+                let mut accepted = rustc_hash::FxHashSet::default();
+                assert_eq!(envelope.peak(), Some(base_peak));
+                for group in candidates.chunks(3) {
+                    let mut trial = accepted.clone();
+                    trial.extend(group.iter().copied());
+                    let expected = plan
+                        .estimate(&graph, |t, last| {
+                            if trial.contains(&t.id) {
+                                end
+                            } else {
+                                base(t, last)
+                            }
+                        })
+                        .unwrap();
+                    let previous = envelope.peak();
+                    assert_eq!(
+                        envelope.try_group(group, budget),
+                        (expected <= budget).then_some(expected)
+                    );
+                    if expected <= budget {
+                        accepted = trial;
+                        assert_eq!(envelope.peak(), Some(expected));
+                    } else {
+                        assert_eq!(envelope.peak(), previous);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_resource_admission_rejects_invalid_updates_without_mutating_peak() {
+        let graph = repeated_lifetime_graph(3);
+        let plan = PreparedFallbackLifetimes::new(&graph).unwrap();
+        let end = graph.passes.last().unwrap().id;
+        let ids = graph
+            .textures
+            .iter()
+            .filter(|t| t.source != GraphTextureSource::Output)
+            .map(|t| t.id)
+            .collect::<Vec<_>>();
+        assert!(
+            IncrementalAdmissionEnvelope::new(&plan, &graph, |_, _| end, |_, last| Some(last))
+                .is_err()
+        );
+        let mut envelope =
+            IncrementalAdmissionEnvelope::new(&plan, &graph, |_, last| last, |_, _| Some(end))
+                .unwrap();
+        let base = envelope.peak();
+        assert_eq!(envelope.try_group(&[ids[0], ids[0]], u64::MAX), None);
+        assert_eq!(envelope.peak(), base);
+        assert_eq!(
+            envelope.try_group(&[ids[0], GraphTextureId::new(u16::MAX).unwrap()], u64::MAX),
+            None
+        );
+        assert_eq!(envelope.peak(), base);
+        let committed = envelope.try_group(&ids[..1], u64::MAX).unwrap();
+        assert_eq!(envelope.try_group(&[ids[1], ids[0]], u64::MAX), None);
+        assert_eq!(envelope.peak(), Some(committed));
+        assert!(envelope.try_group(&ids[1..2], u64::MAX).is_some());
+    }
+
+    #[test]
+    #[ignore = "manual incremental admission CPU A/B"]
+    fn benchmark_incremental_resource_admission() {
+        use rustc_hash::FxHashSet;
+        use std::hint::black_box;
+        for (windows, trials) in [(3, 2), (15, 8), (32, 16), (128, 32)] {
+            let graph = repeated_lifetime_graph(windows);
+            let plan = PreparedFallbackLifetimes::new(&graph).unwrap();
+            let end = graph.passes.last().unwrap().id;
+            let candidates = graph
+                .textures
+                .iter()
+                .filter(|t| t.source != GraphTextureSource::Output && t.last_use.is_some())
+                .step_by(3)
+                .map(|t| t.id)
+                .take(trials * 2)
+                .collect::<Vec<_>>();
+            let groups = candidates.chunks(2).take(trials).collect::<Vec<_>>();
+            let all = candidates.iter().copied().collect::<FxHashSet<_>>();
+            let base = plan.estimate(&graph, |_, last| last).unwrap();
+            let full = plan
+                .estimate(
+                    &graph,
+                    |t, last| if all.contains(&t.id) { end } else { last },
+                )
+                .unwrap();
+            let budget = base + (full - base) / 2;
+            let iterations = 256;
+            for enabled in [false, true, true, false] {
+                let start = std::time::Instant::now();
+                let mut decisions = 0;
+                for _ in 0..iterations {
+                    let mut accepted = FxHashSet::default();
+                    if enabled {
+                        let mut envelope = IncrementalAdmissionEnvelope::new(
+                            &plan,
+                            black_box(&graph),
+                            |_, last| last,
+                            |t, _| all.contains(&t.id).then_some(end),
+                        )
+                        .unwrap();
+                        for group in &groups {
+                            if let Some(peak) = black_box(envelope.try_group(group, budget)) {
+                                black_box(peak);
+                                decisions += 1;
+                            }
+                        }
+                    } else {
+                        for group in &groups {
+                            accepted.extend(group.iter().copied());
+                            let peak = black_box(
+                                plan.estimate(black_box(&graph), |t, last| {
+                                    if accepted.contains(&t.id) { end } else { last }
+                                })
+                                .unwrap(),
+                            );
+                            if peak <= budget {
+                                decisions += 1;
+                            } else {
+                                for id in *group {
+                                    accepted.remove(id);
+                                }
+                            }
+                        }
+                    }
+                }
+                println!(
+                    "incremental_admission windows={windows} trials={} enabled={enabled} ns_per_selection={} accepted={}",
+                    groups.len(),
+                    start.elapsed().as_nanos() / iterations,
+                    decisions / iterations
                 );
             }
         }

@@ -93,11 +93,21 @@ fn join_instances(
 /// Greedy ranking by nominal saved work per retained byte. Every accepted
 /// prefix is independently certified against the fallback memory envelope.
 /// This is not a measured GPU cost or a globally optimal knapsack solution.
+#[cfg(test)]
 fn admit_groups(
-    mut groups: Vec<AdmissionGroup>,
+    groups: Vec<AdmissionGroup>,
     available: u64,
     trial_limit: usize,
     mut estimate: impl FnMut(&FxHashSet<GraphTextureId>) -> Option<u64>,
+) -> (FxHashSet<GraphTextureId>, usize, Option<u64>) {
+    admit_groups_with(groups, available, trial_limit, |set, _| estimate(set))
+}
+
+fn admit_groups_with(
+    mut groups: Vec<AdmissionGroup>,
+    available: u64,
+    trial_limit: usize,
+    mut estimate: impl FnMut(&FxHashSet<GraphTextureId>, &[GraphTextureId]) -> Option<u64>,
 ) -> (FxHashSet<GraphTextureId>, usize, Option<u64>) {
     groups.sort_unstable_by(|a, b| {
         (u128::from(b.work) * u128::from(a.bytes.max(1)))
@@ -112,7 +122,9 @@ fn admit_groups(
         .take(trial_limit.min(MAX_ADMISSION_TRIALS))
     {
         accepted.extend(group.owners.iter().copied());
-        if let Some(candidate) = estimate(&accepted).filter(|&peak| peak <= available) {
+        if let Some(candidate) =
+            estimate(&accepted, &group.owners).filter(|&peak| peak <= available)
+        {
             accepted_groups += 1;
             peak = Some(candidate);
         } else {
@@ -135,6 +147,8 @@ pub(super) struct SharedCapturePlan {
     allow_transient: bool,
     adaptive_budget: bool,
     selective_budget: bool,
+    incremental_budget: bool,
+    incremental_admission_used: bool,
     admitted_owners: Option<FxHashSet<GraphTextureId>>,
     admission_groups: usize,
     admitted_groups: usize,
@@ -178,6 +192,7 @@ impl SharedCapturePlan {
             scene_generation: renderer.scene.scene_command_topology_generation,
             adaptive_budget: renderer.runtime.adaptive_graph_resources,
             selective_budget: renderer.runtime.selective_resource_admission,
+            incremental_budget: renderer.runtime.incremental_resource_admission,
             ..Self::default()
         };
         if graph
@@ -816,6 +831,10 @@ impl SharedCapturePlan {
             .sum()
     }
 
+    pub(super) fn incremental_admission_used(&self) -> bool {
+        self.incremental_admission_used
+    }
+
     pub(super) fn fallback_peak_bytes(&self) -> Option<u64> {
         self.fallback_peak_bytes
     }
@@ -897,12 +916,9 @@ impl SharedCapturePlan {
             .flat_map(|p| p.candidates.iter().map(|c| c.texture))
             .collect::<FxHashSet<_>>();
         let releases_at_cleanup = |pass| !selected.contains(&pass);
-        let estimate = |owners: Option<&FxHashSet<GraphTextureId>>| {
-            let release_at = |texture: &oblivion_one::effects::GraphTexturePlan, last| {
-                let owner = self
-                    .owners
-                    .get(&texture.id)
-                    .filter(|_| owners.is_none_or(|set| set.contains(&texture.id)));
+        let release_at =
+            |texture: &oblivion_one::effects::GraphTexturePlan, last, admitted: bool| {
+                let owner = self.owners.get(&texture.id).filter(|_| admitted);
                 let extended = owner.map_or(last, |&(_, end, _)| end);
                 if promoted.contains(&texture.id)
                     || releases_at_cleanup(last)
@@ -914,10 +930,18 @@ impl SharedCapturePlan {
                     extended
                 }
             };
+        let estimate = |owners: Option<&FxHashSet<GraphTextureId>>| {
+            let release = |texture: &oblivion_one::effects::GraphTexturePlan, last| {
+                release_at(
+                    texture,
+                    last,
+                    owners.is_none_or(|set| set.contains(&texture.id)),
+                )
+            };
             if let Some(p) = physical {
-                p.fallback_peak(graph, release_at).ok()
+                p.fallback_peak(graph, release).ok()
             } else {
-                super::super::resources::estimate_graph_fallback_peak(graph, release_at).ok()
+                super::super::resources::estimate_graph_fallback_peak(graph, release).ok()
             }
         };
         let full_peak = estimate(None);
@@ -939,8 +963,28 @@ impl SharedCapturePlan {
                 .saturating_add(graph.textures.len())
                 .saturating_add(graph.passes.iter().map(|p| p.inputs.len()).sum::<usize>());
             let trial_limit = (MAX_ADMISSION_SCAN_ITEMS / scan_items.max(1)).max(1);
+            let mut incremental = physical.filter(|_| self.incremental_budget).and_then(|p| {
+                p.incremental_admission(
+                    graph,
+                    |texture, last| release_at(texture, last, false),
+                    |texture, last| {
+                        self.owners
+                            .contains_key(&texture.id)
+                            .then(|| release_at(texture, last, true))
+                    },
+                )
+                .ok()
+            });
+            let used_incremental = incremental.is_some();
             let (accepted, admitted, peak) =
-                admit_groups(groups, available, trial_limit, |set| estimate(Some(set)));
+                admit_groups_with(groups, available, trial_limit, |set, group| {
+                    if let Some(envelope) = incremental.as_mut() {
+                        envelope.try_group(group, available)
+                    } else {
+                        estimate(Some(set))
+                    }
+                });
+            self.incremental_admission_used = used_incremental;
             self.admission_groups = count;
             self.admitted_groups = admitted;
             self.fallback_peak_bytes = peak.or(full_peak);

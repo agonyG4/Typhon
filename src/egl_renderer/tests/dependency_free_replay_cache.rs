@@ -3487,3 +3487,58 @@ fn benchmark_incremental_sharing_plan_headless() {
         }
     }
 }
+
+#[test]
+fn incremental_resource_admission_matches_selective_admission_pixels_and_budget() {
+    let fixture = native_three_checkpoint_fixture();
+    let (graph, registry) = selective_admission_graph(fixture);
+    let full = EffectRegion::from_rect(fixture.output_bounds);
+    let sig = signatures(fixture.scene, None);
+    for budget in [60_000, 90_000, 100_000, 110_000, 128 * 1024 * 1024] {
+        let mut harness = new_regional_replay_harness(fixture);
+        harness.renderer.set_effect_registry(registry.clone());
+        harness.renderer.effect_runtime.effect_resources =
+            EffectGlResourceCache::with_budget(budget).unwrap();
+        render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
+        let expected = read_diagnostic_pixels(&harness);
+        harness.renderer.effect_runtime.shared_capture_dedup = true;
+        harness.renderer.effect_runtime.shared_blur_dedup = true;
+        harness.renderer.effect_runtime.whole_chain_dedup = true;
+        harness.renderer.effect_runtime.adaptive_graph_resources = true;
+        harness.renderer.effect_runtime.selective_resource_admission = true;
+        harness.renderer.effect_runtime.physical_plan_memo = true;
+        harness.renderer.effect_runtime.incremental_sharing_plan = true;
+        let baseline = render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
+        harness
+            .renderer
+            .effect_runtime
+            .incremental_resource_admission = true;
+        for _ in 0..3 {
+            let stats =
+                render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
+            assert_eq!(stats.incremental_admission_used, budget < 105216);
+            assert_eq!(
+                stats.shared_admission_groups,
+                baseline.shared_admission_groups
+            );
+            assert_eq!(
+                stats.shared_admitted_groups,
+                baseline.shared_admitted_groups
+            );
+            assert_eq!(
+                stats.shared_admitted_owner_bytes,
+                baseline.shared_admitted_owner_bytes
+            );
+            assert_eq!(
+                stats.shared_fallback_peak_bytes,
+                baseline.shared_fallback_peak_bytes
+            );
+            assert_eq!(stats.whole_chain_reuses, baseline.whole_chain_reuses);
+            assert_eq!(stats.passes, baseline.passes);
+            let m = harness.renderer.effect_runtime.effect_resources.metrics();
+            assert_eq!(m.checked_out_texture_count, 0);
+            assert!(m.peak_bytes <= budget);
+            assert_pixel_buffers_match(&expected, &read_diagnostic_pixels(&harness));
+        }
+    }
+}

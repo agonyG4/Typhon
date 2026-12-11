@@ -422,6 +422,31 @@ Oversized graphs and disabled policies retain the uncached sharing path.
 This is an opt-in CPU planning optimization, not cross-frame texture
 content reuse.
 
+### Incremental resource admission
+
+`TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION=1` requires P16/P17 and
+P22. The ordinary all-fit and rejected-full-envelope checks are unchanged.
+Only on the selective pressure path, an exact frame-local envelope is
+built from the memoized validated lifetimes, including current selection
+and retained-output cleanup extensions. A balanced delta segment tree
+stores subtree sums and maximum prefix sums. Extending an inclusive
+lifetime adds bytes at the original cleanup boundary and subtracts bytes
+at the new boundary; two point updates cost O(log P), and the root yields
+the current peak in O(1). Each candidate group is transactional: commit
+its extensions if the exact peak fits the available budget, otherwise
+undo them. Unknown/duplicate/already committed owner IDs fail closed.
+Construction rejects invalid or nonmonotonic extensions and falls back
+to the existing complete estimator. The tree is bounded to 8192 pass and
+texture items; signed i128 deltas accommodate the bounded sum of u64
+allocation sizes without intermediate overflow.
+
+The original group ranking, selection order, trial cap, checked-out base
+budget, and conservative full-fallback semantics remain unchanged. No
+admission decisions or mutable envelope are carried across frames.
+`incremental_admission_used` indicates a successful construction on the
+selective path. Ample-budget frames do not build the tree. No texture
+ownership, GPU synchronization or shader behavior changes. Remains opt-in.
+
 ## Runtime policy switches
 
 Effect behavior is controlled by environment variables read at startup. The
@@ -437,6 +462,7 @@ when the variable is unset.
 | `TYPHON_INCREMENTAL_GRAPH_COMPILE` | `0` disables | enabled | Damage-only graph refresh; exact-key lookup and full lowering remain available. |
 | `TYPHON_EFFECT_GPU_COST_MODEL` | `1` | off | Requires GPU timing; observational only. |
 | `TYPHON_EFFECT_DEMAND_PLANNER` | `legacy`, `regional` | `legacy` | Unrecognized values fall back to `legacy`. `astreactl effects planner legacy\|regional` switches it at runtime. |
+| `TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION` | `1` | unset | Requires P16/P17/P22; exact transactional prefix-sum envelope for selective group admission. |
 | `TYPHON_EFFECT_INCREMENTAL_SHARING_PLAN` | `1` | unset | Requires P22 and shared capture; memoizes static P13-P15 sharing topology, not content or admission. |
 | `TYPHON_EFFECT_PHYSICAL_PLAN_MEMO` | `1` | unset | Experimental context-local reuse of immutable resource layout, lifetime indexes and eligible format proofs. |
 | `TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS` | `1` | unset | Experimental proof-based scalar FP16 storage for compatible transient intermediates; requires renderable R16F and canonical semantics. |
