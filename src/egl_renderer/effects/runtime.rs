@@ -49,6 +49,7 @@ pub(in crate::egl_renderer) struct EffectRuntime {
     pub(in crate::egl_renderer) physical_plan_memo: bool,
     pub(in crate::egl_renderer) incremental_sharing_plan: bool,
     pub(in crate::egl_renderer) incremental_resource_admission: bool,
+    pub(in crate::egl_renderer) adaptive_admission_cost: bool,
     effect_clock_start: Instant,
     pub(in crate::egl_renderer) effect_time_seconds: f32,
     pub(in crate::egl_renderer) effect_delta_seconds: f32,
@@ -170,6 +171,8 @@ impl EffectRuntime {
             terminal_blur_fusion_policy,
             checkpoint_dependency_pruning_policy,
             canonical_blur_semantics_policy,
+            adaptive_admission_cost: std::env::var_os("TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST")
+                .is_some_and(|v| v == "1"),
             incremental_resource_admission: std::env::var_os(
                 "TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION",
             )

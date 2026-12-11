@@ -588,6 +588,45 @@ bypass construction. Three new tests and five preexisting P17 tests
 passed. No GPU timing or native DRM performance claim. Policy remains
 opt-in; installed compositor/session unchanged.
 
+## P25 adaptive admission cost qualification (2026-12-11)
+
+Same-binary headless debug GLES ABBA comparison, with P7, P13-P17 and
+P22-P24 enabled for measured frames. Each independent phase first trains
+P7 for 12 ordinary unshared frames at the default pool budget. Then the
+cache is destroyed and replaced by a 90 kB pool while retaining the same
+context-local profiler. Each phase measures 64 further frames, excluding
+16 warmup frames. Training is fixture setup, not a production policy.
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST=0 cargo test --locked --bin oblivion-one benchmark_adaptive_admission_cost_headless -- --ignored --nocapture --test-threads=1
+```
+
+RTX 3060 Ti / i5-10400F, interleaved 160x120 four-effect fixture. 304 GPU
+scope records (48 training, 256 benchmark frames), 96 measured frames per
+policy; zero dropped or disjoint spans.
+
+| Metric | P24 nominal | P25 calibrated blur ranking |
+| --- | ---: | ---: |
+| Host test call p50/p95 (us) | 2968.919/3467.254 | 2846.834/3259.997 |
+| Graph GPU p50/p95 (us) | 1859.584/2391.040 | 1827.840/2345.984 |
+| Physical passes / acquisitions | 19 / 15 | 19 / 15 |
+| Evictions per 64-frame phase | 511 | 511 |
+| Calibrated rankings (measured) | 0/96 | 96/96 |
+| Admitted owner bytes 24576 / 35840 (frames) | 96 / 0 | 95 / 1 |
+| Corresponding fallback peaks (bytes) | 69376 | 69376 / 80640 |
+
+All measured groups fit the same hard budget; final output bytes match
+independent execution. The ranking changed for just one measured frame,
+so the modest observed host/GPU timing differences cannot establish a
+causal speedup. Capture cost is deliberately excluded from the calibrated
+score: P7 does not predict capture latency. Synthetic ranking test verifies
+that a complete prediction set can reverse nominal order, and that missing
+predictions or capture-only groups leave all nominal scores intact. Cold
+GLES regression confirms identical selection and pixels without trained
+history. P7 age/validation guards remain authoritative. No new timing
+queries, training passes in production, native DRM or release timing
+qualification. Policy remains opt-in; installed compositor unchanged.
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

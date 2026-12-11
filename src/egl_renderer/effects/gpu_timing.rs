@@ -437,6 +437,23 @@ impl EffectGpuProfiler {
         matches!(&self.state, ProfilerState::Active(active) if active.timing.cost_model.is_some())
     }
 
+    /// Read-only prediction from previously completed scopes. No queries,
+    /// training, or speculative draws are issued by admission.
+    pub(crate) fn predict_admission_work(
+        &self,
+        scope: GraphTimingScope,
+        work: CostWork,
+    ) -> Option<u64> {
+        let ProfilerState::Active(active) = &self.state else {
+            return None;
+        };
+        active
+            .timing
+            .cost_model
+            .as_ref()?
+            .estimate(work, scope.scope_id)
+    }
+
     pub(crate) fn capture_cost_choice(
         &self,
         key: CaptureCostKey,

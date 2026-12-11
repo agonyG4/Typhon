@@ -616,13 +616,40 @@ pub(super) fn execute_graph_passes_inner(
         } else {
             None
         };
+    let admission_predictor = |pass: &CompiledRenderPass, region: &EffectRegion| {
+        if fusion_plan.by_consumer.contains_key(&pass.id)
+            || fusion_plan.by_capture.contains_key(&pass.id)
+        {
+            return None;
+        }
+
+        let work = super::super::gpu_timing::CostWork::from_pass(
+            graph,
+            pass,
+            region,
+            renderer.runtime.canonical_blur_semantics_policy
+                == super::super::CanonicalBlurSemanticsPolicy::Canonical,
+        )?;
+        renderer
+            .runtime
+            .effect_gpu_profiler
+            .predict_admission_work(graph_scope?, work)
+    };
+    let admission_cost_enabled = renderer.runtime.adaptive_admission_cost
+        && graph_scope.is_some()
+        && renderer.runtime.effect_gpu_profiler.cost_model_enabled()
+        && !format_diagnostic;
     shared_captures.qualify_transient_budget(
         &renderer.runtime.effect_resources,
         graph,
         selection,
         retained_plan.as_ref(),
         physical.as_deref(),
+        admission_cost_enabled.then_some(
+            &admission_predictor as &dyn Fn(&CompiledRenderPass, &EffectRegion) -> Option<u64>,
+        ),
     );
+    stats.adaptive_admission_cost_used = shared_captures.adaptive_cost_ranking_used();
     stats.shared_fallback_peak_bytes = shared_captures.fallback_peak_bytes();
     stats.shared_owner_bytes = shared_captures.held_bytes();
     stats.incremental_admission_used = shared_captures.incremental_admission_used();
@@ -632,12 +659,13 @@ pub(super) fn execute_graph_passes_inner(
         stats.shared_admitted_owner_bytes = shared_captures.admitted_owner_bytes();
         if renderer.runtime.effect_trace.enabled() {
             eprintln!(
-                "typhon effect: event=shared_resource_admission groups={} admitted={} owner_bytes={} admitted_bytes={} fallback_peak={:?}",
+                "typhon effect: event=shared_resource_admission groups={} admitted={} owner_bytes={} admitted_bytes={} fallback_peak={:?} calibrated={}",
                 stats.shared_admission_groups,
                 stats.shared_admitted_groups,
                 stats.shared_owner_bytes,
                 stats.shared_admitted_owner_bytes,
-                stats.shared_fallback_peak_bytes
+                stats.shared_fallback_peak_bytes,
+                stats.adaptive_admission_cost_used
             );
         }
     }

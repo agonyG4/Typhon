@@ -447,6 +447,32 @@ admission decisions or mutable envelope are carried across frames.
 selective path. Ample-budget frames do not build the tree. No texture
 ownership, GPU synchronization or shader behavior changes. Remains opt-in.
 
+### Calibrated admission ranking
+
+`TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST=1` requires selective P16/P17
+admission and the existing P7 GPU timing/cost model. The ordinary all-fit
+path is unchanged. On the selective path, candidate groups enumerate the
+ordinary blur passes they would avoid (including the blur portion of a
+closed P15 chain). Each prediction uses the same P7 physical work key,
+full output domain and canonical policy as ordinary timed execution.
+Fused capture/downsample paths and diagnostic execution are excluded.
+The lookup uses only previously completed scopes; no queries, waits or
+exploratory rendering are added. Existing P7 sample-count, scope-age,
+invalid/disjoint and matching-feature rules apply.
+
+Only when every group has blur work and every such pass has a valid
+prediction does the whole ranking switch from nominal work units to
+predicted blur nanoseconds per retained byte. Capture costs are not
+predicted by P7; the calibrated score is explicitly a blur-only proxy,
+not total scene-capture savings. Missing, stale or incompatible evidence,
+capture-only components and arithmetic overflow preserve the original
+nominal ranking for all groups. No mixing of incompatible units. The
+existing deterministic tie-break, trial cap, P16/P24 fallback envelope,
+checked-out base budget and actual sharing validity are unchanged.
+`adaptive_admission_cost_used` and `calibrated` in the admission trace
+indicate that the common predicted-cost basis was selected, not that
+actual savings were measured. Remains opt-in.
+
 ## Runtime policy switches
 
 Effect behavior is controlled by environment variables read at startup. The
@@ -462,6 +488,7 @@ when the variable is unset.
 | `TYPHON_INCREMENTAL_GRAPH_COMPILE` | `0` disables | enabled | Damage-only graph refresh; exact-key lookup and full lowering remain available. |
 | `TYPHON_EFFECT_GPU_COST_MODEL` | `1` | off | Requires GPU timing; observational only. |
 | `TYPHON_EFFECT_DEMAND_PLANNER` | `legacy`, `regional` | `legacy` | Unrecognized values fall back to `legacy`. `astreactl effects planner legacy\|regional` switches it at runtime. |
+| `TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST` | `1` | unset | Requires P7 timing/cost and P16/P17; ranks selective sharing groups by predicted ordinary blur time per retained byte when all predictions are available. |
 | `TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION` | `1` | unset | Requires P16/P17/P22; exact transactional prefix-sum envelope for selective group admission. |
 | `TYPHON_EFFECT_INCREMENTAL_SHARING_PLAN` | `1` | unset | Requires P22 and shared capture; memoizes static P13-P15 sharing topology, not content or admission. |
 | `TYPHON_EFFECT_PHYSICAL_PLAN_MEMO` | `1` | unset | Experimental context-local reuse of immutable resource layout, lifetime indexes and eligible format proofs. |
