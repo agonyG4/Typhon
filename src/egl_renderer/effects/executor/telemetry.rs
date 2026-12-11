@@ -28,6 +28,11 @@ pub(crate) struct EffectExecutionStats {
     pub capture_aware_admission_cost_used: bool,
     pub pressure_admission_checked: bool,
     pub pressure_admission_rejected: bool,
+    pub residency_admission_forecasts: Option<(
+        super::super::resources::AdmissionChurn,
+        super::super::resources::AdmissionChurn,
+    )>,
+    pub residency_admission_rejected: bool,
     pub shared_admitted_owner_bytes: u64,
     pub shared_blur_saved_pixels: u64,
     pub shared_capture_saved_pixels: u64,

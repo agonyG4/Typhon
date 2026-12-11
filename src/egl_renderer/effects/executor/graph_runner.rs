@@ -666,6 +666,14 @@ pub(super) fn execute_graph_passes_inner(
             .runtime
             .effect_gpu_profiler
             .capture_cost_history_enabled();
+    let residency_forecast_eligible = renderer.runtime.residency_aware_admission
+        && !format_diagnostic
+        && compact_formats.is_empty()
+        && fusion_plan.by_consumer.is_empty()
+        && fusion_plan.by_capture.is_empty()
+        && textures.keys().all(|&id| {
+            graph_texture(graph, id).is_ok_and(|t| t.source == GraphTextureSource::Output)
+        });
     shared_captures.qualify_transient_budget(
         &renderer.runtime.effect_resources,
         graph,
@@ -679,11 +687,24 @@ pub(super) fn execute_graph_passes_inner(
             &capture_admission_predictor
                 as &dyn Fn(&CompiledRenderPass, &EffectRegion) -> Option<u64>,
         ),
+        residency_forecast_eligible,
     );
     (
         stats.pressure_admission_checked,
         stats.pressure_admission_rejected,
     ) = shared_captures.pressure_guard_status();
+    (
+        stats.residency_admission_forecasts,
+        stats.residency_admission_rejected,
+    ) = shared_captures.residency_guard_status();
+    if renderer.runtime.effect_trace.enabled()
+        && let Some((base, alternative)) = stats.residency_admission_forecasts
+    {
+        eprintln!(
+            "typhon effect: event=residency_admission_forecast baseline={base:?} alternative={alternative:?} rejected={}",
+            stats.residency_admission_rejected
+        );
+    }
     stats.capture_aware_admission_cost_used = shared_captures.capture_cost_ranking_used();
     stats.adaptive_admission_cost_used = shared_captures.adaptive_cost_ranking_used();
     stats.shared_fallback_peak_bytes = shared_captures.fallback_peak_bytes();

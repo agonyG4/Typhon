@@ -41,7 +41,7 @@ impl RecreationHistory {
         entry.2 = clock;
     }
 
-    fn estimate(&self, key: EffectTextureKey, bytes: u64, clock: u64) -> u64 {
+    pub(super) fn estimate(&self, key: EffectTextureKey, bytes: u64, clock: u64) -> u64 {
         // Cold prior combines fixed object overhead and backing size.
         let prior = 4000u64.saturating_add(bytes / 16);
         self.samples

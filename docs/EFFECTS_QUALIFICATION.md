@@ -718,6 +718,51 @@ not the underlying driver stall mechanism. It does not measure marginal
 eviction cost or establish a performance gain over P25. Keep opt-in;
 P26 remains off by default.
 
+## P28 residency-aware allocation forecast qualification (2026-12-11)
+
+Same-binary headless debug GLES ABBA comparison, P25-P27 enabled in both
+policies, P28 toggled. Each phase trains the existing capture and blur
+models on 12 ordinary unshared frames at the default budget, then
+replaces the GL pool with a 90 kB pool. 64 frames per phase, first 16
+excluded. Reproduce:
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1 TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION=0 TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION=0 cargo test --locked --bin oblivion-one benchmark_residency_aware_allocation_cost_headless -- --ignored --nocapture --test-threads=1
+```
+
+RTX 3060 Ti / i5-10400F, interleaved 160x120 four-effect fixture,
+304 GPU records (48 training, 256 benchmark frames), 96 measured
+frames per policy, zero dropped/disjoint spans.
+
+| Metric | P27 | P28 |
+| --- | ---: | ---: |
+| Host p50/p95 (us) | 2792.809/3472.241 | 3212.253/3699.239 |
+| Graph GPU p50/p95 (us) | 1778.688/2323.456 | 1848.320/2623.488 |
+| Small/large group choices (frames) | 93/3 | 87/9 |
+| Evictions per 64-frame phase | 511 | 511 |
+| Forecasts (measured frames) | 0/96 | 96/96 |
+| Chosen allocation count exact matches | n/a | 96/96 |
+| Chosen eviction count exact matches | n/a | 96/96 |
+
+On the executed selection, 94 frames predicted and observed 8
+allocations and 8 evictions, and two predicted and observed 12
+allocations and 13 evictions. Mean absolute count error was zero in
+this narrow fixture. The common counterfactual predicted 4 allocations
+and 3 evictions rather than 8/8 (85 frames); that alternate decision
+was not executed from the same snapshot. The prediction must not
+be interpreted as verified savings or a causal GPU stall model.
+No additional alternative passed P27, so P28 did not alter decision
+authority in this fixture. The observed median host time rose 15.0%
+and GPU median rose 3.9%; no performance gain is established.
+P19 was not enabled in this fixture, so recreation estimates used the
+cold prior; a synthetic test verifies recent measured host cost lookup.
+Other tests cover exact-key reuse, preservation of checked-out slots,
+metadata isolation and the added non-regression checks. All GLES
+pixel/lease/hard-budget assertions passed. LRU is an approximation
+of actual eviction policy; P18/P19/P20 differences, compact formats,
+partial selections and runtime chain failures are not modeled.
+Keep off by default. No release/native DRM qualification.
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

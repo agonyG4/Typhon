@@ -528,6 +528,41 @@ The guard does not decompose intrinsic capture work from observed stalls,
 or learn counterfactual eviction costs. It limits that uncertainty by
 refusing a higher-pressure alternative. Remains experimental.
 
+### Residency-aware admission forecast
+
+`TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION=1` extends the P27 guard.
+For eligible selective admissions it simulates both certified owner
+sets from the same snapshot of pool metadata. The shadow follows
+ordinary full-pass execution, elides the selected closed P15 chains,
+retains their owners through the conservative release boundaries,
+reuses exact physical texture keys, and evicts only idle entries
+using a deterministic LRU approximation. Existing checked-out entries
+remain busy. No GL allocations, driver calls, real lease changes or
+resource event-counter changes are made. The simulation is bounded
+to 256 graph/reference items and 128 resident slots per alternative.
+
+Forecasts report allocation count, eviction count, estimated evicted
+bytes and estimated host recreation submission cost. The last metric
+uses P19's recent per-key history when available, otherwise its cold
+prior. It is not a GPU cost or a prediction of physical driver VRAM
+traffic. P28 does not add host and GPU nanosecond estimates together.
+It cannot relax P27: a different selection must satisfy every P27
+criterion and must also not increase any forecast churn metric.
+Unavailable forecasts reject otherwise eligible alternatives. Identical
+selections require only one simulation. The ordinary all-fit path is
+unchanged. Eligibility excludes partial selections, per-stage aliases,
+checkpoint dependencies, retained promotions, prebound intermediate
+resources, fusion, compact formats and diagnostic execution.
+The current model does not reproduce scratch protection epochs,
+P18/P19 eviction victim ordering or P20 reuse preference; its counts
+are advisory, and successful chain reuse is assumed. It does not
+forecast the causal impact of allocation churn on GPU stalls.
+
+The optional `residency_admission_forecasts` statistic and
+`residency_admission_forecast` trace report baseline and alternative
+predictions, and `residency_admission_rejected` reports an otherwise
+acceptable alternative blocked by this additional guard. Experimental.
+
 ## Runtime policy switches
 
 Effect behavior is controlled by environment variables read at startup. The
@@ -543,6 +578,7 @@ when the variable is unset.
 | `TYPHON_INCREMENTAL_GRAPH_COMPILE` | `0` disables | enabled | Damage-only graph refresh; exact-key lookup and full lowering remain available. |
 | `TYPHON_EFFECT_GPU_COST_MODEL` | `1` | off | Requires GPU timing; observational only. |
 | `TYPHON_EFFECT_DEMAND_PLANNER` | `legacy`, `regional` | `legacy` | Unrecognized values fall back to `legacy`. `astreactl effects planner legacy\|regional` switches it at runtime. |
+| `TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION` | `1` | unset | Extends P27 with a bounded metadata-only LRU churn forecast and additional non-regression guard. |
 | `TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION` | `1` | unset | Guards P26 with P25 and P24; requires no increase in conservative memory pressure proxies and a predicted benefit margin. |
 | `TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST` | `1` | unset | Requires P25; experimental complete target capture plus blur cost ranking; not qualified for promotion. |
 | `TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST` | `1` | unset | Requires P7 timing/cost and P16/P17; ranks selective sharing groups by predicted ordinary blur time per retained byte when all predictions are available. |

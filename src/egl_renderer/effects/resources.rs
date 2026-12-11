@@ -17,7 +17,9 @@ use super::super::checkpoint::EglCheckpointCommandCausalSnapshot;
 
 mod gpu_completion;
 pub(crate) use gpu_completion::GpuResidencyStats;
+mod admission_churn;
 mod graph_eviction;
+pub(crate) use admission_churn::AdmissionChurn;
 mod incremental_admission;
 pub(crate) use incremental_admission::IncrementalAdmissionEnvelope;
 mod physical_plan;
@@ -1285,6 +1287,19 @@ impl EffectGlResourceCache {
     #[cfg(test)]
     pub(crate) fn has_graph_eviction_forecast(&self) -> bool {
         self.pool.graph_eviction_forecast.is_some()
+    }
+
+    pub(crate) fn forecast_admission_churn(
+        &self,
+        graph: &CompiledFrameGraph,
+        skipped: &rustc_hash::FxHashSet<oblivion_one::effects::GraphPassId>,
+        aliases: &rustc_hash::FxHashSet<GraphTextureId>,
+        retire: impl FnMut(
+            &GraphTexturePlan,
+            oblivion_one::effects::GraphPassId,
+        ) -> oblivion_one::effects::GraphPassId,
+    ) -> Option<AdmissionChurn> {
+        admission_churn::forecast(&self.pool, graph, skipped, aliases, retire)
     }
 
     pub(crate) fn graph_resident_budget(&self) -> (u64, u64) {

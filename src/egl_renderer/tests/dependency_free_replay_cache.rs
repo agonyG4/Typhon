@@ -3821,12 +3821,22 @@ fn benchmark_capture_aware_admission_cost_headless() {
 #[test]
 #[ignore = "manual pressure-aware admission headless A/B/C"]
 fn benchmark_pressure_aware_admission_headless() {
+    admission_residency_benchmark(&[0, 1, 2, 2, 1, 0]);
+}
+
+#[test]
+#[ignore = "manual residency-aware allocation forecast A/B"]
+fn benchmark_residency_aware_allocation_cost_headless() {
+    admission_residency_benchmark(&[2, 3, 3, 2]);
+}
+
+fn admission_residency_benchmark(modes: &[u8]) {
     let fixture = native_three_checkpoint_fixture();
     let (graph, registry) = selective_admission_graph(fixture);
     let full = EffectRegion::from_rect(fixture.output_bounds);
     let sig = signatures(fixture.scene, None);
     let mut frame = 0;
-    for mode in [0, 1, 2, 2, 1, 0] {
+    for &mode in modes {
         let enabled = mode != 0;
         let mut harness = new_regional_replay_harness(fixture);
         harness.renderer.set_effect_registry(registry.clone());
@@ -3883,7 +3893,9 @@ fn benchmark_pressure_aware_admission_headless() {
             .incremental_resource_admission = true;
         harness.renderer.effect_runtime.adaptive_admission_cost = true;
         harness.renderer.effect_runtime.capture_aware_admission_cost = enabled;
-        harness.renderer.effect_runtime.pressure_aware_admission = mode == 2;
+        harness.renderer.effect_runtime.pressure_aware_admission = mode >= 2;
+        harness.renderer.effect_runtime.residency_aware_admission = mode == 3;
+        let mut forecasts = 0;
         let mut checked = 0;
         let mut rejected = 0;
         let mut calibrated = 0;
@@ -3896,6 +3908,7 @@ fn benchmark_pressure_aware_admission_headless() {
                 None,
             );
             harness.renderer.effect_runtime.effect_trace = trace;
+            let before = harness.renderer.effect_runtime.effect_resources.metrics();
             let start = std::time::Instant::now();
             let stats =
                 render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
@@ -3920,6 +3933,31 @@ fn benchmark_pressure_aware_admission_headless() {
             if i == 63 {
                 assert_pixel_buffers_match(&reference, &read_diagnostic_pixels(&harness));
             }
+            if let Some((base, alternative)) = stats.residency_admission_forecasts {
+                forecasts += 1;
+                let chosen = if stats.capture_aware_admission_cost_used {
+                    alternative
+                } else {
+                    base
+                };
+                println!(
+                    "residency_forecast frame={frame} warmup={} base_alloc={} alt_alloc={} base_evict={} alt_evict={} base_bytes={} alt_bytes={} base_host_ns={} alt_host_ns={} chosen_alloc={} chosen_evict={} actual_alloc={} actual_evict={} residency_rejected={}",
+                    i < 16,
+                    base.allocations,
+                    alternative.allocations,
+                    base.evictions,
+                    alternative.evictions,
+                    base.evicted_bytes,
+                    alternative.evicted_bytes,
+                    base.recreation_host_ns,
+                    alternative.recreation_host_ns,
+                    chosen.allocations,
+                    chosen.evictions,
+                    m.allocation_count - before.allocation_count,
+                    m.eviction_count - before.eviction_count,
+                    stats.residency_admission_rejected
+                );
+            }
             println!(
                 "pressure_admission_bench frame={frame} mode={mode} warmup={} host_ns={host} calibrated={} owner_bytes={} fallback_peak={:?} passes={} acquisitions={} evictions={} predicted_passes={} checked={} rejected={}",
                 i < 16,
@@ -3934,7 +3972,12 @@ fn benchmark_pressure_aware_admission_headless() {
                 stats.pressure_admission_rejected
             );
         }
-        if mode == 2 {
+        if mode == 3 {
+            assert!(forecasts > 0, "eligible residency forecast never produced");
+        } else {
+            assert_eq!(forecasts, 0);
+        }
+        if mode >= 2 {
             assert_eq!(checked, 64);
             assert!(
                 rejected > 0,

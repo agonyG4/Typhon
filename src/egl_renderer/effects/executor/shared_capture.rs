@@ -1,6 +1,8 @@
 //! Frame-local sharing of identical, fully materialized Replay sources.
 //! Logical graph IDs and causal checkpoints stay unchanged.
-use super::super::resources::{ChainStructure, PhysicalResourcePlan, SharingTopology};
+use super::super::resources::{
+    AdmissionChurn, ChainStructure, PhysicalResourcePlan, SharingTopology,
+};
 use super::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -257,6 +259,9 @@ pub(super) struct SharedCapturePlan {
     pressure_guard: bool,
     pressure_guard_checked: bool,
     pressure_guard_rejected: bool,
+    residency_guard: bool,
+    residency_forecasts: Option<(AdmissionChurn, AdmissionChurn)>,
+    residency_guard_rejected: bool,
     admitted_owners: Option<FxHashSet<GraphTextureId>>,
     admission_groups: usize,
     admitted_groups: usize,
@@ -302,6 +307,7 @@ impl SharedCapturePlan {
             selective_budget: renderer.runtime.selective_resource_admission,
             incremental_budget: renderer.runtime.incremental_resource_admission,
             pressure_guard: renderer.runtime.pressure_aware_admission,
+            residency_guard: renderer.runtime.residency_aware_admission,
             ..Self::default()
         };
         if graph
@@ -1003,6 +1009,12 @@ impl SharedCapturePlan {
         (self.pressure_guard_checked, self.pressure_guard_rejected)
     }
 
+    pub(super) fn residency_guard_status(
+        &self,
+    ) -> (Option<(AdmissionChurn, AdmissionChurn)>, bool) {
+        (self.residency_forecasts, self.residency_guard_rejected)
+    }
+
     pub(super) fn qualify_transient_budget(
         &mut self,
         cache: &super::super::resources::EffectGlResourceCache,
@@ -1012,6 +1024,7 @@ impl SharedCapturePlan {
         physical: Option<&super::super::resources::PhysicalResourcePlan>,
         predictor: Option<&dyn Fn(&CompiledRenderPass, &EffectRegion) -> Option<u64>>,
         capture_predictor: Option<&dyn Fn(&CompiledRenderPass, &EffectRegion) -> Option<u64>>,
+        forecast_eligible: bool,
     ) {
         let base_peak = || physical.map_or_else(|| estimate_graph_peak_bytes(graph), |p| p.peak());
         if self.owners.is_empty() {
@@ -1206,6 +1219,51 @@ impl SharedCapturePlan {
                         trial_limit,
                         |_, group| envelope.try_group(group, available),
                     );
+                    if self.residency_guard
+                        && forecast_eligible
+                        && full_selection
+                        && no_promotions
+                        && self.aliases.is_empty()
+                        && self.blur_aliases.is_empty()
+                        && !self.whole_chains.is_empty()
+                        && graph.passes.iter().all(|p| {
+                            p.checkpoint_dependencies.is_empty()
+                                && p.fused_stages.is_empty()
+                                && p.terminal_kawase.is_none()
+                                && matches!(
+                                    p.kind,
+                                    RenderPassKind::SurfaceCapture
+                                        | RenderPassKind::DualKawaseDownsample
+                                        | RenderPassKind::DualKawaseUpsample
+                                        | RenderPassKind::Composite
+                                )
+                        })
+                    {
+                        let forecast = |owners: &FxHashSet<GraphTextureId>| {
+                            let mut skip = FxHashSet::default();
+                            let mut aliases = FxHashSet::default();
+                            for (i, p) in graph.passes.iter().enumerate() {
+                                if let Some(chain) = self
+                                    .whole_chains
+                                    .get(&p.id)
+                                    .filter(|c| owners.contains(&c.owner))
+                                {
+                                    skip.extend(
+                                        graph.passes[i..i + chain.passes].iter().map(|p| p.id),
+                                    );
+                                    aliases.insert(chain.output);
+                                }
+                            }
+                            cache.forecast_admission_churn(graph, &skip, &aliases, |t, last| {
+                                release_at(t, last, owners.contains(&t.id))
+                            })
+                        };
+                        self.residency_forecasts = if trial.0 == chosen.0 {
+                            forecast(&chosen.0).map(|base| (base, base))
+                        } else {
+                            forecast(&chosen.0).zip(forecast(&trial.0))
+                        };
+                    }
                     if trial.0 == chosen.0 {
                         // Identical decision, no new policy authority.
                     } else if selection_pressure(&alternative, &chosen, base.exposure())
@@ -1216,9 +1274,17 @@ impl SharedCapturePlan {
                         ))
                         .is_some_and(|(a, b)| pressure_safe_choice(a, b))
                     {
-                        chosen = trial;
-                        self.capture_cost_ranking_used = true;
-                        self.adaptive_cost_ranking_used = true;
+                        if !self.residency_guard
+                            || self
+                                .residency_forecasts
+                                .is_some_and(|(a, b)| b.no_worse_than(a))
+                        {
+                            chosen = trial;
+                            self.capture_cost_ranking_used = true;
+                            self.adaptive_cost_ranking_used = true;
+                        } else {
+                            self.residency_guard_rejected = true;
+                        }
                     } else {
                         self.pressure_guard_rejected = true;
                     }

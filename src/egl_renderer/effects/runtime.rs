@@ -52,6 +52,7 @@ pub(in crate::egl_renderer) struct EffectRuntime {
     pub(in crate::egl_renderer) adaptive_admission_cost: bool,
     pub(in crate::egl_renderer) capture_aware_admission_cost: bool,
     pub(in crate::egl_renderer) pressure_aware_admission: bool,
+    pub(in crate::egl_renderer) residency_aware_admission: bool,
     effect_clock_start: Instant,
     pub(in crate::egl_renderer) effect_time_seconds: f32,
     pub(in crate::egl_renderer) effect_delta_seconds: f32,
@@ -173,6 +174,8 @@ impl EffectRuntime {
             terminal_blur_fusion_policy,
             checkpoint_dependency_pruning_policy,
             canonical_blur_semantics_policy,
+            residency_aware_admission: std::env::var_os("TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION")
+                .is_some_and(|v| v == "1"),
             pressure_aware_admission: std::env::var_os("TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION")
                 .is_some_and(|v| v == "1"),
             capture_aware_admission_cost: std::env::var_os(
