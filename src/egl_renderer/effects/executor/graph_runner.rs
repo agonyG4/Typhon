@@ -680,6 +680,10 @@ pub(super) fn execute_graph_passes_inner(
                 as &dyn Fn(&CompiledRenderPass, &EffectRegion) -> Option<u64>,
         ),
     );
+    (
+        stats.pressure_admission_checked,
+        stats.pressure_admission_rejected,
+    ) = shared_captures.pressure_guard_status();
     stats.capture_aware_admission_cost_used = shared_captures.capture_cost_ranking_used();
     stats.adaptive_admission_cost_used = shared_captures.adaptive_cost_ranking_used();
     stats.shared_fallback_peak_bytes = shared_captures.fallback_peak_bytes();
@@ -691,14 +695,16 @@ pub(super) fn execute_graph_passes_inner(
         stats.shared_admitted_owner_bytes = shared_captures.admitted_owner_bytes();
         if renderer.runtime.effect_trace.enabled() {
             eprintln!(
-                "typhon effect: event=shared_resource_admission groups={} admitted={} owner_bytes={} admitted_bytes={} fallback_peak={:?} calibrated={} capture_calibrated={}",
+                "typhon effect: event=shared_resource_admission groups={} admitted={} owner_bytes={} admitted_bytes={} fallback_peak={:?} calibrated={} capture_calibrated={} pressure_checked={} pressure_rejected={}",
                 stats.shared_admission_groups,
                 stats.shared_admitted_groups,
                 stats.shared_owner_bytes,
                 stats.shared_admitted_owner_bytes,
                 stats.shared_fallback_peak_bytes,
                 stats.adaptive_admission_cost_used,
-                stats.capture_aware_admission_cost_used
+                stats.capture_aware_admission_cost_used,
+                stats.pressure_admission_checked,
+                stats.pressure_admission_rejected
             );
         }
     }

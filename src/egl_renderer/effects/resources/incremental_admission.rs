@@ -130,6 +130,16 @@ impl IncrementalAdmissionEnvelope {
         u64::try_from(self.tree[1].peak).ok()
     }
 
+    /// Exact extra live byte-pass exposure in the conservative fallback
+    /// envelope. This is a residency proxy, not a driver allocation count.
+    pub(crate) fn exposure(&self) -> u128 {
+        self.extensions
+            .values()
+            .filter(|e| e.applied)
+            .map(|e| e.bytes as u128 * (e.end - e.start) as u128)
+            .sum()
+    }
+
     /// Commit exactly one disjoint group if it fits; otherwise undo all
     /// of its updates. Unknown, duplicate or already applied IDs fail closed.
     pub(crate) fn try_group(&mut self, ids: &[GraphTextureId], available: u64) -> Option<u64> {

@@ -500,6 +500,34 @@ The P26 fixture selected a larger group and regressed GPU latency in both
 A/B rounds. This is an experimental diagnostic/ranking option, not a
 qualified performance improvement. Leave disabled by default.
 
+### Pressure-aware admission guard
+
+`TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION=1` guards P26 with a separately
+certified P25 (or nominal) baseline. Complete predicted capture/blur
+scores propose a second selection through a fresh P24 envelope. A
+changed owner set is accepted only when its fallback peak, total held
+owner bytes, and extra live byte-pass exposure are no greater than the
+baseline, its admitted group count is no smaller, and its predicted
+saved GPU time is at least 20 percent larger. Both benefit totals use
+the same P26 score basis. Identical selections retain the baseline.
+Exposure is the exact sum of extended lifetime lengths times estimated
+allocation sizes; it is a conservative residency proxy, not observed
+or predicted physical driver evictions. The thresholds are deliberately
+conservative heuristics. They do not prove that GPU latency will improve.
+
+If P24 cannot construct an envelope, the guarded path retains the
+baseline rather than running additional full sweeps. In the complete
+selective case, at most two bounded P24 searches are run (up to 32 trials
+each); no second search for all-fit graphs or unavailable cost history.
+No new GPU queries, waits, allocations of GL resources or exploratory
+frames. `pressure_admission_checked` reports an available full-score
+alternative; `pressure_admission_rejected` reports a rejected different
+selection or unavailable incremental envelope. `capture_aware_admission_cost_used`
+reports an alternative actually selected, not simply a complete prediction.
+The guard does not decompose intrinsic capture work from observed stalls,
+or learn counterfactual eviction costs. It limits that uncertainty by
+refusing a higher-pressure alternative. Remains experimental.
+
 ## Runtime policy switches
 
 Effect behavior is controlled by environment variables read at startup. The
@@ -515,6 +543,7 @@ when the variable is unset.
 | `TYPHON_INCREMENTAL_GRAPH_COMPILE` | `0` disables | enabled | Damage-only graph refresh; exact-key lookup and full lowering remain available. |
 | `TYPHON_EFFECT_GPU_COST_MODEL` | `1` | off | Requires GPU timing; observational only. |
 | `TYPHON_EFFECT_DEMAND_PLANNER` | `legacy`, `regional` | `legacy` | Unrecognized values fall back to `legacy`. `astreactl effects planner legacy\|regional` switches it at runtime. |
+| `TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION` | `1` | unset | Guards P26 with P25 and P24; requires no increase in conservative memory pressure proxies and a predicted benefit margin. |
 | `TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST` | `1` | unset | Requires P25; experimental complete target capture plus blur cost ranking; not qualified for promotion. |
 | `TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST` | `1` | unset | Requires P7 timing/cost and P16/P17; ranks selective sharing groups by predicted ordinary blur time per retained byte when all predictions are available. |
 | `TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION` | `1` | unset | Requires P16/P17/P22; exact transactional prefix-sum envelope for selective group admission. |

@@ -675,6 +675,49 @@ remains unsupported. Keep experimental/off; do not promote based on these
 results. No release or native DRM qualification. Installed compositor
 unchanged.
 
+## P27 pressure-aware admission qualification (2026-12-11)
+
+Same-binary debug GLES comparison in 0/1/2/2/1/0 order: P25 blur-only,
+P26 capture-aware, P27 guarded capture-aware. Each phase trains on 12
+unshared ordinary frames at the default budget, then destroys the GL
+cache and creates a 90 kB pool. Each measured-policy phase runs 64
+frames, with the first 16 excluded from timing. Reproduce:
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1 TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION=0 cargo test --locked --bin oblivion-one benchmark_pressure_aware_admission_headless -- --ignored --nocapture --test-threads=1
+```
+
+RTX 3060 Ti / i5-10400F, interleaved 160x120 four-effect fixture.
+456 GPU records (72 training, 384 benchmark frames); 96 timed frames per
+policy, zero dropped or disjoint spans.
+
+| Metric | P25 | P26 | P27 |
+| --- | ---: | ---: | ---: |
+| Host p50/p95 (us) | 3149.844/4305.969 | 3124.782/4091.186 | 3489.160/4364.481 |
+| Graph GPU p50/p95 (us) | 2009.600/2781.184 | 2519.552/3256.320 | 2095.104/3018.752 |
+| Capture GPU p50/p95 (us) | 1848.320/2651.136 | 2391.040/3121.152 | 1942.016/2891.776 |
+| Small/large group choices (frames) | 92/4 | 2/94 | 91/5 |
+| Evictions per 64-frame phase | 511 | 506 | 511 |
+| Full capture-aware ranking selected | 0/96 | 96/96 | 0/96 |
+| Guard checks / rejections | 0/0 | 0/0 | 96/93 |
+
+The three other guarded checks yielded identical selections. The guard
+restores the conservative group's frequency and reduces GPU median by
+16.8% versus P26, but remains 4.3% above P25. Host median is 10.8% above
+P25. All output, lease and hard-budget assertions passed. Unit tests
+verify rejection of increased peak, owner bytes, byte-pass exposure,
+reduced group count and insufficient predicted benefit, and acceptance
+of a synthetic non-regressing alternative. The existing incremental
+envelope test now also verifies exact exposure against direct interval
+arithmetic, including rollback. No alternative was actually adopted
+in this real-GL fixture; positive selection is covered synthetically.
+Compilation and memory pressure occurred during the qualification
+interval. Timing is descriptive, not a controlled release or native
+DRM performance result. This guard addresses the bad ranking decision,
+not the underlying driver stall mechanism. It does not measure marginal
+eviction cost or establish a performance gain over P25. Keep opt-in;
+P26 remains off by default.
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

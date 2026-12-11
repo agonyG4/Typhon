@@ -57,13 +57,13 @@ pub(super) struct WholeChainReuse {
 const MAX_ADMISSION_TRIALS: usize = 32;
 const MAX_ADMISSION_SCAN_ITEMS: usize = 65_536;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct AdmissionGroup {
     owners: Vec<GraphTextureId>,
     bytes: u64,
     work: u64,
     first: usize,
-    // Only ordinary blur work is calibrated by P7. Capture cost is not.
+    // P7 ordinary blur and P26 full transient capture candidates.
     blur_passes: Vec<usize>,
     capture_passes: Vec<usize>,
 }
@@ -149,6 +149,50 @@ fn calibrate_full_groups(
     true
 }
 
+type AdmissionSelection = (FxHashSet<GraphTextureId>, usize, Option<u64>);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct AdmissionPressure {
+    peak: u64,
+    owner_bytes: u64,
+    exposure: u128,
+    groups: usize,
+    benefit: u128,
+}
+
+/// A higher measured capture span can reflect residency stalls rather than
+/// avoidable work. Require Pareto non-regression of the conservative memory
+/// proxies plus a material predicted benefit before changing the P25 choice.
+fn pressure_safe_choice(base: AdmissionPressure, alternative: AdmissionPressure) -> bool {
+    alternative.peak <= base.peak
+        && alternative.owner_bytes <= base.owner_bytes
+        && alternative.exposure <= base.exposure
+        && alternative.groups >= base.groups
+        && alternative.benefit > base.benefit
+        && alternative.benefit.saturating_mul(5) >= base.benefit.saturating_mul(6)
+}
+
+fn selection_pressure(
+    groups: &[AdmissionGroup],
+    selection: &AdmissionSelection,
+    exposure: u128,
+) -> Option<AdmissionPressure> {
+    let peak = selection.2?;
+    let mut result = AdmissionPressure {
+        peak,
+        exposure,
+        groups: selection.1,
+        ..Default::default()
+    };
+    for group in groups {
+        if group.owners.iter().all(|id| selection.0.contains(id)) {
+            result.owner_bytes = result.owner_bytes.checked_add(group.bytes)?;
+            result.benefit = result.benefit.checked_add(u128::from(group.work))?;
+        }
+    }
+    Some(result)
+}
+
 /// Greedy ranking by nominal saved work per retained byte. Every accepted
 /// prefix is independently certified against the fallback memory envelope.
 /// This is not a measured GPU cost or a globally optimal knapsack solution.
@@ -210,6 +254,9 @@ pub(super) struct SharedCapturePlan {
     incremental_admission_used: bool,
     adaptive_cost_ranking_used: bool,
     capture_cost_ranking_used: bool,
+    pressure_guard: bool,
+    pressure_guard_checked: bool,
+    pressure_guard_rejected: bool,
     admitted_owners: Option<FxHashSet<GraphTextureId>>,
     admission_groups: usize,
     admitted_groups: usize,
@@ -254,6 +301,7 @@ impl SharedCapturePlan {
             adaptive_budget: renderer.runtime.adaptive_graph_resources,
             selective_budget: renderer.runtime.selective_resource_admission,
             incremental_budget: renderer.runtime.incremental_resource_admission,
+            pressure_guard: renderer.runtime.pressure_aware_admission,
             ..Self::default()
         };
         if graph
@@ -951,6 +999,10 @@ impl SharedCapturePlan {
         self.capture_cost_ranking_used
     }
 
+    pub(super) fn pressure_guard_status(&self) -> (bool, bool) {
+        (self.pressure_guard_checked, self.pressure_guard_rejected)
+    }
+
     pub(super) fn qualify_transient_budget(
         &mut self,
         cache: &super::super::resources::EffectGlResourceCache,
@@ -1073,8 +1125,32 @@ impl SharedCapturePlan {
             )
             && groups.len() > 1
         {
-            if let (Some(blur), Some(capture)) = (predictor, capture_predictor) {
-                self.capture_cost_ranking_used = calibrate_full_groups(&mut groups, |i| {
+            let count = groups.len();
+            let scan_items = graph
+                .passes
+                .len()
+                .saturating_add(graph.textures.len())
+                .saturating_add(graph.passes.iter().map(|p| p.inputs.len()).sum::<usize>());
+            let trial_limit = (MAX_ADMISSION_SCAN_ITEMS / scan_items.max(1)).max(1);
+            let make_envelope = || {
+                physical.filter(|_| self.incremental_budget).and_then(|p| {
+                    p.incremental_admission(
+                        graph,
+                        |texture, last| release_at(texture, last, false),
+                        |texture, last| {
+                            self.owners
+                                .contains_key(&texture.id)
+                                .then(|| release_at(texture, last, true))
+                        },
+                    )
+                    .ok()
+                })
+            };
+            let full_calibrate = |groups: &mut [AdmissionGroup]| {
+                let (Some(blur), Some(capture)) = (predictor, capture_predictor) else {
+                    return false;
+                };
+                calibrate_full_groups(groups, |i| {
                     let pass = graph.passes.get(i)?;
                     let output = graph_texture(graph, pass.output?).ok()?;
                     let region = EffectRegion::from_rect(output.domain);
@@ -1086,7 +1162,18 @@ impl SharedCapturePlan {
                     } else {
                         blur(pass, &region)
                     }
-                });
+                })
+            };
+            let mut alternative = None;
+            // When guarded, do not overwrite the P25 scores. Compare a
+            // separate fully certified candidate with the conservative one.
+            if self.pressure_guard && capture_predictor.is_some() {
+                let mut candidate = groups.clone();
+                if full_calibrate(&mut candidate) {
+                    alternative = Some(candidate);
+                }
+            } else {
+                self.capture_cost_ranking_used = full_calibrate(&mut groups);
             }
             if self.capture_cost_ranking_used {
                 self.adaptive_cost_ranking_used = true;
@@ -1097,34 +1184,49 @@ impl SharedCapturePlan {
                     predict(pass, &EffectRegion::from_rect(output.domain))
                 });
             }
-            let count = groups.len();
-            let scan_items = graph
-                .passes
-                .len()
-                .saturating_add(graph.textures.len())
-                .saturating_add(graph.passes.iter().map(|p| p.inputs.len()).sum::<usize>());
-            let trial_limit = (MAX_ADMISSION_SCAN_ITEMS / scan_items.max(1)).max(1);
-            let mut incremental = physical.filter(|_| self.incremental_budget).and_then(|p| {
-                p.incremental_admission(
-                    graph,
-                    |texture, last| release_at(texture, last, false),
-                    |texture, last| {
-                        self.owners
-                            .contains_key(&texture.id)
-                            .then(|| release_at(texture, last, true))
-                    },
-                )
-                .ok()
-            });
+            let mut incremental = make_envelope();
             let used_incremental = incremental.is_some();
-            let (accepted, admitted, peak) =
-                admit_groups_with(groups, available, trial_limit, |set, group| {
-                    if let Some(envelope) = incremental.as_mut() {
-                        envelope.try_group(group, available)
+            let mut chosen = admit_groups_with(groups, available, trial_limit, |set, group| {
+                if let Some(envelope) = incremental.as_mut() {
+                    envelope.try_group(group, available)
+                } else {
+                    estimate(Some(set))
+                }
+            });
+            if let Some(alternative) = alternative {
+                self.pressure_guard_checked = true;
+                // Without P24, do not double the full-sweep work or accept
+                // an alternative whose extra exposure cannot be computed.
+                if let Some(base) = incremental.as_ref()
+                    && let Some(mut envelope) = make_envelope()
+                {
+                    let trial = admit_groups_with(
+                        alternative.clone(),
+                        available,
+                        trial_limit,
+                        |_, group| envelope.try_group(group, available),
+                    );
+                    if trial.0 == chosen.0 {
+                        // Identical decision, no new policy authority.
+                    } else if selection_pressure(&alternative, &chosen, base.exposure())
+                        .zip(selection_pressure(
+                            &alternative,
+                            &trial,
+                            envelope.exposure(),
+                        ))
+                        .is_some_and(|(a, b)| pressure_safe_choice(a, b))
+                    {
+                        chosen = trial;
+                        self.capture_cost_ranking_used = true;
+                        self.adaptive_cost_ranking_used = true;
                     } else {
-                        estimate(Some(set))
+                        self.pressure_guard_rejected = true;
                     }
-                });
+                } else {
+                    self.pressure_guard_rejected = true;
+                }
+            }
+            let (accepted, admitted, peak) = chosen;
             self.incremental_admission_used = used_incremental;
             self.admission_groups = count;
             self.admitted_groups = admitted;
@@ -1330,6 +1432,66 @@ mod admission_tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn pressure_aware_admission_rejects_higher_memory_pressure_and_weak_benefit() {
+        let base = AdmissionPressure {
+            peak: 69376,
+            owner_bytes: 24576,
+            exposure: 100000,
+            groups: 1,
+            benefit: 1000,
+        };
+        assert!(!pressure_safe_choice(
+            base,
+            AdmissionPressure {
+                peak: 80640,
+                owner_bytes: 35840,
+                benefit: 10_000,
+                ..base
+            }
+        ));
+        assert!(!pressure_safe_choice(
+            base,
+            AdmissionPressure {
+                exposure: 100001,
+                benefit: 10_000,
+                ..base
+            }
+        ));
+        assert!(!pressure_safe_choice(
+            base,
+            AdmissionPressure {
+                owner_bytes: 24577,
+                benefit: 10_000,
+                ..base
+            }
+        ));
+        assert!(!pressure_safe_choice(
+            base,
+            AdmissionPressure {
+                benefit: 1199,
+                ..base
+            }
+        ));
+        assert!(!pressure_safe_choice(
+            base,
+            AdmissionPressure {
+                groups: 0,
+                benefit: 10_000,
+                ..base
+            }
+        ));
+        assert!(pressure_safe_choice(
+            base,
+            AdmissionPressure {
+                peak: 65000,
+                exposure: 90000,
+                benefit: 1200,
+                ..base
+            }
+        ));
+    }
+
     #[test]
     fn capture_aware_admission_cost_atomic_complete_ranking() {
         let mut a = group(&[1], 40, 100, 0);

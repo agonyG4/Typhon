@@ -5119,6 +5119,7 @@ mod tests {
                         })
                         .unwrap();
                     let previous = envelope.peak();
+                    let previous_exposure = envelope.exposure();
                     assert_eq!(
                         envelope.try_group(group, budget),
                         (expected <= budget).then_some(expected)
@@ -5126,8 +5127,22 @@ mod tests {
                     if expected <= budget {
                         accepted = trial;
                         assert_eq!(envelope.peak(), Some(expected));
+                        let exposure = graph
+                            .textures
+                            .iter()
+                            .zip(&plan.intervals)
+                            .filter(|(t, _)| accepted.contains(&t.id))
+                            .filter_map(|(t, interval)| {
+                                interval.map(|(_, _, bytes)| {
+                                    let start = plan.positions[&base(t, t.last_use.unwrap())];
+                                    bytes as u128 * (plan.positions[&end] - start) as u128
+                                })
+                            })
+                            .sum::<u128>();
+                        assert_eq!(envelope.exposure(), exposure);
                     } else {
                         assert_eq!(envelope.peak(), previous);
+                        assert_eq!(envelope.exposure(), previous_exposure);
                     }
                 }
             }
