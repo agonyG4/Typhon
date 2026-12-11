@@ -1417,6 +1417,10 @@ impl NativeRuntime {
                     NativePerfField::u64("cursor_motion_samples_incompatible", metrics.cursor_motion_samples_incompatible),
                     NativePerfField::u64("cursor_motion_samples_unknown", metrics.cursor_motion_samples_unknown),
                     NativePerfField::u64("cursor_motion_latched", metrics.cursor_motion_latched),
+                    NativePerfField::u64("cursor_motion_claim_revoked", metrics.cursor_motion_claim_revoked),
+                    NativePerfField::u64("cursor_motion_proof_blocks", metrics.cursor_motion_proof_blocks),
+                    NativePerfField::u64("cursor_motion_preview_latched", metrics.cursor_motion_preview_latched),
+                    NativePerfField::u64("cursor_motion_authoritative_latched", metrics.cursor_motion_authoritative_latched),
                     NativePerfField::u64("cursor_motion_driver_fallbacks", metrics.cursor_motion_driver_fallbacks),
                     NativePerfField::u64(
                         "worker_pacing_submits_confirmed",

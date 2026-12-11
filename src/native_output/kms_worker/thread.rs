@@ -1275,12 +1275,13 @@ fn publish_terminal_sidecar_return(
     })
 }
 
-fn record_cursor_motion_freshness(shared: &WorkerShared, job: &KmsCommitJob) {
+fn record_cursor_motion_freshness(shared: &WorkerShared, job: &KmsCommitJob,
+    sample: Option<super::cursor_motion::CursorMotionPublication>) {
     use super::cursor_motion::MotionFreshness;
     use std::sync::atomic::Ordering;
     let (Some(owner), KmsCursorUpdate::Set(state)) = (job.owners.cursor(), &job.cursor) else { return; };
     if !state.visible { return; }
-    let freshness = shared.cursor_motion.sample().map_or(MotionFreshness::Unknown, |sample| {
+    let freshness = sample.map_or(MotionFreshness::Unknown, |sample| {
         sample.classify(job.output_id.get(), job.output_epoch.get(), owner.revision, state)
     });
     let counter = match freshness {
@@ -1679,22 +1680,37 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         } else if cached_overlay_test {
                             shared.metrics.overlay_test_cache_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        record_cursor_motion_freshness(&shared, &job);
+                        // One coherent sample at the last selection point. The
+                        // authorization CAS still wins or loses against revocation.
+                        let observed = if job.owners.cursor().is_some()
+                            && matches!(&job.cursor, KmsCursorUpdate::Set(state) if state.visible)
+                        { shared.cursor_motion.authorized_sample() } else { None };
+                        record_cursor_motion_freshness(&shared, &job, observed.map(|(sample, _)| sample));
                         if late_motion_enabled && !late_motion_driver_rejected
                             && !cached_overlay_test && updates.is_empty()
-                            && let Some((sample, permit)) = shared.cursor_motion.authorized_sample()
-                            && let Some(proof) = super::cursor_motion::LateCursorMotion::for_job(&job, sample)
-                            && shared.cursor_motion.claim(permit)
                         {
-                            job.cursor = KmsCursorUpdate::Set(proof.latest.state);
-                            job.owners.apply_late_motion(proof);
-                        } else if early_motion_enabled && !late_motion_driver_rejected
-                            && !cached_overlay_test && updates.is_empty()
-                            && let Some(proof) = super::cursor_motion::claim_early_preview(
-                                &shared.cursor_preview_window, &shared.cursor_preview, &job)
-                        {
-                            job.cursor = KmsCursorUpdate::Set(proof.latest.state);
-                            job.owners.apply_late_motion(proof);
+                            use super::cursor_motion::AuthoritativeLatch;
+                            use std::sync::atomic::Ordering;
+                            let decision = shared.cursor_motion.claim_observed_motion(&job, observed);
+                            let proof = match decision {
+                                AuthoritativeLatch::Latched(proof) => Some(proof),
+                                AuthoritativeLatch::Revoked => {
+                                    shared.metrics.cursor_motion_claim_revoked.fetch_add(1, Ordering::Relaxed);
+                                    None
+                                }
+                                AuthoritativeLatch::Unqualified | AuthoritativeLatch::Incompatible => {
+                                    shared.metrics.cursor_motion_proof_blocks.fetch_add(1, Ordering::Relaxed);
+                                    None
+                                }
+                                _ if early_motion_enabled && decision.allows_preview() =>
+                                    super::cursor_motion::claim_early_preview(
+                                        &shared.cursor_preview_window, &shared.cursor_preview, &job),
+                                _ => None,
+                            };
+                            if let Some(proof) = proof {
+                                job.cursor = KmsCursorUpdate::Set(proof.latest.state);
+                                job.owners.apply_late_motion(proof);
+                            }
                         }
                         if job.owners.deferred_cursor() && job.owners.late_motion().is_none() {
                             speculative_rejection = Some(ValidationBaseInvalidationReason::DeferredCursorExpired);
@@ -1745,8 +1761,14 @@ fn run_worker(shared: Arc<WorkerShared>, executor: Arc<dyn KmsCommitExecutor>) {
                         overlay_test_cache.clear();
                     }
                     if matches!(&result, Ok(Ok(_))) {
-                        if job.owners.late_motion().is_some() {
-                            shared.metrics.cursor_motion_latched.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(proof) = job.owners.late_motion() {
+                            use std::sync::atomic::Ordering;
+                            shared.metrics.cursor_motion_latched.fetch_add(1, Ordering::Relaxed);
+                            if proof.early {
+                                shared.metrics.cursor_motion_preview_latched.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                shared.metrics.cursor_motion_authoritative_latched.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                         executing.transfer_to_inflight(&job,
                             prepared_overlays.as_ref().expect("successful submit requires valid overlay writes"),

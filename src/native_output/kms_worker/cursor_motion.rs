@@ -278,7 +278,46 @@ pub(super) enum MotionFreshness {
     Incompatible,
 }
 
+/// Outcome of the final authoritative observation. The preview path may
+/// fill an absent/exact sample, but must never override newer authoritative
+/// semantic evidence merely because its proof or permit could not be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthoritativeLatch {
+    Absent,
+    Exact,
+    Incompatible,
+    Unqualified,
+    Revoked,
+    Latched(LateCursorMotion),
+}
+
+impl AuthoritativeLatch {
+    pub(super) const fn allows_preview(self) -> bool {
+        matches!(self, Self::Absent | Self::Exact)
+    }
+}
+
 impl CursorMotionMailbox {
+    /// Use exactly the sample whose freshness is reported by the caller.
+    /// A lost claim is not permission to select an older provisional state.
+    pub(super) fn claim_observed_motion(&self, job: &super::KmsCommitJob,
+        observed: Option<(CursorMotionPublication, MotionPermit)>) -> AuthoritativeLatch {
+        let Some((sample, permit)) = observed else { return AuthoritativeLatch::Absent; };
+        let (Some(owner), super::KmsCursorUpdate::Set(original)) = (job.owners.cursor(), &job.cursor)
+            else { return AuthoritativeLatch::Unqualified; };
+        match sample.classify(job.output_id.get(), job.output_epoch.get(), owner.revision, original) {
+            MotionFreshness::Exact => AuthoritativeLatch::Exact,
+            MotionFreshness::NewerPosition => {
+                let Some(proof) = LateCursorMotion::for_job(job, sample) else {
+                    return AuthoritativeLatch::Unqualified;
+                };
+                if self.claim(permit) { AuthoritativeLatch::Latched(proof) }
+                else { AuthoritativeLatch::Revoked }
+            }
+            MotionFreshness::Incompatible | MotionFreshness::Unknown => AuthoritativeLatch::Incompatible,
+        }
+    }
+
     pub(super) fn publish(&self, value: Option<CursorMotionPublication>) {
         let Some(value) = value else {
             self.revoke();
@@ -709,6 +748,35 @@ pub(super) mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn final_motion_selection_uses_one_observation_and_fails_closed_on_revocation() {
+        let (job, latest) = qualified_job();
+        let mailbox = CursorMotionMailbox::default();
+        assert!(mailbox.claim_observed_motion(&job, None).allows_preview());
+        mailbox.publish(Some(latest));
+        let observed = mailbox.authorized_sample();
+        mailbox.revoke();
+        let decision = mailbox.claim_observed_motion(&job, observed);
+        assert_eq!(decision, AuthoritativeLatch::Revoked);
+        assert!(!decision.allows_preview());
+        mailbox.publish(Some(latest));
+        let proof = mailbox.claim_observed_motion(&job, mailbox.authorized_sample());
+        assert!(matches!(proof, AuthoritativeLatch::Latched(p) if p.latest == latest && !p.early));
+        assert!(mailbox.authorized_sample().is_none());
+        let mut incompatible = latest;
+        incompatible.state.framebuffer_id = Some(99);
+        mailbox.publish(Some(incompatible));
+        let decision = mailbox.claim_observed_motion(&job, mailbox.authorized_sample());
+        assert_eq!(decision, AuthoritativeLatch::Incompatible);
+        assert!(!decision.allows_preview());
+        let mut unqualified = latest;
+        unqualified.state.x = 1910;
+        mailbox.publish(Some(unqualified));
+        let decision = mailbox.claim_observed_motion(&job, mailbox.authorized_sample());
+        assert_eq!(decision, AuthoritativeLatch::Unqualified);
+        assert!(!decision.allows_preview());
     }
 
     #[test]
