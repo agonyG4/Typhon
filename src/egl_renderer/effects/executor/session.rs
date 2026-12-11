@@ -71,7 +71,11 @@ pub(super) fn prepare_checkpoint_cache_bindings(
                     && (pass.output == Some(plan.id) || pass.inputs.contains(&plan.id))
             })
     });
-    let (physical, _) = effect_resources.physical_resource_plan(graph, memo_enabled);
+    let physical = shared.physical_plan().cloned().or_else(|| {
+        effect_resources
+            .physical_resource_plan(graph, memo_enabled)
+            .0
+    });
     let graph_peak_bytes = physical
         .as_ref()
         .map_or_else(|| estimate_graph_peak_bytes(graph), |p| p.peak())

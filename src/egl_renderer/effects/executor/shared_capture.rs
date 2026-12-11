@@ -1,5 +1,6 @@
 //! Frame-local sharing of identical, fully materialized Replay sources.
 //! Logical graph IDs and causal checkpoints stay unchanged.
+use super::super::resources::{ChainStructure, PhysicalResourcePlan, SharingTopology};
 use super::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -143,6 +144,8 @@ pub(super) struct SharedCapturePlan {
     actual_aliases: FxHashMap<GraphTextureId, GraphTextureId>,
     produced_from: FxHashMap<GraphTextureId, GraphTextureId>,
     scene_generation: u64,
+    topology_hit: bool,
+    physical_plan: Option<std::sync::Arc<PhysicalResourcePlan>>,
     whole_chains: FxHashMap<GraphPassId, WholeChain>,
     chain_proof_steps: FxHashMap<GraphPassId, Option<GraphTextureId>>,
     certified_chain_outputs: FxHashSet<GraphTextureId>,
@@ -150,7 +153,7 @@ pub(super) struct SharedCapturePlan {
 
 impl SharedCapturePlan {
     pub(super) fn prepare(
-        renderer: &EffectExecutionContext<'_>,
+        renderer: &mut EffectExecutionContext<'_>,
         graph: &CompiledFrameGraph,
         demand: &EffectExecutionDemand,
         selection: &EffectExecutionSelection,
@@ -193,6 +196,21 @@ impl SharedCapturePlan {
         {
             return result;
         }
+        let (physical, _) = renderer.runtime.effect_resources.physical_resource_plan(
+            graph,
+            renderer.runtime.physical_plan_memo && renderer.runtime.incremental_sharing_plan,
+        );
+        let topology = physical.as_ref().map(|p| {
+            let (topology, hit) = p.sharing_topology(graph);
+            result.topology_hit = hit;
+            topology
+        });
+        let position = |id| {
+            topology.map_or_else(
+                || graph.passes.iter().position(|p| p.id == id),
+                |t| t.position(id),
+            )
+        };
         let mut sources = FxHashMap::<ReplayIdentity, GraphTextureId>::default();
         let mut owner_bytes = 0u64;
         let mut count = 0;
@@ -229,20 +247,25 @@ impl SharedCapturePlan {
                 || texture.height != texture.domain.height
                 || texture.origin != oblivion_one::effects::GraphTextureOrigin::BottomLeft
                 || texture.first_use != Some(pass.id)
-                || graph.passes.iter().any(|p| {
-                    p.inputs.contains(&output)
-                        && matches!(
-                            p.kind,
-                            RenderPassKind::Composite | RenderPassKind::OutputPostProcess
-                        )
-                })
+                || topology.map_or_else(
+                    || {
+                        graph.passes.iter().any(|p| {
+                            p.inputs.contains(&output)
+                                && matches!(
+                                    p.kind,
+                                    RenderPassKind::Composite | RenderPassKind::OutputPostProcess
+                                )
+                        })
+                    },
+                    |t| t.terminal_input(output),
+                )
             {
                 continue;
             }
             let Some(last) = texture.last_use else {
                 continue;
             };
-            let Some(last_position) = graph.passes.iter().position(|p| p.id == last) else {
+            let Some(last_position) = position(last) else {
                 continue;
             };
             let damage = prepare_effect_execution_region(
@@ -319,8 +342,7 @@ impl SharedCapturePlan {
                     let Some(owner_last) = owner_plan.last_use else {
                         continue;
                     };
-                    let Some(owner_position) = graph.passes.iter().position(|p| p.id == owner_last)
-                    else {
+                    let Some(owner_position) = position(owner_last) else {
                         continue;
                     };
                     owner_bytes += bytes;
@@ -340,14 +362,23 @@ impl SharedCapturePlan {
             }
         }
         if renderer.runtime.shared_blur_dedup && !result.aliases.is_empty() {
-            result.prepare_blurs(renderer, graph, demand, selection, config, &mut owner_bytes);
+            result.prepare_blurs(
+                renderer,
+                graph,
+                demand,
+                selection,
+                config,
+                &mut owner_bytes,
+                topology,
+            );
         }
         if renderer.runtime.whole_chain_dedup && !result.blur_aliases.is_empty() {
-            result.prepare_whole_chains(renderer, graph, selection);
+            result.prepare_whole_chains(renderer, graph, selection, topology);
         }
         for (&id, &(_, end, _)) in &result.owners {
             result.ending.entry(end).or_default().push(id);
         }
+        result.physical_plan = physical;
         result
     }
 
@@ -359,6 +390,7 @@ impl SharedCapturePlan {
         selection: &EffectExecutionSelection,
         config: EffectDebugConfig,
         owner_bytes: &mut u64,
+        topology: Option<&SharingTopology>,
     ) {
         // The plan predicts equivalence; execution separately proves that
         // each input actually aliases the expected logical producer.
@@ -366,6 +398,12 @@ impl SharedCapturePlan {
         let mut candidates = FxHashMap::<BlurIdentity, GraphTextureId>::default();
         let retained = super::retained::retained_output_plan_for_graph(renderer.runtime, graph);
         let mut count = 0;
+        let pass_position = |id| {
+            topology.map_or_else(
+                || graph.passes.iter().position(|p| p.id == id),
+                |t| t.position(id),
+            )
+        };
         for pass in &graph.passes {
             if !selection.executed_passes.contains(&pass.id) {
                 continue;
@@ -440,7 +478,16 @@ impl SharedCapturePlan {
             }
             let down = pass.kind == RenderPassKind::DualKawaseDownsample;
             let variant = if down {
-                super::pass_exec::ordinary_downsample_variant(graph, pass)
+                topology.map_or_else(
+                    || super::pass_exec::ordinary_downsample_variant(graph, pass),
+                    |t| {
+                        u8::from(
+                            t.first_downsample(pass.instance) != Some(pass.id)
+                                || src.working_space
+                                    == oblivion_one::effects::EffectWorkingSpace::LinearSrgb,
+                        )
+                    },
+                )
             } else {
                 upsample_shader_variant(
                     renderer.runtime.canonical_blur_semantics_policy,
@@ -465,7 +512,7 @@ impl SharedCapturePlan {
             let Some(last) = dst.last_use else {
                 continue;
             };
-            let Some(position) = graph.passes.iter().position(|p| p.id == last) else {
+            let Some(position) = pass_position(last) else {
                 continue;
             };
             if let Some(&owner) = candidates.get(&key) {
@@ -485,7 +532,7 @@ impl SharedCapturePlan {
                     let Some(end) = owner_plan.last_use else {
                         continue;
                     };
-                    let Some(end_pos) = graph.passes.iter().position(|p| p.id == end) else {
+                    let Some(end_pos) = pass_position(end) else {
                         continue;
                     };
                     *owner_bytes += bytes;
@@ -514,105 +561,45 @@ impl SharedCapturePlan {
         renderer: &EffectExecutionContext<'_>,
         graph: &CompiledFrameGraph,
         selection: &EffectExecutionSelection,
+        topology: Option<&SharingTopology>,
     ) {
         let retained = super::retained::retained_output_plan_for_graph(renderer.runtime, graph);
-        // One index of all graph consumers, not just selected passes.
-        let mut consumers = FxHashMap::<GraphTextureId, (usize, bool)>::default();
-        let mut pinned = FxHashSet::default();
-        for (i, p) in graph.passes.iter().enumerate() {
-            for &input in &p.inputs {
-                consumers
-                    .entry(input)
-                    .and_modify(|e| e.1 = false)
-                    .or_insert((i, true));
-            }
-            pinned.extend(p.checkpoint_dependencies.iter().copied());
-        }
-        // Verify that the skipped span has no unrelated lease expiry, even
-        // if lifetime metadata is inconsistent with the consumer index.
-        let mut expiry = FxHashMap::<GraphPassId, (GraphTextureId, bool)>::default();
-        for t in &graph.textures {
-            if let Some(last) = t.last_use {
-                expiry
-                    .entry(last)
-                    .and_modify(|e| e.1 = false)
-                    .or_insert((t.id, true));
-            }
-        }
+        let structure = topology.is_none().then(|| ChainStructure::new(graph));
         let chain = |start: usize| -> Option<smallvec::SmallVec<[usize; 16]>> {
-            let root = graph.passes.get(start)?;
-            if root.kind != RenderPassKind::SurfaceCapture || !root.inputs.is_empty() {
-                return None;
-            }
-            let mut result = smallvec::SmallVec::new();
-            for i in start..graph.passes.len() {
+            let chain = if let Some(topology) = topology {
+                topology.chain(start)?.clone()
+            } else {
+                structure.as_ref()?.prove(graph, start)?
+            };
+            for &i in &chain {
                 let p = &graph.passes[i];
-                if i != start
-                    && !matches!(
-                        p.kind,
-                        RenderPassKind::DualKawaseDownsample | RenderPassKind::DualKawaseUpsample
-                    )
-                {
-                    break;
-                }
-                if p.instance != root.instance
-                    || !selection.executed_passes.contains(&p.id)
-                    || pinned.contains(&p.id)
-                    || !p.checkpoint_dependencies.is_empty()
-                    || result.len() >= 16
+                if !selection.executed_passes.contains(&p.id)
+                    || retained
+                        .as_ref()
+                        .is_some_and(|r| p.output.is_some_and(|out| r.is_candidate_texture(out)))
                 {
                     return None;
                 }
-                let out = p.output?;
-                if retained
-                    .as_ref()
-                    .is_some_and(|r| r.is_candidate_texture(out))
-                {
-                    return None;
-                }
-                let &(next, unique) = consumers.get(&out)?;
-                if !unique || next != i + 1 || graph.passes.get(next)?.inputs.as_slice() != [out] {
-                    return None;
-                }
-                if i == start {
-                    if expiry.contains_key(&p.id) {
-                        return None;
-                    }
-                } else {
-                    let input = graph.passes[i - 1].output?;
-                    if p.inputs.as_slice() != [input] || expiry.get(&p.id) != Some(&(input, true)) {
-                        return None;
-                    }
-                }
-                if graph_texture(graph, out).ok()?.last_use != Some(graph.passes[next].id) {
-                    return None;
-                }
-                result.push(i);
             }
-            // End at an ordinary material or Composite consumer, not another
-            // capture, and retain that consumer's complete execution.
-            let next = graph.passes.get(start + result.len())?;
-            if result.len() < 3
-                || !matches!(
-                    next.kind,
-                    RenderPassKind::Composite | RenderPassKind::Fragment
-                )
-                || next.instance != root.instance
-                || !selection.executed_passes.contains(&next.id)
-            {
+            let next = graph.passes.get(start + chain.len())?;
+            if !selection.executed_passes.contains(&next.id) {
                 return None;
             }
-            Some(result)
+            Some(chain)
         };
         for (duplicate_start, duplicate_root) in graph.passes.iter().enumerate() {
             let Some(&root_owner) = self.aliases.get(&duplicate_root.id) else {
                 continue;
             };
-            let Some(owner_start) = graph
-                .passes
-                .iter()
-                .position(|p| p.output == Some(root_owner))
-            else {
+            let Some(owner_start) = topology.map_or_else(
+                || {
+                    graph
+                        .passes
+                        .iter()
+                        .position(|p| p.output == Some(root_owner))
+                },
+                |t| t.producer(root_owner),
+            ) else {
                 continue;
             };
             let (Some(owner), Some(duplicate)) = (chain(owner_start), chain(duplicate_start))
@@ -718,6 +705,14 @@ impl SharedCapturePlan {
             capture_pixels: chain.capture_pixels,
             blur_pixels: chain.blur_pixels,
         })
+    }
+
+    pub(super) fn physical_plan(&self) -> Option<&std::sync::Arc<PhysicalResourcePlan>> {
+        self.physical_plan.as_ref()
+    }
+
+    pub(super) fn topology_hit(&self) -> bool {
+        self.topology_hit
     }
 
     pub(super) fn has_whole_chains(&self) -> bool {

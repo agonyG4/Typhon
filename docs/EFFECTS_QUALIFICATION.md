@@ -521,6 +521,38 @@ cleanup remained equivalent. The memo reuses immutable planning metadata,
 not sharing decisions, live leases or current budget admission. Policy is
 opt-in; no installed binary or live session changes.
 
+## P23 incremental sharing topology qualification (2026-12-11)
+
+Reproduce the same-binary headless debug GLES ABBA comparison with
+P13-P17 and P22 enabled internally, P23 toggled, fresh context/pool per
+phase, 64 frames per phase and 16 excluded from timing:
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=0 TYPHON_EFFECT_INCREMENTAL_SHARING_PLAN=0 cargo test --locked --bin oblivion-one benchmark_incremental_sharing_plan_headless -- --ignored --nocapture --test-threads=1
+```
+
+RTX 3060 Ti / i5-10400F, 160x120 interleaved four-effect fixture, default
+pool budget. 256 graph GPU timing records, 96 measured frames per policy,
+zero dropped/disjoint spans.
+
+| Metric | P22 | P23 |
+| --- | ---: | ---: |
+| Host test call p50/p95 (us) | 1435.430/1600.843 | 1400.603/1555.381 |
+| Graph GPU p50/p95 (us) | 84.992/87.040 | 86.016/91.136 |
+| Physical passes / acquisitions | 14 / 10 | 14 / 10 |
+| Whole-chain reuses | 2 | 2 |
+| Sharing topology hits (measured frames) | 0 | 96 |
+
+The host median decreased 2.4% and p95 2.8% in this run. The policy does
+not remove further GPU work, and the small GPU time increase is not
+established as a causal regression. Dedicated tests verify damage-only
+key reuse, invalidation on instance and checkpoint pin changes (including
+nonempty-to-nonempty pin sets), and exact pixel/ownership/sharing equivalence
+under changed blur radius, changed source and partial damage. The same
+static proof serves both paths; two prior whole-chain regressions also
+passed in the initial build. No release or native DRM qualification; no
+automatic promotion or live session changes.
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

@@ -453,16 +453,21 @@ pub(super) fn execute_graph_passes_inner(
     skip_final_scene_replay: bool,
     #[cfg(test)] mut terminal_replay: Option<&mut TerminalBoundaryReplayExecution>,
 ) -> RendererResult<EffectExecutionStats> {
-    let (physical, hit) = renderer
-        .runtime
-        .effect_resources
-        .physical_resource_plan(graph, renderer.runtime.physical_plan_memo);
+    let (physical, hit) = if let Some(p) = shared_captures.physical_plan() {
+        (Some(std::sync::Arc::clone(p)), true)
+    } else {
+        renderer
+            .runtime
+            .effect_resources
+            .physical_resource_plan(graph, renderer.runtime.physical_plan_memo)
+    };
     let releases = physical.as_ref().map_or_else(
         || GraphTextureReleaseSchedule::new(graph),
         |p| p.releases(graph),
     );
     let mut stats = EffectExecutionStats::default();
     stats.physical_plan_memo_hit = hit;
+    stats.sharing_topology_memo_hit = shared_captures.topology_hit();
     stats.capture_downsample_fusion_candidates = fusion_plan.candidates;
     stats.capture_downsample_fusion_ineligible = fusion_plan.ineligible;
     let checkpoint_causal_stability =

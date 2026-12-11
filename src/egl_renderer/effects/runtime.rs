@@ -47,6 +47,7 @@ pub(in crate::egl_renderer) struct EffectRuntime {
     pub(in crate::egl_renderer) gpu_aware_residency: bool,
     pub(in crate::egl_renderer) adaptive_texture_formats: bool,
     pub(in crate::egl_renderer) physical_plan_memo: bool,
+    pub(in crate::egl_renderer) incremental_sharing_plan: bool,
     effect_clock_start: Instant,
     pub(in crate::egl_renderer) effect_time_seconds: f32,
     pub(in crate::egl_renderer) effect_delta_seconds: f32,
@@ -168,6 +169,8 @@ impl EffectRuntime {
             terminal_blur_fusion_policy,
             checkpoint_dependency_pruning_policy,
             canonical_blur_semantics_policy,
+            incremental_sharing_plan: std::env::var_os("TYPHON_EFFECT_INCREMENTAL_SHARING_PLAN")
+                .is_some_and(|v| v == "1"),
             physical_plan_memo: std::env::var_os("TYPHON_EFFECT_PHYSICAL_PLAN_MEMO")
                 .is_some_and(|v| v == "1"),
             adaptive_texture_formats: std::env::var_os("TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS")

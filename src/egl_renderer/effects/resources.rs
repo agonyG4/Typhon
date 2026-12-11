@@ -19,7 +19,7 @@ mod gpu_completion;
 pub(crate) use gpu_completion::GpuResidencyStats;
 mod graph_eviction;
 mod physical_plan;
-pub(crate) use physical_plan::PhysicalResourcePlan;
+pub(crate) use physical_plan::{ChainStructure, PhysicalResourcePlan, SharingTopology};
 mod scratch_gl;
 mod scratch_pool;
 mod scratch_residency;

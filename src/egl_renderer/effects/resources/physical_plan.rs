@@ -1,7 +1,7 @@
 //! Context-local immutable physical plan memo. No GPU leases or validity.
 use super::*;
 use oblivion_one::effects::{
-    CompiledRenderPass, EffectColorConversion, EffectNodeKind, GraphPassId,
+    CompiledRenderPass, EffectColorConversion, EffectInstanceId, EffectNodeKind, GraphPassId,
 };
 use rustc_hash::FxHashSet;
 use std::sync::{Arc, OnceLock};
@@ -19,6 +19,8 @@ struct PassKey {
     stage_class: u8,
     ordinary: bool,
     checkpoint_free: bool,
+    instance: EffectInstanceId,
+    checkpoint_dependencies: Vec<GraphPassId>,
     conversion: EffectColorConversion,
     radius_valid: bool,
 }
@@ -47,6 +49,8 @@ impl PassKey {
             stage_class: Self::stage_class(p),
             ordinary: Self::ordinary(p),
             checkpoint_free: p.checkpoint_dependencies.is_empty(),
+            instance: p.instance,
+            checkpoint_dependencies: p.checkpoint_dependencies.clone(),
             conversion: p.color_conversion,
             radius_valid: Self::radius_valid(p),
         }
@@ -59,6 +63,8 @@ impl PassKey {
             && self.stage_class == Self::stage_class(p)
             && self.ordinary == Self::ordinary(p)
             && self.checkpoint_free == p.checkpoint_dependencies.is_empty()
+            && self.instance == p.instance
+            && self.checkpoint_dependencies == p.checkpoint_dependencies
             && self.conversion == p.color_conversion
             && self.radius_valid == Self::radius_valid(p)
     }
@@ -71,6 +77,7 @@ pub(crate) struct PhysicalResourcePlan {
     fallback: OnceLock<Result<PreparedFallbackLifetimes, EffectResourceError>>,
     release: Option<(Arc<[usize]>, Arc<[GraphTextureId]>)>,
     scalar_formats: OnceLock<FxHashSet<GraphTextureId>>,
+    sharing: OnceLock<SharingTopology>,
 }
 impl PhysicalResourcePlan {
     fn new(graph: &CompiledFrameGraph) -> Self {
@@ -87,6 +94,7 @@ impl PhysicalResourcePlan {
             fallback: OnceLock::new(),
             release,
             scalar_formats: OnceLock::new(),
+            sharing: OnceLock::new(),
         }
     }
     fn matches(&self, g: &CompiledFrameGraph) -> bool {
@@ -120,6 +128,14 @@ impl PhysicalResourcePlan {
             .map_err(|e| *e)?
             .estimate(graph, release_at)
     }
+    pub(crate) fn sharing_topology(&self, graph: &CompiledFrameGraph) -> (&SharingTopology, bool) {
+        let hit = self.sharing.get().is_some();
+        (
+            self.sharing.get_or_init(|| SharingTopology::new(graph)),
+            hit,
+        )
+    }
+
     pub(crate) fn scalar_formats(
         &self,
         build: impl FnOnce() -> FxHashSet<GraphTextureId>,
@@ -136,12 +152,13 @@ impl PhysicalResourceMemo {
         &mut self,
         g: &CompiledFrameGraph,
     ) -> (Option<Arc<PhysicalResourcePlan>>, bool) {
-        let items = g
-            .passes
-            .iter()
-            .fold(g.passes.len().saturating_add(g.textures.len()), |n, p| {
-                n.saturating_add(p.inputs.len())
-            });
+        let items =
+            g.passes
+                .iter()
+                .fold(g.passes.len().saturating_add(g.textures.len()), |n, p| {
+                    n.saturating_add(p.inputs.len())
+                        .saturating_add(p.checkpoint_dependencies.len())
+                });
         if items > MAX_ITEMS {
             return (None, false);
         }
@@ -156,5 +173,162 @@ impl PhysicalResourceMemo {
         }
         self.entries.push_front(Arc::clone(&p));
         (Some(p), false)
+    }
+}
+
+type Chain = smallvec::SmallVec<[usize; 16]>;
+
+/// One shared implementation of the P15 structural proof. The memoized
+/// path stores successful spans; the ordinary path proves on demand.
+pub(crate) struct ChainStructure {
+    consumers: HashMap<GraphTextureId, (usize, bool)>,
+    pinned: FxHashSet<GraphPassId>,
+    expiry: HashMap<GraphPassId, (GraphTextureId, bool)>,
+}
+impl ChainStructure {
+    pub(crate) fn new(graph: &CompiledFrameGraph) -> Self {
+        let mut result = Self {
+            consumers: HashMap::default(),
+            pinned: FxHashSet::default(),
+            expiry: HashMap::default(),
+        };
+        for (i, p) in graph.passes.iter().enumerate() {
+            for &id in &p.inputs {
+                result
+                    .consumers
+                    .entry(id)
+                    .and_modify(|e| e.1 = false)
+                    .or_insert((i, true));
+            }
+            result
+                .pinned
+                .extend(p.checkpoint_dependencies.iter().copied());
+        }
+        for t in &graph.textures {
+            if let Some(last) = t.last_use {
+                result
+                    .expiry
+                    .entry(last)
+                    .and_modify(|e| e.1 = false)
+                    .or_insert((t.id, true));
+            }
+        }
+        result
+    }
+    pub(crate) fn prove(&self, graph: &CompiledFrameGraph, start: usize) -> Option<Chain> {
+        let root = graph.passes.get(start)?;
+        if root.kind != RenderPassKind::SurfaceCapture || !root.inputs.is_empty() {
+            return None;
+        }
+        let mut chain = Chain::new();
+        for i in start..graph.passes.len() {
+            let p = &graph.passes[i];
+            if i != start
+                && !matches!(
+                    p.kind,
+                    RenderPassKind::DualKawaseDownsample | RenderPassKind::DualKawaseUpsample
+                )
+            {
+                break;
+            }
+            if p.instance != root.instance
+                || self.pinned.contains(&p.id)
+                || !p.checkpoint_dependencies.is_empty()
+                || chain.len() >= 16
+            {
+                return None;
+            }
+            let out = p.output?;
+            let &(next, unique) = self.consumers.get(&out)?;
+            if !unique || next != i + 1 || graph.passes.get(next)?.inputs.as_slice() != [out] {
+                return None;
+            }
+            if i == start {
+                if self.expiry.contains_key(&p.id) {
+                    return None;
+                }
+            } else {
+                let input = graph.passes[i - 1].output?;
+                if p.inputs.as_slice() != [input] || self.expiry.get(&p.id) != Some(&(input, true))
+                {
+                    return None;
+                }
+            }
+            if find_graph_texture(graph, out)?.last_use != Some(graph.passes[next].id) {
+                return None;
+            }
+            chain.push(i);
+        }
+        let next = graph.passes.get(start + chain.len())?;
+        if chain.len() < 3
+            || !matches!(
+                next.kind,
+                RenderPassKind::Composite | RenderPassKind::Fragment
+            )
+            || next.instance != root.instance
+        {
+            return None;
+        }
+        Some(chain)
+    }
+}
+
+/// Static graph-only evidence. No scene identity, damage, retained output,
+/// selected-pass mask or admission decision is allowed into this cache.
+pub(crate) struct SharingTopology {
+    positions: HashMap<GraphPassId, usize>,
+    producers: HashMap<GraphTextureId, usize>,
+    terminal_inputs: FxHashSet<GraphTextureId>,
+    first_downsample: HashMap<EffectInstanceId, GraphPassId>,
+    chains: HashMap<usize, Chain>,
+}
+impl SharingTopology {
+    fn new(graph: &CompiledFrameGraph) -> Self {
+        let mut result = Self {
+            positions: HashMap::default(),
+            producers: HashMap::default(),
+            terminal_inputs: FxHashSet::default(),
+            first_downsample: HashMap::default(),
+            chains: HashMap::default(),
+        };
+        for (i, p) in graph.passes.iter().enumerate() {
+            result.positions.entry(p.id).or_insert(i);
+            if let Some(out) = p.output {
+                result.producers.entry(out).or_insert(i);
+            }
+            if p.kind == RenderPassKind::DualKawaseDownsample {
+                result.first_downsample.entry(p.instance).or_insert(p.id);
+            }
+            if matches!(
+                p.kind,
+                RenderPassKind::Composite | RenderPassKind::OutputPostProcess
+            ) {
+                result.terminal_inputs.extend(p.inputs.iter().copied());
+            }
+        }
+        let structure = ChainStructure::new(graph);
+        for (i, p) in graph.passes.iter().enumerate() {
+            if p.kind == RenderPassKind::SurfaceCapture
+                && let Some(chain) = structure.prove(graph, i)
+            {
+                result.chains.insert(i, chain);
+            }
+        }
+        result
+    }
+    pub(crate) fn position(&self, id: GraphPassId) -> Option<usize> {
+        self.positions.get(&id).copied()
+    }
+    pub(crate) fn producer(&self, id: GraphTextureId) -> Option<usize> {
+        self.producers.get(&id).copied()
+    }
+    pub(crate) fn terminal_input(&self, id: GraphTextureId) -> bool {
+        self.terminal_inputs.contains(&id)
+    }
+    pub(crate) fn first_downsample(&self, instance: EffectInstanceId) -> Option<GraphPassId> {
+        self.first_downsample.get(&instance).copied()
+    }
+    pub(crate) fn chain(&self, start: usize) -> Option<&Chain> {
+        self.chains.get(&start)
     }
 }

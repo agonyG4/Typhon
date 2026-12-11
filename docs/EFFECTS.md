@@ -394,6 +394,34 @@ Partial selections and dynamic exclusions are analyzed afresh. The
 it can also hit the same frame's checkpoint preparation, not only a prior
 frame. This is an opt-in CPU planning optimization, not a new GPU policy.
 
+### Incremental sharing topology
+
+`TYPHON_EFFECT_INCREMENTAL_SHARING_PLAN=1` requires the P22 physical
+resource memo and P13 sharing. The memo key now includes exact instance
+IDs and ordered checkpoint dependency IDs, not merely their emptiness;
+the size bound includes checkpoint edges. Each entry lazily caches pass
+positions, producer positions, terminal consumer inputs, first ordinary
+Kawase downsample positions (by instance), and structurally closed P15
+chain spans. The same closed-chain proof is used by both memoized and
+uncached execution, including the global consumer/pin/expiry checks.
+
+The cached evidence does not identify equivalent source pixels. P13/P14
+still build frame-local source identities, compare ordered scene command
+indices and shader parameters, and verify full materialization. P15
+rechecks selected passes (including the consumer), retained-output
+exclusions and actual alias equivalence before accepting a cached span.
+Live ownership, admission, readiness, scene generation, and fallback
+remain dynamic. Changes in anchor, radius or shader variant can preserve
+the static topology but cannot bypass the dynamic equality checks.
+
+Sharing preparation passes the same immutable P22 plan to checkpoint
+admission and graph execution, avoiding redundant key comparisons in the
+same frame. The new `sharing_topology_memo_hit` statistic means that the
+sharing indexes already existed, not simply that a P22 entry was found.
+Oversized graphs and disabled policies retain the uncached sharing path.
+This is an opt-in CPU planning optimization, not cross-frame texture
+content reuse.
+
 ## Runtime policy switches
 
 Effect behavior is controlled by environment variables read at startup. The
@@ -409,6 +437,7 @@ when the variable is unset.
 | `TYPHON_INCREMENTAL_GRAPH_COMPILE` | `0` disables | enabled | Damage-only graph refresh; exact-key lookup and full lowering remain available. |
 | `TYPHON_EFFECT_GPU_COST_MODEL` | `1` | off | Requires GPU timing; observational only. |
 | `TYPHON_EFFECT_DEMAND_PLANNER` | `legacy`, `regional` | `legacy` | Unrecognized values fall back to `legacy`. `astreactl effects planner legacy\|regional` switches it at runtime. |
+| `TYPHON_EFFECT_INCREMENTAL_SHARING_PLAN` | `1` | unset | Requires P22 and shared capture; memoizes static P13-P15 sharing topology, not content or admission. |
 | `TYPHON_EFFECT_PHYSICAL_PLAN_MEMO` | `1` | unset | Experimental context-local reuse of immutable resource layout, lifetime indexes and eligible format proofs. |
 | `TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS` | `1` | unset | Experimental proof-based scalar FP16 storage for compatible transient intermediates; requires renderable R16F and canonical semantics. |
 | `TYPHON_EFFECT_GPU_AWARE_RESIDENCY` | `1` | unset | Requires GPU timing; experimental exact-key checkout preference using observed graph completion and residency telemetry. |

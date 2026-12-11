@@ -3272,3 +3272,218 @@ fn physical_plan_memo_rechecks_scalar_proof_after_matrix_change() {
         harness.renderer.effect_runtime.physical_plan_memo = true;
     }
 }
+
+#[test]
+fn incremental_sharing_plan_reuses_static_spans_and_rejects_new_checkpoint_pins() {
+    let fixture = native_three_checkpoint_fixture();
+    let (graph, _) = shared_blur_test_graph(fixture, 4., 1., false);
+    let mut cache = EffectGlResourceCache::with_budget(128 * 1024 * 1024).unwrap();
+    let root = graph
+        .passes
+        .iter()
+        .position(|p| p.kind == RenderPassKind::SurfaceCapture)
+        .unwrap();
+    let root_id = graph.passes[root].id;
+    let (plan, hit) = cache.physical_resource_plan(&graph, true);
+    assert!(!hit);
+    let plan = plan.unwrap();
+    let (topology, hit) = plan.sharing_topology(&graph);
+    assert!(!hit);
+    assert_eq!(topology.chain(root).unwrap().len(), 5);
+    assert_eq!(topology.position(root_id), Some(root));
+    assert!(plan.sharing_topology(&graph).1);
+    let mut damage = graph.clone();
+    damage.passes[root].damage = EffectRegion::empty();
+    let (next, hit) = cache.physical_resource_plan(&damage, true);
+    assert!(hit && std::sync::Arc::ptr_eq(&plan, &next.unwrap()));
+    // Two nonempty pin sets are distinct, even though P22's old
+    // checkpoint_free predicate would have treated them as equivalent.
+    let end = graph.passes.len() - 1;
+    let mut pinned = graph.clone();
+    pinned.passes[end].checkpoint_dependencies.push(root_id);
+    let (next, hit) = cache.physical_resource_plan(&pinned, true);
+    assert!(!hit);
+    assert!(
+        next.unwrap()
+            .sharing_topology(&pinned)
+            .0
+            .chain(root)
+            .is_none()
+    );
+    pinned.passes[end].checkpoint_dependencies[0] = graph.passes[root + 1].id;
+    assert!(!cache.physical_resource_plan(&pinned, true).1);
+    let mut moved = graph.clone();
+    moved.passes[root + 1].instance = graph.passes.last().unwrap().instance;
+    let (next, hit) = cache.physical_resource_plan(&moved, true);
+    assert!(!hit);
+    assert!(
+        next.unwrap()
+            .sharing_topology(&moved)
+            .0
+            .chain(root)
+            .is_none()
+    );
+}
+
+#[test]
+fn incremental_sharing_plan_revalidates_radius_source_and_partial_damage() {
+    use oblivion_one::effects::{
+        EffectDemandPlannerPolicy, plan_effect_execution_demand_with_policy_and_diagnostics,
+    };
+    let fixture = native_three_checkpoint_fixture();
+    let full = EffectRegion::from_rect(fixture.output_bounds);
+    let sig = signatures(fixture.scene, None);
+    let mut harness = new_regional_replay_harness(fixture);
+    harness.renderer.effect_runtime.physical_plan_memo = true;
+    harness.renderer.effect_runtime.shared_capture_dedup = true;
+    harness.renderer.effect_runtime.shared_blur_dedup = true;
+    harness.renderer.effect_runtime.whole_chain_dedup = true;
+    for (radius, different, expected) in [
+        (4., false, 1),
+        (5., false, 0),
+        (4., true, 0),
+        (4., false, 1),
+    ] {
+        let (graph, registry) = shared_blur_test_graph_with_damage(
+            fixture,
+            radius,
+            1.,
+            different,
+            &EffectRegion::empty(),
+        );
+        harness.renderer.set_effect_registry(registry);
+        harness.renderer.effect_runtime.incremental_sharing_plan = false;
+        let baseline = render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
+        assert_eq!(baseline.whole_chain_reuses, expected);
+        let pixels = read_diagnostic_pixels(&harness);
+        harness.renderer.effect_runtime.incremental_sharing_plan = true;
+        for _ in 0..2 {
+            let stats =
+                render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
+            assert_eq!(stats.whole_chain_reuses, baseline.whole_chain_reuses);
+            assert_eq!(stats.shared_blur_reuses, baseline.shared_blur_reuses);
+            assert_eq!(stats.shared_capture_reuses, baseline.shared_capture_reuses);
+            assert_eq!(stats.shared_owner_bytes, baseline.shared_owner_bytes);
+            assert_eq!(stats.passes, baseline.passes);
+            assert_pixel_buffers_match(&pixels, &read_diagnostic_pixels(&harness));
+        }
+        let stats = render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
+        assert!(stats.sharing_topology_memo_hit);
+        assert_eq!(
+            harness
+                .renderer
+                .effect_runtime
+                .effect_resources
+                .metrics()
+                .checked_out_texture_count,
+            0
+        );
+    }
+    let (graph, registry) =
+        shared_blur_test_graph_with_damage(fixture, 4., 1., false, &EffectRegion::empty());
+    harness.renderer.set_effect_registry(registry);
+    let region = diagnostic_region(fixture.repair);
+    let (demand, _) = plan_effect_execution_demand_with_policy_and_diagnostics(
+        &graph,
+        &region,
+        false,
+        false,
+        EffectDemandPlannerPolicy::Regional,
+    );
+    let selection = effects::select_effect_execution(&graph, &demand);
+    let mut reference: Option<Vec<u8>> = None;
+    for enabled in [false, true] {
+        render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
+        harness.renderer.effect_runtime.incremental_sharing_plan = enabled;
+        set_current_snapshot(&mut harness.renderer, &sig);
+        harness
+            .renderer
+            .effect_runtime
+            .effect_resources
+            .begin_checkpoint_frame();
+        let stats = effects::execute_effect_graph_with_debug_config(
+            &mut harness.renderer,
+            &graph,
+            OutputFramebufferOrigin::TopLeftScanout,
+            &diagnostic_repaint_plan_for_repairs_in_size(
+                &[fixture.repair],
+                false,
+                fixture.output_size,
+            ),
+            &demand,
+            &selection,
+            replay_config(),
+        )
+        .unwrap();
+        assert_eq!(stats.whole_chain_reuses, 0);
+        assert!(stats.shared_blur_reuses < 4);
+        let pixels = read_diagnostic_pixels(&harness);
+        if let Some(reference) = &reference {
+            assert_pixel_buffers_match(reference, &pixels);
+        } else {
+            reference = Some(pixels);
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual sharing topology headless GPU A/B"]
+fn benchmark_incremental_sharing_plan_headless() {
+    let fixture = native_three_checkpoint_fixture();
+    let (graph, registry) = selective_admission_graph(fixture);
+    let full = EffectRegion::from_rect(fixture.output_bounds);
+    let sig = signatures(fixture.scene, None);
+    let mut frame = 0;
+    for enabled in [false, true, true, false] {
+        let mut harness = new_regional_replay_harness(fixture);
+        harness.renderer.set_effect_registry(registry.clone());
+        harness.renderer.effect_runtime.shared_capture_dedup = true;
+        harness.renderer.effect_runtime.shared_blur_dedup = true;
+        harness.renderer.effect_runtime.whole_chain_dedup = true;
+        harness.renderer.effect_runtime.adaptive_graph_resources = true;
+        harness.renderer.effect_runtime.selective_resource_admission = true;
+        harness.renderer.effect_runtime.physical_plan_memo = true;
+        harness.renderer.effect_runtime.incremental_sharing_plan = enabled;
+        for i in 0..64 {
+            frame += 1;
+            let trace = effects::EffectExecutionTrace::disabled_for_test().with_frame_context(
+                Some(frame),
+                None,
+                None,
+                None,
+            );
+            harness.renderer.effect_runtime.effect_trace = trace;
+            let start = std::time::Instant::now();
+            let stats =
+                render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
+            let host = start.elapsed().as_nanos();
+            unsafe {
+                harness.gl.finish();
+            }
+            harness
+                .renderer
+                .effect_runtime
+                .effect_gpu_profiler
+                .collect(&harness.gl, &trace);
+            assert_eq!(stats.whole_chain_reuses, 2);
+            assert_eq!(stats.sharing_topology_memo_hit, enabled && i > 0);
+            assert_eq!(
+                harness
+                    .renderer
+                    .effect_runtime
+                    .effect_resources
+                    .metrics()
+                    .checked_out_texture_count,
+                0
+            );
+            println!(
+                "sharing_memo_bench frame={frame} enabled={enabled} warmup={} host_ns={host} passes={} chains={} acquisitions={} hit={}",
+                i < 16,
+                stats.passes,
+                stats.whole_chain_reuses,
+                stats.resource_acquisitions,
+                stats.sharing_topology_memo_hit
+            );
+        }
+    }
+}

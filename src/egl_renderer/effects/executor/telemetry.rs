@@ -17,6 +17,7 @@ pub(crate) struct EffectExecutionStats {
     pub shared_fallback_peak_bytes: Option<u64>,
     pub graph_eviction_forecast_active: bool,
     pub physical_plan_memo_hit: bool,
+    pub sharing_topology_memo_hit: bool,
     pub compact_texture_bindings: usize,
     pub compact_nominal_bytes_saved: u64,
     pub gpu_residency: super::super::resources::GpuResidencyStats,
