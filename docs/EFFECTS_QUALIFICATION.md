@@ -1264,6 +1264,58 @@ TYPHON_EFFECT_PROFILE=off TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODE
 TYPHON_EFFECT_PROFILE=off TYPHON_EFFECT_GPU_TIMING=1 cargo test --locked --bin oblivion-one gpu_residency_real_gl_prefers_completed_texture -- --ignored --nocapture --test-threads=1
 ```
 
+## P36 unified physical plan qualification (2026-12-11)
+
+Opt-in P36 resolves one physical plan (including a refusal) per
+ordinary graph session. Checkpoint preparation and graph execution
+reuse that result. Eligible sharing graphs use P23's cached topology
+and the ordered static capture candidate positions. No dynamic
+identity, damage, selection, ownership or provenance is cached.
+The reported physical memo hit reflects the original session lookup.
+P36 requires P22 but not the separate P23 switch. Existing lifecycle
+graphs already resolve the physical plan only once.
+
+The dedicated GLES regression compares against an unoptimized
+reference with sharing both off and on, then checks true cold/warm
+hits, pass/reuse counts, exact output bytes and zero outstanding
+leases across three executions. Existing P23 dynamic-radius,
+source, partial-damage and checkpoint-pin regressions also passed.
+The two manual benchmark variants check the first/final output
+within each phase and identical chain reuse/pass/acquisition counts.
+
+Debug GLES same-binary ABBA on RTX 3060 Ti/i5-10400F, four ordinary
+effects, ample budget, 64 frames per phase with first 16 excluded.
+All three runs (768 graph records, 96 measured frames per policy per
+run) passed, zero dropped/disjoint timestamps.
+
+| Run | Policy | Host p50/p95 (us) | GPU p50/p95 (us) |
+| --- | --- | --- | --- |
+| P23 comparison | P22 | 1544.222/1835.901 | 86.016/92.160 |
+| P23 comparison | P22+P23 | 1438.229/1768.838 | 86.016/87.040 |
+| P36 comparison | P22 | 1556.117/2104.684 | 86.016/89.088 |
+| P36 comparison | P22+P36 | 1838.266/3258.376 | 87.040/93.184 |
+| P36 repeat | P22 | 2086.448/5726.375 | 92.160/94.208 |
+| P36 repeat | P22+P36 | 3031.851/10406.408 | 92.160/94.208 |
+
+Both P23 and P36 hit the sharing topology in all measured enabled
+frames, with 14 passes and 10 acquisitions. P36 removes a duplicate
+lookup versus the P22-only ordinary session, but P23 already shares
+the plan when its sharing path is eligible. P36 is not necessarily
+cheaper than P22 in small graphs: the additional topology proof/index
+may cost more than the redundant lookup. The two P36 runs showed
+18.1% and 45.3% higher host medians. CPU load, concurrent compilation
+and memory pressure prevent attribution to a particular routine;
+these results do not support promotion. A direct isolated planner
+benchmark over graph sizes and workloads without eligible sharing
+would be needed to identify the break-even point. P36 stays opt-in;
+no qualified defaults, installation or running session changes.
+
+Full EGL regression suite: 1093 passed, 0 failed, 43 ignored.
+
+```bash
+TYPHON_EFFECT_PROFILE=off TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=0 cargo test --locked --bin oblivion-one benchmark_unified_physical_plan_headless -- --ignored --nocapture --test-threads=1
+```
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

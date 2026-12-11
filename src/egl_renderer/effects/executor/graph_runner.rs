@@ -453,7 +453,9 @@ pub(super) fn execute_graph_passes_inner(
     skip_final_scene_replay: bool,
     #[cfg(test)] mut terminal_replay: Option<&mut TerminalBoundaryReplayExecution>,
 ) -> RendererResult<EffectExecutionStats> {
-    let (physical, hit) = if let Some(p) = shared_captures.physical_plan() {
+    let (physical, hit) = if let Some(hit) = shared_captures.physical_lookup_hit() {
+        (shared_captures.physical_plan().cloned(), hit)
+    } else if let Some(p) = shared_captures.physical_plan() {
         (Some(std::sync::Arc::clone(p)), true)
     } else {
         renderer

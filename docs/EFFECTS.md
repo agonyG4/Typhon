@@ -665,6 +665,23 @@ when P20 is active; P35 only removes decision-irrelevant CPU work.
 The qualified profile keeps P20/P35 disabled pending release/native
 qualification.
 
+### Unified physical plan
+
+P36 adds `TYPHON_EFFECT_UNIFIED_PHYSICAL_PLAN=1` (requires P22).
+A prepared ordinary graph session resolves the physical plan once,
+including an oversized-graph refusal, and passes that result through
+checkpoint admission, sharing planning and graph execution. The
+reported physical memo hit reflects the actual lookup, rather than
+reuse of a newly created plan within the same session. P23's static
+sharing topology is reused on eligible graphs even if the separate
+P23 switch is off. An ordered list of statically eligible capture
+positions avoids scanning unrelated passes during candidate enumeration.
+The existing cap, frame-local selection, capture identity, damage,
+retained-output and actual alias provenance checks remain authoritative.
+No rendered contents or dynamic sharing decision is persisted.
+Lifecycle execution already uses a single lookup. The policy is
+experimental, not part of the qualified default profile.
+
 ## Runtime policy switches
 
 Startup resolves the experimental policy dependencies before execution. A
@@ -718,6 +735,7 @@ when the variable is unset.
 | `TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST` | `1` | unset | Requires P25, P24 and explicitly enabled P27 pressure guard; experimental complete target capture plus blur cost ranking; not qualified for promotion. |
 | `TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST` | `1` | unset | Requires P7 timing/cost and P16/P17; ranks selective sharing groups by predicted ordinary blur time per retained byte when all predictions are available. |
 | `TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION` | `0`, `1` | `1` | Requires P16/P17/P22; exact transactional prefix-sum envelope for selective group admission. |
+| `TYPHON_EFFECT_UNIFIED_PHYSICAL_PLAN` | `1` | unset | Requires P22; shares one physical plan lookup and static capture candidate index across the ordinary session. |
 | `TYPHON_EFFECT_INCREMENTAL_SHARING_PLAN` | `1` | unset | Requires P22 and shared capture; memoizes static P13-P15 sharing topology, not content or admission. |
 | `TYPHON_EFFECT_PHYSICAL_PLAN_MEMO` | `0`, `1` | `1` | Experimental context-local reuse of immutable resource layout, lifetime indexes and eligible format proofs. |
 | `TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS` | `0`, `1` | `1` | Experimental proof-based scalar FP16 storage for compatible transient intermediates; requires renderable R16F and canonical semantics. |

@@ -308,6 +308,7 @@ pub(crate) struct SharingTopology {
     positions: HashMap<GraphPassId, usize>,
     producers: HashMap<GraphTextureId, usize>,
     terminal_inputs: FxHashSet<GraphTextureId>,
+    capture_positions: Vec<usize>,
     first_downsample: HashMap<EffectInstanceId, GraphPassId>,
     chains: HashMap<usize, Chain>,
 }
@@ -317,11 +318,19 @@ impl SharingTopology {
             positions: HashMap::default(),
             producers: HashMap::default(),
             terminal_inputs: FxHashSet::default(),
+            capture_positions: Vec::new(),
             first_downsample: HashMap::default(),
             chains: HashMap::default(),
         };
         for (i, p) in graph.passes.iter().enumerate() {
             result.positions.entry(p.id).or_insert(i);
+            if matches!(
+                p.kind,
+                RenderPassKind::SceneCapture | RenderPassKind::SurfaceCapture
+            ) && p.checkpoint_dependencies.is_empty()
+            {
+                result.capture_positions.push(i);
+            }
             if let Some(out) = p.output {
                 result.producers.entry(out).or_insert(i);
             }
@@ -344,6 +353,9 @@ impl SharingTopology {
             }
         }
         result
+    }
+    pub(crate) fn capture_positions(&self) -> &[usize] {
+        &self.capture_positions
     }
     pub(crate) fn position(&self, id: GraphPassId) -> Option<usize> {
         self.positions.get(&id).copied()

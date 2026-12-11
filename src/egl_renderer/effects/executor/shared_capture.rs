@@ -289,6 +289,7 @@ pub(super) struct SharedCapturePlan {
     scene_generation: u64,
     topology_hit: bool,
     physical_plan: Option<std::sync::Arc<PhysicalResourcePlan>>,
+    physical_lookup_hit: Option<bool>,
     whole_chains: FxHashMap<GraphPassId, WholeChain>,
     chain_proof_steps: FxHashMap<GraphPassId, Option<GraphTextureId>>,
     certified_chain_outputs: FxHashSet<GraphTextureId>,
@@ -302,6 +303,17 @@ impl SharedCapturePlan {
         selection: &EffectExecutionSelection,
         config: EffectDebugConfig,
     ) -> Self {
+        // A session owns one immutable structural lookup, including a
+        // cached refusal (oversized graph). Dynamic proofs remain local.
+        let mut initial = Self::default();
+        if renderer.runtime.unified_physical_plan && renderer.runtime.physical_plan_memo {
+            let (plan, hit) = renderer
+                .runtime
+                .effect_resources
+                .physical_resource_plan(graph, true);
+            initial.physical_plan = plan;
+            initial.physical_lookup_hit = Some(hit);
+        }
         if !renderer.runtime.shared_capture_dedup
             || renderer.runtime.capture_in_progress
             || config.capture_mode() != EffectDebugCaptureMode::Replay
@@ -315,7 +327,7 @@ impl SharedCapturePlan {
                 )
             })
         {
-            return Self::default();
+            return initial;
         }
         let mut result = Self {
             scene_generation: renderer.scene.scene_command_topology_generation,
@@ -326,7 +338,7 @@ impl SharedCapturePlan {
             residency_guard: renderer.runtime.residency_aware_admission,
             incremental_residency: renderer.runtime.incremental_residency_forecast,
             lazy_residency: renderer.runtime.lazy_residency_forecast,
-            ..Self::default()
+            ..initial
         };
         if graph
             .passes
@@ -344,10 +356,19 @@ impl SharedCapturePlan {
         {
             return result;
         }
-        let (physical, _) = renderer.runtime.effect_resources.physical_resource_plan(
-            graph,
-            renderer.runtime.physical_plan_memo && renderer.runtime.incremental_sharing_plan,
-        );
+        let physical = if result.physical_lookup_hit.is_some() {
+            result.physical_plan.take()
+        } else {
+            renderer
+                .runtime
+                .effect_resources
+                .physical_resource_plan(
+                    graph,
+                    renderer.runtime.physical_plan_memo
+                        && renderer.runtime.incremental_sharing_plan,
+                )
+                .0
+        };
         let topology = physical.as_ref().map(|p| {
             let (topology, hit) = p.sharing_topology(graph);
             result.topology_hit = hit;
@@ -362,7 +383,14 @@ impl SharedCapturePlan {
         let mut sources = FxHashMap::<ReplayIdentity, GraphTextureId>::default();
         let mut owner_bytes = 0u64;
         let mut count = 0;
-        for pass in &graph.passes {
+        let capture_positions = if renderer.runtime.unified_physical_plan {
+            topology.map(|t| t.capture_positions())
+        } else {
+            None
+        };
+        let candidate_count = capture_positions.map_or(graph.passes.len(), |p| p.len());
+        for i in 0..candidate_count {
+            let pass = &graph.passes[capture_positions.map_or(i, |p| p[i])];
             if !matches!(
                 pass.kind,
                 RenderPassKind::SceneCapture | RenderPassKind::SurfaceCapture
@@ -855,6 +883,9 @@ impl SharedCapturePlan {
         })
     }
 
+    pub(super) fn physical_lookup_hit(&self) -> Option<bool> {
+        self.physical_lookup_hit
+    }
     pub(super) fn physical_plan(&self) -> Option<&std::sync::Arc<PhysicalResourcePlan>> {
         self.physical_plan.as_ref()
     }

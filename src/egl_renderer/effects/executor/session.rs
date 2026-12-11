@@ -73,11 +73,15 @@ pub(super) fn prepare_checkpoint_cache_bindings(
                     && (pass.output == Some(plan.id) || pass.inputs.contains(&plan.id))
             })
     });
-    let physical = shared.physical_plan().cloned().or_else(|| {
-        effect_resources
-            .physical_resource_plan(graph, memo_enabled)
-            .0
-    });
+    let physical = if shared.physical_lookup_hit().is_some() {
+        shared.physical_plan().cloned()
+    } else {
+        shared.physical_plan().cloned().or_else(|| {
+            effect_resources
+                .physical_resource_plan(graph, memo_enabled)
+                .0
+        })
+    };
     let graph_peak_bytes = physical
         .as_ref()
         .map_or_else(|| estimate_graph_peak_bytes(graph), |p| p.peak())

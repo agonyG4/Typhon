@@ -3467,6 +3467,14 @@ fn incremental_sharing_plan_revalidates_radius_source_and_partial_damage() {
 #[test]
 #[ignore = "manual sharing topology headless GPU A/B"]
 fn benchmark_incremental_sharing_plan_headless() {
+    benchmark_sharing_plan_modes(false);
+}
+#[test]
+#[ignore = "manual P36 unified physical plan A/B"]
+fn benchmark_unified_physical_plan_headless() {
+    benchmark_sharing_plan_modes(true);
+}
+fn benchmark_sharing_plan_modes(unified: bool) {
     let fixture = native_three_checkpoint_fixture();
     let (graph, registry) = selective_admission_graph(fixture);
     let full = EffectRegion::from_rect(fixture.output_bounds);
@@ -3481,7 +3489,9 @@ fn benchmark_incremental_sharing_plan_headless() {
         harness.renderer.effect_runtime.adaptive_graph_resources = true;
         harness.renderer.effect_runtime.selective_resource_admission = true;
         harness.renderer.effect_runtime.physical_plan_memo = true;
-        harness.renderer.effect_runtime.incremental_sharing_plan = enabled;
+        harness.renderer.effect_runtime.incremental_sharing_plan = enabled && !unified;
+        harness.renderer.effect_runtime.unified_physical_plan = enabled && unified;
+        let mut reference: Option<Vec<u8>> = None;
         for i in 0..64 {
             frame += 1;
             let trace = effects::EffectExecutionTrace::disabled_for_test().with_frame_context(
@@ -3505,6 +3515,17 @@ fn benchmark_incremental_sharing_plan_headless() {
                 .collect(&harness.gl, &trace);
             assert_eq!(stats.whole_chain_reuses, 2);
             assert_eq!(stats.sharing_topology_memo_hit, enabled && i > 0);
+            if unified && enabled {
+                assert_eq!(stats.physical_plan_memo_hit, i > 0);
+            }
+            if i == 0 || i == 63 {
+                let pixels = read_diagnostic_pixels(&harness);
+                if let Some(expected) = reference.as_ref() {
+                    assert_pixel_buffers_match(expected, &pixels);
+                } else {
+                    reference = Some(pixels);
+                }
+            }
             assert_eq!(
                 harness
                     .renderer
@@ -4454,4 +4475,46 @@ fn qualify_physical_gpu_cost_sampling_headless() {
         );
     }
     assert_eq!(sampled, 8 + 56 / interval as usize);
+}
+
+#[test]
+fn unified_physical_plan_preserves_pixels_and_true_cold_hit_even_without_sharing() {
+    let fixture = native_three_checkpoint_fixture();
+    let (graph, registry) = selective_admission_graph(fixture);
+    let full = EffectRegion::from_rect(fixture.output_bounds);
+    let sig = signatures(fixture.scene, None);
+    for sharing in [false, true] {
+        let mut harness = new_regional_replay_harness(fixture);
+        harness.renderer.set_effect_registry(registry.clone());
+        let rt = &mut harness.renderer.effect_runtime;
+        rt.physical_plan_memo = false;
+        rt.shared_capture_dedup = sharing;
+        rt.shared_blur_dedup = sharing;
+        rt.whole_chain_dedup = sharing;
+        rt.adaptive_graph_resources = sharing;
+        rt.selective_resource_admission = sharing;
+        let baseline = render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
+        let expected = read_diagnostic_pixels(&harness);
+        harness.renderer.effect_runtime.physical_plan_memo = true;
+        harness.renderer.effect_runtime.unified_physical_plan = true;
+        for i in 0..3 {
+            let stats =
+                render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
+            assert_eq!(stats.physical_plan_memo_hit, i > 0);
+            assert_eq!(stats.sharing_topology_memo_hit, sharing && i > 0);
+            assert_eq!(stats.passes, baseline.passes);
+            assert_eq!(stats.whole_chain_reuses, baseline.whole_chain_reuses);
+            assert_eq!(stats.shared_capture_reuses, baseline.shared_capture_reuses);
+            assert_eq!(
+                harness
+                    .renderer
+                    .effect_runtime
+                    .effect_resources
+                    .metrics()
+                    .checked_out_texture_count,
+                0
+            );
+            assert_pixel_buffers_match(&expected, &read_diagnostic_pixels(&harness));
+        }
+    }
 }

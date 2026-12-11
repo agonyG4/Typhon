@@ -34,6 +34,7 @@ struct EffectStartupPolicies {
     adaptive_texture_formats: bool,
     physical_plan_memo: bool,
     incremental_sharing_plan: bool,
+    unified_physical_plan: bool,
     incremental_resource_admission: bool,
     adaptive_admission_cost: bool,
     capture_aware_admission_cost: bool,
@@ -105,6 +106,11 @@ impl EffectStartupPolicies {
             physical_plan_memo && shared_capture_dedup,
             "physical plan memo and shared capture",
         );
+        let unified_physical_plan = qualify(
+            "TYPHON_EFFECT_UNIFIED_PHYSICAL_PLAN",
+            physical_plan_memo,
+            "physical plan memo",
+        );
         let incremental_resource_admission = qualify(
             "TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION",
             physical_plan_memo && selective_resource_admission,
@@ -162,6 +168,7 @@ impl EffectStartupPolicies {
             adaptive_texture_formats,
             physical_plan_memo,
             incremental_sharing_plan,
+            unified_physical_plan,
             incremental_resource_admission,
             adaptive_admission_cost,
             capture_aware_admission_cost,
@@ -258,6 +265,7 @@ pub(in crate::egl_renderer) struct EffectRuntime {
     pub(in crate::egl_renderer) adaptive_texture_formats: bool,
     pub(in crate::egl_renderer) physical_plan_memo: bool,
     pub(in crate::egl_renderer) incremental_sharing_plan: bool,
+    pub(in crate::egl_renderer) unified_physical_plan: bool,
     pub(in crate::egl_renderer) incremental_resource_admission: bool,
     pub(in crate::egl_renderer) adaptive_admission_cost: bool,
     pub(in crate::egl_renderer) capture_aware_admission_cost: bool,
@@ -403,6 +411,7 @@ impl EffectRuntime {
             adaptive_texture_formats: startup.adaptive_texture_formats,
             physical_plan_memo: startup.physical_plan_memo,
             incremental_sharing_plan: startup.incremental_sharing_plan,
+            unified_physical_plan: startup.unified_physical_plan,
             incremental_resource_admission: startup.incremental_resource_admission,
             adaptive_admission_cost: startup.adaptive_admission_cost,
             capture_aware_admission_cost: startup.capture_aware_admission_cost,
@@ -443,6 +452,7 @@ impl EffectRuntime {
         self.adaptive_texture_formats = startup.adaptive_texture_formats;
         self.physical_plan_memo = startup.physical_plan_memo;
         self.incremental_sharing_plan = startup.incremental_sharing_plan;
+        self.unified_physical_plan = startup.unified_physical_plan;
         self.incremental_resource_admission = startup.incremental_resource_admission;
         self.adaptive_admission_cost = startup.adaptive_admission_cost;
         self.capture_aware_admission_cost = startup.capture_aware_admission_cost;
