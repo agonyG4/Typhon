@@ -89,61 +89,185 @@ pub(super) fn peak_live_intermediates(
     usize::try_from(peak).unwrap_or(0)
 }
 
+// GraphBuilder assigns dense texture IDs and preserves slots after fusion.
+// Keep the checked fallback for manually constructed diagnostic graphs.
+fn texture_position(textures: &[GraphTexturePlan], id: GraphTextureId) -> Option<usize> {
+    let position = usize::from(id.get() - 1);
+    if textures
+        .get(position)
+        .is_some_and(|texture| texture.id == id)
+    {
+        Some(position)
+    } else {
+        textures.iter().position(|texture| texture.id == id)
+    }
+}
+
+fn texture_plan(builder: &GraphBuilder, id: GraphTextureId) -> Option<&GraphTexturePlan> {
+    texture_position(&builder.textures, id).map(|position| &builder.textures[position])
+}
+
+/// Count input consumers, not input slots. Duplicate input slots in one
+/// pass still represent one consumer; checkpoint references pin pass IDs.
+/// Tiny graphs avoid the fixed cost of building the index.
+enum FusionUseIndex {
+    Direct,
+    Indexed {
+        consumers: Vec<usize>,
+        checkpoint_references: rustc_hash::FxHashSet<GraphPassId>,
+    },
+}
+
+impl FusionUseIndex {
+    fn new(builder: &GraphBuilder) -> Self {
+        if builder.passes.len() <= 16 && builder.textures.len() <= 16 {
+            return Self::Direct;
+        }
+        let mut consumers = vec![0usize; builder.textures.len()];
+        let mut checkpoint_references = rustc_hash::FxHashSet::default();
+        for pass in &builder.passes {
+            for (index, id) in pass.inputs.iter().copied().enumerate() {
+                if !pass.inputs[..index].contains(&id)
+                    && let Some(position) = texture_position(&builder.textures, id)
+                {
+                    consumers[position] += 1;
+                }
+            }
+            checkpoint_references.extend(pass.checkpoint_dependencies.iter().copied());
+        }
+        Self::Indexed {
+            consumers,
+            checkpoint_references,
+        }
+    }
+
+    fn single_consumer(&self, builder: &GraphBuilder, id: GraphTextureId) -> bool {
+        match self {
+            Self::Direct => {
+                builder
+                    .passes
+                    .iter()
+                    .filter(|pass| pass.inputs.contains(&id))
+                    .take(2)
+                    .count()
+                    == 1
+            }
+            Self::Indexed { consumers, .. } => texture_position(&builder.textures, id)
+                .is_some_and(|position| consumers[position] == 1),
+        }
+    }
+
+    fn is_pinned(&self, builder: &GraphBuilder, id: GraphPassId) -> bool {
+        match self {
+            Self::Direct => builder
+                .passes
+                .iter()
+                .any(|pass| pass.checkpoint_dependencies.contains(&id)),
+            Self::Indexed {
+                checkpoint_references,
+                ..
+            } => checkpoint_references.contains(&id),
+        }
+    }
+}
+
+fn local_pair_is_eligible(
+    builder: &GraphBuilder,
+    first: &CompiledRenderPass,
+    second: &CompiledRenderPass,
+    uses: &FusionUseIndex,
+) -> bool {
+    let (Some(first_stage), Some(second_stage), Some(first_output), Some(second_output)) =
+        (&first.stage, &second.stage, first.output, second.output)
+    else {
+        return false;
+    };
+    if first.kind != RenderPassKind::Fragment
+        || second.kind != RenderPassKind::Fragment
+        || first.instance != second.instance
+        || first.anchor != second.anchor
+        || first.anchor_scope != second.anchor_scope
+        || first.visual_group != second.visual_group
+        || first.parameter_block != second.parameter_block
+        || first.inputs.len() != 1
+        || second.inputs.as_slice() != [first_output]
+        || first_output == second_output
+        || first.inputs[0] == second_output
+        || !first.fused_stages.is_empty()
+        || !second.fused_stages.is_empty()
+        || !compatible_local_stage_order(first_stage, second_stage)
+        || !pass_has_local_metadata(first)
+        || !pass_has_transferable_intermediate_metadata(second)
+        || first.damage != second.damage
+        || uses.is_pinned(builder, second.id)
+        || !uses.single_consumer(builder, first_output)
+    {
+        return false;
+    }
+    let (Some(intermediate), Some(output)) = (
+        texture_plan(builder, first_output),
+        texture_plan(builder, second_output),
+    ) else {
+        return false;
+    };
+    intermediate.source == GraphTextureSource::Intermediate
+        && output.source == GraphTextureSource::Intermediate
+        && intermediate.domain == output.domain
+        && intermediate.width == output.width
+        && intermediate.height == output.height
+        && intermediate.origin == output.origin
+        && intermediate.working_space == output.working_space
+        && intermediate.first_use == Some(first.id)
+        && intermediate.last_use == Some(second.id)
+}
+
+fn pass_has_local_metadata(pass: &CompiledRenderPass) -> bool {
+    pass.coverage.is_none()
+        && pass.alpha_mode == EffectAlphaMode::Preserve
+        && !pass.encode_output
+        && pass.checkpoint_dependencies.is_empty()
+        && pass.visible_clip_fallback.is_none()
+        && pass.terminal_kawase.is_none()
+        && pass.composite_opacity.is_none()
+}
+
 pub(super) fn fuse_compatible_local_stages(builder: &mut GraphBuilder) {
+    if builder.passes.len() < 2 {
+        return;
+    }
+    let mut uses = None;
+    let mut removed = smallvec::SmallVec::<[usize; 8]>::new();
     let mut index = 0;
     while index + 1 < builder.passes.len() {
         let (first, second) = (&builder.passes[index], &builder.passes[index + 1]);
-        let Some(first_stage) = first.stage.as_ref() else {
-            index += 1;
-            continue;
-        };
-        let Some(first_output) = first.output else {
-            index += 1;
-            continue;
-        };
-        let Some(second_stage) = builder.passes[index + 1].stage.as_ref() else {
-            index += 1;
-            continue;
-        };
-        let can_fuse = first.kind == RenderPassKind::Fragment
-            && second.kind == RenderPassKind::Fragment
-            && first.instance == second.instance
-            && second.inputs.len() == 1
-            && second.inputs[0] == first_output
-            && first.fused_stages.is_empty()
-            && second.fused_stages.is_empty()
-            && compatible_local_stage_order(first_stage, second_stage)
-            && builder
-                .textures
-                .iter()
-                .find(|texture| texture.id == first_output)
-                .is_some_and(|texture| texture.last_use == Some(second.id));
-        if !can_fuse {
+        // Avoid allocating an index in graphs with no local candidates.
+        if first.kind != RenderPassKind::Fragment || second.kind != RenderPassKind::Fragment {
             index += 1;
             continue;
         }
-        let second_stage = second_stage.clone();
-        let old_output = first.output.expect("fusion input output exists");
-        let new_output = second.output.expect("fusion output exists");
+        let uses = uses.get_or_insert_with(|| FusionUseIndex::new(builder));
+        if !local_pair_is_eligible(builder, first, second, uses) {
+            index += 1;
+            continue;
+        }
+        let second_stage = second
+            .stage
+            .as_ref()
+            .expect("validated local stage")
+            .clone();
+        let old_output = first.output.expect("validated local output");
+        let new_output = second.output.expect("validated local output");
         let second_id = second.id;
         let first_id = first.id;
         builder.passes[index].output = Some(new_output);
-        builder.passes[index].damage = builder.passes[index + 1].damage.clone();
         builder.passes[index].fused_stages.push(second_stage);
-        builder.passes.remove(index + 1);
-        if let Some(texture) = builder
-            .textures
-            .iter_mut()
-            .find(|texture| texture.id == old_output)
-        {
-            texture.first_use = None;
-            texture.last_use = None;
+        removed.push(index + 1);
+        if let Some(position) = texture_position(&builder.textures, old_output) {
+            builder.textures[position].first_use = None;
+            builder.textures[position].last_use = None;
         }
-        if let Some(texture) = builder
-            .textures
-            .iter_mut()
-            .find(|texture| texture.id == new_output)
-        {
+        if let Some(position) = texture_position(&builder.textures, new_output) {
+            let texture = &mut builder.textures[position];
             if texture.first_use == Some(second_id) {
                 texture.first_use = Some(first_id);
             }
@@ -151,7 +275,27 @@ pub(super) fn fuse_compatible_local_stages(builder: &mut GraphBuilder) {
                 texture.last_use = Some(first_id);
             }
         }
+        // Keep the existing two-stage shader boundary. A third stage may
+        // require a distinct sanitize/quantize step and is not merged.
+        index += 2;
     }
+    compact_removed_passes(&mut builder.passes, &removed);
+}
+
+fn compact_removed_passes(passes: &mut Vec<CompiledRenderPass>, removed: &[usize]) {
+    if removed.is_empty() {
+        return;
+    }
+    let mut positions = removed.iter().copied().peekable();
+    let mut position = 0;
+    passes.retain(|_| {
+        let keep = positions.peek() != Some(&position);
+        if !keep {
+            positions.next();
+        }
+        position += 1;
+        keep
+    });
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -174,6 +318,8 @@ pub(super) fn fuse_terminal_kawase_composites(
 ) -> TerminalKawaseFusionStats {
     let mut stats = TerminalKawaseFusionStats::default();
     let mut index = 0;
+    let mut uses = None;
+    let mut removed = smallvec::SmallVec::<[usize; 8]>::new();
     while index + 2 < builder.passes.len() {
         let is_terminal_shape = builder.passes[index].kind == RenderPassKind::DualKawaseUpsample
             && builder.passes[index + 1].kind == RenderPassKind::Fragment
@@ -185,7 +331,10 @@ pub(super) fn fuse_terminal_kawase_composites(
 
         stats.candidates = stats.candidates.saturating_add(1);
         let rewrite = enabled
-            .then(|| terminal_kawase_tail_rewrite(builder, index, index + 1, index + 2))
+            .then(|| {
+                let uses = uses.get_or_insert_with(|| FusionUseIndex::new(builder));
+                terminal_kawase_tail_rewrite_indexed(builder, index, index + 1, index + 2, uses)
+            })
             .flatten();
         let Some(rewrite) = rewrite else {
             index += 1;
@@ -202,20 +351,37 @@ pub(super) fn fuse_terminal_kawase_composites(
         composite.inputs[0] = retained_input;
         composite.terminal_kawase = Some(metadata);
         composite.parameter_block = parameter_block;
-        builder.passes.remove(index + 1);
-        builder.passes.remove(index);
+        removed.extend([index, index + 1]);
         stats.fusions = stats.fusions.saturating_add(1);
         stats.passes_elided = stats.passes_elided.saturating_add(2);
-        index += 1;
+        index += 3;
     }
+    compact_removed_passes(&mut builder.passes, &removed);
     stats
 }
 
+#[cfg(test)]
 pub(super) fn terminal_kawase_tail_rewrite(
     builder: &GraphBuilder,
     upsample_index: usize,
     fragment_index: usize,
     composite_index: usize,
+) -> Option<TerminalKawaseTailRewrite> {
+    terminal_kawase_tail_rewrite_indexed(
+        builder,
+        upsample_index,
+        fragment_index,
+        composite_index,
+        &FusionUseIndex::new(builder),
+    )
+}
+
+fn terminal_kawase_tail_rewrite_indexed(
+    builder: &GraphBuilder,
+    upsample_index: usize,
+    fragment_index: usize,
+    composite_index: usize,
+    uses: &FusionUseIndex,
 ) -> Option<TerminalKawaseTailRewrite> {
     let upsample = builder.passes.get(upsample_index)?;
     let fragment = builder.passes.get(fragment_index)?;
@@ -232,6 +398,8 @@ pub(super) fn terminal_kawase_tail_rewrite(
         || upsample.inputs.len() != 1
         || fragment.inputs.len() != 1
         || composite.inputs.len() != 1
+        || uses.is_pinned(builder, upsample.id)
+        || uses.is_pinned(builder, fragment.id)
         || upsample.stage.is_some()
         || fragment.stage.is_none()
         || composite.stage.is_some()
@@ -255,21 +423,10 @@ pub(super) fn terminal_kawase_tail_rewrite(
         return None;
     }
 
-    let upsample_texture = builder
-        .textures
-        .iter()
-        .find(|texture| texture.id == upsample_output)?;
-    let fragment_texture = builder
-        .textures
-        .iter()
-        .find(|texture| texture.id == fragment_output)?;
-    let retained_texture = builder
-        .textures
-        .iter()
-        .find(|texture| texture.id == retained_input)?;
-    let composite_output = composite
-        .output
-        .and_then(|output| builder.textures.iter().find(|texture| texture.id == output))?;
+    let upsample_texture = texture_plan(builder, upsample_output)?;
+    let fragment_texture = texture_plan(builder, fragment_output)?;
+    let retained_texture = texture_plan(builder, retained_input)?;
+    let composite_output = texture_plan(builder, composite.output?)?;
     if retained_texture.source != GraphTextureSource::Intermediate
         || upsample_texture.source != GraphTextureSource::Intermediate
         || fragment_texture.source != GraphTextureSource::Intermediate
@@ -291,8 +448,8 @@ pub(super) fn terminal_kawase_tail_rewrite(
         || retained_texture.height != ceil_div(fragment_texture.height, 2)
         || retained_texture.origin != upsample_texture.origin
         || upsample_texture.origin != fragment_texture.origin
-        || count_texture_consumers(&builder.passes, upsample_output) != 1
-        || count_texture_consumers(&builder.passes, fragment_output) != 1
+        || !uses.single_consumer(builder, upsample_output)
+        || !uses.single_consumer(builder, fragment_output)
     {
         return None;
     }
@@ -321,13 +478,7 @@ pub(super) fn terminal_kawase_tail_rewrite(
 }
 
 fn pass_has_transferable_intermediate_metadata(pass: &CompiledRenderPass) -> bool {
-    pass.coverage.is_none()
-        && pass.alpha_mode == EffectAlphaMode::Preserve
-        && !pass.encode_output
-        && pass.color_conversion == EffectColorConversion::None
-        && pass.checkpoint_dependencies.is_empty()
-        && pass.visible_clip_fallback.is_none()
-        && pass.terminal_kawase.is_none()
+    pass_has_local_metadata(pass) && pass.color_conversion == EffectColorConversion::None
 }
 
 pub(super) fn valid_terminal_local_stage_chain(
@@ -357,13 +508,6 @@ pub(super) fn valid_terminal_local_stage_chain(
     true
 }
 
-fn count_texture_consumers(passes: &[CompiledRenderPass], texture: GraphTextureId) -> usize {
-    passes
-        .iter()
-        .filter(|pass| pass.inputs.contains(&texture))
-        .count()
-}
-
 pub(super) fn rebuild_texture_lifetimes(builder: &mut GraphBuilder) {
     for texture in &mut builder.textures {
         texture.first_use = None;
@@ -371,14 +515,11 @@ pub(super) fn rebuild_texture_lifetimes(builder: &mut GraphBuilder) {
     }
     for pass in &builder.passes {
         for texture_id in pass.inputs.iter().copied().chain(pass.output) {
-            let Some(texture) = builder
-                .textures
-                .iter_mut()
-                .find(|texture| texture.id == texture_id)
-            else {
+            let Some(position) = texture_position(&builder.textures, texture_id) else {
                 debug_assert!(false, "compiled pass must reference a planned texture");
                 continue;
             };
+            let texture = &mut builder.textures[position];
             if texture.first_use.is_none() {
                 texture.first_use = Some(pass.id);
             }

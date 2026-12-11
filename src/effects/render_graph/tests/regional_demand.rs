@@ -645,3 +645,292 @@ fn target_content_does_not_invent_backdrop_dependency() {
     assert!(demand.contains(EffectInstanceId::new(2).unwrap()));
     assert!(!demand.contains(EffectInstanceId::new(1).unwrap()));
 }
+
+#[test]
+fn regional_indexed_validation_preserves_duplicate_id_fallback_precedence() {
+    let regions: Vec<_> = (0..6)
+        .map(|index| EffectRect::new(100 + index * 60, 80 + index * 40, 320, 180).unwrap())
+        .collect();
+    let mut graph = causal_blur_graph(&regions);
+    assert!(graph.passes.len() > 16 && graph.textures.len() > 16);
+    let repair = EffectRegion::from_rect(EffectRect::new(120, 100, 5, 5).unwrap());
+    let check = |graph: &CompiledFrameGraph, expected| {
+        let (regional, diagnostics) = plan_effect_execution_demand_with_policy_and_diagnostics(
+            graph,
+            &repair,
+            false,
+            false,
+            EffectDemandPlannerPolicy::Regional,
+        );
+        let legacy = plan_effect_execution_demand_with_policy(
+            graph,
+            &repair,
+            false,
+            false,
+            EffectDemandPlannerPolicy::Legacy,
+        );
+        assert!(diagnostics.regional_fallback);
+        assert_eq!(diagnostics.regional_fallback_reason, expected);
+        assert_eq!(regional.instances, legacy.instances);
+        assert_eq!(regional.passes, legacy.passes);
+        assert_eq!(regional.execution_region, legacy.execution_region);
+    };
+    graph.textures.push(graph.textures[0].clone());
+    graph.passes.push(graph.passes[0].clone());
+    check(&graph, EffectDemandRegionalFallbackReason::PassLookupFailed);
+    graph.passes.pop();
+    check(
+        &graph,
+        EffectDemandRegionalFallbackReason::TextureLookupFailed,
+    );
+}
+
+#[test]
+fn regional_checkpoint_stamps_reject_duplicate_edges() {
+    let mut graph = causal_blur_graph(&[
+        EffectRect::new(100, 80, 320, 180).unwrap(),
+        EffectRect::new(120, 100, 320, 180).unwrap(),
+    ]);
+    let capture = graph
+        .passes
+        .iter_mut()
+        .find(|pass| !pass.checkpoint_dependencies.is_empty())
+        .unwrap();
+    capture
+        .checkpoint_dependencies
+        .push(capture.checkpoint_dependencies[0]);
+    let repair = EffectRegion::from_rect(EffectRect::new(125, 105, 5, 5).unwrap());
+    let (regional, diagnostics) = plan_effect_execution_demand_with_policy_and_diagnostics(
+        &graph,
+        &repair,
+        false,
+        false,
+        EffectDemandPlannerPolicy::Regional,
+    );
+    let legacy = plan_effect_execution_demand_with_policy(
+        &graph,
+        &repair,
+        false,
+        false,
+        EffectDemandPlannerPolicy::Legacy,
+    );
+    assert_eq!(
+        diagnostics.regional_fallback_reason,
+        EffectDemandRegionalFallbackReason::GraphMetadataIncomplete
+    );
+    assert_eq!(regional.passes, legacy.passes);
+}
+
+#[test]
+fn regional_prepared_edges_deduplicate_repeated_texture_inputs() {
+    let mut graph = causal_blur_graph(&[
+        EffectRect::new(100, 80, 320, 180).unwrap(),
+        EffectRect::new(160, 120, 320, 180).unwrap(),
+    ]);
+    let repair = EffectRegion::from_rect(EffectRect::new(180, 140, 5, 5).unwrap());
+    let plan = |graph: &CompiledFrameGraph| {
+        plan_effect_execution_demand_with_policy_and_diagnostics(
+            graph,
+            &repair,
+            false,
+            false,
+            EffectDemandPlannerPolicy::Regional,
+        )
+    };
+    let (before, diagnostics) = plan(&graph);
+    assert!(!diagnostics.regional_fallback);
+    let pass = graph
+        .passes
+        .iter_mut()
+        .find(|pass| pass.kind == RenderPassKind::DualKawaseUpsample)
+        .unwrap();
+    pass.inputs.push(pass.inputs[0]);
+    let (after, diagnostics) = plan(&graph);
+    assert!(!diagnostics.regional_fallback);
+    assert_eq!(before, after);
+}
+
+#[test]
+fn regional_prepared_edges_read_current_sampling_parameters() {
+    let mut graph = causal_blur_graph(&[
+        EffectRect::new(100, 80, 320, 180).unwrap(),
+        EffectRect::new(160, 120, 320, 180).unwrap(),
+    ]);
+    let repair = EffectRegion::from_rect(EffectRect::new(180, 140, 5, 5).unwrap());
+    let plan = |graph: &CompiledFrameGraph| {
+        plan_effect_execution_demand_with_policy_and_diagnostics(
+            graph,
+            &repair,
+            false,
+            false,
+            EffectDemandPlannerPolicy::Regional,
+        )
+    };
+    let (before, diagnostics) = plan(&graph);
+    assert!(!diagnostics.regional_fallback);
+    let pass = graph
+        .passes
+        .iter_mut()
+        .find(|pass| pass.kind == RenderPassKind::DualKawaseUpsample)
+        .unwrap();
+    let pass_id = pass.id;
+    assert!(before.pass_output_region(pass_id).is_some());
+    pass.blur_radius = Some(f32::NAN);
+    let (_, diagnostics) = plan(&graph);
+    assert_eq!(
+        diagnostics.regional_fallback_reason,
+        EffectDemandRegionalFallbackReason::RequiredInputRegionUnavailable
+    );
+    graph
+        .passes
+        .iter_mut()
+        .find(|pass| pass.id == pass_id)
+        .unwrap()
+        .blur_radius = Some(8.0);
+    let (_, diagnostics) = plan(&graph);
+    assert!(!diagnostics.regional_fallback);
+}
+
+#[test]
+fn regional_fused_statistics_match_direct_scan() {
+    let regions: Vec<_> = (0..12)
+        .map(|i| EffectRect::new(100 + i * 60, 80 + i * 20, 320, 180).unwrap())
+        .collect();
+    let graph = causal_blur_graph(&regions);
+    for repair in [
+        EffectRegion::empty(),
+        EffectRegion::from_rect(EffectRect::new(180, 140, 5, 5).unwrap()),
+        EffectRegion::from_rect(EffectRect::new(0, 0, 1920, 1080).unwrap()),
+    ] {
+        for full_kawase in [false, true] {
+            let (demand, diagnostics) = plan_effect_execution_demand_with_policy_and_diagnostics(
+                &graph,
+                &repair,
+                false,
+                full_kawase,
+                EffectDemandPlannerPolicy::Regional,
+            );
+            assert!(!diagnostics.regional_fallback);
+            let full = demand
+                .passes
+                .iter()
+                .filter(|demand| {
+                    let pass = graph
+                        .passes
+                        .iter()
+                        .find(|pass| pass.id == demand.id)
+                        .unwrap();
+                    let texture = graph
+                        .textures
+                        .iter()
+                        .find(|texture| Some(texture.id) == pass.output)
+                        .unwrap();
+                    full_region_is_demanded(&demand.output_region, texture.domain)
+                })
+                .count();
+            let stats = demand.plan_stats();
+            assert_eq!(stats.pass_count_selected, demand.passes.len());
+            assert_eq!(stats.full_domain_pass_count, full);
+            assert_eq!(stats.partial_pass_count, demand.passes.len() - full);
+        }
+    }
+}
+
+#[test]
+fn regional_prepared_solver_matches_p3_reference() {
+    compare_prepared_regional_solver(false);
+}
+
+#[test]
+#[ignore = "manual CPU regional planner benchmark"]
+fn benchmark_regional_prepared_solver() {
+    compare_prepared_regional_solver(true);
+}
+
+fn compare_prepared_regional_solver(benchmark: bool) {
+    use crate::effects::render_graph::topology::PreparedGraphTopology;
+    use crate::effects::render_graph_demand::{p4_reference_solver, plan_regional_effect_demand};
+    use std::{hint::black_box, time::Instant};
+    let mut comparisons = 0;
+    for windows in [1, 3, 8, 15, 32] {
+        let regions: Vec<_> = (0..windows)
+            .map(|i| EffectRect::new(100 + (i % 6) * 60, 80 + (i / 6) * 50, 320, 180).unwrap())
+            .collect();
+        let graph = causal_blur_graph(&regions);
+        let topology = PreparedGraphTopology::new(&graph);
+        let mut fragmented = EffectRegion::empty();
+        for index in 0..12 {
+            fragmented.push(EffectRect::new(110 + index * 29, 90 + index * 13, 5, 7).unwrap());
+        }
+        let damages = [
+            EffectRegion::empty(),
+            EffectRegion::from_rect(EffectRect::new(125, 105, 5, 5).unwrap()),
+            fragmented,
+            EffectRegion::from_rect(EffectRect::new(0, 0, 1920, 1080).unwrap()),
+        ];
+        for repair in &damages {
+            for full_kawase in [false, true] {
+                let a = p4_reference_solver(&graph, &topology, repair, false, full_kawase).unwrap();
+                let b = plan_regional_effect_demand(&graph, &topology, repair, false, full_kawase)
+                    .unwrap();
+                assert_eq!(a.presentation_output_regions, b.presentation_output_regions);
+                assert_eq!(a.pass_regions, b.pass_regions);
+                assert_eq!(a.final_pass_indices, b.final_pass_indices);
+                assert_eq!(a.passes, b.passes);
+                assert_eq!(a.execution_region, b.execution_region);
+                assert_eq!(a.visible_clip_fallbacks, b.visible_clip_fallbacks);
+                assert_eq!(a.plan_stats, b.plan_stats);
+                comparisons += 1;
+            }
+        }
+        if !benchmark {
+            continue;
+        }
+        for (name, repair) in [("local", &damages[1]), ("full", &damages[3])] {
+            let loops = 100;
+            let run = |old: bool| {
+                let start = Instant::now();
+                for _ in 0..loops {
+                    if old {
+                        black_box(
+                            p4_reference_solver(black_box(&graph), &topology, repair, false, false)
+                                .unwrap(),
+                        );
+                    } else {
+                        black_box(
+                            plan_regional_effect_demand(
+                                black_box(&graph),
+                                &topology,
+                                repair,
+                                false,
+                                false,
+                            )
+                            .unwrap(),
+                        );
+                    }
+                }
+                start.elapsed().as_nanos() as f64 / loops as f64
+            };
+            let mut before = Vec::new();
+            let mut after = Vec::new();
+            for round in 0..5 {
+                if round % 2 == 0 {
+                    before.push(run(true));
+                    after.push(run(false));
+                } else {
+                    after.push(run(false));
+                    before.push(run(true));
+                }
+            }
+            before.sort_by(f64::total_cmp);
+            after.sort_by(f64::total_cmp);
+            println!(
+                "{windows:2} windows {name}: before {:.1} us after {:.1} us {:.2}x",
+                before[2] / 1000.0,
+                after[2] / 1000.0,
+                before[2] / after[2]
+            );
+        }
+    }
+    println!("P4 reference comparisons: {comparisons}");
+}

@@ -20,10 +20,12 @@ use optimizer::{
 };
 mod demand;
 pub use demand::*;
+mod incremental;
+mod topology;
 #[cfg(test)]
-use demand::{
-    debug_effect_dependency_coverage, full_region_is_demanded, graph_execution_metadata_is_complete,
-};
+use demand::{debug_effect_dependency_coverage, graph_execution_metadata_is_complete};
+pub(crate) use topology::PreparedGraphTopology;
+use topology::cached_graph_topology;
 mod builtin;
 pub use builtin::*;
 use std::{num::NonZeroU16, sync::Arc};
@@ -662,6 +664,17 @@ pub fn compile_shared_frame_execution_variants_with_options(
         compile_memo_trace::note_hit();
         return Ok(variants);
     }
+    let incremental = if incremental::enabled() {
+        FRAME_COMPILE_MEMO.with(|memo| {
+            memo.borrow()
+                .refresh(scene, source_damage, output_bounds, registry, options)
+        })
+    } else {
+        None
+    };
+    if incremental.is_some() {
+        compile_memo_trace::note_incremental_hit();
+    }
     if compile_memo_trace::enabled() {
         FRAME_COMPILE_MEMO.with(|memo| {
             compile_memo_trace::note_miss(
@@ -674,14 +687,18 @@ pub fn compile_shared_frame_execution_variants_with_options(
             )
         });
     }
-    let variants =
-        SharedFrameExecutionVariants::from(compile_frame_execution_variants_with_options_uncached(
-            scene,
-            source_damage,
-            output_bounds,
-            registry,
-            options,
-        )?);
+    let variants = match incremental {
+        Some(variants) => variants,
+        None => SharedFrameExecutionVariants::from(
+            compile_frame_execution_variants_with_options_uncached(
+                scene,
+                source_damage,
+                output_bounds,
+                registry,
+                options,
+            )?,
+        ),
+    };
     FRAME_COMPILE_MEMO.with(|memo| {
         memo.borrow_mut().store(
             scene,
@@ -744,6 +761,7 @@ mod compile_memo_trace {
         "inst.other",
     ];
     static HITS: AtomicU64 = AtomicU64::new(0);
+    static INCREMENTAL_HITS: AtomicU64 = AtomicU64::new(0);
     static MISSES: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 
     pub(super) fn enabled() -> bool {
@@ -757,6 +775,12 @@ mod compile_memo_trace {
         if enabled() {
             HITS.fetch_add(1, Ordering::Relaxed);
             maybe_report();
+        }
+    }
+
+    pub(super) fn note_incremental_hit() {
+        if enabled() {
+            INCREMENTAL_HITS.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -831,7 +855,10 @@ mod compile_memo_trace {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        eprintln!("typhon.compile_memo hits={hits} misses={misses} {reasons}");
+        let incremental_hits = INCREMENTAL_HITS.load(Ordering::Relaxed);
+        eprintln!(
+            "typhon.compile_memo hits={hits} misses={misses} incremental_hits={incremental_hits} {reasons}"
+        );
     }
 }
 
@@ -871,6 +898,30 @@ impl FrameCompileMemo {
             self.entries.push_front(entry);
         }
         self.entries.front().map(|entry| entry.variants.clone())
+    }
+
+    fn refresh(
+        &self,
+        scene: &ResolvedEffectScene,
+        source_damage: &EffectRegion,
+        output_bounds: EffectRect,
+        registry: &EffectRegistry,
+        options: FrameExecutionCompileOptions,
+    ) -> Option<SharedFrameExecutionVariants> {
+        let entry = self.entries.iter().find(|entry| {
+            entry.options == options
+                && entry.output_bounds == output_bounds
+                && same_compile_scene(&entry.scene, scene)
+                && entry.registry.same_compile_registry(registry)
+        })?;
+        incremental::refresh_variants(
+            &entry.variants,
+            scene,
+            source_damage,
+            output_bounds,
+            registry,
+            options,
+        )
     }
 
     fn store(

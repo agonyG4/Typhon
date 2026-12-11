@@ -5,9 +5,8 @@ use std::sync::{
 
 use super::{
     CompiledFrameGraph, EffectDemandPlanStats, EffectPassExecutionDemand, EffectRegion,
-    EffectVisibleClipFallback, GraphPassId, GraphTextureId, GraphTextureSource, RenderPassKind,
-    graph_execution_metadata_issue, required_input_region, texture_producers,
-    unique_instance_index,
+    EffectVisibleClipFallback, GraphMetadataIndex, GraphTextureSource, PreparedGraphTopology,
+    RenderPassKind, required_input_region,
 };
 
 pub const EFFECT_DEMAND_PLANNER_ENV: &str = "TYPHON_EFFECT_DEMAND_PLANNER";
@@ -128,10 +127,32 @@ impl EffectDemandRegionalFallbackReason {
     }
 }
 
+/// Dense, validated dependency program. Only structural positions are
+/// retained: geometry and sampling parameters remain frame-local.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RegionalEdge {
+    Texture { producer: usize, input: usize },
+    Checkpoint { producer: usize, instance: usize },
+}
+
+pub(crate) struct RegionalTopology {
+    pub(crate) final_pass_indices: std::rc::Rc<[usize]>,
+    outputs: Vec<usize>,
+    edge_offsets: Vec<usize>,
+    edges: Vec<RegionalEdge>,
+    dependency_edge_count: usize,
+}
+
+impl RegionalTopology {
+    fn edges_for(&self, pass: usize) -> &[RegionalEdge] {
+        &self.edges[self.edge_offsets[pass]..self.edge_offsets[pass + 1]]
+    }
+}
+
 pub(crate) struct RegionalEffectDemandPlan {
     pub(crate) presentation_output_regions: Vec<EffectRegion>,
     pub(crate) pass_regions: Vec<EffectRegion>,
-    pub(crate) final_pass_indices: Vec<usize>,
+    pub(crate) final_pass_indices: std::rc::Rc<[usize]>,
     pub(crate) passes: Vec<EffectPassExecutionDemand>,
     pub(crate) execution_region: EffectRegion,
     pub(crate) visible_clip_fallbacks: Vec<EffectVisibleClipFallback>,
@@ -140,6 +161,7 @@ pub(crate) struct RegionalEffectDemandPlan {
 
 pub(crate) fn plan_regional_effect_demand(
     graph: &CompiledFrameGraph,
+    topology: &PreparedGraphTopology,
     repair_region: &EffectRegion,
     caller_conservative_full: bool,
     full_kawase: bool,
@@ -150,12 +172,8 @@ pub(crate) fn plan_regional_effect_demand(
     if !repair_region.is_empty() && repair_region.bounding_rect().is_none() {
         return Err(EffectDemandRegionalFallbackReason::RepairRegionUnrepresentable);
     }
-    if graph_execution_metadata_issue(graph).is_some() {
-        return Err(EffectDemandRegionalFallbackReason::GraphMetadataIncomplete);
-    }
-
-    let producers = texture_producers(graph);
-    let final_pass_indices = validate_regional_graph(graph, &producers)?;
+    let program = topology.regional_topology(graph)?;
+    let final_pass_indices = &program.final_pass_indices;
     let mut presentation_output_regions = vec![EffectRegion::empty(); graph.instances.len()];
     let mut pass_regions = vec![EffectRegion::empty(); graph.passes.len()];
     let mut visible_clip_fallbacks = Vec::new();
@@ -186,9 +204,7 @@ pub(crate) fn plan_regional_effect_demand(
 
         let final_pass_index = final_pass_indices[instance_index];
         let final_pass = &graph.passes[final_pass_index];
-        let final_output = unique_texture_index(graph, final_pass.output)
-            .ok_or(EffectDemandRegionalFallbackReason::TextureLookupFailed)?;
-        let final_output = &graph.textures[final_output];
+        let final_output = &graph.textures[program.outputs[final_pass_index]];
         if !region_is_within_domain(&direct, final_output.domain) {
             return Err(EffectDemandRegionalFallbackReason::RegionOutsideDomain);
         }
@@ -222,7 +238,6 @@ pub(crate) fn plan_regional_effect_demand(
     let mut causal_dependency_propagations = 0usize;
     let mut causal_dependency_pruned_empty = 0usize;
     let mut pass_dependency_propagations = 0usize;
-    let mut visited_texture_edges = Vec::new();
 
     // Checkpoint edges point from a later SceneCapture pass to an earlier
     // effect's final pass. Reverse graph order therefore processes each
@@ -232,9 +247,7 @@ pub(crate) fn plan_regional_effect_demand(
             continue;
         }
         let pass = &graph.passes[pass_index];
-        let output_index = unique_texture_index(graph, pass.output)
-            .ok_or(EffectDemandRegionalFallbackReason::TextureLookupFailed)?;
-        let output = &graph.textures[output_index];
+        let output = &graph.textures[program.outputs[pass_index]];
 
         if full_kawase
             && matches!(
@@ -242,97 +255,52 @@ pub(crate) fn plan_regional_effect_demand(
                 RenderPassKind::DualKawaseDownsample | RenderPassKind::DualKawaseUpsample
             )
         {
-            let full = super::render_graph::full_pass_region(graph, pass);
+            let full = EffectRegion::from_rect(output.domain);
             if !region_is_within_domain(&full, output.domain) {
                 return Err(EffectDemandRegionalFallbackReason::RegionOutsideDomain);
             }
             pass_regions[pass_index] = full;
         }
 
-        if pass.kind == RenderPassKind::SceneCapture {
-            for dependency_pass_id in &pass.checkpoint_dependencies {
-                causal_dependency_edges_considered =
-                    causal_dependency_edges_considered.saturating_add(1);
-                let dependency_pass_index = unique_pass_index(graph, *dependency_pass_id)
-                    .ok_or(EffectDemandRegionalFallbackReason::PassLookupFailed)?;
-                if dependency_pass_index >= pass_index {
-                    return Err(EffectDemandRegionalFallbackReason::DependencyOrderingInvalid);
-                }
-                let dependency_pass = &graph.passes[dependency_pass_index];
-                let dependency_instance_index =
-                    unique_instance_index(graph, dependency_pass.instance)
-                        .ok_or(EffectDemandRegionalFallbackReason::GraphMetadataIncomplete)?;
-                let dependency_instance = &graph.instances[dependency_instance_index];
-                let required_result = pass_regions[pass_index]
-                    .intersect_bounded_within_result(&dependency_instance.output_influence_region);
-                if required_result.overflowed {
-                    region_representation_overflows =
-                        region_representation_overflows.saturating_add(1);
-                    visible_clip_fallback_count = visible_clip_fallback_count.saturating_add(1);
-                    visible_clip_fallbacks.push(EffectVisibleClipFallback {
-                        instance: dependency_instance.id,
-                        pass: Some(dependency_pass.id),
-                        input_rect_count: required_result.input_rect_count,
-                        clip_rect_count: required_result.clip_rect_count,
-                    });
-                }
-                if required_result.region.is_empty() {
-                    causal_dependency_pruned_empty =
-                        causal_dependency_pruned_empty.saturating_add(1);
+        for edge in program.edges_for(pass_index) {
+            let (producer_index, input_index) = match *edge {
+                RegionalEdge::Checkpoint { producer, instance } => {
+                    causal_dependency_edges_considered =
+                        causal_dependency_edges_considered.saturating_add(1);
+                    let dependency_instance = &graph.instances[instance];
+                    let required_result = pass_regions[pass_index].intersect_bounded_within_result(
+                        &dependency_instance.output_influence_region,
+                    );
+                    if required_result.overflowed {
+                        region_representation_overflows =
+                            region_representation_overflows.saturating_add(1);
+                        visible_clip_fallback_count = visible_clip_fallback_count.saturating_add(1);
+                        visible_clip_fallbacks.push(EffectVisibleClipFallback {
+                            instance: dependency_instance.id,
+                            pass: Some(graph.passes[producer].id),
+                            input_rect_count: required_result.input_rect_count,
+                            clip_rect_count: required_result.clip_rect_count,
+                        });
+                    }
+                    if required_result.region.is_empty() {
+                        causal_dependency_pruned_empty =
+                            causal_dependency_pruned_empty.saturating_add(1);
+                        continue;
+                    }
+                    union_pass_region(
+                        &mut pass_regions,
+                        producer,
+                        &required_result.region,
+                        graph.textures[program.outputs[producer]].domain,
+                        &mut work_region_bbox_coalesces,
+                    )?;
+                    causal_dependency_propagations =
+                        causal_dependency_propagations.saturating_add(1);
                     continue;
                 }
-                let final_pass_index = final_pass_indices[dependency_instance_index];
-                if final_pass_index != dependency_pass_index {
-                    return Err(EffectDemandRegionalFallbackReason::DependencyOrderingInvalid);
-                }
-                let dependency_output_index =
-                    unique_texture_index(graph, dependency_pass.output)
-                        .ok_or(EffectDemandRegionalFallbackReason::TextureLookupFailed)?;
-                union_pass_region(
-                    &mut pass_regions,
-                    dependency_pass_index,
-                    &required_result.region,
-                    graph.textures[dependency_output_index].domain,
-                    &mut work_region_bbox_coalesces,
-                )?;
-                causal_dependency_propagations = causal_dependency_propagations.saturating_add(1);
-            }
-            continue;
-        }
-
-        if pass.kind == RenderPassKind::SurfaceCapture {
-            continue;
-        }
-
-        for input_id in &pass.inputs {
-            let input_index = unique_texture_index(graph, Some(*input_id))
-                .ok_or(EffectDemandRegionalFallbackReason::TextureLookupFailed)?;
+                RegionalEdge::Texture { producer, input } => (producer, input),
+            };
             let input = &graph.textures[input_index];
-            if matches!(
-                input.source,
-                GraphTextureSource::PrecomputedBackdrop | GraphTextureSource::Static(_)
-            ) {
-                continue;
-            }
-            let producer = producers
-                .get(input_index)
-                .copied()
-                .ok_or(EffectDemandRegionalFallbackReason::TextureProducerAmbiguous)?;
-            if !producer.valid {
-                return Err(EffectDemandRegionalFallbackReason::TextureProducerAmbiguous);
-            }
-            let producer_index = producer
-                .pass_index
-                .ok_or(EffectDemandRegionalFallbackReason::TextureProducerAmbiguous)?;
-            if producer_index >= pass_index
-                || graph.passes[producer_index].instance != pass.instance
-            {
-                return Err(EffectDemandRegionalFallbackReason::DependencyOrderingInvalid);
-            }
-            if visited_texture_edges.contains(&(pass_index, producer_index)) {
-                continue;
-            }
-            visited_texture_edges.push((pass_index, producer_index));
             let Some(required) =
                 required_input_region(pass, &pass_regions[pass_index], output, input)
             else {
@@ -354,6 +322,7 @@ pub(crate) fn plan_regional_effect_demand(
 
     let mut execution_region = EffectRegion::empty();
     let mut max_pass_region_rect_count = 0;
+    let mut full_domain_pass_count: usize = 0;
     let mut passes = Vec::new();
     for (pass_index, pass) in graph.passes.iter().enumerate() {
         let region = &pass_regions[pass_index];
@@ -361,6 +330,12 @@ pub(crate) fn plan_regional_effect_demand(
             continue;
         }
         max_pass_region_rect_count = max_pass_region_rect_count.max(region.rects().len());
+        if super::render_graph::full_region_is_demanded(
+            region,
+            graph.textures[program.outputs[pass_index]].domain,
+        ) {
+            full_domain_pass_count += 1;
+        }
         let (next, coalesced) = execution_region.union_with_diagnostics(region);
         execution_region = next;
         if coalesced {
@@ -371,16 +346,14 @@ pub(crate) fn plan_regional_effect_demand(
             output_region: region.clone(),
         });
     }
-    for final_pass_index in &final_pass_indices {
+    for final_pass_index in final_pass_indices.iter() {
         max_instance_region_rect_count =
             max_instance_region_rect_count.max(pass_regions[*final_pass_index].rects().len());
     }
 
     let plan_stats = EffectDemandPlanStats {
         repair_rect_count: repair_region.rects().len(),
-        dependency_edge_count: graph.instances.iter().fold(0, |count, instance| {
-            count.saturating_add(instance.dependencies.len())
-        }),
+        dependency_edge_count: program.dependency_edge_count,
         dependency_propagations: causal_dependency_propagations,
         causal_dependency_edges_considered,
         causal_dependency_propagations,
@@ -391,13 +364,16 @@ pub(crate) fn plan_regional_effect_demand(
         work_region_bbox_coalesces,
         pass_dependency_propagations,
         max_pass_region_rect_count,
+        pass_count_selected: passes.len(),
+        full_domain_pass_count,
+        partial_pass_count: passes.len() - full_domain_pass_count,
         ..EffectDemandPlanStats::default()
     };
 
     Ok(RegionalEffectDemandPlan {
         presentation_output_regions,
         pass_regions,
-        final_pass_indices,
+        final_pass_indices: std::rc::Rc::clone(final_pass_indices),
         passes,
         execution_region,
         visible_clip_fallbacks,
@@ -405,30 +381,29 @@ pub(crate) fn plan_regional_effect_demand(
     })
 }
 
-fn validate_regional_graph(
+pub(crate) fn prepare_regional_graph(
     graph: &CompiledFrameGraph,
+    metadata: &GraphMetadataIndex,
     producers: &[super::render_graph::TextureProducer],
-) -> Result<Vec<usize>, EffectDemandRegionalFallbackReason> {
-    for (index, pass) in graph.passes.iter().enumerate() {
-        if graph.passes[..index]
-            .iter()
-            .any(|other| other.id == pass.id)
-        {
-            return Err(EffectDemandRegionalFallbackReason::PassLookupFailed);
-        }
+) -> Result<RegionalTopology, EffectDemandRegionalFallbackReason> {
+    if metadata.passes.has_duplicates() {
+        return Err(EffectDemandRegionalFallbackReason::PassLookupFailed);
     }
-    for (index, texture) in graph.textures.iter().enumerate() {
-        if graph.textures[..index]
-            .iter()
-            .any(|other| other.id == texture.id)
-        {
-            return Err(EffectDemandRegionalFallbackReason::TextureLookupFailed);
-        }
+    if metadata.textures.has_duplicates() {
+        return Err(EffectDemandRegionalFallbackReason::TextureLookupFailed);
     }
 
     let mut final_pass_indices = vec![None; graph.instances.len()];
+    let mut outputs = Vec::with_capacity(graph.passes.len());
+    let mut edge_offsets = Vec::with_capacity(graph.passes.len() + 1);
+    let mut edges = Vec::new();
+    let mut checkpoint_seen = None;
+    let mut declared_dependencies = None;
     for (pass_index, pass) in graph.passes.iter().enumerate() {
-        let instance_index = unique_instance_index(graph, pass.instance)
+        edge_offsets.push(edges.len());
+        let instance_index = metadata
+            .instances
+            .unique(pass.instance)
             .ok_or(EffectDemandRegionalFallbackReason::GraphMetadataIncomplete)?;
         if matches!(
             pass.kind,
@@ -441,9 +416,11 @@ fn validate_regional_graph(
                 return Err(EffectDemandRegionalFallbackReason::FinalPassMissing);
             }
         }
-        if unique_texture_index(graph, pass.output).is_none() {
-            return Err(EffectDemandRegionalFallbackReason::TextureLookupFailed);
-        }
+        outputs.push(
+            pass.output
+                .and_then(|id| metadata.textures.unique(id))
+                .ok_or(EffectDemandRegionalFallbackReason::TextureLookupFailed)?,
+        );
         if matches!(
             pass.kind,
             RenderPassKind::SceneCapture | RenderPassKind::SurfaceCapture
@@ -451,8 +428,11 @@ fn validate_regional_graph(
         {
             return Err(EffectDemandRegionalFallbackReason::GraphMetadataIncomplete);
         }
+        let mut seen_producers = smallvec::SmallVec::<[usize; 4]>::new();
         for input_id in &pass.inputs {
-            let input_index = unique_texture_index(graph, Some(*input_id))
+            let input_index = metadata
+                .textures
+                .unique(*input_id)
                 .ok_or(EffectDemandRegionalFallbackReason::TextureLookupFailed)?;
             let input = &graph.textures[input_index];
             if matches!(
@@ -476,67 +456,78 @@ fn validate_regional_graph(
             {
                 return Err(EffectDemandRegionalFallbackReason::DependencyOrderingInvalid);
             }
+            if !seen_producers.contains(&producer_index) {
+                seen_producers.push(producer_index);
+                edges.push(RegionalEdge::Texture {
+                    producer: producer_index,
+                    input: input_index,
+                });
+            }
         }
         if pass.kind != RenderPassKind::SceneCapture && !pass.checkpoint_dependencies.is_empty() {
             return Err(EffectDemandRegionalFallbackReason::GraphMetadataIncomplete);
         }
-        for (dependency_index, dependency_pass_id) in
-            pass.checkpoint_dependencies.iter().enumerate()
-        {
-            if pass.checkpoint_dependencies[..dependency_index].contains(dependency_pass_id) {
+        if pass.checkpoint_dependencies.is_empty() {
+            continue;
+        }
+        let checkpoint_seen =
+            checkpoint_seen.get_or_insert_with(|| vec![usize::MAX; graph.passes.len()]);
+        let declared_dependencies =
+            declared_dependencies.get_or_insert_with(|| vec![usize::MAX; graph.instances.len()]);
+        // Stamp the declared instance edges once per capture instead of
+        // searching the full dependency list for every checkpoint pass.
+        // Preflight already checked uniqueness and topological ordering.
+        for dependency in &graph.instances[instance_index].dependencies {
+            let position = metadata
+                .instances
+                .unique(*dependency)
+                .ok_or(EffectDemandRegionalFallbackReason::GraphMetadataIncomplete)?;
+            declared_dependencies[position] = pass_index;
+        }
+        for dependency_pass_id in &pass.checkpoint_dependencies {
+            let dependency_pass_index = metadata
+                .passes
+                .unique(*dependency_pass_id)
+                .ok_or(EffectDemandRegionalFallbackReason::PassLookupFailed)?;
+            if checkpoint_seen[dependency_pass_index] == pass_index {
                 return Err(EffectDemandRegionalFallbackReason::GraphMetadataIncomplete);
             }
-            let dependency_pass_index = unique_pass_index(graph, *dependency_pass_id)
-                .ok_or(EffectDemandRegionalFallbackReason::PassLookupFailed)?;
+            checkpoint_seen[dependency_pass_index] = pass_index;
             if dependency_pass_index >= pass_index {
                 return Err(EffectDemandRegionalFallbackReason::DependencyOrderingInvalid);
             }
-            let dependency_instance_index =
-                unique_instance_index(graph, graph.passes[dependency_pass_index].instance)
-                    .ok_or(EffectDemandRegionalFallbackReason::GraphMetadataIncomplete)?;
+            let dependency_instance_index = metadata
+                .instances
+                .unique(graph.passes[dependency_pass_index].instance)
+                .ok_or(EffectDemandRegionalFallbackReason::GraphMetadataIncomplete)?;
             if !matches!(
                 graph.passes[dependency_pass_index].kind,
                 RenderPassKind::Composite | RenderPassKind::OutputPostProcess
-            ) || !graph.instances[instance_index]
-                .dependencies
-                .contains(&graph.instances[dependency_instance_index].id)
+            ) || declared_dependencies[dependency_instance_index] != pass_index
             {
                 return Err(EffectDemandRegionalFallbackReason::DependencyOrderingInvalid);
             }
+            edges.push(RegionalEdge::Checkpoint {
+                producer: dependency_pass_index,
+                instance: dependency_instance_index,
+            });
         }
     }
 
-    final_pass_indices
+    let final_pass_indices = final_pass_indices
         .into_iter()
         .map(|pass_index| pass_index.ok_or(EffectDemandRegionalFallbackReason::FinalPassMissing))
-        .collect()
-}
-
-fn unique_pass_index(graph: &CompiledFrameGraph, id: GraphPassId) -> Option<usize> {
-    let mut found = None;
-    for (index, pass) in graph.passes.iter().enumerate() {
-        if pass.id != id {
-            continue;
-        }
-        if found.replace(index).is_some() {
-            return None;
-        }
-    }
-    found
-}
-
-fn unique_texture_index(graph: &CompiledFrameGraph, id: Option<GraphTextureId>) -> Option<usize> {
-    let id = id?;
-    let mut found = None;
-    for (index, texture) in graph.textures.iter().enumerate() {
-        if texture.id != id {
-            continue;
-        }
-        if found.replace(index).is_some() {
-            return None;
-        }
-    }
-    found
+        .collect::<Result<Vec<_>, _>>()?;
+    edge_offsets.push(edges.len());
+    Ok(RegionalTopology {
+        final_pass_indices: std::rc::Rc::from(final_pass_indices),
+        outputs,
+        edge_offsets,
+        edges,
+        dependency_edge_count: graph.instances.iter().fold(0usize, |count, instance| {
+            count.saturating_add(instance.dependencies.len())
+        }),
+    })
 }
 
 fn region_is_within_domain(region: &EffectRegion, domain: super::EffectRect) -> bool {
@@ -598,3 +589,10 @@ mod tests {
         assert!(parsed.unknown_value);
     }
 }
+
+// Test-only independent traversal retained from P3 as a differential oracle.
+#[cfg(test)]
+#[path = "render_graph_demand/reference.rs"]
+mod reference;
+#[cfg(test)]
+pub(crate) use reference::p4_reference_solver;

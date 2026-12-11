@@ -1223,13 +1223,35 @@ fn graph_damage_with_geometry(
         capture_region,
         influence_region: output_influence_region,
     } = geometry;
+    let (output_damage, output_clip_fallback) = graph_output_damage(
+        footprint,
+        source_damage,
+        output_bounds,
+        &output_influence_region,
+    );
+    GraphEffectDamagePlan {
+        output_damage,
+        dependency_region: output_influence_region,
+        capture_region,
+        output_clip_fallback,
+    }
+}
+
+/// Recompute only frame-varying output damage against proven static influence
+/// geometry. Both full lowering and incremental refresh use this operation.
+pub(crate) fn graph_output_damage(
+    footprint: EffectFootprint,
+    source_damage: &EffectRegion,
+    output_bounds: EffectRect,
+    output_influence_region: &EffectRegion,
+) -> (EffectRegion, Option<EffectRegionClipFallback>) {
     let output_damage_result = source_damage
         .expand_clamped_xy(
             footprint.sample_radius_x,
             footprint.sample_radius_y,
             output_bounds,
         )
-        .intersect_bounded_within_result(&output_influence_region);
+        .intersect_bounded_within_result(output_influence_region);
     let output_clip_fallback =
         output_damage_result
             .overflowed
@@ -1238,12 +1260,7 @@ fn graph_damage_with_geometry(
                 clip_rect_count: output_damage_result.clip_rect_count,
             });
     let output_damage = output_damage_result.region;
-    GraphEffectDamagePlan {
-        output_damage,
-        dependency_region: output_influence_region,
-        capture_region,
-        output_clip_fallback,
-    }
+    (output_damage, output_clip_fallback)
 }
 
 pub fn effect_transition_damage<O, N>(old: &O, new: &N) -> EffectRegion

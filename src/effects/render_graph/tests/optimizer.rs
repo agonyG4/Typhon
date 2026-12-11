@@ -486,3 +486,192 @@ fn c2_geometry_changes_repeat_graph_work_with_new_texture_geometry() {
     assert_eq!(original_counters.output_map_builds, 0);
     assert_eq!(changed_counters.output_map_builds, 0);
 }
+
+#[test]
+fn adaptive_local_fusion_rejects_untransferable_metadata_and_layout() {
+    let mutations: &[fn(&mut GraphBuilder)] = &[
+        |b| b.passes[1].anchor = EffectAnchor::AfterSurface(99),
+        |b| b.passes[1].anchor_scope = EffectAnchorScope::Surface,
+        |b| b.passes[1].visual_group = Some(VisualGroupId::new(99).unwrap()),
+        |b| b.passes[1].color_conversion = EffectColorConversion::EncodeLinearToSrgb,
+        |b| b.passes[1].damage = EffectRegion::empty(),
+        |b| b.passes[1].composite_opacity = Some(0.5),
+        |b| {
+            let input = b.passes[0].inputs[0];
+            b.passes[1].inputs.push(input);
+        },
+        |b| {
+            let id = b.passes[1].output.unwrap();
+            b.textures[usize::from(id.get() - 1)].width += 1;
+        },
+        |b| {
+            let id = b.passes[1].output.unwrap();
+            b.textures[usize::from(id.get() - 1)].working_space =
+                EffectWorkingSpace::OutputEncodedSrgb;
+        },
+    ];
+    for (case, mutate) in mutations.iter().enumerate() {
+        let mut builder = fusion_candidate_builder(false, false);
+        mutate(&mut builder);
+        fuse_compatible_local_stages(&mut builder);
+        assert_eq!(builder.passes.len(), 2, "unsafe candidate {case}");
+    }
+}
+
+#[test]
+fn adaptive_local_fusion_rejects_fanout_even_with_stale_lifetime_and_pinned_pass() {
+    for pin in [false, true] {
+        let mut builder = fusion_candidate_builder(false, false);
+        let mut extra = builder.passes[1].clone();
+        extra.id = GraphPassId::new(3).unwrap();
+        extra.kind = RenderPassKind::SceneCapture;
+        extra.stage = None;
+        extra.inputs.clear();
+        if pin {
+            extra.checkpoint_dependencies.push(builder.passes[1].id);
+        } else {
+            extra.inputs.push(builder.passes[0].output.unwrap());
+        }
+        builder.passes.push(extra);
+        fuse_compatible_local_stages(&mut builder);
+        assert_eq!(builder.passes.len(), 3);
+    }
+}
+
+#[test]
+fn adaptive_terminal_fusion_keeps_pinned_intermediate_passes() {
+    let graph = compile_terminal_fusion_variant(2, EffectRect::new(0, 0, 640, 480).unwrap(), false);
+    let mut builder = GraphBuilder {
+        passes: graph.passes,
+        textures: graph.textures,
+    };
+    let first_fragment = builder
+        .passes
+        .iter()
+        .find(|pass| pass.kind == RenderPassKind::Fragment)
+        .unwrap()
+        .id;
+    let second_capture = builder
+        .passes
+        .iter_mut()
+        .filter(|pass| pass.kind == RenderPassKind::SceneCapture)
+        .nth(1)
+        .unwrap();
+    second_capture.checkpoint_dependencies.push(first_fragment);
+    let stats = fuse_terminal_kawase_composites(&mut builder, true);
+    assert_eq!(stats.candidates, 2);
+    assert_eq!(stats.fusions, 1);
+    assert!(builder.passes.iter().any(|pass| pass.id == first_fragment));
+    rebuild_texture_lifetimes(&mut builder);
+    assert_eq!(
+        peak_live_intermediates(&builder.passes, &builder.textures),
+        brute_force_peak(&builder.passes, &builder.textures)
+    );
+}
+
+#[test]
+fn adaptive_fusion_lifetime_rebuild_handles_sparse_texture_ids() {
+    let mut builder = fusion_candidate_builder(false, false);
+    let old = builder.textures[1].id;
+    let new = GraphTextureId::new(u16::MAX).unwrap();
+    builder.textures[1].id = new;
+    for pass in &mut builder.passes {
+        if pass.output == Some(old) {
+            pass.output = Some(new);
+        }
+        for id in &mut pass.inputs {
+            if *id == old {
+                *id = new;
+            }
+        }
+    }
+    rebuild_texture_lifetimes(&mut builder);
+    assert_eq!(builder.textures[1].first_use, Some(builder.passes[0].id));
+    assert_eq!(builder.textures[1].last_use, Some(builder.passes[1].id));
+    fuse_compatible_local_stages(&mut builder);
+    assert_eq!(builder.passes.len(), 1);
+    rebuild_texture_lifetimes(&mut builder);
+    assert_eq!(
+        (builder.textures[1].first_use, builder.textures[1].last_use),
+        (None, None)
+    );
+}
+
+fn compare_fusion_optimizer(benchmark: bool) {
+    use super::fusion_reference as old;
+    use std::{hint::black_box, time::Instant};
+    for windows in [1, 3, 15, 32, 128] {
+        let bounds = EffectRect::new(0, 0, 16000, 600).unwrap();
+        let graph = compile_terminal_fusion_variant(windows, bounds, false);
+        let seed = || GraphBuilder {
+            passes: graph.passes.clone(),
+            textures: graph.textures.clone(),
+        };
+        let previous = |builder: &mut GraphBuilder| {
+            old::fuse_compatible_local_stages(builder);
+            let stats = old::fuse_terminal_kawase_composites(builder, true);
+            old::rebuild_texture_lifetimes(builder);
+            (stats.candidates, stats.fusions, stats.passes_elided)
+        };
+        let current = |builder: &mut GraphBuilder| {
+            fuse_compatible_local_stages(builder);
+            let stats = fuse_terminal_kawase_composites(builder, true);
+            rebuild_texture_lifetimes(builder);
+            (stats.candidates, stats.fusions, stats.passes_elided)
+        };
+        let mut a = seed();
+        let mut b = seed();
+        assert_eq!(previous(&mut a), current(&mut b));
+        assert_eq!(a.passes, b.passes);
+        assert_eq!(a.textures, b.textures);
+        if !benchmark {
+            continue;
+        }
+        let run = |baseline: bool| {
+            let mut elapsed = std::time::Duration::ZERO;
+            for _ in 0..100 {
+                let mut builder = seed();
+                let start = Instant::now();
+                if baseline {
+                    black_box(previous(&mut builder));
+                } else {
+                    black_box(current(&mut builder));
+                }
+                elapsed += start.elapsed();
+                black_box(builder);
+            }
+            elapsed.as_nanos() as f64 / 100.0
+        };
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for round in 0..5 {
+            if round % 2 == 0 {
+                before.push(run(true));
+                after.push(run(false));
+            } else {
+                after.push(run(false));
+                before.push(run(true));
+            }
+        }
+        before.sort_by(f64::total_cmp);
+        after.sort_by(f64::total_cmp);
+        println!(
+            "{windows:3} windows / {:4} passes: old {:.2} us new {:.2} us speedup {:.2}x",
+            graph.passes.len(),
+            before[2] / 1000.0,
+            after[2] / 1000.0,
+            before[2] / after[2]
+        );
+    }
+}
+
+#[test]
+fn adaptive_fusion_matches_p4_optimizer_on_builtin_graphs() {
+    compare_fusion_optimizer(false);
+}
+
+#[test]
+#[ignore = "manual CPU fusion optimizer benchmark"]
+fn benchmark_adaptive_fusion_optimizer() {
+    compare_fusion_optimizer(true);
+}

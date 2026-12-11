@@ -236,3 +236,173 @@ fn effect_demand_diagnostics_classify_metadata_preflight_before_dependency_looku
     // Every dependency is checked by the same preflight before reverse traversal,
     // so the defensive lookup fallback cannot be reached for an immutable graph.
 }
+
+#[test]
+fn texture_producer_index_matches_linear_reference_for_sparse_and_malformed_graphs() {
+    fn reference(graph: &CompiledFrameGraph) -> Vec<TextureProducer> {
+        graph
+            .textures
+            .iter()
+            .map(|texture| {
+                if matches!(
+                    texture.source,
+                    GraphTextureSource::Output
+                        | GraphTextureSource::PrecomputedBackdrop
+                        | GraphTextureSource::Static(_)
+                ) {
+                    return TextureProducer {
+                        pass_index: None,
+                        valid: true,
+                    };
+                }
+                let matches: Vec<_> = graph
+                    .passes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, pass)| (pass.output == Some(texture.id)).then_some(index))
+                    .collect();
+                TextureProducer {
+                    pass_index: matches.last().copied(),
+                    valid: matches.len() == 1,
+                }
+            })
+            .collect()
+    }
+    assert_eq!(
+        texture_producers(&demand_test_graph(Vec::new())),
+        Vec::new()
+    );
+    let small = causal_blur_graph(&[EffectRect::new(100, 80, 320, 180).unwrap()]);
+    assert_eq!(texture_producers(&small), reference(&small));
+    let regions: Vec<_> = (0..6)
+        .map(|index| EffectRect::new(100 + index * 60, 80 + index * 40, 320, 180).unwrap())
+        .collect();
+    let mut graph = causal_blur_graph(&regions);
+    assert!(graph.passes.len() > 16 && graph.textures.len() > 16);
+    assert_eq!(texture_producers(&graph), reference(&graph));
+
+    let index = graph
+        .textures
+        .iter()
+        .position(|texture| {
+            texture.source == GraphTextureSource::Intermediate
+                && graph
+                    .passes
+                    .iter()
+                    .any(|pass| pass.output == Some(texture.id))
+        })
+        .unwrap();
+    let old_id = graph.textures[index].id;
+    let sparse_id = GraphTextureId::new(u16::MAX).unwrap();
+    graph.textures[index].id = sparse_id;
+    let producer_index = graph
+        .passes
+        .iter()
+        .position(|pass| pass.output == Some(old_id))
+        .unwrap();
+    graph.passes[producer_index].output = Some(sparse_id);
+    assert_eq!(texture_producers(&graph), reference(&graph));
+
+    let mut duplicate_pass = graph.passes[producer_index].clone();
+    duplicate_pass.id = GraphPassId::new(u16::MAX).unwrap();
+    graph.passes.push(duplicate_pass);
+    graph.textures.push(graph.textures[index].clone());
+    assert_eq!(texture_producers(&graph), reference(&graph));
+    assert!(!texture_producers(&graph)[index].valid);
+
+    for source in [
+        GraphTextureSource::Output,
+        GraphTextureSource::PrecomputedBackdrop,
+        GraphTextureSource::Static(StaticTextureId::new(9).unwrap()),
+    ] {
+        graph.textures[index].source = source;
+        assert_eq!(texture_producers(&graph), reference(&graph));
+        assert_eq!(
+            texture_producers(&graph)[index],
+            TextureProducer {
+                pass_index: None,
+                valid: true
+            }
+        );
+    }
+
+    graph.textures[index].source = GraphTextureSource::Intermediate;
+    for pass in &mut graph.passes {
+        if pass.output == Some(sparse_id) {
+            pass.output = None;
+        }
+    }
+    assert_eq!(texture_producers(&graph), reference(&graph));
+    assert_eq!(texture_producers(&graph)[index], TextureProducer::default());
+}
+
+#[test]
+fn metadata_id_index_preserves_first_unique_and_missing_positions() {
+    for count in [0, 1, 4, 16, 17, 32, 128] {
+        let mut ids: Vec<_> = (0..count).map(|index| u64::MAX - index * 31).collect();
+        for malformed in [false, true] {
+            if malformed && ids.len() > 2 {
+                ids[1] = ids[0];
+                let last = ids.len() - 1;
+                ids[last] = ids[0];
+            }
+            let index = GraphIdIndex::new(ids.iter().copied());
+            let mut any_duplicate = false;
+            for id in ids.iter().copied().chain([0, 1, u64::MAX - 17]) {
+                let positions: Vec<_> = ids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, candidate)| (*candidate == id).then_some(position))
+                    .collect();
+                any_duplicate |= positions.len() > 1;
+                assert_eq!(index.first(id), positions.first().copied());
+                assert_eq!(
+                    index.unique(id),
+                    if positions.len() == 1 {
+                        Some(positions[0])
+                    } else {
+                        None
+                    }
+                );
+            }
+            assert_eq!(index.has_duplicates(), any_duplicate);
+        }
+    }
+}
+
+#[test]
+fn indexed_preflight_keeps_first_failure_for_large_sparse_instance_ids() {
+    let mut graph = demand_test_graph(
+        (0..20)
+            .map(|index| {
+                demand_test_instance(
+                    u64::MAX - index,
+                    EffectRegion::empty(),
+                    EffectRegion::empty(),
+                    Vec::new(),
+                )
+            })
+            .collect(),
+    );
+    assert!(graph_execution_metadata_issue(&graph).is_none());
+    let duplicate = graph.instances[19].id;
+    graph.instances[0].dependencies.push(duplicate);
+    graph.instances[18].id = duplicate;
+    assert_metadata_issue(
+        &graph,
+        "dependency_missing_or_not_unique",
+        Some(u64::MAX),
+        Some(duplicate.get()),
+        None,
+        None,
+    );
+    graph.instances[0].dependencies.clear();
+    assert_metadata_issue(
+        &graph,
+        "instance_id_not_unique",
+        Some(duplicate.get()),
+        None,
+        None,
+        None,
+    );
+}

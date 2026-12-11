@@ -128,6 +128,7 @@ impl EffectExecutionDemand {
 
 fn all_visible_instances_with_output_regions(
     graph: &CompiledFrameGraph,
+    metadata: &GraphMetadataIndex,
     repair_rect_count: usize,
 ) -> EffectExecutionDemand {
     let mut execution_region = EffectRegion::empty();
@@ -161,7 +162,7 @@ fn all_visible_instances_with_output_regions(
             }
         })
         .collect::<Vec<_>>();
-    let passes = conservative_pass_demands(graph, &instances);
+    let passes = conservative_pass_demands(graph, metadata, &instances);
     let mut demand = EffectExecutionDemand {
         instances,
         execution_region,
@@ -183,6 +184,7 @@ fn all_visible_instances_with_output_regions(
     };
     update_pass_plan_stats(
         graph,
+        metadata,
         &demand.passes,
         &demand.conservative_instances,
         &mut demand.plan_stats,
@@ -190,6 +192,82 @@ fn all_visible_instances_with_output_regions(
     demand
 }
 
+/// Position index preserves first-match and unique-match semantics separately:
+/// malformed graphs must keep their existing diagnostic and fallback behavior.
+pub(crate) enum GraphIdIndex<K> {
+    Inline(smallvec::SmallVec<[K; 16]>),
+    Indexed(rustc_hash::FxHashMap<K, (usize, bool)>),
+}
+
+impl<K: Copy + Eq + std::hash::Hash> GraphIdIndex<K> {
+    pub(super) fn new(ids: impl ExactSizeIterator<Item = K>) -> Self {
+        if ids.len() <= 16 {
+            return Self::Inline(ids.collect());
+        }
+        let mut positions = rustc_hash::FxHashMap::default();
+        positions.reserve(ids.len());
+        for (position, id) in ids.enumerate() {
+            positions
+                .entry(id)
+                .and_modify(|entry: &mut (usize, bool)| entry.1 = false)
+                .or_insert((position, true));
+        }
+        Self::Indexed(positions)
+    }
+
+    pub(crate) fn first(&self, id: K) -> Option<usize> {
+        match self {
+            Self::Inline(ids) => ids.iter().position(|candidate| *candidate == id),
+            Self::Indexed(positions) => positions.get(&id).map(|entry| entry.0),
+        }
+    }
+
+    pub(crate) fn unique(&self, id: K) -> Option<usize> {
+        match self {
+            Self::Inline(ids) => {
+                let mut matches = ids
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, candidate)| **candidate == id);
+                let (position, _) = matches.next()?;
+                matches.next().is_none().then_some(position)
+            }
+            Self::Indexed(positions) => positions
+                .get(&id)
+                .and_then(|&(position, unique)| unique.then_some(position)),
+        }
+    }
+
+    pub(crate) fn has_duplicates(&self) -> bool {
+        match self {
+            Self::Inline(ids) => ids
+                .iter()
+                .enumerate()
+                .any(|(position, id)| ids[..position].contains(id)),
+            Self::Indexed(positions) => positions.values().any(|entry| !entry.1),
+        }
+    }
+}
+
+/// Structural position indexes shared by both planners and statistics.
+/// Reused only for exactly matching graph topology.
+pub(crate) struct GraphMetadataIndex {
+    pub(crate) instances: GraphIdIndex<EffectInstanceId>,
+    pub(crate) passes: GraphIdIndex<GraphPassId>,
+    pub(crate) textures: GraphIdIndex<GraphTextureId>,
+}
+
+impl GraphMetadataIndex {
+    pub(crate) fn new(graph: &CompiledFrameGraph) -> Self {
+        Self {
+            instances: GraphIdIndex::new(graph.instances.iter().map(|instance| instance.id)),
+            passes: GraphIdIndex::new(graph.passes.iter().map(|pass| pass.id)),
+            textures: GraphIdIndex::new(graph.textures.iter().map(|texture| texture.id)),
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn unique_instance_index(
     graph: &CompiledFrameGraph,
     id: EffectInstanceId,
@@ -393,15 +471,36 @@ fn plan_effect_execution_demand_with_policy_observing(
     caller_conservative_full: bool,
     full_kawase: bool,
     policy: EffectDemandPlannerPolicy,
+    diagnostics: Option<&mut EffectExecutionDemandDiagnostics>,
+) -> EffectExecutionDemand {
+    let topology = cached_graph_topology(graph);
+    plan_effect_execution_demand_with_topology(
+        graph,
+        &topology,
+        repair_region,
+        caller_conservative_full,
+        full_kawase,
+        policy,
+        diagnostics,
+    )
+}
+
+pub(super) fn plan_effect_execution_demand_with_topology(
+    graph: &CompiledFrameGraph,
+    topology: &PreparedGraphTopology,
+    repair_region: &EffectRegion,
+    caller_conservative_full: bool,
+    full_kawase: bool,
+    policy: EffectDemandPlannerPolicy,
     mut diagnostics: Option<&mut EffectExecutionDemandDiagnostics>,
 ) -> EffectExecutionDemand {
     if let Some(diagnostics) = diagnostics.as_deref_mut() {
         diagnostics.planner_policy = policy;
     }
-
     if policy == EffectDemandPlannerPolicy::Legacy {
         let mut demand = plan_effect_execution_demand_legacy(
             graph,
+            topology,
             repair_region,
             caller_conservative_full,
             full_kawase,
@@ -411,7 +510,13 @@ fn plan_effect_execution_demand_with_policy_observing(
         return demand;
     }
 
-    match plan_regional_effect_demand(graph, repair_region, caller_conservative_full, full_kawase) {
+    match plan_regional_effect_demand(
+        graph,
+        topology,
+        repair_region,
+        caller_conservative_full,
+        full_kawase,
+    ) {
         Ok(regional) => {
             let instances = graph
                 .instances
@@ -433,21 +538,16 @@ fn plan_effect_execution_demand_with_policy_observing(
             demand.visible_clip_fallbacks = regional.visible_clip_fallbacks;
             demand.plan_stats = regional.plan_stats;
             demand.plan_stats.planner_policy = policy;
-            update_pass_plan_stats(
-                graph,
-                &demand.passes,
-                &demand.conservative_instances,
-                &mut demand.plan_stats,
-            );
             if let Some(diagnostics) = diagnostics.as_deref_mut() {
                 diagnostics.planner_policy = policy;
             }
             demand
         }
         Err(reason) => {
-            let metadata_issue = graph_execution_metadata_issue(graph);
+            let metadata_issue = topology.preflight(graph);
             let mut demand = plan_effect_execution_demand_legacy(
                 graph,
+                topology,
                 repair_region,
                 caller_conservative_full,
                 full_kawase,
@@ -498,30 +598,32 @@ fn regional_fallback_cause(
 
 fn plan_effect_execution_demand_legacy(
     graph: &CompiledFrameGraph,
+    topology: &PreparedGraphTopology,
     repair_region: &EffectRegion,
     caller_conservative_full: bool,
     full_kawase: bool,
     mut diagnostics: Option<&mut EffectExecutionDemandDiagnostics>,
 ) -> EffectExecutionDemand {
+    let metadata = &topology.metadata;
     let repair_rect_count = repair_region.rects().len();
     if caller_conservative_full {
         if let Some(diagnostics) = diagnostics.as_deref_mut() {
             diagnostics.cause = EffectDemandConservativeCause::CallerConservativeFull;
         }
-        return all_visible_instances_with_output_regions(graph, repair_rect_count);
+        return all_visible_instances_with_output_regions(graph, metadata, repair_rect_count);
     }
     if !repair_region.is_empty() && repair_region.bounding_rect().is_none() {
         if let Some(diagnostics) = diagnostics.as_deref_mut() {
             diagnostics.cause = EffectDemandConservativeCause::RepairRegionUnrepresentable;
         }
-        return all_visible_instances_with_output_regions(graph, repair_rect_count);
+        return all_visible_instances_with_output_regions(graph, metadata, repair_rect_count);
     }
-    if let Some(issue) = graph_execution_metadata_issue(graph) {
+    if let Some(issue) = topology.preflight(graph) {
         if let Some(diagnostics) = diagnostics.as_deref_mut() {
             diagnostics.cause = EffectDemandConservativeCause::GraphMetadataIncomplete;
             diagnostics.metadata_issue = Some(issue);
         }
-        return all_visible_instances_with_output_regions(graph, repair_rect_count);
+        return all_visible_instances_with_output_regions(graph, metadata, repair_rect_count);
     }
 
     let mut presentation_output_regions = vec![EffectRegion::empty(); graph.instances.len()];
@@ -553,6 +655,27 @@ fn plan_effect_execution_demand_legacy(
         }
     }
 
+    // Full-Kawase diagnostics materialize the snapped capture domain, including
+    // lattice padding outside the logical capture region. Include that physical
+    // extent when propagating causal demand and restoring the scene.
+    let full_capture_regions = full_kawase.then(|| {
+        let mut regions: Vec<_> = graph
+            .instances
+            .iter()
+            .map(|instance| instance.capture_region.clone())
+            .collect();
+        for pass in &graph.passes {
+            if pass.kind == RenderPassKind::SceneCapture
+                && let Some(index) = metadata.instances.unique(pass.instance)
+                && let Some(texture) = pass.output.and_then(|id| metadata.textures.unique(id))
+            {
+                regions[index] =
+                    regions[index].union(&EffectRegion::from_rect(graph.textures[texture].domain));
+            }
+        }
+        regions
+    });
+
     // Backdrop dependencies are compiled from checkpoints already seen for
     // earlier instances. Reverse traversal therefore sees each consumer's
     // final demand before propagating it to an earlier dependency. Each edge
@@ -564,16 +687,22 @@ fn plan_effect_execution_demand_legacy(
             continue;
         }
         for dependency_id in &consumer.dependencies {
-            let Some(dependency_index) = unique_instance_index(graph, *dependency_id) else {
+            let Some(dependency_index) = metadata.instances.unique(*dependency_id) else {
                 if let Some(diagnostics) = diagnostics.as_deref_mut() {
                     diagnostics.cause = EffectDemandConservativeCause::DependencyLookupFailed;
                 }
-                return all_visible_instances_with_output_regions(graph, repair_rect_count);
+                return all_visible_instances_with_output_regions(
+                    graph,
+                    metadata,
+                    repair_rect_count,
+                );
             };
             let dependency = &graph.instances[dependency_index];
-            let required_result = consumer
-                .capture_region
-                .intersect_bounded_within_result(&dependency.output_influence_region);
+            let capture = full_capture_regions
+                .as_ref()
+                .map_or(&consumer.capture_region, |regions| &regions[consumer_index]);
+            let required_result =
+                capture.intersect_bounded_within_result(&dependency.output_influence_region);
             if required_result.overflowed {
                 region_representation_overflows = region_representation_overflows.saturating_add(1);
                 visible_clip_fallback_count = visible_clip_fallback_count.saturating_add(1);
@@ -624,8 +753,12 @@ fn plan_effect_execution_demand_legacy(
                     work_region_bbox_coalesces = work_region_bbox_coalesces.saturating_add(1);
                 }
                 if !instance.dependencies.is_empty() {
-                    let (next_execution_region, coalesced) =
-                        execution_region.union_with_diagnostics(&instance.capture_region);
+                    let (next_execution_region, coalesced) = execution_region
+                        .union_with_diagnostics(
+                            full_capture_regions
+                                .as_ref()
+                                .map_or(&instance.capture_region, |regions| &regions[index]),
+                        );
                     execution_region = next_execution_region;
                     if coalesced {
                         work_region_bbox_coalesces = work_region_bbox_coalesces.saturating_add(1);
@@ -658,7 +791,7 @@ fn plan_effect_execution_demand_legacy(
             ..EffectDemandPlanStats::default()
         },
     };
-    plan_effect_pass_execution_demand(graph, &mut demand, full_kawase);
+    plan_effect_pass_execution_demand(graph, topology, &mut demand, full_kawase);
     demand
 }
 
@@ -668,6 +801,7 @@ pub(crate) struct TextureProducer {
     pub(crate) valid: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn full_pass_region(
     graph: &CompiledFrameGraph,
     pass: &CompiledRenderPass,
@@ -679,8 +813,21 @@ pub(crate) fn full_pass_region(
         })
 }
 
+fn full_pass_region_indexed(
+    graph: &CompiledFrameGraph,
+    metadata: &GraphMetadataIndex,
+    pass: &CompiledRenderPass,
+) -> EffectRegion {
+    pass.output
+        .and_then(|id| metadata.textures.first(id))
+        .map_or_else(EffectRegion::empty, |position| {
+            EffectRegion::from_rect(graph.textures[position].domain)
+        })
+}
+
 fn conservative_pass_region(
     graph: &CompiledFrameGraph,
+    metadata: &GraphMetadataIndex,
     pass: &CompiledRenderPass,
     output_region: Option<&EffectRegion>,
 ) -> EffectRegion {
@@ -689,17 +836,18 @@ fn conservative_pass_region(
         RenderPassKind::Composite | RenderPassKind::OutputPostProcess
     ) {
         let Some(output_region) = output_region else {
-            return full_pass_region(graph, pass);
+            return full_pass_region_indexed(graph, metadata, pass);
         };
-        let authoritative = graph
+        let authoritative = metadata
             .instances
-            .iter()
-            .find(|instance| instance.id == pass.instance)
-            .map_or(output_region, |instance| &instance.output_influence_region);
+            .first(pass.instance)
+            .map_or(output_region, |position| {
+                &graph.instances[position].output_influence_region
+            });
         let constrained = pass.damage.union(output_region);
         return pass
             .output
-            .and_then(|output| graph_texture_index(graph, output))
+            .and_then(|output| metadata.textures.unique(output))
             .map_or_else(
                 || constrained.intersect_bounded_within(authoritative),
                 |output_index| {
@@ -709,13 +857,15 @@ fn conservative_pass_region(
                 },
             );
     }
-    full_pass_region(graph, pass)
+    full_pass_region_indexed(graph, metadata, pass)
 }
 
 fn conservative_pass_demands(
     graph: &CompiledFrameGraph,
+    metadata: &GraphMetadataIndex,
     instances: &[EffectInstanceExecutionDemand],
 ) -> Vec<EffectPassExecutionDemand> {
+    let selected = GraphIdIndex::new(instances.iter().map(|instance| instance.id));
     graph
         .passes
         .iter()
@@ -723,31 +873,41 @@ fn conservative_pass_demands(
             id: pass.id,
             output_region: conservative_pass_region(
                 graph,
+                metadata,
                 pass,
-                instances
-                    .iter()
-                    .find(|instance| instance.id == pass.instance)
-                    .map(|instance| &instance.output_region),
+                selected
+                    .first(pass.instance)
+                    .map(|position| &instances[position].output_region),
             ),
         })
         .collect()
 }
 
-pub(crate) fn graph_texture_index(graph: &CompiledFrameGraph, id: GraphTextureId) -> Option<usize> {
-    let mut found = None;
-    for (index, texture) in graph.textures.iter().enumerate() {
-        if texture.id != id {
-            continue;
-        }
-        if found.is_some() {
-            return None;
-        }
-        found = Some(index);
-    }
-    found
-}
-
 pub(crate) fn texture_producers(graph: &CompiledFrameGraph) -> Vec<TextureProducer> {
+    // Tiny graphs are faster to scan directly than to allocate a hash
+    // table. Larger graphs amortize the index and avoid quadratic work.
+    const DIRECT_SCAN_LIMIT: usize = 16;
+    let by_output =
+        if graph.passes.len() <= DIRECT_SCAN_LIMIT || graph.textures.len() <= DIRECT_SCAN_LIMIT {
+            None
+        } else {
+            let mut index = rustc_hash::FxHashMap::default();
+            index.reserve(graph.passes.len().min(graph.textures.len()));
+            for (pass_index, pass) in graph.passes.iter().enumerate() {
+                let Some(output) = pass.output else {
+                    continue;
+                };
+                let producer = index.entry(output).or_insert(TextureProducer {
+                    pass_index: None,
+                    valid: true,
+                });
+                if producer.pass_index.replace(pass_index).is_some() {
+                    producer.valid = false;
+                }
+            }
+            Some(index)
+        };
+
     graph
         .textures
         .iter()
@@ -763,23 +923,16 @@ pub(crate) fn texture_producers(graph: &CompiledFrameGraph) -> Vec<TextureProduc
                     valid: true,
                 };
             }
-            let mut producer = None;
-            let mut valid = true;
+            if let Some(index) = &by_output {
+                return index.get(&texture.id).copied().unwrap_or_default();
+            }
+            let mut producer = TextureProducer::default();
             for (pass_index, pass) in graph.passes.iter().enumerate() {
-                if pass.output != Some(texture.id) {
-                    continue;
-                }
-                if producer.replace(pass_index).is_some() {
-                    valid = false;
+                if pass.output == Some(texture.id) {
+                    producer.valid = producer.pass_index.replace(pass_index).is_none();
                 }
             }
-            if producer.is_none() {
-                valid = false;
-            }
-            TextureProducer {
-                pass_index: producer,
-                valid,
-            }
+            producer
         })
         .collect()
 }
@@ -872,12 +1025,13 @@ pub(super) fn debug_effect_dependency_coverage(
     coverage
 }
 
-pub(super) fn full_region_is_demanded(region: &EffectRegion, domain: EffectRect) -> bool {
+pub(crate) fn full_region_is_demanded(region: &EffectRegion, domain: EffectRect) -> bool {
     region.bounding_rect().is_none() || (region.rects().len() == 1 && region.rects()[0] == domain)
 }
 
 fn update_pass_plan_stats(
     graph: &CompiledFrameGraph,
+    metadata: &GraphMetadataIndex,
     pass_regions: &[EffectPassExecutionDemand],
     conservative_instances: &[EffectInstanceId],
     stats: &mut EffectDemandPlanStats,
@@ -895,12 +1049,14 @@ fn update_pass_plan_stats(
         stats.max_pass_region_rect_count = stats
             .max_pass_region_rect_count
             .max(pass_demand.output_region.rects().len());
-        let full_domain = graph
+        let pass = metadata
             .passes
-            .iter()
-            .find(|pass| pass.id == pass_demand.id)
+            .first(pass_demand.id)
+            .map(|position| &graph.passes[position]);
+        let full_domain = pass
             .and_then(|pass| pass.output)
-            .and_then(|output| graph.textures.iter().find(|texture| texture.id == output))
+            .and_then(|output| metadata.textures.first(output))
+            .map(|position| &graph.textures[position])
             .is_some_and(|texture| {
                 full_region_is_demanded(&pass_demand.output_region, texture.domain)
             });
@@ -909,26 +1065,34 @@ fn update_pass_plan_stats(
         } else {
             stats.partial_pass_count = stats.partial_pass_count.saturating_add(1);
         }
-        if graph
-            .passes
-            .iter()
-            .find(|pass| pass.id == pass_demand.id)
-            .is_some_and(|pass| conservative_instances.contains(&pass.instance))
-        {
+        if pass.is_some_and(|pass| conservative_instances.contains(&pass.instance)) {
             stats.pass_conservative_fallbacks = stats.pass_conservative_fallbacks.saturating_add(1);
         }
     }
 }
 
+#[cfg(test)]
+pub(crate) fn reference_pass_plan_stats(
+    graph: &CompiledFrameGraph,
+    metadata: &GraphMetadataIndex,
+    passes: &[EffectPassExecutionDemand],
+    stats: &mut EffectDemandPlanStats,
+) {
+    update_pass_plan_stats(graph, metadata, passes, &[], stats);
+}
+
 fn plan_effect_pass_execution_demand(
     graph: &CompiledFrameGraph,
+    topology: &PreparedGraphTopology,
     demand: &mut EffectExecutionDemand,
     full_kawase: bool,
 ) {
+    let metadata = &topology.metadata;
     if demand.is_conservative_full() {
-        demand.passes = conservative_pass_demands(graph, &demand.instances);
+        demand.passes = conservative_pass_demands(graph, metadata, &demand.instances);
         update_pass_plan_stats(
             graph,
+            metadata,
             &demand.passes,
             &demand.conservative_instances,
             &mut demand.plan_stats,
@@ -936,30 +1100,29 @@ fn plan_effect_pass_execution_demand(
         return;
     }
 
-    let producers = texture_producers(graph);
+    let producers = topology.producers(graph);
     let mut pass_regions = vec![EffectRegion::empty(); graph.passes.len()];
     let mut conservative_instances = Vec::new();
+    let final_passes = topology.legacy_final_passes(graph);
     for instance_demand in &demand.instances {
-        let final_pass = graph.passes.iter().enumerate().rev().find(|(_, pass)| {
-            pass.instance == instance_demand.id
-                && matches!(
-                    pass.kind,
-                    RenderPassKind::Composite | RenderPassKind::OutputPostProcess
-                )
-        });
+        let final_pass = metadata
+            .instances
+            .first(instance_demand.id)
+            .and_then(|instance| final_passes[instance])
+            .map(|position| (position, &graph.passes[position]));
         let Some((pass_index, pass)) = final_pass else {
             mark_instance_conservative(demand, &mut conservative_instances, instance_demand.id);
             continue;
         };
-        let Some(output) = pass.output.and_then(|id| graph_texture_index(graph, id)) else {
+        let Some(output) = pass.output.and_then(|id| metadata.textures.unique(id)) else {
             mark_instance_conservative(demand, &mut conservative_instances, instance_demand.id);
             continue;
         };
         let output_plan = &graph.textures[output];
-        let Some(instance) = graph
+        let Some(instance) = metadata
             .instances
-            .iter()
-            .find(|instance| instance.id == instance_demand.id)
+            .first(instance_demand.id)
+            .map(|position| &graph.instances[position])
         else {
             mark_instance_conservative(demand, &mut conservative_instances, instance_demand.id);
             continue;
@@ -983,10 +1146,11 @@ fn plan_effect_pass_execution_demand(
         }
     }
 
+    let selected_instances = GraphIdIndex::new(demand.instances.iter().map(|instance| instance.id));
     let selected_passes = graph
         .passes
         .iter()
-        .map(|pass| instance_is_selected(demand, pass.instance))
+        .map(|pass| selected_instances.first(pass.instance).is_some())
         .collect::<Vec<_>>();
     if full_kawase {
         for (pass_index, pass) in graph.passes.iter().enumerate() {
@@ -996,12 +1160,11 @@ fn plan_effect_pass_execution_demand(
                     RenderPassKind::DualKawaseDownsample | RenderPassKind::DualKawaseUpsample
                 )
             {
-                pass_regions[pass_index] = full_pass_region(graph, pass);
+                pass_regions[pass_index] = full_pass_region_indexed(graph, metadata, pass);
             }
         }
     }
     let mut pass_dependency_propagations = 0usize;
-    let mut visited_edges = Vec::new();
     for pass_index in (0..graph.passes.len()).rev() {
         if !selected_passes[pass_index] || pass_regions[pass_index].is_empty() {
             continue;
@@ -1011,7 +1174,7 @@ fn plan_effect_pass_execution_demand(
             mark_instance_conservative(demand, &mut conservative_instances, pass.instance);
             continue;
         };
-        let Some(output_index) = graph_texture_index(graph, output_id) else {
+        let Some(output_index) = metadata.textures.unique(output_id) else {
             mark_instance_conservative(demand, &mut conservative_instances, pass.instance);
             continue;
         };
@@ -1022,8 +1185,9 @@ fn plan_effect_pass_execution_demand(
         ) {
             continue;
         }
+        let mut visited_edges = smallvec::SmallVec::<[usize; 4]>::new();
         for input_id in &pass.inputs {
-            let Some(input_index) = graph_texture_index(graph, *input_id) else {
+            let Some(input_index) = metadata.textures.unique(*input_id) else {
                 mark_instance_conservative(demand, &mut conservative_instances, pass.instance);
                 continue;
             };
@@ -1064,10 +1228,10 @@ fn plan_effect_pass_execution_demand(
                 );
                 continue;
             }
-            if visited_edges.contains(&(pass_index, producer_index)) {
+            if visited_edges.contains(&producer_index) {
                 continue;
             }
-            visited_edges.push((pass_index, producer_index));
+            visited_edges.push(producer_index);
             let Some(required) =
                 required_input_region(pass, &pass_regions[pass_index], output_plan, input_plan)
             else {
@@ -1100,8 +1264,12 @@ fn plan_effect_pass_execution_demand(
 
     for (pass_index, pass) in graph.passes.iter().enumerate() {
         if conservative_instances.contains(&pass.instance) {
-            pass_regions[pass_index] =
-                conservative_pass_region(graph, pass, demand.output_region(pass.instance));
+            pass_regions[pass_index] = conservative_pass_region(
+                graph,
+                metadata,
+                pass,
+                demand.output_region(pass.instance),
+            );
         }
         if full_kawase
             && selected_passes[pass_index]
@@ -1110,7 +1278,7 @@ fn plan_effect_pass_execution_demand(
                 RenderPassKind::DualKawaseDownsample | RenderPassKind::DualKawaseUpsample
             )
         {
-            pass_regions[pass_index] = full_pass_region(graph, pass);
+            pass_regions[pass_index] = full_pass_region_indexed(graph, metadata, pass);
         }
     }
     demand.conservative_instances = conservative_instances;
@@ -1118,7 +1286,7 @@ fn plan_effect_pass_execution_demand(
         .passes
         .iter()
         .enumerate()
-        .filter(|(_, pass)| instance_is_selected(demand, pass.instance))
+        .filter(|(position, _)| selected_passes[*position])
         .map(|(pass_index, pass)| EffectPassExecutionDemand {
             id: pass.id,
             output_region: pass_regions[pass_index].clone(),
@@ -1127,20 +1295,22 @@ fn plan_effect_pass_execution_demand(
     demand.plan_stats.pass_dependency_propagations = pass_dependency_propagations;
     update_pass_plan_stats(
         graph,
+        metadata,
         &demand.passes,
         &demand.conservative_instances,
         &mut demand.plan_stats,
     );
 }
 
-pub(crate) fn graph_execution_metadata_issue(
+pub(crate) fn graph_execution_metadata_issue_indexed(
     graph: &CompiledFrameGraph,
+    metadata: &GraphMetadataIndex,
 ) -> Option<GraphExecutionMetadataIssue> {
     // The compiler records dependencies from checkpoints that precede the
     // current instance. Demand planning relies on that topological ordering,
     // so malformed metadata takes the conservative fallback below.
     for (index, instance) in graph.instances.iter().enumerate() {
-        if unique_instance_index(graph, instance.id) != Some(index) {
+        if metadata.instances.unique(instance.id) != Some(index) {
             return Some(GraphExecutionMetadataIssue {
                 kind: GraphExecutionMetadataIssueKind::InstanceIdNotUnique,
                 instance_id: Some(instance.id),
@@ -1150,7 +1320,7 @@ pub(crate) fn graph_execution_metadata_issue(
             });
         }
         for dependency_id in &instance.dependencies {
-            let Some(dependency_index) = unique_instance_index(graph, *dependency_id) else {
+            let Some(dependency_index) = metadata.instances.unique(*dependency_id) else {
                 return Some(GraphExecutionMetadataIssue {
                     kind: GraphExecutionMetadataIssueKind::DependencyMissingOrNotUnique,
                     instance_id: Some(instance.id),
@@ -1171,7 +1341,7 @@ pub(crate) fn graph_execution_metadata_issue(
         }
     }
     for pass in &graph.passes {
-        if unique_instance_index(graph, pass.instance).is_none() {
+        if metadata.instances.unique(pass.instance).is_none() {
             return Some(GraphExecutionMetadataIssue {
                 kind: GraphExecutionMetadataIssueKind::PassInstanceMissingOrNotUnique,
                 instance_id: Some(pass.instance),
@@ -1181,11 +1351,7 @@ pub(crate) fn graph_execution_metadata_issue(
             });
         }
         for texture_id in pass.inputs.iter().chain(pass.output.iter()) {
-            if !graph
-                .textures
-                .iter()
-                .any(|texture| texture.id == *texture_id)
-            {
+            if metadata.textures.first(*texture_id).is_none() {
                 return Some(GraphExecutionMetadataIssue {
                     kind: GraphExecutionMetadataIssueKind::PassTextureMissing,
                     instance_id: None,
@@ -1197,6 +1363,13 @@ pub(crate) fn graph_execution_metadata_issue(
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) fn graph_execution_metadata_issue(
+    graph: &CompiledFrameGraph,
+) -> Option<GraphExecutionMetadataIssue> {
+    graph_execution_metadata_issue_indexed(graph, &GraphMetadataIndex::new(graph))
 }
 
 #[cfg(test)]
