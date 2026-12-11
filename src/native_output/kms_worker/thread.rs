@@ -3065,6 +3065,46 @@ mod scaled_primary_probe_tests {
     }
 
     #[test]
+    fn multi_worker_admission_saturation_keeps_independent_credits() {
+        use std::sync::{Barrier, atomic::{AtomicUsize, Ordering}};
+        const WORKERS: usize = 4;
+        const CONTENDERS: usize = 4;
+        const ROUNDS: usize = 128;
+        let workers: [Arc<WorkerShared>; WORKERS] =
+            std::array::from_fn(|_| Arc::new(WorkerShared::new(create_eventfd().unwrap())));
+        let wins: [AtomicUsize; WORKERS] = std::array::from_fn(|_| AtomicUsize::new(0));
+        let start = Barrier::new(WORKERS * CONTENDERS);
+        let admitted = Barrier::new(WORKERS * CONTENDERS);
+        let released = Barrier::new(WORKERS * CONTENDERS);
+        std::thread::scope(|scope| {
+            for (worker, wins) in workers.iter().zip(&wins) {
+                for _ in 0..CONTENDERS {
+                    let (start, admitted, released) = (&start, &admitted, &released);
+                    scope.spawn(move || {
+                        for _ in 0..ROUNDS {
+                            start.wait();
+                            let permit = match worker.try_reserve() {
+                                Ok(permit) => { wins.fetch_add(1, Ordering::Relaxed); Some(permit) }
+                                Err(KmsWorkerAdmissionError::AdmissionContention | KmsWorkerAdmissionError::QueueFull) => None,
+                                Err(error) => panic!("unexpected reservation error: {error:?}"),
+                            };
+                            admitted.wait();
+                            drop(permit);
+                            released.wait();
+                        }
+                    });
+                }
+            }
+        });
+        for (worker, wins) in workers.iter().zip(&wins) {
+            assert_eq!(wins.load(Ordering::Relaxed), ROUNDS);
+            let permit = worker.try_reserve().unwrap();
+            assert!(matches!(worker.try_reserve(), Err(KmsWorkerAdmissionError::QueueFull)));
+            drop(permit);
+        }
+    }
+
+    #[test]
     fn property_delta_disarm_prevents_late_pageflip_from_restoring_proof() {
         use oblivion_one::compositor::OutputPresentationMode;
         for enabled in [false, true] {
