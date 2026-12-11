@@ -14,6 +14,169 @@ use super::{
     ShaderProgramCache, builtin_shader_program_count, shader_cache_capacity_for_custom_shaders,
 };
 
+/// Resolve startup requests once. Invalid dependency combinations remain
+/// disabled; never implicitly turn on a prerequisite or relax a guard.
+/// Tests can still set runtime fields directly for controlled A/B fixtures.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct EffectStartupPolicies {
+    regional_retained_damage: bool,
+    regional_replay_capture: bool,
+    adaptive_capture_cost: bool,
+    shared_capture_dedup: bool,
+    shared_blur_dedup: bool,
+    whole_chain_dedup: bool,
+    adaptive_graph_resources: bool,
+    selective_resource_admission: bool,
+    graph_eviction_forecast: bool,
+    cost_aware_eviction: bool,
+    gpu_aware_residency: bool,
+    adaptive_texture_formats: bool,
+    physical_plan_memo: bool,
+    incremental_sharing_plan: bool,
+    incremental_resource_admission: bool,
+    adaptive_admission_cost: bool,
+    capture_aware_admission_cost: bool,
+    pressure_aware_admission: bool,
+    residency_aware_admission: bool,
+    incremental_residency_forecast: bool,
+    lazy_residency_forecast: bool,
+}
+
+impl EffectStartupPolicies {
+    fn resolve(requested: impl Fn(&str) -> bool, mut blocked: impl FnMut(&str, &str)) -> Self {
+        let gpu_timing = requested("TYPHON_EFFECT_GPU_TIMING");
+        let gpu_cost_model = requested("TYPHON_EFFECT_GPU_COST_MODEL");
+        let mut qualify = |name: &str, prerequisites: bool, reason: &str| {
+            let enabled = requested(name);
+            if enabled && !prerequisites {
+                blocked(name, reason);
+            }
+            enabled && prerequisites
+        };
+        let regional_retained_damage = qualify("TYPHON_EFFECT_REGIONAL_RETAINED_DAMAGE", true, "");
+        let regional_replay_capture = qualify("TYPHON_EFFECT_REGIONAL_REPLAY_CAPTURE", true, "");
+        let adaptive_capture_cost = qualify(
+            "TYPHON_EFFECT_ADAPTIVE_CAPTURE_COST",
+            regional_replay_capture,
+            "regional replay capture",
+        );
+        let shared_capture_dedup = qualify("TYPHON_EFFECT_SHARED_CAPTURE_DEDUP", true, "");
+        let shared_blur_dedup = qualify(
+            "TYPHON_EFFECT_SHARED_BLUR_DEDUP",
+            shared_capture_dedup,
+            "shared capture",
+        );
+        let whole_chain_dedup = qualify(
+            "TYPHON_EFFECT_WHOLE_CHAIN_DEDUP",
+            shared_blur_dedup,
+            "shared blur",
+        );
+        let adaptive_graph_resources = qualify(
+            "TYPHON_EFFECT_ADAPTIVE_GRAPH_RESOURCES",
+            shared_capture_dedup,
+            "shared capture",
+        );
+        let selective_resource_admission = qualify(
+            "TYPHON_EFFECT_SELECTIVE_RESOURCE_ADMISSION",
+            adaptive_graph_resources,
+            "adaptive graph resources",
+        );
+        let graph_eviction_forecast = qualify("TYPHON_EFFECT_GRAPH_EVICTION_FORECAST", true, "");
+        let cost_aware_eviction = qualify(
+            "TYPHON_EFFECT_COST_AWARE_EVICTION",
+            graph_eviction_forecast,
+            "graph eviction forecast",
+        );
+        let gpu_aware_residency = qualify(
+            "TYPHON_EFFECT_GPU_AWARE_RESIDENCY",
+            gpu_timing,
+            "GPU timing",
+        );
+        let adaptive_texture_formats = qualify("TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS", true, "");
+        let physical_plan_memo = qualify("TYPHON_EFFECT_PHYSICAL_PLAN_MEMO", true, "");
+        let incremental_sharing_plan = qualify(
+            "TYPHON_EFFECT_INCREMENTAL_SHARING_PLAN",
+            physical_plan_memo && shared_capture_dedup,
+            "physical plan memo and shared capture",
+        );
+        let incremental_resource_admission = qualify(
+            "TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION",
+            physical_plan_memo && selective_resource_admission,
+            "physical plan memo and selective admission",
+        );
+        let adaptive_admission_cost = qualify(
+            "TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST",
+            selective_resource_admission && gpu_timing && gpu_cost_model,
+            "selective admission and GPU timing/cost model",
+        );
+        // A requested stricter residency guard must not silently disappear
+        // and thereby give P26 authority it would not otherwise have.
+        let residency_requested = requested("TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION");
+        let capture_aware_admission_cost = qualify(
+            "TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST",
+            adaptive_admission_cost
+                && incremental_resource_admission
+                && requested("TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION")
+                && (!residency_requested || whole_chain_dedup),
+            "adaptive cost, incremental admission, pressure guard and requested residency prerequisites",
+        );
+        let pressure_aware_admission = qualify(
+            "TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION",
+            capture_aware_admission_cost,
+            "guarded capture-aware ranking",
+        );
+        let residency_aware_admission = qualify(
+            "TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION",
+            pressure_aware_admission && whole_chain_dedup,
+            "pressure guard and whole-chain dedup",
+        );
+        let incremental_residency_forecast = qualify(
+            "TYPHON_EFFECT_INCREMENTAL_RESIDENCY_FORECAST",
+            residency_aware_admission && physical_plan_memo,
+            "residency guard and physical plan memo",
+        );
+        let lazy_residency_forecast = qualify(
+            "TYPHON_EFFECT_LAZY_RESIDENCY_FORECAST",
+            residency_aware_admission,
+            "residency guard",
+        );
+        Self {
+            regional_retained_damage,
+            regional_replay_capture,
+            adaptive_capture_cost,
+            shared_capture_dedup,
+            shared_blur_dedup,
+            whole_chain_dedup,
+            adaptive_graph_resources,
+            selective_resource_admission,
+            graph_eviction_forecast,
+            cost_aware_eviction,
+            gpu_aware_residency,
+            adaptive_texture_formats,
+            physical_plan_memo,
+            incremental_sharing_plan,
+            incremental_resource_admission,
+            adaptive_admission_cost,
+            capture_aware_admission_cost,
+            pressure_aware_admission,
+            residency_aware_admission,
+            incremental_residency_forecast,
+            lazy_residency_forecast,
+        }
+    }
+
+    fn from_environment() -> Self {
+        Self::resolve(
+            |name| std::env::var_os(name).is_some_and(|v| v == "1"),
+            |name, reason| {
+                eprintln!(
+                    "typhon effect: event=effect_policy_disabled flag={name} missing={reason}"
+                )
+            },
+        )
+    }
+}
+
 /// Persistent effect execution state. The renderer supplies the GL context so
 /// this owner never hides context lifetime or makes GL calls globally.
 pub(in crate::egl_renderer) struct EffectRuntime {
@@ -159,6 +322,8 @@ impl EffectRuntime {
             CheckpointDependencyPruningPolicy::from_environment();
         let canonical_blur_semantics_policy = CanonicalBlurSemanticsPolicy::from_environment();
 
+        let startup = EffectStartupPolicies::from_environment();
+
         Ok(Self {
             capture_program: programs.capture,
             capture_copy_program: programs.copy,
@@ -176,56 +341,27 @@ impl EffectRuntime {
             terminal_blur_fusion_policy,
             checkpoint_dependency_pruning_policy,
             canonical_blur_semantics_policy,
-            lazy_residency_forecast: std::env::var_os("TYPHON_EFFECT_LAZY_RESIDENCY_FORECAST")
-                .is_some_and(|v| v == "1"),
-            incremental_residency_forecast: std::env::var_os(
-                "TYPHON_EFFECT_INCREMENTAL_RESIDENCY_FORECAST",
-            )
-            .is_some_and(|v| v == "1"),
-            residency_aware_admission: std::env::var_os("TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION")
-                .is_some_and(|v| v == "1"),
-            pressure_aware_admission: std::env::var_os("TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION")
-                .is_some_and(|v| v == "1"),
-            capture_aware_admission_cost: std::env::var_os(
-                "TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST",
-            )
-            .is_some_and(|v| v == "1"),
-            adaptive_admission_cost: std::env::var_os("TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST")
-                .is_some_and(|v| v == "1"),
-            incremental_resource_admission: std::env::var_os(
-                "TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION",
-            )
-            .is_some_and(|v| v == "1"),
-            incremental_sharing_plan: std::env::var_os("TYPHON_EFFECT_INCREMENTAL_SHARING_PLAN")
-                .is_some_and(|v| v == "1"),
-            physical_plan_memo: std::env::var_os("TYPHON_EFFECT_PHYSICAL_PLAN_MEMO")
-                .is_some_and(|v| v == "1"),
-            adaptive_texture_formats: std::env::var_os("TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS")
-                .is_some_and(|v| v == "1"),
-            gpu_aware_residency: std::env::var_os("TYPHON_EFFECT_GPU_AWARE_RESIDENCY")
-                .is_some_and(|v| v == "1"),
-            cost_aware_eviction: std::env::var_os("TYPHON_EFFECT_COST_AWARE_EVICTION")
-                .is_some_and(|v| v == "1"),
-            graph_eviction_forecast: std::env::var_os("TYPHON_EFFECT_GRAPH_EVICTION_FORECAST")
-                .is_some_and(|v| v == "1"),
-            selective_resource_admission: std::env::var_os(
-                "TYPHON_EFFECT_SELECTIVE_RESOURCE_ADMISSION",
-            )
-            .is_some_and(|v| v == "1"),
-            adaptive_graph_resources: std::env::var_os("TYPHON_EFFECT_ADAPTIVE_GRAPH_RESOURCES")
-                .is_some_and(|v| v == "1"),
-            whole_chain_dedup: std::env::var_os("TYPHON_EFFECT_WHOLE_CHAIN_DEDUP")
-                .is_some_and(|v| v == "1"),
-            shared_blur_dedup: std::env::var_os("TYPHON_EFFECT_SHARED_BLUR_DEDUP")
-                .is_some_and(|v| v == "1"),
-            shared_capture_dedup: std::env::var_os("TYPHON_EFFECT_SHARED_CAPTURE_DEDUP")
-                .is_some_and(|v| v == "1"),
-            adaptive_capture_cost: std::env::var_os("TYPHON_EFFECT_ADAPTIVE_CAPTURE_COST")
-                .is_some_and(|v| v == "1"),
-            regional_replay_capture: std::env::var_os("TYPHON_EFFECT_REGIONAL_REPLAY_CAPTURE")
-                .is_some_and(|value| value == "1"),
-            regional_retained_damage: std::env::var_os("TYPHON_EFFECT_REGIONAL_RETAINED_DAMAGE")
-                .is_some_and(|value| value == "1"),
+            regional_retained_damage: startup.regional_retained_damage,
+            regional_replay_capture: startup.regional_replay_capture,
+            adaptive_capture_cost: startup.adaptive_capture_cost,
+            shared_capture_dedup: startup.shared_capture_dedup,
+            shared_blur_dedup: startup.shared_blur_dedup,
+            whole_chain_dedup: startup.whole_chain_dedup,
+            adaptive_graph_resources: startup.adaptive_graph_resources,
+            selective_resource_admission: startup.selective_resource_admission,
+            graph_eviction_forecast: startup.graph_eviction_forecast,
+            cost_aware_eviction: startup.cost_aware_eviction,
+            gpu_aware_residency: startup.gpu_aware_residency,
+            adaptive_texture_formats: startup.adaptive_texture_formats,
+            physical_plan_memo: startup.physical_plan_memo,
+            incremental_sharing_plan: startup.incremental_sharing_plan,
+            incremental_resource_admission: startup.incremental_resource_admission,
+            adaptive_admission_cost: startup.adaptive_admission_cost,
+            capture_aware_admission_cost: startup.capture_aware_admission_cost,
+            pressure_aware_admission: startup.pressure_aware_admission,
+            residency_aware_admission: startup.residency_aware_admission,
+            incremental_residency_forecast: startup.incremental_residency_forecast,
+            lazy_residency_forecast: startup.lazy_residency_forecast,
             effect_clock_start: Instant::now(),
             effect_time_seconds: 0.0,
             effect_delta_seconds: 0.0,
@@ -407,5 +543,79 @@ impl EffectRuntime {
         self.effect_registry = generation.registry.clone();
         self.effect_registry_generation = generation.generation;
         self.failed_effect_generation = None;
+    }
+}
+
+#[cfg(test)]
+mod startup_policy_tests {
+    use super::EffectStartupPolicies;
+
+    #[test]
+    fn effect_startup_defaults_and_incomplete_dependencies_are_conservative() {
+        let defaults = EffectStartupPolicies::resolve(|_| false, |_, _| panic!("unset flag"));
+        assert_eq!(defaults, EffectStartupPolicies::default());
+        let mut blocked = 0;
+        let invalid = EffectStartupPolicies::resolve(
+            |name| {
+                matches!(
+                    name,
+                    "TYPHON_EFFECT_SHARED_BLUR_DEDUP"
+                        | "TYPHON_EFFECT_WHOLE_CHAIN_DEDUP"
+                        | "TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION"
+                        | "TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST"
+                        | "TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION"
+                        | "TYPHON_EFFECT_LAZY_RESIDENCY_FORECAST"
+                )
+            },
+            |_, _| blocked += 1,
+        );
+        assert_eq!(invalid, defaults);
+        assert_eq!(blocked, 6);
+    }
+
+    #[test]
+    fn effect_startup_requires_pressure_guard_without_enabling_it_implicitly() {
+        for missing in [
+            "TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION",
+            "TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION",
+            "TYPHON_EFFECT_PHYSICAL_PLAN_MEMO",
+            "TYPHON_EFFECT_GPU_COST_MODEL",
+            "TYPHON_EFFECT_GPU_TIMING",
+            "TYPHON_EFFECT_WHOLE_CHAIN_DEDUP",
+        ] {
+            let policies = EffectStartupPolicies::resolve(|name| name != missing, |_, _| {});
+            assert!(!policies.capture_aware_admission_cost, "{missing}");
+            assert!(!policies.pressure_aware_admission);
+            assert!(!policies.residency_aware_admission);
+            assert!(!policies.incremental_residency_forecast);
+            assert!(!policies.lazy_residency_forecast);
+        }
+        let policies =
+            EffectStartupPolicies::resolve(|_| true, |_, _| panic!("complete configuration"));
+        assert!(policies.capture_aware_admission_cost);
+        assert!(policies.pressure_aware_admission);
+        assert!(policies.residency_aware_admission);
+        assert!(policies.incremental_residency_forecast);
+        assert!(policies.lazy_residency_forecast);
+    }
+
+    #[test]
+    fn effect_startup_preserves_independent_optimizations() {
+        let policies = EffectStartupPolicies::resolve(
+            |name| {
+                matches!(
+                    name,
+                    "TYPHON_EFFECT_PHYSICAL_PLAN_MEMO"
+                        | "TYPHON_EFFECT_GRAPH_EVICTION_FORECAST"
+                        | "TYPHON_EFFECT_ADAPTIVE_TEXTURE_FORMATS"
+                )
+            },
+            |_, _| panic!("independent flag"),
+        );
+        assert!(policies.physical_plan_memo);
+        assert!(policies.graph_eviction_forecast);
+        assert!(policies.adaptive_texture_formats);
+        assert!(!policies.shared_capture_dedup);
+        assert!(!policies.adaptive_admission_cost);
     }
 }

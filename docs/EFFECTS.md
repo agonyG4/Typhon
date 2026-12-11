@@ -612,6 +612,21 @@ eligibility restrictions. Opt-in pending release/native qualification.
 
 ## Runtime policy switches
 
+Startup resolves the experimental policy dependencies before execution. A
+requested child with a disabled prerequisite remains disabled and emits
+`event=effect_policy_disabled` with its missing prerequisite; no parent is
+implicitly enabled. Capture-aware admission (P26) additionally requires
+the explicit P27 pressure guard, P24 incremental admission, P25 adaptive
+cost and GPU timing/cost-model requests. An invalid combination falls back
+to the qualified parent policy, never to unguarded P26. If P28 is requested
+without its required whole-chain deduplication, P26 is also disabled rather
+than silently dropping the stricter residency guard. The old unguarded
+ranking remains available only inside controlled internal test fixtures.
+Runtime capability, per-graph proof and complete cost-evidence checks still
+apply; a valid startup configuration does not certify GPU performance.
+Defaults remain unchanged.
+
+
 Effect behavior is controlled by environment variables read at startup. The
 policy variables accept case-insensitive values; an unrecognized value emits a
 warning once and uses the fallback named below. Defaults are the values taken
@@ -629,7 +644,7 @@ when the variable is unset.
 | `TYPHON_EFFECT_INCREMENTAL_RESIDENCY_FORECAST` | `1` | unset | Requires P22/P28; memoized indexed allocation schedule and shared-prefix simulation with P28 fallback. |
 | `TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION` | `1` | unset | Extends P27 with a bounded metadata-only LRU churn forecast and additional non-regression guard. |
 | `TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION` | `1` | unset | Guards P26 with P25 and P24; requires no increase in conservative memory pressure proxies and a predicted benefit margin. |
-| `TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST` | `1` | unset | Requires P25; experimental complete target capture plus blur cost ranking; not qualified for promotion. |
+| `TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST` | `1` | unset | Requires P25, P24 and explicitly enabled P27 pressure guard; experimental complete target capture plus blur cost ranking; not qualified for promotion. |
 | `TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST` | `1` | unset | Requires P7 timing/cost and P16/P17; ranks selective sharing groups by predicted ordinary blur time per retained byte when all predictions are available. |
 | `TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION` | `1` | unset | Requires P16/P17/P22; exact transactional prefix-sum envelope for selective group admission. |
 | `TYPHON_EFFECT_INCREMENTAL_SHARING_PLAN` | `1` | unset | Requires P22 and shared capture; memoizes static P13-P15 sharing topology, not content or admission. |
