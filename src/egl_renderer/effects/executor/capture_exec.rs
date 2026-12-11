@@ -167,6 +167,7 @@ pub(super) fn execute_capture(
             target_plan.height,
         ),
         commands: indices.len(),
+        transient_target: false,
         canonical: renderer.runtime.canonical_blur_semantics_policy
             == super::super::CanonicalBlurSemanticsPolicy::Canonical,
     });
@@ -505,7 +506,27 @@ pub(super) fn execute_capture(
     let mut detail = draw_result?;
     renderer.establish_effect_composition_state(targets.composition_draw);
     establish_effect_pass_blend_state(renderer.gl, EffectPassBlendMode::Replace);
-    detail.capture_cost_key = if train { cost_key } else { None };
+    detail.capture_cost_key = if train {
+        cost_key
+    } else if renderer.runtime.capture_aware_admission_cost
+        && host_timing_enabled
+        && renderer
+            .runtime
+            .effect_gpu_profiler
+            .capture_cost_history_enabled()
+        && checkpoint_cache_key.is_none()
+        && !target.is_checkpoint_cache()
+        && materialization.as_ref().is_some_and(|m| {
+            m.region.rects() == [target_plan.domain]
+                && m.output_rects.as_slice() == [effect_rect_to_output_rect(target_plan.domain)]
+        })
+        && detail.execution_regions == 1
+        && !detail.disjoint_overflowed
+    {
+        target_replay_cost_key(renderer, pass, target_plan, &indices)
+    } else {
+        None
+    };
     detail.execution_pixels = physical_pixels;
     detail.selection_cpu_ns = selection_cpu_ns;
     detail.host_cpu_ns = monotonic_elapsed_ns(host_start);
@@ -1157,3 +1178,46 @@ mod coordinate_tests;
 #[cfg(test)]
 #[path = "tests/capture_preservation.rs"]
 mod preservation_tests;
+
+/// The same feature extractor is used for observed and counterfactual full
+/// target captures. No scene identity here grants content reuse authority.
+pub(super) fn target_replay_cost_key(
+    renderer: &EffectExecutionContext<'_>,
+    pass: &CompiledRenderPass,
+    target: &oblivion_one::effects::GraphTexturePlan,
+    indices: &[usize],
+) -> Option<super::super::gpu_timing::CaptureCostKey> {
+    if pass.kind != RenderPassKind::SurfaceCapture
+        || !pass.inputs.is_empty()
+        || !pass.checkpoint_dependencies.is_empty()
+        || target.source != GraphTextureSource::CapturedTarget
+        || target.width != target.domain.width
+        || target.height != target.domain.height
+        || renderer.scene.capture_metadata_generation
+            != renderer.scene.scene_command_topology_generation
+        || indices.len() > 4096
+        || indices.iter().any(|&i| {
+            !renderer.scene.commands.get(i).is_some_and(|c| {
+                matches!(
+                    c.layer,
+                    EglDrawLayer::Surface(_) | EglDrawLayer::Solid(_) | EglDrawLayer::SolidRgba(_)
+                )
+            })
+        })
+    {
+        return None;
+    }
+    Some(super::super::gpu_timing::CaptureCostKey {
+        instance: pass.instance.get(),
+        domain: (
+            target.domain.x,
+            target.domain.y,
+            target.width,
+            target.height,
+        ),
+        commands: indices.len(),
+        canonical: renderer.runtime.canonical_blur_semantics_policy
+            == super::super::CanonicalBlurSemanticsPolicy::Canonical,
+        transient_target: true,
+    })
+}

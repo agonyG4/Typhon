@@ -25,6 +25,7 @@ pub(crate) struct EffectExecutionStats {
     pub shared_admitted_groups: usize,
     pub incremental_admission_used: bool,
     pub adaptive_admission_cost_used: bool,
+    pub capture_aware_admission_cost_used: bool,
     pub shared_admitted_owner_bytes: u64,
     pub shared_blur_saved_pixels: u64,
     pub shared_capture_saved_pixels: u64,

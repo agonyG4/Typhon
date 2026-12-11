@@ -473,6 +473,33 @@ checked-out base budget and actual sharing validity are unchanged.
 indicate that the common predicted-cost basis was selected, not that
 actual savings were measured. Remains opt-in.
 
+### Capture-aware admission ranking
+
+`TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1` extends P25 with a
+context-local history of full transient SurfaceCapture Replay durations.
+It enables the existing bounded capture cost history, with an explicit
+transient-target class distinct from P12 persistent scene repair. Samples
+use the same feature extractor as predictions: instance, unscaled physical
+domain, ordinary replay command count, canonical semantics and capture
+class. Unsupported commands, checkpoint dependencies, partial/overflowed
+materialization, fused captures, diagnostic execution and failed/dropped/
+disjoint scopes are excluded. A full single-region sample needs four
+independent recent completed scopes, with the existing 120-scope age cap.
+No additional queries or GPU waits are issued.
+
+Under selective pressure, the candidate score can sum predicted capture
+and ordinary blur GPU nanoseconds. All candidate groups must have complete
+comparable evidence; otherwise the complete P25 blur-only ranking (or its
+nominal fallback) is preserved. Capture-only target groups can qualify;
+SceneCapture costs are not modeled by this extension. No validity,
+ownership, hard-budget or transactional envelope rules are changed.
+`capture_aware_admission_cost_used` reports successful full-score ranking.
+The history measures observed capture duration, which can include
+allocation-induced GPU stalls and depends on the selected residency policy.
+The P26 fixture selected a larger group and regressed GPU latency in both
+A/B rounds. This is an experimental diagnostic/ranking option, not a
+qualified performance improvement. Leave disabled by default.
+
 ## Runtime policy switches
 
 Effect behavior is controlled by environment variables read at startup. The
@@ -488,6 +515,7 @@ when the variable is unset.
 | `TYPHON_INCREMENTAL_GRAPH_COMPILE` | `0` disables | enabled | Damage-only graph refresh; exact-key lookup and full lowering remain available. |
 | `TYPHON_EFFECT_GPU_COST_MODEL` | `1` | off | Requires GPU timing; observational only. |
 | `TYPHON_EFFECT_DEMAND_PLANNER` | `legacy`, `regional` | `legacy` | Unrecognized values fall back to `legacy`. `astreactl effects planner legacy\|regional` switches it at runtime. |
+| `TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST` | `1` | unset | Requires P25; experimental complete target capture plus blur cost ranking; not qualified for promotion. |
 | `TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST` | `1` | unset | Requires P7 timing/cost and P16/P17; ranks selective sharing groups by predicted ordinary blur time per retained byte when all predictions are available. |
 | `TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION` | `1` | unset | Requires P16/P17/P22; exact transactional prefix-sum envelope for selective group admission. |
 | `TYPHON_EFFECT_INCREMENTAL_SHARING_PLAN` | `1` | unset | Requires P22 and shared capture; memoizes static P13-P15 sharing topology, not content or admission. |

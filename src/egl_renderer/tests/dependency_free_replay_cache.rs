@@ -3701,3 +3701,119 @@ fn benchmark_adaptive_admission_cost_headless() {
         }
     }
 }
+
+#[test]
+#[ignore = "manual capture-aware admission headless A/B"]
+fn benchmark_capture_aware_admission_cost_headless() {
+    let fixture = native_three_checkpoint_fixture();
+    let (graph, registry) = selective_admission_graph(fixture);
+    let full = EffectRegion::from_rect(fixture.output_bounds);
+    let sig = signatures(fixture.scene, None);
+    let mut frame = 0;
+    for enabled in [false, true, true, false] {
+        let mut harness = new_regional_replay_harness(fixture);
+        harness.renderer.set_effect_registry(registry.clone());
+        harness.renderer.effect_runtime.capture_aware_admission_cost = true;
+        assert!(
+            harness
+                .renderer
+                .effect_runtime
+                .effect_gpu_profiler
+                .cost_model_enabled(),
+            "enable P7"
+        );
+        // Train independently executed ordinary passes without tight-pool
+        // allocation churn. No exploratory production rendering is added.
+        for _ in 0..12 {
+            frame += 1;
+            let trace = effects::EffectExecutionTrace::disabled_for_test().with_frame_context(
+                Some(frame),
+                None,
+                None,
+                None,
+            );
+            harness.renderer.effect_runtime.effect_trace = trace;
+            render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
+            unsafe {
+                harness.gl.finish();
+            }
+            harness
+                .renderer
+                .effect_runtime
+                .effect_gpu_profiler
+                .collect(&harness.gl, &trace);
+        }
+        let reference = read_diagnostic_pixels(&harness);
+        // Existing cache APIs own GL resources; avoid replacing a nonempty
+        // cache without its context-aware teardown.
+        harness
+            .renderer
+            .effect_runtime
+            .effect_resources
+            .destroy(&harness.gl);
+        harness.renderer.effect_runtime.effect_resources =
+            EffectGlResourceCache::with_budget(90_000).unwrap();
+        harness.renderer.effect_runtime.shared_capture_dedup = true;
+        harness.renderer.effect_runtime.shared_blur_dedup = true;
+        harness.renderer.effect_runtime.whole_chain_dedup = true;
+        harness.renderer.effect_runtime.adaptive_graph_resources = true;
+        harness.renderer.effect_runtime.selective_resource_admission = true;
+        harness.renderer.effect_runtime.physical_plan_memo = true;
+        harness.renderer.effect_runtime.incremental_sharing_plan = true;
+        harness
+            .renderer
+            .effect_runtime
+            .incremental_resource_admission = true;
+        harness.renderer.effect_runtime.adaptive_admission_cost = true;
+        harness.renderer.effect_runtime.capture_aware_admission_cost = enabled;
+        let mut calibrated = 0;
+        for i in 0..64 {
+            frame += 1;
+            let trace = effects::EffectExecutionTrace::disabled_for_test().with_frame_context(
+                Some(frame),
+                None,
+                None,
+                None,
+            );
+            harness.renderer.effect_runtime.effect_trace = trace;
+            let start = std::time::Instant::now();
+            let stats =
+                render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
+            let host = start.elapsed().as_nanos();
+            unsafe {
+                harness.gl.finish();
+            }
+            harness
+                .renderer
+                .effect_runtime
+                .effect_gpu_profiler
+                .collect(&harness.gl, &trace);
+            let m = harness.renderer.effect_runtime.effect_resources.metrics();
+            calibrated += usize::from(stats.capture_aware_admission_cost_used);
+            assert!(stats.adaptive_admission_cost_used);
+            assert_eq!(stats.whole_chain_reuses, 1);
+            assert!(stats.incremental_admission_used);
+            assert_eq!(m.checked_out_texture_count, 0);
+            assert!(m.peak_bytes <= 90_000);
+            if i == 63 {
+                assert_pixel_buffers_match(&reference, &read_diagnostic_pixels(&harness));
+            }
+            println!(
+                "capture_admission_bench frame={frame} enabled={enabled} warmup={} host_ns={host} calibrated={} owner_bytes={} fallback_peak={:?} passes={} acquisitions={} evictions={} predicted_passes={}",
+                i < 16,
+                stats.capture_aware_admission_cost_used,
+                stats.shared_admitted_owner_bytes,
+                stats.shared_fallback_peak_bytes,
+                stats.passes,
+                stats.resource_acquisitions,
+                m.eviction_count,
+                stats.cost_predicted_passes
+            );
+        }
+        if enabled {
+            assert!(calibrated > 0, "trained model never used");
+        } else {
+            assert_eq!(calibrated, 0);
+        }
+    }
+}

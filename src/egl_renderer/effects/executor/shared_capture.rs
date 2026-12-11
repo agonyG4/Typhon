@@ -65,6 +65,7 @@ struct AdmissionGroup {
     first: usize,
     // Only ordinary blur work is calibrated by P7. Capture cost is not.
     blur_passes: Vec<usize>,
+    capture_passes: Vec<usize>,
 }
 
 fn instance_root(
@@ -110,6 +111,36 @@ fn calibrate_groups(
         else {
             return false;
         };
+        scores.push(score);
+    }
+    for (group, score) in groups.iter_mut().zip(scores) {
+        group.work = score;
+    }
+    true
+}
+
+/// Full-chain ranking is atomic. On missing capture or blur evidence,
+/// preserve the P25 ranking (or its original nominal fallback).
+fn calibrate_full_groups(
+    groups: &mut [AdmissionGroup],
+    mut predict: impl FnMut(usize) -> Option<u64>,
+) -> bool {
+    let mut scores = smallvec::SmallVec::<[u64; 8]>::new();
+    for group in groups.iter() {
+        let mut passes = group
+            .blur_passes
+            .iter()
+            .chain(&group.capture_passes)
+            .peekable();
+        if passes.peek().is_none() {
+            return false;
+        }
+        let Some(score) = passes.try_fold(0u64, |n, &i| n.checked_add(predict(i)?)) else {
+            return false;
+        };
+        if score == 0 {
+            return false;
+        }
         scores.push(score);
     }
     for (group, score) in groups.iter_mut().zip(scores) {
@@ -178,6 +209,7 @@ pub(super) struct SharedCapturePlan {
     incremental_budget: bool,
     incremental_admission_used: bool,
     adaptive_cost_ranking_used: bool,
+    capture_cost_ranking_used: bool,
     admitted_owners: Option<FxHashSet<GraphTextureId>>,
     admission_groups: usize,
     admitted_groups: usize,
@@ -786,6 +818,7 @@ impl SharedCapturePlan {
         &self,
         graph: &CompiledFrameGraph,
         collect_cost_work: bool,
+        collect_capture_work: bool,
     ) -> Option<Vec<AdmissionGroup>> {
         let mut producers = FxHashMap::default();
         let mut parents = FxHashMap::default();
@@ -800,6 +833,7 @@ impl SharedCapturePlan {
             return None;
         }
         let mut work_by_owner = FxHashMap::<GraphTextureId, u64>::default();
+        let mut capture_by_owner = FxHashMap::<GraphTextureId, Vec<usize>>::default();
         let mut blur_by_owner = FxHashMap::<GraphTextureId, Vec<usize>>::default();
         for (position, pass) in graph.passes.iter().enumerate() {
             if let Some(&owner) = self
@@ -823,6 +857,14 @@ impl SharedCapturePlan {
                 {
                     blur_by_owner.entry(owner).or_default().push(position);
                 }
+                if collect_capture_work
+                    && matches!(
+                        pass.kind,
+                        RenderPassKind::SurfaceCapture | RenderPassKind::SceneCapture
+                    )
+                {
+                    capture_by_owner.entry(owner).or_default().push(position);
+                }
                 let entry = work_by_owner.entry(owner).or_default();
                 *entry = entry.saturating_add(work).saturating_add(256);
             }
@@ -843,6 +885,12 @@ impl SharedCapturePlan {
                         .or_default()
                         .extend(position + 1..position + chain.passes);
                 }
+                if collect_capture_work {
+                    capture_by_owner
+                        .entry(chain.owner)
+                        .or_default()
+                        .push(position);
+                }
                 let entry = work_by_owner.entry(chain.owner).or_default();
                 *entry = entry.saturating_add(work);
             }
@@ -861,6 +909,9 @@ impl SharedCapturePlan {
             group.work = group.work.saturating_add(*work_by_owner.get(&owner)?);
             if let Some(passes) = blur_by_owner.remove(&owner) {
                 group.blur_passes.extend(passes);
+            }
+            if let Some(passes) = capture_by_owner.remove(&owner) {
+                group.capture_passes.extend(passes);
             }
         }
         Some(groups.into_values().collect())
@@ -896,6 +947,10 @@ impl SharedCapturePlan {
         self.adaptive_cost_ranking_used
     }
 
+    pub(super) fn capture_cost_ranking_used(&self) -> bool {
+        self.capture_cost_ranking_used
+    }
+
     pub(super) fn qualify_transient_budget(
         &mut self,
         cache: &super::super::resources::EffectGlResourceCache,
@@ -904,6 +959,7 @@ impl SharedCapturePlan {
         retained: Option<&super::retained::RetainedOutputPlan>,
         physical: Option<&super::super::resources::PhysicalResourcePlan>,
         predictor: Option<&dyn Fn(&CompiledRenderPass, &EffectRegion) -> Option<u64>>,
+        capture_predictor: Option<&dyn Fn(&CompiledRenderPass, &EffectRegion) -> Option<u64>>,
     ) {
         let base_peak = || physical.map_or_else(|| estimate_graph_peak_bytes(graph), |p| p.peak());
         if self.owners.is_empty() {
@@ -1013,11 +1069,28 @@ impl SharedCapturePlan {
             && let (Some(available), Some(_), Some(mut groups)) = (
                 available,
                 full_peak,
-                self.admission_components(graph, predictor.is_some()),
+                self.admission_components(graph, predictor.is_some(), capture_predictor.is_some()),
             )
             && groups.len() > 1
         {
-            if let Some(predict) = predictor {
+            if let (Some(blur), Some(capture)) = (predictor, capture_predictor) {
+                self.capture_cost_ranking_used = calibrate_full_groups(&mut groups, |i| {
+                    let pass = graph.passes.get(i)?;
+                    let output = graph_texture(graph, pass.output?).ok()?;
+                    let region = EffectRegion::from_rect(output.domain);
+                    if matches!(
+                        pass.kind,
+                        RenderPassKind::SurfaceCapture | RenderPassKind::SceneCapture
+                    ) {
+                        capture(pass, &region)
+                    } else {
+                        blur(pass, &region)
+                    }
+                });
+            }
+            if self.capture_cost_ranking_used {
+                self.adaptive_cost_ranking_used = true;
+            } else if let Some(predict) = predictor {
                 self.adaptive_cost_ranking_used = calibrate_groups(&mut groups, |i| {
                     let pass = graph.passes.get(i)?;
                     let output = graph_texture(graph, pass.output?).ok()?;
@@ -1257,6 +1330,30 @@ mod admission_tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn capture_aware_admission_cost_atomic_complete_ranking() {
+        let mut a = group(&[1], 40, 100, 0);
+        let mut b = group(&[2], 40, 200, 1);
+        a.blur_passes = vec![0];
+        a.capture_passes = vec![1];
+        b.blur_passes = vec![2];
+        b.capture_passes = vec![3];
+        let mut groups = vec![a, b];
+        assert!(!calibrate_full_groups(&mut groups, |i| (i != 3).then_some(1000)));
+        assert_eq!(
+            groups.iter().map(|g| g.work).collect::<Vec<_>>(),
+            [100, 200]
+        );
+        assert!(calibrate_full_groups(&mut groups, |i| Some(if i == 1 {
+            2000
+        } else {
+            100
+        })));
+        let (chosen, n, _) = admit_groups(groups, 40, 2, |set| Some(set.len() as u64 * 40));
+        assert_eq!(n, 1);
+        assert!(chosen.contains(&GraphTextureId::new(1).unwrap()));
+    }
+
     #[test]
     fn adaptive_admission_cost_changes_order_only_with_complete_comparable_evidence() {
         let groups = || {

@@ -11,6 +11,8 @@ pub(crate) struct CaptureCostKey {
     pub(crate) domain: (i32, i32, u32, u32),
     pub(crate) commands: usize,
     pub(crate) canonical: bool,
+    // Separate full transient target replay from persistent scene repair.
+    pub(crate) transient_target: bool,
 }
 
 impl CaptureCostKey {
@@ -102,6 +104,14 @@ impl CaptureCostModel {
         let rate = *self.rates.get(&bucket)?;
         (rate.scopes >= MIN_SCOPES && scope > rate.last_scope && scope - rate.last_scope <= MAX_AGE)
             .then_some(rate)
+    }
+
+    pub(super) fn predict_full_target(&self, key: CaptureCostKey, scope: u64) -> Option<u64> {
+        if !key.transient_target {
+            return None;
+        }
+        let bucket = Bucket::new(key, key.pixels(), 1)?;
+        Some(self.recent(bucket, scope)?.gpu_ns)
     }
 
     pub(super) fn choose(
@@ -196,6 +206,7 @@ mod tests {
             domain: (0, 0, 160, 120),
             commands: 1,
             canonical: true,
+            transient_target: false,
         }
     }
     fn sample(
@@ -213,6 +224,33 @@ mod tests {
             host_ns,
         }
     }
+    #[test]
+    fn capture_aware_admission_cost_requires_recent_full_target_history() {
+        let mut model = CaptureCostModel::default();
+        let k = CaptureCostKey {
+            transient_target: true,
+            ..key()
+        };
+        for scope in 1..=4 {
+            model.observe(scope, sample(key(), 19200, 1, 500, 100));
+            model.observe(scope, sample(k, 1000, 1, 1000, 100));
+        }
+        assert_eq!(model.predict_full_target(k, 5), None);
+        for scope in 5..=8 {
+            model.observe(scope, sample(k, 19200, 1, 3000, 100));
+        }
+        assert_eq!(model.predict_full_target(k, 9), Some(3000));
+        assert_eq!(model.predict_full_target(key(), 9), None);
+        assert_eq!(
+            model.predict_full_target(CaptureCostKey { commands: 2, ..k }, 9),
+            None
+        );
+        assert_eq!(model.predict_full_target(k, 8), None);
+        assert_eq!(model.predict_full_target(k, 129), None);
+        model.reset();
+        assert_eq!(model.predict_full_target(k, 9), None);
+    }
+
     #[test]
     fn capture_cost_geometry_handles_small_dense_and_fragmented_repairs() {
         assert_eq!(

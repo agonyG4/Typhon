@@ -1114,12 +1114,15 @@ impl TimingState {
         let Some(capture) = metadata.capture.filter(|_| is_capture) else {
             return;
         };
-        if kind == RenderPassKind::SceneCapture
-            && capture.mode == CaptureTimingMode::Replay
+        if matches!(
+            kind,
+            RenderPassKind::SceneCapture | RenderPassKind::SurfaceCapture
+        ) && capture.mode == CaptureTimingMode::Replay
             && capture.checkpoint_count == 0
             && let Some(samples) = &mut aggregate.capture_cost_samples
             && let Some(detail) = metadata.replay_execution
             && let Some(key) = detail.capture_cost_key
+            && key.transient_target == (kind == RenderPassKind::SurfaceCapture)
             && !detail.disjoint_overflowed
         {
             samples.push(CaptureCostSample {

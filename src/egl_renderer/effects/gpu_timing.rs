@@ -395,9 +395,11 @@ impl EffectGpuProfiler {
             }
         };
         let cost_enabled = gpu_timing_requested(std::env::var_os(GPU_COST_MODEL_ENV).as_deref());
-        let capture_cost_enabled = std::env::var_os("TYPHON_EFFECT_REGIONAL_REPLAY_CAPTURE")
+        let capture_cost_enabled = std::env::var_os("TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST")
             .is_some_and(|v| v == "1")
-            && std::env::var_os("TYPHON_EFFECT_ADAPTIVE_CAPTURE_COST").is_some_and(|v| v == "1");
+            || std::env::var_os("TYPHON_EFFECT_REGIONAL_REPLAY_CAPTURE").is_some_and(|v| v == "1")
+                && std::env::var_os("TYPHON_EFFECT_ADAPTIVE_CAPTURE_COST")
+                    .is_some_and(|v| v == "1");
         static NEXT_COST_CONTEXT: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
         let cost_context_id = cost_enabled
@@ -439,6 +441,21 @@ impl EffectGpuProfiler {
 
     /// Read-only prediction from previously completed scopes. No queries,
     /// training, or speculative draws are issued by admission.
+    pub(crate) fn predict_admission_capture(
+        &self,
+        scope: GraphTimingScope,
+        key: CaptureCostKey,
+    ) -> Option<u64> {
+        let ProfilerState::Active(active) = &self.state else {
+            return None;
+        };
+        active
+            .timing
+            .capture_cost_model
+            .as_ref()?
+            .predict_full_target(key, scope.scope_id)
+    }
+
     pub(crate) fn predict_admission_work(
         &self,
         scope: GraphTimingScope,

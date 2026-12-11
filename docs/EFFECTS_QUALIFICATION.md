@@ -627,6 +627,54 @@ history. P7 age/validation guards remain authoritative. No new timing
 queries, training passes in production, native DRM or release timing
 qualification. Policy remains opt-in; installed compositor unchanged.
 
+## P26 capture-aware admission qualification (2026-12-11)
+
+Same-binary debug GLES ABBA comparison, P25 enabled in both measured
+policies, P26 toggled internally. Each phase trains the existing profiler
+on 12 independent unshared ordinary frames at default budget, then destroys
+the GL cache and creates a 90 kB pool. 64 measured-policy frames per phase,
+first 16 excluded. Target-capture history enabled during training for both
+policies; only P26 updates it during measured execution. No additional
+production training frames or GPU waits are introduced.
+
+```bash
+TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1 cargo test --locked --bin oblivion-one benchmark_capture_aware_admission_cost_headless -- --ignored --nocapture --test-threads=1
+```
+
+RTX 3060 Ti / i5-10400F, interleaved 160x120 four-effect fixture. Each round
+has 304 GPU records (48 training and 256 benchmark frames), 96 post-warmup
+frames per policy and zero dropped/disjoint spans.
+
+| Round | Metric | P25 | P26 |
+| --- | --- | ---: | ---: |
+| 1 | Host p50/p95 (us) | 3186.020/4012.400 | 3646.776/5226.480 |
+| 1 | Graph GPU p50/p95 (us) | 1961.472/3033.088 | 2913.792/4099.072 |
+| 1 | Capture GPU p50/p95 (us) | 1783.296/2890.752 | 2776.576/3962.880 |
+| 2 | Host p50/p95 (us) | 5035.051/15364.074 | 5980.061/21188.331 |
+| 2 | Graph GPU p50/p95 (us) | 3460.608/10366.976 | 4808.704/19176.448 |
+| 2 | Capture GPU p50/p95 (us) | 3265.536/10226.688 | 4670.464/19046.400 |
+| Both | Evictions per 64-frame phase | 511 | 506 |
+| Both | Full capture-aware rankings | 0/96 | 96/96 |
+| 1 | Small/large owner group choices (frames) | 92/4 | 1/95 |
+| 2 | Small/large owner group choices (frames) | 83/13 | 2/94 |
+
+Small/large owners retain 24576/35840 bytes, respectively, with certified
+fallback peaks 69376/80640 bytes. Both fit the same hard limit; each
+executes 19 physical passes and 15 acquisitions. Full output bytes match
+independent execution. P26 changes the ranking substantially but GPU
+median regresses 48.5% and 39.0% in the two rounds. Large absolute timing
+variation precludes a precise causal latency claim; both rounds show
+unfavorable direction. Observed capture times can reflect residency and
+allocation-induced stalls, not just intrinsic work that would be avoided.
+The precise driver mechanism is unestablished. Unit tests verify recent
+full-target history, capture class isolation, stale and mismatched key
+rejection, and atomic fallback when any group cost is unavailable. Broad
+EGL suite: 1075 passed, zero failed, 31 ignored. The extension is limited
+to ordinary transient target Replay; persistent SceneCapture prediction
+remains unsupported. Keep experimental/off; do not promote based on these
+results. No release or native DRM qualification. Installed compositor
+unchanged.
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with
