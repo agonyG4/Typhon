@@ -2554,3 +2554,46 @@ P18.6 repeated stress, comparative measurements and deployment gate.
 Do not start another native compositor or acquire DRM master while
 the active session owns it. No installation, restart, modeset,
 trace configuration change or experimental feature activation.
+
+### P18.2 — provenance-bound release and live synthetic admission smoke
+
+Release build on existing target, cargo build --release --locked --bin
+oblivion-one --jobs 3, Rust 1.94.0, thin LTO, line tables, finished in
+4m11s with seven warnings. Git HEAD 389776f022b1f6a269532125862d8041b3d415cd,
+tracked-diff SHA-256 1d839ded6ff03d20204e496bec1e516d2173b127a93bb9a9b766defcecc2551e,
+22 untracked files fingerprinted, before/after fingerprints identical.
+These identify tracked changes/nonignored untracked files, not a hermetic
+build or every external dependency. Release SHA-256:
+c52213e99d471a1357c5c88db3146fe00812f7526fd6a4e069dad42961f96229.
+After user installation and session relaunch, PID 1021 /proc executable
+matches that SHA exactly, shell PID 1087 active, DP-1 1920x1080 164999 mHz
+10-bit, atomic worker transport. No modification of feature flags.
+
+Use an isolated mpv --no-config synthetic lavfi testsrc2 1920x1080
+120 Hz, no audio, 3s warmup and 7s aggregate counter intervals. Do not
+capture screen pixels or activate presentation/surface trace in a
+personal session; store only numeric counter deltas. All probe clients
+terminated after sampling. The initial harness aborted on doctor exit
+7 (warning-bearing valid JSON); fixed to parse successful/diagnostic
+responses. Evidence /tmp/typhon-p18-live.L19WsA/{samples,egl-samples}.jsonl.
+
+Vulkan gpu-next: fullscreen 840 and 835 worker submissions; windowed
+1088 and 1092. Zero worker rejections, zero direct presentations.
+A fullscreen diagnostic showed AB4H format_not_proven_opaque.
+EGL gpu with rgba8 FBO: fullscreen 841 submissions (840 enqueues,
+snapshot boundary), windowed 1075; no rejection. Fullscreen XRGB8888
+scene candidate eligible, 841 candidate checks, zero accepted; first
+runtime blocker scanout_allocation_unproven, last scanout_allocation_pool_unstable.
+This is not a KMS TEST_ONLY failure: buffer pool provenance/stability
+admission prevents the experiment from reaching actual direct submission.
+Do not weaken the NVIDIA allocation feedback contract or four-publication
+recovery gate to manufacture a successful benchmark. The synthetic workload
+does not yet qualify direct presentation. Overall 5771 observed worker
+submission deltas, zero worker rejection deltas; not an input-to-photon
+measurement, controlled direct-vs-composed A/B or trace qualification.
+P18.2 release provenance verified; direct workload and trace qualification
+still pending. Next use a dedicated opaque scanout allocation client
+that follows surface feedback and replaces its pool after the offer.
+Keep trace capture limited to a controlled test session/workload, not
+personal applications. No screenshot, content capture, restart or
+new installation during these tests.
