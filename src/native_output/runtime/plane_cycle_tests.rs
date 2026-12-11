@@ -82,6 +82,21 @@ fn predecessor(value: u64) -> crate::native_output::kms_worker::KmsCommitBundleI
     }
 }
 
+#[test]
+fn overlay_carrier_classification_preserves_primary_sidecar_route() {
+    let primary = predecessor(81);
+    assert!(!primary.is_overlay_only());
+    let mut combined = primary;
+    combined.overlay_transaction_id = Some(transaction_id(82));
+    assert!(!combined.is_overlay_only());
+    combined.cursor_transaction_id = Some(transaction_id(83));
+    assert!(!combined.is_overlay_only());
+    combined.primary_transaction_id = None;
+    assert!(combined.is_overlay_only());
+    combined.overlay_transaction_id = None;
+    assert!(!combined.is_overlay_only());
+}
+
 fn independent_hidden_sidecar(validation_base: KmsValidationBase) -> CursorSidecar {
     let target = target();
     let transaction = OutputTransaction::cursor_plane_delta(

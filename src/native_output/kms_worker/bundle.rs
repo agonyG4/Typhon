@@ -57,6 +57,14 @@ pub(crate) struct KmsCommitBundleIdentity {
     pub(crate) overlay_transaction_id: Option<OutputTransactionId>,
 }
 
+impl KmsCommitBundleIdentity {
+    /// An overlay carrier has no primary owner. A composed primary can
+    /// also carry overlay writes and must retain its primary routing.
+    pub(crate) const fn is_overlay_only(self) -> bool {
+        self.primary_transaction_id.is_none() && self.overlay_transaction_id.is_some()
+    }
+}
+
 impl KmsBundleOwners {
     pub(crate) fn new(
         primary: Option<KmsPrimaryOwner>,

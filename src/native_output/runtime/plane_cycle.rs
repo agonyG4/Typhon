@@ -524,7 +524,8 @@ fn prepare_plane_delta_with_presentation(
             WorkerQueueOutcome::Unavailable(KmsWorkerAdmissionError::QueueFull),
         ));
     }
-    if let Some(promoted) =
+    if !attachable_primary.is_some_and(|carrier| carrier.bundle_identity.is_overlay_only())
+        && let Some(promoted) =
         take_promotable_cursor_sidecar(worker, output_transactions.output_id(), output_generation, crtc_id, target)
     {
         let desired = match &promoted.assignment {
@@ -757,7 +758,12 @@ pub(super) fn try_offer_cursor_sidecar(
             return Err(error);
         }
     };
-    match worker.offer_cursor_sidecar(sidecar) {
+    let offered = if attachable_primary.bundle_identity.is_overlay_only() {
+        worker.offer_cursor_sidecar_for_overlay(sidecar, attachable_primary.bundle_identity)
+    } else {
+        worker.offer_cursor_sidecar(sidecar)
+    };
+    match offered {
         Ok(replaced) => {
             if let Some(replaced) = replaced {
                 if let Some(server) = server.as_deref_mut() {
