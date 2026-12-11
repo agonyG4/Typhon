@@ -516,7 +516,11 @@ pub(super) fn execute_graph_passes_inner(
         && !renderer.runtime.capture_in_progress
         && repaint_plan.is_some()
         && !format_diagnostic
-        && !renderer.runtime.effect_gpu_profiler.cost_model_enabled()
+        && (!renderer.runtime.effect_gpu_profiler.cost_model_enabled()
+            || renderer
+                .runtime
+                .effect_gpu_profiler
+                .physical_cost_formats_enabled())
         && super::super::resources::EffectGlResourceCache::supports_scalar_fp16(renderer.gl)
     {
         let full = selection.executed_passes.len() == graph.passes.len()
@@ -638,6 +642,9 @@ pub(super) fn execute_graph_passes_inner(
     let admission_cost_enabled = renderer.runtime.adaptive_admission_cost
         && graph_scope.is_some()
         && renderer.runtime.effect_gpu_profiler.cost_model_enabled()
+        // Counterfactual admission still uses nominal storage keys. Do not
+        // give it authority in a graph with compact physical allocations.
+        && compact_formats.is_empty()
         && !format_diagnostic;
     let capture_admission_predictor = |pass: &CompiledRenderPass, _: &EffectRegion| {
         if pass.kind != RenderPassKind::SurfaceCapture
@@ -1511,6 +1518,21 @@ pub(super) fn execute_graph_passes_inner(
                     let diagnostic = false;
                     if diagnostic {
                         None
+                    } else if renderer
+                        .runtime
+                        .effect_gpu_profiler
+                        .physical_cost_formats_enabled()
+                    {
+                        super::super::gpu_timing::CostWork::from_pass_with_storage(
+                            graph,
+                            physical_pass,
+                            &execution_damage.region,
+                            renderer.runtime.canonical_blur_semantics_policy
+                                == super::super::CanonicalBlurSemanticsPolicy::Canonical,
+                            // External output storage is not a pool binding;
+                            // exclude unknown storage from physical training.
+                            |t| textures.get(&t.id).map(|b| b.storage_bytes_per_pixel()),
+                        )
                     } else {
                         super::super::gpu_timing::CostWork::from_pass(
                             graph,

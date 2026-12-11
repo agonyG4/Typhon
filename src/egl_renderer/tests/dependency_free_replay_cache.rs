@@ -4173,18 +4173,26 @@ fn run_render_graph_audit_profile(qualified_only: bool) {
                 .effect_runtime
                 .effect_gpu_profiler
                 .cost_model_enabled();
-            if scalar && enabled && cost {
+            let physical_cost = harness
+                .renderer
+                .effect_runtime
+                .effect_gpu_profiler
+                .physical_cost_formats_enabled();
+            if scalar && enabled && cost && !physical_cost {
                 assert_eq!(stats.compact_texture_bindings, 0);
             }
             if scalar
                 && enabled
-                && !cost
+                && (!cost || physical_cost)
                 && harness
                     .gl
                     .supported_extensions()
                     .contains("GL_EXT_color_buffer_float")
             {
                 assert!(stats.compact_texture_bindings > 0);
+                if physical_cost {
+                    assert!(stats.cost_eligible_passes > 0);
+                }
             }
             println!(
                 "combined_profile scalar={scalar} budget={budget} enabled={enabled} cost={cost} passes={} shared_chains={} compact={} peak={} calibrated={} pressure_checked={} bypassed={}",
@@ -4342,4 +4350,74 @@ fn qualify_render_graph_release_profiles() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "manual P34 physical cost and sampled timing qualification"]
+fn qualify_physical_gpu_cost_sampling_headless() {
+    let fixture = native_three_checkpoint_fixture();
+    let (graph, registry) = adaptive_texture_format_graph_with_instances(fixture, true, 2, 2);
+    let full = EffectRegion::from_rect(fixture.output_bounds);
+    let sig = signatures(fixture.scene, None);
+    let mut harness = new_regional_replay_harness(fixture);
+    harness.renderer.set_effect_registry(registry);
+    let rt = &mut harness.renderer.effect_runtime;
+    assert!(rt.effect_gpu_profiler.physical_cost_formats_enabled());
+    assert!(
+        harness
+            .gl
+            .supported_extensions()
+            .contains("GL_EXT_color_buffer_float")
+    );
+    rt.adaptive_texture_formats = true;
+    rt.gpu_aware_residency = false;
+    rt.adaptive_admission_cost = false;
+    rt.capture_aware_admission_cost = false;
+    rt.physical_plan_memo = true;
+    let mut reference: Option<Vec<u8>> = None;
+    let mut sampled = 0;
+    let interval = std::env::var("TYPHON_EFFECT_GPU_SAMPLE_INTERVAL")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    for frame in 1..=64u64 {
+        let trace = effects::EffectExecutionTrace::disabled_for_test().with_frame_context(
+            Some(frame),
+            None,
+            None,
+            None,
+        );
+        harness.renderer.effect_runtime.effect_trace = trace;
+        let start = std::time::Instant::now();
+        let stats = render_root_frame(&mut harness, fixture, &graph, &sig, &full, true).unwrap();
+        let host = start.elapsed().as_nanos();
+        unsafe {
+            harness.gl.finish();
+        }
+        harness
+            .renderer
+            .effect_runtime
+            .effect_gpu_profiler
+            .collect(&harness.gl, &trace);
+        let metrics = harness.renderer.effect_runtime.effect_resources.metrics();
+        assert_eq!(metrics.checked_out_texture_count, 0);
+        assert!(stats.compact_texture_bindings > 0);
+        let observed = stats.cost_eligible_passes > 0;
+        assert_eq!(observed, frame <= 8 || (frame - 8) % interval == 0);
+        sampled += usize::from(observed);
+        let pixels = read_diagnostic_pixels(&harness);
+        if let Some(expected) = reference.as_ref() {
+            assert_pixel_buffers_match(expected, &pixels);
+        } else {
+            reference = Some(pixels);
+        }
+        println!(
+            "p34_sampling frame={frame} interval={interval} host_ns={host} sampled={observed} eligible={} predicted={} compact={} peak={}",
+            stats.cost_eligible_passes,
+            stats.cost_predicted_passes,
+            stats.compact_texture_bindings,
+            metrics.peak_bytes
+        );
+    }
+    assert_eq!(sampled, 8 + 56 / interval as usize);
 }

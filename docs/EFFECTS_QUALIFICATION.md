@@ -1170,6 +1170,52 @@ rankings agree; deterministic guard and forecast-equivalence tests
 remain authoritative. No running compositor, installed binary or
 unrelated launcher/worktree changes are modified by this commit.
 
+## P34 sampled physical GPU cost qualification (2026-12-11)
+
+Two opt-in diagnostic controls address P7 overhead and its exclusion
+of P21. Physical feature extraction uses realized graph pool bindings;
+R16F and RGBA16F buckets differ, and external/unbound storage is not
+guessed. The counterfactual admission predictor remains disabled in
+graphs with compact-format allocations. Standalone P7 observation
+supports a fixed interval (1-16) after eight eligible graph attempts.
+Skipped attempts advance the history age clock; dependent residency,
+admission, capture-history and stall-diagnostic policies retain
+continuous measurement. This is sampling rather than a learned cadence.
+No change to qualified defaults or scheduler authority.
+
+Debug GLES ABBA (intervals 1/4/4/1), same binary, fresh context each
+phase, scalar two-effect 160x120 fixture on RTX 3060 Ti / i5-10400F,
+64 frames per phase; discard first 16 for latency. Both policies enable
+physical cost and scalar formats. The test finishes GL outside host
+timing, checks every frame against the phase pixel reference, and
+validates sample cadence, compact bindings and zero outstanding leases.
+
+| Metric | Interval 1 | Interval 4 |
+| --- | ---: | ---: |
+| Graph records (all frames) | 128/128 | 44/128 |
+| Measured graph records (post-warmup) | 96/96 | 24/96 |
+| Host p50/p95 (us, all post-warmup frames) | 1278.629/1437.970 | 1127.422/1281.714 |
+| GPU p50/p95 (us, sampled post-warmup only) | 95.232/102.400 | 95.232/95.232 |
+| Eligible/predicted passes (post-warmup) | 960/960 | 240/240 |
+| Estimated pool peak (bytes) | 29680 | 29680 |
+
+All 172 observed records match the intended frame IDs; no dropped or
+disjoint spans. Host median decreased 11.8% in this debug workload.
+GPU sample percentiles are not directly paired across all frames.
+Deterministic sampling may alias periodic workloads; the P7 continuous
+path remains the reference. No release or native pacing claim.
+The separate combined-profile regression with P7 and physical storage
+enabled passed all 96 frames, including the scalar case with ten compact
+bindings, 64960 -> 29680 estimated peak bytes and exact reference pixels.
+Two unit tests verify bucket isolation, unknown storage rejection,
+warmup/stride and skipped-scope aging. Existing nominal observation
+remains available.
+
+```bash
+TYPHON_EFFECT_PROFILE=off TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_COST_PHYSICAL_FORMATS=1 TYPHON_EFFECT_GPU_SAMPLE_INTERVAL=4 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=0 TYPHON_EFFECT_ADAPTIVE_CAPTURE_COST=0 TYPHON_EFFECT_REGIONAL_REPLAY_CAPTURE=0 cargo test --locked --bin oblivion-one qualify_physical_gpu_cost_sampling_headless -- --ignored --nocapture --test-threads=1
+# Repeat with interval 1; continuous observation is the reference.
+```
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

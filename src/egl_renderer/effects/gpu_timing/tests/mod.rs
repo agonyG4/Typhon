@@ -421,3 +421,19 @@ fn capture_admission_churn_exclusion_is_scoped_and_does_not_disable_persistent_s
     assert!(a.capture_cost_samples.is_some());
     assert!(b.capture_cost_samples.is_some());
 }
+
+#[test]
+fn gpu_scope_sampling_warmup_stride_and_age_are_bounded() {
+    let mut sampler = GraphScopeSampler::from_interval(4);
+    let observed = (1..=24).filter(|_| sampler.sample()).collect::<Vec<_>>();
+    assert_eq!(observed, [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24]);
+    let mut invalid = GraphScopeSampler::from_interval(17);
+    assert!((0..32).all(|_| invalid.sample()));
+    let mut state = TimingState::active_for_test(8);
+    let first = state.begin_scope(Some(1)).unwrap();
+    state.skip_scope();
+    state.skip_scope();
+    let next = state.begin_scope(Some(4)).unwrap();
+    assert_eq!(next.scope_id, first.scope_id + 3);
+    assert_eq!(state.aggregates.len(), 2);
+}

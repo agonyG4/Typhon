@@ -185,7 +185,33 @@ fn observe_disjoint(timing: &mut TimingState, disjoint: bool) -> bool {
     }
 }
 
+/// First eight eligible graphs are observed, then one in N. This is
+/// opt-in diagnostic sampling, not a scheduling or completion authority.
+#[derive(Debug, Default)]
+struct GraphScopeSampler {
+    attempts: u64,
+    interval: u64,
+}
+impl GraphScopeSampler {
+    fn from_interval(interval: u64) -> Self {
+        Self {
+            attempts: 0,
+            interval: if (1..=16).contains(&interval) {
+                interval
+            } else {
+                1
+            },
+        }
+    }
+    fn sample(&mut self) -> bool {
+        self.attempts = self.attempts.saturating_add(1);
+        self.attempts <= 8 || self.interval <= 1 || (self.attempts - 8) % self.interval == 0
+    }
+}
+
 struct ActiveProfiler {
+    physical_cost_formats: bool,
+    sampler: GraphScopeSampler,
     cost_context_id: Option<u64>,
     path: TimestampPath,
     queries: Vec<QueryPair>,
@@ -407,6 +433,15 @@ impl EffectGpuProfiler {
         Self {
             state: ProfilerState::Active(ActiveProfiler {
                 cost_context_id,
+                physical_cost_formats: cost_enabled
+                    && std::env::var_os("TYPHON_EFFECT_COST_PHYSICAL_FORMATS")
+                        .is_some_and(|v| v == "1"),
+                sampler: GraphScopeSampler::from_interval(
+                    std::env::var("TYPHON_EFFECT_GPU_SAMPLE_INTERVAL")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(1),
+                ),
                 path,
                 queries,
                 timing: TimingState::active(span_capacity)
@@ -437,6 +472,10 @@ impl EffectGpuProfiler {
 
     pub(crate) fn cost_model_enabled(&self) -> bool {
         matches!(&self.state, ProfilerState::Active(active) if active.timing.cost_model.is_some())
+    }
+
+    pub(crate) fn physical_cost_formats_enabled(&self) -> bool {
+        matches!(&self.state,ProfilerState::Active(active) if active.physical_cost_formats)
     }
 
     /// Read-only prediction from previously completed scopes. No queries,
@@ -615,6 +654,27 @@ impl EffectGpuProfiler {
         frame_id: Option<u64>,
     ) -> Option<GraphTimingScope> {
         self.begin_scope_with_role(gl, frame_id, TimingScopeRole::EffectGraph)
+    }
+
+    pub(crate) fn begin_graph_with_sampling(
+        &mut self,
+        gl: &glow::Context,
+        frame_id: Option<u64>,
+        allow_sampling: bool,
+    ) -> Option<GraphTimingScope> {
+        if let ProfilerState::Active(active) = &mut self.state
+            && allow_sampling
+            && active.timing.cost_model.is_some()
+            && active.timing.capture_cost_model.is_none()
+            && active.timing.residency_completions.is_none()
+            && !active.stall_diagnostics_enabled
+            && !active.sampler.sample()
+        {
+            // Advance the age clock even when no query is issued.
+            active.timing.skip_scope();
+            return None;
+        }
+        self.begin_graph(gl, frame_id)
     }
 
     pub(crate) fn begin_precomputed_build(
@@ -1056,6 +1116,8 @@ impl EffectGpuProfiler {
         Self {
             state: ProfilerState::Active(ActiveProfiler {
                 cost_context_id: None,
+                physical_cost_formats: false,
+                sampler: GraphScopeSampler::from_interval(1),
                 path: TimestampPath::DesktopCore(QueryTargetFunction {
                     function: test_queryiv,
                     target: glow::TIMESTAMP,

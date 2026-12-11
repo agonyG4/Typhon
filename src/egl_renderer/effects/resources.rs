@@ -427,6 +427,10 @@ impl GraphTextureBinding {
         }
     }
 
+    pub(crate) fn storage_bytes_per_pixel(&self) -> u8 {
+        self.texture.key.format.bytes_per_pixel() as u8
+    }
+
     pub(crate) fn ownership(&self) -> GraphTextureBindingOwnership {
         self.ownership
     }

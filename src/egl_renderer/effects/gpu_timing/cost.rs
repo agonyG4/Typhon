@@ -1,8 +1,8 @@
 //! Opt-in, observation-only GPU cost model. It consumes already available
 //! asynchronous timestamps, never creates queries or waits for the GPU.
 use oblivion_one::effects::{
-    CompiledFrameGraph, CompiledRenderPass, EffectNodeKind, EffectRegion, GraphTextureSource,
-    RenderPassKind, logical_rect_to_physical_coverage,
+    CompiledFrameGraph, CompiledRenderPass, EffectNodeKind, EffectRegion, GraphTexturePlan,
+    GraphTextureSource, RenderPassKind, logical_rect_to_physical_coverage,
 };
 use rustc_hash::FxHashMap;
 
@@ -38,6 +38,23 @@ impl CostWork {
         pass: &CompiledRenderPass,
         damage: &EffectRegion,
         canonical: bool,
+    ) -> Option<Self> {
+        Self::from_pass_with_storage(graph, pass, damage, canonical, |texture| {
+            Some(match texture.source {
+                GraphTextureSource::Intermediate | GraphTextureSource::PrecomputedBackdrop => 8,
+                _ => 4,
+            })
+        })
+    }
+
+    /// Use the actual realized storage class, not the logical texture role.
+    /// Missing physical evidence excludes a sample rather than guessing.
+    pub(crate) fn from_pass_with_storage(
+        graph: &CompiledFrameGraph,
+        pass: &CompiledRenderPass,
+        damage: &EffectRegion,
+        canonical: bool,
+        mut bytes_per_pixel: impl FnMut(&GraphTexturePlan) -> Option<u8>,
     ) -> Option<Self> {
         if damage.is_empty() {
             return None;
@@ -89,23 +106,17 @@ impl CostWork {
         if pass.inputs.is_empty() {
             return None;
         }
-        let bytes_per_pixel = |source: GraphTextureSource| -> u8 {
-            match source {
-                GraphTextureSource::Intermediate | GraphTextureSource::PrecomputedBackdrop => 8,
-                _ => 4,
-            }
-        };
         let mut input_bytes = 0u16;
         for &id in &pass.inputs {
             let input = super::super::resources::find_graph_texture(graph, id)?;
-            input_bytes = input_bytes.checked_add(u16::from(bytes_per_pixel(input.source)))?;
+            input_bytes = input_bytes.checked_add(u16::from(bytes_per_pixel(input)?))?;
             // Downsample decoding cost and texture format are distinct.
             if input.working_space == oblivion_one::effects::EffectWorkingSpace::OutputEncodedSrgb {
                 flags |= 1 << 11;
             }
         }
         let sample_bpp = input_bytes.checked_mul(taps)?;
-        let write_bpp = bytes_per_pixel(output.source);
+        let write_bpp = bytes_per_pixel(output)?;
         let (pixels, rects) = if damage.bounding_rect().is_none() {
             (
                 u64::from(output.width).checked_mul(u64::from(output.height))?,
@@ -504,6 +515,34 @@ mod tests {
         }));
         assert!(
             CostWork::from_pass(&graph, &graph.passes[0], &graph.passes[0].damage, true).is_none()
+        );
+    }
+
+    #[test]
+    fn physical_gpu_cost_storage_separates_compact_and_ordinary_buckets() {
+        let graph = fixture();
+        let pass = &graph.passes[0];
+        let regular = CostWork::from_pass(&graph, pass, &pass.damage, true).unwrap();
+        let compact = CostWork::from_pass_with_storage(&graph, pass, &pass.damage, true, |t| {
+            Some(if t.source == GraphTextureSource::Intermediate {
+                2
+            } else {
+                4
+            })
+        })
+        .unwrap();
+        assert_eq!(compact.physical_pixels, regular.physical_pixels);
+        assert_eq!(compact.sample_bytes, regular.sample_bytes);
+        assert_eq!(compact.write_bytes * 4, regular.write_bytes);
+        assert_ne!(regular.key, compact.key);
+        let mut model = GpuCostModel::default();
+        for scope in 1..=4 {
+            model.observe(regular, 4000, scope);
+        }
+        assert!(model.estimate(regular, 5).is_some());
+        assert_eq!(model.estimate(compact, 5), None);
+        assert!(
+            CostWork::from_pass_with_storage(&graph, pass, &pass.damage, true, |_| None).is_none()
         );
     }
 

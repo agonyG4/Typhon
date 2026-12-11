@@ -133,6 +133,10 @@ impl TimingState {
         }
     }
 
+    pub(super) fn skip_scope(&mut self) {
+        self.next_scope_id = self.next_scope_id.saturating_add(1);
+    }
+
     #[cfg(test)]
     pub(super) fn begin_scope(&mut self, frame_id: Option<u64>) -> Option<GraphTimingScope> {
         self.begin_scope_with_role(frame_id, TimingScopeRole::EffectGraph)

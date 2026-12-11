@@ -640,7 +640,13 @@ fn execute_prepared_effect_graph_core_impl(
             context
                 .runtime
                 .effect_gpu_profiler
-                .begin_graph(context.gl, context.runtime.effect_trace.frame_id())
+                .begin_graph_with_sampling(
+                    context.gl,
+                    context.runtime.effect_trace.frame_id(),
+                    !context.runtime.gpu_aware_residency
+                        && !context.runtime.adaptive_admission_cost
+                        && !context.runtime.capture_aware_admission_cost,
+                )
         })
         .flatten();
     if context.runtime.gpu_aware_residency
