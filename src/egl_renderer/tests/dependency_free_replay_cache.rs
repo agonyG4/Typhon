@@ -3904,6 +3904,12 @@ fn benchmark_lazy_residency_forecast_headless() {
     admission_residency_benchmark(&[4, 5, 5, 4]);
 }
 
+#[test]
+#[ignore = "manual opportunity-gated calibrated admission A/B"]
+fn benchmark_opportunity_admission_cost_headless() {
+    admission_residency_benchmark(&[5, 6, 6, 5]);
+}
+
 fn admission_residency_benchmark(modes: &[u8]) {
     let fixture = native_three_checkpoint_fixture();
     let (graph, registry) = selective_admission_graph(fixture);
@@ -3973,7 +3979,9 @@ fn admission_residency_benchmark(modes: &[u8]) {
             .renderer
             .effect_runtime
             .incremental_residency_forecast = mode >= 4;
-        harness.renderer.effect_runtime.lazy_residency_forecast = mode == 5;
+        harness.renderer.effect_runtime.lazy_residency_forecast = mode >= 5;
+        harness.renderer.effect_runtime.opportunity_admission_cost = mode == 6;
+        let mut cost_bypassed = 0;
         let mut bypassed = 0;
         let mut forecasts = 0;
         let mut checked = 0;
@@ -4005,7 +4013,17 @@ fn admission_residency_benchmark(modes: &[u8]) {
             calibrated += usize::from(stats.capture_aware_admission_cost_used);
             checked += usize::from(stats.pressure_admission_checked);
             rejected += usize::from(stats.pressure_admission_rejected);
-            assert!(stats.adaptive_admission_cost_used);
+            if stats.admission_cost_bypassed {
+                cost_bypassed += 1;
+                assert_eq!(mode, 6);
+                assert!(!stats.adaptive_admission_cost_used);
+                assert!(!stats.capture_aware_admission_cost_used);
+                assert!(!stats.pressure_admission_checked);
+                assert!(stats.residency_admission_forecasts.is_none());
+                assert_eq!(stats.shared_admitted_owner_bytes, 24576);
+            } else {
+                assert!(stats.adaptive_admission_cost_used);
+            }
             assert_eq!(stats.whole_chain_reuses, 1);
             assert_eq!(
                 stats.incremental_admission_used,
@@ -4018,7 +4036,7 @@ fn admission_residency_benchmark(modes: &[u8]) {
             }
             if stats.residency_forecast_bypassed {
                 bypassed += 1;
-                assert_eq!(mode, 5);
+                assert!(mode >= 5);
                 assert!(stats.pressure_admission_checked);
                 assert!(!stats.capture_aware_admission_cost_used);
                 assert!(!stats.residency_admission_rejected);
@@ -4053,7 +4071,7 @@ fn admission_residency_benchmark(modes: &[u8]) {
                 );
             }
             println!(
-                "pressure_admission_bench frame={frame} mode={mode} warmup={} host_ns={host} calibrated={} owner_bytes={} fallback_peak={:?} passes={} acquisitions={} evictions={} predicted_passes={} checked={} rejected={} bypassed={} forecast={}",
+                "pressure_admission_bench frame={frame} mode={mode} warmup={} host_ns={host} calibrated={} owner_bytes={} fallback_peak={:?} passes={} acquisitions={} evictions={} predicted_passes={} checked={} rejected={} bypassed={} forecast={} cost_bypassed={}",
                 i < 16,
                 stats.capture_aware_admission_cost_used,
                 stats.shared_admitted_owner_bytes,
@@ -4065,11 +4083,12 @@ fn admission_residency_benchmark(modes: &[u8]) {
                 stats.pressure_admission_checked,
                 stats.pressure_admission_rejected,
                 stats.residency_forecast_bypassed,
-                stats.residency_admission_forecasts.is_some()
+                stats.residency_admission_forecasts.is_some(),
+                stats.admission_cost_bypassed
             );
         }
-        if mode == 5 {
-            assert!(bypassed > 0);
+        if mode >= 5 {
+            assert!(bypassed + cost_bypassed > 0);
             assert_eq!(forecasts + bypassed, checked);
         } else if mode >= 3 {
             assert!(forecasts > 0, "eligible residency forecast never produced");
@@ -4077,7 +4096,7 @@ fn admission_residency_benchmark(modes: &[u8]) {
             assert_eq!(forecasts, 0);
         }
         if mode >= 2 {
-            assert_eq!(checked, 64);
+            assert_eq!(checked + cost_bypassed, 64);
             // Clean capture history can legitimately lead both rankings to
             // the same owner set. Do not require a stochastic rejection in
             // a latency benchmark. The deterministic pressure-guard test

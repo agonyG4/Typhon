@@ -1316,6 +1316,53 @@ Full EGL regression suite: 1093 passed, 0 failed, 43 ignored.
 TYPHON_EFFECT_PROFILE=off TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=0 cargo test --locked --bin oblivion-one benchmark_unified_physical_plan_headless -- --ignored --nocapture --test-threads=1
 ```
 
+## P37 opportunity-gated admission cost qualification (2026-12-11)
+
+Opt-in P37 restricts the calibrated pressure path to potentially
+competitive choices. When exactly two groups have nonzero work
+and retained bytes, a strict greater-than-2x separation of nominal
+work-per-byte ratios bypasses both cost predictors, the alternative
+pressure envelope and the residency forecast. The exact nominal
+admission path and hard budget remain unchanged. This is a heuristic,
+not a proof of GPU-time dominance. Three or more groups, equal or
+nearby scores and invalid inputs retain the original calibrated
+path. No implicit prerequisites or default changes.
+
+The boundary test covers equal and near ratios, exact 2x, strict
+greater-than-2x, unequal bytes, reversed order, zero work/bytes,
+one/three groups and large cross-products. The deterministic P27
+pressure guard test also passed. The full graph test compares
+P30 (mode 5) vs P30+P37 (mode 6) with P25-P29 active, same debug
+binary, 12 training frames per phase, ABBA, 64 frames per phase
+and first 16 excluded, 90 kB pool, RTX 3060 Ti/i5-10400F.
+304 GPU records including 48 training frames; no missing, dropped
+or disjoint spans. Pixel, budget and lease invariants passed.
+
+| Metric | P30 | P30+P37 |
+| --- | ---: | ---: |
+| Host p50/p95 (us) | 3093.167/4581.210 | 3129.530/3664.030 |
+| GPU p50/p95 (us) | 1926.144/3040.256 | 1920.512/2714.624 |
+| P37 bypasses (96 measured frames) | 0 | 0 |
+| P27 pressure comparisons | 96 | 96 |
+| P30 residency forecast bypasses | 96 | 96 |
+| Small/large owner choices | 91/5 | 89/7 |
+| Passes/acquisitions | 19/15 | 19/15 |
+
+The fixture's two groups remained nominally competitive: P37 never
+bypassed calibration. Timing differences cannot be credited to
+P37, and independent adaptive histories change the selected group
+on some frames. The positive bypass condition is unit-tested but
+not yet exercised in a representative GLES workload. No demonstrated
+frame-time improvement; keep off pending a positive workload and
+release qualification. Per-owner cost pass lists and continuous
+GPU instrumentation still exist with P25 enabled. The ratio threshold
+is intentionally not tuned to force a benchmark hit.
+
+Reproduce:
+```bash
+TYPHON_EFFECT_PROFILE=off TYPHON_EFFECT_GPU_TIMING=1 TYPHON_EFFECT_GPU_COST_MODEL=1 TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST=1 cargo test --locked --bin oblivion-one benchmark_opportunity_admission_cost_headless -- --ignored --nocapture --test-threads=1
+```
+
 ## Regional causal demand planner
 
 The experimental runtime demand planner is selected with

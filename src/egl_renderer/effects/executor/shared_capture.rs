@@ -182,6 +182,25 @@ fn incremental_envelope_worthwhile(scan_items: usize, trials: usize, guarded: bo
     guarded || scan_items > 128 || trials > 2
 }
 
+/// Deliberately conservative heuristic, not a bound on GPU cost. Only a
+/// two-group comparison with a strict >2x nominal efficiency gap is
+/// decisive enough to skip calibration. Integer cross-products avoid
+/// division and preserve ties. Overflow of the doubled product means
+/// the dominance test cannot succeed.
+fn nominal_admission_decisive(groups: &[AdmissionGroup]) -> bool {
+    let [a, b] = groups else {
+        return false;
+    };
+    if a.bytes == 0 || b.bytes == 0 || a.work == 0 || b.work == 0 {
+        return false;
+    }
+    let x = u128::from(a.work) * u128::from(b.bytes);
+    let y = u128::from(b.work) * u128::from(a.bytes);
+    x.min(y)
+        .checked_mul(2)
+        .is_some_and(|limit| x.max(y) > limit)
+}
+
 fn residency_forecast_needed(lazy: bool, identical: bool, pressure_approved: bool) -> bool {
     !lazy || (!identical && pressure_approved)
 }
@@ -267,6 +286,8 @@ pub(super) struct SharedCapturePlan {
     incremental_budget: bool,
     incremental_admission_used: bool,
     adaptive_cost_ranking_used: bool,
+    opportunity_admission: bool,
+    admission_cost_bypassed: bool,
     capture_cost_ranking_used: bool,
     pressure_guard: bool,
     pressure_guard_checked: bool,
@@ -334,6 +355,7 @@ impl SharedCapturePlan {
             adaptive_budget: renderer.runtime.adaptive_graph_resources,
             selective_budget: renderer.runtime.selective_resource_admission,
             incremental_budget: renderer.runtime.incremental_resource_admission,
+            opportunity_admission: renderer.runtime.opportunity_admission_cost,
             pressure_guard: renderer.runtime.pressure_aware_admission,
             residency_guard: renderer.runtime.residency_aware_admission,
             incremental_residency: renderer.runtime.incremental_residency_forecast,
@@ -1046,6 +1068,9 @@ impl SharedCapturePlan {
         self.fallback_peak_bytes
     }
 
+    pub(super) fn admission_cost_bypassed(&self) -> bool {
+        self.admission_cost_bypassed
+    }
     pub(super) fn adaptive_cost_ranking_used(&self) -> bool {
         self.adaptive_cost_ranking_used
     }
@@ -1196,6 +1221,16 @@ impl SharedCapturePlan {
             && groups.len() > 1
         {
             let count = groups.len();
+            // Opt-in gate only withdraws authority from experimental
+            // calibrated selection. It never relaxes the nominal budget.
+            self.admission_cost_bypassed = self.opportunity_admission
+                && predictor.is_some()
+                && nominal_admission_decisive(&groups);
+            let (predictor, capture_predictor) = if self.admission_cost_bypassed {
+                (None, None)
+            } else {
+                (predictor, capture_predictor)
+            };
             let scan_items = graph
                 .passes
                 .len()
@@ -1610,6 +1645,32 @@ mod admission_tests {
         assert!(incremental_envelope_worthwhile(129, 2, false));
         assert!(incremental_envelope_worthwhile(128, 3, false));
         assert!(incremental_envelope_worthwhile(64, 2, true));
+    }
+
+    #[test]
+    fn opportunity_admission_requires_strict_two_group_dominance() {
+        let a = group(&[1], 40, 100, 0);
+        for (bytes, work, expected) in [
+            (40, 201, true),
+            (40, 200, false),
+            (40, 199, false),
+            (80, 400, false),
+            (80, 401, true),
+            (0, 100, false),
+            (40, 0, false),
+        ] {
+            let b = group(&[2], bytes, work, 1);
+            assert_eq!(
+                nominal_admission_decisive(&[a.clone(), b.clone()]),
+                expected
+            );
+            assert_eq!(nominal_admission_decisive(&[b, a.clone()]), expected);
+        }
+        assert!(!nominal_admission_decisive(&[a.clone()]));
+        assert!(!nominal_admission_decisive(&[a.clone(), a.clone(), a]));
+        let a = group(&[1], u64::MAX, u64::MAX, 0);
+        let b = group(&[2], u64::MAX, u64::MAX, 1);
+        assert!(!nominal_admission_decisive(&[a, b]));
     }
 
     #[test]

@@ -37,6 +37,7 @@ struct EffectStartupPolicies {
     unified_physical_plan: bool,
     incremental_resource_admission: bool,
     adaptive_admission_cost: bool,
+    opportunity_admission_cost: bool,
     capture_aware_admission_cost: bool,
     pressure_aware_admission: bool,
     residency_aware_admission: bool,
@@ -121,6 +122,11 @@ impl EffectStartupPolicies {
             selective_resource_admission && gpu_timing && gpu_cost_model,
             "selective admission and GPU timing/cost model",
         );
+        let opportunity_admission_cost = qualify(
+            "TYPHON_EFFECT_OPPORTUNITY_ADMISSION_COST",
+            adaptive_admission_cost,
+            "adaptive admission cost",
+        );
         // A requested stricter residency guard must not silently disappear
         // and thereby give P26 authority it would not otherwise have.
         let residency_requested = requested("TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION");
@@ -171,6 +177,7 @@ impl EffectStartupPolicies {
             unified_physical_plan,
             incremental_resource_admission,
             adaptive_admission_cost,
+            opportunity_admission_cost,
             capture_aware_admission_cost,
             pressure_aware_admission,
             residency_aware_admission,
@@ -268,6 +275,7 @@ pub(in crate::egl_renderer) struct EffectRuntime {
     pub(in crate::egl_renderer) unified_physical_plan: bool,
     pub(in crate::egl_renderer) incremental_resource_admission: bool,
     pub(in crate::egl_renderer) adaptive_admission_cost: bool,
+    pub(in crate::egl_renderer) opportunity_admission_cost: bool,
     pub(in crate::egl_renderer) capture_aware_admission_cost: bool,
     pub(in crate::egl_renderer) pressure_aware_admission: bool,
     pub(in crate::egl_renderer) residency_aware_admission: bool,
@@ -414,6 +422,7 @@ impl EffectRuntime {
             unified_physical_plan: startup.unified_physical_plan,
             incremental_resource_admission: startup.incremental_resource_admission,
             adaptive_admission_cost: startup.adaptive_admission_cost,
+            opportunity_admission_cost: startup.opportunity_admission_cost,
             capture_aware_admission_cost: startup.capture_aware_admission_cost,
             pressure_aware_admission: startup.pressure_aware_admission,
             residency_aware_admission: startup.residency_aware_admission,
@@ -455,6 +464,7 @@ impl EffectRuntime {
         self.unified_physical_plan = startup.unified_physical_plan;
         self.incremental_resource_admission = startup.incremental_resource_admission;
         self.adaptive_admission_cost = startup.adaptive_admission_cost;
+        self.opportunity_admission_cost = startup.opportunity_admission_cost;
         self.capture_aware_admission_cost = startup.capture_aware_admission_cost;
         self.pressure_aware_admission = startup.pressure_aware_admission;
         self.residency_aware_admission = startup.residency_aware_admission;

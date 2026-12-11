@@ -25,6 +25,7 @@ pub(crate) struct EffectExecutionStats {
     pub shared_admitted_groups: usize,
     pub incremental_admission_used: bool,
     pub adaptive_admission_cost_used: bool,
+    pub admission_cost_bypassed: bool,
     pub capture_aware_admission_cost_used: bool,
     pub pressure_admission_checked: bool,
     pub pressure_admission_rejected: bool,

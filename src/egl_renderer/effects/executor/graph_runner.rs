@@ -721,6 +721,7 @@ pub(super) fn execute_graph_passes_inner(
     }
     stats.capture_aware_admission_cost_used = shared_captures.capture_cost_ranking_used();
     stats.adaptive_admission_cost_used = shared_captures.adaptive_cost_ranking_used();
+    stats.admission_cost_bypassed = shared_captures.admission_cost_bypassed();
     stats.shared_fallback_peak_bytes = shared_captures.fallback_peak_bytes();
     stats.shared_owner_bytes = shared_captures.held_bytes();
     stats.incremental_admission_used = shared_captures.incremental_admission_used();
@@ -730,7 +731,7 @@ pub(super) fn execute_graph_passes_inner(
         stats.shared_admitted_owner_bytes = shared_captures.admitted_owner_bytes();
         if renderer.runtime.effect_trace.enabled() {
             eprintln!(
-                "typhon effect: event=shared_resource_admission groups={} admitted={} owner_bytes={} admitted_bytes={} fallback_peak={:?} calibrated={} capture_calibrated={} pressure_checked={} pressure_rejected={}",
+                "typhon effect: event=shared_resource_admission groups={} admitted={} owner_bytes={} admitted_bytes={} fallback_peak={:?} calibrated={} capture_calibrated={} pressure_checked={} pressure_rejected={} cost_bypassed={}",
                 stats.shared_admission_groups,
                 stats.shared_admitted_groups,
                 stats.shared_owner_bytes,
@@ -739,7 +740,8 @@ pub(super) fn execute_graph_passes_inner(
                 stats.adaptive_admission_cost_used,
                 stats.capture_aware_admission_cost_used,
                 stats.pressure_admission_checked,
-                stats.pressure_admission_rejected
+                stats.pressure_admission_rejected,
+                stats.admission_cost_bypassed
             );
         }
     }

@@ -682,6 +682,27 @@ No rendered contents or dynamic sharing decision is persisted.
 Lifecycle execution already uses a single lookup. The policy is
 experimental, not part of the qualified default profile.
 
+### Opportunity-gated admission cost
+
+P37 adds `TYPHON_EFFECT_OPPORTUNITY_ADMISSION_COST=1`, requiring
+P25 and its existing timing/model prerequisites. Only in the
+selective admission pressure path, with exactly two nonzero-work,
+nonzero-byte groups, skip calibrated ranking when the larger nominal
+work-per-retained-byte ratio exceeds twice the smaller one. The
+integer comparison is checked and order-independent. Equal/nearby
+scores, larger candidate sets and invalid scores keep the original
+calibration path. No model prediction, alternative envelope or
+residency simulation is needed when bypassed; the ordinary exact
+budget certification and deterministic nominal ranking still run.
+
+This is an experimental heuristic, not a mathematical bound on
+actual GPU time. A nominally dominant group may be inferior under
+driver stalls or other workloads. Cost-model observation and the
+per-owner pass lists still exist when P25 is enabled. Telemetry
+`admission_cost_bypassed` counts selective decisions that skip the
+calibrated policy, not all-fit graphs. P37 does not activate P25 or
+any other dependency implicitly. Qualified defaults are unchanged.
+
 ## Runtime policy switches
 
 Startup resolves the experimental policy dependencies before execution. A
@@ -733,6 +754,7 @@ when the variable is unset.
 | `TYPHON_EFFECT_RESIDENCY_AWARE_ADMISSION` | `1` | unset | Extends P27 with a bounded metadata-only LRU churn forecast and additional non-regression guard. |
 | `TYPHON_EFFECT_PRESSURE_AWARE_ADMISSION` | `1` | unset | Guards P26 with P25 and P24; requires no increase in conservative memory pressure proxies and a predicted benefit margin. |
 | `TYPHON_EFFECT_CAPTURE_AWARE_ADMISSION_COST` | `1` | unset | Requires P25, P24 and explicitly enabled P27 pressure guard; experimental complete target capture plus blur cost ranking; not qualified for promotion. |
+| `TYPHON_EFFECT_OPPORTUNITY_ADMISSION_COST` | `1` | unset | Requires P25; skips calibration for exactly two groups with strict >2x nominal efficiency separation. |
 | `TYPHON_EFFECT_ADAPTIVE_ADMISSION_COST` | `1` | unset | Requires P7 timing/cost and P16/P17; ranks selective sharing groups by predicted ordinary blur time per retained byte when all predictions are available. |
 | `TYPHON_EFFECT_INCREMENTAL_RESOURCE_ADMISSION` | `0`, `1` | `1` | Requires P16/P17/P22; exact transactional prefix-sum envelope for selective group admission. |
 | `TYPHON_EFFECT_UNIFIED_PHYSICAL_PLAN` | `1` | unset | Requires P22; shares one physical plan lookup and static capture candidate index across the ordinary session. |
