@@ -4549,6 +4549,24 @@ impl NativeRuntime {
                             render_start_deadline_ns: target.render_start_deadline.get(),
                             future_primary_credit: adaptive_buffering.future_primary_credit(),
                             selected_total_ns: post_record_prediction.total_cost_ns,
+                            submit_not_before_ns: target.submit_not_before().get(),
+                            commit_complete_deadline_ns: submit_window.commit_complete_deadline_ns(),
+                            worker_wake_at_ns: submit_window.worker_wake_at_ns(),
+                            deferred_authority_observed_ns: frame.deferred_o1_binding_timing.map(|e| e.authority_observed_at.get()),
+                            deferred_bound_committed_ns: frame.deferred_o1_binding_timing.and_then(|e| e.bound_committed_at).map(|at| at.get()),
+                            deferred_binding_origin: frame.deferred_o1_binding_timing.map(|e| match e.origin {
+                                oblivion_one::native::adaptive_buffering::DeferredO1BindingOrigin::RenderCompletion => "render_completion",
+                                oblivion_one::native::adaptive_buffering::DeferredO1BindingOrigin::PredecessorPageflip => "predecessor_pageflip",
+                            }),
+                            admission_desired_credit: frame.o1_admission.map(|e| e.desired_credit),
+                            admission_used_extra_credit: frame.o1_admission.map(|e| e.used_extra_credit),
+                            admission_overlap_required_ns: frame.o1_admission.map(|e| e.overlap_required_ns),
+                            deadline_outcome: outcome.map(|o| match o {
+                                KmsPresentationOutcome::TargetHit => "target_hit",
+                                KmsPresentationOutcome::RenderReadinessMiss => "render_readiness_miss",
+                                KmsPresentationOutcome::KmsDispatchMiss => "kms_dispatch_miss",
+                                KmsPresentationOutcome::KmsApplyGuardMiss => "kms_apply_guard_miss",
+                            }),
                         });
                     let recovery_remaining_before =
                         post_record_prediction.miss_recovery_remaining;

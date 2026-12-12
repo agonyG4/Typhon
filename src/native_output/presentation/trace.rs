@@ -249,7 +249,8 @@ pub(crate) enum PresentationTransactionEvent {
         prepared_with_overlap: bool,
     },
     /// One composited primary's scheduling evidence, recorded at its pageflip.
-    /// `timestamp_ns` is the presentation time.
+    /// `timestamp_ns` is the presentation time. The credit and selected cost
+    /// legacy fields are post-presentation snapshots, not admission decisions.
     FrameTiming {
         output_id: OutputId,
         transaction_id: OutputTransactionId,
@@ -267,6 +268,16 @@ pub(crate) enum PresentationTransactionEvent {
         render_start_deadline_ns: u64,
         future_primary_credit: u8,
         selected_total_ns: u64,
+        submit_not_before_ns: u64,
+        commit_complete_deadline_ns: u64,
+        worker_wake_at_ns: u64,
+        deferred_authority_observed_ns: Option<u64>,
+        deferred_bound_committed_ns: Option<u64>,
+        deferred_binding_origin: Option<&'static str>,
+        admission_desired_credit: Option<u8>,
+        admission_used_extra_credit: Option<bool>,
+        admission_overlap_required_ns: Option<u64>,
+        deadline_outcome: Option<&'static str>,
     },
 }
 
@@ -1047,10 +1058,20 @@ fn append_event_jsonl(output: &mut String, record: PresentationTransactionTraceR
             render_start_deadline_ns,
             future_primary_credit,
             selected_total_ns,
+            submit_not_before_ns,
+            commit_complete_deadline_ns,
+            worker_wake_at_ns,
+            deferred_authority_observed_ns,
+            deferred_bound_committed_ns,
+            deferred_binding_origin,
+            admission_desired_credit,
+            admission_used_extra_credit,
+            admission_overlap_required_ns,
+            deadline_outcome,
         } => {
             let _ = writeln!(
                 output,
-                "{{\"schema_version\":1,\"record\":\"event\",\"source\":\"native_reactor\",\"process_id\":{},\"source_id\":{},\"sequence\":{},\"event\":\"{}\",\"output_id\":{},\"transaction_id\":{},\"timestamp_clock\":\"CLOCK_MONOTONIC\",\"timestamp_ns\":{},\"frame_id\":{},\"composite_started_ns\":{},\"rendered_at_ns\":{},\"fence_signal_ns\":{},\"fence_exact\":{},\"worker_queued_ns\":{},\"target_sequence\":{},\"target_clock_generation\":{},\"actual_sequence\":{},\"target_presentation_ns\":{},\"render_start_deadline_ns\":{},\"future_primary_credit\":{},\"selected_total_ns\":{}}}",
+                "{{\"schema_version\":1,\"record\":\"event\",\"source\":\"native_reactor\",\"process_id\":{},\"source_id\":{},\"sequence\":{},\"event\":\"{}\",\"output_id\":{},\"transaction_id\":{},\"timestamp_clock\":\"CLOCK_MONOTONIC\",\"timestamp_ns\":{},\"frame_id\":{},\"composite_started_ns\":{},\"rendered_at_ns\":{},\"fence_signal_ns\":{},\"fence_exact\":{},\"worker_queued_ns\":{},\"target_sequence\":{},\"target_clock_generation\":{},\"actual_sequence\":{},\"target_presentation_ns\":{},\"render_start_deadline_ns\":{},\"future_primary_credit\":{},\"selected_total_ns\":{},\"submit_not_before_ns\":{},\"commit_complete_deadline_ns\":{},\"worker_wake_at_ns\":{},\"deferred_authority_observed_ns\":{},\"deferred_bound_committed_ns\":{},\"deferred_binding_origin\":{},\"admission_desired_credit\":{},\"admission_used_extra_credit\":{},\"admission_overlap_required_ns\":{},\"deadline_outcome\":{}}}",
                 record.process_id,
                 record.source_id,
                 record.sequence,
@@ -1071,6 +1092,16 @@ fn append_event_jsonl(output: &mut String, record: PresentationTransactionTraceR
                 render_start_deadline_ns,
                 future_primary_credit,
                 selected_total_ns,
+                submit_not_before_ns,
+                commit_complete_deadline_ns,
+                worker_wake_at_ns,
+                optional(deferred_authority_observed_ns),
+                optional(deferred_bound_committed_ns),
+                serde_json::to_string(&deferred_binding_origin).expect("trace string"),
+                optional(admission_desired_credit.map(u64::from)),
+                admission_used_extra_credit.map_or("null", |used| if used { "true" } else { "false" }),
+                optional(admission_overlap_required_ns),
+                serde_json::to_string(&deadline_outcome).expect("trace string"),
             );
         }
         _ => {
@@ -1516,6 +1547,16 @@ mod tests {
             render_start_deadline_ns: 900,
             future_primary_credit: 2,
             selected_total_ns: 7_100,
+            submit_not_before_ns: 4_500,
+            commit_complete_deadline_ns: 7_500,
+            worker_wake_at_ns: 7_000,
+            deferred_authority_observed_ns: Some(4_200),
+            deferred_bound_committed_ns: Some(4_300),
+            deferred_binding_origin: Some("predecessor_pageflip"),
+            admission_desired_credit: Some(1),
+            admission_used_extra_credit: Some(false),
+            admission_overlap_required_ns: None,
+            deadline_outcome: Some("kms_dispatch_miss"),
         });
         let TraceExport::Append(delta) = ring.export_delta(cursor) else {
             panic!("expected append-only export");
@@ -1536,6 +1577,16 @@ mod tests {
         assert_eq!(value["render_start_deadline_ns"], 900);
         assert_eq!(value["future_primary_credit"], 2);
         assert_eq!(value["selected_total_ns"], 7_100);
+        assert_eq!(value["submit_not_before_ns"], 4_500);
+        assert_eq!(value["commit_complete_deadline_ns"], 7_500);
+        assert_eq!(value["worker_wake_at_ns"], 7_000);
+        assert_eq!(value["deferred_authority_observed_ns"], 4_200);
+        assert_eq!(value["deferred_bound_committed_ns"], 4_300);
+        assert_eq!(value["deferred_binding_origin"], "predecessor_pageflip");
+        assert_eq!(value["admission_desired_credit"], 1);
+        assert_eq!(value["admission_used_extra_credit"], false);
+        assert!(value["admission_overlap_required_ns"].is_null());
+        assert_eq!(value["deadline_outcome"], "kms_dispatch_miss");
     }
 
     #[test]
