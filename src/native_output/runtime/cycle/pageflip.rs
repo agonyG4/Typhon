@@ -4521,7 +4521,7 @@ impl NativeRuntime {
                         readiness,
                     );
                     let exact_branch_sample =
-                        render_journal.record_frame_service_observation_with_deferred_timing(
+                        render_journal.record_frame_service_observation_with_deadline_result(
                             FrameTimingObservation {
                                 frame_id: frame.frame_id,
                                 target,
@@ -4531,6 +4531,9 @@ impl NativeRuntime {
                             },
                             Some(frame.rendered_at),
                             frame.deferred_o1_binding_timing,
+                            outcome == Some(KmsPresentationOutcome::TargetHit)
+                                && pending_miss.is_none()
+                                && actual_logical_sequence <= target.sequence,
                         );
                     let post_record_prediction = render_journal.prediction(target.refresh_interval);
                     self.presentation_trace

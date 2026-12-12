@@ -866,6 +866,23 @@ impl AdaptiveRenderJournal {
         rendered_observed_at: Option<MonotonicTimestampNs>,
         deferred_o1_binding_timing: Option<DeferredO1BindingTimingEvidence>,
     ) -> Option<(u64, u64)> {
+        self.record_frame_service_observation_with_deadline_result(
+            observation,
+            rendered_observed_at,
+            deferred_o1_binding_timing,
+            true,
+        )
+    }
+
+    /// Exact timing evidence is useful even on a missed frame, but only a
+    /// successful presentation may advance the clean recovery horizon.
+    pub fn record_frame_service_observation_with_deadline_result(
+        &mut self,
+        observation: FrameTimingObservation,
+        rendered_observed_at: Option<MonotonicTimestampNs>,
+        deferred_o1_binding_timing: Option<DeferredO1BindingTimingEvidence>,
+        deadline_succeeded: bool,
+    ) -> Option<(u64, u64)> {
         let exact_branch_samples = exact_parallel_branch_samples_ns(&observation);
         if let Some((render_ready_ns, queue_ready_ns)) = exact_branch_samples {
             self.invalidate_prediction();
@@ -885,7 +902,9 @@ impl AdaptiveRenderJournal {
             );
             self.exact_parallel
                 .record_decomposition(&observation, rendered_observed_at);
-            self.miss_recovery_remaining = self.miss_recovery_remaining.saturating_sub(1);
+            if deadline_succeeded {
+                self.miss_recovery_remaining = self.miss_recovery_remaining.saturating_sub(1);
+            }
         }
         self.exact_parallel.record_deferred_o1_decomposition(
             &observation,
@@ -2423,6 +2442,35 @@ mod tests {
             journal.prediction_estimator_mode(),
             PredictionEstimatorMode::WarmParallel
         );
+    }
+
+    #[test]
+    fn exact_missed_frames_update_risk_without_consuming_clean_recovery() {
+        let mut journal = AdaptiveRenderJournal::default();
+        let refresh = Duration::from_nanos(6_060_606);
+        record_uniform_prediction_inputs(
+            &mut journal, 1_000_000, 1_000_000, 1_000_000, 0, 0, 500_000,
+        );
+        journal.note_proven_deadline_miss(EstimatorRecoveryDisposition::ResetIndependentHorizon);
+        for i in 0..MISS_RECOVERY_EXACT_SUCCESSES {
+            let start = 100_000_000 + i as u64 * 10_000_000;
+            assert!(journal.record_frame_service_observation_with_deadline_result(
+                service_observation(start, start + 6_500_000, start + 1_000_000, start + 7_000_000),
+                None, None, false,
+            ).is_some());
+        }
+        let prediction = journal.prediction(refresh);
+        assert_eq!(prediction.estimator_mode, PredictionEstimatorMode::MissRecovery);
+        assert_eq!(prediction.miss_recovery_remaining, MISS_RECOVERY_EXACT_SUCCESSES);
+        assert!(prediction.exact_render_ready_risk_ns >= 6_500_000);
+        for i in 0..MISS_RECOVERY_EXACT_SUCCESSES {
+            let start = 400_000_000 + i as u64 * 10_000_000;
+            journal.record_frame_service_observation_with_deadline_result(
+                service_observation(start, start + 1_000_000, start + 1_000_000, start + 2_000_000),
+                None, None, true,
+            );
+        }
+        assert_eq!(journal.prediction_estimator_mode(), PredictionEstimatorMode::WarmParallel);
     }
 
     #[test]
