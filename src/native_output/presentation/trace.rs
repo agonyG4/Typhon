@@ -95,6 +95,19 @@ pub(crate) enum PresentationTransactionEvent {
         transaction_id: OutputTransactionId,
         timestamp_ns: u64,
     },
+    /// Actual accepted cursor payload, distinct from its frozen logical epoch.
+    CursorEpochSubmitted {
+        transaction_id: OutputTransactionId,
+        output_id: OutputId,
+        planned_epoch: u64,
+        submitted_epoch: u64,
+        motion_revision: u64,
+        hardware_visible: bool,
+        carrier_transaction_id: OutputTransactionId,
+        submit_started_ns: u64,
+        queued_at_ns: u64,
+        timestamp_ns: u64,
+    },
     RenderStarted {
         transaction_id: OutputTransactionId,
         timestamp_ns: u64,
@@ -277,6 +290,7 @@ impl PresentationTransactionEvent {
             Self::AcquireReady { .. } => "acquire_ready",
             Self::TransactionBuilt { .. } => "transaction_built",
             Self::CursorEpochTransactionBuilt { .. } => "cursor_epoch_transaction_built",
+            Self::CursorEpochSubmitted { .. } => "cursor_epoch_submitted",
             Self::RenderStarted { .. } => "render_started",
             Self::RenderCompleted { .. } => "render_completed",
             Self::SceneIdentity { .. } => "scene_identity",
@@ -311,6 +325,7 @@ impl PresentationTransactionEvent {
             | Self::AcquireReady { transaction_id, .. }
             | Self::TransactionBuilt { transaction_id, .. }
             | Self::CursorEpochTransactionBuilt { transaction_id, .. }
+            | Self::CursorEpochSubmitted { transaction_id, .. }
             | Self::RenderStarted { transaction_id, .. }
             | Self::RenderCompleted { transaction_id, .. }
             | Self::SceneIdentity { transaction_id, .. }
@@ -342,6 +357,7 @@ impl PresentationTransactionEvent {
             | Self::AcquireReady { timestamp_ns, .. }
             | Self::TransactionBuilt { timestamp_ns, .. }
             | Self::CursorEpochTransactionBuilt { timestamp_ns, .. }
+            | Self::CursorEpochSubmitted { timestamp_ns, .. }
             | Self::RenderStarted { timestamp_ns, .. }
             | Self::RenderCompleted { timestamp_ns, .. }
             | Self::SceneIdentity { timestamp_ns, .. }
@@ -841,6 +857,17 @@ fn append_event_jsonl(output: &mut String, record: PresentationTransactionTraceR
                 timestamp_ns,
             );
         }
+        PresentationTransactionEvent::CursorEpochSubmitted {
+            transaction_id, output_id, planned_epoch, submitted_epoch, motion_revision, hardware_visible,
+            carrier_transaction_id, submit_started_ns, queued_at_ns, timestamp_ns,
+        } => {
+            let _ = writeln!(output,
+                "{{\"schema_version\":1,\"record\":\"event\",\"source\":\"native_reactor\",\"process_id\":{},\"source_id\":{},\"sequence\":{},\"event\":\"{}\",\"output_id\":{},\"transaction_id\":{},\"planned_epoch\":{},\"submitted_epoch\":{},\"motion_revision\":{},\"hardware_visible\":{},\"carrier_transaction_id\":{},\"submit_started_ns\":{},\"queued_at_ns\":{},\"timestamp_clock\":\"CLOCK_MONOTONIC\",\"timestamp_ns\":{}}}",
+                record.process_id, record.source_id, record.sequence, event.name(),
+                output_id.get(), transaction_id.get(), planned_epoch, submitted_epoch,
+                motion_revision, hardware_visible, carrier_transaction_id.get(), submit_started_ns, queued_at_ns,
+                timestamp_ns);
+        }
         PresentationTransactionEvent::TargetRejected {
             output_id,
             timestamp_ns,
@@ -1217,6 +1244,38 @@ mod tests {
         assert!(serialized.contains("\"timestamp_ns\":2"));
         assert!(serialized.contains("\"timestamp_clock\":\"CLOCK_MONOTONIC\""));
         assert!(!serialized.contains("\"timestamp_ns\":1"));
+    }
+
+    #[test]
+    fn accepted_cursor_epoch_exports_actual_motion_and_carrier_identity() {
+        let mut ring = PresentationTransactionTraceRing::new(4);
+        let cursor = ring.export_cursor();
+        ring.push(PresentationTransactionEvent::CursorEpochSubmitted {
+            transaction_id: transaction_id(1),
+            output_id: OutputId::from_raw(1).unwrap(),
+            planned_epoch: 10,
+            submitted_epoch: 12,
+            motion_revision: 7,
+            hardware_visible: true,
+            carrier_transaction_id: transaction_id(2),
+            submit_started_ns: 100,
+            queued_at_ns: 80,
+            timestamp_ns: 120,
+        });
+        let TraceExport::Append(delta) = ring.export_delta(cursor) else {
+            panic!("expected cursor submission");
+        };
+        let mut serialized = String::new();
+        append_trace_record_jsonl(&mut serialized, delta[0]);
+        let value: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(value["event"], "cursor_epoch_submitted");
+        assert_eq!(value["planned_epoch"], 10);
+        assert_eq!(value["submitted_epoch"], 12);
+        assert_eq!(value["motion_revision"], 7);
+        assert_eq!(value["hardware_visible"], true);
+        assert_eq!(value["carrier_transaction_id"], 2);
+        assert_eq!(value["submit_started_ns"], 100);
+        assert_eq!(value["queued_at_ns"], 80);
     }
 
     #[test]

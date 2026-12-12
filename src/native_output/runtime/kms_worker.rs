@@ -1861,6 +1861,9 @@ impl NativeRuntime {
                         };
                     // Logical token/transaction identity stays unchanged; the
                     // actual cursor revision and epoch settle only after submit.
+                    let hardware_visible = submitted_state.visible
+                        && submitted_state.framebuffer_id.is_some();
+                    let planned_cursor_epoch = cursor_epoch;
                     let cursor_epoch = ownership.job.owners.late_motion()
                         .map_or(cursor_epoch, |proof| proof.latest.desired_epoch);
                     if let Some(native_cursor) = self.head.atomic_cursor.as_mut() {
@@ -1888,6 +1891,22 @@ impl NativeRuntime {
                         }
                     }
                     self.head.last_submitted_cursor_epoch = cursor_epoch;
+                    if self.presentation_trace.enabled() {
+                        self.presentation_trace.push(
+                            PresentationTransactionEvent::CursorEpochSubmitted {
+                                transaction_id: sidecar_owner.as_ref().map_or(transaction_id, |owner| owner.transaction.id()),
+                                output_id: ownership.job.output_id,
+                                planned_epoch: planned_cursor_epoch,
+                                submitted_epoch: cursor_epoch,
+                                motion_revision: submitted_revision.motion.get(),
+                                hardware_visible,
+                                carrier_transaction_id: transaction_id,
+                                submit_started_ns: submit_started_at,
+                                queued_at_ns: queued_at,
+                                timestamp_ns: submit_returned_at,
+                            },
+                        );
+                    }
                     if ownership.job.owners.late_motion().is_some_and(|proof| proof.early) {
                         self.perf.log("native.cursor_early_motion", || vec![
                             NativePerfField::u64("submitted_epoch", cursor_epoch),
