@@ -1121,7 +1121,10 @@ impl WorkerShared {
         let mut state = match self.state.try_lock() {
             Ok(state) => state,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return Err(KmsWorkerAdmissionError::AdmissionContention),
+            Err(TryLockError::WouldBlock) => {
+                self.metrics.admission_contention.fetch_add(1, Ordering::Relaxed);
+                return Err(KmsWorkerAdmissionError::AdmissionContention);
+            }
         };
         match state.lifecycle {
             KmsWorkerLifecycle::Running => {}
@@ -1696,6 +1699,25 @@ mod cancellation_tests {
                 .confirmed_presentation
                 .is_none()
         );
+    }
+
+    #[test]
+    fn idle_cursor_reservation_contention_is_accounted_without_leaking_capacity() {
+        let shared = Arc::new(WorkerShared::new(create_eventfd().unwrap()));
+        let state = shared.state.lock().unwrap();
+        assert!(matches!(
+            shared.try_reserve_idle_cursor(),
+            Err(KmsWorkerAdmissionError::AdmissionContention)
+        ));
+        drop(state);
+        assert_eq!(shared.metrics.snapshot().admission_contention, 1);
+        let permit = shared.try_reserve_idle_cursor().unwrap();
+        assert!(matches!(
+            shared.try_reserve_idle_cursor(),
+            Err(KmsWorkerAdmissionError::QueueFull)
+        ));
+        drop(permit);
+        assert!(shared.try_reserve_idle_cursor().is_ok());
     }
 
     #[test]
