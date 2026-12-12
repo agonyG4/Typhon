@@ -160,7 +160,7 @@ fn independent_plane_delta_preparation_retains_frozen_reveal_without_sidecar() {
     let snapshot = frozen_worker_cursor_reveal_snapshot();
     let mut cursor = test_cursor_for_worker();
     let mut transactions = OutputTransactionLedger::new();
-    let mut trace = PresentationTransactionTraceRing::disabled(8);
+    let mut trace = PresentationTransactionTraceRing::new(8);
     let validation_base = KmsValidationBase::Presented {
         output_id: oblivion_one::core::OutputId::from_raw(1).expect("nonzero output id"),
         snapshot: PresentedPlaneSnapshot::legacy(None),
@@ -191,6 +191,45 @@ fn independent_plane_delta_preparation_retains_frozen_reveal_without_sidecar() {
         panic!("independent cursor update without an attachable primary must submit");
     };
     assert_eq!(preparation.cursor_reveal_trace, Some(snapshot));
+    let transaction_id = preparation.transaction_id;
+    let descriptor = transactions.transaction(transaction_id).unwrap().descriptor();
+    let built_at = descriptor.created_at().get();
+    use crate::native_output::presentation::trace::PresentationTransactionEvent;
+    assert!(trace.events().any(|event| matches!(
+        event,
+        PresentationTransactionEvent::TransactionBuilt {
+            transaction_id: id, timestamp_ns,
+        } if id == transaction_id && timestamp_ns == built_at
+    )));
+    let cursor_records: Vec<_> = trace.cursor_epoch_transactions().collect();
+    assert_eq!(cursor_records.len(), 1);
+    let record = cursor_records[0];
+    assert_eq!(record.transaction_id, transaction_id);
+    assert_eq!(record.cursor_epoch, 23);
+    assert_eq!(record.transaction_built_at_ns, built_at);
+
+    // The independent worker lifecycle must be joinable to the cursor epoch.
+    trace.push(PresentationTransactionEvent::WorkerQueued {
+        transaction_id,
+        timestamp_ns: built_at + 1,
+    });
+    trace.push(PresentationTransactionEvent::KmsSubmitStarted {
+        transaction_id,
+        timestamp_ns: built_at + 2,
+    });
+    trace.push(PresentationTransactionEvent::KmsSubmitReturned {
+        transaction_id,
+        timestamp_ns: built_at + 3,
+    });
+    trace.push(PresentationTransactionEvent::PageflipPresented {
+        transaction_id,
+        timestamp_ns: built_at + 4,
+    });
+    let record = trace.cursor_epoch_transactions().next().unwrap();
+    assert_eq!(record.worker_queued_at_ns, Some(built_at + 1));
+    assert_eq!(record.kms_submit_started_at_ns, Some(built_at + 2));
+    assert_eq!(record.kms_submit_returned_at_ns, Some(built_at + 3));
+    assert_eq!(record.pageflip_observed_at_ns, Some(built_at + 4));
 
     worker.request_quiesce();
     worker.join().unwrap();

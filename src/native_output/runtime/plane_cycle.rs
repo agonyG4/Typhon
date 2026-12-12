@@ -618,6 +618,17 @@ fn prepare_plane_delta_with_presentation(
         }
         return Err(io::Error::other(error).into());
     }
+    if presentation_trace.enabled() {
+        presentation_trace.push(PresentationTransactionEvent::TransactionBuilt {
+            transaction_id,
+            timestamp_ns: transaction_created_at.get(),
+        });
+        super::presentation_transactions::trace_cursor_epoch_transaction(
+            output_transactions,
+            presentation_trace,
+            transaction_id,
+        );
+    }
     if let Some(outcome) = try_offer_cursor_sidecar(
         worker,
         server,
