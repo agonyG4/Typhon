@@ -122,6 +122,8 @@ pub(crate) struct CursorKmsTimingModel {
     age_anchor_ns: u64,
     age_anchor_excess_ns: u64,
     last_miss_at_ns: Option<u64>,
+    recovery_hold_until_ns: u64,
+    recovery_hysteresis: bool,
     target_hits: u64,
     dispatch_misses: u64,
     apply_misses: u64,
@@ -133,6 +135,18 @@ pub(crate) struct CursorKmsTimingModel {
 
 impl CursorKmsTimingModel {
     pub(crate) fn new(mode: KmsModeTiming, output_generation: u64) -> Self {
+        Self::with_recovery_hysteresis(
+            mode,
+            output_generation,
+            std::env::var_os("TYPHON_CURSOR_GUARD_HYSTERESIS").is_some_and(|v| v == "1"),
+        )
+    }
+
+    fn with_recovery_hysteresis(
+        mode: KmsModeTiming,
+        output_generation: u64,
+        recovery_hysteresis: bool,
+    ) -> Self {
         Self {
             mode,
             output_generation,
@@ -143,6 +157,8 @@ impl CursorKmsTimingModel {
             age_anchor_ns: 0,
             age_anchor_excess_ns: 0,
             last_miss_at_ns: None,
+            recovery_hold_until_ns: 0,
+            recovery_hysteresis,
             target_hits: 0,
             dispatch_misses: 0,
             apply_misses: 0,
@@ -173,11 +189,13 @@ impl CursorKmsTimingModel {
             CursorKmsOutcome::TargetHit => {
                 self.target_hits = self.target_hits.saturating_add(1);
                 self.recovery_clean_hits = self.recovery_clean_hits.saturating_add(1);
-                let before = self.adaptive_excess_ns;
-                let decay = (before / CURSOR_GUARD_CLEAN_FRACTION).max(CURSOR_GUARD_SAFETY_NS);
-                self.adaptive_excess_ns = before.saturating_sub(decay);
-                if before > self.adaptive_excess_ns {
-                    self.guard_decays = self.guard_decays.saturating_add(1);
+                if now_ns >= self.recovery_hold_until_ns {
+                    let before = self.adaptive_excess_ns;
+                    let decay = (before / CURSOR_GUARD_CLEAN_FRACTION).max(CURSOR_GUARD_SAFETY_NS);
+                    self.adaptive_excess_ns = before.saturating_sub(decay);
+                    if before > self.adaptive_excess_ns {
+                        self.guard_decays = self.guard_decays.saturating_add(1);
+                    }
                 }
                 self.reset_age_anchor(now_ns);
             }
@@ -199,7 +217,7 @@ impl CursorKmsTimingModel {
         if self.mode.key() == mode.key() && self.output_generation == output_generation {
             return false;
         }
-        *self = Self::new(mode, output_generation);
+        *self = Self::with_recovery_hysteresis(mode, output_generation, self.recovery_hysteresis);
         true
     }
 
@@ -237,6 +255,18 @@ impl CursorKmsTimingModel {
         if self.adaptive_excess_ns > before {
             self.guard_increases = self.guard_increases.saturating_add(1);
         }
+        if self.recovery_hysteresis
+            && self
+                .last_miss_at_ns
+                .is_some_and(|previous| now_ns.saturating_sub(previous) <= self.age_window_ns())
+        {
+            self.recovery_hold_until_ns = now_ns.saturating_add(
+                self.mode
+                    .refresh_interval_ns()
+                    .saturating_mul(4)
+                    .min(CURSOR_GUARD_AGE_MIN_NS),
+            );
+        }
         self.last_miss_at_ns = Some(now_ns);
         self.recovery_clean_hits = 0;
         self.reset_age_anchor(now_ns);
@@ -246,12 +276,8 @@ impl CursorKmsTimingModel {
         if self.adaptive_excess_ns == 0 {
             return 0;
         }
-        let age_window_ns = self
-            .mode
-            .refresh_interval_ns()
-            .saturating_mul(8)
-            .clamp(CURSOR_GUARD_AGE_MIN_NS, CURSOR_GUARD_AGE_MAX_NS);
-        let elapsed_ns = now_ns.saturating_sub(self.age_anchor_ns);
+        let age_window_ns = self.age_window_ns();
+        let elapsed_ns = now_ns.saturating_sub(self.age_anchor_ns.max(self.recovery_hold_until_ns));
         if elapsed_ns == 0 {
             return self.adaptive_excess_ns;
         }
@@ -262,6 +288,13 @@ impl CursorKmsTimingModel {
                 .saturating_mul(age_window_ns.saturating_sub(elapsed_ns))
                 / age_window_ns
         }
+    }
+
+    fn age_window_ns(&self) -> u64 {
+        self.mode
+            .refresh_interval_ns()
+            .saturating_mul(8)
+            .clamp(CURSOR_GUARD_AGE_MIN_NS, CURSOR_GUARD_AGE_MAX_NS)
     }
 
     fn reset_age_anchor(&mut self, now_ns: u64) {
@@ -471,6 +504,80 @@ mod tests {
 
         assert!(model.apply_guard_ns(1_000_000) > baseline);
         assert_eq!(model.apply_guard_ns(1_000_000_000), baseline);
+    }
+
+    #[test]
+    fn recurring_cursor_misses_hold_lead_then_recover() {
+        const R: u64 = 1_000_000_000 / 165;
+        let mode = KmsModeTiming::from_mode(&drm_mode_modeinfo::default(), R);
+        let mut model = CursorKmsTimingModel::with_recovery_hysteresis(mode, 1, true);
+        let mut baseline = CursorKmsTimingModel::with_recovery_hysteresis(mode, 1, false);
+        let miss = CursorKmsOutcome::DispatchMiss {
+            lateness_ns: 400_000,
+        };
+        for m in [&mut model, &mut baseline] {
+            m.observe(miss, R);
+            m.observe(miss, 2 * R);
+        }
+        let protected = model.apply_guard_ns(2 * R);
+        for step in 3..6 {
+            model.observe(CursorKmsOutcome::TargetHit, step * R);
+            baseline.observe(CursorKmsOutcome::TargetHit, step * R);
+            assert_eq!(model.apply_guard_ns(step * R), protected);
+        }
+        assert!(baseline.apply_guard_ns(5 * R) < protected);
+        for step in 6..22 {
+            model.observe(CursorKmsOutcome::TargetHit, step * R);
+        }
+        assert!(model.apply_guard_ns(22 * R) < protected);
+        assert_eq!(
+            model.apply_guard_ns(1_000_000_000),
+            model.base_apply_guard_ns
+        );
+    }
+
+    #[test]
+    fn isolated_cursor_miss_keeps_original_recovery() {
+        const R: u64 = 1_000_000_000 / 165;
+        let mode = KmsModeTiming::from_mode(&drm_mode_modeinfo::default(), R);
+        let mut model = CursorKmsTimingModel::with_recovery_hysteresis(mode, 1, true);
+        let mut baseline = CursorKmsTimingModel::with_recovery_hysteresis(mode, 1, false);
+        for m in [&mut model, &mut baseline] {
+            m.observe(
+                CursorKmsOutcome::ApplyMiss {
+                    additional_lead_ns: R,
+                },
+                R,
+            );
+        }
+        for step in 2..20 {
+            model.observe(CursorKmsOutcome::TargetHit, step * R);
+            baseline.observe(CursorKmsOutcome::TargetHit, step * R);
+            assert_eq!(
+                model.apply_guard_ns(step * R),
+                baseline.apply_guard_ns(step * R)
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_hold_expires_and_resets_on_generation_change() {
+        const R: u64 = 1_000_000_000 / 165;
+        let mode = KmsModeTiming::from_mode(&drm_mode_modeinfo::default(), R);
+        let mut model = CursorKmsTimingModel::with_recovery_hysteresis(mode, 1, true);
+        let miss = CursorKmsOutcome::ApplyMiss {
+            additional_lead_ns: R,
+        };
+        model.observe(miss, R);
+        model.observe(miss, 2 * R);
+        assert!(model.recovery_hold_until_ns > 2 * R);
+        assert_eq!(
+            model.apply_guard_ns(1_000_000_000),
+            model.base_apply_guard_ns
+        );
+        assert!(model.reconfigure(mode, 2));
+        assert_eq!(model.recovery_hold_until_ns, 0);
+        assert!(model.recovery_hysteresis);
     }
 
     #[test]
