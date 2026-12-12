@@ -1597,6 +1597,43 @@ fn auto_never_admits_cursor_ahead_of_queued_or_submitted_primary_even_if_lane_sn
 }
 
 #[test]
+fn auto_cursor_protects_primary_before_ready_without_disabling_qualified_bypass() {
+    use super::{NativeCursorPrimaryState, cursor_primary_target_owned};
+
+    for (ready, rendering, reserved, qualified, expected) in [
+        (false, false, false, false, false),
+        (false, true, false, false, true),
+        (false, false, true, false, true),
+        (true, false, false, false, true),
+        (true, false, true, true, false),
+        (false, true, true, true, true),
+    ] {
+        let owned = cursor_primary_target_owned(ready, rendering, reserved, qualified);
+        assert_eq!(owned, expected);
+        let mut arbitration = NativeCursorOutputArbitration::default();
+        arbitration.request_hardware(1, 10, 20);
+        let disposition = super::cursor_output_disposition_for_primary_state(
+            &mut arbitration,
+            NativeCursorSchedulingPolicy::Auto,
+            20,
+            NativeCursorPrimaryState {
+                primary_scene_work_pending: true,
+                primary_target_owned: owned,
+                independent_kms_admission: true,
+                ..Default::default()
+            },
+            true,
+        );
+        assert_eq!(disposition, if expected {
+            NativeCursorOutputDisposition::DeferForPrimary
+        } else {
+            NativeCursorOutputDisposition::SubmitPlaneDelta
+        });
+        assert!(arbitration.pending());
+    }
+}
+
+#[test]
 fn auto_unready_scene_bypasses_after_deadline_and_keeps_latest_epoch() {
     use super::NativeCursorPrimaryState;
 

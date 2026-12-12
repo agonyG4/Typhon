@@ -1476,7 +1476,12 @@ impl NativeRuntime {
             let primary_state = NativeCursorPrimaryState {
                 primary_scene_work_pending: primary_work_for_cursor,
                 ready_primary_carrier_attachable: sidecar_opportunity,
-                primary_target_owned: scanout.ready_frame_queued(),
+                primary_target_owned: super::frame::cursor_primary_target_owned(
+                    scanout.ready_frame_queued(),
+                    scanout.output_render_in_progress() || scanout.render_worker_busy(),
+                    scheduled_presentation_target.is_some() || render_latch_target.is_some(),
+                    false,
+                ),
                 primary_worker_queued: queued_kind.is_some_and(|kind| {
                     matches!(
                         kind,

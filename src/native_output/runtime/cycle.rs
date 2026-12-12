@@ -462,7 +462,12 @@ impl NativeRuntime {
                 || self.server.has_pending_frame_prepare_work()
                 || self.head.frame_scheduler.visual_work_queued(),
             ready_primary_carrier_attachable: attachable_primary.is_some(),
-            primary_target_owned: self.head.scanout.ready_frame_queued() && ready_primary.is_none(),
+            primary_target_owned: super::frame::cursor_primary_target_owned(
+                self.head.scanout.ready_frame_queued(),
+                self.head.scanout.output_render_in_progress() || self.head.scanout.render_worker_busy(),
+                self.head.scheduled_presentation_target.is_some() || self.head.render_latch_target.is_some(),
+                ready_primary.is_some(),
+            ),
             primary_worker_queued: queued_kind.is_some_and(|kind| {
                 matches!(
                     kind,

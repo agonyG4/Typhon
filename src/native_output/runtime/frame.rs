@@ -1795,6 +1795,21 @@ pub(crate) struct NativeCursorPrimaryState {
     pub(crate) physical_admission: NativeCursorPhysicalAdmission,
 }
 
+/// An in-progress render or a planned primary target owns the next service
+/// opportunity even before its pixels reach READY. Only the separately
+/// qualified earlier-READY bypass may override this ownership.
+pub(crate) const fn cursor_primary_target_owned(
+    ready: bool,
+    rendering: bool,
+    target_reserved: bool,
+    qualified_ready_bypass: bool,
+) -> bool {
+    if ready && qualified_ready_bypass {
+        return false;
+    }
+    ready || rendering || target_reserved
+}
+
 /// Physical KMS timing authority for a cursor submission. This is kept
 /// separate from cursor freshness debt: a worker may accept a future target
 /// now and sleep until its worker wake, while synchronous transport must wait

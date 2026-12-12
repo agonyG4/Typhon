@@ -2377,6 +2377,11 @@ impl NativeRuntime {
             || self.head.modern_color.is_some()
             || self.head.atomic_commit_arbiter.atomic_commit_pending()
             || self.head.scanout.ready_frame_queued() || self.head.scanout.render_worker_busy()
+            || self.head.scanout.output_render_in_progress()
+            || self.queued_redraw_requested || self.server.has_pending_frame_prepare_work()
+            || self.server.has_pending_interactive_visual_work()
+            || self.head.scheduled_presentation_target.is_some() || self.head.render_latch_target.is_some()
+            || self.head.frame_scheduler.visual_work_queued()
             || self.head.frame_scheduler.state() != oblivion_one::native::scheduler::SchedulerState::Idle
         { return Ok(None); }
         let Some(worker) = self.head.kms_commit_worker.as_ref() else { return Ok(None); };
