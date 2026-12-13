@@ -1272,6 +1272,15 @@ mod tests {
             1,
         ));
         assert!(state.commit_timing_submission_is_safe_for_batch(direct_batch, selected, 1,));
+        // Old refresh generation is not a permanent veto after the actual
+        // protocol deadline has elapsed. The new reservation still governs.
+        assert!(state.commit_timing_submission_is_safe_for_batch(direct_batch, selected, 2,));
+        let future = CommitTimingConstraint::from_protocol(
+            client_pacing_now_ns() / 1_000_000_000 + 60, 0,
+        ).unwrap();
+        state.frame_batches.get_mut(&direct_batch).unwrap()
+            .commit_timing_target_claims[0].readiness.requested_not_before = future;
+        assert!(!state.commit_timing_submission_is_safe_for_batch(direct_batch, selected, 2,));
     }
 
     #[test]

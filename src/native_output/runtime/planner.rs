@@ -357,6 +357,11 @@ pub(super) fn plan_commit_timing_targets(
 }
 
 fn commit_timing_release_at(target: PresentationTarget) -> MonotonicTimestampNs {
+    // An estimated refresh has no confirmed preceding latch. Never publish
+    // early on that basis, even if a future fixed target was selected.
+    if target.estimated {
+        return target.presentation_time;
+    }
     let refresh_ns = u64::try_from(target.refresh_interval.as_nanos()).unwrap_or(u64::MAX);
     MonotonicTimestampNs::new(
         target
@@ -918,6 +923,17 @@ mod tests {
         assert_eq!(target.presentation_time.get(), 106_060_637);
         assert_eq!(release.get(), 100_250_000);
         assert!(release <= now, "released into the very next frame");
+    }
+
+    #[test]
+    fn commit_timing_estimated_target_does_not_release_before_target() {
+        let mut planner = PresentationDeadlinePlanner::new(Duration::from_nanos(6_060_637));
+        let now = MonotonicTimestampNs::new(100_000_000);
+        let requested = MonotonicTimestampNs::new(120_000_000);
+        let target = planner.plan_not_before(now, requested, Duration::ZERO).unwrap();
+        assert!(target.estimated);
+        assert_eq!(commit_timing_release_at(target), target.presentation_time);
+        assert!(commit_timing_release_at(target) >= requested);
     }
 
     #[test]

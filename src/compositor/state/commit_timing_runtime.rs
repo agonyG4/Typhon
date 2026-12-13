@@ -506,10 +506,12 @@ impl CompositorState {
         let mut realtime_deferral = false;
         let safe = claims.iter().all(|claim| {
             let readiness = claim.readiness;
-            if readiness.clock_generation != clock_generation
-                || readiness.clock_mapping.sample.presentation_clock != self.presentation_clock
-                || effective_monotonic_presentation_time
-                    < readiness.selected_monotonic_presentation_time
+            if readiness.clock_mapping.sample.presentation_clock != self.presentation_clock
+                || (readiness.clock_generation != clock_generation
+                    && !readiness.requested_not_before.is_due_at(sample.presentation_now))
+                || (readiness.clock_generation == clock_generation
+                    && effective_monotonic_presentation_time
+                        < readiness.selected_monotonic_presentation_time)
             {
                 realtime_deferral |= sample.presentation_clock == PresentationClock::Realtime;
                 return false;
