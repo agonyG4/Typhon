@@ -949,6 +949,14 @@ fn opaque_10bit_subsurface_feedback_is_scoped_to_the_scanout_child() {
     let socket_name = unique_socket_name();
     let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
     let format = DrmFormat::from_fourcc(u32::from_le_bytes(*b"XB30"));
+    // Match the actual importer's negotiated format contract; the default
+    // synthetic probe only allows AR24 and XR24.
+    use crate::compositor::gpu_protocol_capabilities::{GpuFormat, GpuProtocolCapabilities, GpuProtocolProbe};
+    let mut probe = GpuProtocolProbe::valid_for_tests();
+    let gpu_format = GpuFormat::new(format.as_fourcc(), DrmModifier::LINEAR.0);
+    probe.importer_formats.push(gpu_format);
+    probe.feedback_format_table.push(gpu_format);
+    server.state.set_gpu_protocol_capabilities(GpuProtocolCapabilities::from_probe(probe));
     let pair = EglGlesDmabufFormat::new(format, DrmModifier::LINEAR);
     let caps = stage4_feedback_capabilities(
         0x1122, 1, 42, [(format.as_fourcc(), DrmModifier::LINEAR.0)],
@@ -1012,6 +1020,26 @@ fn opaque_10bit_subsurface_feedback_is_scoped_to_the_scanout_child() {
     assert!(!server.surface_buffer_allocated_for_scanout(2, after));
     next_tx.send(()).unwrap();
     client.join().unwrap();
+}
+
+#[test]
+fn missing_dmabuf_feedback_contract_disconnects_only_requesting_client() {
+    let socket_name = unique_socket_name();
+    let mut server = OwnCompositorServer::bind(&socket_name).unwrap();
+    // A deliberately inconsistent importer/feedback pair exercises the
+    // resource creation failure path, not normal capability negotiation.
+    let format = EglGlesDmabufFormat::new(
+        DrmFormat::from_fourcc(u32::from_le_bytes(*b"XB30")), DrmModifier::LINEAR,
+    );
+    server.set_dmabuf_feedback_with_scanout_capabilities(
+        EglGlesDmabufFeedback::with_scanout_tranche([format], [format]),
+        Some(0x1122), None, None,
+    );
+    let socket_path = runtime_socket_path(&socket_name);
+    let (running, server_thread) = spawn_test_server(server);
+    assert!(request_dmabuf_default_feedback(&socket_path).is_err());
+    // The server thread remains alive and can be joined normally.
+    let _server = stop_test_server(running, server_thread);
 }
 
 #[test]

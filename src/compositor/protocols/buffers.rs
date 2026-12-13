@@ -397,6 +397,8 @@ impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CompositorState {
                     state.client_needs_legacy_dmabuf_main_device(client, dhandle);
                 create_dmabuf_feedback_resource(
                     state,
+                    client,
+                    dhandle,
                     id,
                     DmabufFeedbackScope::Default,
                     legacy_main_device,
@@ -410,7 +412,7 @@ impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for CompositorState {
                     .unwrap_or(DmabufFeedbackScope::InertSurface);
                 let legacy_main_device =
                     state.client_needs_legacy_dmabuf_main_device(client, dhandle);
-                create_dmabuf_feedback_resource(state, id, scope, legacy_main_device, data_init);
+                create_dmabuf_feedback_resource(state, client, dhandle, id, scope, legacy_main_device, data_init);
             }
             other => {
                 let _ = other;
@@ -446,6 +448,8 @@ impl CompositorState {
 
 fn create_dmabuf_feedback_resource(
     state: &mut CompositorState,
+    client: &Client,
+    dhandle: &DisplayHandle,
     id: New<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1>,
     scope: DmabufFeedbackScope,
     legacy_main_device: bool,
@@ -462,13 +466,31 @@ fn create_dmabuf_feedback_resource(
                 .flatten()
         });
     let Some(snapshot) = snapshot else {
-        eprintln!("oblivion-one compositor: failed to build dmabuf feedback for scope {scope:?}");
+        let message = format!("failed to build dmabuf feedback for scope {scope:?}");
+        eprintln!("oblivion-one compositor: {message}");
+        state.mark_client_terminal(client.id());
+        // Returning without object data on a live client aborts libwayland dispatch.
+        client.kill(dhandle, ProtocolError {
+            code: 3, // wl_display.error.implementation
+            object_id: 1,
+            object_interface: "wl_display".to_owned(),
+            message,
+        });
         return;
     };
     let Ok(binding) =
         DmabufFeedbackBinding::new(scope, snapshot).map(|binding| Arc::new(Mutex::new(binding)))
     else {
-        eprintln!("oblivion-one compositor: failed to materialize dmabuf feedback");
+        let message = format!("failed to materialize dmabuf feedback");
+        eprintln!("oblivion-one compositor: {message}");
+        state.mark_client_terminal(client.id());
+        // Returning without object data on a live client aborts libwayland dispatch.
+        client.kill(dhandle, ProtocolError {
+            code: 3, // wl_display.error.implementation
+            object_id: 1,
+            object_interface: "wl_display".to_owned(),
+            message,
+        });
         return;
     };
     let feedback = data_init.init(
