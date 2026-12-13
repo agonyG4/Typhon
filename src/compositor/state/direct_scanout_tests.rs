@@ -408,13 +408,13 @@ fn exact_pacing_samples_exclude_unsampled_stale_and_future_claims() {
         surface_id: 301, presentation_generation: generation, commit_sequence: sequence,
     };
     let clock_sample = state.current_commit_timing_clock_sample().unwrap();
-    for (id, gen, seq) in [(301, generation, 9), (302, generation, 9)] {
+    for (id, surface_gen, seq) in [(301, generation, 9), (302, generation, 9)] {
         let seq = SurfaceCommitSequence(seq);
         state.active_fifo_barriers.insert(id, ActiveFifoBarrier {
-            surface_generation: gen, fifo_barrier_generation: FifoBarrierGeneration::new(1),
+            surface_generation: surface_gen, fifo_barrier_generation: FifoBarrierGeneration::new(1),
             commit_sequence: seq, fallback_deadline_ns: u64::MAX,
         });
-        state.active_commit_timing_targets.insert(id, vec![(gen, seq, CommitTimingReadiness {
+        state.active_commit_timing_targets.insert(id, vec![(surface_gen, seq, CommitTimingReadiness {
             transaction_id: SurfaceTreeTransactionId::new(u64::from(id)),
             requested_not_before: CommitTimingConstraint::from_protocol(0, 0).unwrap(),
             selected_monotonic_presentation_time: crate::native::presentation_deadline::MonotonicTimestampNs::new(0),
